@@ -174,6 +174,8 @@ pub(crate) const HOUSE_COLOR_STRENGTH_HELP: &str = "VERA:HouseColorStrengthHelp"
 /// nothing for it.
 pub(crate) const COLOR_VISION_LABEL: &str = "VERA:ColorVision";
 pub(crate) const COLOR_VISION_HELP: &str = "VERA:ColorVisionHelp";
+pub(crate) const RENDER_STYLE_3D_LABEL: &str = "VERA:RenderStyle3D";
+pub(crate) const RENDER_STYLE_3D_HELP: &str = "VERA:RenderStyle3DHelp";
 /// The Display list's first row: the window system's own choice.
 pub(crate) const DISPLAY_AUTO_LABEL: &str = "VERA:DisplayAuto";
 /// VERA's Language list on the General page. Its rows are each language's
@@ -588,6 +590,93 @@ impl ColorVisionMode {
     }
 }
 
+/// Selectable 3D tactical & FPS rendering styles (`[VERA] RenderStyle3D=`).
+///
+/// Combines Westwood's original Schlick-Blinn-Phong VPL voxel lighting
+/// (`0x00753D00`: `diffuse + h/(s - h*s + h)` with `VOXELS.VPL` overbright ramp)
+/// with bright-vivid 2D presets and the original 3D look for comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RenderStyle3D {
+    #[default]
+    Ra2VplExact,
+    Ra2VplBright,
+    Ra2VplStepped,
+    Ra2VplDeepContrast,
+    Classic2D,
+    Metallic2D,
+    WarmArc2D,
+    Standard3D,
+}
+
+impl RenderStyle3D {
+    const ALL: [Self; 8] = [
+        Self::Ra2VplExact,
+        Self::Ra2VplBright,
+        Self::Ra2VplStepped,
+        Self::Ra2VplDeepContrast,
+        Self::Classic2D,
+        Self::Metallic2D,
+        Self::WarmArc2D,
+        Self::Standard3D,
+    ];
+
+    pub(crate) fn label(self) -> String {
+        crate::i18n::tr(match self {
+            Self::Ra2VplExact => "VERA:RenderStyle3DRa2VplExact",
+            Self::Ra2VplBright => "VERA:RenderStyle3DRa2VplBright",
+            Self::Ra2VplStepped => "VERA:RenderStyle3DRa2VplStepped",
+            Self::Ra2VplDeepContrast => "VERA:RenderStyle3DRa2VplDeepContrast",
+            Self::Classic2D => "VERA:RenderStyle3DClassic2D",
+            Self::Metallic2D => "VERA:RenderStyle3DMetallic2D",
+            Self::WarmArc2D => "VERA:RenderStyle3DWarmArc2D",
+            Self::Standard3D => "VERA:RenderStyle3DStandard3D",
+        })
+    }
+
+    pub(crate) fn choices() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    pub(crate) const fn ini_value(self) -> i32 {
+        match self {
+            Self::Classic2D => 0,
+            Self::Standard3D => 1,
+            Self::Metallic2D => 2,
+            Self::WarmArc2D => 5,
+            Self::Ra2VplExact => 6,
+            Self::Ra2VplBright => 7,
+            Self::Ra2VplStepped => 8,
+            Self::Ra2VplDeepContrast => 9,
+        }
+    }
+
+    pub(crate) const fn from_ini_value(value: i32) -> Self {
+        match value {
+            0 => Self::Classic2D,
+            1 => Self::Standard3D,
+            2 | 3 | 4 => Self::Metallic2D,
+            5 => Self::WarmArc2D,
+            7 => Self::Ra2VplBright,
+            8 => Self::Ra2VplStepped,
+            9 => Self::Ra2VplDeepContrast,
+            _ => Self::Ra2VplExact,
+        }
+    }
+
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Ra2VplExact => Self::Ra2VplBright,
+            Self::Ra2VplBright => Self::Ra2VplStepped,
+            Self::Ra2VplStepped => Self::Ra2VplDeepContrast,
+            Self::Ra2VplDeepContrast => Self::Classic2D,
+            Self::Classic2D => Self::Metallic2D,
+            Self::Metallic2D => Self::WarmArc2D,
+            Self::WarmArc2D => Self::Standard3D,
+            Self::Standard3D => Self::Ra2VplExact,
+        }
+    }
+}
+
 /// One screen the Display list offers, as the window layer reported it when the
 /// page opened. VERA's own data: no profile or native code names a monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,6 +764,8 @@ pub(crate) enum LauncherComboId {
     HealthBars,
     /// The `[VERA] ColorVisionMode=` list: the whole-viewport filter.
     ColorVision,
+    /// The `[VERA] RenderStyle3D=` list: 3D lighting & look preset.
+    RenderStyle3D,
     /// The `[VERA] Language=` list: VERA's interface language.
     Language,
     /// The `[VERA] Ares=` list: the Ares extension setting, from the next
@@ -951,6 +1042,8 @@ pub(crate) enum LauncherOptionsEvent {
     AresSelected(crate::util::ares_launch::AresSetting),
     /// The Colour Vision list's pick, applied to the very next frame.
     ColorVisionModeSelected(ColorVisionMode),
+    /// The 3D Render Style list's pick, applied to the very next 3D frame.
+    RenderStyle3DSelected(RenderStyle3D),
     /// The Display list's pick, applied to the window at once.
     DisplaySelected(DisplayTarget),
     /// The Language list's pick, a language tag, applied at once.
@@ -1073,6 +1166,8 @@ pub(crate) struct LauncherOptionsValues {
     /// The Colour Vision list's choice; reads every frame, so it applies at
     /// once without rebuilding anything.
     pub(crate) color_vision: ColorVisionMode,
+    /// The 3D Render Style list's choice; reads every 3D frame immediately.
+    pub(crate) render_style_3d: RenderStyle3D,
     /// VERA's team-colour strength as the slider's position,
     /// [`crate::rules::house_colors::STRENGTH_MIN`] less than the level the
     /// profile stores. Position 0 is gamemd's own bands.
@@ -1120,6 +1215,7 @@ impl Default for LauncherOptionsValues {
             health_bars: HealthBarMode::Vanilla,
             ares: crate::util::ares_launch::AresSetting::Auto,
             color_vision: ColorVisionMode::Off,
+            render_style_3d: RenderStyle3D::Ra2VplExact,
             house_color_position: 0,
             score_position: 4,
             sound_position: 7,
@@ -1766,6 +1862,13 @@ impl OptionsDialogState {
             .push(LauncherOptionsEvent::ColorVisionModeSelected(mode));
     }
 
+    pub(crate) fn select_render_style_3d(&mut self, style: RenderStyle3D) {
+        self.values.render_style_3d = style;
+        self.open_combo = None;
+        self.pending_events
+            .push(LauncherOptionsEvent::RenderStyle3DSelected(style));
+    }
+
     /// The Display list publishes its pick at once too: the window moves to
     /// that screen straight away. Picking the screen already chosen, or one the
     /// window layer did not list, changes nothing.
@@ -1893,6 +1996,7 @@ impl Category {
                 Setting::List(List::Display),
                 Setting::Slider(Slider::HouseColorStrength),
                 Setting::List(List::ColorVision),
+                Setting::List(List::RenderStyle3D),
                 Setting::Slider(Slider::Detail),
                 Setting::Checkbox(Check::FullScreen),
                 Setting::Checkbox(Check::OriginalShape),
@@ -1903,6 +2007,7 @@ impl Category {
                 Setting::List(List::Display),
                 Setting::Slider(Slider::HouseColorStrength),
                 Setting::List(List::ColorVision),
+                Setting::List(List::RenderStyle3D),
                 Setting::Slider(Slider::Detail),
                 Setting::Checkbox(Check::FullScreen),
                 Setting::Checkbox(Check::VSync),
@@ -2605,6 +2710,7 @@ mod tests {
             List::Display,
             List::HealthBars,
             List::ColorVision,
+            List::RenderStyle3D,
             List::Language,
             List::Ares,
         ]

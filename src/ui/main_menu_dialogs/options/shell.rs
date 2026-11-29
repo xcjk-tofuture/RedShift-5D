@@ -24,12 +24,13 @@ use super::{
     LauncherCue, LauncherOptionsEvent, LauncherParentResult, LauncherTrackbarId,
     MINIMAP_BEACONS_HELP, MINIMAP_BEACONS_LABEL, MOUSE_WHEEL_ZOOM_HELP, MOUSE_WHEEL_ZOOM_LABEL,
     NOT_IN_MATCH_HELP, ORIGINAL_SHAPE_HELP, ORIGINAL_SHAPE_LABEL, OptionsDialogState,
-    PERFORMANCE_STATS_HELP, PERFORMANCE_STATS_LABEL, PhysicalControlFrame, RIGHT_CLICK_ORDERS_HELP,
-    RIGHT_CLICK_ORDERS_LABEL, SET_WINDOW_SIZE_HELP, SET_WINDOW_SIZE_LABEL, SHIFT_QUEUE_HELP,
-    SHIFT_QUEUE_LABEL, SHOW_STRING_KEYS_HELP, SHOW_STRING_KEYS_LABEL, SIDEBAR_COLUMNS_HELP,
-    SIDEBAR_COLUMNS_LABEL, SIDEBAR_HELP, SIDEBAR_LABEL, SKIP_INTRO_HELP, SKIP_INTRO_LABEL,
-    SMOOTH_ONLINE_MENUS_HELP, SMOOTH_ONLINE_MENUS_LABEL, SMOOTH_SIDEBAR_HELP, SMOOTH_SIDEBAR_LABEL,
-    Setting, SidebarColumns, SidebarSize, VERA_ICON_HELP, VERA_ICON_LABEL, YR_ORIGINAL_STYLE_HELP,
+    PERFORMANCE_STATS_HELP, PERFORMANCE_STATS_LABEL, PhysicalControlFrame, RENDER_STYLE_3D_HELP,
+    RENDER_STYLE_3D_LABEL, RIGHT_CLICK_ORDERS_HELP, RIGHT_CLICK_ORDERS_LABEL, RenderStyle3D,
+    SET_WINDOW_SIZE_HELP, SET_WINDOW_SIZE_LABEL, SHIFT_QUEUE_HELP, SHIFT_QUEUE_LABEL,
+    SHOW_STRING_KEYS_HELP, SHOW_STRING_KEYS_LABEL, SIDEBAR_COLUMNS_HELP, SIDEBAR_COLUMNS_LABEL,
+    SIDEBAR_HELP, SIDEBAR_LABEL, SKIP_INTRO_HELP, SKIP_INTRO_LABEL, SMOOTH_ONLINE_MENUS_HELP,
+    SMOOTH_ONLINE_MENUS_LABEL, SMOOTH_SIDEBAR_HELP, SMOOTH_SIDEBAR_LABEL, Setting, SidebarColumns,
+    SidebarSize, VERA_ICON_HELP, VERA_ICON_LABEL, YR_ORIGINAL_STYLE_HELP,
     YR_ORIGINAL_STYLE_LABEL, ZOOM_HELP, ZOOM_LABEL, Zoom,
 };
 use std::borrow::Cow;
@@ -916,6 +917,11 @@ impl OptionsDialogState {
         self.values.color_vision
     }
 
+    /// The 3D Render Style face's text: the retained choice.
+    pub(crate) fn shell_selected_render_style_3d(&self) -> RenderStyle3D {
+        self.values.render_style_3d
+    }
+
     /// The Display list's rows, top to bottom: Auto, then every screen the
     /// window layer reported. Auto is first so a profile whose saved screen is
     /// gone still shows a picked row.
@@ -1017,6 +1023,13 @@ impl OptionsDialogState {
                 let selected = choices
                     .iter()
                     .position(|mode| *mode == self.values.color_vision);
+                (choices.len(), selected)
+            }
+            LauncherComboId::RenderStyle3D => {
+                let choices = RenderStyle3D::choices();
+                let selected = choices
+                    .iter()
+                    .position(|style| *style == self.values.render_style_3d);
                 (choices.len(), selected)
             }
             LauncherComboId::Ares => {
@@ -1228,6 +1241,7 @@ impl OptionsDialogState {
                     LauncherComboId::Display => DISPLAY_HELP,
                     LauncherComboId::HealthBars => HEALTH_BARS_HELP,
                     LauncherComboId::ColorVision => COLOR_VISION_HELP,
+                    LauncherComboId::RenderStyle3D => RENDER_STYLE_3D_HELP,
                     LauncherComboId::Ares => ARES_HELP,
                     LauncherComboId::Language => LANGUAGE_HELP,
                 })
@@ -1286,6 +1300,12 @@ impl OptionsDialogState {
                 LauncherComboId::ColorVision => {
                     match row.and_then(|row| ColorVisionMode::choices().get(row).copied()) {
                         Some(mode) => self.select_color_vision(mode),
+                        None => self.open_combo = None,
+                    }
+                }
+                LauncherComboId::RenderStyle3D => {
+                    match row.and_then(|row| RenderStyle3D::choices().get(row).copied()) {
+                        Some(style) => self.select_render_style_3d(style),
                         None => self.open_combo = None,
                     }
                 }
@@ -1396,6 +1416,7 @@ fn list_caption(id: LauncherComboId) -> String {
         LauncherComboId::Display => DISPLAY_LABEL,
         LauncherComboId::HealthBars => HEALTH_BARS_LABEL,
         LauncherComboId::ColorVision => COLOR_VISION_LABEL,
+        LauncherComboId::RenderStyle3D => RENDER_STYLE_3D_LABEL,
         LauncherComboId::Ares => ARES_LABEL,
         LauncherComboId::Language => LANGUAGE_LABEL,
     })

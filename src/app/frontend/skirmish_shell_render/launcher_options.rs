@@ -14,7 +14,7 @@ use crate::ui::main_menu_dialogs::options::shell::{
 };
 use crate::ui::main_menu_dialogs::options::{
     ColorVisionMode, HealthBarMode, LauncherCheckboxId, LauncherComboId, OptionsDialogState,
-    SidebarColumns, SidebarSize, Zoom,
+    RenderStyle3D, SidebarColumns, SidebarSize, Zoom,
 };
 use crate::ui::shell::geom::{RectPx, ShellScale};
 use crate::util::time::Instant;
@@ -261,6 +261,7 @@ pub(super) fn build_text(
             LauncherComboId::Display => dialog.shell_display_label(),
             LauncherComboId::HealthBars => dialog.shell_selected_health_bars().label(),
             LauncherComboId::ColorVision => dialog.shell_selected_color_vision().label(),
+            LauncherComboId::RenderStyle3D => dialog.shell_selected_render_style_3d().label(),
             LauncherComboId::Ares => {
                 crate::ui::main_menu_dialogs::options::ares_label(dialog.shell_selected_ares())
             }
@@ -350,6 +351,10 @@ pub(super) fn build_open_list(
         LauncherComboId::ColorVision => ColorVisionMode::choices()
             .into_iter()
             .map(ColorVisionMode::label)
+            .collect(),
+        LauncherComboId::RenderStyle3D => RenderStyle3D::choices()
+            .into_iter()
+            .map(RenderStyle3D::label)
             .collect(),
         LauncherComboId::Language => dialog.shell_language_rows(),
     };

@@ -10,7 +10,7 @@ use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::ui::main_menu_dialogs::options::{
     ColorVisionMode, DisplayTarget, HealthBarMode, LauncherCue, LauncherOptionsEvent,
     LauncherOptionsLabels, LauncherOptionsPacked, LauncherOptionsValues, LauncherParentResult,
-    OptionsDialogState, SidebarColumns, SidebarSize, Zoom, admitted_initial_position,
+    OptionsDialogState, RenderStyle3D, SidebarColumns, SidebarSize, Zoom, admitted_initial_position,
     admitted_volume_position,
 };
 
@@ -62,6 +62,7 @@ pub(crate) fn launcher_values_from_profile(
         health_bars: profile.health_bars,
         ares: profile.ares,
         color_vision: profile.color_vision,
+        render_style_3d: profile.render_style_3d,
         // The slider's position is the stored level less the retail strength,
         // so gamemd's own bands sit at the left end.
         house_color_position: profile
@@ -119,6 +120,8 @@ pub(crate) trait LauncherPreviewOperations: AudioVolumeOperations {
     /// The `[VERA] ColorVisionMode=` list's pick; presentation only, read by
     /// the final frame pass on the very next frame.
     fn store_color_vision(&mut self, mode: ColorVisionMode);
+    /// The `[VERA] RenderStyle3D=` list's pick; presentation only, read every 3D frame.
+    fn store_render_style_3d(&mut self, style: RenderStyle3D);
     /// Move the window to the picked screen, or hand it back to the system.
     fn set_display(&mut self, display: DisplayTarget);
     fn set_full_screen(&mut self, full_screen: bool);
@@ -186,6 +189,9 @@ pub(crate) fn dispatch_launcher_preview_event(
         LauncherOptionsEvent::HealthBarModeSelected(mode) => operations.store_health_bars(mode),
         LauncherOptionsEvent::AresSelected(setting) => operations.store_ares(setting),
         LauncherOptionsEvent::ColorVisionModeSelected(mode) => operations.store_color_vision(mode),
+        LauncherOptionsEvent::RenderStyle3DSelected(style) => {
+            operations.store_render_style_3d(style)
+        }
         LauncherOptionsEvent::DisplaySelected(display) => operations.set_display(display),
         LauncherOptionsEvent::LanguageSelected(tag) => operations.store_language(tag),
         LauncherOptionsEvent::FullScreenChanged(full_screen) => {

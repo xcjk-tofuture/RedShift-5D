@@ -121,6 +121,10 @@ impl crate::app::persistence::options::launcher::LauncherPreviewOperations for A
         // accept writes it out.
         self.persistence.options_profile.color_vision = mode;
     }
+    fn store_render_style_3d(&mut self, style: crate::ui::main_menu_dialogs::options::RenderStyle3D) {
+        self.persistence.options_profile.render_style_3d = style;
+        crate::app::persistence::options::persist_options_profile(self);
+    }
     fn set_display(&mut self, display: crate::ui::main_menu_dialogs::options::DisplayTarget) {
         // Applied at once, like Full Screen: the window moves to the picked
         // screen (or back to the system's choice) before the page is accepted.

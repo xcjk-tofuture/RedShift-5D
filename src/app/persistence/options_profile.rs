@@ -285,6 +285,8 @@ pub(crate) struct RetailOptionsProfile {
     /// value. `Off` keeps the retail image. Client presentation only: the
     /// final frame pass reads it live, and the simulation never sees it.
     pub(crate) color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode,
+    /// `[VERA] RenderStyle3D=`: 3D tactical & FPS rendering style preset.
+    pub(crate) render_style_3d: crate::ui::main_menu_dialogs::options::RenderStyle3D,
     /// `[VERA] TranslateChat=` and `TranslateMatches=`: the language other
     /// players' online chat is translated into (off by default) and whether
     /// a match's chat is too (on by default). Only the online lobby's Options
@@ -415,6 +417,7 @@ impl Default for RetailOptionsProfile {
             health_bars: crate::ui::main_menu_dialogs::options::HealthBarMode::Vanilla,
             ares: crate::util::ares_launch::AresSetting::Auto,
             color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode::Off,
+            render_style_3d: crate::ui::main_menu_dialogs::options::RenderStyle3D::Ra2VplExact,
             chat_translation: Default::default(),
             language: None,
             skipped_update: String::new(),
@@ -440,7 +443,7 @@ pub(crate) struct FormattedProfileSections {
     pub(crate) audio: [(&'static str, String); 7],
     pub(crate) network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
-    pub(crate) vera: [(&'static str, String); 37],
+    pub(crate) vera: [(&'static str, String); 38],
 }
 
 impl RetailOptionsLoad {
@@ -705,6 +708,10 @@ impl RetailOptionsProfile {
                 crate::ui::main_menu_dialogs::options::ColorVisionMode::from_ini_value(
                     vera.read_int("ColorVisionMode", self.color_vision.ini_value()),
                 );
+            self.render_style_3d =
+                crate::ui::main_menu_dialogs::options::RenderStyle3D::from_ini_value(
+                    vera.read_int("RenderStyle3D", self.render_style_3d.ini_value()),
+                );
             // `off`, or a tag this build does not offer, is off.
             if let Some(value) = vera.read_name("TranslateChat", 16) {
                 self.chat_translation.language =
@@ -898,6 +905,7 @@ impl RetailOptionsProfile {
                     format_bool(self.show_string_keys).to_string(),
                 ),
                 ("ColorVisionMode", self.color_vision.ini_value().to_string()),
+                ("RenderStyle3D", self.render_style_3d.ini_value().to_string()),
             ],
         }
     }
@@ -2132,6 +2140,42 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
                     .color_vision,
                 expected,
                 "ColorVisionMode={value} survives the profile writer"
+            );
+        }
+    }
+
+    #[test]
+    fn render_style_3d_reads_and_round_trips() {
+        use crate::ui::main_menu_dialogs::options::RenderStyle3D;
+
+        let startup = RetailStartupOptions::default();
+        assert_eq!(
+            load_snapshot(&startup, b"").retained_profile.render_style_3d,
+            RenderStyle3D::Ra2VplExact
+        );
+        for (value, expected) in [
+            (0, RenderStyle3D::Classic2D),
+            (1, RenderStyle3D::Standard3D),
+            (2, RenderStyle3D::Metallic2D),
+            (5, RenderStyle3D::WarmArc2D),
+            (6, RenderStyle3D::Ra2VplExact),
+            (7, RenderStyle3D::Ra2VplBright),
+            (8, RenderStyle3D::Ra2VplStepped),
+            (9, RenderStyle3D::Ra2VplDeepContrast),
+            (99, RenderStyle3D::Ra2VplExact),
+            (-1, RenderStyle3D::Ra2VplExact),
+        ] {
+            let input = format!("[VERA]\nRenderStyle3D={value}\nUnowned=keep\n");
+            let profile = load_snapshot(&startup, input.as_bytes()).retained_profile;
+            assert_eq!(profile.render_style_3d, expected, "RenderStyle3D={value}");
+            let written = String::from_utf8(profile.transform_settings(input.as_bytes())).unwrap();
+            assert!(written.contains("Unowned=keep"), "{written}");
+            assert_eq!(
+                load_snapshot(&startup, written.as_bytes())
+                    .retained_profile
+                    .render_style_3d,
+                expected,
+                "RenderStyle3D={value} survives the profile writer"
             );
         }
     }
