@@ -110,6 +110,8 @@ mod voxel_parity_tests;
 pub mod vxl_normals;
 pub mod vxl_raster;
 pub mod wave_geometry;
+pub mod world_3d;
+pub mod world_3d_fx;
 pub(crate) mod webgl;
 pub mod xbr;
 

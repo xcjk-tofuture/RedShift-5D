@@ -407,6 +407,10 @@ impl UnitAtlas {
         self.models.get(&key.type_id).map(|model| model.use_buffer)
     }
 
+    pub(crate) fn model(&self, type_id: &str) -> Option<&UnitModel> {
+        self.models.get(type_id)
+    }
+
     /// The pool bytes `key`'s image takes when the original caches it,
     /// drawing it first if no draw has asked for it yet.
     pub(crate) fn pool_bytes(&self, key: &UnitSpriteKey) -> Option<u32> {
@@ -1277,10 +1281,14 @@ impl UnitModel {
         })
     }
 
+    pub(crate) fn body(&self) -> Option<&VoxelPart> {
+        self.body.as_ref()
+    }
+
     /// Invalid mod indices have no gun parts. Native instead performs an
     /// unchecked array access (73B8D9..73B94F); no fallback to gun zero is
     /// claimed as parity. A valid model's hull remains drawable.
-    fn gun_parts(&self, index: i32) -> (Option<&VoxelPart>, Option<&VoxelPart>) {
+    pub(crate) fn gun_parts(&self, index: i32) -> (Option<&VoxelPart>, Option<&VoxelPart>) {
         usize::try_from(index)
             .ok()
             .and_then(|index| self.guns.get(index))

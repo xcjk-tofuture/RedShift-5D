@@ -1770,6 +1770,127 @@ impl BatchRenderer {
         self.batch_texture(device, &texture, source_indices, width, height)
     }
 
+    /// Upload a full mipmapped RGBA sRGB texture with trilinear filtering for 3D GLB meshes
+    /// so oblique concrete bridges and roads never shimmer on camera motion.
+    pub(crate) fn create_mipmapped_linear_texture_on_device(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba_data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> BatchTexture {
+        let w0 = width.max(1);
+        let h0 = height.max(1);
+        let max_dim = w0.max(h0);
+        let mip_levels = (32 - max_dim.leading_zeros()).max(1);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("3D GLB Mipmapped Texture"),
+            size: wgpu::Extent3d {
+                width: w0,
+                height: h0,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut cur_w = w0;
+        let mut cur_h = h0;
+        let mut cur_data: Vec<u8> = if rgba_data.len() >= (w0 * h0 * 4) as usize {
+            rgba_data[..(w0 * h0 * 4) as usize].to_vec()
+        } else {
+            vec![255u8; (w0 * h0 * 4) as usize]
+        };
+
+        for level in 0..mip_levels {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur_data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w * 4),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if level + 1 >= mip_levels {
+                break;
+            }
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next_data = vec![0u8; (next_w * next_h * 4) as usize];
+            for ny in 0..next_h {
+                let sy0 = (ny * 2).min(cur_h - 1);
+                let sy1 = (ny * 2 + 1).min(cur_h - 1);
+                for nx in 0..next_w {
+                    let sx0 = (nx * 2).min(cur_w - 1);
+                    let sx1 = (nx * 2 + 1).min(cur_w - 1);
+                    let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+                    let dst = ((ny * next_w + nx) * 4) as usize;
+                    for ch in 0..4 {
+                        let sum: u32 = coords
+                            .iter()
+                            .map(|&(sx, sy)| u32::from(cur_data[((sy * cur_w + sx) * 4) as usize + ch]))
+                            .sum();
+                        next_data[dst + ch] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            cur_data = next_data;
+        }
+
+        let view = texture.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("3D GLB Trilinear Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("3D GLB Texture BG"),
+            layout: &self.texture_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.default_source_indices),
+                },
+            ],
+        });
+        BatchTexture {
+            bind_group,
+            view,
+            width: w0,
+            height: h0,
+        }
+    }
+
     /// A page shaders read as encoded colour, the palette bytes as they are,
     /// so no pixel pays to decode them and encode them back. Only for pages
     /// their blitters know to be encoded: the tile atlas's terrain draw.
@@ -1846,6 +1967,16 @@ impl BatchRenderer {
         palette: &wgpu::TextureView,
     ) {
         page.bind_group = self.source_bind_group(device, palette, &page.view);
+    }
+
+    pub(crate) fn wrap_render_texture(
+        &self,
+        device: &wgpu::Device,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> BatchTexture {
+        self.batch_texture(device, texture, &self.default_source_indices, width, height)
     }
 
     fn batch_texture(
@@ -1961,6 +2092,50 @@ impl BatchRenderer {
         zoom: f32,
         depth_axis: DepthAxis,
     ) {
+        let uniform = Self::build_camera_uniform(
+            screen_width,
+            screen_height,
+            camera_x,
+            camera_y,
+            zoom,
+            depth_axis,
+        );
+        self.write_camera(queue, uniform);
+    }
+
+    pub(crate) fn update_world_camera_only(
+        &self,
+        queue: &wgpu::Queue,
+        screen_width: f32,
+        screen_height: f32,
+        camera_x: f32,
+        camera_y: f32,
+        zoom: f32,
+        depth_axis: DepthAxis,
+    ) {
+        let uniform = Self::build_camera_uniform(
+            screen_width,
+            screen_height,
+            camera_x,
+            camera_y,
+            zoom,
+            depth_axis,
+        );
+        let mut guard = self.uploaded_camera.write().expect("camera owner lock");
+        if bytemuck::bytes_of(&guard.world) != bytemuck::bytes_of(&uniform) {
+            queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+            guard.world = uniform;
+        }
+    }
+
+    fn build_camera_uniform(
+        screen_width: f32,
+        screen_height: f32,
+        camera_x: f32,
+        camera_y: f32,
+        zoom: f32,
+        depth_axis: DepthAxis,
+    ) -> CameraUniform {
         // Round camera to integer pixels — sub-pixel camera offsets cause
         // visible seams between adjacent terrain tiles.
         let cam = [camera_x.round(), camera_y.round()];
@@ -1974,7 +2149,7 @@ impl BatchRenderer {
                 0.0
             }
         });
-        let uniform: CameraUniform = CameraUniform {
+        CameraUniform {
             screen_size: [screen_width, screen_height],
             camera_pos: cam,
             zoom,
@@ -1984,8 +2159,7 @@ impl BatchRenderer {
 
             native_z_origin_y: 0.0,
             native_z_pan: 0.0,
-        };
-        self.write_camera(queue, uniform);
+        }
     }
 
     /// Preserve the full tactical viewport origin separately from camera

@@ -43,7 +43,7 @@ pub type SmudgeInstance = SpriteInstance;
 /// entities establishes the layer, independently of this value.
 const SMUDGE_DEPTH: f32 = 0.5;
 
-fn can_collapse_footprint(definition: &SmudgeTypeDef) -> bool {
+pub(crate) fn can_collapse_footprint(definition: &SmudgeTypeDef) -> bool {
     definition.width > 0
         && definition.height > 0
         && i64::from(definition.width) * i64::from(definition.height) <= 256
@@ -52,7 +52,7 @@ fn can_collapse_footprint(definition: &SmudgeTypeDef) -> bool {
 /// SmudgeType.Draw_It6B5621..5661: data0 bypasses IDIV, while every other
 /// byte recenters using the current signed Width. Height never enters the
 /// native draw. Keep the original source cell's level and material separate.
-fn decoded_pixel_offset(definition: &SmudgeTypeDef, data: u8) -> Option<[i32; 2]> {
+pub(crate) fn decoded_pixel_offset(definition: &SmudgeTypeDef, data: u8) -> Option<[i32; 2]> {
     let (x, y) = if data == 0 {
         (0, 0)
     } else {
