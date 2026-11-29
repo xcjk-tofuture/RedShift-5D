@@ -1,0 +1,4367 @@
+//! Toggleable 3D tactical renderer:
+//!   1. 3D heightmap terrain mesh (TileAtlas diamonds + ramp slopes + cliff skirts)
+//!   2. True 3D voxel unit meshes (face-culled VXL limbs + HVA transforms + PaletteSet house colors)
+//!   3. 3D depth-tested SHP billboards (buildings, infantry, trees, explosions, overlays, FX)
+
+use crate::assets::hva_file::HvaFile;
+use crate::assets::vxl_file::{VxlFile, VxlLimb, VxlVoxel};
+use crate::map::lighting::CellLightGrid;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::map::terrain::{ELEVATION_TO_WORLD, HEIGHT_STEP, TerrainGrid, TILE_HEIGHT, TILE_WIDTH};
+use crate::map::theater::TileKey;
+use crate::render::batch::{BatchRenderer, BatchTexture};
+use crate::render::palette_textures::PaletteSet;
+use crate::render::tile_atlas::TileAtlas;
+use crate::render::unit_atlas::UnitAtlas;
+use crate::render::vxl_normals;
+use crate::render::vxl_raster;
+use glam::{Mat4, Vec3, Vec4};
+use std::collections::{HashMap, HashSet, VecDeque};
+use wgpu::util::DeviceExt;
+
+const SHADER_SOURCE: &str = include_str!("world_3d.wgsl");
+
+/// Scale from RA2 VXL/screen pixel units to 3D world cell units (`1 / (30 * sqrt(2))`).
+pub const VXL_TO_WORLD_SCALE: f32 = 1.0 / (30.0 * std::f32::consts::SQRT_2);
+
+/// Ramp corner deltas in height-level steps (`[NW, NE, SE, SW]`), matching `map::corner_heights::RAMP`.
+const RAMP_LEVEL_OFFSETS: [[f32; 4]; 19] = [
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, 0.0, 1.0],
+    [1.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 1.0, 1.0, 1.0],
+    [1.0, 0.0, 1.0, 1.0],
+    [1.0, 1.0, 0.0, 1.0],
+    [1.0, 1.0, 1.0, 0.0],
+    [0.0, 1.0, 2.0, 1.0],
+    [1.0, 0.0, 1.0, 2.0],
+    [2.0, 1.0, 0.0, 1.0],
+    [1.0, 2.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0, 0.0],
+];
+
+/// Converts RA2 VXL space `(vx = +rx, vy = -ry, vz = +up)` to 3D world cell space `(X = rx, Y = +up, Z = ry)`.
+pub fn vxl_to_world_basis() -> Mat4 {
+    Mat4::from_cols(
+        Vec4::new(VXL_TO_WORLD_SCALE, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, -VXL_TO_WORLD_SCALE, 0.0),
+        Vec4::new(0.0, VXL_TO_WORLD_SCALE, 0.0, 0.0),
+        Vec4::W,
+    )
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Camera3DUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub camera_right: [f32; 4],
+    pub camera_up: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub params: [f32; 4],
+    pub fog_info: [f32; 4], // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = unused
+    pub sky_params: [f32; 4], // x = time_secs
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TerrainVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub tint: [f32; 3],
+    pub fallback_uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct VoxelVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color_index: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct VoxelInstanceGpu {
+    pub model: [[f32; 4]; 4],
+    pub tint_alpha: [f32; 4],
+    pub remap_and_pal: [u32; 2],
+    pub slice_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MeshInstanceGpu {
+    pub model: [[f32; 4]; 4],
+    pub tint_alpha: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BillboardInstanceGpu {
+    pub anchor_world: [f32; 3],
+    pub size_world: [f32; 2],
+    pub uv_origin: [f32; 2],
+    pub uv_size: [f32; 2],
+    pub tint_alpha: [f32; 4],
+    pub source_palette: u32,
+    pub tilt_up_blend: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoxelMeshKey {
+    pub type_id_hash: u64,
+    pub part_tag: u8, // 0 = body, 1 = turret, 2 = barrel
+    pub turret_index: i32,
+    pub limb_idx: usize,
+}
+
+impl VoxelMeshKey {
+    pub fn new(type_id: &str, part_tag: u8, turret_index: i32, limb_idx: usize) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for b in type_id.bytes() {
+            b.to_ascii_uppercase().hash(&mut hasher);
+        }
+        Self {
+            type_id_hash: hasher.finish(),
+            part_tag,
+            turret_index,
+            limb_idx,
+        }
+    }
+}
+
+struct GpuVoxelMesh {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    twin_rail_tips: Option<[Vec3; 2]>,
+    local_bounds: ([f32; 3], [f32; 3]),
+}
+
+struct GpuMeshPrimitive {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    texture: BatchTexture,
+}
+
+struct GpuTexturedMesh {
+    primitives: Vec<GpuMeshPrimitive>,
+    max_local_y: f32,
+    local_bounds: ([f32; 3], [f32; 3]),
+}
+
+struct GlbNode {
+    mesh: Option<usize>,
+    children: Vec<usize>,
+    base_trans: Vec3,
+    base_rot: glam::Quat,
+    base_scale: Vec3,
+}
+
+struct GlbAnimChannel {
+    node_idx: usize,
+    is_rot: bool,
+    times: Vec<f32>,
+    values_v3: Vec<Vec3>,
+    values_q: Vec<glam::Quat>,
+}
+
+struct GlbAnimation {
+    duration: f32,
+    channels: Vec<GlbAnimChannel>,
+}
+
+struct GpuViewmodelPrimitive {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    texture: BatchTexture,
+    is_team_color: bool,
+    is_blend: bool,
+    alpha: f32,
+}
+
+struct GlbHierarchyMesh {
+    nodes: Vec<GlbNode>,
+    roots: Vec<usize>,
+    meshes: Vec<Vec<GpuViewmodelPrimitive>>,
+    animations: HashMap<String, GlbAnimation>,
+    muzzle_nodes: Vec<(String, usize)>,
+    payload_nodes: Vec<usize>,
+}
+
+pub struct ViewmodelRenderInput<'a> {
+    pub type_key: &'a str,
+    pub team_rgb: [f32; 3],
+    pub light_tint: [f32; 3],
+    pub moving: bool,
+    pub sprinting: bool,
+    pub firing_age_secs: f32,
+    pub shot_parity: bool,
+    pub ads_t: f32,
+    pub time_secs: f32,
+    pub rotor_speed: f32,
+    pub sway_offset: [f32; 2],
+    pub sun_dir_view: Vec3,
+}
+
+pub struct BillboardBatch<'a> {
+    pub texture: &'a BatchTexture,
+    pub start: u32,
+    pub count: u32,
+}
+
+struct TerrainMeshCache {
+    cell_count: usize,
+    frame_built: u64,
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+}
+
+struct CustomLimbInfo {
+    bounds: [f32; 6],
+    scale: f32,
+    transform: [f32; 12],
+}
+
+pub struct CustomVxlData {
+    limbs: Vec<CustomLimbInfo>,
+    hva: Option<crate::assets::hva_file::HvaFile>,
+    max_height_world: f32,
+    has_native_remap: bool,
+}
+
+pub struct CustomSplitPart {
+    part_slot: u8,
+    data: CustomVxlData,
+    pivot_vxl: Vec3,
+}
+
+pub struct CustomSplitBuilding {
+    body: CustomVxlData,
+    parts: Vec<CustomSplitPart>,
+    max_height_world: f32,
+    has_native_remap: bool,
+}
+
+pub struct World3DRenderer {
+    cam_bgl: wgpu::BindGroupLayout,
+    cam_buffer: wgpu::Buffer,
+    cam_bind_group: wgpu::BindGroup,
+    vm_cam_buffer: wgpu::Buffer,
+    vm_cam_bind_group: wgpu::BindGroup,
+    fog_texture: wgpu::Texture,
+    fog_view: wgpu::TextureView,
+    fog_sampler: wgpu::Sampler,
+    fog_tex_dims: (u32, u32),
+    fog_bytes: Vec<u8>,
+    terrain_pipeline: wgpu::RenderPipeline,
+    skybox_pipeline: wgpu::RenderPipeline,
+    voxel_pipeline: wgpu::RenderPipeline,
+    billboard_pipeline: wgpu::RenderPipeline,
+    mesh_pipeline: wgpu::RenderPipeline,
+    mesh_blend_pipeline: wgpu::RenderPipeline,
+    fx_solid_pipeline: wgpu::RenderPipeline,
+    fx_additive_pipeline: wgpu::RenderPipeline,
+    hud_solid_pipeline: wgpu::RenderPipeline,
+    hud_additive_pipeline: wgpu::RenderPipeline,
+    terrain_cache: Option<TerrainMeshCache>,
+    voxel_meshes: HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
+    custom_vxls: HashMap<String, Option<CustomVxlData>>,
+    custom_splits: HashMap<String, Option<CustomSplitBuilding>>,
+    custom_glbs: HashMap<String, Option<GpuTexturedMesh>>,
+    viewmodels: HashMap<String, Option<GlbHierarchyMesh>>,
+    vm_active_key: Option<String>,
+    vm_muzzle_view: Option<Vec3>,
+    vm_muzzle_view_alt: Option<Vec3>,
+    vm_sun_dir_view: Vec3,
+    vm_rotor_phase: f32,
+    vm_last_rotor_secs: Option<f32>,
+    vm_opaque_draws: Vec<(usize, usize, MeshInstanceGpu)>,
+    vm_blend_draws: Vec<(usize, usize, MeshInstanceGpu)>,
+    vm_fx_add_verts: Vec<crate::render::world_3d_fx::FxVertex3D>,
+    infantry_pose_sequences: Option<HashMap<(String, String), (String, u32)>>,
+    voxel_instance_buf: Option<(wgpu::Buffer, usize)>,
+    billboard_instance_buf: Option<(wgpu::Buffer, usize)>,
+    mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
+    vm_mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
+    fx_solid_vbuf: Option<(wgpu::Buffer, usize)>,
+    fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
+    vm_fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
+    hud_solid_vbuf: Option<(wgpu::Buffer, usize)>,
+    hud_add_vbuf: Option<(wgpu::Buffer, usize)>,
+    pub vfx: crate::render::world_3d_fx::Vfx3dState,
+    frame_counter: u64,
+}
+
+impl World3DRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        batch: &BatchRenderer,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world_3d.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
+        });
+
+        let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world_3d_cam_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let cam_uniform = Camera3DUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_right: [1.0, 0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0, 0.0],
+            sun_dir: [0.45, 0.80, -0.38, 0.0],
+            params: [0.76, 0.30, 0.65, 0.42],
+            fog_info: [1.0, 1.0, 0.0, 0.0],
+            sky_params: [0.0; 4],
+        };
+        let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_cam_buf"),
+            contents: bytemuck::bytes_of(&cam_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let vm_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_vm_cam_buf"),
+            contents: bytemuck::bytes_of(&cam_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let fog_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world_3d_fog_map"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let fog_view = fog_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let fog_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world_3d_fog_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world_3d_cam_bg"),
+            layout: &cam_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cam_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&fog_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                },
+            ],
+        });
+        let vm_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world_3d_vm_cam_bg"),
+            layout: &cam_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: vm_cam_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&fog_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                },
+            ],
+        });
+
+        let depth_stencil = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
+        let color_target = Some(wgpu::ColorTargetState {
+            format: surface_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+
+        // 1. Terrain pipeline
+        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_terrain_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
+            immediate_size: 0,
+        });
+        let terrain_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+            3 => Float32x3,
+            4 => Float32x2,
+        ];
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_terrain_pipeline"),
+            layout: Some(&terrain_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_terrain"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &terrain_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_terrain"),
+                targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 2. Voxel unit pipeline
+        let voxel_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_voxel_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(&batch.voxel_palette_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let voxel_vert_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Uint32,
+        ];
+        let voxel_inst_attrs = wgpu::vertex_attr_array![
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Float32x4,
+            6 => Float32x4,
+            7 => Float32x4,
+            8 => Uint32x2,
+            9 => Float32x4,
+        ];
+        let voxel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_voxel_pipeline"),
+            layout: Some(&voxel_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_voxel"),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<VoxelVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &voxel_vert_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<VoxelInstanceGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &voxel_inst_attrs,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_voxel"),
+                targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 3. SHP Billboard pipeline
+        let billboard_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_billboard_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
+            immediate_size: 0,
+        });
+        let billboard_inst_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x2,
+            2 => Float32x2,
+            3 => Float32x2,
+            4 => Float32x4,
+            5 => Uint32,
+            6 => Float32,
+        ];
+        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_billboard_pipeline"),
+            layout: Some(&billboard_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_billboard"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BillboardInstanceGpu>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &billboard_inst_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_billboard"),
+                targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 4. 3D Textured GLB Mesh pipeline
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_mesh_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
+            immediate_size: 0,
+        });
+        let mesh_vert_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+        ];
+        let mesh_inst_attrs = wgpu::vertex_attr_array![
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Float32x4,
+            6 => Float32x4,
+            7 => Float32x4,
+        ];
+        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_mesh_pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &mesh_vert_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &mesh_inst_attrs,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mesh_blend_depth = depth_stencil.clone().map(|mut ds| {
+            ds.depth_write_enabled = Some(false);
+            ds
+        });
+        let mesh_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_mesh_blend_pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &mesh_vert_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &mesh_inst_attrs,
+                    }),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mesh"),
+                targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: mesh_blend_depth,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_fx_layout"),
+            bind_group_layouts: &[Some(&cam_bgl)],
+            immediate_size: 0,
+        });
+        let fx_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x4,
+            3 => Float32x2,
+        ];
+        let fx_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_fx_solid_pipeline"),
+            layout: Some(&fx_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fx"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
+                        as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &fx_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fx_solid"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let fx_add_depth = depth_stencil.clone().map(|mut ds| {
+            ds.depth_write_enabled = Some(false);
+            ds
+        });
+        let fx_additive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_fx_additive_pipeline"),
+            layout: Some(&fx_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fx"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
+                        as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &fx_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fx_additive"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Max,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: fx_add_depth,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let hud_depth = depth_stencil.clone().map(|mut ds| {
+            ds.depth_write_enabled = Some(false);
+            ds.depth_compare = Some(wgpu::CompareFunction::Always);
+            ds
+        });
+        let hud_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_hud_solid_pipeline"),
+            layout: Some(&fx_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fx"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
+                        as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &fx_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fx_solid"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: hud_depth.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let hud_additive_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_hud_additive_pipeline"),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>(
+                        ) as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &fx_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_additive"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::SrcAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Max,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: hud_depth,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_skybox_layout"),
+            bind_group_layouts: &[Some(&cam_bgl)],
+            immediate_size: 0,
+        });
+        let sky_depth = depth_stencil.map(|mut ds| {
+            ds.depth_write_enabled = Some(false);
+            ds.depth_compare = Some(wgpu::CompareFunction::Always);
+            ds
+        });
+        let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_skybox_pipeline"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_skybox"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_skybox"),
+                targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: sky_depth,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            cam_bgl,
+            cam_buffer,
+            cam_bind_group,
+            vm_cam_buffer,
+            vm_cam_bind_group,
+            fog_texture,
+            fog_view,
+            fog_sampler,
+            fog_tex_dims: (1, 1),
+            fog_bytes: Vec::new(),
+            terrain_pipeline,
+            skybox_pipeline,
+            voxel_pipeline,
+            billboard_pipeline,
+            mesh_pipeline,
+            mesh_blend_pipeline,
+            fx_solid_pipeline,
+            fx_additive_pipeline,
+            hud_solid_pipeline,
+            hud_additive_pipeline,
+            terrain_cache: None,
+            voxel_meshes: HashMap::new(),
+            custom_vxls: HashMap::new(),
+            custom_splits: HashMap::new(),
+            custom_glbs: HashMap::new(),
+            viewmodels: HashMap::new(),
+            vm_active_key: None,
+            vm_muzzle_view: None,
+            vm_muzzle_view_alt: None,
+            vm_sun_dir_view: Vec3::new(0.35, 0.85, 0.38),
+            vm_rotor_phase: 0.0,
+            vm_last_rotor_secs: None,
+            vm_opaque_draws: Vec::new(),
+            vm_blend_draws: Vec::new(),
+            vm_fx_add_verts: Vec::new(),
+            infantry_pose_sequences: None,
+            voxel_instance_buf: None,
+            billboard_instance_buf: None,
+            mesh_instance_buf: None,
+            vm_mesh_instance_buf: None,
+            fx_solid_vbuf: None,
+            fx_add_vbuf: None,
+            vm_fx_add_vbuf: None,
+            hud_solid_vbuf: None,
+            hud_add_vbuf: None,
+            vfx: crate::render::world_3d_fx::Vfx3dState::default(),
+            frame_counter: 0,
+        }
+    }
+
+    pub fn invalidate_map_cache(&mut self) {
+        self.terrain_cache = None;
+    }
+
+    pub fn resolve_infantry_pose_key(
+        &mut self,
+        upper_type_id: &str,
+        state: &str,
+        anim_frame: u32,
+    ) -> Option<String> {
+        if self.infantry_pose_sequences.is_none() {
+            let mut map = HashMap::new();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+            let rel = std::path::PathBuf::from("assets_3d/INFANTRY_POSES/manifest.txt");
+            let manifest_path = if rel.is_file() {
+                Some(rel)
+            } else {
+                exe_dir
+                    .map(|d| d.join("assets_3d/INFANTRY_POSES/manifest.txt"))
+                    .filter(|p| p.is_file())
+            };
+            if let Some(path) = manifest_path
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                for line in text.lines() {
+                    let mut parts = line.split('|');
+                    if let (Some(u), Some(cat), Some(cnt_str), Some(prefix)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next())
+                        && let Ok(cnt) = cnt_str.trim().parse::<u32>()
+                        && cnt > 0
+                    {
+                        map.insert(
+                            (u.trim().to_ascii_uppercase(), cat.trim().to_ascii_uppercase()),
+                            (prefix.trim().to_string(), cnt),
+                        );
+                    }
+                }
+                log::info!(
+                    "Loaded {} infantry keypose sequences from {}",
+                    map.len(),
+                    path.display()
+                );
+            }
+            self.infantry_pose_sequences = Some(map);
+        }
+        let seqs = self.infantry_pose_sequences.as_ref()?;
+        let unit = upper_type_id.to_ascii_uppercase();
+        let st = state.to_ascii_uppercase();
+        let (prefix, count) = seqs
+            .get(&(unit.clone(), st.clone()))
+            .or_else(|| {
+                if st != "IDLE" {
+                    seqs.get(&(unit, "IDLE".to_string()))
+                } else {
+                    None
+                }
+            })?;
+        let idx = anim_frame % (*count).max(1);
+        Some(format!("{prefix}/{idx:03}").to_ascii_uppercase())
+    }
+
+    /// Update the bilinear-filtered 2D shroud/fog-of-war texture sampled by 3D shaders.
+    pub fn ensure_fog_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fog: Option<&crate::sim::vision::FogState>,
+        viewer: Option<crate::sim::intern::InternedId>,
+        width: u16,
+        height: u16,
+        fog_enabled: bool,
+        fog_of_war: bool,
+    ) -> [f32; 4] {
+        if !fog_enabled || width == 0 || height == 0 {
+            return [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
+        }
+        let (Some(fog), Some(viewer_id)) = (fog, viewer) else {
+            return [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
+        };
+        let w = u32::from(width);
+        let h = u32::from(height);
+        if self.fog_tex_dims != (w, h) {
+            self.fog_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("world_3d_fog_map"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.fog_view = self
+                .fog_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world_3d_cam_bg"),
+                layout: &self.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.cam_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
+                    },
+                ],
+            });
+            self.fog_tex_dims = (w, h);
+        }
+        let need = (w * h) as usize;
+        self.fog_bytes.resize(need, 0);
+        for ry in 0..height {
+            let row_off = usize::from(ry) * usize::from(width);
+            for rx in 0..width {
+                let gap_dark = fog.is_cell_gap_covered(viewer_id, rx, ry);
+                let visible = !gap_dark && fog.is_cell_visible(viewer_id, rx, ry);
+                let revealed = !gap_dark && fog.is_cell_revealed(viewer_id, rx, ry);
+                let val = if visible || (!fog_of_war && revealed) {
+                    255_u8
+                } else if revealed {
+                    128_u8
+                } else {
+                    0_u8
+                };
+                self.fog_bytes[row_off + usize::from(rx)] = val;
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.fog_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.fog_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        [w as f32, h as f32, 1.0, 0.0]
+    }
+
+    /// Look up (and lazily load from `assets_3d/<TYPE_ID>.glb`) a pre-baked textured 3D GLB mesh,
+    /// returning its local top Y height when present.
+    pub fn custom_glb_max_y(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        type_id: &str,
+    ) -> Option<f32> {
+        let key = type_id.to_ascii_uppercase();
+        if !self.custom_glbs.contains_key(&key) {
+            let loaded = load_custom_glb_from_disk(device, queue, batch, &key);
+            self.custom_glbs.insert(key.clone(), loaded);
+        }
+        self.custom_glbs
+            .get(&key)
+            .and_then(|v| v.as_ref().map(|m| m.max_local_y))
+    }
+
+    /// Look up (and lazily build GPU meshes + frame-0 limb transforms for) an optional community 3D
+    /// `.vxl` (+ `.hva`) override under `assets_3d/<TYPE_ID>.vxl`.
+    /// Load and cache a custom `<TYPE_ID>.vxl` (+ optional `.hva`) from `assets_3d/`,
+    /// returning per-limb local transforms evaluated at `anim_frame`, total height
+    /// in world units, and HVA frame count.
+    pub fn custom_vxl_limbs_at_frame(
+        &mut self,
+        device: &wgpu::Device,
+        type_id: &str,
+        anim_frame: u32,
+    ) -> Option<(Vec<Mat4>, f32, u32)> {
+        let key = type_id.to_ascii_uppercase();
+        if !self.custom_vxls.contains_key(&key) {
+            let loaded = load_custom_vxl_from_disk(&key).map(|(vxl, hva)| {
+                let mut infos = Vec::with_capacity(vxl.limbs.len());
+                let mut max_z_vxl = 16.0_f32;
+                let mut has_native_remap = false;
+                for (limb_idx, limb) in vxl.limbs.iter().enumerate() {
+                    if !has_native_remap
+                        && limb.voxels.iter().any(|v| (16..32).contains(&v.color_index))
+                    {
+                        has_native_remap = true;
+                    }
+                    let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
+                    self.ensure_voxel_limb_mesh(device, mesh_key, limb);
+                    // Estimate maximum VXL Z (world Y) across limb transforms & bounds
+                    let base_z = limb.bounds[5] + limb.transform[11] * limb.scale;
+                    max_z_vxl = max_z_vxl.max(base_z);
+                    infos.push(CustomLimbInfo {
+                        bounds: limb.bounds,
+                        scale: limb.scale,
+                        transform: limb.transform,
+                    });
+                }
+                CustomVxlData {
+                    limbs: infos,
+                    hva,
+                    max_height_world: (max_z_vxl * VXL_TO_WORLD_SCALE).max(0.5),
+                    has_native_remap,
+                }
+            });
+            self.custom_vxls.insert(key.clone(), loaded);
+        }
+        let data = self.custom_vxls.get(&key).and_then(|v| v.as_ref())?;
+        let frame_count = data.hva.as_ref().map_or(1, |h| h.frame_count.max(1));
+        let wrapped = anim_frame % frame_count;
+        let root_scale = data.limbs.first().map_or(1.0, |l| l.scale);
+        let mats = data
+            .limbs
+            .iter()
+            .enumerate()
+            .map(|(limb_idx, info)| {
+                let section_translate = Mat4::from_translation(Vec3::new(
+                    info.bounds[0],
+                    info.bounds[1],
+                    info.bounds[2],
+                ));
+                let bone_mat = match data.hva.as_ref().and_then(|h| h.get_transform(wrapped, limb_idx as u32)) {
+                    Some(raw) => vxl_raster::hva_to_mat4(raw, root_scale),
+                    None => vxl_raster::hva_to_mat4(&info.transform, info.scale),
+                };
+                bone_mat * section_translate
+            })
+            .collect();
+        Some((mats, data.max_height_world, frame_count))
+    }
+
+    /// Load and cache split-part animated custom building parts from `assets_3d_parts/<TYPE_ID>/`
+    /// (`BODY.vxl` + `PART_01.vxl`..`PART_03.vxl`), returning `(part_slot, limb_idx, local_mat, pivot_vxl)`
+    /// along with total height in world units.
+    pub fn custom_split_building_parts(
+        &mut self,
+        device: &wgpu::Device,
+        type_id: &str,
+        anim_frame: u32,
+    ) -> Option<(Vec<(u8, usize, Mat4, Vec3)>, f32)> {
+        let key = type_id.to_ascii_uppercase();
+        if !self.custom_splits.contains_key(&key) {
+            let loaded = load_custom_split_from_disk(&key).map(|(body_vh, part_vhs)| {
+                let mut register_vxl_data = |vxl: crate::assets::vxl_file::VxlFile,
+                                             hva: Option<crate::assets::hva_file::HvaFile>,
+                                             part_slot: u8|
+                 -> (CustomVxlData, Vec3) {
+                    let mut infos = Vec::with_capacity(vxl.limbs.len());
+                    let mut max_z_vxl = 16.0_f32;
+                    let mut has_native_remap = false;
+                    let mut bmin = Vec3::splat(f32::INFINITY);
+                    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                    for (limb_idx, limb) in vxl.limbs.iter().enumerate() {
+                        if !has_native_remap
+                            && limb.voxels.iter().any(|v| (16..32).contains(&v.color_index))
+                        {
+                            has_native_remap = true;
+                        }
+                        let mesh_key = VoxelMeshKey::new(&key, 10 + part_slot, 0, limb_idx);
+                        self.ensure_voxel_limb_mesh(device, mesh_key, limb);
+                        let (tx, ty, tz) = match hva.as_ref().and_then(|h| h.get_transform(0, limb_idx as u32)) {
+                            Some(raw) => (raw[3] * limb.scale, raw[7] * limb.scale, raw[11] * limb.scale),
+                            None => (
+                                limb.transform[3] * limb.scale,
+                                limb.transform[7] * limb.scale,
+                                limb.transform[11] * limb.scale,
+                            ),
+                        };
+                        let dx = limb.bounds[3] - limb.bounds[0];
+                        let dy = limb.bounds[4] - limb.bounds[1];
+                        let dz = limb.bounds[5] - limb.bounds[2];
+                        let px0 = limb.bounds[0] + tx;
+                        let py0 = limb.bounds[1] + ty;
+                        let pz0 = limb.bounds[2] + tz;
+                        bmin = bmin.min(Vec3::new(px0, py0, pz0));
+                        bmax = bmax.max(Vec3::new(px0 + dx, py0 + dy, pz0 + dz));
+                        max_z_vxl = max_z_vxl.max(pz0 + dz);
+                        infos.push(CustomLimbInfo {
+                            bounds: limb.bounds,
+                            scale: limb.scale,
+                            transform: limb.transform,
+                        });
+                    }
+                    let pivot_vxl = if bmin.x.is_finite() {
+                        Vec3::new((bmin.x + bmax.x) * 0.5, (bmin.y + bmax.y) * 0.5, bmin.z)
+                    } else {
+                        Vec3::ZERO
+                    };
+                    (
+                        CustomVxlData {
+                            limbs: infos,
+                            hva,
+                            max_height_world: (max_z_vxl * VXL_TO_WORLD_SCALE).max(0.5),
+                            has_native_remap,
+                        },
+                        pivot_vxl,
+                    )
+                };
+
+                let (body, _) = register_vxl_data(body_vh.0, body_vh.1, 0);
+                let mut max_h = body.max_height_world;
+                let mut remap = body.has_native_remap;
+                let mut parts = Vec::with_capacity(part_vhs.len());
+                for (slot, vxl, hva) in part_vhs {
+                    let (pdata, pivot) = register_vxl_data(vxl, hva, slot);
+                    max_h = max_h.max(pdata.max_height_world);
+                    remap |= pdata.has_native_remap;
+                    parts.push(CustomSplitPart {
+                        part_slot: slot,
+                        data: pdata,
+                        pivot_vxl: pivot,
+                    });
+                }
+                CustomSplitBuilding {
+                    body,
+                    parts,
+                    max_height_world: max_h,
+                    has_native_remap: remap,
+                }
+            });
+            self.custom_splits.insert(key.clone(), loaded);
+        }
+
+        let split = self.custom_splits.get(&key).and_then(|v| v.as_ref())?;
+        let mut out = Vec::new();
+        let eval_data = |data: &CustomVxlData, slot: u8, pivot: Vec3, out: &mut Vec<(u8, usize, Mat4, Vec3)>| {
+            let fc = data.hva.as_ref().map_or(1, |h| h.frame_count.max(1));
+            let wrapped = anim_frame % fc;
+            let root_scale = data.limbs.first().map_or(1.0, |l| l.scale);
+            for (limb_idx, info) in data.limbs.iter().enumerate() {
+                let section_translate = Mat4::from_translation(Vec3::new(
+                    info.bounds[0],
+                    info.bounds[1],
+                    info.bounds[2],
+                ));
+                let bone_mat = match data.hva.as_ref().and_then(|h| h.get_transform(wrapped, limb_idx as u32)) {
+                    Some(raw) => vxl_raster::hva_to_mat4(raw, root_scale),
+                    None => vxl_raster::hva_to_mat4(&info.transform, info.scale),
+                };
+                out.push((slot, limb_idx, bone_mat * section_translate, pivot));
+            }
+        };
+        eval_data(&split.body, 0, Vec3::ZERO, &mut out);
+        for p in &split.parts {
+            eval_data(&p.data, p.part_slot, p.pivot_vxl, &mut out);
+        }
+        Some((out, split.max_height_world))
+    }
+
+    /// True if the cached custom VXL contains native palette remap indices (`16..32`).
+    pub fn custom_vxl_has_native_remap(&self, type_id: &str) -> bool {
+        let key = type_id.to_ascii_uppercase();
+        self.custom_splits
+            .get(&key)
+            .and_then(|v| v.as_ref())
+            .is_some_and(|d| d.has_native_remap)
+            || self
+                .custom_vxls
+                .get(&key)
+                .and_then(|v| v.as_ref())
+                .is_some_and(|d| d.has_native_remap)
+    }
+
+    /// Ensure static face-culled GPU buffers exist for a given limb.
+    pub fn ensure_voxel_limb_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        key: VoxelMeshKey,
+        limb: &VxlLimb,
+    ) -> bool {
+        if let Some(entry) = self.voxel_meshes.get(&key) {
+            return entry.is_some();
+        }
+        let mesh = build_voxel_limb_mesh(device, limb);
+        let ok = mesh.is_some();
+        self.voxel_meshes.insert(key, mesh);
+        ok
+    }
+
+    /// Query cached GLB mesh local-space bounding box `(min_xyz, max_xyz)`.
+    pub fn custom_glb_local_bounds(&self, type_id: &str) -> Option<([f32; 3], [f32; 3])> {
+        let key = type_id.to_ascii_uppercase();
+        self.custom_glbs
+            .get(&key)
+            .and_then(|v| v.as_ref().map(|m| m.local_bounds))
+    }
+
+    /// Query cached VXL limb occupied-voxel local bounds `(min_xyz, max_xyz)`.
+    pub fn voxel_limb_local_bounds(&self, key: &VoxelMeshKey) -> Option<([f32; 3], [f32; 3])> {
+        self.voxel_meshes
+            .get(key)
+            .and_then(|entry| entry.as_ref().map(|m| m.local_bounds))
+    }
+
+    pub fn voxel_limb_twin_rail_tips(&self, key: &VoxelMeshKey) -> Option<[Vec3; 2]> {
+        self.voxel_meshes
+            .get(key)
+            .and_then(|entry| entry.as_ref().and_then(|m| m.twin_rail_tips))
+    }
+
+    /// Build or periodically refresh the cached 3D heightmap terrain mesh.
+    pub fn ensure_terrain_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        grid: &TerrainGrid,
+        live_terrain: Option<&ResolvedTerrainGrid>,
+        lighting: Option<&CellLightGrid>,
+        tile_atlas: &TileAtlas,
+    ) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let refresh = match &self.terrain_cache {
+            Some(c) => {
+                c.cell_count != grid.cells.len() || (self.frame_counter - c.frame_built) >= 30
+            }
+            None => true,
+        };
+        if !refresh {
+            return;
+        }
+        if let Some((vbuf, ibuf, index_count)) =
+            build_terrain_mesh_buffers(device, grid, live_terrain, lighting, tile_atlas)
+        {
+            self.terrain_cache = Some(TerrainMeshCache {
+                cell_count: grid.cells.len(),
+                frame_built: self.frame_counter,
+                vbuf,
+                ibuf,
+                index_count,
+            });
+        }
+    }
+
+    /// Execute the full 3D tactical render pass (terrain -> 3D voxels -> SHP billboards).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        viewport_rect: [u32; 4],
+        camera: &Camera3DUniform,
+        tile_atlas: Option<&TileAtlas>,
+        palette_set: Option<&PaletteSet>,
+        unit_atlas: Option<&UnitAtlas>,
+        voxel_draws: &[(VoxelMeshKey, VoxelInstanceGpu)],
+        mesh_draws: &[(String, MeshInstanceGpu)],
+        billboard_instances: &[BillboardInstanceGpu],
+        billboard_batches: &[BillboardBatch<'_>],
+        fx_solid_verts: &[crate::render::world_3d_fx::FxVertex3D],
+        fx_add_verts: &[crate::render::world_3d_fx::FxVertex3D],
+        hud_solid_verts: &[crate::render::world_3d_fx::FxVertex3D],
+        hud_add_verts: &[crate::render::world_3d_fx::FxVertex3D],
+    ) {
+        let [vx, vy, vw, vh] = viewport_rect;
+        if vw == 0 || vh == 0 {
+            return;
+        }
+        queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(camera));
+
+        // Sort/group voxel instances by mesh key for compact instanced draws while preserving mesh lookup
+        let mut sorted_voxels: Vec<(VoxelMeshKey, VoxelInstanceGpu)> = voxel_draws.to_vec();
+        sorted_voxels.sort_by_key(|(k, _)| (k.type_id_hash, k.part_tag, k.turret_index, k.limb_idx));
+        let mut voxel_raw: Vec<VoxelInstanceGpu> = Vec::with_capacity(sorted_voxels.len());
+        let mut voxel_runs: Vec<(VoxelMeshKey, u32, u32)> = Vec::new();
+        for (key, inst) in sorted_voxels {
+            if self.voxel_meshes.get(&key).and_then(|m| m.as_ref()).is_none() {
+                continue;
+            }
+            let idx = voxel_raw.len() as u32;
+            voxel_raw.push(inst);
+            if let Some(last) = voxel_runs.last_mut().filter(|r| r.0 == key) {
+                last.2 += 1;
+            } else {
+                voxel_runs.push((key, idx, 1));
+            }
+        }
+
+        // Group textured GLB mesh instances by type_id key
+        let mut sorted_meshes: Vec<(&str, MeshInstanceGpu)> = mesh_draws
+            .iter()
+            .map(|(k, inst)| (k.as_str(), *inst))
+            .collect();
+        sorted_meshes.sort_by(|a, b| a.0.cmp(b.0));
+        let mut mesh_raw: Vec<MeshInstanceGpu> = Vec::with_capacity(sorted_meshes.len());
+        let mut mesh_runs: Vec<(&str, u32, u32)> = Vec::new();
+        for (key, inst) in sorted_meshes {
+            if self.custom_glbs.get(key).and_then(|m| m.as_ref()).is_none() {
+                continue;
+            }
+            let idx = mesh_raw.len() as u32;
+            mesh_raw.push(inst);
+            if let Some(last) = mesh_runs.last_mut().filter(|r| r.0 == key) {
+                last.2 += 1;
+            } else {
+                mesh_runs.push((key, idx, 1));
+            }
+        }
+        let _ = unit_atlas;
+
+        if !voxel_raw.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.voxel_instance_buf,
+                "world_3d_voxel_instances",
+                &voxel_raw,
+            );
+        }
+        if !mesh_raw.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.mesh_instance_buf,
+                "world_3d_mesh_instances",
+                &mesh_raw,
+            );
+        }
+        if !billboard_instances.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.billboard_instance_buf,
+                "world_3d_billboard_instances",
+                billboard_instances,
+            );
+        }
+        if !fx_solid_verts.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.fx_solid_vbuf,
+                "world_3d_fx_solid_vbuf",
+                fx_solid_verts,
+            );
+        }
+        if !fx_add_verts.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.fx_add_vbuf,
+                "world_3d_fx_add_vbuf",
+                fx_add_verts,
+            );
+        }
+        if !hud_solid_verts.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.hud_solid_vbuf,
+                "world_3d_hud_solid_vbuf",
+                hud_solid_verts,
+            );
+        }
+        if !hud_add_verts.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.hud_add_vbuf,
+                "world_3d_hud_add_vbuf",
+                hud_add_verts,
+            );
+        }
+        if !self.vm_fx_add_verts.is_empty() {
+            let vm_fx = std::mem::take(&mut self.vm_fx_add_verts);
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.vm_fx_add_vbuf,
+                "world_3d_vm_fx_add_vbuf",
+                &vm_fx,
+            );
+            self.vm_fx_add_verts = vm_fx;
+        }
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("world_3d_tactical_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.015,
+                        g: 0.022,
+                        b: 0.038,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(vx, vy, vw, vh);
+
+        // 0. Atmospheric 3D Skybox (background dome, sun corona & clouds)
+        pass.set_pipeline(&self.skybox_pipeline);
+        pass.set_bind_group(0, &self.cam_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+
+        // 1. 3D Terrain
+        if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
+            if cache.index_count > 0 {
+                pass.set_pipeline(&self.terrain_pipeline);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
+                pass.set_vertex_buffer(0, cache.vbuf.slice(..));
+                pass.set_index_buffer(cache.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..cache.index_count, 0, 0..1);
+            }
+        }
+
+        // 2. 3D Voxels
+        if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
+            if !voxel_runs.is_empty() {
+                pass.set_pipeline(&self.voxel_pipeline);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_bind_group(1, &pal.bind_group, &[]);
+                for (key, start, count) in voxel_runs {
+                    if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
+                        pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                        pass.set_vertex_buffer(1, inst_buf.slice(..));
+                        pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..mesh.index_count, 0, start..(start + count));
+                    }
+                }
+            }
+        }
+
+        // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+        if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
+            if !mesh_runs.is_empty() {
+                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                for (key, start, count) in mesh_runs {
+                    if let Some(Some(mesh)) = self.custom_glbs.get(key) {
+                        for prim in &mesh.primitives {
+                            pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                            pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                            pass.set_vertex_buffer(1, mesh_inst_buf.slice(..));
+                            pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..prim.index_count, 0, start..(start + count));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 3D SHP Billboards (buildings, infantry, trees, explosions, projectiles)
+        if let Some((bb_buf, _)) = &self.billboard_instance_buf {
+            if !billboard_batches.is_empty() {
+                pass.set_pipeline(&self.billboard_pipeline);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_vertex_buffer(0, bb_buf.slice(..));
+                for batch in billboard_batches {
+                    if batch.count == 0 {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &batch.texture.bind_group, &[]);
+                    pass.draw(0..6, batch.start..(batch.start + batch.count));
+                }
+            }
+        }
+
+        // 4. Solid 3D Debris & Volumetric Smoke Puffs
+        if !fx_solid_verts.is_empty()
+            && let Some((fx_sbuf, _)) = &self.fx_solid_vbuf
+        {
+            pass.set_pipeline(&self.fx_solid_pipeline);
+            pass.set_bind_group(0, &self.cam_bind_group, &[]);
+            pass.set_vertex_buffer(0, fx_sbuf.slice(..));
+            pass.draw(0..(fx_solid_verts.len() as u32), 0..1);
+        }
+
+        // 5. Additive Volumetric Weapon Beams, Lightning, Shockwaves & Fireballs
+        if !fx_add_verts.is_empty()
+            && let Some((fx_abuf, _)) = &self.fx_add_vbuf
+        {
+            pass.set_pipeline(&self.fx_additive_pipeline);
+            pass.set_bind_group(0, &self.cam_bind_group, &[]);
+            pass.set_vertex_buffer(0, fx_abuf.slice(..));
+            pass.draw(0..(fx_add_verts.len() as u32), 0..1);
+        }
+        drop(pass);
+
+        // 6. Depth-cleared First-Person 3D Viewmodel Subpass (eye-local 56-deg Y-up / -Z-forward)
+        if let Some(vm_key) = self.vm_active_key.as_deref()
+            && (!self.vm_opaque_draws.is_empty() || !self.vm_blend_draws.is_empty())
+            && let Some(Some(vm)) = self.viewmodels.get(vm_key)
+        {
+            let aspect = (vw as f32 / vh.max(1) as f32).max(0.2);
+            let vm_proj = Mat4::perspective_rh(56.0_f32.to_radians(), aspect, 0.04, 18.0);
+            let mut vm_cam = *camera;
+            vm_cam.view_proj = vm_proj.to_cols_array_2d();
+            vm_cam.inv_view_proj = vm_proj.inverse().to_cols_array_2d();
+            vm_cam.camera_right = [1.0, 0.0, 0.0, 0.0];
+            vm_cam.camera_up = [0.0, 1.0, 0.0, 0.0];
+            let sdv = self.vm_sun_dir_view.normalize_or(Vec3::new(0.35, 0.85, 0.38));
+            vm_cam.sun_dir = [sdv.x, sdv.y, sdv.z, 0.0];
+            vm_cam.params = [0.80, 0.32, 0.80, 0.32];
+            vm_cam.fog_info = [1.0, 1.0, 0.0, 0.0];
+            queue.write_buffer(&self.vm_cam_buffer, 0, bytemuck::bytes_of(&vm_cam));
+
+            let opaque_count = self.vm_opaque_draws.len();
+            let total_vm = opaque_count + self.vm_blend_draws.len();
+            let mut vm_raw: Vec<MeshInstanceGpu> = Vec::with_capacity(total_vm);
+            for &(_, _, inst) in &self.vm_opaque_draws {
+                vm_raw.push(inst);
+            }
+            for &(_, _, inst) in &self.vm_blend_draws {
+                vm_raw.push(inst);
+            }
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.vm_mesh_instance_buf,
+                "world_3d_vm_mesh_instances",
+                &vm_raw,
+            );
+            if let Some((vm_inst_buf, _)) = &self.vm_mesh_instance_buf {
+                let mut vm_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world_3d_viewmodel_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                vm_pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                vm_pass.set_scissor_rect(vx, vy, vw, vh);
+                if opaque_count > 0 {
+                    vm_pass.set_pipeline(&self.mesh_pipeline);
+                    vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    for (idx, &(m_idx, p_idx, _)) in self.vm_opaque_draws.iter().enumerate() {
+                        if let Some(prim) = vm.meshes.get(m_idx).and_then(|ms| ms.get(p_idx)) {
+                            vm_pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                            vm_pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                            vm_pass.set_vertex_buffer(1, vm_inst_buf.slice(..));
+                            vm_pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            vm_pass.draw_indexed(0..prim.index_count, 0, (idx as u32)..(idx as u32 + 1));
+                        }
+                    }
+                }
+                if !self.vm_blend_draws.is_empty() {
+                    vm_pass.set_pipeline(&self.mesh_blend_pipeline);
+                    vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    for (rel_idx, &(m_idx, p_idx, _)) in self.vm_blend_draws.iter().enumerate() {
+                        let idx = (opaque_count + rel_idx) as u32;
+                        if let Some(prim) = vm.meshes.get(m_idx).and_then(|ms| ms.get(p_idx)) {
+                            vm_pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                            vm_pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                            vm_pass.set_vertex_buffer(1, vm_inst_buf.slice(..));
+                            vm_pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            vm_pass.draw_indexed(0..prim.index_count, 0, idx..(idx + 1));
+                        }
+                    }
+                }
+                if !self.vm_fx_add_verts.is_empty()
+                    && let Some((vm_fx_buf, _)) = &self.vm_fx_add_vbuf
+                {
+                    vm_pass.set_pipeline(&self.fx_additive_pipeline);
+                    vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    vm_pass.set_vertex_buffer(0, vm_fx_buf.slice(..));
+                    vm_pass.draw(0..(self.vm_fx_add_verts.len() as u32), 0..1);
+                }
+            }
+        }
+
+        // 7. Post-Viewmodel 3D HUD & Floating Damage Popups (never occluded by world or 1P gun)
+        if !hud_solid_verts.is_empty() || !hud_add_verts.is_empty() {
+            let mut hud_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world_3d_hud_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            hud_pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            hud_pass.set_scissor_rect(vx, vy, vw, vh);
+            if !hud_solid_verts.is_empty()
+                && let Some((h_sbuf, _)) = &self.hud_solid_vbuf
+            {
+                hud_pass.set_pipeline(&self.hud_solid_pipeline);
+                hud_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                hud_pass.set_vertex_buffer(0, h_sbuf.slice(..));
+                hud_pass.draw(0..(hud_solid_verts.len() as u32), 0..1);
+            }
+            if !hud_add_verts.is_empty()
+                && let Some((h_abuf, _)) = &self.hud_add_vbuf
+            {
+                hud_pass.set_pipeline(&self.hud_additive_pipeline);
+                hud_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                hud_pass.set_vertex_buffer(0, h_abuf.slice(..));
+                hud_pass.draw(0..(hud_add_verts.len() as u32), 0..1);
+            }
+        }
+    }
+
+    pub fn set_viewmodel_fx_add_verts(
+        &mut self,
+        verts: Vec<crate::render::world_3d_fx::FxVertex3D>,
+    ) {
+        self.vm_fx_add_verts = verts;
+    }
+
+    pub fn has_active_viewmodel(&self) -> bool {
+        self.vm_active_key.is_some()
+            && (!self.vm_opaque_draws.is_empty() || !self.vm_blend_draws.is_empty())
+    }
+
+    pub fn active_viewmodel_muzzle_view(&self) -> Option<Vec3> {
+        self.vm_muzzle_view
+    }
+
+    pub fn active_viewmodel_muzzle_alt_view(&self) -> Option<Vec3> {
+        self.vm_muzzle_view_alt
+    }
+
+    pub fn prepare_viewmodel(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        input: Option<&ViewmodelRenderInput<'_>>,
+    ) -> bool {
+        self.vm_active_key = None;
+        self.vm_muzzle_view = None;
+        self.vm_muzzle_view_alt = None;
+        self.vm_opaque_draws.clear();
+        self.vm_blend_draws.clear();
+        self.vm_fx_add_verts.clear();
+        let Some(inp) = input else {
+            return false;
+        };
+        let key = inp.type_key.to_ascii_uppercase();
+        if !self.viewmodels.contains_key(&key) {
+            let loaded = load_viewmodel_glb_from_disk(device, queue, batch, &key);
+            self.viewmodels.insert(key.clone(), loaded);
+        }
+        let Some(Some(vm)) = self.viewmodels.get(&key) else {
+            return false;
+        };
+        let n_nodes = vm.nodes.len();
+        if n_nodes == 0 {
+            return false;
+        }
+        let mut trans: Vec<Vec3> = vm.nodes.iter().map(|n| n.base_trans).collect();
+        let mut rots: Vec<glam::Quat> = vm.nodes.iter().map(|n| n.base_rot).collect();
+        let scales: Vec<Vec3> = vm.nodes.iter().map(|n| n.base_scale).collect();
+
+        let apply_clip = |anim: &GlbAnimation, t: f32, tr: &mut [Vec3], rq: &mut [glam::Quat]| {
+            for ch in &anim.channels {
+                if ch.node_idx >= tr.len() {
+                    continue;
+                }
+                if ch.is_rot {
+                    if !ch.values_q.is_empty() {
+                        rq[ch.node_idx] = sample_anim_quat(&ch.times, &ch.values_q, t);
+                    }
+                } else if !ch.values_v3.is_empty() {
+                    tr[ch.node_idx] = sample_anim_vec3(&ch.times, &ch.values_v3, t);
+                }
+            }
+        };
+
+        let base_clip_name = if inp.moving {
+            if inp.sprinting && vm.animations.contains_key("Run") {
+                Some("Run")
+            } else if vm.animations.contains_key("Walk") {
+                Some("Walk")
+            } else if vm.animations.contains_key("Idle") {
+                Some("Idle")
+            } else {
+                None
+            }
+        } else if vm.animations.contains_key("Idle") {
+            Some("Idle")
+        } else {
+            None
+        };
+        if let Some(cname) = base_clip_name
+            && let Some(anim) = vm.animations.get(cname)
+        {
+            let dur = anim.duration.max(0.05);
+            apply_clip(anim, inp.time_secs.rem_euclid(dur), &mut trans, &mut rots);
+        }
+        if let Some(rot_anim) = vm.animations.get("Idle_Rotors") {
+            let dur = rot_anim.duration.max(0.05);
+            let dt = match self.vm_last_rotor_secs {
+                Some(prev) => (inp.time_secs - prev).clamp(0.0, 0.1),
+                None => 0.0,
+            };
+            self.vm_last_rotor_secs = Some(inp.time_secs);
+            self.vm_rotor_phase =
+                (self.vm_rotor_phase + dt * inp.rotor_speed.max(0.1)).rem_euclid(dur);
+            apply_clip(rot_anim, self.vm_rotor_phase, &mut trans, &mut rots);
+        } else {
+            self.vm_last_rotor_secs = None;
+        }
+        if inp.firing_age_secs >= 0.0 {
+            let fire_clip = if vm.animations.contains_key("Fire_L") && vm.animations.contains_key("Fire_R") {
+                if inp.shot_parity {
+                    vm.animations.get("Fire_R")
+                } else {
+                    vm.animations.get("Fire_L")
+                }
+            } else {
+                vm.animations.get("Fire")
+            };
+            if let Some(anim) = fire_clip
+                && inp.firing_age_secs < anim.duration
+            {
+                let mut f_trans = trans.clone();
+                let mut f_rots = rots.clone();
+                apply_clip(anim, inp.firing_age_secs, &mut f_trans, &mut f_rots);
+                for i in 0..n_nodes {
+                    trans[i] = trans[i].lerp(f_trans[i], 0.42);
+                    rots[i] = rots[i].slerp(f_rots[i], 0.42);
+                }
+            }
+        }
+        if inp.ads_t > 0.01
+            && let Some(aim_anim) = vm.animations.get("Aim_In")
+        {
+            let t = inp.ads_t.clamp(0.0, 1.0) * aim_anim.duration.max(0.01);
+            apply_clip(aim_anim, t, &mut trans, &mut rots);
+        }
+
+        let mut world_mats = vec![Mat4::IDENTITY; n_nodes];
+        fn eval_tree(
+            idx: usize,
+            parent: Mat4,
+            nodes: &[GlbNode],
+            trans: &[Vec3],
+            rots: &[glam::Quat],
+            scales: &[Vec3],
+            out: &mut [Mat4],
+        ) {
+            if idx >= nodes.len() {
+                return;
+            }
+            let local = Mat4::from_scale_rotation_translation(scales[idx], rots[idx], trans[idx]);
+            let wm = parent * local;
+            out[idx] = wm;
+            for &c in &nodes[idx].children {
+                eval_tree(c, wm, nodes, trans, rots, scales, out);
+            }
+        }
+        let root_parent = Mat4::from_translation(Vec3::new(inp.sway_offset[0], inp.sway_offset[1], 0.0));
+        for &r in &vm.roots {
+            eval_tree(r, root_parent, &vm.nodes, &trans, &rots, &scales, &mut world_mats);
+        }
+
+        let reloading_rocket_vm = (0.0..1.35).contains(&inp.firing_age_secs)
+            && matches!(key.as_str(), "V3" | "DRED" | "BSUB");
+        for (node_idx, node) in vm.nodes.iter().enumerate() {
+            if reloading_rocket_vm && vm.payload_nodes.contains(&node_idx) {
+                continue;
+            }
+            let Some(m_idx) = node.mesh else {
+                continue;
+            };
+            let Some(prims) = vm.meshes.get(m_idx) else {
+                continue;
+            };
+            let model_arr = world_mats[node_idx].to_cols_array_2d();
+            for (p_idx, prim) in prims.iter().enumerate() {
+                let tint_alpha = if prim.is_team_color {
+                    [
+                        inp.team_rgb[0] * inp.light_tint[0],
+                        inp.team_rgb[1] * inp.light_tint[1],
+                        inp.team_rgb[2] * inp.light_tint[2],
+                        prim.alpha,
+                    ]
+                } else {
+                    [inp.light_tint[0], inp.light_tint[1], inp.light_tint[2], prim.alpha]
+                };
+                let inst = MeshInstanceGpu {
+                    model: model_arr,
+                    tint_alpha,
+                };
+                if prim.is_blend {
+                    self.vm_blend_draws.push((m_idx, p_idx, inst));
+                } else {
+                    self.vm_opaque_draws.push((m_idx, p_idx, inst));
+                }
+            }
+        }
+
+        self.vm_sun_dir_view = inp.sun_dir_view;
+        let pick_muzzle_pair = |list: &[(String, usize)], parity: bool| -> (Option<usize>, Option<usize>) {
+            let find_pair = |a: &[&str], b: &[&str]| -> Option<(usize, usize)> {
+                let la = list.iter().find(|(n, _)| a.contains(&n.as_str())).map(|&(_, i)| i)?;
+                let lb = list.iter().find(|(n, _)| b.contains(&n.as_str())).map(|&(_, i)| i)?;
+                Some((la, lb))
+            };
+            if let Some((la, lb)) = find_pair(&["muzzle_l", "l_muzzle"], &["muzzle_r", "r_muzzle"])
+                .or_else(|| find_pair(&["emitter_l"], &["emitter_r"]))
+                .or_else(|| find_pair(&["launch_l"], &["launch_r"]))
+                .or_else(|| find_pair(&["emitter_0"], &["emitter_1"]))
+            {
+                return if parity { (Some(lb), Some(la)) } else { (Some(la), Some(lb)) };
+            }
+            let prim = list
+                .iter()
+                .find(|(n, _)| n == "muzzle")
+                .or_else(|| list.iter().find(|(n, _)| n.contains("muzzle")))
+                .or_else(|| list.iter().find(|(n, _)| n.contains("emitter")))
+                .or_else(|| list.iter().find(|(n, _)| n.contains("launch")))
+                .or_else(|| list.iter().find(|(n, _)| n.ends_with("_mount")))
+                .or_else(|| list.iter().find(|(n, _)| n == "sight"))
+                .map(|&(_, idx)| idx);
+            (prim, None)
+        };
+        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes, inp.shot_parity);
+        if let Some(m_idx) = prim_idx
+            && let Some(mat) = world_mats.get(m_idx)
+        {
+            self.vm_muzzle_view = Some(mat.transform_point3(Vec3::ZERO));
+        }
+        if let Some(a_idx) = alt_idx
+            && let Some(mat) = world_mats.get(a_idx)
+        {
+            self.vm_muzzle_view_alt = Some(mat.transform_point3(Vec3::ZERO));
+        }
+        let ok = !self.vm_opaque_draws.is_empty() || !self.vm_blend_draws.is_empty();
+        if ok {
+            self.vm_active_key = Some(key);
+        }
+        ok
+    }
+
+    fn upload_instance_slice<T: bytemuck::Pod>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: &mut Option<(wgpu::Buffer, usize)>,
+        label: &str,
+        data: &[T],
+    ) {
+        let bytes = bytemuck::cast_slice(data);
+        let needed = bytes.len();
+        let needs_alloc = slot.as_ref().is_none_or(|(_, cap)| *cap < needed);
+        if needs_alloc {
+            let cap = needed.next_power_of_two().max(4096);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buf, 0, bytes);
+            *slot = Some((buf, cap));
+        } else if let Some((buf, _)) = slot {
+            queue.write_buffer(buf, 0, bytes);
+        }
+    }
+}
+
+/// Sample continuous terrain world-Y height (in 3D world units) at `(rx, ry)`.
+pub fn sample_terrain_world_y(
+    live_terrain: Option<&ResolvedTerrainGrid>,
+    rx: f32,
+    ry: f32,
+) -> f32 {
+    let Some(rt) = live_terrain else {
+        return 0.0;
+    };
+    let cx = rx.floor().max(0.0) as u16;
+    let cy = ry.floor().max(0.0) as u16;
+    let Some(cell) = rt.cell(cx, cy) else {
+        return 0.0;
+    };
+    let base_level = f32::from(cell.level as i8);
+    let slope = cell.slope_type as usize;
+    if slope == 0 || slope >= RAMP_LEVEL_OFFSETS.len() {
+        return base_level * ELEVATION_TO_WORLD;
+    }
+    let fx = (rx - f32::from(cx)).clamp(0.0, 1.0);
+    let fy = (ry - f32::from(cy)).clamp(0.0, 1.0);
+    let [nw, ne, se, sw] = RAMP_LEVEL_OFFSETS[slope];
+    let top = nw + (ne - nw) * fx;
+    let bot = sw + (se - sw) * fx;
+    let level = base_level + top + (bot - top) * fy;
+    level * ELEVATION_TO_WORLD
+}
+
+fn cell_corners_world_y(cell_level: f32, slope_type: u8) -> [f32; 4] {
+    let idx = if (slope_type as usize) < RAMP_LEVEL_OFFSETS.len() {
+        slope_type as usize
+    } else {
+        0
+    };
+    RAMP_LEVEL_OFFSETS[idx].map(|d| (cell_level + d) * ELEVATION_TO_WORLD)
+}
+
+fn build_terrain_mesh_buffers(
+    device: &wgpu::Device,
+    grid: &TerrainGrid,
+    live_terrain: Option<&ResolvedTerrainGrid>,
+    lighting: Option<&CellLightGrid>,
+    tile_atlas: &TileAtlas,
+) -> Option<(wgpu::Buffer, wgpu::Buffer, u32)> {
+    let mut vertices: Vec<TerrainVertex> = Vec::with_capacity(grid.cells.len() * 6);
+    let mut indices: Vec<u32> = Vec::with_capacity(grid.cells.len() * 10);
+
+    let clear_fallback_uv = tile_atlas
+        .get_uv(TileKey {
+            tile_id: 0,
+            sub_tile: 0,
+            variant: 0,
+        })
+        .map_or([0.0, 0.0], |u| {
+            [
+                u.uv_origin[0] + 0.5 * u.uv_size[0],
+                u.uv_origin[1] + 0.5 * u.uv_size[1],
+            ]
+        });
+
+    for cell in &grid.cells {
+        let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
+        let (tile_id, sub_tile, variant, level, slope_type) = match (live_terrain, live) {
+            (Some(rt), Some(c)) => {
+                let (pt_id, pt_sub) = rt.presentation_tile(c);
+                let pt_var = rt.tactical_draw_variant(cell.rx, cell.ry).unwrap_or(c.variant);
+                (pt_id, pt_sub, pt_var, f32::from(c.level as i8), c.slope_type)
+            }
+            _ => (
+                cell.tile_id,
+                cell.sub_tile,
+                cell.variant,
+                f32::from(cell.z as i8),
+                0,
+            ),
+        };
+
+        let uv = tile_atlas
+            .get_uv(TileKey {
+                tile_id,
+                sub_tile,
+                variant,
+            })
+            .or_else(|| {
+                tile_atlas.get_uv(TileKey {
+                    tile_id: cell.tile_id,
+                    sub_tile: cell.sub_tile,
+                    variant: cell.variant,
+                })
+            })
+            .or_else(|| {
+                tile_atlas.get_uv(TileKey {
+                    tile_id,
+                    sub_tile,
+                    variant: 0,
+                })
+            })
+            .or_else(|| {
+                tile_atlas.get_uv(TileKey {
+                    tile_id: cell.tile_id,
+                    sub_tile: cell.sub_tile,
+                    variant: 0,
+                })
+            })
+            .or_else(|| {
+                tile_atlas.get_uv(TileKey {
+                    tile_id: 0,
+                    sub_tile: 0,
+                    variant: 0,
+                })
+            });
+        let Some(uv) = uv else {
+            continue;
+        };
+
+        let pw = uv.pixel_size[0].max(TILE_WIDTH);
+        let ph = uv.pixel_size[1].max(TILE_HEIGHT);
+        let u0 = ((-uv.draw_offset[0]).max(0.0) / pw).clamp(0.0, 1.0);
+        let u1 = (((-uv.draw_offset[0]) + TILE_WIDTH) / pw).clamp(0.0, 1.0);
+        let v0 = ((-uv.draw_offset[1]).max(0.0) / ph).clamp(0.0, 1.0);
+        let v1 = (((-uv.draw_offset[1]) + TILE_HEIGHT) / ph).clamp(0.0, 1.0);
+
+        let uv_map = |nu: f32, nv: f32| -> [f32; 2] {
+            let u = u0 + (u1 - u0) * nu;
+            let v = v0 + (v1 - v0) * nv;
+            [
+                uv.uv_origin[0] + u * uv.uv_size[0],
+                uv.uv_origin[1] + v * uv.uv_size[1],
+            ]
+        };
+
+        let tint = lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at((cell.rx, cell.ry)));
+        let corners = cell_corners_world_y(level, slope_type);
+        let x0 = f32::from(cell.rx);
+        let x1 = x0 + 1.0;
+        let z0 = f32::from(cell.ry);
+        let z1 = z0 + 1.0;
+
+        let p_nw = Vec3::new(x0, corners[0], z0);
+        let p_ne = Vec3::new(x1, corners[1], z0);
+        let p_se = Vec3::new(x1, corners[2], z1);
+        let p_sw = Vec3::new(x0, corners[3], z1);
+
+        let mut n = (p_sw - p_ne).cross(p_se - p_nw).normalize_or(Vec3::Y);
+        if n.y < 0.0 {
+            n = -n;
+        }
+        let n_arr = [n.x, n.y, n.z];
+
+        // On flat normal diamonds, map slightly inset diamond corners; on slopes/cliffs keep interior
+        // UVs and rely on clear_fallback_uv in fs_terrain so no transparent corner becomes a black hole.
+        let is_sloped_or_extra = slope_type != 0 || uv.draw_offset[1] != 0.0 || ph > 32.0;
+        let (uv_nw, uv_ne, uv_se, uv_sw) = if is_sloped_or_extra {
+            (
+                uv_map(0.5, 0.25),
+                uv_map(0.75, 0.5),
+                uv_map(0.5, 0.75),
+                uv_map(0.25, 0.5),
+            )
+        } else {
+            (
+                uv_map(0.5, 0.08),
+                uv_map(0.92, 0.5),
+                uv_map(0.5, 0.92),
+                uv_map(0.08, 0.5),
+            )
+        };
+        let fallback_uv = if is_sloped_or_extra {
+            clear_fallback_uv
+        } else {
+            uv_map(0.5, 0.5)
+        };
+
+        let base_idx = vertices.len() as u32;
+        vertices.extend_from_slice(&[
+            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv },
+            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv },
+            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv },
+            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv },
+        ]);
+        indices.extend_from_slice(&[
+            base_idx, base_idx + 1, base_idx + 2,
+            base_idx, base_idx + 2, base_idx + 3,
+        ]);
+
+        // Neighbor height + terrain metadata for beveled cliff/shoreline modeling
+        let is_bridge_like_cell = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| -> bool {
+            c.high_bridge_deck_level().is_some()
+                || (c.bridge_facts.raw_flags
+                    & (crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
+                        | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
+                        | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP))
+                    != 0
+        };
+        let cell_is_bridge = live.is_some_and(is_bridge_like_cell);
+        let neighbor_info = |rx: u16, ry: u16| -> Option<([f32; 4], u8, bool)> {
+            let rt = live_terrain?;
+            let c = rt.cell(rx, ry)?;
+            Some((
+                cell_corners_world_y(f32::from(c.level as i8), c.slope_type),
+                c.land_type,
+                is_bridge_like_cell(c),
+            ))
+        };
+        let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
+        let cell_mid_uv = uv_map(0.5, 0.5);
+        let cliff_tex_top = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
+            [
+                uv.uv_origin[0] + (u0 + (u1 - u0) * 0.35) * uv.uv_size[0],
+                uv.uv_origin[1] + (v0 * 0.45).max(0.08) * uv.uv_size[1],
+            ]
+        } else {
+            uv_map(0.36, 0.36)
+        };
+        let cliff_tex_bot = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
+            [
+                uv.uv_origin[0] + (u0 + (u1 - u0) * 0.65) * uv.uv_size[0],
+                uv.uv_origin[1] + (v0 + (v1 - v0) * 0.35).min(0.88) * uv.uv_size[1],
+            ]
+        } else {
+            uv_map(0.64, 0.64)
+        };
+        let cliff_fb = if is_sloped_or_extra {
+            cell_mid_uv
+        } else {
+            clear_fallback_uv
+        };
+
+        // Beveled, multi-tier rocky cliff & shoreline skirts when adjacent cells drop below this edge
+        let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), (usize, usize), Vec3); 4] = [
+            // North edge (NW -> NE) meets (rx, ry - 1) SE/SW
+            (
+                cell.ry.checked_sub(1).and_then(|ny| neighbor_info(cell.rx, ny)),
+                (p_nw, p_ne),
+                (3, 2),
+                Vec3::new(0.0, 0.0, -1.0),
+            ),
+            // East edge (NE -> SE) meets (rx + 1, ry) NW/SW
+            (
+                neighbor_info(cell.rx + 1, cell.ry),
+                (p_ne, p_se),
+                (0, 3),
+                Vec3::new(1.0, 0.0, 0.0),
+            ),
+            // South edge (SE -> SW) meets (rx, ry + 1) NE/NW
+            (
+                cell.ry
+                    .checked_add(1)
+                    .and_then(|ny| neighbor_info(cell.rx, ny)),
+                (p_se, p_sw),
+                (1, 0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ),
+            // West edge (SW -> NW) meets (rx - 1, ry) SE/NE
+            (
+                cell.rx.checked_sub(1).and_then(|nx| neighbor_info(nx, cell.ry)),
+                (p_sw, p_nw),
+                (2, 1),
+                Vec3::new(-1.0, 0.0, 0.0),
+            ),
+        ];
+
+        for (edge_idx, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
+            let (low_a, low_b, adj_water, adj_bridge) = match adj {
+                Some((nc, lt, is_br)) => (nc[la].min(a.y), nc[lb].min(b.y), is_water_land(lt), is_br),
+                None => (
+                    (level * ELEVATION_TO_WORLD - 2.0).min(a.y),
+                    (level * ELEVATION_TO_WORLD - 2.0).min(b.y),
+                    false,
+                    false,
+                ),
+            };
+            let drop_a = a.y - low_a;
+            let drop_b = b.y - low_b;
+            let max_drop = drop_a.max(drop_b);
+            let skip_crags = cell_is_bridge || adj_bridge || (adj_water && max_drop < 1.05);
+            if max_drop > 0.02 {
+                if max_drop >= 0.35 && !skip_crags {
+                    // Protruding 3D rocky crag outcrops along steep cliff edges matching cliff rim textures.
+                    let mut h: u32 = u32::from(cell.rx)
+                        .wrapping_mul(73_856_093)
+                        ^ u32::from(cell.ry).wrapping_mul(19_349_663)
+                        ^ (edge_idx as u32).wrapping_mul(83_492_791);
+                    h ^= h >> 13;
+                    h = h.wrapping_mul(1_274_126_177);
+                    let r1 = ((h & 0xFF) as f32) / 255.0;
+                    let r2 = (((h >> 8) & 0xFF) as f32) / 255.0;
+                    let r3 = (((h >> 16) & 0xFF) as f32) / 255.0;
+                    let r4 = (((h >> 24) & 0xFF) as f32) / 255.0;
+
+                    let t1 = 0.26 + r1 * 0.14;
+                    let t2 = 0.58 + r2 * 0.14;
+                    let jut1 = 0.20 + r3 * 0.18;
+                    let jut2 = 0.18 + r4 * 0.18;
+                    let up1 = 0.22 + r2 * 0.12;
+                    let up2 = 0.18 + r1 * 0.12;
+
+                    let low1 = low_a + (low_b - low_a) * t1;
+                    let low2 = low_a + (low_b - low_a) * t2;
+                    let p1_base = a.lerp(b, t1);
+                    let p2_base = a.lerp(b, t2);
+                    let in1 = p1_base - wall_n * 0.20;
+                    let in2 = p2_base - wall_n * 0.18;
+                    let p1 = p1_base + wall_n * jut1 + Vec3::Y * up1;
+                    let p2 = p2_base + wall_n * jut2 + Vec3::Y * up2;
+
+                    let d1 = (p1.y - low1).max(0.05);
+                    let d2 = (p2.y - low2).max(0.05);
+                    // Keep edge endpoints a/b strictly at grid corners so neighboring cliff faces
+                    // share exact boundary vertices with zero vertical cracks/seams.
+                    let a_ledge = Vec3::new(a.x, a.y - drop_a * 0.34, a.z);
+                    let p1_ledge = Vec3::new(
+                        p1_base.x + wall_n.x * (jut1 + 0.08),
+                        p1.y - d1 * 0.34,
+                        p1_base.z + wall_n.z * (jut1 + 0.08),
+                    );
+                    let p2_ledge = Vec3::new(
+                        p2_base.x + wall_n.x * (jut2 + 0.07),
+                        p2.y - d2 * 0.34,
+                        p2_base.z + wall_n.z * (jut2 + 0.07),
+                    );
+                    let b_ledge = Vec3::new(b.x, b.y - drop_b * 0.34, b.z);
+                    let a_bot = Vec3::new(a.x, low_a, a.z);
+                    let p1_bot = Vec3::new(
+                        p1_base.x + wall_n.x * (jut1 * 0.70),
+                        low1,
+                        p1_base.z + wall_n.z * (jut1 * 0.70),
+                    );
+                    let p2_bot = Vec3::new(
+                        p2_base.x + wall_n.x * (jut2 * 0.70),
+                        low2,
+                        p2_base.z + wall_n.z * (jut2 * 0.70),
+                    );
+                    let b_bot = Vec3::new(b.x, low_b, b.z);
+
+                    let (rim_tint, mid_tint, bot_tint) = if ph <= 32.0 {
+                        (
+                            [tint[0] * 0.84, tint[1] * 0.74, tint[2] * 0.65],
+                            [tint[0] * 0.58, tint[1] * 0.41, tint[2] * 0.37],
+                            if adj_water {
+                                [tint[0] * 0.52 + 0.08, tint[1] * 0.48 + 0.09, tint[2] * 0.50 + 0.13]
+                            } else {
+                                [tint[0] * 0.41, tint[1] * 0.30, tint[2] * 0.28]
+                            },
+                        )
+                    } else {
+                        (
+                            [tint[0] * 0.90, tint[1] * 0.89, tint[2] * 0.88],
+                            [tint[0] * 0.72, tint[1] * 0.71, tint[2] * 0.70],
+                            if adj_water {
+                                [tint[0] * 0.64 + 0.08, tint[1] * 0.70 + 0.10, tint[2] * 0.78 + 0.14]
+                            } else {
+                                [tint[0] * 0.52, tint[1] * 0.51, tint[2] * 0.50]
+                            },
+                        )
+                    };
+                    let uv_top_l = cliff_tex_top;
+                    let uv_top_1 = [
+                        cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t1,
+                        cliff_tex_top[1],
+                    ];
+                    let uv_top_2 = [
+                        cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t2,
+                        cliff_tex_top[1],
+                    ];
+                    let uv_top_r = [cliff_tex_bot[0], cliff_tex_top[1]];
+                    let uv_bot_l = [cliff_tex_top[0], cliff_tex_bot[1]];
+                    let uv_bot_1 = [uv_top_1[0], cliff_tex_bot[1]];
+                    let uv_bot_2 = [uv_top_2[0], cliff_tex_bot[1]];
+                    let uv_bot_r = cliff_tex_bot;
+
+                    // 1. Protruding volumetric 3D rock crag ridge connecting cliff terrace (a, in1, in2, b)
+                    //    outward and upward (~half-tank height) to crag peaks (a, p1, p2, b)
+                    let back_n = (Vec3::Y * 0.90 - wall_n * 0.44).normalize();
+                    let s_back = vertices.len() as u32;
+                    vertices.extend_from_slice(&[
+                        TerrainVertex { pos: a.into(), normal: back_n.into(), uv: uv_top_l, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: in1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: in2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: b.into(), normal: back_n.into(), uv: uv_top_r, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: p1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: p2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
+                    ]);
+                    indices.extend_from_slice(&[
+                        s_back, s_back + 4, s_back + 1,
+                        s_back + 1, s_back + 4, s_back + 5,
+                        s_back + 1, s_back + 5, s_back + 2,
+                        s_back + 2, s_back + 5, s_back + 3,
+                    ]);
+
+                    // 2. Three faceted crag wall spans down to strata ledge & cliff base
+                    let spans = [
+                        (a, p1, a_ledge, p1_ledge, a_bot, p1_bot, uv_top_l, uv_top_1, uv_bot_l, uv_bot_1),
+                        (p1, p2, p1_ledge, p2_ledge, p1_bot, p2_bot, uv_top_1, uv_top_2, uv_bot_1, uv_bot_2),
+                        (p2, b, p2_ledge, b_ledge, p2_bot, b_bot, uv_top_2, uv_top_r, uv_bot_2, uv_bot_r),
+                    ];
+                    for (t0, t1v, l0, l1, b0, b1, uvt0, uvt1, uvb0, uvb1) in spans {
+                        let tangent = (t1v - t0).normalize_or(Vec3::X);
+                        let face_upper_n = (t1v - t0).cross(l0 - t0).normalize_or(wall_n);
+                        let upper_n = if face_upper_n.dot(wall_n) < 0.0 {
+                            -face_upper_n
+                        } else {
+                            face_upper_n
+                        };
+                        let upper_n = (upper_n * 0.82 + Vec3::Y * 0.35 + tangent * 0.05).normalize();
+                        let lower_n = (wall_n * 0.90 - Vec3::Y * 0.18 + (b1 - b0).normalize_or(tangent) * 0.12).normalize();
+                        let s = vertices.len() as u32;
+                        vertices.extend_from_slice(&[
+                            TerrainVertex { pos: t0.into(), normal: upper_n.into(), uv: uvt0, tint: rim_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: t1v.into(), normal: upper_n.into(), uv: uvt1, tint: rim_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: l1.into(), normal: upper_n.into(), uv: uvb1, tint: mid_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: l0.into(), normal: upper_n.into(), uv: uvb0, tint: mid_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: b1.into(), normal: lower_n.into(), uv: uvt1, tint: bot_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: b0.into(), normal: lower_n.into(), uv: uvt0, tint: bot_tint, fallback_uv: cliff_fb },
+                        ]);
+                        indices.extend_from_slice(&[
+                            s, s + 1, s + 2, s, s + 2, s + 3,
+                            s + 3, s + 2, s + 4, s + 3, s + 4, s + 5,
+                        ]);
+                    }
+                } else if max_drop >= 0.22 {
+                    // Beveled rocky cliff edge + mid strata ledge + dark base contact (corner-welded XZ)
+                    let top_lip_n = (wall_n * 0.72 + Vec3::Y * 0.69).normalize();
+                    let mid_face_n = (wall_n * 0.96 + Vec3::Y * 0.28).normalize();
+                    let lower_face_n = (wall_n * 0.94 - Vec3::Y * 0.16).normalize();
+                    let a_ledge = Vec3::new(a.x, a.y - drop_a * 0.34, a.z);
+                    let b_ledge = Vec3::new(b.x, b.y - drop_b * 0.34, b.z);
+                    let a_bot = Vec3::new(a.x, low_a, a.z);
+                    let b_bot = Vec3::new(b.x, low_b, b.z);
+
+                    let (rim_tint, mid_tint, bot_tint) = (
+                        [tint[0] * 0.90, tint[1] * 0.89, tint[2] * 0.88],
+                        [tint[0] * 0.72, tint[1] * 0.71, tint[2] * 0.70],
+                        if adj_water {
+                            [tint[0] * 0.64 + 0.08, tint[1] * 0.70 + 0.10, tint[2] * 0.78 + 0.14]
+                        } else {
+                            [tint[0] * 0.52, tint[1] * 0.51, tint[2] * 0.50]
+                        },
+                    );
+                    let uv_l0 = cliff_tex_top;
+                    let uv_r0 = [cliff_tex_bot[0], cliff_tex_top[1]];
+                    let uv_r1 = cliff_tex_bot;
+                    let uv_l1 = [cliff_tex_top[0], cliff_tex_bot[1]];
+                    let s = vertices.len() as u32;
+                    vertices.extend_from_slice(&[
+                        TerrainVertex { pos: a.into(), normal: top_lip_n.into(), uv: uv_l0, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: b.into(), normal: top_lip_n.into(), uv: uv_r0, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: b_ledge.into(), normal: mid_face_n.into(), uv: uv_r1, tint: mid_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: a_ledge.into(), normal: mid_face_n.into(), uv: uv_l1, tint: mid_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: b_bot.into(), normal: lower_face_n.into(), uv: uv_r0, tint: bot_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: a_bot.into(), normal: lower_face_n.into(), uv: uv_l0, tint: bot_tint, fallback_uv: cliff_fb },
+                    ]);
+                    indices.extend_from_slice(&[
+                        s, s + 1, s + 2, s, s + 2, s + 3,
+                        s + 3, s + 2, s + 4, s + 3, s + 4, s + 5,
+                    ]);
+                } else {
+                    let cliff_tint = if adj_water {
+                        [tint[0] * 0.76 + 0.06, tint[1] * 0.82 + 0.08, tint[2] * 0.88 + 0.12]
+                    } else {
+                        [tint[0] * 0.70, tint[1] * 0.69, tint[2] * 0.68]
+                    };
+                    let wn = [wall_n.x, wall_n.y, wall_n.z];
+                    let s = vertices.len() as u32;
+                    vertices.extend_from_slice(&[
+                        TerrainVertex { pos: [a.x, a.y, a.z], normal: wn, uv: cliff_tex_top, tint: cliff_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: [b.x, b.y, b.z], normal: wn, uv: cliff_tex_top, tint: cliff_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: [b.x, low_b, b.z], normal: wn, uv: cliff_tex_bot, tint: cliff_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: [a.x, low_a, a.z], normal: wn, uv: cliff_tex_bot, tint: cliff_tint, fallback_uv: cliff_fb },
+                    ]);
+                    indices.extend_from_slice(&[s, s + 1, s + 2, s, s + 2, s + 3]);
+                }
+            }
+        }
+    }
+
+    if indices.is_empty() {
+        return None;
+    }
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_terrain_vbuf"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_terrain_ibuf"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some((vbuf, ibuf, indices.len() as u32))
+}
+
+fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVoxelMesh> {
+    let sx = usize::from(limb.size_x);
+    let sy = usize::from(limb.size_y);
+    let sz = usize::from(limb.size_z);
+    if sx == 0 || sy == 0 || sz == 0 || limb.voxels.is_empty() {
+        return None;
+    }
+
+    let mut grid = vec![0u16; sx * sy * sz];
+    for v in &limb.voxels {
+        let ix = usize::from(v.x);
+        let iy = usize::from(v.y);
+        let iz = usize::from(v.z);
+        if ix < sx && iy < sy && iz < sz && v.color_index != 0 {
+            grid[ix * sy * sz + iy * sz + iz] = (u16::from(v.color_index) << 8) | u16::from(v.normal_index);
+        }
+    }
+
+    let scale_x = (limb.bounds[3] - limb.bounds[0]) / sx as f32;
+    let scale_y = (limb.bounds[4] - limb.bounds[1]) / sy as f32;
+    let scale_z = (limb.bounds[5] - limb.bounds[2]) / sz as f32;
+
+    let mut vertices: Vec<VoxelVertex> = Vec::with_capacity(limb.voxels.len() * 8);
+    let mut indices: Vec<u32> = Vec::with_capacity(limb.voxels.len() * 12);
+
+    let occupied = |x: isize, y: isize, z: isize| -> bool {
+        if x < 0 || y < 0 || z < 0 || x >= sx as isize || y >= sy as isize || z >= sz as isize {
+            return false;
+        }
+        grid[x as usize * sy * sz + y as usize * sz + z as usize] != 0
+    };
+
+    const FACES: [([isize; 3], [f32; 3], [[f32; 3]; 4]); 6] = [
+        ([1, 0, 0], [1.0, 0.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
+        ([-1, 0, 0], [-1.0, 0.0, 0.0], [[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
+        ([0, 1, 0], [0.0, 1.0, 0.0], [[0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]]),
+        ([0, -1, 0], [0.0, -1.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]),
+        ([0, 0, 1], [0.0, 0.0, 1.0], [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+        ([0, 0, -1], [0.0, 0.0, -1.0], [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
+    ];
+
+    for v in &limb.voxels {
+        if v.color_index == 0 {
+            continue;
+        }
+        let vx = isize::from(v.x);
+        let vy = isize::from(v.y);
+        let vz = isize::from(v.z);
+        let vxl_n = vxl_normals::get_normal(limb.normals_mode, v.normal_index);
+        let has_vxl_n = vxl_n.length_squared() > 0.001;
+        let color_index = u32::from(v.color_index);
+
+        for (dir, fallback_n, corners) in &FACES {
+            if occupied(vx + dir[0], vy + dir[1], vz + dir[2]) {
+                continue;
+            }
+            let normal = if has_vxl_n {
+                [vxl_n.x, vxl_n.y, vxl_n.z]
+            } else {
+                *fallback_n
+            };
+            let base = vertices.len() as u32;
+            for c in corners {
+                vertices.push(VoxelVertex {
+                    pos: [
+                        (vx as f32 + c[0]) * scale_x,
+                        (vy as f32 + c[1]) * scale_y,
+                        (vz as f32 + c[2]) * scale_z,
+                    ],
+                    normal,
+                    color_index,
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+    if indices.is_empty() {
+        return None;
+    }
+    let mut min_vx = usize::MAX;
+    let mut max_vx = 0_usize;
+    let mut min_vy = usize::MAX;
+    let mut max_vy = 0_usize;
+    let mut min_vz = usize::MAX;
+    let mut max_vz = 0_usize;
+    for v in &limb.voxels {
+        if v.color_index == 0 {
+            continue;
+        }
+        let ix = usize::from(v.x);
+        let iy = usize::from(v.y);
+        let iz = usize::from(v.z);
+        min_vx = min_vx.min(ix);
+        max_vx = max_vx.max(ix);
+        min_vy = min_vy.min(iy);
+        max_vy = max_vy.max(iy);
+        min_vz = min_vz.min(iz);
+        max_vz = max_vz.max(iz);
+    }
+    let twin_rail_tips = if min_vy <= max_vy && (max_vy - min_vy) >= 4 && min_vx <= max_vx {
+        let mid_y = 0.5 * (min_vy + max_vy) as f32;
+        let half_y = 0.5 * (max_vy - min_vy) as f32;
+        let min_z_band = min_vz + ((max_vz - min_vz) / 4);
+        let front_cut_vx = (max_vx as f32 - ((max_vx - min_vx) as f32 * 0.14).max(1.5)).max(min_vx as f32);
+        let mut l_max_x = min_vx;
+        let mut r_max_x = min_vx;
+        for v in &limb.voxels {
+            if v.color_index == 0 || usize::from(v.z) < min_z_band {
+                continue;
+            }
+            let vy = f32::from(v.y);
+            if vy < mid_y - half_y * 0.28 {
+                l_max_x = l_max_x.max(usize::from(v.x));
+            } else if vy > mid_y + half_y * 0.28 {
+                r_max_x = r_max_x.max(usize::from(v.x));
+            }
+        }
+        let l_cut = (l_max_x as f32 - ((max_vx - min_vx) as f32 * 0.10).max(1.2)).min(front_cut_vx);
+        let r_cut = (r_max_x as f32 - ((max_vx - min_vx) as f32 * 0.10).max(1.2)).min(front_cut_vx);
+        let (mut l_sum, mut l_cnt) = (Vec3::ZERO, 0_u32);
+        let (mut r_sum, mut r_cnt) = (Vec3::ZERO, 0_u32);
+        for v in &limb.voxels {
+            if v.color_index == 0 || usize::from(v.z) < min_z_band {
+                continue;
+            }
+            let fx = (f32::from(v.x) + 0.5) * scale_x;
+            let fy = (f32::from(v.y) + 0.5) * scale_y;
+            let fz = (f32::from(v.z) + 0.5) * scale_z;
+            let vy = f32::from(v.y);
+            if vy < mid_y - half_y * 0.28 && f32::from(v.x) >= l_cut {
+                l_sum += Vec3::new(fx, fy, fz);
+                l_cnt += 1;
+            } else if vy > mid_y + half_y * 0.28 && f32::from(v.x) >= r_cut {
+                r_sum += Vec3::new(fx, fy, fz);
+                r_cnt += 1;
+            }
+        }
+        if l_cnt > 0 && r_cnt > 0 {
+            Some([l_sum / l_cnt as f32, r_sum / r_cnt as f32])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let local_bounds = if min_vx <= max_vx && min_vy <= max_vy && min_vz <= max_vz {
+        (
+            [
+                min_vx as f32 * scale_x,
+                min_vy as f32 * scale_y,
+                min_vz as f32 * scale_z,
+            ],
+            [
+                (max_vx + 1) as f32 * scale_x,
+                (max_vy + 1) as f32 * scale_y,
+                (max_vz + 1) as f32 * scale_z,
+            ],
+        )
+    } else {
+        (
+            [0.0, 0.0, 0.0],
+            [
+                (limb.bounds[3] - limb.bounds[0]).max(0.0),
+                (limb.bounds[4] - limb.bounds[1]).max(0.0),
+                (limb.bounds[5] - limb.bounds[2]).max(0.0),
+            ],
+        )
+    };
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_voxel_vbuf"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_voxel_ibuf"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(GpuVoxelMesh {
+        vbuf,
+        ibuf,
+        index_count: indices.len() as u32,
+        twin_rail_tips,
+        local_bounds,
+    })
+}
+
+/// Convert a 2D isometric SHP sprite rectangle `(px, py, pw, ph)` into a 3D terrain-intersected
+/// ground/air anchor `(world_x, world_y, world_z)` so buildings, trees, infantry, and explosions sit
+/// directly on hills, slopes, and bridges.
+pub fn shp_screen_rect_to_world_anchor(
+    pos: [f32; 2],
+    size: [f32; 2],
+    live_terrain: Option<&ResolvedTerrainGrid>,
+    is_tall_ground_sprite: bool,
+) -> Vec3 {
+    let cx = pos[0] + size[0] * 0.5;
+    // Tall ground sprites (buildings/trees) anchor slightly above raw transparent bottom margin
+    let anchor_ratio = if is_tall_ground_sprite && size[1] > 40.0 {
+        0.84
+    } else {
+        0.92
+    };
+    let cy = pos[1] + size[1] * anchor_ratio;
+
+    if let Some(rt) = live_terrain {
+        let mut best: Option<(f32, Vec3)> = None;
+        for h in (-3..=16).rev() {
+            let h_f = h as f32;
+            let (raw_rx, raw_ry) = crate::map::terrain::screen_to_iso(cx, cy + h_f * HEIGHT_STEP);
+            let rx = raw_rx + 0.5;
+            let ry = raw_ry + 0.5;
+            if rx < 0.0 || ry < 0.0 || rx >= f32::from(rt.width()) || ry >= f32::from(rt.height())
+            {
+                continue;
+            }
+            if let Some(cell) = rt.cell(rx.floor() as u16, ry.floor() as u16) {
+                let cell_lvl = f32::from(cell.level as i8);
+                let err = (cell_lvl - h_f).abs();
+                if err <= 1.25 {
+                    let y = sample_terrain_world_y(Some(rt), rx, ry);
+                    let cand = Vec3::new(rx, y, ry);
+                    match best {
+                        Some((best_err, _)) if err >= best_err => {}
+                        _ => best = Some((err, cand)),
+                    }
+                    if err < 0.25 {
+                        return cand;
+                    }
+                }
+            }
+        }
+        if let Some((_, v)) = best {
+            return v;
+        }
+    }
+    let (raw_rx, raw_ry) = crate::map::terrain::screen_to_iso(cx, cy);
+    let rx = raw_rx + 0.5;
+    let ry = raw_ry + 0.5;
+    let y = sample_terrain_world_y(live_terrain, rx, ry);
+    Vec3::new(rx, y, ry)
+}
+
+/// Expose section transform computation cleanly for 3D limb placement.
+/// Matches native RA2 (`vxl_native.rs`): shift voxel grid `[0..span]` by `limb.bounds[0..3]`
+/// into pivot-centered section space first, then apply the HVA bone rotation + translation
+/// (scaled by `root_scale`, i.e. limb 0's `scale` per native `0x005F823E`).
+pub fn limb_local_transform_with_scale(
+    limb: &VxlLimb,
+    frame: u32,
+    hva: Option<&crate::assets::hva_file::HvaFile>,
+    limb_idx: usize,
+    root_scale: f32,
+) -> Mat4 {
+    let section_translate = Mat4::from_translation(Vec3::new(
+        limb.bounds[0],
+        limb.bounds[1],
+        limb.bounds[2],
+    ));
+    let bone_mat = match hva {
+        Some(h) if h.frame_count > 0 => match h.get_transform(frame % h.frame_count, limb_idx as u32) {
+            Some(raw) => vxl_raster::hva_to_mat4(raw, root_scale),
+            None => vxl_raster::hva_to_mat4(&limb.transform, limb.scale),
+        },
+        _ => vxl_raster::hva_to_mat4(&limb.transform, limb.scale),
+    };
+    bone_mat * section_translate
+}
+
+pub fn limb_local_transform(
+    limb: &VxlLimb,
+    frame: u32,
+    hva: Option<&crate::assets::hva_file::HvaFile>,
+    limb_idx: usize,
+) -> Mat4 {
+    limb_local_transform_with_scale(limb, frame, hva, limb_idx, limb.scale)
+}
+
+fn custom_vxl_asset_alias(upper_type_id: &str) -> Option<&'static str> {
+    match upper_type_id {
+        // Korea's Airforce Command Headquarters shares the Allied Airforce HQ 3D model.
+        "AMRADR" => Some("GAAIRC"),
+        // Bridge Repair Hut shares the P_BRHUT 3D model.
+        "CABHUT" => Some("P_BRHUT"),
+        // Ore Mine / Tiberium Tree extractors use ORE_EXTRACTOR.
+        "TIBTRE" | "TIBTRE01" | "TIBTRE02" | "TIBTRE03" => Some("ORE_EXTRACTOR"),
+        // Neutral tech & civilian building mappings from curated W3D pack.
+        "CALAB" => Some("B_EINST_LAB"),
+        "CAPOWR" => Some("TECHPP"),
+        "CAGAS01" => Some("G_PETROLST"),
+        "CAFARM02" => Some("P_FARM_SILO"),
+        "CAWT01" | "CASANF15" => Some("P_WATERTOWER"),
+        "CAMORR09" | "CAMORR07" | "CAMORR01" => Some("G_DESBLD1"),
+        "CAMORR10" => Some("G_DESTOWER"),
+        "CAWASH07" => Some("G_SMAAPP01"),
+        "CAWASH05" => Some("G_SMAOFF03"),
+        "CANEWY14" | "CACHIG03" | "CAMIAM03" => Some("MED_OFIC1"),
+        "CAHSE07" | "CAHSE03" => Some("B_HOUSER01"),
+        "CASANF02" | "CAHSE02" | "CASANF08" => Some("B_HOUSER02"),
+        _ => None,
+    }
+}
+
+type VxlAndHva = (VxlFile, Option<HvaFile>);
+
+fn read_vxl_and_hva(vxl_path: &std::path::Path) -> Option<VxlAndHva> {
+    let vxl_bytes = std::fs::read(vxl_path).ok()?;
+    let vxl = match VxlFile::from_bytes(&vxl_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("Failed to parse custom VXL {}: {e:?}", vxl_path.display());
+            return None;
+        }
+    };
+    let hva_path = vxl_path.with_extension("hva");
+    let hva = match std::fs::read(&hva_path) {
+        Ok(b) => match HvaFile::from_bytes(&b) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log::warn!("Failed to parse custom HVA {}: {e:?}", hva_path.display());
+                None
+            }
+        },
+        Err(_) => None,
+    };
+    Some((vxl, hva))
+}
+
+fn load_custom_split_from_disk(
+    upper_type_id: &str,
+) -> Option<(VxlAndHva, Vec<(u8, VxlFile, Option<HvaFile>)>)> {
+    let mut names = vec![upper_type_id];
+    if let Some(alias) = custom_vxl_asset_alias(upper_type_id) {
+        names.push(alias);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    let mut folder = None;
+    for name in names {
+        let rel = std::path::PathBuf::from(format!("assets_3d_parts/{name}"));
+        if rel.join("BODY.vxl").is_file() {
+            folder = Some(rel);
+            break;
+        }
+        if let Some(dir) = &exe_dir {
+            let exe_rel = dir.join(format!("assets_3d_parts/{name}"));
+            if exe_rel.join("BODY.vxl").is_file() {
+                folder = Some(exe_rel);
+                break;
+            }
+        }
+    }
+    let folder = folder?;
+    let body = read_vxl_and_hva(&folder.join("BODY.vxl"))?;
+    let mut parts = Vec::new();
+    for slot in 1_u8..=4_u8 {
+        let p_path = folder.join(format!("PART_{slot:02}.vxl"));
+        if p_path.is_file()
+            && let Some((pvxl, phva)) = read_vxl_and_hva(&p_path)
+        {
+            parts.push((slot, pvxl, phva));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    log::info!(
+        "Loaded split animated 3D building {} ({} movable parts)",
+        folder.display(),
+        parts.len()
+    );
+    Some((body, parts))
+}
+
+fn split_vxl_limb_by_pred(
+    orig: &VxlLimb,
+    split_z: u8,
+    lower_name: &str,
+    upper_name: &str,
+    clip_lower_bounds: bool,
+    is_upper: impl Fn(&VxlVoxel) -> bool,
+) -> [VxlLimb; 2] {
+    let orig_sz = orig.size_z.max(1);
+    let split_z = split_z.min(orig_sz.saturating_sub(1)).max(1);
+    let upper_sz = orig_sz.saturating_sub(split_z).max(1);
+    let scale_z = (orig.bounds[5] - orig.bounds[2]) / f32::from(orig_sz);
+    let split_world_z = orig.bounds[2] + scale_z * f32::from(split_z);
+    let mut lower_voxels = Vec::new();
+    let mut upper_voxels = Vec::new();
+    for mut v in orig.voxels.iter().copied() {
+        if v.z >= split_z && is_upper(&v) {
+            v.z -= split_z;
+            upper_voxels.push(v);
+        } else {
+            lower_voxels.push(v);
+        }
+    }
+    let lower_limb = VxlLimb {
+        name: lower_name.to_string(),
+        scale: orig.scale,
+        bounds: [
+            orig.bounds[0],
+            orig.bounds[1],
+            orig.bounds[2],
+            orig.bounds[3],
+            orig.bounds[4],
+            if clip_lower_bounds {
+                split_world_z
+            } else {
+                orig.bounds[5]
+            },
+        ],
+        transform: orig.transform,
+        size_x: orig.size_x,
+        size_y: orig.size_y,
+        size_z: if clip_lower_bounds { split_z } else { orig_sz },
+        normals_mode: orig.normals_mode,
+        voxels: lower_voxels,
+        native_spans: None,
+    };
+    let upper_limb = VxlLimb {
+        name: upper_name.to_string(),
+        scale: orig.scale,
+        bounds: [
+            orig.bounds[0],
+            orig.bounds[1],
+            split_world_z,
+            orig.bounds[3],
+            orig.bounds[4],
+            orig.bounds[5],
+        ],
+        transform: orig.transform,
+        size_x: orig.size_x,
+        size_y: orig.size_y,
+        size_z: upper_sz,
+        normals_mode: orig.normals_mode,
+        voxels: upper_voxels,
+        native_spans: None,
+    };
+    [lower_limb, upper_limb]
+}
+
+fn split_vxl_upper_groups<F>(
+    orig: &VxlLimb,
+    split_z: u8,
+    lower_name: &str,
+    upper_names: &[&str],
+    classify_upper: F,
+) -> Vec<VxlLimb>
+where
+    F: Fn(&VxlVoxel, f32, f32) -> Option<usize>,
+{
+    let orig_sx = orig.size_x.max(1);
+    let orig_sy = orig.size_y.max(1);
+    let orig_sz = orig.size_z.max(1);
+    let split_z = split_z.min(orig_sz.saturating_sub(1)).max(1);
+    let upper_sz = orig_sz.saturating_sub(split_z).max(1);
+    let step_x = (orig.bounds[3] - orig.bounds[0]) / f32::from(orig_sx);
+    let step_y = (orig.bounds[4] - orig.bounds[1]) / f32::from(orig_sy);
+    let scale_z = (orig.bounds[5] - orig.bounds[2]) / f32::from(orig_sz);
+    let split_world_z = orig.bounds[2] + scale_z * f32::from(split_z);
+    let mut lower_voxels = Vec::new();
+    let mut upper_buckets = vec![Vec::new(); upper_names.len()];
+    for mut v in orig.voxels.iter().copied() {
+        if v.z >= split_z {
+            let vx = orig.bounds[0] + (f32::from(v.x) + 0.5) * step_x;
+            let vy = orig.bounds[1] + (f32::from(v.y) + 0.5) * step_y;
+            if let Some(slot) = classify_upper(&v, vx, vy)
+                && let Some(bucket) = upper_buckets.get_mut(slot)
+            {
+                v.z -= split_z;
+                bucket.push(v);
+                continue;
+            }
+        }
+        lower_voxels.push(v);
+    }
+    let mut limbs = Vec::with_capacity(1 + upper_names.len());
+    limbs.push(VxlLimb {
+        name: lower_name.to_string(),
+        scale: orig.scale,
+        bounds: orig.bounds,
+        transform: orig.transform,
+        size_x: orig.size_x,
+        size_y: orig.size_y,
+        size_z: orig_sz,
+        normals_mode: orig.normals_mode,
+        voxels: lower_voxels,
+        native_spans: None,
+    });
+    for (name, voxels) in upper_names.iter().zip(upper_buckets) {
+        limbs.push(VxlLimb {
+            name: (*name).to_string(),
+            scale: orig.scale,
+            bounds: [
+                orig.bounds[0],
+                orig.bounds[1],
+                split_world_z,
+                orig.bounds[3],
+                orig.bounds[4],
+                orig.bounds[5],
+            ],
+            transform: orig.transform,
+            size_x: orig.size_x,
+            size_y: orig.size_y,
+            size_z: upper_sz,
+            normals_mode: orig.normals_mode,
+            voxels,
+            native_spans: None,
+        });
+    }
+    limbs
+}
+
+fn split_vxl_limb_by_z(
+    orig: &VxlLimb,
+    split_z: u8,
+    lower_name: &str,
+    upper_name: &str,
+) -> [VxlLimb; 2] {
+    split_vxl_limb_by_pred(orig, split_z, lower_name, upper_name, true, |v| {
+        v.z >= split_z
+    })
+}
+
+/// Extract the 6-connected upper component within `z >= min_z` reachable from any voxel at
+/// `z >= seed_min_z`, keeping detached secondary upper parts (e.g. a small lower side dish)
+/// unbroken in the lower limb.
+fn split_vxl_upper_component_at_z(
+    orig: &VxlLimb,
+    min_z: u8,
+    seed_min_z: u8,
+    lower_name: &str,
+    upper_name: &str,
+) -> [VxlLimb; 2] {
+    let mut upper_set: HashSet<(u8, u8, u8)> = HashSet::new();
+    let candidates: HashSet<(u8, u8, u8)> = orig
+        .voxels
+        .iter()
+        .filter(|v| v.z >= min_z)
+        .map(|v| (v.x, v.y, v.z))
+        .collect();
+    let mut queue: VecDeque<(u8, u8, u8)> = candidates
+        .iter()
+        .copied()
+        .filter(|&(_, _, z)| z >= seed_min_z)
+        .collect();
+    for &p in &queue {
+        upper_set.insert(p);
+    }
+    while let Some((x, y, z)) = queue.pop_front() {
+        let neighbors = [
+            (x.checked_add(1), Some(y), Some(z)),
+            (x.checked_sub(1), Some(y), Some(z)),
+            (Some(x), y.checked_add(1), Some(z)),
+            (Some(x), y.checked_sub(1), Some(z)),
+            (Some(x), Some(y), z.checked_add(1)),
+            (Some(x), Some(y), z.checked_sub(1)),
+        ];
+        for (nx, ny, nz) in neighbors {
+            if let (Some(nx), Some(ny), Some(nz)) = (nx, ny, nz) {
+                let np = (nx, ny, nz);
+                if candidates.contains(&np) && upper_set.insert(np) {
+                    queue.push_back(np);
+                }
+            }
+        }
+    }
+    split_vxl_limb_by_pred(orig, min_z, lower_name, upper_name, false, |v| {
+        upper_set.contains(&(v.x, v.y, v.z))
+    })
+}
+
+fn ratio_split_z(orig: &VxlLimb, z_frac: f32) -> u8 {
+    let max_z = orig.size_z.saturating_sub(1).max(1);
+    (f32::from(orig.size_z.max(1)) * z_frac)
+        .round()
+        .clamp(1.0, f32::from(max_z)) as u8
+}
+
+/// Split an exported 2-post Allied Wall (`GAWALL.vxl`) into 3 grounded, centered modular limbs:
+///   - limb 0 `"POST"`: end pillar centered at (0, 0, z>=0)
+///   - limb 1 `"ARM"`: 0.52-cell connecting span extending along +X `[0 .. +22]` from center
+///   - limb 2 `"STRAIGHT"`: 1.04-cell continuous straight span centered at `[-22 .. +22]`
+fn split_gawall_into_modular_limbs(orig: &VxlLimb) -> Vec<VxlLimb> {
+    let sx = orig.size_x.max(1);
+    let sy = orig.size_y.max(1);
+    let sz = orig.size_z.max(1);
+    let step_x = (orig.bounds[3] - orig.bounds[0]) / f32::from(sx);
+    let step_y = (orig.bounds[4] - orig.bounds[1]) / f32::from(sy);
+    let step_z = (orig.bounds[5] - orig.bounds[2]) / f32::from(sz);
+
+    // Compute exact post-1 centroid and mid-span X centerline directly from voxels.
+    let mut post_vx_sum = 0.0_f64;
+    let mut post_vy_sum = 0.0_f64;
+    let mut post_n = 0_u64;
+    let mut post_min_z = u8::MAX;
+    let mut mid_vx_sum = 0.0_f64;
+    let mut mid_n = 0_u64;
+    let mut mid_min_z = u8::MAX;
+    for v in &orig.voxels {
+        let vx = orig.bounds[0] + (f32::from(v.x) + 0.5) * step_x;
+        let vy = orig.bounds[1] + (f32::from(v.y) + 0.5) * step_y;
+        if f32::from(v.y) <= f32::from(sy) * 0.205 {
+            post_vx_sum += f64::from(vx);
+            post_vy_sum += f64::from(vy);
+            post_n += 1;
+            post_min_z = post_min_z.min(v.z);
+        } else if f32::from(v.y) >= f32::from(sy) * 0.28 && f32::from(v.y) <= f32::from(sy) * 0.72 {
+            mid_vx_sum += f64::from(vx);
+            mid_n += 1;
+            mid_min_z = mid_min_z.min(v.z);
+        }
+    }
+    let post_cx = if post_n > 0 { (post_vx_sum / post_n as f64) as f32 } else { 0.0 };
+    let post_cy = if post_n > 0 { (post_vy_sum / post_n as f64) as f32 } else { 0.0 };
+    let post_z_shift = if post_min_z == u8::MAX { 0 } else { post_min_z };
+    let mid_cx = if mid_n > 0 { (mid_vx_sum / mid_n as f64) as f32 } else { 0.0 };
+    let mid_z_shift = if mid_min_z == u8::MAX { 0 } else { mid_min_z };
+
+    // 0. POST limb (y <= 20.5% of sy), shifted horizontally to center at (0, 0) and grounded at z=0
+    let post_max_y_idx = ((f32::from(sy) * 0.205).floor() as usize).min(usize::from(sy.saturating_sub(1)));
+    let post_sy = (post_max_y_idx + 1).max(1) as u8;
+    let mut post_voxels = Vec::new();
+    for mut v in orig.voxels.iter().copied() {
+        if usize::from(v.y) <= post_max_y_idx {
+            v.z = v.z.saturating_sub(post_z_shift);
+            post_voxels.push(v);
+        }
+    }
+    let post_limb = VxlLimb {
+        name: "POST".to_string(),
+        scale: orig.scale,
+        bounds: [
+            orig.bounds[0] - post_cx,
+            orig.bounds[1] - post_cy,
+            0.0,
+            orig.bounds[0] - post_cx + f32::from(sx) * step_x,
+            orig.bounds[1] - post_cy + f32::from(post_sy) * step_y,
+            step_z * f32::from(sz.saturating_sub(post_z_shift).max(1)),
+        ],
+        transform: orig.transform,
+        size_x: sx,
+        size_y: post_sy,
+        size_z: sz.saturating_sub(post_z_shift).max(1),
+        normals_mode: orig.normals_mode,
+        voxels: post_voxels,
+        native_spans: None,
+    };
+
+    // Helper: slice mid-span along Y [y0..=y1], rotate -90 deg around Z so span aligns with +X
+    // starting at `x_origin`, centered around mid_cx along Y, and grounded at z=0.
+    let build_span = |name: &str, half_len_vxl: f32, x_origin: f32| -> VxlLimb {
+        let len_vxl = if x_origin == 0.0 { half_len_vxl } else { half_len_vxl * 2.0 };
+        let cols = ((len_vxl / step_y.max(0.01)).round() as usize).clamp(4, usize::from(sy));
+        let y_mid = usize::from(sy) / 2;
+        let y_start = y_mid.saturating_sub(cols / 2);
+        let y_end = (y_start + cols).min(usize::from(sy));
+        let span_nx = (y_end - y_start).max(1) as u8;
+        let span_ny = sx;
+        let mut voxels = Vec::new();
+        for mut v in orig.voxels.iter().copied() {
+            let yi = usize::from(v.y);
+            if yi >= y_start && yi < y_end {
+                let new_x = (yi - y_start) as u8;
+                let new_y = sx.saturating_sub(1).saturating_sub(v.x);
+                v.x = new_x;
+                v.y = new_y;
+                v.z = v.z.saturating_sub(mid_z_shift);
+                voxels.push(v);
+            }
+        }
+        let span_world_x = f32::from(span_nx) * step_y;
+        let min_y_new = -(orig.bounds[3] - mid_cx);
+        let max_y_new = -(orig.bounds[0] - mid_cx);
+        VxlLimb {
+            name: name.to_string(),
+            scale: orig.scale,
+            bounds: [
+                x_origin,
+                min_y_new,
+                0.0,
+                x_origin + span_world_x,
+                max_y_new,
+                step_z * f32::from(sz.saturating_sub(mid_z_shift).max(1)),
+            ],
+            transform: orig.transform,
+            size_x: span_nx,
+            size_y: span_ny,
+            size_z: sz.saturating_sub(mid_z_shift).max(1),
+            normals_mode: orig.normals_mode,
+            voxels,
+            native_spans: None,
+        }
+    };
+
+    let arm_limb = build_span("ARM", 22.0, 0.0);
+    let straight_limb = build_span("STRAIGHT", 22.2, -22.2);
+    vec![post_limb, arm_limb, straight_limb]
+}
+
+fn load_custom_vxl_from_disk(upper_type_id: &str) -> Option<(VxlFile, Option<HvaFile>)> {
+    let mut names = vec![upper_type_id];
+    if let Some(alias) = custom_vxl_asset_alias(upper_type_id) {
+        names.push(alias);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    let mut vxl_path = None;
+    for name in names {
+        let vxl_rel = format!("assets_3d/{name}.vxl");
+        let rel_path = std::path::PathBuf::from(&vxl_rel);
+        if rel_path.is_file() {
+            vxl_path = Some(rel_path);
+            break;
+        }
+        if let Some(dir) = &exe_dir {
+            let exe_path = dir.join(&vxl_rel);
+            if exe_path.is_file() {
+                vxl_path = Some(exe_path);
+                break;
+            }
+        }
+    }
+    let vxl_path = vxl_path?;
+    let (mut vxl, hva) = read_vxl_and_hva(&vxl_path)?;
+    // GAPILL.vxl / GAWALL.vxl encode a positive Z offset on bounds even though voxels start at z = 0,
+    // which floats the model above terrain. Shift their Z bounds down so they sit flush at z = 0.
+    if upper_type_id == "GAPILL" {
+        for limb in &mut vxl.limbs {
+            if limb.bounds[2] > 0.01 {
+                let dz = limb.bounds[2];
+                limb.bounds[2] = 0.0;
+                limb.bounds[5] -= dz;
+            }
+        }
+    } else if upper_type_id == "GAWALL" && vxl.limbs.len() == 1 && vxl.limbs[0].size_y >= 100 {
+        vxl.limbs = split_gawall_into_modular_limbs(&vxl.limbs[0]);
+        vxl.limb_count = vxl.limbs.len() as u32;
+    }
+    // NAMISL.vxl packs the missile (z < 54) underneath the octagonal silo pad (z >= 54),
+    // which floats the entire bunker in mid-air balanced on top of the rocket. Split into:
+    //   limb 0 = Silo Bunker Housing seated flush on ground (z >= 54 shifted to z = 0)
+    //   limb 1 = Nuclear Missile core (z < 54) concealed inside silo pit until launch
+    if upper_type_id == "NAMISL" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 90 {
+        let [mut missile_limb, mut silo_limb] =
+            split_vxl_limb_by_z(&vxl.limbs[0], 54, "MISSILE", "SILO_BASE");
+        let silo_h = silo_limb.bounds[5] - silo_limb.bounds[2];
+        silo_limb.bounds[2] = 0.0;
+        silo_limb.bounds[5] = silo_h;
+        missile_limb.bounds[2] = 0.0;
+        missile_limb.bounds[5] -= vxl.limbs[0].bounds[2];
+        vxl.limbs = vec![silo_limb, missile_limb];
+        vxl.limb_count = 2;
+    } else if upper_type_id == "NARADR" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 85 {
+        // Keep the small front-right secondary dome unbroken in BODY while extracting only
+        // the tall main parabolic radar dish & upper pedestal neck (adaptive Z scaling) into RADAR.
+        let min_z = ratio_split_z(&vxl.limbs[0], 0.450);
+        let seed_min_z = ratio_split_z(&vxl.limbs[0], 0.481);
+        let [body_limb, radar_limb] =
+            split_vxl_upper_component_at_z(&vxl.limbs[0], min_z, seed_min_z, "BODY", "RADAR");
+        vxl.limbs = vec![body_limb, radar_limb];
+        vxl.limb_count = 2;
+    } else if upper_type_id == "GAROBO" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 80 {
+        // Split the 3 rotating reflector dishes cleanly above each tower's dark conical cap:
+        // - z >= 49 in each tower quadrant belongs wholly to DISH_0..2
+        // - z == 48 keeps the central dark cone summit (radius <= 5.5 from tower axis, except
+        //   the inner reflector neck on T2 at vx > 10.8, vy < -28.9) fixed on BODY
+        // - z == 47 pulls only the lowest outer overhanging dish tips (radius > 6.5) into DISH_i
+        vxl.limbs = split_vxl_upper_groups(
+            &vxl.limbs[0],
+            47,
+            "BODY",
+            &["DISH_0", "DISH_1", "DISH_2"],
+            |v, vx, vy| {
+                if vx < -12.0 {
+                    let r = (vx - (-34.31)).hypot(vy - 0.79);
+                    let in_dish = v.z >= 49 || (v.z == 48 && r > 5.5) || (v.z == 47 && r > 6.5);
+                    in_dish.then_some(1)
+                } else if vy > 8.0 && vx > 2.0 {
+                    let r = (vx - 15.26).hypot(vy - 17.12);
+                    let in_dish = v.z >= 49 || (v.z == 48 && r > 5.5) || (v.z == 47 && r > 6.5);
+                    in_dish.then_some(0)
+                } else if vy < -12.0 && vx > 2.0 {
+                    let r = (vx - 7.28).hypot(vy - (-28.18));
+                    let in_t2_neck = vx > 10.8 && vy < -28.9;
+                    let in_dish = v.z >= 49
+                        || (v.z == 48 && (r > 5.5 || (r > 4.0 && in_t2_neck)))
+                        || (v.z == 47 && r > 6.5);
+                    in_dish.then_some(2)
+                } else {
+                    None
+                }
+            },
+        );
+        vxl.limb_count = vxl.limbs.len() as u32;
+    } else if upper_type_id == "GASPYSAT" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 80 {
+        // Split the upper small radar dish on the left column (x < -12, y < -2) dynamically at its narrow neck
+        let sz = ratio_split_z(&vxl.limbs[0], 0.787);
+        vxl.limbs = split_vxl_upper_groups(&vxl.limbs[0], sz, "BODY", &["SMALL_DISH"], |_, vx, vy| {
+            (vx < -12.0 && vy < -2.0).then_some(0)
+        });
+        vxl.limb_count = vxl.limbs.len() as u32;
+    } else if upper_type_id == "YACNST" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 100 {
+        // Adaptive-resolution Yuri Construction Yard: spin upper tower dish at (16.25, 54.75)
+        let sz = ratio_split_z(&vxl.limbs[0], 0.618);
+        vxl.limbs = split_vxl_upper_groups(&vxl.limbs[0], sz, "BODY", &["TOP_SPINNER"], |_, vx, vy| {
+            (vx > 2.0 && vy > 40.0).then_some(0)
+        });
+        vxl.limb_count = vxl.limbs.len() as u32;
+    } else if upper_type_id == "YAWEAP" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 100 {
+        // Adaptive-resolution Yuri War Factory: spin left tower forked beacon at (-49.0, -1.7)
+        let sz = ratio_split_z(&vxl.limbs[0], 0.652);
+        vxl.limbs = split_vxl_upper_groups(&vxl.limbs[0], sz, "BODY", &["BEACON_HEAD"], |_, vx, vy| {
+            (vx < -34.0 && vy > -15.0 && vy < 12.0).then_some(0)
+        });
+        vxl.limb_count = vxl.limbs.len() as u32;
+    } else if upper_type_id == "YATECH" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 120 {
+        // Adaptive-resolution Yuri Battle Lab: spin ONLY front-left upper antenna vane (-30.3, -2.5)
+        // while keeping the taller stationary rear spire (vx >= -21.0) fixed on BODY.
+        let sz = ratio_split_z(&vxl.limbs[0], 0.749);
+        vxl.limbs = split_vxl_upper_groups(&vxl.limbs[0], sz, "BODY", &["TECH_SPINNER"], |_, vx, vy| {
+            (vx < -21.0 && vy > -15.0 && vy < 10.0).then_some(0)
+        });
+        vxl.limb_count = vxl.limbs.len() as u32;
+    } else if upper_type_id != "GAWALL" && vxl.limbs.len() == 1 {
+        // Split movable upper parts dynamically (scaled to limb.size_z so adaptive resolutions work)
+        let split_spec = match upper_type_id {
+            "ATESLA" if vxl.limbs[0].size_z >= 80 => Some((0.75_f32, "BODY", "PRISM_HEAD")),
+            "GAAIRC" | "AMRADR" if vxl.limbs[0].size_z >= 70 => Some((0.785, "BODY", "RADAR")),
+            "NAPSIS" if vxl.limbs[0].size_z >= 85 => Some((0.427, "BODY", "SENSOR_ARM")),
+            "YAPSYT" if vxl.limbs[0].size_z >= 80 => Some((0.302, "BODY", "PSY_HEAD")),
+            "NADEPT" if vxl.limbs[0].size_z >= 50 => Some((0.488, "BODY", "CRANE")),
+            "NAFLAK" if vxl.limbs[0].size_z >= 80 => Some((0.135, "BODY", "TURRET")),
+            "GTGCAN" if vxl.limbs[0].size_z >= 45 => Some((0.35, "BASE", "TURRET")),
+            _ => None,
+        };
+        if let Some((z_frac, base_name, top_name)) = split_spec {
+            let split_z = ratio_split_z(&vxl.limbs[0], z_frac);
+            let [base_limb, top_limb] =
+                split_vxl_limb_by_z(&vxl.limbs[0], split_z, base_name, top_name);
+            vxl.limbs = vec![base_limb, top_limb];
+            vxl.limb_count = 2;
+        }
+    }
+    log::info!("Loaded custom 3D VXL asset: {}", vxl_path.display());
+    Some((vxl, hva))
+}
+
+fn load_custom_glb_from_disk(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &BatchRenderer,
+    upper_type_id: &str,
+) -> Option<GpuTexturedMesh> {
+    let glb_rel = format!("assets_3d/{upper_type_id}.glb");
+    let mut candidates = vec![std::path::PathBuf::from(&glb_rel)];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(&glb_rel));
+    }
+    let glb_path = candidates.into_iter().find(|p| p.is_file())?;
+    let bytes = std::fs::read(&glb_path).ok()?;
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != 2 {
+        return None;
+    }
+
+    let mut offset = 12usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let payload_start = offset + 8;
+        let payload_end = payload_start.checked_add(chunk_len)?;
+        if payload_end > bytes.len() {
+            return None;
+        }
+        if chunk_type == b"JSON" && json_slice.is_none() {
+            json_slice = Some(&bytes[payload_start..payload_end]);
+        } else if chunk_type == b"BIN\0" && bin_slice.is_none() {
+            bin_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        offset = payload_end;
+    }
+
+    let doc: serde_json::Value = serde_json::from_slice(json_slice?).ok()?;
+    let bin = bin_slice?;
+    let accessors = doc.get("accessors")?.as_array()?;
+    let buffer_views = doc.get("bufferViews")?.as_array()?;
+    let meshes = doc.get("meshes")?.as_array()?;
+
+    let view_bytes = |acc_idx: usize| -> Option<(&[u8], usize, usize, u64)> {
+        let acc = accessors.get(acc_idx)?;
+        let bv_idx = acc.get("bufferView")?.as_u64()? as usize;
+        let bv = buffer_views.get(bv_idx)?;
+        let bv_off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let acc_off = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let bv_len = bv.get("byteLength")?.as_u64()? as usize;
+        let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let count = acc.get("count")?.as_u64()? as usize;
+        let comp = acc.get("componentType")?.as_u64()?;
+        let start = bv_off.checked_add(acc_off)?;
+        let end = bv_off.checked_add(bv_len)?;
+        if end > bin.len() || start > end {
+            return None;
+        }
+        Some((&bin[start..end], count, stride, comp))
+    };
+
+    let read_vec3_f32 = |acc_idx: usize| -> Option<Vec<[f32; 3]>> {
+        let (raw, count, stride, _) = view_bytes(acc_idx)?;
+        let step = stride.max(12);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + 12 > raw.len() {
+                return None;
+            }
+            out.push([
+                f32::from_le_bytes(raw[off..off + 4].try_into().ok()?),
+                f32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?),
+                f32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?),
+            ]);
+        }
+        Some(out)
+    };
+
+    let read_vec2_f32 = |acc_idx: usize| -> Option<Vec<[f32; 2]>> {
+        let (raw, count, stride, _) = view_bytes(acc_idx)?;
+        let step = stride.max(8);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + 8 > raw.len() {
+                return None;
+            }
+            out.push([
+                f32::from_le_bytes(raw[off..off + 4].try_into().ok()?),
+                f32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?),
+            ]);
+        }
+        Some(out)
+    };
+
+    let mut primitives: Vec<GpuMeshPrimitive> = Vec::new();
+    let mut max_local_y: f32 = 0.25;
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+
+    for mesh in meshes {
+        let Some(prims) = mesh.get("primitives").and_then(|p| p.as_array()) else {
+            continue;
+        };
+        let is_bridge_mesh = upper_type_id.starts_with("BRIDGE_");
+        for (prim_idx, prim) in prims.iter().enumerate() {
+            let attrs = prim.get("attributes")?;
+            let pos_acc = attrs.get("POSITION")?.as_u64()? as usize;
+            let positions = read_vec3_f32(pos_acc)?;
+            let normals = attrs
+                .get("NORMAL")
+                .and_then(|v| v.as_u64())
+                .and_then(|idx| read_vec3_f32(idx as usize))
+                .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+            let uvs = attrs
+                .get("TEXCOORD_0")
+                .and_then(|v| v.as_u64())
+                .and_then(|idx| read_vec2_f32(idx as usize))
+                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+
+            let tex_bv_idx = prim
+                .get("material")
+                .and_then(|m| m.as_u64())
+                .and_then(|mat_idx| {
+                    doc.get("materials")?
+                        .get(mat_idx as usize)?
+                        .get("pbrMetallicRoughness")?
+                        .get("baseColorTexture")?
+                        .get("index")?
+                        .as_u64()
+                })
+                .and_then(|tex_idx| {
+                    doc.get("textures")?
+                        .get(tex_idx as usize)?
+                        .get("source")?
+                        .as_u64()
+                })
+                .and_then(|img_idx| {
+                    doc.get("images")?
+                        .get(img_idx as usize)?
+                        .get("bufferView")?
+                        .as_u64()
+                })
+                .map(|b| b as usize);
+
+            let mut verts = Vec::with_capacity(positions.len());
+            let prim_y_bias = if is_bridge_mesh {
+                (prim_idx as f32) * 0.0025
+            } else {
+                0.0
+            };
+            for i in 0..positions.len() {
+                let mut pos = positions[i];
+                pos[1] += prim_y_bias;
+                max_local_y = max_local_y.max(pos[1]);
+                for axis in 0..3 {
+                    bounds_min[axis] = bounds_min[axis].min(pos[axis]);
+                    bounds_max[axis] = bounds_max[axis].max(pos[axis]);
+                }
+                let normal = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                let uv = uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                verts.push(MeshVertex { pos, normal, uv });
+            }
+
+            let mut indices = Vec::new();
+            if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
+                let (raw, count, stride, comp) = view_bytes(idx_acc as usize)?;
+                indices.reserve(count);
+                match comp {
+                    5125 => {
+                        let step = stride.max(4);
+                        for i in 0..count {
+                            let off = i * step;
+                            if off + 4 > raw.len() {
+                                return None;
+                            }
+                            indices.push(u32::from_le_bytes(raw[off..off + 4].try_into().ok()?));
+                        }
+                    }
+                    5123 => {
+                        let step = stride.max(2);
+                        for i in 0..count {
+                            let off = i * step;
+                            if off + 2 > raw.len() {
+                                return None;
+                            }
+                            indices.push(
+                                u16::from_le_bytes(raw[off..off + 2].try_into().ok()?) as u32,
+                            );
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                indices.extend(0..positions.len() as u32);
+            }
+
+            if verts.is_empty() || indices.is_empty() {
+                continue;
+            }
+
+            let base_color_factor = prim
+                .get("material")
+                .and_then(|m| m.as_u64())
+                .and_then(|mat_idx| doc.get("materials")?.get(mat_idx as usize))
+                .and_then(|mat| mat.get("pbrMetallicRoughness"))
+                .and_then(|pbr| pbr.get("baseColorFactor"))
+                .and_then(|v| v.as_array())
+                .filter(|arr| arr.len() >= 3)
+                .map(|arr| {
+                    let lin_to_srgb = |x: f64| -> u8 {
+                        let c = (x as f32).clamp(0.0, 1.0);
+                        let s = if c <= 0.003_130_8 {
+                            c * 12.92
+                        } else {
+                            1.055 * c.powf(1.0 / 2.4) - 0.055
+                        };
+                        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+                    };
+                    let r = arr[0].as_f64().map_or(255, lin_to_srgb);
+                    let g = arr[1].as_f64().map_or(255, lin_to_srgb);
+                    let b = arr[2].as_f64().map_or(255, lin_to_srgb);
+                    let a = arr
+                        .get(3)
+                        .and_then(|v| v.as_f64())
+                        .map_or(255, |x| ((x as f32).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    vec![r, g, b, a]
+                });
+
+            let (rgba, tex_w, tex_h) = if let Some(bv_idx) = tex_bv_idx
+                && let Some(bv) = buffer_views.get(bv_idx)
+                && let (Some(bv_off), Some(bv_len)) = (
+                    bv.get("byteOffset").and_then(|v| v.as_u64()),
+                    bv.get("byteLength").and_then(|v| v.as_u64()),
+                )
+                && let Some(img_bytes) = bin.get(bv_off as usize..(bv_off + bv_len) as usize)
+                && let Ok(img) = image::load_from_memory(img_bytes)
+            {
+                let rgba8 = img.to_rgba8();
+                let (w, h) = rgba8.dimensions();
+                (rgba8.into_raw(), w, h)
+            } else if let Some(rgba_solid) = base_color_factor {
+                (rgba_solid, 1, 1)
+            } else {
+                (vec![255u8; 4], 1, 1)
+            };
+
+            total_verts += verts.len();
+            total_tris += indices.len() / 3;
+            let texture = batch.create_mipmapped_linear_texture_on_device(device, queue, &rgba, tex_w, tex_h);
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world_3d_glb_vbuf"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world_3d_glb_ibuf"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            primitives.push(GpuMeshPrimitive {
+                vbuf,
+                ibuf,
+                index_count: indices.len() as u32,
+                texture,
+            });
+        }
+    }
+
+    if primitives.is_empty() {
+        return None;
+    }
+
+    log::info!(
+        "Loaded custom 3D GLB asset: {} ({} prims, {} verts, {} tris, top_y {:.2})",
+        glb_path.display(),
+        primitives.len(),
+        total_verts,
+        total_tris,
+        max_local_y,
+    );
+    let local_bounds = if bounds_min[0].is_finite() && bounds_max[0].is_finite() {
+        (bounds_min, bounds_max)
+    } else {
+        ([-0.5, 0.0, -0.5], [0.5, max_local_y, 0.5])
+    };
+    Some(GpuTexturedMesh {
+        primitives,
+        max_local_y,
+        local_bounds,
+    })
+}
+
+fn sample_anim_vec3(times: &[f32], vals: &[Vec3], t: f32) -> Vec3 {
+    if times.is_empty() || vals.is_empty() {
+        return Vec3::ZERO;
+    }
+    if times.len() == 1 || t <= times[0] {
+        return vals[0];
+    }
+    let last = times.len() - 1;
+    if t >= times[last] {
+        return vals[last];
+    }
+    let idx = times.partition_point(|&tk| tk <= t).saturating_sub(1).min(last - 1);
+    let t0 = times[idx];
+    let t1 = times[idx + 1];
+    let u = if (t1 - t0).abs() > 1e-6 {
+        ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    vals[idx].lerp(vals[idx + 1], u)
+}
+
+fn sample_anim_quat(times: &[f32], vals: &[glam::Quat], t: f32) -> glam::Quat {
+    if times.is_empty() || vals.is_empty() {
+        return glam::Quat::IDENTITY;
+    }
+    if times.len() == 1 || t <= times[0] {
+        return vals[0];
+    }
+    let last = times.len() - 1;
+    if t >= times[last] {
+        return vals[last];
+    }
+    let idx = times.partition_point(|&tk| tk <= t).saturating_sub(1).min(last - 1);
+    let t0 = times[idx];
+    let t1 = times[idx + 1];
+    let u = if (t1 - t0).abs() > 1e-6 {
+        ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    vals[idx].slerp(vals[idx + 1], u)
+}
+
+fn load_viewmodel_glb_from_disk(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &BatchRenderer,
+    upper_type_id: &str,
+) -> Option<GlbHierarchyMesh> {
+    let glb_rel = format!("assets_3d/viewmodels/{upper_type_id}.glb");
+    let mut candidates = vec![std::path::PathBuf::from(&glb_rel)];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(&glb_rel));
+    }
+    let glb_path = candidates.into_iter().find(|p| p.is_file())?;
+    let bytes = std::fs::read(&glb_path).ok()?;
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return None;
+    }
+    if u32::from_le_bytes(bytes[4..8].try_into().ok()?) != 2 {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let payload_start = offset + 8;
+        let payload_end = payload_start.checked_add(chunk_len)?;
+        if payload_end > bytes.len() {
+            return None;
+        }
+        if chunk_type == b"JSON" && json_slice.is_none() {
+            json_slice = Some(&bytes[payload_start..payload_end]);
+        } else if chunk_type == b"BIN\0" && bin_slice.is_none() {
+            bin_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        offset = payload_end;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(json_slice?).ok()?;
+    let bin = bin_slice?;
+    let accessors = doc.get("accessors")?.as_array()?;
+    let buffer_views = doc.get("bufferViews")?.as_array()?;
+    let raw_meshes = doc.get("meshes")?.as_array()?;
+    let raw_nodes = doc.get("nodes")?.as_array()?;
+
+    let view_bytes = |acc_idx: usize| -> Option<(&[u8], usize, usize, u64)> {
+        let acc = accessors.get(acc_idx)?;
+        let bv_idx = acc.get("bufferView")?.as_u64()? as usize;
+        let bv = buffer_views.get(bv_idx)?;
+        let bv_off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let acc_off = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let bv_len = bv.get("byteLength")?.as_u64()? as usize;
+        let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let count = acc.get("count")?.as_u64()? as usize;
+        let comp = acc.get("componentType")?.as_u64()?;
+        let start = bv_off.checked_add(acc_off)?;
+        let end = bv_off.checked_add(bv_len)?;
+        if end > bin.len() || start > end {
+            return None;
+        }
+        Some((&bin[start..end], count, stride, comp))
+    };
+    let read_f32_scalar = |acc_idx: usize| -> Option<Vec<f32>> {
+        let (raw, count, stride, _) = view_bytes(acc_idx)?;
+        let step = stride.max(4);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + 4 > raw.len() {
+                return None;
+            }
+            out.push(f32::from_le_bytes(raw[off..off + 4].try_into().ok()?));
+        }
+        Some(out)
+    };
+    let read_vec2_f32 = |acc_idx: usize| -> Option<Vec<[f32; 2]>> {
+        let (raw, count, stride, _) = view_bytes(acc_idx)?;
+        let step = stride.max(8);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + 8 > raw.len() {
+                return None;
+            }
+            out.push([
+                f32::from_le_bytes(raw[off..off + 4].try_into().ok()?),
+                f32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?),
+            ]);
+        }
+        Some(out)
+    };
+    let read_vec3_f32 = |acc_idx: usize| -> Option<Vec<[f32; 3]>> {
+        let (raw, count, stride, _) = view_bytes(acc_idx)?;
+        let step = stride.max(12);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + 12 > raw.len() {
+                return None;
+            }
+            out.push([
+                f32::from_le_bytes(raw[off..off + 4].try_into().ok()?),
+                f32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?),
+                f32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?),
+            ]);
+        }
+        Some(out)
+    };
+    let read_quat_f32 = |acc_idx: usize| -> Option<Vec<glam::Quat>> {
+        let (raw, count, stride, _) = view_bytes(acc_idx)?;
+        let step = stride.max(16);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = i * step;
+            if off + 16 > raw.len() {
+                return None;
+            }
+            let x = f32::from_le_bytes(raw[off..off + 4].try_into().ok()?);
+            let y = f32::from_le_bytes(raw[off + 4..off + 8].try_into().ok()?);
+            let z = f32::from_le_bytes(raw[off + 8..off + 12].try_into().ok()?);
+            let w = f32::from_le_bytes(raw[off + 12..off + 16].try_into().ok()?);
+            out.push(glam::Quat::from_xyzw(x, y, z, w).normalize());
+        }
+        Some(out)
+    };
+
+    let lin_to_srgb = |x: f64| -> u8 {
+        let c = (x as f32).clamp(0.0, 1.0);
+        let s = if c <= 0.003_130_8 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+
+    let mut meshes = Vec::with_capacity(raw_meshes.len());
+    for mesh in raw_meshes {
+        let mut prims_out = Vec::new();
+        if let Some(prims) = mesh.get("primitives").and_then(|p| p.as_array()) {
+            for prim in prims {
+                let Some(attrs) = prim.get("attributes") else { continue; };
+                let Some(pos_acc) = attrs.get("POSITION").and_then(|v| v.as_u64()) else { continue; };
+                let Some(positions) = read_vec3_f32(pos_acc as usize) else { continue; };
+                let normals = attrs
+                    .get("NORMAL")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|idx| read_vec3_f32(idx as usize))
+                    .unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; positions.len()]);
+                let uvs = attrs
+                    .get("TEXCOORD_0")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|idx| read_vec2_f32(idx as usize))
+                    .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+
+                let mat_obj = prim
+                    .get("material")
+                    .and_then(|m| m.as_u64())
+                    .and_then(|idx| doc.get("materials")?.get(idx as usize));
+                let mat_name = mat_obj
+                    .and_then(|m| m.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("");
+                let is_team_color = mat_obj
+                    .and_then(|m| m.get("extras"))
+                    .and_then(|e| e.get("teamColor"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || mat_name.starts_with("TeamColor");
+                let is_blend = mat_obj
+                    .and_then(|m| m.get("alphaMode"))
+                    .and_then(|v| v.as_str())
+                    == Some("BLEND");
+
+                let pbr = mat_obj.and_then(|m| m.get("pbrMetallicRoughness"));
+                let factor_arr = pbr.and_then(|p| p.get("baseColorFactor")).and_then(|v| v.as_array());
+                let alpha = factor_arr
+                    .and_then(|arr| arr.get(3))
+                    .and_then(|v| v.as_f64())
+                    .map_or(1.0, |x| (x as f32).clamp(0.0, 1.0));
+                let tex_bv_idx = pbr
+                    .and_then(|p| p.get("baseColorTexture")?.get("index")?.as_u64())
+                    .and_then(|ti| doc.get("textures")?.get(ti as usize)?.get("source")?.as_u64())
+                    .and_then(|ii| doc.get("images")?.get(ii as usize)?.get("bufferView")?.as_u64())
+                    .map(|b| b as usize);
+
+                let (rgba, tw, th) = if let Some(bv_idx) = tex_bv_idx
+                    && let Some(bv) = buffer_views.get(bv_idx)
+                    && let (Some(bo), Some(bl)) = (
+                        bv.get("byteOffset").and_then(|v| v.as_u64()),
+                        bv.get("byteLength").and_then(|v| v.as_u64()),
+                    )
+                    && let Some(img_bytes) = bin.get(bo as usize..(bo + bl) as usize)
+                    && let Ok(img) = image::load_from_memory(img_bytes)
+                {
+                    let r8 = img.to_rgba8();
+                    let (w, h) = r8.dimensions();
+                    (r8.into_raw(), w, h)
+                } else if is_team_color {
+                    (vec![255, 255, 255, 255], 1, 1)
+                } else if let Some(arr) = factor_arr
+                    && arr.len() >= 3
+                {
+                    let r = arr[0].as_f64().map_or(255, lin_to_srgb);
+                    let g = arr[1].as_f64().map_or(255, lin_to_srgb);
+                    let b = arr[2].as_f64().map_or(255, lin_to_srgb);
+                    (vec![r, g, b, 255], 1, 1)
+                } else {
+                    (vec![255, 255, 255, 255], 1, 1)
+                };
+
+                let mut verts = Vec::with_capacity(positions.len());
+                for i in 0..positions.len() {
+                    verts.push(MeshVertex {
+                        pos: positions[i],
+                        normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                        uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                    });
+                }
+                let mut indices = Vec::new();
+                if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
+                    let Some((raw, count, stride, comp)) = view_bytes(idx_acc as usize) else { continue; };
+                    indices.reserve(count);
+                    match comp {
+                        5125 => {
+                            let step = stride.max(4);
+                            for i in 0..count {
+                                let off = i * step;
+                                if off + 4 > raw.len() { break; }
+                                indices.push(u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+                            }
+                        }
+                        5123 => {
+                            let step = stride.max(2);
+                            for i in 0..count {
+                                let off = i * step;
+                                if off + 2 > raw.len() { break; }
+                                indices.push(u16::from_le_bytes(raw[off..off + 2].try_into().unwrap()) as u32);
+                            }
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    indices.extend(0..positions.len() as u32);
+                }
+                if verts.is_empty() || indices.is_empty() {
+                    continue;
+                }
+                let texture = batch.create_mipmapped_linear_texture_on_device(device, queue, &rgba, tw, th);
+                let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("world_3d_vm_vbuf"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("world_3d_vm_ibuf"),
+                    contents: bytemuck::cast_slice(&indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                prims_out.push(GpuViewmodelPrimitive {
+                    vbuf,
+                    ibuf,
+                    index_count: indices.len() as u32,
+                    texture,
+                    is_team_color,
+                    is_blend,
+                    alpha,
+                });
+            }
+        }
+        meshes.push(prims_out);
+    }
+
+    let mut nodes = Vec::with_capacity(raw_nodes.len());
+    let mut muzzle_nodes = Vec::new();
+    let mut payload_nodes = Vec::new();
+    for (n_idx, node) in raw_nodes.iter().enumerate() {
+        let name_lc = node
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if (name_lc.contains("rocket") || name_lc.contains("misl"))
+            && (name_lc.contains("payload") || name_lc.contains("stabilizer"))
+        {
+            payload_nodes.push(n_idx);
+        }
+        if name_lc.contains("muzzle")
+            || name_lc.contains("emitter")
+            || name_lc.contains("launch")
+            || name_lc == "torpedo"
+            || name_lc.ends_with("_mount")
+            || name_lc == "sight"
+        {
+            muzzle_nodes.push((name_lc, n_idx));
+        }
+        let mesh = node.get("mesh").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let children = node
+            .get("children")
+            .and_then(|c| c.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+            .unwrap_or_default();
+        let (base_scale, base_rot, base_trans) = if let Some(mat_arr) = node.get("matrix").and_then(|v| v.as_array())
+            && mat_arr.len() == 16
+        {
+            let mut cols = [0.0_f32; 16];
+            for (i, v) in mat_arr.iter().enumerate() {
+                cols[i] = v.as_f64().unwrap_or(0.0) as f32;
+            }
+            Mat4::from_cols_array(&cols).to_scale_rotation_translation()
+        } else {
+            let t = node.get("translation").and_then(|v| v.as_array()).map_or(Vec3::ZERO, |a| {
+                Vec3::new(
+                    a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                    a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                    a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                )
+            });
+            let r = node.get("rotation").and_then(|v| v.as_array()).map_or(glam::Quat::IDENTITY, |a| {
+                glam::Quat::from_xyzw(
+                    a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                    a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                    a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                    a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                ).normalize()
+            });
+            let s = node.get("scale").and_then(|v| v.as_array()).map_or(Vec3::ONE, |a| {
+                Vec3::new(
+                    a.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                    a.get(1).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                    a.get(2).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                )
+            });
+            (s, r, t)
+        };
+        nodes.push(GlbNode {
+            mesh,
+            children,
+            base_trans,
+            base_rot,
+            base_scale,
+        });
+    }
+
+    let scene_idx = doc.get("scene").and_then(|s| s.as_u64()).unwrap_or(0) as usize;
+    let roots: Vec<usize> = doc
+        .get("scenes")
+        .and_then(|s| s.as_array())
+        .and_then(|arr| arr.get(scene_idx))
+        .and_then(|sc| sc.get("nodes"))
+        .and_then(|n| n.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+        .unwrap_or_else(|| if nodes.is_empty() { Vec::new() } else { vec![0] });
+
+    let mut animations = HashMap::new();
+    if let Some(anims) = doc.get("animations").and_then(|a| a.as_array()) {
+        for anim in anims {
+            let Some(name) = anim.get("name").and_then(|n| n.as_str()) else { continue; };
+            let Some(channels_arr) = anim.get("channels").and_then(|c| c.as_array()) else { continue; };
+            let Some(samplers_arr) = anim.get("samplers").and_then(|s| s.as_array()) else { continue; };
+            let mut ch_list = Vec::new();
+            let mut max_dur = 0.0_f32;
+            for ch in channels_arr {
+                let Some(target) = ch.get("target") else { continue; };
+                let Some(node_idx) = target.get("node").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue; };
+                let Some(path) = target.get("path").and_then(|p| p.as_str()) else { continue; };
+                let Some(samp_idx) = ch.get("sampler").and_then(|s| s.as_u64()).map(|s| s as usize) else { continue; };
+                let Some(samp) = samplers_arr.get(samp_idx) else { continue; };
+                let Some(in_acc) = samp.get("input").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue; };
+                let Some(out_acc) = samp.get("output").and_then(|v| v.as_u64()).map(|v| v as usize) else { continue; };
+                let Some(times) = read_f32_scalar(in_acc) else { continue; };
+                if let Some(&last_t) = times.last() {
+                    max_dur = max_dur.max(last_t);
+                }
+                match path {
+                    "translation" => {
+                        if let Some(vecs) = read_vec3_f32(out_acc) {
+                            ch_list.push(GlbAnimChannel {
+                                node_idx,
+                                is_rot: false,
+                                times,
+                                values_v3: vecs.into_iter().map(Vec3::from_array).collect(),
+                                values_q: Vec::new(),
+                            });
+                        }
+                    }
+                    "rotation" => {
+                        if let Some(quats) = read_quat_f32(out_acc) {
+                            ch_list.push(GlbAnimChannel {
+                                node_idx,
+                                is_rot: true,
+                                times,
+                                values_v3: Vec::new(),
+                                values_q: quats,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !ch_list.is_empty() {
+                animations.insert(
+                    name.to_string(),
+                    GlbAnimation {
+                        duration: max_dur,
+                        channels: ch_list,
+                    },
+                );
+            }
+        }
+    }
+
+    log::info!(
+        "Loaded 1P viewmodel GLB: {} ({} nodes, {} meshes, {} anims)",
+        glb_path.display(),
+        nodes.len(),
+        meshes.len(),
+        animations.len()
+    );
+    Some(GlbHierarchyMesh {
+        nodes,
+        roots,
+        meshes,
+        animations,
+        muzzle_nodes,
+        payload_nodes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::hva_file::HvaFile;
+    use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn limb_local_transform_rotates_around_limb_pivot_not_origin_corner() {
+        let limb = VxlLimb {
+            name: "PROP".to_string(),
+            size_x: 10,
+            size_y: 10,
+            size_z: 2,
+            scale: 1.0,
+            bounds: [-5.0, -5.0, -1.0, 5.0, 5.0, 1.0],
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            normals_mode: 4,
+            voxels: Vec::new(),
+            native_spans: None,
+        };
+        let hva = HvaFile {
+            section_names: vec!["BODY".to_string(), "PROP".to_string()],
+            frame_count: 1,
+            section_count: 2,
+            transforms: vec![
+                [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 20.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        let xf = limb_local_transform_with_scale(&limb, 0, Some(&hva), 1, 1.0);
+        let hub_world = xf.transform_point3(Vec3::new(5.0, 5.0, 1.0));
+        assert!(
+            (hub_world - Vec3::new(20.0, 0.0, 0.0)).length() < 1e-4,
+            "spinning propeller hub must stay pinned at HVA mount (20, 0, 0), got {hub_world:?}"
+        );
+    }
+
+    #[test]
+    fn upper_component_split_isolates_main_dish_from_secondary_dome() {
+        let mut voxels = Vec::new();
+        for z in 0..8 {
+            voxels.push(VxlVoxel {
+                x: 2,
+                y: 2,
+                z,
+                color_index: 20,
+                normal_index: 0,
+            });
+        }
+        // Detached short secondary dome spanning z = 3..=5 must stay in BODY
+        for z in 3..=5 {
+            voxels.push(VxlVoxel {
+                x: 6,
+                y: 6,
+                z,
+                color_index: 21,
+                normal_index: 0,
+            });
+        }
+        let orig = VxlLimb {
+            name: "BODY".to_string(),
+            scale: 1.0,
+            bounds: [0.0, 0.0, 0.0, 8.0, 8.0, 8.0],
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            normals_mode: 4,
+            size_x: 8,
+            size_y: 8,
+            size_z: 8,
+            voxels,
+            native_spans: None,
+        };
+        let [body, radar] = split_vxl_upper_component_at_z(&orig, 3, 6, "BODY", "RADAR");
+        assert_eq!(radar.voxels.len(), 5, "only main z=3..=7 column belongs to RADAR");
+        assert!(radar.voxels.iter().all(|v| v.x == 2 && v.y == 2));
+        assert_eq!(body.voxels.len(), 6, "base z=0..2 plus detached z=3..5 dome stay in BODY");
+        assert!(body.voxels.iter().filter(|v| v.x == 6).count() == 3);
+    }
+
+    #[test]
+    fn split_vxl_upper_groups_keeps_inner_cone_on_body_and_moves_overhang_to_dish() {
+        let mut voxels = Vec::new();
+        // Cone center at grid (4, 4) -> vx = 0.0, vy = 0.0; overhanging rim at x=12 -> vx = 8.0
+        for z in [46_u8, 47, 48, 49] {
+            voxels.push(VxlVoxel {
+                x: 4,
+                y: 4,
+                z,
+                color_index: 58,
+                normal_index: 0,
+            });
+        }
+        voxels.push(VxlVoxel {
+            x: 12,
+            y: 4,
+            z: 47,
+            color_index: 87,
+            normal_index: 0,
+        });
+        let orig = VxlLimb {
+            name: "BODY".to_string(),
+            scale: 1.0,
+            bounds: [-4.5, -4.5, 0.0, 11.5, 11.5, 64.0],
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            normals_mode: 4,
+            size_x: 16,
+            size_y: 16,
+            size_z: 64,
+            voxels,
+            native_spans: None,
+        };
+        let limbs = split_vxl_upper_groups(&orig, 47, "BODY", &["DISH_0"], |v, vx, vy| {
+            let r = vx.hypot(vy);
+            (v.z >= 49 || (v.z == 48 && r > 5.5) || (v.z == 47 && r > 6.5)).then_some(0)
+        });
+        assert_eq!(limbs[0].voxels.len(), 3, "z=46..48 cone summit stays in BODY");
+        assert_eq!(limbs[1].voxels.len(), 2, "z=49 + z=47 overhang move to DISH_0");
+    }
+
+    #[test]
+    fn split_gawall_into_modular_limbs_grounds_post_arm_and_straight() {
+        let mut voxels = Vec::new();
+        // Post 1 at y=10 (<=20.5% of 100), Arm/Mid at y=50, both lifted at z=1..10
+        for z in 1..=10_u8 {
+            voxels.push(VxlVoxel {
+                x: 5,
+                y: 10,
+                z,
+                color_index: 42,
+                normal_index: 0,
+            });
+            voxels.push(VxlVoxel {
+                x: 5,
+                y: 50,
+                z,
+                color_index: 43,
+                normal_index: 0,
+            });
+        }
+        let orig = VxlLimb {
+            name: "BODY".to_string(),
+            scale: 1.0,
+            bounds: [-5.0, -50.0, 17.0, 15.0, 50.0, 57.0],
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            normals_mode: 4,
+            size_x: 10,
+            size_y: 100,
+            size_z: 40,
+            voxels,
+            native_spans: None,
+        };
+        let limbs = split_gawall_into_modular_limbs(&orig);
+        assert_eq!(limbs.len(), 3);
+        assert_eq!(limbs[0].name, "POST");
+        assert_eq!(limbs[1].name, "ARM");
+        assert_eq!(limbs[2].name, "STRAIGHT");
+        assert_eq!(limbs[0].bounds[2], 0.0, "post grounded at z=0");
+        assert_eq!(limbs[1].bounds[2], 0.0, "arm grounded at z=0");
+        assert!(limbs[1].voxels.iter().all(|v| v.z <= 9), "z_min shifted to 0");
+        let orig_step_y = (orig.bounds[4] - orig.bounds[1]) / f32::from(orig.size_y);
+        let post_step_y = (limbs[0].bounds[4] - limbs[0].bounds[1]) / f32::from(limbs[0].size_y);
+        assert!(
+            (post_step_y - orig_step_y).abs() < 1e-4,
+            "post Y voxel step must match source (got {post_step_y} vs {orig_step_y})"
+        );
+    }
+}
+
