@@ -58,10 +58,13 @@ pub(crate) fn observer_houses(sim: &Simulation, local: InternedId) -> Option<Vec
     if !shows_observer_sidebar(sim, local) {
         return None;
     }
-    if !matches!(
-        session.game_mode(),
-        ScenarioGameMode::Lan | ScenarioGameMode::Wol
-    ) {
+    let include_ai = session.game_mode() == ScenarioGameMode::Skirmish;
+    if !include_ai
+        && !matches!(
+            session.game_mode(),
+            ScenarioGameMode::Lan | ScenarioGameMode::Wol
+        )
+    {
         return Some(Vec::new());
     }
     Some(
@@ -70,18 +73,20 @@ pub(crate) fn observer_houses(sim: &Simulation, local: InternedId) -> Option<Vec
             .iter()
             .filter_map(|&id| {
                 let house = sim.houses().get(&id)?;
-                (house.is_human() && !house.multiplay_passive() && !session.is_observer_house(id))
-                    .then(|| ObserverHouse {
-                        house: id,
-                        kills: house.stats().kills() as i32,
-                        units: house.tracking().observer_units(),
-                        credits: crate::sim::production::credits_for_owner(
-                            sim,
-                            sim.interner().resolve(id),
-                        )
-                        .max(0),
-                        defeated: house.is_defeated(),
-                    })
+                ((include_ai || house.is_human())
+                    && !house.multiplay_passive()
+                    && !session.is_observer_house(id))
+                .then(|| ObserverHouse {
+                    house: id,
+                    kills: house.stats().kills() as i32,
+                    units: house.tracking().observer_units(),
+                    credits: crate::sim::production::credits_for_owner(
+                        sim,
+                        sim.interner().resolve(id),
+                    )
+                    .max(0),
+                    defeated: house.is_defeated(),
+                })
             })
             .take(OBSERVER_HOUSES)
             .collect(),
@@ -179,10 +184,15 @@ mod tests {
             .map(|house| sim.interner().resolve(house.house).to_owned())
             .collect();
         assert_eq!(listed, ["Host", "Guest"]);
-        // A player has no strip; a skirmish observer's lists nobody.
+        // A player has no strip; a skirmish observer lists all non-passive contenders (AI included).
         let host = sim.interner().get("Host").expect("host");
         assert_eq!(observer_houses(&sim, host), None);
         let (sim, observer) = room(ScenarioGameMode::Skirmish);
-        assert_eq!(observer_houses(&sim, observer), Some(Vec::new()));
+        let skirmish_listed: Vec<_> = observer_houses(&sim, observer)
+            .expect("skirmish observer strip")
+            .iter()
+            .map(|house| sim.interner().resolve(house.house).to_owned())
+            .collect();
+        assert_eq!(skirmish_listed, ["Host", "Guest", "Computer"]);
     }
 }

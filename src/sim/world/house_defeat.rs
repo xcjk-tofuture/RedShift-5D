@@ -621,11 +621,13 @@ impl Simulation {
         )
     }
 
-    /// VERA: a network match in which every human watches, as VERA's room
-    /// starts while two or more AI play: no House is a human's but an
-    /// observer's. gamemd's rooms never start one.
+    /// VERA: a match in which every human watches, as VERA's LAN/WOL room or
+    /// Skirmish Observer match starts while two or more AI play: no House is
+    /// a human's but an observer's. gamemd's rooms never start one.
     pub(crate) fn network_ai_alone(&self) -> bool {
-        self.session.game_mode().is_network()
+        (self.session.game_mode().is_network()
+            || self.session.game_mode()
+                == crate::sim::scenario_session::ScenarioGameMode::Skirmish)
             && !self.houses.order().iter().any(|owner| {
                 !self.session.is_observer_house(*owner)
                     && self.houses.get(owner).is_some_and(|house| house.is_human())

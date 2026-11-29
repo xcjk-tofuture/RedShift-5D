@@ -4075,6 +4075,18 @@ fn load_map_first_step(
                                                                     // Move fields out of map_data (last use) instead of cloning.
                                                                     let theater_name =
                                                                         map_data.header.theater;
+                                                                    let observer_full_visibility = simulation
+                                                                        .as_ref()
+                                                                        .is_some_and(|sim| {
+                                                                            sim.session()
+                                                                                .current_house()
+                                                                                .is_some_and(|house| {
+                                                                                    sim.session()
+                                                                                        .is_observer_house(
+                                                                                            house,
+                                                                                        )
+                                                                                })
+                                                                        });
                                                                     Ok(FreshMapLoadStep::Complete(Box::new(MapLoadResult {
         pending_atlases,
         scenario: ScenarioLoadInputs {
@@ -4094,7 +4106,7 @@ fn load_map_first_step(
             map_lighting_config: lighting_config,
             theater_name,
             theater_ext: theater_ext.to_string(),
-            sandbox_full_visibility: false,
+            sandbox_full_visibility: observer_full_visibility,
             opening_view_cell,
             camera_anchor_x,
             camera_anchor_y,

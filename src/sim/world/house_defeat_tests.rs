@@ -401,6 +401,39 @@ fn a_match_only_ai_play_runs_until_one_ai_is_left() {
 }
 
 #[test]
+fn skirmish_observer_ai_only_match_runs_until_one_ai_is_left() {
+    let rules = rules(3);
+    let (mut sim, owners) = sim_with_houses(&[0, 1, 2]);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    sim.session.set_current_house_for_test(Some(owners[0]));
+    sim.session.install_multiplayer_house_identity(
+        crate::skirmish_modes::MpModeClass::Battle,
+        vec![owners[0]],
+    );
+    for (index, owner) in owners.iter().enumerate() {
+        let house = sim.houses.get_mut(owner).unwrap();
+        house.set_is_human_for_test(index == 0);
+        house
+            .tracking_mut_for_test()
+            .set_for_test(i32::from(index >= 1), &[], (0, 0, 0), &[]);
+    }
+    sim.check_defeat(Some(&rules), None);
+    assert!(sim.houses[&owners[0]].is_defeated());
+    assert!(!sim.houses[&owners[0]].has_lost());
+    assert!(!sim.houses[&owners[0]].has_won());
+
+    // Defeating one AI leaves one AI standing, which finishes the match.
+    sim.houses
+        .get_mut(&owners[1])
+        .unwrap()
+        .tracking_mut_for_test()
+        .set_for_test(0, &[], (0, 0, 0), &[]);
+    sim.check_defeat(Some(&rules), None);
+    assert!(sim.houses[&owners[0]].has_lost());
+}
+
+#[test]
 fn network_country_result_actions_keep_each_human_decision_in_both_views() {
     use crate::sim::house_state::HouseOutcomeKind;
     let rules = rules(3);
