@@ -407,6 +407,8 @@ impl Simulation {
                 // steps need only these outcomes.
                 let object_pass =
                     self.advance_live_object_pass(rules, overlay_registry, effects)?;
+                self.step_fps_direct_control_with_effects(Some(rules), overlay_registry, effects);
+                self.step_fps_bullets(rules, overlay_registry, effects);
                 frame.ownership_changed |= object_pass.ownership_changed();
                 frame.spawned_entities |= std::mem::take(&mut self.mission_spawned_entities);
                 frame.destroyed_structure |= object_pass.destroyed_structure;
@@ -423,6 +425,7 @@ impl Simulation {
                 // pass holds its sight already.
                 let vision_config = self.sight_reveal_config(rules);
                 self.refresh_fog(&vision_config, rules);
+                self.reveal_fps_surroundings_with_rules(Some(rules));
             }
             FrameStep::TerrainNavigation => {
                 // Every class fired in its own live Logic slot (an aircraft

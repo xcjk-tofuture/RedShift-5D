@@ -59,6 +59,9 @@ pub const TILE_HEIGHT: f32 = 30.0;
 /// (Note: Tiberian Sun uses 24/2 = 12 — do NOT use TS values here.)
 pub const HEIGHT_STEP: f32 = 15.0;
 
+/// Elevation level to 3D world-Y unit ratio (`1 / sqrt(6)`), matching 2:1 isometric 30° pitch.
+pub const ELEVATION_TO_WORLD: f32 = 0.408_248_3;
+
 /// Native tactical inverse scan cap (`ScreenPixelToCell @ 0x006D6590`).
 /// Higher VERA terrain extends this baseline using the live grid's level bound.
 pub const TACTICAL_INVERSE_MAX_SCAN_ATTEMPTS: usize = 180;

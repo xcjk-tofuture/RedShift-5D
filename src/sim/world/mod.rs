@@ -38,6 +38,8 @@ mod disk_laser_tests;
 pub(crate) mod entry_test_fixture;
 mod frame_channel;
 mod frame_effects;
+#[cfg(all(test, tests_sim_world_c_o))]
+mod fps_occupancy_tests;
 mod idle_sleep;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod idle_sleep_tests;
@@ -1408,6 +1410,58 @@ where
     Ok(SimRng::new(0))
 }
 
+/// Live 3D projectile fired in standalone FPS mode (unhashed, non-serialized).
+#[derive(Debug, Clone)]
+pub struct FpsBullet {
+    pub shooter_id: u64,
+    pub shooter_house: Option<InternedId>,
+    pub shooter_owner: InternedId,
+    pub logical_shooter_owner: InternedId,
+    pub start_pos: [f32; 3],
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub projectile_name: String,
+    pub damage: i32,
+    pub warhead_name: String,
+    pub warhead_id: InternedId,
+    pub color: [f32; 3],
+    pub is_beam: bool,
+    pub is_electric: bool,
+    pub is_prism: bool,
+    pub is_dog_bite: bool,
+    pub is_repair: bool,
+    pub is_explosive: bool,
+    pub cell_spread: f32,
+    pub gravity: f32,
+    pub ticks_left: u16,
+}
+
+/// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
+#[derive(Debug, Clone, Copy)]
+pub struct FpsImpactEvent {
+    pub seq: u64,
+    pub start_pos: [f32; 3],
+    pub hit_pos: [f32; 3],
+    pub target_id: Option<u64>,
+    pub target_value: i32,
+    pub target_kind: u8,
+    pub hit_enemy: bool,
+    pub killed: bool,
+    pub damage_dealt: i32,
+    pub color: [f32; 3],
+    pub is_beam: bool,
+    pub is_electric: bool,
+    pub is_explosive: bool,
+}
+
+/// Directional damage event emitted when the FPS-controlled entity receives damage.
+#[derive(Debug, Clone, Copy)]
+pub struct FpsDamageTakenEvent {
+    pub seq: u64,
+    pub attacker_pos: Option<[f32; 3]>,
+    pub damage: i32,
+}
+
 /// The game simulation - owns all authoritative game state.
 /// `Clone` serves exactly one copy, through [`Simulation::presentation_copy`]:
 /// the world without its objects that drawing reads beside the presentation
@@ -1433,6 +1487,63 @@ pub struct Simulation {
     /// load. NOT serialized, NOT hashed. `None` until resolved.
     #[serde(skip)]
     rule_handles: Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
+
+    /// Entity currently piloted directly by the standalone 3D FPS mode (unhashed, non-serialized).
+    #[serde(skip)]
+    pub(crate) fps_controlled_entity: Option<u64>,
+    /// Local viewer house receiving automatic shroud/fog reveal around the FPS unit (unhashed).
+    #[serde(skip)]
+    pub(crate) fps_viewer_house: Option<InternedId>,
+    /// Direct FPS velocity & aim heading `(vx_cells_per_tick, vz_cells_per_tick, aim_facing_u16)`
+    /// driven straight by WASD + mouselook without A* pathfinding (unhashed, non-serialized).
+    #[serde(skip)]
+    pub(crate) fps_direct_move: Option<(f32, f32, u16)>,
+    /// Whether the FPS player is currently holding the fire trigger (LMB / Space).
+    #[serde(skip)]
+    pub(crate) fps_firing_held: bool,
+    /// Active physical 3D projectiles fired by the FPS-controlled entity (unhashed, non-serialized).
+    #[serde(skip)]
+    pub(crate) fps_bullets: Vec<FpsBullet>,
+    /// Pending 3D bullet impacts for presentation VFX, hitmarkers, and target hit flash.
+    #[serde(skip)]
+    pub(crate) fps_impact_events: Vec<FpsImpactEvent>,
+    /// Monotonic counter incremented per emitted `FpsImpactEvent`.
+    #[serde(skip)]
+    pub(crate) fps_impact_seq: u64,
+    /// Pending directional hit notifications when the FPS-piloted unit takes damage.
+    #[serde(skip)]
+    pub(crate) fps_damage_taken_events: Vec<FpsDamageTakenEvent>,
+    /// Monotonic counter incremented per emitted `FpsDamageTakenEvent`.
+    #[serde(skip)]
+    pub(crate) fps_damage_taken_seq: u64,
+    /// Remaining simulation ticks before the FPS weapon can fire again.
+    #[serde(skip)]
+    pub(crate) fps_fire_cooldown_ticks: u16,
+    /// Infantry entity queued to enter firing pose (`DoType::FireUp`) on next step.
+    #[serde(skip)]
+    pub(crate) fps_pending_infantry_fire: Option<u64>,
+    /// Whether an FPS-piloted airborne unit is explicitly landed via the takeoff/land toggle (`F`).
+    #[serde(skip)]
+    pub(crate) fps_air_landed: bool,
+    /// Active FPS Magnetron beam command `(caster_id, hint_target_id, aim_world)`.
+    #[serde(skip)]
+    pub(crate) fps_magnet_beam: Option<(u64, Option<u64>, [f32; 3])>,
+    /// Victim currently held aloft by Magnetron beam.
+    #[serde(skip)]
+    pub(crate) fps_magnet_held: Option<u64>,
+    /// Released Magnetron victims currently falling under gravity.
+    #[serde(skip)]
+    pub(crate) fps_magnet_falling: Vec<u64>,
+    /// Maps a Magnetron-lifted/falling victim ID to the casting Magnetron's ID for XP credit.
+    #[serde(skip)]
+    pub(crate) fps_magnet_casters: BTreeMap<u64, u64>,
+    /// Periodic damage cooldown for Magnetron beam ticks.
+    #[serde(skip)]
+    pub(crate) fps_magnet_cooldown: u8,
+    /// Per-entity rendered 3D model local AABB offsets `(min_off, max_off)` relative to entity
+    /// anchor `(cx, base_y, cz)` synced from `view_3d.rs` so FPS bullets hit real solid geometry.
+    #[serde(skip)]
+    pub(crate) fps_entity_local_bounds: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
     /// Factories, the enqueue stamp and the primary-factory flags.
     pub(crate) production: ProductionState,
     /// Live terrain objects and their cell, animation and spawner indexes.
@@ -4649,6 +4760,3519 @@ impl Simulation {
         self.rule_handles
     }
 
+    /// Set or clear the entity piloted directly by standalone 3D FPS mode, and immediately reveal
+    /// fog around its position for the local viewer so FPS & 2D PiP never open into black shroud.
+    pub fn set_fps_controlled_entity(&mut self, id: Option<u64>) {
+        if let Some(prev_id) = self.fps_controlled_entity {
+            self.clear_fps_magnet_wave_for(prev_id);
+        }
+        self.fps_controlled_entity = id;
+        self.fps_air_landed = false;
+        self.fps_firing_held = false;
+        self.fps_magnet_beam = None;
+        if let Some(held) = self.fps_magnet_held.take()
+            && !self.fps_magnet_falling.contains(&held)
+        {
+            self.fps_magnet_falling.push(held);
+        }
+        if let Some(uid) = id {
+            if let Some(ent) = self.substrate.entities.get_mut(uid) {
+                ent.attack_target.set(None);
+                ent.navigation.stop_moving();
+                ent.navigation.store_nav_com(None);
+            }
+            self.reveal_fps_surroundings();
+        } else {
+            self.fps_direct_move = None;
+        }
+    }
+
+    pub fn fps_magnet_held(&self) -> Option<u64> {
+        self.fps_magnet_held
+    }
+
+    pub fn is_magnet_airborne(&self, id: u64) -> bool {
+        self.fps_magnet_held == Some(id) || self.fps_magnet_falling.contains(&id)
+    }
+
+    fn clear_fps_magnet_wave_for(&mut self, caster_id: u64) {
+        if let Some(wid) = self.active_wave_links.remove(&caster_id) {
+            let _ = self.unregister_logic_object(wid);
+            self.waves.remove(wid);
+        }
+    }
+
+    /// Update active FPS Magnetron (`TELE`) hold-to-levitate / release-to-drop beam state and return
+    /// current visual beam endpoint in world space.
+    pub fn set_fps_magnet_beam(
+        &mut self,
+        cmd: Option<(u64, Option<u64>, [f32; 3])>,
+    ) -> Option<[f32; 3]> {
+        let prev_caster = self.fps_magnet_beam.map(|(cid, _, _)| cid);
+        self.fps_magnet_beam = cmd;
+        let Some((caster_id, hint_tid, aim_world)) = cmd else {
+            if let Some(cid) = prev_caster {
+                self.clear_fps_magnet_wave_for(cid);
+            }
+            if let Some(held) = self.fps_magnet_held.take()
+                && !self.fps_magnet_falling.contains(&held)
+            {
+                self.fps_magnet_falling.push(held);
+            }
+            return None;
+        };
+        let target_id = self.fps_magnet_held.or(hint_tid).filter(|&t| t != caster_id);
+        if let Some(tid) = target_id
+            && let Some(ent) = self.substrate.entities.get(tid)
+            && ent.lifecycle.object_alive()
+            && !ent.lifecycle.in_limbo()
+        {
+            let loc = crate::sim::movement::ground_pose::object_location(
+                ent,
+                self.resolved_terrain.as_ref(),
+            );
+            let tx = loc.x as f32 / 256.0;
+            let tz = loc.y as f32 / 256.0;
+            let ty = (loc.z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                * crate::map::terrain::ELEVATION_TO_WORLD
+                + 0.42;
+            return Some([tx, ty, tz]);
+        }
+        Some(aim_world)
+    }
+
+    /// Record the local human viewer house whose shroud/fog reveals around the FPS unit.
+    pub fn set_fps_viewer_name(&mut self, viewer_name: Option<&str>) {
+        self.fps_viewer_house = viewer_name.and_then(|n| self.interner.get(n));
+        if self.fps_controlled_entity.is_some() {
+            self.reveal_fps_surroundings();
+        }
+    }
+
+    /// Sync tight entity-local 3D model AABB offsets `(min_off, max_off)` from 3D presentation
+    /// so FPS ray/bullet hit detection binds directly to actual rendered solid model content.
+    pub fn update_fps_entity_local_bounds(&mut self, updates: &[(u64, [f32; 3], [f32; 3])]) {
+        for &(eid, bmin, bmax) in updates {
+            self.fps_entity_local_bounds.insert(eid, (bmin, bmax));
+        }
+        if self.fps_entity_local_bounds.len() > 2048 {
+            self.fps_entity_local_bounds
+                .retain(|id, _| self.substrate.entities.get(*id).is_some());
+        }
+    }
+
+    /// Reveal shroud & live fog around the FPS-controlled entity matching its real RA2 `Sight`
+    /// (and covering the isometric vertical lift projection in the 2D PiP while airborne).
+    pub(crate) fn reveal_fps_surroundings(&mut self) {
+        self.reveal_fps_surroundings_with_rules(None);
+    }
+
+    pub(crate) fn reveal_fps_surroundings_with_rules(
+        &mut self,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+    ) {
+        let Some(id) = self.fps_controlled_entity else {
+            return;
+        };
+        let Some((rx, ry, unit_owner, sight_radius, height_lep)) = self
+            .substrate
+            .entities
+            .get(id)
+            .filter(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo())
+            .map(|e| {
+                let raw = self.interner.resolve(e.type_ref());
+                let rule_sight = rules
+                    .and_then(|r| r.object(raw))
+                    .map(|o| o.sight.clamp(4, 14) as u16)
+                    .unwrap_or(9);
+                let h = crate::sim::movement::air_movement::current_fly_height(
+                    e,
+                    self.resolved_terrain.as_ref(),
+                );
+                (e.position.rx(), e.position.ry(), e.owner(), rule_sight, h)
+            })
+        else {
+            return;
+        };
+        let lift_cells = if height_lep >= crate::util::lepton::HIGH_FLIGHT_THRESHOLD_LEPTONS as i32
+        {
+            // In 2D isometric projection, 104 leptons lifts the sprite 15 px vertically
+            // (0.5 cells NW per 15 px), so reveal along the airborne sight cone as well so the
+            // airborne craft never sits inside black shroud in the bottom-left 2D PiP.
+            let lift_px = (height_lep as f32 * 15.0)
+                / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32;
+            (lift_px / 30.0).ceil().clamp(1.0, 8.0) as u16
+        } else {
+            0
+        };
+        let viewer = self.fps_viewer_house.or_else(|| self.session.current_house());
+        let reveal_for = |fog: &mut crate::sim::vision::FogState, house: InternedId| {
+            fog.reveal_fps_circle(house, rx, ry, sight_radius);
+            if lift_cells > 0 {
+                let air_rx = rx.saturating_sub(lift_cells);
+                let air_ry = ry.saturating_sub(lift_cells);
+                fog.reveal_fps_circle(house, air_rx, air_ry, (sight_radius / 2).max(5));
+            }
+        };
+        if let Some(v) = viewer {
+            reveal_for(&mut self.fog, v);
+        }
+        if Some(unit_owner) != viewer {
+            reveal_for(&mut self.fog, unit_owner);
+        }
+    }
+
+    /// Set direct straight-line FPS velocity `(vx_cells_per_tick, vz_cells_per_tick, aim_facing)`
+    /// bypassing tile pathfinding while FPS mode pilots `fps_controlled_entity`.
+    pub fn set_fps_direct_move(&mut self, mv: Option<(f32, f32, u16)>) {
+        let was_moving = self
+            .fps_direct_move
+            .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-4);
+        let now_moving = mv.is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-4);
+        if let Some(id) = self.fps_controlled_entity {
+            let frame = self.session.binary_frame();
+            if let Some(ent) = self.substrate.entities.get_mut(id)
+                && let Some(disguise) = ent.disguise.as_mut()
+            {
+                if now_moving {
+                    disguise.clear_unit();
+                    disguise.block_reacquisition(frame, 30);
+                } else if was_moving && !now_moving {
+                    disguise.block_reacquisition(frame, 30);
+                }
+            }
+        }
+        self.fps_direct_move = mv;
+    }
+
+    /// Update whether the FPS fire trigger is held down so Gattling spin-up / cool-down
+    /// and looping sound match original RA2 `RateUp`/`RateDown` per tick.
+    pub fn set_fps_firing_held(&mut self, held: bool) {
+        self.fps_firing_held = held;
+    }
+
+    fn world_dir_to_ra2_facing(dx: f32, dz: f32) -> u16 {
+        let len = (dx * dx + dz * dz).sqrt();
+        if len <= 1e-5 {
+            return 0;
+        }
+        let (tx, tz) = (dx / len, dz / len);
+        let mut best_step = 0_u8;
+        let mut best_dot = -2.0_f32;
+        for step in 0..32_u8 {
+            let fwd = crate::map::voxel_pose::voxel_body_facing(step) * glam::Vec4::X;
+            let wx = fwd.x;
+            let wz = -fwd.y;
+            let wlen = (wx * wx + wz * wz).sqrt().max(1e-5);
+            let d = (wx * tx + wz * tz) / wlen;
+            if d > best_dot {
+                best_dot = d;
+                best_step = step;
+            }
+        }
+        u16::from(best_step) << 11
+    }
+
+    fn world_xyz_to_proj_coord(pos: [f32; 3]) -> ProjectileCoord {
+        let z_lep = ((pos[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+            * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+            .round() as i32;
+        ProjectileCoord::new(
+            (pos[0] * 256.0).round() as i32,
+            (pos[2] * 256.0).round() as i32,
+            z_lep,
+        )
+    }
+
+    /// Keeps `substrate.occupancy` and `entity.lifecycle.cell_marked` consistent
+    /// after direct FPS position/layer changes (walk, takeoff, teleport, Magnetron lift).
+    /// Airborne entities (`entity_layer != GROUND`) must never occupy cell lists,
+    /// otherwise `foot_mark_remove` skips them on retirement and crashes cell blocker queries.
+    fn sync_fps_entity_occupancy(&mut self, id: u64, old_rx: u16, old_ry: u16) {
+        let terrain_ref = self.resolved_terrain.as_ref();
+        let Some((
+            new_rx,
+            new_ry,
+            cell_marked,
+            desired_layer,
+            sub_cell,
+            insertion,
+            alive,
+        )) = self.substrate.entities.get(id).map(|e| {
+            let valid_cell = terrain_ref.is_none_or(|t| {
+                t.native_fixed_cell_index(e.position.rx() as i16, e.position.ry() as i16)
+                    .is_some()
+            });
+            let desired = valid_cell
+                .then(|| crate::sim::occupancy::cell_list_layer_for_entity(e, terrain_ref))
+                .flatten();
+            let sub = if e.category() == EntityCategory::Infantry {
+                e.sub_cell()
+            } else {
+                None
+            };
+            (
+                e.position.rx(),
+                e.position.ry(),
+                e.lifecycle.cell_marked(),
+                desired,
+                sub,
+                crate::sim::occupancy::CellListInsertion::from_category(e.category()),
+                e.lifecycle.object_alive() && !e.lifecycle.in_limbo(),
+            )
+        }) else {
+            self.substrate.occupancy.remove_on_layer(
+                old_rx,
+                old_ry,
+                id,
+                crate::sim::movement::locomotor::MovementLayer::Ground,
+            );
+            self.substrate.occupancy.remove_on_layer(
+                old_rx,
+                old_ry,
+                id,
+                crate::sim::movement::locomotor::MovementLayer::Bridge,
+            );
+            return;
+        };
+
+        let can_occupy = alive && desired_layer.is_some();
+        if !can_occupy {
+            for (rx, ry) in [(old_rx, old_ry), (new_rx, new_ry)] {
+                self.substrate.occupancy.remove_on_layer(
+                    rx,
+                    ry,
+                    id,
+                    crate::sim::movement::locomotor::MovementLayer::Ground,
+                );
+                self.substrate.occupancy.remove_on_layer(
+                    rx,
+                    ry,
+                    id,
+                    crate::sim::movement::locomotor::MovementLayer::Bridge,
+                );
+            }
+            // Keep live airborne entities marked (`cell_marked == true`)! Native RA2
+            // `is_high_flying` (`Object5F6B90`) requires `cell_marked && height >= 208`;
+            // clearing `cell_marked` made FPS aircraft invisible and immune to all enemy AA.
+            if alive
+                && !cell_marked
+                && let Some(e) = self.substrate.entities.get_mut(id)
+            {
+                let _ = e.lifecycle.admit_mark_down();
+            }
+            return;
+        }
+        if !cell_marked
+            && let Some(e) = self.substrate.entities.get_mut(id)
+        {
+            let _ = e.lifecycle.admit_mark_down();
+        }
+
+        let target_layer = desired_layer.expect("checked Some above");
+        let already_at_target = new_rx == old_rx
+            && new_ry == old_ry
+            && self.substrate.occupancy.get(new_rx, new_ry).is_some_and(|occ| {
+                occ.occupants
+                    .iter()
+                    .any(|o| o.entity_id == id && o.layer == target_layer)
+                    && !occ
+                        .occupants
+                        .iter()
+                        .any(|o| o.entity_id == id && o.layer != target_layer)
+            });
+        if already_at_target {
+            return;
+        }
+        for (rx, ry) in [(old_rx, old_ry), (new_rx, new_ry)] {
+            self.substrate.occupancy.remove_on_layer(
+                rx,
+                ry,
+                id,
+                crate::sim::movement::locomotor::MovementLayer::Ground,
+            );
+            self.substrate.occupancy.remove_on_layer(
+                rx,
+                ry,
+                id,
+                crate::sim::movement::locomotor::MovementLayer::Bridge,
+            );
+        }
+        self.substrate
+            .occupancy
+            .add(new_rx, new_ry, id, target_layer, sub_cell, insertion);
+    }
+
+    /// Chrono-Teleport an FPS-controlled Chrono Legionnaire (`CLEG`) to `(target_wx, target_wz)`.
+    pub fn fps_chrono_teleport(
+        &mut self,
+        unit_id: u64,
+        target_wx: f32,
+        target_wz: f32,
+        _rules: &crate::rules::ruleset::RuleSet,
+    ) -> Result<[f32; 3], &'static str> {
+        let Some((old_rx, old_ry, cat, is_cleg)) = self
+            .substrate
+            .entities
+            .get(unit_id)
+            .filter(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0)
+            .map(|e| {
+                let raw = self.interner.resolve(e.type_ref());
+                (
+                    e.position.rx(),
+                    e.position.ry(),
+                    e.category(),
+                    raw.eq_ignore_ascii_case("CLEG"),
+                )
+            })
+        else {
+            return Err("当前单位已失效");
+        };
+        if !is_cleg || cat != EntityCategory::Infantry {
+            return Err("当前单位不支持超时空传送");
+        }
+        let target_x_lep = (target_wx * 256.0).round() as i32;
+        let target_y_lep = (target_wz * 256.0).round() as i32;
+        let new_rx_i = crate::util::lepton::lepton_to_cell(target_x_lep);
+        let new_ry_i = crate::util::lepton::lepton_to_cell(target_y_lep);
+        let Some(terrain) = self.resolved_terrain.as_ref() else {
+            return Err("地形未就绪");
+        };
+        if new_rx_i < 0
+            || new_ry_i < 0
+            || new_rx_i >= i32::from(terrain.width())
+            || new_ry_i >= i32::from(terrain.height())
+        {
+            return Err("目标超出地图边界");
+        }
+        let new_rx = new_rx_i as u16;
+        let new_ry = new_ry_i as u16;
+        if !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+            (i32::from(new_rx), i32::from(new_ry)),
+            self.playfield_bounds,
+            Some(terrain),
+        ) {
+            return Err("目标位于战区外");
+        }
+        let Some(cell) = terrain.cell(new_rx, new_ry) else {
+            return Err("无效目标格");
+        };
+        if matches!(
+            cell.land_type,
+            x if x == crate::rules::terrain_rules::LandType::Water as u8
+                || x == crate::rules::terrain_rules::LandType::Rock as u8
+                || x == crate::rules::terrain_rules::LandType::Wall as u8
+        ) {
+            return Err("目标格不可着陆");
+        }
+        let cell_level = cell.level;
+        let blocked_by_struct = self.substrate.entities.values().any(|e| {
+            if e.stable_id() == unit_id
+                || e.category() != EntityCategory::Structure
+                || !e.lifecycle.object_alive()
+                || e.lifecycle.in_limbo()
+                || e.health.current() <= 0
+            {
+                return false;
+            }
+            let raw = self.interner.resolve(e.type_ref());
+            let (fw, fh) = _rules
+                .object(raw)
+                .map_or((1, 1), |o| o.foundation.dimensions());
+            let rx0 = e.position.rx();
+            let ry0 = e.position.ry();
+            new_rx >= rx0
+                && new_rx < rx0.saturating_add(fw.max(1))
+                && new_ry >= ry0
+                && new_ry < ry0.saturating_add(fh.max(1))
+        });
+        if blocked_by_struct {
+            return Err("目标格已被建筑占据");
+        }
+        let terrain_ref = self.resolved_terrain.as_ref();
+        Self::temporal_release_if_warping(
+            &mut self.substrate,
+            &mut self.houses,
+            &mut self.power_states,
+            unit_id,
+            _rules.ares_form(),
+        );
+        self.fps_direct_move = None;
+        if let Some(ent) = self.substrate.entities.get_mut(unit_id) {
+            ent.navigation.stop_moving();
+            ent.navigation.store_nav_com(None);
+            ent.attack_target.set(None);
+            ent.on_bridge.store(false);
+            if let Some(loco) = ent.locomotor.as_mut() {
+                loco.store_ground_layer(false);
+            }
+            ent.position.put_world_xy([target_x_lep, target_y_lep]);
+            ent.position.set_height(false, 0, terrain_ref, None);
+        }
+        self.sync_fps_entity_occupancy(unit_id, old_rx, old_ry);
+        if new_rx != old_rx || new_ry != old_ry {
+            self.reveal_fps_surroundings();
+        }
+        let ground_y = f32::from(cell_level as i8) * crate::map::terrain::ELEVATION_TO_WORLD;
+        Ok([target_wx, ground_y + 0.35, target_wz])
+    }
+
+    pub fn toggle_fps_deploy(
+        &mut self,
+        rules: &crate::rules::ruleset::RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+    ) -> Result<bool, &'static str> {
+        let Some(id) = self.fps_controlled_entity else {
+            return Err("当前未接管单位");
+        };
+        let Some((cat, raw_type, doing, is_deployed, is_deploying, is_landing)) = self
+            .substrate
+            .entities
+            .get(id)
+            .filter(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0)
+            .map(|e| {
+                (
+                    e.category(),
+                    self.interner.resolve(e.type_ref()).to_string(),
+                    e.mission_leaf.as_infantry().map_or(0, |s| s.doing()),
+                    e.is_fully_deployed(),
+                    e.unit_deploying(),
+                    e.landing_for_deploy(),
+                )
+            })
+        else {
+            return Err("当前接管单位已失效");
+        };
+        let effects = FrameEffects::default();
+        self.fps_direct_move = None;
+        if let Some(ent) = self.substrate.entities.get_mut(id) {
+            ent.navigation.stop_moving();
+            ent.navigation.store_nav_com(None);
+        }
+
+        match cat {
+            EntityCategory::Infantry => {
+                let Some(object) = rules.object(&raw_type) else {
+                    return Err("无法读取步兵配置");
+                };
+                if !object.deployer {
+                    return Err("当前步兵不支持部署");
+                }
+                let currently_deployed = is_deployed || matches!(doing, 27..=30);
+                if currently_deployed {
+                    let undeployed_seq = if object.undeploy_delay <= -1 {
+                        self.infantry_do_action(id, 31, true, rules, effects)
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if !undeployed_seq {
+                        let _ = self.infantry_do_action(id, 0, true, rules, effects);
+                        if let Some(ent) = self.substrate.entities.get_mut(id) {
+                            ent.native_crush_immunity.revoke();
+                        }
+                    }
+                    let _ = self.substrate.mission_assign_exact(
+                        id,
+                        crate::sim::mission::MissionId::from_known(
+                            crate::sim::mission::MissionType::Guard,
+                        ),
+                        self.session.binary_frame(),
+                    );
+                    let _ = self.assign_destination_represented(id, None, rules, None, effects);
+                    Ok(false)
+                } else {
+                    let _ = self.infantry_mission_unload(id, rules, effects);
+                    let after_doing = self
+                        .substrate
+                        .entities
+                        .get(id)
+                        .and_then(|e| e.mission_leaf.as_infantry().map(|s| s.doing()))
+                        .unwrap_or(0);
+                    if !matches!(after_doing, 27..=30) {
+                        let _ = self.infantry_do_action(id, 28, true, rules, effects);
+                        if let Some(ent) = self.substrate.entities.get_mut(id)
+                            && !object.deployed_crushable
+                        {
+                            ent.native_crush_immunity.grant();
+                        }
+                    }
+                    Ok(true)
+                }
+            }
+            EntityCategory::Unit | EntityCategory::Aircraft => {
+                let ent_ref = self.substrate.entities.get(id).expect("live entity");
+                let (deploy_rx, deploy_ry) = (ent_ref.position.rx(), ent_ref.position.ry());
+                let is_mcv = crate::sim::mcv_deploy::is_mcv(self, ent_ref, rules);
+                let fires_on_deploy = crate::sim::deploy::unit_fires_on_deploy(self, ent_ref, rules);
+                let is_simple = crate::sim::unit_simple_deploy::is_simple_deployer(self, ent_ref, rules);
+                let is_transport =
+                    crate::sim::transport_unload::is_vehicle_transport_type(self, ent_ref, rules);
+                let deploy_to_land = rules.object(&raw_type).is_some_and(|o| o.deploy_to_land);
+
+                if is_mcv {
+                    if !crate::sim::deploy::issue_order(self, id, rules, effects) {
+                        return Err("当前地形或状态无法展开基地车");
+                    }
+                    let _ = self
+                        .substrate
+                        .mission_commence_exact(id, self.session.binary_frame());
+                    Ok(true)
+                } else if fires_on_deploy {
+                    self.unit_deploy_fire_unload(id, rules, overlay_registry, effects);
+                    Ok(true)
+                } else if is_simple {
+                    let currently_deployed = is_deployed || is_deploying || is_landing;
+                    if currently_deployed {
+                        if deploy_to_land {
+                            self.fps_air_landed = false;
+                        }
+                        if is_landing && !is_deployed {
+                            if let Some(ent) = self.substrate.entities.get_mut(id) {
+                                ent.clear_landing_for_deploy();
+                            }
+                        } else {
+                            let _ = self.update_unit_simple_deploy(id, false, rules, effects);
+                        }
+                        Ok(false)
+                    } else {
+                        if deploy_to_land
+                            && !self.can_deploy_to_land_at(id, (deploy_rx, deploy_ry), rules)
+                        {
+                            return Err("下面地形不够平，无法部署");
+                        }
+                        if deploy_to_land {
+                            self.fps_air_landed = true;
+                            if let Some(ent) = self.substrate.entities.get_mut(id) {
+                                ent.request_landing_for_deploy();
+                            }
+                        }
+                        let _ = self.mission_queue_exact(
+                            id,
+                            crate::sim::mission::MissionId::from_known(
+                                crate::sim::mission::MissionType::Unload,
+                            ),
+                            0,
+                            self.session.binary_frame(),
+                            &crate::sim::mission::authority::LiveReadyInputProvider { rules },
+                        );
+                        let _ = self
+                            .substrate
+                            .mission_commence_exact(id, self.session.binary_frame());
+                        let _ = self.unit_simple_mission_unload(id, rules, effects);
+                        Ok(true)
+                    }
+                } else if is_transport {
+                    let _ = crate::sim::deploy::issue_order(self, id, rules, effects);
+                    let _ = self
+                        .substrate
+                        .mission_commence_exact(id, self.session.binary_frame());
+                    Ok(true)
+                } else {
+                    Err("当前单位不支持部署")
+                }
+            }
+            _ => Err("当前单位不支持部署"),
+        }
+    }
+
+    /// Advance the FPS-controlled entity along its WASD velocity vector using authentic RA2
+    /// unit speeds, vehicle hull/turret steering, wall collision, and playfield air-wall bounds.
+    pub fn fps_is_walking(&self, entity_id: u64) -> bool {
+        self.fps_controlled_entity == Some(entity_id)
+            && self
+                .fps_direct_move
+                .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
+            && !self
+                .substrate
+                .entities
+                .get(entity_id)
+                .is_some_and(|e| e.is_fully_deployed() || e.unit_deploying() || e.landing_for_deploy())
+    }
+
+    pub(super) fn step_fps_direct_control(
+        &mut self,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+    ) {
+        self.step_fps_direct_control_with_effects(rules, overlay_registry, FrameEffects::default());
+    }
+
+    pub(super) fn step_fps_direct_control_with_effects(
+        &mut self,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        let Some(id) = self.fps_controlled_entity else {
+            return;
+        };
+        if self
+            .fps_direct_move
+            .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
+        {
+            Self::temporal_release_if_warping(
+                &mut self.substrate,
+                &mut self.houses,
+                &mut self.power_states,
+                id,
+                rules.is_some_and(|r| r.ares_form()),
+            );
+        }
+        // Strip any autonomous AI target/navigation order while player pilots this entity.
+        if let Some(ent) = self.substrate.entities.get_mut(id) {
+            ent.attack_target.set(None);
+            ent.navigation.stop_moving();
+            ent.navigation.store_nav_com(None);
+        }
+        let (
+            old_rx,
+            old_ry,
+            cur_xy,
+            on_bridge,
+            cat,
+            mover_owner,
+            speed_type,
+            raw_speed,
+            turn_rot,
+            is_airborne,
+            target_flight_level,
+            is_locked_deployed,
+            crusher_cap,
+            crusher_all_walls,
+        ) = {
+            let Some(ent) = self.substrate.entities.get(id) else {
+                return;
+            };
+            if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0
+            {
+                return;
+            }
+            let type_name = self.interner.resolve(ent.type_ref());
+            let obj = rules.and_then(|r| r.object(type_name));
+            let speed_type = obj.map_or(SpeedType::Track, |o| o.speed_type);
+            let raw_speed = obj.map_or(5, |o| o.speed).max(1);
+            let turn_rot = obj.map_or(10, |o| o.turret_rot).clamp(6, 18) as u8;
+            let loco_is_air = ent.locomotor.as_ref().is_some_and(|l| {
+                matches!(
+                    l.active_kind(),
+                    crate::rules::locomotor_type::LocomotorKind::Fly
+                        | crate::rules::locomotor_type::LocomotorKind::Jumpjet
+                )
+            });
+            let is_airborne = ent.category() == EntityCategory::Aircraft
+                || speed_type == SpeedType::Winged
+                || loco_is_air;
+            let default_fl = rules.map_or(500, |r| r.general.flight_level);
+            let target_fl = obj
+                .map_or(default_fl, |o| o.flight_level(default_fl))
+                .max(620);
+            let is_locked_deployed = ent.is_fully_deployed()
+                || ent.unit_deploying()
+                || ent.landing_for_deploy()
+                || (ent.category() == EntityCategory::Infantry
+                    && ent
+                        .infantry_sprite_pose()
+                        .is_some_and(|(d, _)| matches!(d, 27 | 28 | 29 | 31)));
+            let regular_crusher = ent.mover_facts.regular_crusher()
+                || obj.is_some_and(|o| {
+                    crate::sim::combat::veterancy::is_crusher(ent.veterancy.rank_kind(), o)
+                });
+            let omni_crusher =
+                ent.mover_facts.omni_crusher() || obj.is_some_and(|o| o.omni_crusher);
+            let crusher_cap = crate::sim::movement::bump_crush::CrushCapability::new(
+                regular_crusher,
+                omni_crusher,
+            );
+            let crusher_all_walls = omni_crusher
+                || obj.is_some_and(|o| {
+                    o.movement_zone == crate::rules::locomotor_type::MovementZone::CrusherAll
+                });
+            (
+                ent.position.rx(),
+                ent.position.ry(),
+                crate::sim::movement::ground_pose::position_world_xy(&ent.position),
+                ent.on_bridge(),
+                ent.category(),
+                ent.owner(),
+                speed_type,
+                raw_speed,
+                turn_rot,
+                is_airborne,
+                target_fl,
+                is_locked_deployed,
+                crusher_cap,
+                crusher_all_walls,
+            )
+        };
+        let layer_before = rules.and_then(|r| self.entity_display_layer(id, r));
+        self.step_fps_gattling(id, rules, effects);
+        let Some((vx, vz, aim_facing)) = self.fps_direct_move else {
+            if is_airborne && !is_locked_deployed {
+                let ground_z_lep = crate::sim::movement::ground_pose::ground_surface_z_at(
+                    cur_xy,
+                    false,
+                    self.resolved_terrain.as_ref(),
+                    None,
+                )
+                .unwrap_or_else(|| {
+                    self.resolved_terrain
+                        .as_ref()
+                        .and_then(|t| t.cell(old_rx, old_ry))
+                        .map_or(0, |c| {
+                            i32::from(c.level as i8)
+                                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                        })
+                });
+                let target_z_lep = if self.fps_air_landed {
+                    ground_z_lep
+                } else {
+                    ground_z_lep + target_flight_level
+                };
+                let mut air_landed_now = None;
+                if let Some(ent) = self.substrate.entities.get_mut(id) {
+                    let cur_z = ent.position.exact_z_leptons().unwrap_or(ground_z_lep);
+                    let max_step = if (target_z_lep - cur_z).abs() > 140 { 36 } else { 20 };
+                    let delta = (target_z_lep - cur_z).clamp(-max_step, max_step);
+                    let min_z = if self.fps_air_landed {
+                        ground_z_lep
+                    } else {
+                        ground_z_lep + 420
+                    };
+                    let new_z = (cur_z + delta).max(min_z);
+                    ent.position.put_z(new_z);
+                    ent.on_bridge.store(false);
+                    ent.rocking = None;
+                    air_landed_now = Some(self.fps_air_landed && (new_z - ground_z_lep) <= 16);
+                }
+                if let Some(landed_now) = air_landed_now {
+                    if landed_now {
+                        self.substrate.aircraft_tracker_remove(id);
+                    } else {
+                        Self::aircraft_tracker_add(&self.session, &mut self.substrate, id);
+                        Self::aircraft_tracker_update_cell(
+                            &self.session,
+                            &mut self.substrate,
+                            id,
+                            (old_rx as i16, old_ry as i16),
+                        );
+                    }
+                    self.sync_fps_entity_occupancy(id, old_rx, old_ry);
+                    if let Some(r) = rules {
+                        let layer_after = self.entity_display_layer(id, r);
+                        if layer_after != layer_before {
+                            Self::submit_entity_display(
+                                &self.interner,
+                                &mut self.substrate,
+                                &self.resolved_terrain,
+                                id,
+                                r,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        };
+        let binary_frame = self.session.binary_frame();
+        let is_landed_air_vehicle =
+            is_airborne && self.fps_air_landed && cat != EntityCategory::Infantry;
+        let movement_locked = is_locked_deployed || is_landed_air_vehicle;
+        let effectively_airborne = is_airborne && !self.fps_air_landed;
+
+        let lep_per_tick =
+            crate::util::fixed_math::ra2_speed_to_leptons_per_frame(raw_speed).max(10) as f32;
+        let dx_lep = if movement_locked {
+            0
+        } else {
+            (vx * lep_per_tick).round() as i32
+        };
+        let dy_lep = if movement_locked {
+            0
+        } else {
+            (vz * lep_per_tick).round() as i32
+        };
+        let moving = !movement_locked && (dx_lep != 0 || dy_lep != 0);
+
+        let bridge_state_at = |ux: u16, uy: u16| -> (bool, bool) {
+            if ux == old_rx && uy == old_ry {
+                return (on_bridge, true);
+            }
+            if let (Some(pg), Some(terrain)) = (self.path_grid.as_ref(), self.resolved_terrain.as_ref())
+                && let (Some(src_c), Some(dst_c)) = (pg.cell(old_rx, old_ry), pg.cell(ux, uy))
+            {
+                let src_h = src_c.ground_level as i8 as i16;
+                let dst_h = dst_c.ground_level as i8 as i16;
+                let slope_ramp = terrain.cell(old_rx, old_ry).is_some_and(|c| c.slope_type != 0);
+                let cur_h = if on_bridge { src_h + 4 } else { src_h };
+                let dst_deck_h = dst_h + 4;
+                let enter = !on_bridge
+                    && dst_c.has_structural_bridge()
+                    && ((dst_deck_h - cur_h).abs() <= 1
+                        || (slope_ramp && (dst_deck_h - cur_h).abs() <= 2));
+                let exit = !dst_c.has_structural_bridge() && src_c.has_structural_bridge();
+                let next_bridge = if enter {
+                    true
+                } else if exit {
+                    false
+                } else if dst_c.has_structural_bridge() && on_bridge {
+                    true
+                } else {
+                    on_bridge
+                };
+                // Prevent falling off the side of a high bridge straight into a 3+ level canyon/water drop,
+                // while always allowing normal bridgehead bank/ramp exits.
+                let dst_slope = terrain.cell(ux, uy).is_some_and(|c| c.slope_type != 0);
+                let cliff_drop = on_bridge && exit && !dst_slope && (src_h + 4 - dst_h) >= 3;
+                let height_ok = !cliff_drop;
+                return (next_bridge, height_ok);
+            }
+            (on_bridge, true)
+        };
+
+        let cell_walkable = |rx: i32, ry: i32| -> bool {
+            let Some(terrain) = self.resolved_terrain.as_ref() else {
+                return (0..128).contains(&rx) && (0..128).contains(&ry);
+            };
+            if rx < 0
+                || ry < 0
+                || rx >= i32::from(terrain.width())
+                || ry >= i32::from(terrain.height())
+            {
+                return false;
+            }
+            let (ux, uy) = (rx as u16, ry as u16);
+            // Enforce map playfield diamond air-wall so units/aircraft cannot leave the map edge.
+            if (ux != old_rx || uy != old_ry)
+                && self.playfield_bounds.is_some()
+                && !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                    (rx, ry),
+                    self.playfield_bounds,
+                    Some(terrain),
+                )
+            {
+                return false;
+            }
+            if effectively_airborne {
+                return true;
+            }
+            let (cand_on_bridge, bridge_height_ok) = bridge_state_at(ux, uy);
+            if !bridge_height_ok {
+                return false;
+            }
+            let is_low_bridge = (ux != old_rx || uy != old_ry)
+                && self.overlay_grid.as_ref().is_some_and(|g| {
+                    g.cell(ux, uy).overlay_id.is_some_and(|oid| {
+                        crate::rules::overlay_types::is_bridge_overlay_index(oid as u8)
+                    })
+                });
+            let pg_walkable = self
+                .path_grid
+                .as_ref()
+                .and_then(|pg| pg.cell(ux, uy))
+                .is_some_and(|c| c.ground_walkable);
+            let cell_wall_flags = self
+                .overlay_grid
+                .as_ref()
+                .zip(overlay_registry)
+                .and_then(|(grid, registry)| {
+                    grid.cell(ux, uy)
+                        .overlay_id
+                        .and_then(|oid| registry.flags(oid))
+                });
+            let cell_has_wall_overlay = cell_wall_flags.is_some_and(|f| f.wall);
+            if let Some(cell) = terrain.cell(ux, uy) {
+                let land = cell.land_type;
+                let is_water = land == crate::rules::terrain_rules::LandType::Water as u8;
+                // Only block pure Rock cliffs here; Wall cells defer to the authentic RA2
+                // overlay crusher check below so CrusherAll/OmniCrusher (e.g. Battle Fortress)
+                // can crush concrete walls and Crushers can crush Crushable fences/sandbags.
+                let is_blocked_rock_wall = (land == crate::rules::terrain_rules::LandType::Rock as u8
+                    || (land == crate::rules::terrain_rules::LandType::Wall as u8
+                        && !cell_has_wall_overlay))
+                    && !pg_walkable
+                    && cell.slope_type == 0;
+                match speed_type {
+                    SpeedType::Float => {
+                        // Naval vessels traverse Water tiles freely (allow current cell so edge spawns aren't trapped).
+                        if !is_water && (ux != old_rx || uy != old_ry) {
+                            return false;
+                        }
+                    }
+                    SpeedType::Hover | SpeedType::Amphibious => {
+                        // Amphibious / Hovercraft traverse both Water and normal land, blocked only by cliffs/walls unless on bridge.
+                        if is_blocked_rock_wall && !cand_on_bridge && !is_low_bridge {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if (is_water || is_blocked_rock_wall) && !cand_on_bridge && !is_low_bridge {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Authentic RA2 wall overlay passability: CrusherAll/OmniCrusher (Battle Fortress)
+            // crushes all walls (GAWALL/NAWALL/YAWALL); ordinary Crushers crush Crushable walls/fences.
+            if (ux != old_rx || uy != old_ry)
+                && let Some(f) = cell_wall_flags
+                && f.wall
+            {
+                let can_crush_wall = (f.wall && crusher_all_walls)
+                    || (f.crushable && crusher_cap.can_crush_units());
+                if !can_crush_wall {
+                    return false;
+                }
+            }
+            // Allow staying in or exiting current building footprint (War Factory, Service Depot, etc.),
+            // and allow open Gates & factory/repair pads; only block walking into solid walls of other buildings.
+            if (ux != old_rx || uy != old_ry)
+                && let Some(occ) = self.substrate.occupancy.get(ux, uy)
+                && occ.occupants.iter().any(|o| {
+                    if o.entity_id == id {
+                        return false;
+                    }
+                    let already_inside_building = self
+                        .substrate
+                        .occupancy
+                        .get(old_rx, old_ry)
+                        .is_some_and(|old_occ| old_occ.occupants.iter().any(|oo| oo.entity_id == o.entity_id));
+                    if already_inside_building {
+                        return false;
+                    }
+                    self.substrate.entities.get(o.entity_id).is_some_and(|e| {
+                        if e.category() != EntityCategory::Structure
+                            || !e.lifecycle.object_alive()
+                            || e.lifecycle.in_limbo()
+                            || e.is_open_gate()
+                        {
+                            return false;
+                        }
+                        let sraw = self.interner.resolve(e.type_ref());
+                        !rules
+                            .and_then(|r| r.object(sraw))
+                            .is_some_and(|obj| obj.weapons_factory || obj.unit_repair)
+                    })
+                })
+            {
+                return false;
+            }
+            // Trees & Ore Drills (`terrain_objects`): solid collision volume on their occupied cell
+            // for both vehicles and ground infantry (kept strictly within that cell without spilling out).
+            if (ux != old_rx || uy != old_ry)
+                && self
+                    .terrain_objects
+                    .id_at((ux, uy))
+                    .is_some_and(|tid| self.terrain_objects.get(tid).is_some_and(|o| o.is_live()))
+            {
+                return false;
+            }
+            true
+        };
+
+        // Solid ground unit anti-clipping check: allow crushers to roll over crushable enemies,
+        // while blocking clipping through non-crushable vehicles and infantry.
+        let body_blocked_at = |cand_x: i32, cand_y: i32| -> bool {
+            if effectively_airborne || cat == EntityCategory::Structure {
+                return false;
+            }
+            for other in self.substrate.entities.values() {
+                let oid = other.stable_id();
+                if oid == id
+                    || !other.lifecycle.object_alive()
+                    || other.lifecycle.in_limbo()
+                    || other.health.current() <= 0
+                {
+                    continue;
+                }
+                let ocat = other.category();
+                if !matches!(ocat, EntityCategory::Unit | EntityCategory::Infantry) {
+                    continue;
+                }
+                if crate::sim::movement::air_movement::is_high_flying(
+                    other,
+                    self.resolved_terrain.as_ref(),
+                    rules.map(|r| (r, &self.interner)),
+                ) {
+                    continue;
+                }
+                if other.on_bridge() != on_bridge {
+                    continue;
+                }
+                let crushable_enemy = crate::sim::movement::bump_crush::can_crush(
+                    crusher_cap,
+                    crate::sim::movement::bump_crush::CrushTarget::from_entity(other, binary_frame),
+                    |owner| {
+                        crate::sim::combat::combat_weapon::is_ally_by_object(
+                            Some(&self.house_alliances),
+                            &self.interner,
+                            mover_owner,
+                            owner,
+                        )
+                    },
+                );
+                if crushable_enemy {
+                    continue;
+                }
+                let min_sep: i64 = match (cat, ocat) {
+                    (EntityCategory::Unit, EntityCategory::Unit) => 176,
+                    (EntityCategory::Unit, EntityCategory::Infantry)
+                    | (EntityCategory::Infantry, EntityCategory::Unit) => 122,
+                    _ => 72,
+                };
+                let [ox, oy] = crate::sim::movement::ground_pose::position_world_xy(&other.position);
+                let new_dx = i64::from(cand_x) - i64::from(ox);
+                let new_dy = i64::from(cand_y) - i64::from(oy);
+                let new_d2 = new_dx * new_dx + new_dy * new_dy;
+                if new_d2 >= min_sep * min_sep {
+                    continue;
+                }
+                let cur_dx = i64::from(cur_xy[0]) - i64::from(ox);
+                let cur_dy = i64::from(cur_xy[1]) - i64::from(oy);
+                let cur_d2 = cur_dx * cur_dx + cur_dy * cur_dy;
+                if new_d2 < cur_d2 {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let (mut best_x, mut best_y) = (cur_xy[0], cur_xy[1]);
+        if moving {
+            let cand_xy = [cur_xy[0].saturating_add(dx_lep), cur_xy[1].saturating_add(dy_lep)];
+            let cand_rx = crate::util::lepton::lepton_to_cell(cand_xy[0]);
+            let cand_ry = crate::util::lepton::lepton_to_cell(cand_xy[1]);
+            if cell_walkable(cand_rx, cand_ry) && !body_blocked_at(cand_xy[0], cand_xy[1]) {
+                best_x = cand_xy[0];
+                best_y = cand_xy[1];
+            } else {
+                let slide_x = cur_xy[0].saturating_add(dx_lep);
+                let slide_rx = crate::util::lepton::lepton_to_cell(slide_x);
+                if dx_lep != 0
+                    && cell_walkable(slide_rx, i32::from(old_ry))
+                    && !body_blocked_at(slide_x, cur_xy[1])
+                {
+                    best_x = slide_x;
+                } else {
+                    let slide_y = cur_xy[1].saturating_add(dy_lep);
+                    let slide_ry = crate::util::lepton::lepton_to_cell(slide_y);
+                    if dy_lep != 0
+                        && cell_walkable(i32::from(old_rx), slide_ry)
+                        && !body_blocked_at(cur_xy[0], slide_y)
+                    {
+                        best_y = slide_y;
+                    }
+                }
+            }
+        }
+
+        let new_rx = crate::util::lepton::lepton_to_cell(best_x).clamp(0, i32::from(u16::MAX)) as u16;
+        let new_ry = crate::util::lepton::lepton_to_cell(best_y).clamp(0, i32::from(u16::MAX)) as u16;
+        let new_on_bridge = if !is_airborne
+            && cat != EntityCategory::Structure
+            && (new_rx != old_rx || new_ry != old_ry)
+        {
+            bridge_state_at(new_rx, new_ry).0
+        } else if is_airborne {
+            false
+        } else {
+            on_bridge
+        };
+        let terrain_ref = self.resolved_terrain.as_ref();
+        let path_ref = self.path_grid.as_deref();
+        let on_low_bridge_dst = !is_airborne
+            && self.overlay_grid.as_ref().is_some_and(|g| {
+                g.cell(new_rx, new_ry).overlay_id.is_some_and(|oid| {
+                    crate::rules::overlay_types::is_bridge_overlay_index(oid as u8)
+                })
+            });
+        let air_ground_z_lep = if is_airborne || on_low_bridge_dst {
+            crate::sim::movement::ground_pose::ground_surface_z_at(
+                [best_x, best_y],
+                false,
+                terrain_ref,
+                None,
+            )
+            .unwrap_or_else(|| {
+                terrain_ref
+                    .and_then(|t| t.cell(new_rx, new_ry))
+                    .map_or(0, |c| {
+                        i32::from(c.level as i8)
+                            * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                    })
+            })
+        } else {
+            0
+        };
+        let mut air_landed_now = None;
+        if let Some(ent) = self.substrate.entities.get_mut(id) {
+            if cat == EntityCategory::Unit && !is_airborne {
+                let has_turret = ent.barrel_facing.is_some();
+                if moving {
+                    let move_facing = Self::world_dir_to_ra2_facing(vx, vz);
+                    let reverse_angle = (move_facing.wrapping_sub(aim_facing)) as i16;
+                    if has_turret && reverse_angle.abs() > 24576 {
+                        // Reversing a turreted vehicle with `S`: keep hull facing forward, reverse tracks cleanly.
+                    } else {
+                        ent.body_facing.set_rot(turn_rot);
+                        ent.body_facing.set(move_facing, binary_frame);
+                    }
+                } else if !has_turret {
+                    ent.body_facing.set_rot(turn_rot.max(12));
+                    ent.body_facing.set(aim_facing, binary_frame);
+                }
+                if let Some(barrel) = ent.barrel_facing.as_mut() {
+                    barrel.set_rot(127);
+                    barrel.set(aim_facing, binary_frame);
+                }
+            } else if is_airborne {
+                // Airborne aircraft/jumpjets have no rotating turret: always turn smoothly toward
+                // pilot heading (`aim_facing`) instead of snapping sideways/backward on WASD strafe.
+                ent.body_facing.set_rot(turn_rot.max(18));
+                ent.body_facing.set(aim_facing, binary_frame);
+                if let Some(barrel) = ent.barrel_facing.as_mut() {
+                    barrel.set_rot(127);
+                    barrel.set(aim_facing, binary_frame);
+                }
+                ent.rocking = None;
+            } else {
+                ent.body_facing.set_rot(127);
+                ent.body_facing.set(aim_facing, binary_frame);
+                if let Some(barrel) = ent.barrel_facing.as_mut() {
+                    barrel.set_rot(127);
+                    barrel.set(aim_facing, binary_frame);
+                }
+            }
+            if moving {
+                if cat == EntityCategory::Unit && binary_frame.is_multiple_of(2) {
+                    ent.body_frame_counter.advance();
+                }
+                ent.navigation.stop_moving();
+                ent.navigation.store_nav_com(None);
+                ent.position.put_world_xy([best_x, best_y]);
+                if !is_airborne {
+                    ent.on_bridge.store(new_on_bridge);
+                    if let Some(loco) = ent.locomotor.as_mut() {
+                        loco.store_ground_layer(new_on_bridge);
+                    }
+                    ent.position.set_height(new_on_bridge, 0, terrain_ref, path_ref);
+                    if on_low_bridge_dst {
+                        let cur_z = ent.position.exact_z_leptons().unwrap_or(air_ground_z_lep);
+                        ent.position.put_z(cur_z.max(air_ground_z_lep + 18));
+                    }
+                }
+            }
+            if is_airborne && !is_locked_deployed {
+                let cur_z = ent.position.exact_z_leptons().unwrap_or(air_ground_z_lep);
+                let target_z = if self.fps_air_landed {
+                    air_ground_z_lep
+                } else {
+                    air_ground_z_lep + target_flight_level
+                };
+                let max_step = if (target_z - cur_z).abs() > 140 { 36 } else { 20 };
+                let delta = (target_z - cur_z).clamp(-max_step, max_step);
+                let min_z = if self.fps_air_landed {
+                    air_ground_z_lep
+                } else {
+                    air_ground_z_lep + 420
+                };
+                let new_z = (cur_z + delta).max(min_z);
+                ent.position.put_z(new_z);
+                ent.on_bridge.store(false);
+                air_landed_now = Some(self.fps_air_landed && (new_z - air_ground_z_lep) <= 16);
+            }
+        }
+        if let Some(landed_now) = air_landed_now {
+            if landed_now {
+                self.substrate.aircraft_tracker_remove(id);
+            } else {
+                Self::aircraft_tracker_add(&self.session, &mut self.substrate, id);
+                Self::aircraft_tracker_update_cell(
+                    &self.session,
+                    &mut self.substrate,
+                    id,
+                    (new_rx as i16, new_ry as i16),
+                );
+            }
+        }
+        self.sync_fps_entity_occupancy(id, old_rx, old_ry);
+        if let Some(r) = rules {
+            let layer_after = self.entity_display_layer(id, r);
+            if layer_after != layer_before {
+                Self::submit_entity_display(
+                    &self.interner,
+                    &mut self.substrate,
+                    &self.resolved_terrain,
+                    id,
+                    r,
+                    None,
+                );
+            }
+        }
+        // Authentic RA2 FPS tank/crusher drive-over crushing for walls & crushable enemy units/infantry.
+        if moving && !effectively_airborne && (crusher_cap.can_crush_units() || crusher_all_walls) {
+            if let (Some(r), Some(reg)) = (rules, overlay_registry)
+                && let Some(oid) = self
+                    .overlay_grid
+                    .as_ref()
+                    .and_then(|g| g.cell(new_rx, new_ry).overlay_id)
+                && reg
+                    .flags(oid)
+                    .is_some_and(|f| (f.wall && crusher_all_walls) || (f.crushable && crusher_cap.can_crush_units()))
+            {
+                if let Some(sound) = reg.flags(oid).and_then(|f| f.crush_sound.as_ref())
+                    && let Some(actor) = self.substrate.entities.get(id)
+                {
+                    self.sound_events
+                        .emit(SimSoundEvent::wall_crushed(sound.clone(), &actor.position));
+                    effects.flush_sound(self, r);
+                }
+                self.apply_wall_damage(
+                    crate::sim::overlay_grid::WallPointerTarget::Real(new_rx, new_ry),
+                    -1,
+                    reg,
+                );
+                if let Some(actor) = self.substrate.entities.get_mut(id) {
+                    actor.rocking_mut().recoil_after_overlay_crush();
+                }
+            }
+            if let Some(r) = rules {
+                let victims: Vec<(u64, EntityCategory, i32, [f32; 3], i32, u8)> = self
+                    .substrate
+                    .entities
+                    .values()
+                    .filter(|v| {
+                        let vid = v.stable_id();
+                        if vid == id
+                            || !v.lifecycle.object_alive()
+                            || v.lifecycle.in_limbo()
+                            || v.health.current() <= 0
+                            || !matches!(v.category(), EntityCategory::Infantry | EntityCategory::Unit)
+                            || v.on_bridge() != new_on_bridge
+                        {
+                            return false;
+                        }
+                        if crate::sim::movement::air_movement::is_high_flying(
+                            v,
+                            self.resolved_terrain.as_ref(),
+                            Some((r, &self.interner)),
+                        ) {
+                            return false;
+                        }
+                        let [vx_l, vy_l] =
+                            crate::sim::movement::ground_pose::position_world_xy(&v.position);
+                        let dx = i64::from(best_x) - i64::from(vx_l);
+                        let dy = i64::from(best_y) - i64::from(vy_l);
+                        let reach: i64 = if v.category() == EntityCategory::Unit { 172 } else { 156 };
+                        if dx * dx + dy * dy > reach * reach {
+                            return false;
+                        }
+                        crate::sim::movement::bump_crush::can_crush(
+                            crusher_cap,
+                            crate::sim::movement::bump_crush::CrushTarget::from_entity(
+                                v,
+                                binary_frame,
+                            ),
+                            |owner| {
+                                crate::sim::combat::combat_weapon::is_ally_by_object(
+                                    Some(&self.house_alliances),
+                                    &self.interner,
+                                    mover_owner,
+                                    owner,
+                                )
+                            },
+                        )
+                    })
+                    .map(|v| {
+                        let vid = v.stable_id();
+                        let loc = crate::sim::movement::ground_pose::object_location(
+                            v,
+                            self.resolved_terrain.as_ref(),
+                        );
+                        let wx = loc.x as f32 / 256.0;
+                        let wz = loc.y as f32 / 256.0;
+                        let wy = (loc.z as f32
+                            / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                            * crate::map::terrain::ELEVATION_TO_WORLD
+                            + 0.25;
+                        let (val, kind) = self.fps_target_meta(vid, r);
+                        (vid, v.category(), v.health.current(), [wx, wy, wz], val, kind)
+                    })
+                    .collect();
+                let mut crushed_unit = false;
+                let any_victims = !victims.is_empty();
+                let crusher_loc = self.substrate.entities.get(id).map(|e| {
+                    crate::sim::movement::ground_pose::object_location(
+                        e,
+                        self.resolved_terrain.as_ref(),
+                    )
+                });
+                for (victim, vcat, vhp, vpos, tval, tkind) in victims {
+                    if let (Some(cloc), Some(vent)) =
+                        (crusher_loc, self.substrate.entities.get(victim))
+                    {
+                        crate::sim::movement::bump_crush::emit_crush_kill_sounds_at(
+                            vent,
+                            cloc,
+                            r,
+                            &mut self.interner,
+                            &mut self.sound_events,
+                        );
+                    }
+                    if vcat == EntityCategory::Unit {
+                        crushed_unit = true;
+                        self.unit_death_explosion(
+                            r,
+                            victim,
+                            &mut Vec::new(),
+                            overlay_registry,
+                            effects,
+                        );
+                    }
+                    self.free_all_captures(victim, r, overlay_registry, effects);
+                    self.record_the_kill(
+                        victim,
+                        crate::sim::combat::KillSource::Techno(Some(id)),
+                        crate::sim::combat::KillCallback::Terminal,
+                        UninitContext::new(r, overlay_registry).with_effects(effects),
+                    );
+                    self.apply_lifecycle_request(
+                        crate::sim::lifecycle_request::LifecycleRequest::Uninit {
+                            stable_id: victim,
+                            reason: crate::sim::lifecycle_request::UninitReason::Crush,
+                        },
+                        r,
+                        overlay_registry,
+                        effects,
+                    );
+                    self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                    self.fps_impact_events.push(FpsImpactEvent {
+                        seq: self.fps_impact_seq,
+                        start_pos: vpos,
+                        hit_pos: vpos,
+                        target_id: Some(victim),
+                        target_value: tval,
+                        target_kind: tkind,
+                        hit_enemy: true,
+                        killed: true,
+                        damage_dealt: vhp.max(1),
+                        color: [1.0, 0.28, 0.16],
+                        is_beam: false,
+                        is_electric: false,
+                        is_explosive: vcat == EntityCategory::Unit,
+                    });
+                }
+                if crushed_unit && let Some(crusher) = self.substrate.entities.get_mut(id) {
+                    crusher.rocking_mut().tilt_after_unit_crush();
+                } else if any_victims
+                    && crusher_cap.omni_crusher
+                    && let Some(crusher) = self.substrate.entities.get_mut(id)
+                {
+                    crusher.rocking_mut().recoil_after_overlay_crush();
+                }
+            }
+        }
+        if moving && (new_rx != old_rx || new_ry != old_ry) {
+            self.reveal_fps_surroundings_with_rules(rules);
+        }
+    }
+
+    /// Drive native RA2 Gattling spin-up / cool-down and looping stage audio each FPS tick.
+    fn step_fps_gattling(
+        &mut self,
+        id: u64,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+        effects: FrameEffects<'_>,
+    ) {
+        let Some(r) = rules else {
+            return;
+        };
+        let is_gattling = self
+            .substrate
+            .entities
+            .get(id)
+            .and_then(|ent| self.object_type(ent.type_ref(), r))
+            .is_some_and(|o| o.is_gattling);
+        if !is_gattling {
+            return;
+        }
+        if self.fps_firing_held {
+            self.gattling_increase(id, r, 1, effects);
+        } else if self
+            .substrate
+            .entities
+            .get(id)
+            .is_some_and(|e| e.gattling.value() > 0)
+        {
+            self.gattling_update(id, r, 1, effects);
+        }
+    }
+
+    /// Enqueue a real 3D projectile along the FPS aim ray using the piloted unit's weapon stats.
+    /// Returns `Some(report_sound)` if a round was chambered and fired (respecting weapon ROF cooldown).
+    pub fn spawn_fps_bullet(
+        &mut self,
+        shooter_id: u64,
+        origin_xyz: [f32; 3],
+        dir_xyz: [f32; 3],
+        rules: &RuleSet,
+        color: [f32; 3],
+        is_beam: bool,
+    ) -> Option<String> {
+        if self.fps_fire_cooldown_ticks > 0 {
+            return None;
+        }
+        let len_sq = dir_xyz[0] * dir_xyz[0] + dir_xyz[1] * dir_xyz[1] + dir_xyz[2] * dir_xyz[2];
+        if len_sq <= 1e-6 {
+            return None;
+        }
+        let inv_len = 1.0 / len_sq.sqrt();
+        let dir = [dir_xyz[0] * inv_len, dir_xyz[1] * inv_len, dir_xyz[2] * inv_len];
+
+        let Some(ent) = self.substrate.entities.get(shooter_id) else {
+            return None;
+        };
+        if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0 {
+            return None;
+        }
+        let shooter_owner = ent.owner();
+        let cat = ent.category();
+        let vet_u16 = ent.veterancy.rank();
+        let vet_rank = ent.veterancy.rank_kind();
+        let raw_type = self.interner.resolve(ent.type_ref());
+        let obj = rules.object(raw_type);
+        let inf_deployed = cat == EntityCategory::Infantry
+            && (ent.is_fully_deployed()
+                || ent
+                    .infantry_sprite_pose()
+                    .is_some_and(|(d, _)| matches!(d, 28..=30)));
+        let use_deployed_secondary = inf_deployed
+            || (ent.is_fully_deployed()
+                && (raw_type.eq_ignore_ascii_case("SCHP")
+                    || obj.is_some_and(|o| o.is_simple_deployer)));
+        let raw_type_upper = raw_type.to_ascii_uppercase();
+        let bsub_torpedo_mode = raw_type_upper == "BSUB" && dir_xyz[1].abs() < 0.18;
+        let is_torpedo = bsub_torpedo_mode || matches!(raw_type_upper.as_str(), "SUB" | "SQD");
+        let gunner_slot = ent.current_weapon_number();
+        let is_gunner_unit = obj.is_some_and(|o| o.gunner);
+        let is_gattling_unit = obj.is_some_and(|o| o.is_gattling);
+        let gat_stage = ent.gattling.stage().clamp(0, 2);
+        let gat_aa_aim = is_gattling_unit && dir[1] > 0.25;
+        let weapon = obj
+            .and_then(|o| {
+                if o.is_gattling {
+                    let slot = (gat_stage as usize) * 2 + usize::from(gat_aa_aim);
+                    if vet_rank == crate::sim::combat::veterancy::VeterancyRank::Elite {
+                        o.elite_weapon_at(slot).or_else(|| o.weapon_at(slot))
+                    } else {
+                        o.weapon_at(slot)
+                    }
+                    .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
+                    .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+                } else if o.gunner {
+                    o.weapon_at(gunner_slot.max(0) as usize)
+                        .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
+                        .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+                } else if bsub_torpedo_mode {
+                    o.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY)
+                        .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+                } else if use_deployed_secondary {
+                    crate::sim::combat::combat_weapon::secondary_for_tier(o, vet_u16)
+                        .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY))
+                        .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
+                        .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+                } else {
+                    crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16)
+                        .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+                        .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY))
+                }
+            })
+            .and_then(|wname| rules.weapon(wname));
+
+        let is_repair = weapon.is_some_and(|w| w.damage < 0);
+        let is_dog_bite = matches!(raw_type_upper.as_str(), "DOG" | "ADOG" | "YDOG" | "YADOG");
+        let is_melee = is_dog_bite || matches!(raw_type_upper.as_str(), "BRUT" | "DRON");
+        let is_prism = raw_type_upper == "SREF";
+        let is_mirage = raw_type_upper == "MGTK";
+        let is_sniper = matches!(raw_type_upper.as_str(), "SNIPE" | "VIRUS")
+            || (is_gunner_unit && weapon.is_some_and(|w| w.damage >= 100 && !w.is_laser && !w.is_electric_bolt && !w.is_rad_beam));
+        let is_electric = matches!(raw_type_upper.as_str(), "SHK" | "TTNK" | "TESLA")
+            || weapon.is_some_and(|w| w.is_electric_bolt);
+        let is_kirov = raw_type_upper == "ZEP";
+        let is_ballistic_missile =
+            !is_torpedo && matches!(raw_type_upper.as_str(), "DRED" | "DREAD" | "BSUB" | "V3");
+        let is_missile_ship = !is_torpedo
+            && !is_repair
+            && !(is_gunner_unit && gunner_slot > 0)
+            && matches!(
+                raw_type_upper.as_str(),
+                "AEGIS" | "DEST" | "DLPH" | "FV" | "HTK"
+            );
+
+        let base_dmg = weapon.map_or(28, |w| {
+            if w.damage < 0 {
+                w.damage.abs()
+            } else if w.damage > 0 {
+                w.damage
+            } else {
+                30
+            }
+        });
+        let raw_dmg = match vet_rank {
+            crate::sim::combat::veterancy::VeterancyRank::Elite => (base_dmg * 145) / 100,
+            crate::sim::combat::veterancy::VeterancyRank::Veteran => (base_dmg * 120) / 100,
+            crate::sim::combat::veterancy::VeterancyRank::Rookie => base_dmg,
+        };
+        // Native RA2 Gattling plays its stage-looping sound via `GattlingLoop` (no per-shot report).
+        let report_sound = if is_gattling_unit {
+            String::new()
+        } else {
+            weapon
+                .and_then(|w| w.report.first())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let warhead_name = weapon
+            .and_then(|w| w.warhead.as_deref())
+            .filter(|wn| rules.warhead(wn).is_some())
+            .unwrap_or("SA")
+            .to_string();
+        let cell_spread = rules
+            .warhead(&warhead_name)
+            .map_or(0.0_f32, |wh| wh.cell_spread_f64 as f32);
+        let rof = weapon.map_or(12, |w| w.rof);
+        let (rof_div, min_cd, max_cd) = if is_gattling_unit {
+            (3, 1_i32, 26.0_f32)
+        } else if cat == EntityCategory::Unit {
+            (3, 3_i32, 26.0_f32)
+        } else {
+            (4, 1_i32, 14.0_f32)
+        };
+        let base_cooldown = ((rof.max(3)) / rof_div).clamp(min_cd, max_cd as i32) as f32;
+        let cooldown = match vet_rank {
+            crate::sim::combat::veterancy::VeterancyRank::Elite => {
+                (base_cooldown * 0.65).round().clamp(min_cd as f32, max_cd) as u16
+            }
+            crate::sim::combat::veterancy::VeterancyRank::Veteran => {
+                (base_cooldown * 0.80).round().clamp(min_cd as f32, max_cd) as u16
+            }
+            crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cooldown as u16,
+        };
+        self.fps_fire_cooldown_ticks = cooldown;
+        let fire_frame = self.session.binary_frame();
+        if let Some(shooter) = self.substrate.entities.get_mut(shooter_id)
+            && shooter.disguise.is_some()
+            && let Some(disguise) = shooter.disguise.as_mut()
+        {
+            disguise.clear_unit();
+            disguise.block_reacquisition(fire_frame, 45);
+        }
+
+        // Attack dogs perform a snappy forward lunge toward the aim direction on bite!
+        if is_dog_bite {
+            let horiz_len = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+            if horiz_len > 0.05 {
+                let step_x = ((dir[0] / horiz_len) * 0.65 * 256.0).round() as i32;
+                let step_y = ((dir[2] / horiz_len) * 0.65 * 256.0).round() as i32;
+                let (old_rx, old_ry, on_bridge, cur_xy) = {
+                    let e = self.substrate.entities.get(shooter_id).expect("checked above");
+                    (
+                        e.position.rx(),
+                        e.position.ry(),
+                        e.on_bridge(),
+                        crate::sim::movement::ground_pose::position_world_xy(&e.position),
+                    )
+                };
+                let nx = cur_xy[0].saturating_add(step_x);
+                let ny = cur_xy[1].saturating_add(step_y);
+                let nrx = crate::util::lepton::lepton_to_cell(nx);
+                let nry = crate::util::lepton::lepton_to_cell(ny);
+                let can_lunge = self.resolved_terrain.as_ref().is_some_and(|t| {
+                    nrx >= 0
+                        && nry >= 0
+                        && nrx < i32::from(t.width())
+                        && nry < i32::from(t.height())
+                        && t.cell(nrx as u16, nry as u16).is_some_and(|c| {
+                            let l = c.land_type;
+                            l != crate::rules::terrain_rules::LandType::Water as u8
+                                && l != crate::rules::terrain_rules::LandType::Rock as u8
+                                && l != crate::rules::terrain_rules::LandType::Wall as u8
+                        })
+                });
+                if can_lunge {
+                    let nrx_u = nrx as u16;
+                    let nry_u = nry as u16;
+                    let terrain_ref = self.resolved_terrain.as_ref();
+                    if let Some(e) = self.substrate.entities.get_mut(shooter_id) {
+                        e.position.put_world_xy([nx, ny]);
+                        e.position.set_height(on_bridge, 0, terrain_ref, None);
+                    }
+                    self.sync_fps_entity_occupancy(shooter_id, old_rx, old_ry);
+                    if nrx_u != old_rx || nry_u != old_ry {
+                        self.reveal_fps_surroundings();
+                    }
+                }
+            }
+        }
+
+        let warhead_id = self.interner.intern(&warhead_name);
+        let projectile_name = if is_torpedo {
+            "TORP".to_string()
+        } else if raw_type_upper == "V3" {
+            "V3ROCKET".to_string()
+        } else if matches!(raw_type_upper.as_str(), "DRED" | "DREAD") {
+            "DMISL".to_string()
+        } else if raw_type_upper == "BSUB" {
+            "CMISL".to_string()
+        } else {
+            weapon
+                .and_then(|w| w.projectile.clone())
+                .unwrap_or_default()
+        };
+        let has_turret = obj.is_some_and(|o| o.has_turret);
+        let binary_frame = self.session.binary_frame();
+        if cat == EntityCategory::Infantry {
+            self.fps_pending_infantry_fire = Some(shooter_id);
+        } else if let Some(ent) = self.substrate.entities.get_mut(shooter_id) {
+            if cat != EntityCategory::Aircraft && dir[0].hypot(dir[2]) > 0.05 {
+                let shot_facing = Self::world_dir_to_ra2_facing(dir[0], dir[2]);
+                if ent.barrel_facing.is_some() {
+                    if let Some(barrel) = ent.barrel_facing.as_mut() {
+                        barrel.set_rot(127);
+                        barrel.set(shot_facing, binary_frame);
+                    }
+                } else {
+                    ent.body_facing.set_rot(127);
+                    ent.body_facing.set(shot_facing, binary_frame);
+                }
+            }
+            ent.fire_voxel_recoil(has_turret);
+            ent.last_fire_frame.record(binary_frame);
+        }
+        let effective_beam = is_beam
+            || is_prism
+            || is_mirage
+            || is_electric
+            || is_repair
+            || weapon.is_some_and(|w| {
+                w.is_laser || w.is_big_laser || w.is_rad_beam || w.is_sonic || w.is_railgun
+            });
+        let is_explosive = !is_repair
+            && (is_kirov
+                || is_ballistic_missile
+                || is_torpedo
+                || is_missile_ship
+                || cell_spread > 0.2
+                || (!is_sniper && raw_dmg >= 65));
+        let (vel, gravity, ticks_left, final_dmg, final_spread) = if is_melee {
+            // Brute / Dog / Terror Drone: strictly close-quarters melee swipe (max ~2.9 cells)
+            let melee_speed = if is_dog_bite { 2.95_f32 } else { 2.75_f32 };
+            (
+                [dir[0] * melee_speed, dir[1] * melee_speed, dir[2] * melee_speed],
+                0.0_f32,
+                1_u16,
+                if is_dog_bite { 220 } else { raw_dmg.max(65) },
+                if is_dog_bite { 0.0 } else { cell_spread },
+            )
+        } else if is_kirov {
+            // Kirov Airship: drops heavy gravity bombs straight down underneath the airship belly.
+            (
+                [0.0_f32, -0.24_f32, 0.0_f32],
+                0.068_f32,
+                55_u16,
+                raw_dmg.max(180),
+                cell_spread.max(2.2),
+            )
+        } else if is_torpedo {
+            // Submarines / Boomer naval attack: fast water-skimming torpedo.
+            let h_len = dir[0].hypot(dir[2]).max(1e-4);
+            let t_speed = 1.15_f32;
+            (
+                [(dir[0] / h_len) * t_speed, 0.0_f32, (dir[2] / h_len) * t_speed],
+                0.0_f32,
+                46_u16,
+                raw_dmg.max(95),
+                cell_spread.max(0.75),
+            )
+        } else if raw_type_upper == "SCHP" && use_deployed_secondary {
+            // Deployed Siege Chopper (`SCHD`) fires 160mm ballistic artillery shells.
+            (
+                [dir[0] * 1.95, dir[1] * 1.95 + 0.14, dir[2] * 1.95],
+                0.022_f32,
+                48_u16,
+                raw_dmg.max(90),
+                cell_spread.max(1.0),
+            )
+        } else if is_ballistic_missile {
+            // Dreadnought / Boomer / V3: high-arcing ballistic rocket using velocity vector from caller
+            (dir_xyz, 0.048_f32, 120_u16, raw_dmg.max(125), cell_spread.max(1.65))
+        } else if is_missile_ship {
+            let speed = 2.45_f32;
+            (
+                [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                0.0_f32,
+                26_u16,
+                raw_dmg,
+                cell_spread.max(0.75),
+            )
+        } else if is_electric {
+            // Tesla Trooper / Tesla Tank: snappy mid-range jagged lightning arc
+            ([dir[0] * 18.0, dir[1] * 18.0, dir[2] * 18.0], 0.0_f32, 1_u16, raw_dmg.max(60), cell_spread)
+        } else if is_mirage {
+            // Mirage Tank thermal heat-ray: instant hitscan beam, high anti-tank/infantry burn
+            ([dir[0] * 36.0, dir[1] * 36.0, dir[2] * 36.0], 0.0_f32, 1_u16, raw_dmg.max(100), cell_spread)
+        } else if is_sniper {
+            // Sniper / Virus: ultra-fast pinpoint rifle shot with zero drop
+            ([dir[0] * 9.5, dir[1] * 9.5, dir[2] * 9.5], 0.0_f32, 12_u16, raw_dmg.max(125), 0.0)
+        } else if effective_beam {
+            ([dir[0] * 48.0, dir[1] * 48.0, dir[2] * 48.0], 0.0_f32, 1_u16, raw_dmg, cell_spread)
+        } else if cat != EntityCategory::Infantry && is_explosive {
+            ([dir[0] * 3.0, dir[1] * 3.0, dir[2] * 3.0], 0.0_f32, 22_u16, raw_dmg, cell_spread)
+        } else {
+            let spd = if is_gattling_unit {
+                4.6_f32 + (gat_stage as f32) * 0.75
+            } else {
+                4.4_f32
+            };
+            ([dir[0] * spd, dir[1] * spd, dir[2] * spd], 0.0_f32, 14_u16, raw_dmg, cell_spread)
+        };
+        let logical_shooter_owner = if self.fps_controlled_entity == Some(shooter_id) {
+            self.session.current_house().unwrap_or(shooter_owner)
+        } else {
+            shooter_owner
+        };
+        self.fps_bullets.push(FpsBullet {
+            shooter_id,
+            shooter_house: Some(shooter_owner),
+            shooter_owner,
+            logical_shooter_owner,
+            start_pos: origin_xyz,
+            pos: origin_xyz,
+            vel,
+            projectile_name,
+            damage: final_dmg,
+            warhead_name,
+            warhead_id,
+            color,
+            is_beam: effective_beam,
+            is_electric,
+            is_prism,
+            is_dog_bite,
+            is_repair,
+            is_explosive,
+            cell_spread: final_spread,
+            gravity,
+            ticks_left,
+        });
+        Some(report_sound)
+    }
+
+    /// Live 3D FPS projectiles currently in flight (read-only for presentation).
+    pub fn fps_bullets(&self) -> &[FpsBullet] {
+        &self.fps_bullets
+    }
+
+    /// Recent resolved 3D FPS bullet impacts for HUD hitmarkers, VFX bursts, and target hit flash.
+    pub fn fps_impact_events(&self) -> &[FpsImpactEvent] {
+        &self.fps_impact_events
+    }
+
+    /// Monotonic sequence counter for resolved 3D FPS bullet impacts.
+    pub fn fps_impact_seq(&self) -> u64 {
+        self.fps_impact_seq
+    }
+
+    /// Monotonic sequence counter for directional FPS damage-taken events.
+    pub fn fps_damage_taken_seq(&self) -> u64 {
+        self.fps_damage_taken_seq
+    }
+
+    fn fps_target_meta(&self, tid: u64, rules: &RuleSet) -> (i32, u8) {
+        let Some(ent) = self.substrate.entities.get(tid) else {
+            return (0, 0);
+        };
+        let raw = self.interner.resolve(ent.type_ref());
+        let cost = rules.object(raw).map_or(0, |o| o.cost);
+        let kind = match ent.category() {
+            EntityCategory::Infantry => 1,
+            EntityCategory::Structure => 2,
+            EntityCategory::Unit | EntityCategory::Aircraft => 3,
+        };
+        (cost, kind)
+    }
+
+    /// Recent directional damage hits suffered by the FPS-piloted unit.
+    pub fn fps_damage_taken_events(&self) -> &[FpsDamageTakenEvent] {
+        &self.fps_damage_taken_events
+    }
+
+    pub fn fps_air_landed(&self) -> bool {
+        self.fps_air_landed
+    }
+
+    pub fn set_fps_air_landed(&mut self, landed: bool) {
+        self.fps_air_landed = landed;
+    }
+
+    pub(crate) fn record_fps_damage_taken(&mut self, attacker_id: Option<u64>, damage: i32) {
+        let attacker_pos = attacker_id.and_then(|aid| {
+            let ent = self.substrate.entities.get(aid)?;
+            let wx = f32::from(ent.position.rx()) + ent.position.sub_x().to_num::<f32>() / 256.0;
+            let wz = f32::from(ent.position.ry()) + ent.position.sub_y().to_num::<f32>() / 256.0;
+            let z_lep = ent.position.exact_z_leptons().unwrap_or_else(|| {
+                i32::from(ent.position.z() as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+            });
+            let wy = (z_lep as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                * crate::map::terrain::ELEVATION_TO_WORLD;
+            Some([wx, wy, wz])
+        });
+        self.fps_damage_taken_seq = self.fps_damage_taken_seq.wrapping_add(1);
+        self.fps_damage_taken_events.push(FpsDamageTakenEvent {
+            seq: self.fps_damage_taken_seq,
+            attacker_pos,
+            damage,
+        });
+        if self.fps_damage_taken_events.len() > 16 {
+            let excess = self.fps_damage_taken_events.len() - 16;
+            self.fps_damage_taken_events.drain(0..excess);
+        }
+    }
+
+    fn step_fps_magnetron(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        let Some((caster_id, hint_tid, aim_world)) = self.fps_magnet_beam else {
+            if let Some(held) = self.fps_magnet_held.take()
+                && !self.fps_magnet_falling.contains(&held)
+            {
+                self.fps_magnet_falling.push(held);
+            }
+            return;
+        };
+        let Some((caster_xy, caster_loc, caster_flh, caster_owner, caster_house, caster_ok)) = self
+            .substrate
+            .entities
+            .get(caster_id)
+            .map(|e| {
+                let raw = self.interner.resolve(e.type_ref());
+                let loc = crate::sim::movement::ground_pose::object_location(
+                    e,
+                    self.resolved_terrain.as_ref(),
+                );
+                let flh = rules
+                    .object(raw)
+                    .map(|object| {
+                        crate::sim::combat::fire_coord::fire_coordinate(
+                            self,
+                            rules,
+                            &crate::sim::combat::fire_coord::FireSource::of_entity(e),
+                            object,
+                            0,
+                            (e.weapon_burst.index() & 1) as u8,
+                            crate::rules::flh::Flh::default(),
+                        )
+                        .coord
+                    })
+                    .unwrap_or(crate::sim::projectile::ProjectileCoord {
+                        x: loc.x,
+                        y: loc.y,
+                        z: loc.z + 120,
+                    });
+                (
+                    crate::sim::movement::ground_pose::position_world_xy(&e.position),
+                    loc,
+                    flh,
+                    e.owner(),
+                    Some(e.owner()),
+                    e.lifecycle.object_alive()
+                        && !e.lifecycle.in_limbo()
+                        && e.health.current() > 0
+                        && raw.eq_ignore_ascii_case("TELE"),
+                )
+            })
+        else {
+            self.clear_fps_magnet_wave_for(caster_id);
+            self.fps_magnet_beam = None;
+            return;
+        };
+        if !caster_ok {
+            self.clear_fps_magnet_wave_for(caster_id);
+            self.fps_magnet_beam = None;
+            if let Some(held) = self.fps_magnet_held.take()
+                && !self.fps_magnet_falling.contains(&held)
+            {
+                self.fps_magnet_falling.push(held);
+            }
+            return;
+        }
+
+        // Maintain a live Wave(wave_type = 3, Magnetic) anchored to the Magnetron's real FLH
+        // and the live held/aimed target coordinate on both 2D overview and 3D tactical views.
+        let src_coord = crate::sim::projectile::ProjectileCoord {
+            x: caster_flh.x,
+            y: caster_flh.y,
+            z: caster_flh.z.max(caster_loc.z + 90),
+        };
+        let active_target_entity = self
+            .fps_magnet_held
+            .or(hint_tid)
+            .filter(|&t| t != caster_id)
+            .and_then(|t| {
+                self.substrate
+                    .entities
+                    .get(t)
+                    .filter(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0)
+                    .map(|e| (t, e))
+            });
+        let (tgt_kind, dst_xy_z) = if let Some((tid, ent)) = active_target_entity {
+            let loc = crate::sim::movement::ground_pose::object_location(
+                ent,
+                self.resolved_terrain.as_ref(),
+            );
+            (
+                crate::sim::combat::TargetKind::Entity(tid),
+                crate::sim::projectile::ProjectileCoord {
+                    x: loc.x,
+                    y: loc.y,
+                    z: loc.z + 60,
+                },
+            )
+        } else {
+            let dst = crate::sim::projectile::ProjectileCoord {
+                x: (aim_world[0] * 256.0).round() as i32,
+                y: (aim_world[2] * 256.0).round() as i32,
+                z: ((aim_world[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+                    * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                    .round() as i32,
+            };
+            let aim_rx = crate::util::lepton::lepton_to_cell(dst.x).max(0) as u16;
+            let aim_ry = crate::util::lepton::lepton_to_cell(dst.y).max(0) as u16;
+            (crate::sim::combat::TargetKind::Cell(aim_rx, aim_ry), dst)
+        };
+        let target_is_unit = active_target_entity
+            .is_some_and(|(_, e)| e.category() == EntityCategory::Unit);
+        let (first, second) = if rules.ares() || !target_is_unit {
+            (src_coord, dst_xy_z)
+        } else {
+            (dst_xy_z, src_coord)
+        };
+        let needs_replace = self
+            .active_wave_links
+            .get(&caster_id)
+            .copied()
+            .and_then(|wid| self.waves.get(wid))
+            .is_some_and(|w| w.wave_type() != 3 || w.target_ref() != Some(tgt_kind));
+        if needs_replace {
+            self.clear_fps_magnet_wave_for(caster_id);
+        }
+        let updated_existing = self
+            .active_wave_links
+            .get(&caster_id)
+            .copied()
+            .and_then(|wid| self.waves.get_mut(wid))
+            .filter(|w| w.wave_type() == 3)
+            .is_some_and(|w| {
+                w.refresh_fps_wave(first, second);
+                true
+            });
+        if !updated_existing {
+            let mut wave =
+                crate::sim::wave::Wave::new_owned(3, caster_id, tgt_kind, first, second);
+            wave.refresh_fps_wave(first, second);
+            self.admit_fired_wave(caster_id, wave, rules, overlay_registry);
+            if let Some(wid) = self.active_wave_links.get(&caster_id).copied()
+                && let Some(w) = self.waves.get_mut(wid)
+            {
+                w.refresh_fps_wave(first, second);
+            }
+        }
+
+        let candidate_id = self.fps_magnet_held.or(hint_tid).filter(|&t| t != caster_id);
+        let Some(tid) = candidate_id else {
+            return;
+        };
+        let Some((t_cat, t_xy, t_rx, t_ry, t_alive, t_air_unit, t_before_hp)) = self
+            .substrate
+            .entities
+            .get(tid)
+            .map(|e| {
+                let raw = self.interner.resolve(e.type_ref());
+                let air = e.category() == EntityCategory::Aircraft
+                    || rules.object(raw).is_some_and(|o| {
+                        matches!(
+                            o.locomotor,
+                            crate::rules::locomotor_type::LocomotorKind::Fly
+                                | crate::rules::locomotor_type::LocomotorKind::Jumpjet
+                        )
+                    });
+                (
+                    e.category(),
+                    crate::sim::movement::ground_pose::position_world_xy(&e.position),
+                    e.position.rx(),
+                    e.position.ry(),
+                    e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0,
+                    air,
+                    e.health.current(),
+                )
+            })
+        else {
+            if self.fps_magnet_held == Some(tid) {
+                self.fps_magnet_held = None;
+            }
+            return;
+        };
+        if !t_alive {
+            if self.fps_magnet_held == Some(tid) {
+                self.fps_magnet_held = None;
+            }
+            return;
+        }
+        let max_range_lep = 15_f32 * 256.0;
+        let dx_c = (t_xy[0] - caster_xy[0]) as f32;
+        let dy_c = (t_xy[1] - caster_xy[1]) as f32;
+        if dx_c * dx_c + dy_c * dy_c > max_range_lep * max_range_lep {
+            if let Some(held) = self.fps_magnet_held.take()
+                && !self.fps_magnet_falling.contains(&held)
+            {
+                self.fps_magnet_falling.push(held);
+            }
+            return;
+        }
+
+        if t_cat == EntityCategory::Structure {
+            if let Some(held) = self.fps_magnet_held.take()
+                && !self.fps_magnet_falling.contains(&held)
+            {
+                self.fps_magnet_falling.push(held);
+            }
+            if self.fps_magnet_cooldown == 0 {
+                self.fps_magnet_cooldown = 4;
+                let wh_id = self.interner.intern(if rules.warhead("MagneWH").is_some() {
+                    "MagneWH"
+                } else {
+                    "SA"
+                });
+                let event = crate::sim::combat::EntityDamageEvent::area(
+                    tid,
+                    26,
+                    0,
+                    caster_id,
+                    caster_house,
+                    wh_id,
+                );
+                let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
+                    .with_effects(effects);
+                let (death, pings, _dmg) =
+                    crate::sim::combat::world_receiver::commit_receiver(
+                        self,
+                        &mut run,
+                        crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+                        rules,
+                        overlay_registry,
+                    );
+                let navigation = run.finish();
+                let _ = self.absorb_noncombat_damage_effects(
+                    rules,
+                    overlay_registry,
+                    death,
+                    pings,
+                    navigation,
+                    effects,
+                );
+                let (after_hp, after_alive) = self
+                    .substrate
+                    .entities
+                    .get(tid)
+                    .map_or((0, false), |e| {
+                        (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0)
+                    });
+                let dmg_dealt = (t_before_hp - after_hp).max(0);
+                let killed = t_before_hp > 0 && !after_alive;
+                let effective_caster_owner = if self.fps_controlled_entity == Some(caster_id) {
+                    self.session.current_house().unwrap_or(caster_owner)
+                } else {
+                    caster_owner
+                };
+                let is_enemy = self.substrate.entities.get(tid).is_some_and(|e| {
+                    e.owner() != effective_caster_owner
+                        && !self
+                            .house_alliances
+                            .is_allied(&self.interner, effective_caster_owner, e.owner())
+                });
+                let (t_val, t_kind) = self.fps_target_meta(tid, rules);
+                self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                self.fps_impact_events.push(FpsImpactEvent {
+                    seq: self.fps_impact_seq,
+                    start_pos: [
+                        caster_xy[0] as f32 / 256.0,
+                        1.0,
+                        caster_xy[1] as f32 / 256.0,
+                    ],
+                    hit_pos: [
+                        t_xy[0] as f32 / 256.0,
+                        1.0,
+                        t_xy[1] as f32 / 256.0,
+                    ],
+                    target_id: Some(tid),
+                    target_value: t_val,
+                    target_kind: t_kind,
+                    hit_enemy: is_enemy,
+                    killed,
+                    damage_dealt: if killed {
+                        dmg_dealt.max(t_before_hp.max(1))
+                    } else {
+                        dmg_dealt
+                    },
+                    color: [0.78, 0.24, 1.0],
+                    is_beam: true,
+                    is_electric: false,
+                    is_explosive: killed,
+                });
+            }
+        } else if t_cat == EntityCategory::Unit && !t_air_unit {
+            self.fps_magnet_held = Some(tid);
+            self.fps_magnet_casters.insert(tid, caster_id);
+            self.fps_magnet_falling.retain(|&id| id != tid);
+            let ground_z_lep = self
+                .resolved_terrain
+                .as_ref()
+                .and_then(|t| t.cell(t_rx, t_ry))
+                .map_or(0, |c| {
+                    i32::from(c.level as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                });
+            let goal_x = (aim_world[0] * 256.0).round() as i32;
+            let goal_y = (aim_world[2] * 256.0).round() as i32;
+            let gx_off = goal_x - caster_xy[0];
+            let gy_off = goal_y - caster_xy[1];
+            let g_len = ((gx_off as f32).hypot(gy_off as f32)).max(1.0);
+            let max_carry_lep = 12.5_f32 * 256.0;
+            let (clamped_gx, clamped_gy) = if g_len > max_carry_lep {
+                let s = max_carry_lep / g_len;
+                (
+                    caster_xy[0] + (gx_off as f32 * s).round() as i32,
+                    caster_xy[1] + (gy_off as f32 * s).round() as i32,
+                )
+            } else {
+                (goal_x, goal_y)
+            };
+            let pdx = clamped_gx - t_xy[0];
+            let pdy = clamped_gy - t_xy[1];
+            let p_len = (pdx as f32).hypot(pdy as f32);
+            let step_xy = if p_len > 28.0 {
+                let s = 14.0 / p_len;
+                ((pdx as f32 * s).round() as i32, (pdy as f32 * s).round() as i32)
+            } else {
+                (0, 0)
+            };
+            let next_x = t_xy[0].saturating_add(step_xy.0);
+            let next_y = t_xy[1].saturating_add(step_xy.1);
+            let next_rx = crate::util::lepton::lepton_to_cell(next_x).max(0) as u16;
+            let next_ry = crate::util::lepton::lepton_to_cell(next_y).max(0) as u16;
+            let in_bounds = self.resolved_terrain.as_ref().is_some_and(|t| {
+                next_rx < t.width()
+                    && next_ry < t.height()
+                    && crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                        (i32::from(next_rx), i32::from(next_ry)),
+                        self.playfield_bounds,
+                        Some(t),
+                    )
+            });
+            let (final_x, final_y) = if in_bounds {
+                (next_x, next_y)
+            } else {
+                (t_xy[0], t_xy[1])
+            };
+
+            if let Some(ent) = self.substrate.entities.get_mut(tid) {
+                ent.attack_target.set(None);
+                ent.navigation.stop_moving();
+                ent.navigation.store_nav_com(None);
+                ent.position.put_world_xy([final_x, final_y]);
+                let cur_z = ent.position.exact_z_leptons().unwrap_or(ground_z_lep);
+                let target_z = ground_z_lep + 480;
+                let next_z = if cur_z < target_z {
+                    (cur_z + 24).min(target_z)
+                } else {
+                    cur_z
+                };
+                ent.position.put_z(next_z);
+                ent.on_bridge.store(false);
+                if let Some(loco) = ent.locomotor.as_mut() {
+                    loco.store_ground_layer(false);
+                }
+            }
+            Self::submit_object_display(
+                &mut self.substrate,
+                tid,
+                crate::sim::world::display_layers::DisplayLayer::TOP,
+            );
+            self.sync_fps_entity_occupancy(tid, t_rx, t_ry);
+        }
+    }
+
+    fn step_fps_magnet_falling(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        if self.fps_magnet_falling.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.fps_magnet_falling);
+        let mut still_falling = Vec::new();
+        for fid in ids {
+            let Some((fx, fz, rx, ry, cur_z, speed_type, is_alive, before_hp, on_bridge)) = self
+                .substrate
+                .entities
+                .get(fid)
+                .map(|e| {
+                    let raw = self.interner.resolve(e.type_ref());
+                    let st = rules.object(raw).map_or(SpeedType::Track, |o| o.speed_type);
+                    let xy = crate::sim::movement::ground_pose::position_world_xy(&e.position);
+                    (
+                        xy[0] as f32 / 256.0,
+                        xy[1] as f32 / 256.0,
+                        e.position.rx(),
+                        e.position.ry(),
+                        e.position.exact_z_leptons().unwrap_or(0),
+                        st,
+                        e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0,
+                        e.health.current(),
+                        e.on_bridge(),
+                    )
+                })
+            else {
+                continue;
+            };
+            if !is_alive {
+                continue;
+            }
+            let (ground_z_lep, is_water, is_rock_or_wall) = self
+                .resolved_terrain
+                .as_ref()
+                .and_then(|t| t.cell(rx, ry))
+                .map_or((0, false, false), |c| {
+                    (
+                        i32::from(c.level as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS,
+                        c.land_type == crate::rules::terrain_rules::LandType::Water as u8,
+                        matches!(
+                            c.land_type,
+                            x if x == crate::rules::terrain_rules::LandType::Rock as u8
+                                || x == crate::rules::terrain_rules::LandType::Wall as u8
+                        ),
+                    )
+                });
+            // Detect live Structure beneath or along building edges (0.30-cell margin)
+            let hit_struct = self
+                .substrate
+                .entities
+                .values()
+                .filter(|e| {
+                    e.stable_id() != fid
+                        && e.category() == EntityCategory::Structure
+                        && e.lifecycle.object_alive()
+                        && !e.lifecycle.in_limbo()
+                        && e.health.current() > 0
+                })
+                .find_map(|e| {
+                    let raw = self.interner.resolve(e.type_ref());
+                    let (fw, fh) = rules
+                        .object(raw)
+                        .map_or((1, 1), |o| o.foundation.dimensions());
+                    let x0 = f32::from(e.position.rx()) - 0.30;
+                    let z0 = f32::from(e.position.ry()) - 0.30;
+                    let x1 = f32::from(e.position.rx()) + f32::from(fw.max(1)) + 0.30;
+                    let z1 = f32::from(e.position.ry()) + f32::from(fh.max(1)) + 0.30;
+                    if fx >= x0 && fx <= x1 && fz >= z0 && fz <= z1 {
+                        let bz = e.position.exact_z_leptons().unwrap_or(ground_z_lep);
+                        Some((e.stable_id(), e.owner(), e.health.current(), bz))
+                    } else {
+                        None
+                    }
+                });
+            let near_cliff_or_rock = self.resolved_terrain.as_ref().is_some_and(|t| {
+                let c_lvl = t.cell(rx, ry).map_or(0, |c| c.level as i8);
+                (-1_i16..=1).any(|dy| {
+                    (-1_i16..=1).any(|dx| {
+                        let nx = i32::from(rx) + i32::from(dx);
+                        let ny = i32::from(ry) + i32::from(dy);
+                        if nx < 0 || ny < 0 || nx >= i32::from(t.width()) || ny >= i32::from(t.height()) {
+                            return false;
+                        }
+                        let ux = nx as u16;
+                        let uy = ny as u16;
+                        let Some(nc) = t.cell(ux, uy) else {
+                            return false;
+                        };
+                        let dist_sq = (fx - (f32::from(ux) + 0.5)).powi(2)
+                            + (fz - (f32::from(uy) + 0.5)).powi(2);
+                        dist_sq <= 0.72 * 0.72
+                            && (nc.land_type == crate::rules::terrain_rules::LandType::Rock as u8
+                                || (nc.level as i8 - c_lvl).abs() >= 2)
+                    })
+                })
+            });
+            let has_wall_overlay = self
+                .overlay_grid
+                .as_ref()
+                .zip(overlay_registry)
+                .is_some_and(|(g, reg)| {
+                    g.cell(rx, ry)
+                        .overlay_id
+                        .and_then(|oid| reg.flags(oid))
+                        .is_some_and(|f| f.wall)
+                });
+            let has_terrain_prop = self.terrain_objects.id_at((rx, ry)).is_some_and(|tid| {
+                self.terrain_objects.get(tid).is_some_and(|o| o.is_live())
+            });
+            let impact_z_lep = hit_struct
+                .map_or(ground_z_lep, |(_, _, _, bz)| ground_z_lep.max(bz + 180));
+
+            let next_z = cur_z - 46;
+            if next_z > impact_z_lep {
+                if let Some(ent) = self.substrate.entities.get_mut(fid) {
+                    ent.position.put_z(next_z);
+                }
+                still_falling.push(fid);
+            } else {
+                if let Some(ent) = self.substrate.entities.get_mut(fid) {
+                    ent.position.put_z(ground_z_lep);
+                }
+                Self::submit_object_display(
+                    &mut self.substrate,
+                    fid,
+                    crate::sim::world::display_layers::DisplayLayer::GROUND,
+                );
+                let drown = is_water
+                    && !on_bridge
+                    && !matches!(
+                        speed_type,
+                        SpeedType::Float | SpeedType::Hover | SpeedType::Amphibious
+                    );
+                let fatal_terrain_crash =
+                    is_rock_or_wall || near_cliff_or_rock || has_wall_overlay || has_terrain_prop;
+                let crash_dmg = if hit_struct.is_some() || drown || fatal_terrain_crash {
+                    before_hp.max(1).saturating_add(10_000)
+                } else {
+                    55
+                };
+                let caster_id = self
+                    .fps_magnet_casters
+                    .remove(&fid)
+                    .or(self.fps_controlled_entity)
+                    .unwrap_or(fid);
+                let shooter_house = self
+                    .substrate
+                    .entities
+                    .get(caster_id)
+                    .map(|e| e.owner());
+                let effective_caster_owner = if self.fps_controlled_entity == Some(caster_id) {
+                    self.session
+                        .current_house()
+                        .or(shooter_house)
+                        .unwrap_or_default()
+                } else {
+                    shooter_house.unwrap_or_default()
+                };
+                let falling_target_owner = self
+                    .substrate
+                    .entities
+                    .get(fid)
+                    .map(|e| e.owner())
+                    .unwrap_or_default();
+                let is_enemy_victim = caster_id != fid
+                    && falling_target_owner != effective_caster_owner
+                    && !self.house_alliances.is_allied(
+                        &self.interner,
+                        effective_caster_owner,
+                        falling_target_owner,
+                    );
+                let combat = &rules.combat_damage;
+                let fall_base_hp = if combat.current_strength_damage {
+                    before_hp.max(0)
+                } else {
+                    self.substrate
+                        .entities
+                        .get(fid)
+                        .and_then(|e| self.object_type(e.type_ref(), rules))
+                        .map_or(before_hp.max(1), |o| o.strength)
+                };
+                let fall_dmg = (f64::from(fall_base_hp)
+                    * f64::from(combat.falling_damage_multiplier))
+                .trunc()
+                .max(0.0) as i32;
+                let c4_wh_name = if rules.warhead(&rules.bridge_warheads.c4_name).is_some() {
+                    rules.bridge_warheads.c4_name.as_str()
+                } else if rules.warhead("Super").is_some() {
+                    "Super"
+                } else if rules.warhead("AP").is_some() {
+                    "AP"
+                } else {
+                    "SA"
+                };
+                let crush_wh_name = if rules.warhead(&rules.bridge_warheads.crush_name).is_some() {
+                    rules.bridge_warheads.crush_name.as_str()
+                } else {
+                    c4_wh_name
+                };
+                let wh_id = self.interner.intern(c4_wh_name);
+                let crush_wh_id = self.interner.intern(crush_wh_name);
+                self.apply_fps_crash_damage(
+                    fid,
+                    crash_dmg,
+                    caster_id,
+                    shooter_house,
+                    wh_id,
+                    rules,
+                    overlay_registry,
+                    effects,
+                );
+                let (after_hp, after_alive) = self
+                    .substrate
+                    .entities
+                    .get(fid)
+                    .map_or((0, false), |e| {
+                        (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0)
+                    });
+                let dmg_dealt = (before_hp - after_hp).max(0);
+                let killed = before_hp > 0 && !after_alive;
+                let wy = (impact_z_lep as f32
+                    / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                    * crate::map::terrain::ELEVATION_TO_WORLD;
+                let (fid_val, fid_kind) = self.fps_target_meta(fid, rules);
+                self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                self.fps_impact_events.push(FpsImpactEvent {
+                    seq: self.fps_impact_seq,
+                    start_pos: [fx, wy + 1.5, fz],
+                    hit_pos: [fx, wy + 0.1, fz],
+                    target_id: Some(fid),
+                    target_value: fid_val,
+                    target_kind: fid_kind,
+                    hit_enemy: is_enemy_victim,
+                    killed,
+                    damage_dealt: if killed {
+                        dmg_dealt.max(before_hp.max(1))
+                    } else {
+                        dmg_dealt
+                    },
+                    color: [0.82, 0.35, 1.0],
+                    is_beam: false,
+                    is_electric: false,
+                    is_explosive: true,
+                });
+
+                // Dropping a tank onto a building deals original Crush/Super damage equal to falling tank strength * FallingDamageMultiplier (100% vs all building armors).
+                if let Some((bld_id, bld_owner, bld_before_hp, _)) = hit_struct {
+                    let bld_crash_dmg = fall_dmg.max(1);
+                    self.apply_fps_crash_damage(
+                        bld_id,
+                        bld_crash_dmg,
+                        caster_id,
+                        shooter_house,
+                        crush_wh_id,
+                        rules,
+                        overlay_registry,
+                        effects,
+                    );
+                    let (bld_after_hp, bld_alive) = self
+                        .substrate
+                        .entities
+                        .get(bld_id)
+                        .map_or((0, false), |e| {
+                            (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0)
+                        });
+                    let bld_dmg = (bld_before_hp - bld_after_hp).max(0);
+                    let bld_killed = bld_before_hp > 0 && !bld_alive;
+                    let (bld_val, bld_kind) = self.fps_target_meta(bld_id, rules);
+                    self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                    self.fps_impact_events.push(FpsImpactEvent {
+                        seq: self.fps_impact_seq,
+                        start_pos: [fx, wy + 1.2, fz],
+                        hit_pos: [fx, wy + 0.3, fz],
+                        target_id: Some(bld_id),
+                        target_value: bld_val,
+                        target_kind: bld_kind,
+                        hit_enemy: bld_owner != effective_caster_owner
+                            && !self.house_alliances.is_allied(
+                                &self.interner,
+                                effective_caster_owner,
+                                bld_owner,
+                            ),
+                        killed: bld_killed,
+                        damage_dealt: bld_dmg,
+                        color: [1.0, 0.55, 0.25],
+                        is_beam: false,
+                        is_electric: false,
+                        is_explosive: true,
+                    });
+                }
+            }
+        }
+        self.fps_magnet_falling = still_falling;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fps_crash_damage(
+        &mut self,
+        target_eid: u64,
+        dmg_amount: i32,
+        caster_id: u64,
+        shooter_house: Option<InternedId>,
+        wh_id: InternedId,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        let event = crate::sim::combat::EntityDamageEvent::area(
+            target_eid,
+            dmg_amount,
+            0,
+            caster_id,
+            shooter_house,
+            wh_id,
+        );
+        let mut run =
+            crate::sim::combat::world_receiver::ReceiverRun::default().with_effects(effects);
+        let (death, pings, _dmg) = crate::sim::combat::world_receiver::commit_receiver(
+            self,
+            &mut run,
+            crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+            rules,
+            overlay_registry,
+        );
+        let navigation = run.finish();
+        let _ = self.absorb_noncombat_damage_effects(
+            rules,
+            overlay_registry,
+            death,
+            pings,
+            navigation,
+            effects,
+        );
+    }
+
+    /// Advance active FPS 3D projectiles, resolve exact ray-segment collisions against units,
+    /// structures, and terrain, and apply authentic warhead/armor damage on impact.
+    pub(super) fn step_fps_bullets(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        if let Some(fire_uid) = self.fps_pending_infantry_fire.take()
+            && let Some(ent) = self.substrate.entities.get(fire_uid)
+            && ent.category() == EntityCategory::Infantry
+            && ent.lifecycle.object_alive()
+            && !ent.lifecycle.in_limbo()
+        {
+            let cur_d = ent.mission_leaf.as_infantry().map_or(0, |s| s.doing());
+            let is_airborne = (ent
+                .locomotor
+                .as_ref()
+                .is_some_and(|l| l.jumpjet_runtime().is_some())
+                || rules
+                    .object(self.interner.resolve(ent.type_ref()))
+                    .is_some_and(|o| o.jumpjet))
+                && !self.fps_air_landed;
+            if is_airborne {
+                let _ = self.infantry_do_action(
+                    fire_uid,
+                    crate::sim::movement::infantry_action::DO_FIRE_FLY,
+                    false,
+                    rules,
+                    effects,
+                );
+            } else if ent.is_fully_deployed() || matches!(cur_d, 28 | 30) {
+                let _ = self.infantry_do_action(fire_uid, 29, false, rules, effects);
+            } else if !matches!(cur_d, 27 | 29 | 31) {
+                let _ = self.infantry_do_action(fire_uid, 4, false, rules, effects);
+            }
+        }
+        if let Some(fps_id) = self.fps_controlled_entity
+            && let Some(ent) = self.substrate.entities.get(fps_id)
+            && ent.category() == EntityCategory::Infantry
+        {
+            let cur_doing = ent.mission_leaf.as_infantry().map_or(0, |s| s.doing());
+            let fire_fly = crate::sim::movement::infantry_action::DO_FIRE_FLY;
+            let is_jumpjet = ent
+                .locomotor
+                .as_ref()
+                .is_some_and(|l| l.jumpjet_runtime().is_some())
+                || rules
+                    .object(self.interner.resolve(ent.type_ref()))
+                    .is_some_and(|o| o.jumpjet);
+            let deployed_pose = ent.is_fully_deployed() || matches!(cur_doing, 27..=31);
+            if !deployed_pose {
+                let moving = self
+                    .fps_direct_move
+                    .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6);
+                if is_jumpjet && !self.fps_air_landed {
+                    if moving && cur_doing != 24 && cur_doing != fire_fly {
+                        let _ = self.infantry_do_action(fps_id, 24, false, rules, effects);
+                    } else if !moving && cur_doing != 23 && cur_doing != fire_fly {
+                        let _ = self.infantry_do_action(fps_id, 23, false, rules, effects);
+                    }
+                } else if moving && cur_doing != 3 && cur_doing != 4 {
+                    let _ = self.infantry_do_action(fps_id, 3, false, rules, effects);
+                } else if !moving && cur_doing == 3 {
+                    let _ = self.infantry_do_action(fps_id, 0, false, rules, effects);
+                }
+            }
+        }
+        self.fps_fire_cooldown_ticks = self.fps_fire_cooldown_ticks.saturating_sub(1);
+        self.fps_magnet_cooldown = self.fps_magnet_cooldown.saturating_sub(1);
+        self.step_fps_magnetron(rules, overlay_registry, effects);
+        self.step_fps_magnet_falling(rules, overlay_registry, effects);
+        if self.fps_bullets.is_empty() {
+            return;
+        }
+
+        fn ray_seg_aabb_t(orig: [f32; 3], delta: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> Option<f32> {
+            let mut tmin = 0.0_f32;
+            let mut tmax = 1.0_f32;
+            for i in 0..3 {
+                if delta[i].abs() < 1e-6 {
+                    if orig[i] < bmin[i] || orig[i] > bmax[i] {
+                        return None;
+                    }
+                } else {
+                    let inv = 1.0 / delta[i];
+                    let mut t1 = (bmin[i] - orig[i]) * inv;
+                    let mut t2 = (bmax[i] - orig[i]) * inv;
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                    }
+                    tmin = tmin.max(t1);
+                    tmax = tmax.min(t2);
+                    if tmin > tmax {
+                        return None;
+                    }
+                }
+            }
+            Some(tmin)
+        }
+
+        let bullets = std::mem::take(&mut self.fps_bullets);
+        let mut surviving = Vec::with_capacity(bullets.len());
+
+        for mut b in bullets {
+            let p0 = b.pos;
+            let delta = b.vel;
+            let p1 = [p0[0] + delta[0], p0[1] + delta[1], p0[2] + delta[2]];
+
+            // 1. Earliest terrain or wall-overlay intersection along p0 -> p1 using exact world elevation scale.
+            let mut best_t = 1.0001_f32;
+            let mut hit_terrain = false;
+            let mut hit_wall_cell: Option<(u16, u16)> = None;
+            let mut hit_tree_cell: Option<(u16, u16)> = None;
+            let delta_len =
+                (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+            if let Some(terrain) = self.resolved_terrain.as_ref() {
+                let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
+                let steps = (delta_len * 3.0).ceil().clamp(16.0, 96.0) as usize;
+                for s in 1..=steps {
+                    let t = s as f32 / steps as f32;
+                    let dist = delta_len * t;
+                    let px = p0[0] + delta[0] * t;
+                    let py = p0[1] + delta[1] * t;
+                    let pz = p0[2] + delta[2] * t;
+                    if px < 0.0 || pz < 0.0 {
+                        continue;
+                    }
+                    let dist_from_start_sq = (px - b.start_pos[0]).powi(2)
+                        + (py - b.start_pos[1]).powi(2)
+                        + (pz - b.start_pos[2]).powi(2);
+                    // Rockets & explosive shells clear the launcher/muzzle before colliding with terrain/walls.
+                    if (b.is_explosive || b.vel[1] > 0.05) && dist_from_start_sq < 0.90 * 0.90 {
+                        continue;
+                    }
+                    let rx = px.floor() as u16;
+                    let ry = pz.floor() as u16;
+                    if let Some(cell) = terrain.cell(rx, ry) {
+                        let ground_y = f32::from(cell.level as i8) * elev_scale;
+                        let has_wall = self
+                            .overlay_grid
+                            .as_ref()
+                            .zip(overlay_registry)
+                            .is_some_and(|(g, reg)| {
+                                g.cell(rx, ry)
+                                    .overlay_id
+                                    .and_then(|oid| reg.flags(oid))
+                                    .is_some_and(|f| f.wall)
+                            });
+                        if has_wall && dist >= 0.08 && py <= ground_y + 0.95 {
+                            best_t = t;
+                            hit_terrain = true;
+                            hit_wall_cell = Some((rx, ry));
+                            break;
+                        }
+                        // Tree foliage canopies let shots pass cleanly; only the narrow solid
+                        // central trunk (or Ore Drill column) blocks gunfire and tank shells.
+                        let has_terrain_obj = self.terrain_objects.id_at((rx, ry)).is_some_and(|tid| {
+                            self.terrain_objects.get(tid).is_some_and(|o| o.is_live())
+                        });
+                        if has_terrain_obj && dist >= 0.08 {
+                            let is_ore_drill =
+                                self.terrain_objects.spawning_cells().contains(&(rx, ry));
+                            let cx = f32::from(rx) + 0.5;
+                            let cz = f32::from(ry) + 0.5;
+                            let dx = px - cx;
+                            let dz = pz - cz;
+                            let (trunk_r, trunk_h) = if is_ore_drill {
+                                (0.24_f32, 1.05_f32)
+                            } else {
+                                (0.14_f32, 0.72_f32)
+                            };
+                            if dx * dx + dz * dz <= trunk_r * trunk_r && py <= ground_y + trunk_h {
+                                best_t = t;
+                                hit_terrain = true;
+                                hit_wall_cell = None;
+                                hit_tree_cell = (!is_ore_drill).then_some((rx, ry));
+                                break;
+                            }
+                        }
+                        if b.projectile_name == "TORP"
+                            && dist >= 0.35
+                            && cell.land_type != crate::rules::terrain_rules::LandType::Water as u8
+                        {
+                            best_t = t;
+                            hit_terrain = true;
+                            hit_wall_cell = None;
+                            break;
+                        }
+                        if dist >= 0.35 && py <= ground_y + 0.04 {
+                            best_t = t;
+                            hit_terrain = true;
+                            hit_wall_cell = None;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let effective_shooter_owner = b.logical_shooter_owner;
+
+            // 2. Earliest entity intersection (structures of any house, or non-friendly mobile entities)
+            let mut hit_entity_id: Option<u64> = None;
+            let terrain_ref = self.resolved_terrain.as_ref();
+            for ent in self.substrate.entities.values() {
+                let eid = ent.stable_id();
+                if eid == b.shooter_id {
+                    continue;
+                }
+                if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0 {
+                    continue;
+                }
+                let cat = ent.category();
+                let is_ally = ent.owner() == effective_shooter_owner
+                    || self
+                        .house_alliances
+                        .is_allied(&self.interner, effective_shooter_owner, ent.owner());
+                if b.is_repair {
+                    if !is_ally {
+                        continue;
+                    }
+                } else if is_ally && cat != EntityCategory::Structure {
+                    // Let bullets pass safely past teammates near the muzzle, while buildings still block.
+                    continue;
+                }
+                let raw_name = self.interner.resolve(ent.type_ref());
+                let obj = rules.object(raw_name);
+                let (fw, fh) = if cat == EntityCategory::Structure {
+                    obj.map_or((1, 1), |o| o.foundation.dimensions())
+                } else {
+                    (0, 0)
+                };
+                let cx = if fw > 0 {
+                    f32::from(ent.position.rx()) + f32::from(fw) * 0.5
+                } else {
+                    f32::from(ent.position.rx()) + ent.position.sub_x().to_num::<f32>() / 256.0
+                };
+                let cz = if fh > 0 {
+                    f32::from(ent.position.ry()) + f32::from(fh) * 0.5
+                } else {
+                    f32::from(ent.position.ry()) + ent.position.sub_y().to_num::<f32>() / 256.0
+                };
+                let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
+                let ground_y = terrain_ref
+                    .and_then(|t| t.cell(cx.max(0.0) as u16, cz.max(0.0) as u16))
+                    .map_or(0.0_f32, |c| f32::from(c.level as i8) * elev_scale);
+                let z_lep = ent.position.exact_z_leptons().unwrap_or_else(|| {
+                    i32::from(ent.position.z() as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                });
+                let base_y = ((z_lep as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                    * elev_scale)
+                    .max(ground_y);
+                let (bmin, bmax) = if let Some(&(off_min, off_max)) =
+                    self.fps_entity_local_bounds.get(&eid)
+                {
+                    (
+                        [cx + off_min[0], base_y + off_min[1], cz + off_min[2]],
+                        [cx + off_max[0], base_y + off_max[1], cz + off_max[2]],
+                    )
+                } else {
+                    let (hx, h, hz) = match cat {
+                        EntityCategory::Structure => {
+                            let art_h = rules
+                                .art()
+                                .get(raw_name)
+                                .map_or(0.0_f32, |a| a.height as f32 * 0.42);
+                            (
+                                (f32::from(fw.max(1)) * 0.48).max(0.45),
+                                art_h.max((f32::from(fw.max(fh).max(1)) * 0.62).clamp(0.85, 3.2)),
+                                (f32::from(fh.max(1)) * 0.48).max(0.45),
+                            )
+                        }
+                        EntityCategory::Infantry => (0.34, 0.92, 0.34),
+                        EntityCategory::Aircraft => (0.72, 0.78, 0.72),
+                        EntityCategory::Unit => (0.64, 0.95, 0.64),
+                    };
+                    ([cx - hx, base_y - 0.06, cz - hz], [cx + hx, base_y + h, cz + hz])
+                };
+                if let Some(t) = ray_seg_aabb_t(p0, delta, bmin, bmax)
+                    && t < best_t
+                {
+                    best_t = t;
+                    hit_entity_id = Some(eid);
+                    hit_terrain = false;
+                    hit_wall_cell = None;
+                    hit_tree_cell = None;
+                }
+            }
+
+            if hit_entity_id.is_some() || hit_terrain {
+                let t_clamped = best_t.clamp(0.0, 1.0);
+                let hit_pos = [
+                    p0[0] + delta[0] * t_clamped,
+                    p0[1] + delta[1] * t_clamped,
+                    p0[2] + delta[2] * t_clamped,
+                ];
+                let mut damage_dealt = 0_i32;
+                let mut killed = false;
+                let mut hit_enemy = false;
+
+                let mut hit_target_value = 0_i32;
+                let mut hit_target_kind = 0_u8;
+
+                if let Some(tid) = hit_entity_id {
+                    (hit_target_value, hit_target_kind) = self.fps_target_meta(tid, rules);
+                    let (before_hp, target_owner, target_cat) = self
+                        .substrate
+                        .entities
+                        .get(tid)
+                        .map_or((0, InternedId::default(), EntityCategory::Unit), |e| {
+                            (e.health.current(), e.owner(), e.category())
+                        });
+                    let is_ally = target_owner == effective_shooter_owner
+                        || self
+                            .house_alliances
+                            .is_allied(&self.interner, effective_shooter_owner, target_owner);
+                    hit_enemy = !is_ally;
+                    let is_temporal = rules
+                        .warhead(&b.warhead_name)
+                        .is_some_and(|w| w.temporal);
+                    if b.is_repair && is_ally {
+                        let event = crate::sim::combat::EntityDamageEvent::area(
+                            tid,
+                            -b.damage.abs(),
+                            0,
+                            b.shooter_id,
+                            b.shooter_house,
+                            b.warhead_id,
+                        );
+                        let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
+                            .with_effects(effects);
+                        let (death, pings, _dmg) =
+                            crate::sim::combat::world_receiver::commit_receiver(
+                                self,
+                                &mut run,
+                                crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+                                rules,
+                                overlay_registry,
+                            );
+                        let navigation = run.finish();
+                        let _ = self.absorb_noncombat_damage_effects(
+                            rules,
+                            overlay_registry,
+                            death,
+                            pings,
+                            navigation,
+                            effects,
+                        );
+                        let after_hp = self
+                            .substrate
+                            .entities
+                            .get(tid)
+                            .map_or(before_hp, |e| e.health.current());
+                        damage_dealt = (after_hp - before_hp).max(0);
+                    } else if hit_enemy && is_temporal {
+                        let already_warping = self
+                            .substrate
+                            .entities
+                            .get(b.shooter_id)
+                            .is_some_and(|e| e.temporal.warp_target() == Some(tid));
+                        if !already_warping {
+                            self.temporal_detonation(
+                                b.shooter_id,
+                                crate::sim::temporal::TemporalShotTarget::Object(tid),
+                                rules,
+                                overlay_registry,
+                                effects,
+                            );
+                        } else if let Some(link) = self.substrate.temporal_link_mut(b.shooter_id) {
+                            link.warp_remaining =
+                                link.warp_remaining.saturating_sub(b.damage.max(30));
+                        }
+                        damage_dealt = b.damage.max(30);
+                        killed = self
+                            .substrate
+                            .entities
+                            .get(tid)
+                            .is_none_or(|e| !e.lifecycle.object_alive());
+                    } else if hit_enemy {
+                        let applied_dmg = if b.is_dog_bite {
+                            if target_cat == EntityCategory::Infantry {
+                                220
+                            } else {
+                                4
+                            }
+                        } else {
+                            b.damage
+                        };
+                        let event = crate::sim::combat::EntityDamageEvent::area(
+                            tid,
+                            applied_dmg,
+                            0,
+                            b.shooter_id,
+                            b.shooter_house,
+                            b.warhead_id,
+                        );
+                        let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
+                            .with_effects(effects);
+                        let (death, pings, _dmg) =
+                            crate::sim::combat::world_receiver::commit_receiver(
+                                self,
+                                &mut run,
+                                crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+                                rules,
+                                overlay_registry,
+                            );
+                        let navigation = run.finish();
+                        let _ = self.absorb_noncombat_damage_effects(
+                            rules,
+                            overlay_registry,
+                            death,
+                            pings,
+                            navigation,
+                            effects,
+                        );
+                        let (after_hp, after_alive) = self
+                            .substrate
+                            .entities
+                            .get(tid)
+                            .map_or((0, false), |e| (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0));
+                        killed = before_hp > 0 && !after_alive;
+                        damage_dealt = if killed {
+                            (before_hp - after_hp).max(before_hp).max(1)
+                        } else {
+                            (before_hp - after_hp).max(0)
+                        };
+                    }
+                }
+
+                // Trigger authentic area/splash damage for explosive shells, rockets, or ground hits
+                let near_self_ground = hit_entity_id.is_none()
+                    && self.fps_controlled_entity == Some(b.shooter_id)
+                    && self.substrate.entities.get(b.shooter_id).is_some_and(|e| {
+                        let xy = crate::sim::movement::ground_pose::position_world_xy(&e.position);
+                        let dx = (xy[0] as f32 / 256.0) - hit_pos[0];
+                        let dz = (xy[1] as f32 / 256.0) - hit_pos[2];
+                        let r = b.cell_spread + 1.15;
+                        dx * dx + dz * dz <= r * r
+                    });
+                if !b.is_dog_bite
+                    && !b.is_repair
+                    && !near_self_ground
+                    && (b.cell_spread > 0.0 || hit_entity_id.is_none())
+                    && let Some(warhead) = rules.warhead(&b.warhead_name)
+                    && (b.cell_spread > 0.0 || warhead.cell_spread_f64 > 0.0)
+                {
+                    let splash_r = (b.cell_spread.max(warhead.cell_spread_f64 as f32) + 2.5).max(2.5);
+                    let splash_r_sq = splash_r * splash_r;
+                    let pre_splash: Vec<(u64, i32, [f32; 3])> = self
+                        .substrate
+                        .entities
+                        .values()
+                        .filter_map(|e| {
+                            let eid = e.stable_id();
+                            if eid == b.shooter_id || Some(eid) == hit_entity_id {
+                                return None;
+                            }
+                            if !e.lifecycle.object_alive() || e.lifecycle.in_limbo() || e.health.current() <= 0 {
+                                return None;
+                            }
+                            let is_ally = e.owner() == effective_shooter_owner
+                                || self.house_alliances.is_allied(&self.interner, effective_shooter_owner, e.owner());
+                            if is_ally {
+                                return None;
+                            }
+                            let (ex, ez) = if e.category() == EntityCategory::Structure {
+                                let raw_name = self.interner.resolve(e.type_ref());
+                                let (fw, fh) = rules
+                                    .object(raw_name)
+                                    .map_or((1, 1), |o| o.foundation.dimensions());
+                                (
+                                    f32::from(e.position.rx()) + f32::from(fw.max(1)) * 0.5,
+                                    f32::from(e.position.ry()) + f32::from(fh.max(1)) * 0.5,
+                                )
+                            } else {
+                                let xy = crate::sim::movement::ground_pose::position_world_xy(&e.position);
+                                (xy[0] as f32 / 256.0, xy[1] as f32 / 256.0)
+                            };
+                            let dx = ex - hit_pos[0];
+                            let dz = ez - hit_pos[2];
+                            if dx * dx + dz * dz <= splash_r_sq {
+                                let ey = self
+                                    .resolved_terrain
+                                    .as_ref()
+                                    .and_then(|t| t.cell(e.position.rx(), e.position.ry()))
+                                    .map_or(hit_pos[1], |c| {
+                                        f32::from(c.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD
+                                    })
+                                    + 0.45;
+                                Some((eid, e.health.current(), [ex, ey, ez]))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let z_lep = ((hit_pos[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+                        * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                        .round() as i32;
+                    let impact = ProjectileCoord::new(
+                        (hit_pos[0] * 256.0).round() as i32,
+                        (hit_pos[2] * 256.0).round() as i32,
+                        z_lep,
+                    );
+                    let _ = crate::sim::combat::world_receiver::apply_area_damage(
+                        self,
+                        rules,
+                        overlay_registry,
+                        impact,
+                        b.damage,
+                        warhead,
+                        true,
+                        (b.shooter_id, b.shooter_house, b.warhead_id),
+                        effects,
+                    );
+                    for (eid, before_hp, epos) in pre_splash {
+                        let (after_hp, after_alive) = self
+                            .substrate
+                            .entities
+                            .get(eid)
+                            .map_or((0, false), |e| {
+                                (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0)
+                            });
+                        let sdmg = (before_hp - after_hp).max(0);
+                        let skilled = before_hp > 0 && !after_alive;
+                        if sdmg > 0 || skilled {
+                            let (s_val, s_kind) = self.fps_target_meta(eid, rules);
+                            self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                            self.fps_impact_events.push(FpsImpactEvent {
+                                seq: self.fps_impact_seq,
+                                start_pos: b.start_pos,
+                                hit_pos: epos,
+                                target_id: Some(eid),
+                                target_value: s_val,
+                                target_kind: s_kind,
+                                hit_enemy: true,
+                                killed: skilled,
+                                damage_dealt: sdmg.max(1),
+                                color: b.color,
+                                is_beam: false,
+                                is_electric: false,
+                                is_explosive: true,
+                            });
+                        }
+                    }
+                }
+
+                // Authentic RA2 tree trunk damage: strictly governed by `Warhead.Wood=yes`
+                // (`TerrainClass::ReceiveDamage @ 0x0071B920`). Rockets/shells with `Wood=yes`
+                // (e.g. deployed GGI missiles, tank cannons) damage trees; `Wood=no` warheads
+                // (e.g. Prism Tank, Mirage Tank, rifles) cannot damage trees.
+                if let Some((tx, ty)) = hit_tree_cell
+                    && let Some(tree_id) = self.terrain_objects.id_at((tx, ty))
+                    && rules.warhead(&b.warhead_name).is_some_and(|wh| wh.wood)
+                {
+                    let event = crate::sim::combat::TerrainDamageEvent {
+                        stable_id: tree_id,
+                        rx: tx,
+                        ry: ty,
+                        damage: b.damage,
+                        distance_leptons: 0,
+                        warhead_ref: b.warhead_id,
+                        near_center_ic_isolation_eligible: true,
+                        damage_writeback: None,
+                    };
+                    let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
+                        .with_effects(effects);
+                    let (death, pings, _dmg) = crate::sim::combat::world_receiver::commit_receiver(
+                        self,
+                        &mut run,
+                        crate::sim::combat::combat_aoe::AreaDamageReceiver::Terrain(event),
+                        rules,
+                        overlay_registry,
+                    );
+                    let navigation = run.finish();
+                    let _ = self.absorb_noncombat_damage_effects(
+                        rules,
+                        overlay_registry,
+                        death,
+                        pings,
+                        navigation,
+                        effects,
+                    );
+                }
+
+                // Authentic RA2 wall overlay damage: strictly governed by warhead flags
+                // (`Wall=yes`, `WallAbsoluteDestroyer=yes`, or `Wood=yes` vs wooden walls).
+                if let (Some(grid), Some(registry)) = (self.overlay_grid.as_mut(), overlay_registry)
+                    && let Some((wx, wy)) = hit_wall_cell
+                    && let Some(overlay_id) = grid.cell(wx, wy).overlay_id
+                    && let Some(wall_flags) = registry.flags(overlay_id)
+                    && wall_flags.wall
+                    && let Some(wh) = rules.warhead(&b.warhead_name)
+                    && (wh.wall
+                        || wh.wall_absolute_destroyer
+                        || (wh.wood && wall_flags.armor_is_wood))
+                {
+                    let mut host = SimulationWallRuntimeHost {
+                        dirty_cells: &mut self.dirty_cells,
+                        zone_grid: &mut self.zone_grid,
+                        path_grid: &mut self.path_grid,
+                        bridge_state: self.bridge_state.as_ref(),
+                        playfield_bounds: self.playfield_bounds,
+                    };
+                    let wall_dmg = if wh.wall_absolute_destroyer { -1 } else { b.damage };
+                    let _wall_res = crate::sim::overlay_grid::damage_wall_overlay_with_runtime_host(
+                        grid,
+                        registry,
+                        self.resolved_terrain.as_mut(),
+                        crate::sim::overlay_grid::WallPointerTarget::Real(wx, wy),
+                        wall_dmg,
+                        &mut self.scenario_rng,
+                        Some(&mut host),
+                    );
+                }
+
+                // Emit authentic RA2 2D combat visuals (Lasers, Electric Bolts, & Warhead Detonation Anims)
+                let bf = self.session.binary_frame() as i32;
+                let from_c = Self::world_xyz_to_proj_coord(b.start_pos);
+                let to_c = Self::world_xyz_to_proj_coord(hit_pos);
+                let explicit_laser = |rgb: [u8; 3]| crate::sim::combat::laser::LaserColor::Explicit {
+                    inner: rgb,
+                    outer: [rgb[0] / 2, rgb[1] / 2, rgb[2] / 2],
+                    spread: [0, 0, 0],
+                };
+                if b.is_electric {
+                    self.lifecycle_outputs.emit(LifecycleOutput::ElectricBoltCreated(
+                        crate::sim::combat::electric_bolt::ElectricBoltBirth {
+                            frame: bf,
+                            from: from_c,
+                            to: to_c,
+                            z_adjust: 0,
+                            phase: 0,
+                            alternate_color: false,
+                            colors: [None; 3],
+                            owner: Some(crate::sim::combat::electric_bolt::ElectricBoltOwner {
+                                unit: b.shooter_id,
+                                weapon_index: 0,
+                            }),
+                        },
+                    ));
+                } else if b.is_beam {
+                    let col_u8 = if b.is_prism {
+                        [150_u8, 232, 255]
+                    } else {
+                        [
+                            (b.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ]
+                    };
+                    self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                        crate::sim::combat::laser::LaserBirth {
+                            frame: bf,
+                            from: from_c,
+                            to: to_c,
+                            z_adjust: 0,
+                            duration: if b.is_prism { 15 } else { 11 },
+                            width: if b.is_prism { 4 } else { 3 },
+                            supported: b.is_prism,
+                            color: explicit_laser(col_u8),
+                            fade_start: crate::util::native_x87::NativeF32Bits::ONE,
+                            fade_end: crate::util::native_x87::NativeF32Bits::POSITIVE_ZERO,
+                        },
+                    ));
+                } else if !b.is_dog_bite
+                    && rules.projectile(&b.projectile_name).is_some_and(|p| p.inviso)
+                {
+                    self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                        crate::sim::combat::laser::LaserBirth {
+                            frame: bf,
+                            from: from_c,
+                            to: to_c,
+                            z_adjust: 0,
+                            duration: 2,
+                            width: 1,
+                            supported: false,
+                            color: explicit_laser([255, 225, 130]),
+                            fade_start: crate::util::native_x87::NativeF32Bits::ONE,
+                            fade_end: crate::util::native_x87::NativeF32Bits::POSITIVE_ZERO,
+                        },
+                    ));
+                }
+                if (!b.is_dog_bite || hit_enemy)
+                    && let Some(warhead) = rules.warhead(&b.warhead_name)
+                {
+                    let land = self
+                        .resolved_terrain
+                        .as_ref()
+                        .and_then(|t| {
+                            t.cell((hit_pos[0].max(0.0)) as u16, (hit_pos[2].max(0.0)) as u16)
+                        })
+                        .map_or(0, |c| i32::from(c.land_type));
+                    if let Some(fx) = crate::sim::combat::detonation_anim::effect(
+                        self,
+                        rules,
+                        warhead,
+                        b.damage,
+                        land,
+                        to_c,
+                        to_c,
+                        false,
+                    ) {
+                        crate::sim::world::damage_consequences::admit_explosion_effect(
+                            self,
+                            rules,
+                            fx,
+                        );
+                    }
+                }
+
+                self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                self.fps_impact_events.push(FpsImpactEvent {
+                    seq: self.fps_impact_seq,
+                    start_pos: b.start_pos,
+                    hit_pos,
+                    target_id: hit_entity_id,
+                    target_value: hit_target_value,
+                    target_kind: hit_target_kind,
+                    hit_enemy,
+                    killed,
+                    damage_dealt,
+                    color: b.color,
+                    is_beam: b.is_beam,
+                    is_electric: b.is_electric,
+                    is_explosive: b.is_explosive,
+                });
+
+                // Prism Tank (`SREF`) refraction split: branch up to 5 secondary prism beams from impact!
+                if b.is_prism && (hit_enemy || hit_entity_id.is_none()) {
+                    let mut candidates: Vec<(f32, u64, [f32; 3], i32)> = Vec::new();
+                    let terrain_ref = self.resolved_terrain.as_ref();
+                    for ent in self.substrate.entities.values() {
+                        let eid = ent.stable_id();
+                        if eid == b.shooter_id || Some(eid) == hit_entity_id {
+                            continue;
+                        }
+                        if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0 {
+                            continue;
+                        }
+                        let owner = ent.owner();
+                        if owner == effective_shooter_owner
+                            || self.house_alliances.is_allied(&self.interner, effective_shooter_owner, owner)
+                        {
+                            continue;
+                        }
+                        if self.houses.get(&owner).is_some_and(|h| h.multiplay_passive()) {
+                            continue;
+                        }
+                        let cx = f32::from(ent.position.rx()) + ent.position.sub_x().to_num::<f32>() / 256.0;
+                        let cz = f32::from(ent.position.ry()) + ent.position.sub_y().to_num::<f32>() / 256.0;
+                        let gy = terrain_ref
+                            .and_then(|t| t.cell(ent.position.rx(), ent.position.ry()))
+                            .map_or(0.0_f32, |c| f32::from(c.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD);
+                        let cy = gy + 0.55;
+                        let dx = cx - hit_pos[0];
+                        let dy = cy - hit_pos[1];
+                        let dz = cz - hit_pos[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 <= 28.0 {
+                            candidates.push((d2, eid, [cx, cy, cz], ent.health.current()));
+                        }
+                    }
+                    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let split_dmg = ((b.damage * 45) / 100).max(20);
+                    for (_, tid, tpos, before_hp) in candidates.into_iter().take(5) {
+                        let (split_val, split_kind) = self.fps_target_meta(tid, rules);
+                        let event = crate::sim::combat::EntityDamageEvent::area(
+                            tid,
+                            split_dmg,
+                            0,
+                            b.shooter_id,
+                            b.shooter_house,
+                            b.warhead_id,
+                        );
+                        let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
+                            .with_effects(effects);
+                        let (death, pings, _dmg) = crate::sim::combat::world_receiver::commit_receiver(
+                            self,
+                            &mut run,
+                            crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+                            rules,
+                            overlay_registry,
+                        );
+                        let navigation = run.finish();
+                        let _ = self.absorb_noncombat_damage_effects(
+                            rules,
+                            overlay_registry,
+                            death,
+                            pings,
+                            navigation,
+                            effects,
+                        );
+                        let (after_hp, after_alive) = self
+                            .substrate
+                            .entities
+                            .get(tid)
+                            .map_or((0, false), |e| (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0));
+                        self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                            crate::sim::combat::laser::LaserBirth {
+                                frame: bf,
+                                from: to_c,
+                                to: Self::world_xyz_to_proj_coord(tpos),
+                                z_adjust: 0,
+                                duration: 13,
+                                width: 3,
+                                supported: false,
+                                color: explicit_laser([175, 235, 255]),
+                                fade_start: crate::util::native_x87::NativeF32Bits::ONE,
+                                fade_end: crate::util::native_x87::NativeF32Bits::POSITIVE_ZERO,
+                            },
+                        ));
+                        self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                        self.fps_impact_events.push(FpsImpactEvent {
+                            seq: self.fps_impact_seq,
+                            start_pos: hit_pos,
+                            hit_pos: tpos,
+                            target_id: Some(tid),
+                            target_value: split_val,
+                            target_kind: split_kind,
+                            hit_enemy: true,
+                            killed: before_hp > 0 && !after_alive,
+                            damage_dealt: (before_hp - after_hp).max(0),
+                            color: [0.42, 0.94, 1.0],
+                            is_beam: true,
+                            is_electric: false,
+                            is_explosive: false,
+                        });
+                    }
+                }
+            } else {
+                let mut next_pos = p1;
+                if b.projectile_name == "TORP"
+                    && let Some(terrain) = self.resolved_terrain.as_ref()
+                    && let Some(cell) = terrain.cell(
+                        next_pos[0].max(0.0) as u16,
+                        next_pos[2].max(0.0) as u16,
+                    )
+                {
+                    let wy = f32::from(cell.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD;
+                    next_pos[1] = wy + 0.08;
+                }
+                b.pos = next_pos;
+                b.vel[1] -= b.gravity;
+                b.ticks_left = b.ticks_left.saturating_sub(1);
+                if b.ticks_left > 0 {
+                    surviving.push(b);
+                } else if b.is_beam {
+                    let bf = self.session.binary_frame() as i32;
+                    let from_c = Self::world_xyz_to_proj_coord(b.start_pos);
+                    let to_c = Self::world_xyz_to_proj_coord(p1);
+                    if b.is_electric {
+                        self.lifecycle_outputs.emit(LifecycleOutput::ElectricBoltCreated(
+                            crate::sim::combat::electric_bolt::ElectricBoltBirth {
+                                frame: bf,
+                                from: from_c,
+                                to: to_c,
+                                z_adjust: 0,
+                                phase: 0,
+                                alternate_color: false,
+                                colors: [None; 3],
+                                owner: Some(crate::sim::combat::electric_bolt::ElectricBoltOwner {
+                                    unit: b.shooter_id,
+                                    weapon_index: 0,
+                                }),
+                            },
+                        ));
+                    } else {
+                        let col_u8 = [
+                            (b.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            (b.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        ];
+                        self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                            crate::sim::combat::laser::LaserBirth {
+                                frame: bf,
+                                from: from_c,
+                                to: to_c,
+                                z_adjust: 0,
+                                duration: if b.is_prism { 15 } else { 11 },
+                                width: if b.is_prism { 4 } else { 3 },
+                                supported: b.is_prism,
+                                color: crate::sim::combat::laser::LaserColor::Explicit {
+                                    inner: col_u8,
+                                    outer: [col_u8[0] / 2, col_u8[1] / 2, col_u8[2] / 2],
+                                    spread: [0, 0, 0],
+                                },
+                                fade_start: crate::util::native_x87::NativeF32Bits::ONE,
+                                fade_end: crate::util::native_x87::NativeF32Bits::POSITIVE_ZERO,
+                            },
+                        ));
+                    }
+                    self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                    self.fps_impact_events.push(FpsImpactEvent {
+                        seq: self.fps_impact_seq,
+                        start_pos: b.start_pos,
+                        hit_pos: p1,
+                        target_id: None,
+                        target_value: 0,
+                        target_kind: 0,
+                        hit_enemy: false,
+                        killed: false,
+                        damage_dealt: 0,
+                        color: b.color,
+                        is_beam: true,
+                        is_electric: b.is_electric,
+                        is_explosive: b.is_explosive,
+                    });
+                }
+            }
+        }
+        if self.fps_impact_events.len() > 96 {
+            let excess = self.fps_impact_events.len() - 96;
+            self.fps_impact_events.drain(0..excess);
+        }
+        self.fps_bullets = surviving;
+    }
+
     /// Resolve an entity's type to its `ObjectType` through the interner's
     /// bound handles (`StringInterner::object_type`): two array indexes, no
     /// hashing, and the name path wherever the handles do not apply.
@@ -4710,6 +8334,24 @@ impl Simulation {
             interner: crate::sim::intern::StringInterner::new(),
             type_tech_levels: TypeTechLevels::default(),
             rule_handles: None,
+            fps_controlled_entity: None,
+            fps_viewer_house: None,
+            fps_direct_move: None,
+            fps_firing_held: false,
+            fps_bullets: Vec::new(),
+            fps_impact_events: Vec::new(),
+            fps_impact_seq: 0,
+            fps_damage_taken_events: Vec::new(),
+            fps_damage_taken_seq: 0,
+            fps_fire_cooldown_ticks: 0,
+            fps_pending_infantry_fire: None,
+            fps_air_landed: false,
+            fps_magnet_beam: None,
+            fps_magnet_held: None,
+            fps_magnet_falling: Vec::new(),
+            fps_magnet_casters: BTreeMap::new(),
+            fps_magnet_cooldown: 0,
+            fps_entity_local_bounds: std::collections::HashMap::new(),
             production: ProductionState::default(),
             terrain_objects: Default::default(),
             ore_growth_config: crate::sim::ore_growth::OreGrowthConfig::disabled(),

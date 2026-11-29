@@ -1,0 +1,841 @@
+//! Regression tests for FPS occupancy sync, airborne takeoff/retirement cleanup,
+//! and Magnetron wave anchor consistency.
+
+use super::*;
+use crate::map::entities::EntityCategory;
+use crate::sim::movement::locomotor::MovementLayer;
+
+fn has_occupancy_id(sim: &Simulation, id: u64) -> bool {
+    let w = sim
+        .resolved_terrain
+        .as_ref()
+        .map_or(64, |t| t.width());
+    let h = sim
+        .resolved_terrain
+        .as_ref()
+        .map_or(64, |t| t.height());
+    for ry in 0..h {
+        for rx in 0..w {
+            if let Some(occ) = sim.substrate.occupancy.get(rx, ry)
+                && occ.occupants.iter().any(|o| o.entity_id == id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn airborne_fps_flight_and_destruction_leaves_zero_stale_occupancy() {
+    let (mut sim, rules, registry) =
+        crate::sim::world::entry_test_fixture::fixture_with_rules("");
+    let owner = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        owner, 0, None, true, 0, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(owner));
+    sim.session.set_game_mode(
+        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+    );
+    sim.session.game_options_mut_for_test().short_game = false;
+
+    let orca = sim
+        .spawn_object_with_overlay_registry("HORNET", "Americans", 15, 15, 0, &rules, &registry)
+        .expect("spawn HORNET");
+    sim.set_fps_controlled_entity(Some(orca));
+    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+
+    for _ in 0..24 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+
+    assert!(
+        !has_occupancy_id(&sim, orca),
+        "airborne aircraft must never leave ground occupancy entries behind while flying"
+    );
+    assert!(sim
+        .substrate
+        .occupancy
+        .validate_memberships(&sim.substrate.entities)
+        .is_ok());
+
+    sim.uninit_with_rules(orca, &rules);
+    sim.finalize_and_remove_common(orca, UninitContext::with_rules(&rules), 1);
+
+    assert!(sim.substrate.entities.get(orca).is_none());
+    assert!(
+        !has_occupancy_id(&sim, orca),
+        "retired airborne aircraft must have zero occupancy blockers"
+    );
+    assert!(sim
+        .substrate
+        .occupancy
+        .validate_memberships(&sim.substrate.entities)
+        .is_ok());
+}
+
+#[test]
+fn retiring_entity_with_desynced_occupancy_clears_blocker() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=200\nSpeed=6\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let owner = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        owner, 0, None, true, 0, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(owner));
+    sim.session.set_game_mode(
+        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+    );
+    sim.session.game_options_mut_for_test().short_game = false;
+
+    let tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 16, 16, 0, &rules, &registry)
+        .expect("spawn MTNK");
+    // Simulate a layer/cell_marked desync where an extra Bridge occupancy entry existed
+    // while `cell_marked` was cleared before retirement.
+    sim.substrate.occupancy.add(
+        16,
+        16,
+        tank,
+        MovementLayer::Bridge,
+        None,
+        crate::sim::occupancy::CellListInsertion::from_category(EntityCategory::Unit),
+    );
+    if let Some(ent) = sim.substrate.entities.get_mut(tank) {
+        let _ = ent.lifecycle.admit_mark_up();
+    }
+
+    sim.uninit_with_rules(tank, &rules);
+    sim.finalize_and_remove_common(tank, UninitContext::with_rules(&rules), 1);
+
+    assert!(sim.substrate.entities.get(tank).is_none());
+    assert!(!has_occupancy_id(&sim, tank));
+    assert!(sim
+        .substrate
+        .occupancy
+        .validate_memberships(&sim.substrate.entities)
+        .is_ok());
+}
+
+#[test]
+fn fps_aircraft_vertical_bomb_does_not_overwrite_body_facing() {
+    let (mut sim, rules, registry) =
+        crate::sim::world::entry_test_fixture::fixture_with_rules("");
+    let owner = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        owner, 0, None, true, 0, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(owner));
+    sim.session.set_game_mode(
+        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+    );
+    sim.session.game_options_mut_for_test().short_game = false;
+
+    let zep = sim
+        .spawn_object_with_overlay_registry("HORNET", "Americans", 15, 15, 0, &rules, &registry)
+        .expect("spawn HORNET");
+    let frame = sim.session.binary_frame();
+    if let Some(ent) = sim.substrate.entities.get_mut(zep) {
+        ent.body_facing.set_rot(127);
+        ent.body_facing.set(0x8000, frame);
+    }
+    let before = sim
+        .substrate
+        .entities
+        .get(zep)
+        .unwrap()
+        .body_facing
+        .current(frame);
+
+    let _ = sim.spawn_fps_bullet(
+        zep,
+        [15.5, 4.0, 15.5],
+        [0.0, -1.0, 0.0],
+        &rules,
+        [1.0, 0.7, 0.2],
+        false,
+    );
+
+    let after = sim
+        .substrate
+        .entities
+        .get(zep)
+        .unwrap()
+        .body_facing
+        .current(frame);
+    assert_eq!(before, after, "vertical bomb drop must not snap aircraft facing");
+}
+
+#[test]
+fn ground_yuri_cannot_mind_control_jumpjet_or_airborne_aircraft_only_landed() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[InfantryTypes]\n0=YURI\n1=JUMPJET\n[YURI]\nStrength=100\nSpeed=4\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\nPrimary=MindControl\n[MindControl]\nDamage=1\nRange=5\nWarhead=ControlWH\nProjectile=Invisible\n[ControlWH]\nMindControl=yes\nVerses=100%,100%,100%,100%,100%\n[JUMPJET]\nStrength=125\nSpeed=6\nJumpjet=yes\nLocomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\n[HORNET]\nStrength=150\nSpeed=12\nLocomotor={4A582746-9839-11d1-B709-00A024DDAFD1}\nImmuneToPsionics=no\n",
+    );
+    let yuri_house = sim.interner.intern("YuriCountry");
+    let enemy_house = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        yuri_house, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        enemy_house, 1, None, true, 0, 10,
+    ));
+
+    let yuri = sim
+        .spawn_object_with_overlay_registry("YURI", "YuriCountry", 10, 10, 0, &rules, &registry)
+        .expect("spawn YURI");
+    let rock = sim
+        .spawn_object_with_overlay_registry("JUMPJET", "Americans", 12, 10, 0, &rules, &registry)
+        .expect("spawn JUMPJET");
+    let air = sim
+        .spawn_object_with_overlay_registry("HORNET", "Americans", 13, 10, 0, &rules, &registry)
+        .expect("spawn HORNET");
+
+    assert!(
+        !sim.can_capture(yuri, rock, &rules),
+        "ground Yuri must never mind-control Jumpjet flying infantry"
+    );
+    if let Some(ent) = sim.substrate.entities.get_mut(air) {
+        ent.position.put_z(400);
+        if let Some(l) = ent.locomotor.as_mut() {
+            l.set_layer_for_test(MovementLayer::Air);
+        }
+    }
+    assert!(
+        !sim.can_capture(yuri, air, &rules),
+        "ground Yuri must not mind-control airborne aircraft"
+    );
+    if let Some(ent) = sim.substrate.entities.get_mut(air) {
+        ent.position.put_z(0);
+        if let Some(l) = ent.locomotor.as_mut() {
+            l.set_layer_for_test(MovementLayer::Ground);
+        }
+    }
+    assert!(
+        sim.can_capture(yuri, air, &rules),
+        "ground Yuri may mind-control aircraft only once landed on the ground"
+    );
+}
+
+#[test]
+fn fps_tank_destroys_tree_and_emits_splash_damage_popup_event() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[TerrainTypes]\n0=TREE01\n[TREE01]\nStrength=100\nArmor=wood\n[VehicleTypes]\n0=MTNK\n1=HTNK\n[MTNK]\nStrength=200\nSpeed=6\nSpeedType=Track\nMovementZone=Normal\nPrimary=Cannon105\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[HTNK]\nStrength=400\nSpeed=5\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Cannon105]\nDamage=120\nROF=65\nRange=6\nWarhead=APSplash\nProjectile=CannonProj\n[APSplash]\nCellSpread=1.5\nPercentAtMax=0.5\nWood=yes\nVerses=100%,100%,100%,100%,100%\n[CannonProj]\nImage=120MM\n",
+    );
+    let us = sim.interner.intern("Americans");
+    let ru = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        us, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        ru, 1, None, true, 0, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(us));
+    sim.session.set_game_mode(
+        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+    );
+    sim.session.game_options_mut_for_test().short_game = false;
+
+    let shooter = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 10, 0, &rules, &registry)
+        .expect("spawn shooter");
+    let enemy = sim
+        .spawn_object_with_overlay_registry("HTNK", "Russians", 16, 10, 0, &rules, &registry)
+        .expect("spawn enemy");
+    let tree_type = sim.interner.intern("TREE01");
+    let tree_id = 900_001_u64;
+    let mut tree = crate::sim::terrain_object::TerrainObjectState::for_test(tree_id, tree_type, 14, 10);
+    tree.set_health_for_test(100);
+    tree.set_max_health_for_test(100);
+    tree.set_occupation_bits_for_test(4);
+    sim.terrain_objects.insert_constructed(tree, false);
+    sim.terrain_objects.add_to_cell(tree_id, (14, 10));
+    assert!(sim.terrain_objects.id_at((14, 10)).is_some());
+
+    // Shoot directly into the tree trunk; tank cannon must fell the tree.
+    let rep = sim.spawn_fps_bullet(
+        shooter,
+        [10.5, 0.4, 10.5],
+        [1.0, 0.0, 0.0],
+        &rules,
+        [1.0, 0.8, 0.3],
+        false,
+    );
+    assert!(rep.is_some());
+    for _ in 0..8 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    let tree_gone = sim
+        .terrain_objects
+        .id_at((14, 10))
+        .and_then(|id| sim.terrain_objects.get(id))
+        .is_none_or(|o| !o.is_live() || o.health() < 100);
+    assert!(tree_gone, "tank cannon fire must damage/destroy struck trees");
+
+    // Shoot near enemy tank on the ground so splash triggers an FpsImpactEvent with damage_dealt > 0.
+    sim.fps_fire_cooldown_ticks = 0;
+    let _ = sim.spawn_fps_bullet(
+        shooter,
+        [15.4, 0.8, 10.5],
+        [0.0, -1.0, 0.0],
+        &rules,
+        [1.0, 0.8, 0.3],
+        false,
+    );
+    for _ in 0..4 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    assert!(
+        sim.fps_impact_events
+            .iter()
+            .any(|ev| ev.target_id == Some(enemy) && ev.hit_enemy && ev.damage_dealt > 0),
+        "splash area damage must record damage popup event on nearby enemy"
+    );
+}
+
+#[test]
+fn fps_tank_rof_is_tactical_and_possessed_foreign_unit_emits_enemy_damage_and_kill() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=HTNK\n1=APOC\n[HTNK]\nStrength=40\nCost=100\nTrainable=yes\nSpeed=5\nSpeedType=Track\nMovementZone=Normal\nPrimary=Cannon120\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[APOC]\nStrength=40\nCost=400\nTrainable=yes\nSpeed=4\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Cannon120]\nDamage=120\nROF=60\nRange=6\nWarhead=AP\nProjectile=CannonProj\n[AP]\nCellSpread=0.3\nPercentAtMax=0.5\nVerses=100%,100%,100%,100%,100%\n[CannonProj]\nImage=120MM\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+    sim.session.set_current_house_for_test(Some(americans));
+
+    let foreign_tank = sim
+        .spawn_object_with_overlay_registry("HTNK", "Russians", 10, 10, 0, &rules, &registry)
+        .expect("spawn foreign_tank");
+    let enemy_target = sim
+        .spawn_object_with_overlay_registry("APOC", "Russians", 13, 10, 0, &rules, &registry)
+        .expect("spawn enemy_target");
+
+    sim.set_fps_controlled_entity(Some(foreign_tank));
+    sim.set_fps_direct_move(Some((0.0, 0.0, 0)));
+    sim.fps_impact_events.clear();
+    let fired = sim.spawn_fps_bullet(
+        foreign_tank,
+        [10.5, 0.65, 10.5],
+        [1.0, 0.0, 0.0],
+        &rules,
+        [1.0, 0.7, 0.2],
+        false,
+    );
+    assert!(fired.is_some());
+    assert!(
+        sim.fps_fire_cooldown_ticks >= 12,
+        "tank cannon ROF should feel tactical (~20 ticks for ROF=60), got {}",
+        sim.fps_fire_cooldown_ticks
+    );
+
+    for _ in 0..8 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    assert!(
+        sim.fps_impact_events.iter().any(|ev| {
+            ev.target_id == Some(enemy_target) && ev.hit_enemy && ev.killed && ev.damage_dealt >= 40
+        }),
+        "possessed foreign-house unit shooting enemy must still deal damage, kill, and emit score/damage event"
+    );
+    let shooter_after = sim.substrate.entities.get(foreign_tank).unwrap();
+    assert!(
+        shooter_after.veterancy.raw().bits() > 0 && shooter_after.veterancy.rank() >= 100,
+        "possessed foreign-house unit killing logical enemy must gain XP and promote, got raw={:?} rank={}",
+        shooter_after.veterancy.raw(),
+        shooter_after.veterancy.rank()
+    );
+}
+
+#[test]
+fn mind_controlled_unit_kills_logical_enemy_and_gains_xp() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=100\nCost=100\nTrainable=yes\nSpeed=6\nSpeedType=Track\nMovementZone=Normal\nPrimary=Cannon105\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[InfantryTypes]\n0=YURI\n[YURI]\nStrength=100\nCost=1200\nTrainable=yes\nSpeed=4\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Cannon105]\nDamage=120\nROF=60\nRange=6\nWarhead=AP\nProjectile=CannonProj\n[AP]\nCellSpread=0.3\nPercentAtMax=0.5\nVerses=100%,100%,100%,100%,100%\n[CannonProj]\nImage=120MM\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    let yuri = sim.interner.intern("Yuri");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        yuri, 2, None, false, 0, 30,
+    ));
+
+    let yuri_ctrl = sim
+        .spawn_object_with_overlay_registry("YURI", "Yuri", 8, 10, 0, &rules, &registry)
+        .expect("spawn yuri");
+    let controlled_tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Russians", 10, 10, 0, &rules, &registry)
+        .expect("spawn controlled tank");
+    // Mind-control link active even before/independent of house ownership vs original Russians ally.
+    if let Some(ent) = sim.substrate.entities.get_mut(controlled_tank) {
+        ent.mind_control =
+            crate::sim::capture_manager::MindControlLink::controlled_by_for_test(yuri_ctrl);
+    }
+    let russian_victim = sim
+        .spawn_object_with_overlay_registry("MTNK", "Russians", 13, 10, 0, &rules, &registry)
+        .expect("spawn victim");
+    let wh_id = sim.interner.intern("AP");
+    let event = crate::sim::combat::EntityDamageEvent::area(
+        russian_victim,
+        400,
+        0,
+        controlled_tank,
+        Some(russians),
+        wh_id,
+    );
+    let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
+        .with_effects(FrameEffects::default());
+    let _ = crate::sim::combat::world_receiver::commit_receiver(
+        &mut sim,
+        &mut run,
+        crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+        &rules,
+        Some(&registry),
+    );
+    let _ = run.finish();
+    let tank_after = sim.substrate.entities.get(controlled_tank).unwrap();
+    assert!(
+        tank_after.veterancy.raw().bits() > 0,
+        "mind-controlled unit killing its former house must gain XP, got raw={:?}",
+        tank_after.veterancy.raw()
+    );
+}
+
+#[test]
+fn fps_airborne_unit_is_high_flying_targeted_and_damaged_by_enemy_aa() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[BuildingTypes]\n0=NASAM\n[NASAM]\nStrength=600\nCost=1000\nArmor=steel\nPrimary=RedEye2\nPowered=no\nPower=0\nSight=9\nGuardRange=10\n[RedEye2]\nDamage=60\nROF=15\nRange=10\nWarhead=SAMWH\nProjectile=AAHeatSeeker2\n[AAHeatSeeker2]\nAA=yes\nAG=no\nROT=20\nSpeed=60\nImage=DRAGON\n[SAMWH]\nVerses=100%,100%,100%,100%,100%\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+    sim.session.set_current_house_for_test(Some(americans));
+    sim.session.set_game_mode(
+        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true),
+    );
+    sim.session.game_options_mut_for_test().short_game = false;
+
+    let aa = sim
+        .spawn_object_with_overlay_registry("NASAM", "Russians", 16, 15, 0, &rules, &registry)
+        .expect("spawn NASAM");
+    let hornet = sim
+        .spawn_object_with_overlay_registry("HORNET", "Americans", 12, 15, 0, &rules, &registry)
+        .expect("spawn HORNET");
+    let start_hp = sim.substrate.entities.get(hornet).unwrap().health.current();
+    sim.set_fps_controlled_entity(Some(hornet));
+    sim.set_fps_direct_move(Some((0.0, 0.0, 0)));
+
+    let mut took_aa_damage = false;
+    let mut aa_targeted = false;
+    for _ in 0..90 {
+        let _ = sim.advance_tick(&[], Some(&rules), None, Some(&registry), 16);
+        let ent = sim.substrate.entities.get(hornet);
+        if let Some(e) = ent {
+            if sim.session.binary_frame() >= 15 {
+                assert!(
+                    e.lifecycle.cell_marked(),
+                    "FPS airborne unit must remain cell_marked so is_high_flying & AA work"
+                );
+                assert!(
+                    crate::sim::movement::air_movement::is_high_flying(
+                        e,
+                        sim.resolved_terrain.as_ref(),
+                        Some((&rules, &sim.interner)),
+                    ),
+                    "FPS airborne unit must report is_high_flying == true"
+                );
+                assert!(
+                    e.air_spatial_bucket().is_some(),
+                    "FPS airborne unit must remain registered in aircraft_tracker"
+                );
+            }
+            if e.health.current() < start_hp {
+                took_aa_damage = true;
+                break;
+            }
+        } else {
+            took_aa_damage = true;
+            break;
+        }
+        if sim
+            .substrate
+            .entities
+            .get(aa)
+            .and_then(|e| e.attack_target.target())
+            == Some(crate::sim::combat::TargetKind::Entity(hornet))
+        {
+            aa_targeted = true;
+        }
+    }
+    assert!(
+        aa_targeted || took_aa_damage,
+        "enemy AA turret must automatically acquire and damage FPS-piloted airborne unit"
+    );
+    assert!(
+        took_aa_damage,
+        "enemy AA missiles must deal real damage to FPS-piloted airborne unit"
+    );
+}
+
+#[test]
+fn fps_landed_air_vehicle_cannot_move_horizontally_until_takeoff() {
+    let (mut sim, rules, registry) =
+        crate::sim::world::entry_test_fixture::fixture_with_rules("");
+    let americans = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    let hornet = sim
+        .spawn_object_with_overlay_registry("HORNET", "Americans", 14, 14, 0, &rules, &registry)
+        .expect("spawn HORNET");
+    sim.set_fps_controlled_entity(Some(hornet));
+    sim.set_fps_air_landed(true);
+    sim.set_fps_direct_move(Some((1.0, 0.5, 0)));
+    let before = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.substrate.entities.get(hornet).unwrap().position,
+    );
+    for _ in 0..10 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    let landed_after = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.substrate.entities.get(hornet).unwrap().position,
+    );
+    assert_eq!(
+        landed_after, before,
+        "landed flying vehicle must not move horizontally while landed"
+    );
+
+    sim.set_fps_air_landed(false);
+    for _ in 0..10 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    let flying_after = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.substrate.entities.get(hornet).unwrap().position,
+    );
+    assert!(
+        flying_after[0] > before[0] + 50,
+        "airborne flying vehicle must move horizontally after takeoff"
+    );
+}
+
+#[test]
+fn fps_tank_crushes_enemy_infantry_and_blocks_clipping_into_noncrushable_tank() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nCost=900\nSpeed=6\nSpeedType=Track\nMovementZone=Normal\nCrusher=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[InfantryTypes]\n0=E1\n[E1]\nStrength=125\nCost=200\nSpeed=4\nCrushable=yes\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+
+    let tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 10, 0, &rules, &registry)
+        .expect("spawn MTNK");
+    let enemy_inf = sim
+        .spawn_object_with_overlay_registry("E1", "Russians", 11, 10, 0, &rules, &registry)
+        .expect("spawn E1");
+    let enemy_tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Russians", 13, 10, 0, &rules, &registry)
+        .expect("spawn blocking MTNK");
+
+    sim.set_fps_controlled_entity(Some(tank));
+    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    for _ in 0..45 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    let inf_alive = sim
+        .substrate
+        .entities
+        .get(enemy_inf)
+        .is_some_and(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo());
+    assert!(
+        !inf_alive,
+        "FPS crusher tank driving over crushable enemy infantry must crush and kill it"
+    );
+    let my_xy = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.substrate.entities.get(tank).unwrap().position,
+    );
+    let blocker_xy = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.substrate.entities.get(enemy_tank).unwrap().position,
+    );
+    let dist = ((my_xy[0] - blocker_xy[0]) as f32).hypot((my_xy[1] - blocker_xy[1]) as f32);
+    assert!(
+        dist >= 150.0,
+        "FPS tank must not clip through non-crushable enemy tank (dist={dist:.1})"
+    );
+}
+
+#[test]
+fn fps_bullet_uses_synced_model_local_bounds() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nCost=900\nSpeed=6\nPrimary=Cannon105\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[BuildingTypes]\n0=TOWER\n[TOWER]\nStrength=200\nCost=500\n[Cannon105]\nDamage=100\nROF=10\nRange=12\nWarhead=AP\nProjectile=CannonProj\n[AP]\nVerses=100%,100%,100%,100%,100%\n[CannonProj]\nImage=120MM\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+
+    let shooter = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 10, 0, &rules, &registry)
+        .expect("spawn shooter");
+    let tower = sim
+        .spawn_object_with_overlay_registry("TOWER", "Russians", 13, 10, 0, &rules, &registry)
+        .expect("spawn tower");
+    // Bind a tall slender 3D model AABB reaching y=+4.8 (far above default generic building box).
+    sim.update_fps_entity_local_bounds(&[(tower, [-0.35, 0.0, -0.35], [0.35, 4.8, 0.35])]);
+    let before_hp = sim.substrate.entities.get(tower).unwrap().health.current();
+    let fired = sim.spawn_fps_bullet(
+        shooter,
+        [10.5, 4.4, 10.5],
+        [1.0, 0.0, 0.0],
+        &rules,
+        [1.0, 0.8, 0.2],
+        false,
+    );
+    assert!(fired.is_some());
+    for _ in 0..8 {
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    let after_hp = sim
+        .substrate
+        .entities
+        .get(tower)
+        .map_or(0, |e| e.health.current());
+    assert!(
+        after_hp < before_hp,
+        "FPS bullet aimed at upper model geometry (y=4.4) must hit synced tight model bounds"
+    );
+}
+
+#[test]
+fn fps_battle_fortress_crushes_concrete_walls_and_enemy_tanks_while_normal_tank_stops_at_wall() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[OverlayTypes]\n0=GAWALL\n1=GASAND\n[GAWALL]\nWall=yes\nCrushable=no\nStrength=100\nArmor=concrete\n[GASAND]\nWall=yes\nCrushable=yes\nStrength=100\nArmor=wood\n[VehicleTypes]\n0=BFRT\n1=MTNK\n[BFRT]\nStrength=600\nCost=2000\nSpeed=5\nSpeedType=Track\nMovementZone=CrusherAll\nCrusher=yes\nOmniCrusher=yes\nOmniCrushResistant=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[MTNK]\nStrength=300\nCost=900\nSpeed=6\nSpeedType=Track\nMovementZone=Crusher\nCrusher=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+
+    // Place concrete walls (GAWALL, id=0) at (11, 10) and (11, 14) and recalculate terrain/path grid like live maps.
+    if let Some(grid) = sim.overlay_grid.as_mut() {
+        grid.place_overlay(11, 10, 0, 0);
+        grid.place_overlay(11, 14, 0, 0);
+    }
+    for (wx, wy) in [(11, 10), (11, 14)] {
+        sim.recalculate_track_cell((wx, wy), &rules, Some(&registry));
+    }
+
+    // 1. Battle Fortress (`BFRT`) crushes concrete GAWALL at (11, 10) AND enemy MTNK at (12, 10).
+    let bfrt = sim
+        .spawn_object_with_overlay_registry("BFRT", "Americans", 10, 10, 0, &rules, &registry)
+        .expect("spawn BFRT");
+    let enemy_tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Russians", 12, 10, 0, &rules, &registry)
+        .expect("spawn enemy MTNK");
+    sim.set_fps_controlled_entity(Some(bfrt));
+    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    for _ in 0..45 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    assert!(
+        sim.overlay_grid.as_ref().unwrap().cell(11, 10).overlay_id.is_none(),
+        "Battle Fortress (CrusherAll/OmniCrusher) must crush concrete wall GAWALL"
+    );
+    let enemy_alive = sim
+        .substrate
+        .entities
+        .get(enemy_tank)
+        .is_some_and(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo());
+    assert!(
+        !enemy_alive,
+        "Battle Fortress (OmniCrusher) must crush non-resistant enemy tank"
+    );
+
+    // 2. Ordinary tank (`MTNK`) must be blocked by concrete GAWALL at (11, 14).
+    let mtnk = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 14, 0, &rules, &registry)
+        .expect("spawn MTNK");
+    sim.set_fps_controlled_entity(Some(mtnk));
+    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    for _ in 0..25 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    assert!(
+        sim.overlay_grid.as_ref().unwrap().cell(11, 14).overlay_id.is_some(),
+        "ordinary tank (Crusher, not CrusherAll) must NOT crush concrete GAWALL"
+    );
+}
+
+#[test]
+fn fps_tree_destruction_follows_warhead_wood_flag() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[TerrainTypes]\n0=TREE01\n[TREE01]\nStrength=100\nArmor=wood\n\
+         [InfantryTypes]\n0=GGI\n[GGI]\nStrength=125\nSpeed=4\nPrimary=M60\nSecondary=GGIMissile\nDeployer=yes\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [VehicleTypes]\n0=SREF\n1=MGTK\n[SREF]\nStrength=150\nSpeed=5\nPrimary=Comet\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [MGTK]\nStrength=200\nSpeed=6\nPrimary=MirageGun\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [M60]\nDamage=15\nROF=20\nRange=6\nWarhead=SA\nProjectile=InvisibleLow\n\
+         [GGIMissile]\nDamage=60\nROF=30\nRange=8\nWarhead=AP\nProjectile=CannonProj\n\
+         [Comet]\nDamage=100\nROF=60\nRange=8\nWarhead=CometWH\nProjectile=InvisibleLow\nIsLaser=yes\n\
+         [MirageGun]\nDamage=100\nROF=60\nRange=7\nWarhead=MirageWH\nProjectile=InvisibleLow\n\
+         [SA]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
+         [AP]\nWood=yes\nVerses=100%,100%,100%,100%,100%\n\
+         [CometWH]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
+         [MirageWH]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
+         [InvisibleLow]\nInviso=yes\n[CannonProj]\nImage=120MM\n",
+    );
+    let us = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        us, 0, None, true, 0, 10,
+    ));
+
+    let tree_type = sim.interner.intern("TREE01");
+    let tree_id = 900_055_u64;
+    let mut tree = crate::sim::terrain_object::TerrainObjectState::for_test(tree_id, tree_type, 13, 10);
+    tree.set_health_for_test(100);
+    tree.set_max_health_for_test(100);
+    tree.set_occupation_bits_for_test(4);
+    sim.terrain_objects.insert_constructed(tree, false);
+    sim.terrain_objects.add_to_cell(tree_id, (13, 10));
+
+    // Prism Tank (SREF, Wood=no) and Mirage Tank (MGTK, Wood=no) must NOT damage the tree.
+    for (unit_type, sx) in [("SREF", 10_u16), ("MGTK", 9_u16)] {
+        let shooter = sim
+            .spawn_object_with_overlay_registry(unit_type, "Americans", sx, 10, 0, &rules, &registry)
+            .expect("spawn tank");
+        sim.fps_fire_cooldown_ticks = 0;
+        assert!(sim
+            .spawn_fps_bullet(shooter, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 1.0, 1.0], true)
+            .is_some());
+        for _ in 0..8 {
+            sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        }
+        let hp = sim.terrain_objects.get(tree_id).map_or(0, |t| t.health());
+        assert_eq!(hp, 100, "{unit_type} (Wood=no) must NOT damage trees");
+    }
+
+    // Undeployed Guardian GI (M60 -> SA, Wood=no) must NOT damage the tree;
+    // deployed Guardian GI (Secondary missile -> AP, Wood=yes) MUST damage the tree.
+    let ggi = sim
+        .spawn_object_with_overlay_registry("GGI", "Americans", 10, 11, 0, &rules, &registry)
+        .expect("spawn GGI");
+    sim.fps_fire_cooldown_ticks = 0;
+    assert!(sim
+        .spawn_fps_bullet(ggi, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.3], false)
+        .is_some());
+    for _ in 0..8 {
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    assert_eq!(
+        sim.terrain_objects.get(tree_id).map_or(0, |t| t.health()),
+        100,
+        "undeployed GGI firing Wood=no rifle must NOT damage trees"
+    );
+
+    sim.substrate
+        .entities
+        .get_mut(ggi)
+        .unwrap()
+        .mission_leaf
+        .set_infantry_doing_verified(28)
+        .unwrap();
+    sim.fps_fire_cooldown_ticks = 0;
+    assert!(sim
+        .spawn_fps_bullet(ggi, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.6, 0.2], false)
+        .is_some());
+    for _ in 0..8 {
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    let hp_after_ggi = sim.terrain_objects.get(tree_id).map_or(0, |t| t.health());
+    assert!(
+        hp_after_ggi < 100,
+        "deployed Guardian GI firing Wood=yes missile must damage trees (hp={hp_after_ggi})"
+    );
+}
+
+#[test]
+fn fps_gattling_tank_ramps_up_charge_and_stage_through_rate_down_ai_ticks() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=YTNK\n[YTNK]\nStrength=300\nCost=900\nSpeed=6\nTurret=yes\nROT=10\nIsGattling=yes\nTurretCount=1\nWeaponCount=6\nWeaponStages=3\nStage1=200\nStage2=400\nStage3=600\nRateUp=1\nRateDown=50\nWeapon1=Gatt0\nWeapon2=Gatt0\nWeapon3=Gatt1\nWeapon4=Gatt1\nWeapon5=Gatt2\nWeapon6=Gatt2\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[Gatt0]\nDamage=10\nROF=12\nRange=6\nWarhead=SA\nReport=GattLoop0\n[Gatt1]\nDamage=15\nROF=8\nRange=6\nWarhead=SA\nReport=GattLoop1\n[Gatt2]\nDamage=20\nROF=4\nRange=6\nWarhead=SA\nReport=GattLoop2\n[SA]\nVerses=100%,100%,100%,100%,100%\n",
+    );
+    let yuri = sim.interner.intern("YuriCountry");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        yuri, 2, None, true, 0, 10,
+    ));
+    let tank = sim
+        .spawn_object_with_overlay_registry("YTNK", "YuriCountry", 10, 10, 0, &rules, &registry)
+        .expect("spawn YTNK");
+    sim.set_fps_controlled_entity(Some(tank));
+    sim.set_fps_firing_held(true);
+
+    // Native RA2 timing: RateUp=1 per tick, reaching Stage1=200 at tick ~201 and Stage2=400 at tick ~401.
+    let rep = sim
+        .spawn_fps_bullet(
+            tank,
+            [10.5, 0.5, 10.5],
+            [1.0, 0.0, 0.0],
+            &rules,
+            [1.0, 0.8, 0.3],
+            false,
+        )
+        .expect("shot succeeds");
+    assert!(
+        rep.is_empty(),
+        "gattling FPS shot must not fire per-bullet report (native uses GattlingLoop)"
+    );
+
+    for _ in 0..205 {
+        sim.advance_tick(&[], Some(&rules), None, Some(&registry), 67);
+    }
+    let stg1 = sim.substrate.entities.get(tank).unwrap().gattling;
+    assert_eq!(stg1.stage(), 1, "must ramp natively to stage 1 around 200 ticks");
+
+    for _ in 0..205 {
+        sim.advance_tick(&[], Some(&rules), None, Some(&registry), 67);
+    }
+    let stg2 = sim.substrate.entities.get(tank).unwrap().gattling;
+    assert_eq!(stg2.stage(), 2, "must ramp natively to stage 2 around 400 ticks");
+
+    // Releasing trigger triggers native RateDown=50 wind-down.
+    sim.set_fps_firing_held(false);
+    for _ in 0..15 {
+        sim.advance_tick(&[], Some(&rules), None, Some(&registry), 67);
+    }
+    let cooled = sim.substrate.entities.get(tank).unwrap().gattling;
+    assert_eq!(cooled.value(), 0, "native RateDown cools gatling down after release");
+    assert_eq!(cooled.stage(), 0);
+}
+
+
+
+
