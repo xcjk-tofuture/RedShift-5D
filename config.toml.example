@@ -5,6 +5,9 @@
 # Point this to your Red Alert 2: Yuri's Revenge installation directory.
 # The engine reads .mix files directly from here (ra2.mix, language.mix, etc.)
 ra2_dir = "C:/Westwood/RA2"
+# Optional external 3D asset directory containing `assets_3d/` and `assets_3d_parts/`.
+# Relative paths are resolved beside this config file.
+# assets_3d_dir = "C:/Westwood/Vera20k3DAssets"
 # Optional VERA.INI location (defaults to VERA20k's user data folder).
 # Relative paths are resolved beside this config file, outside the game folder.
 # settings_dir = "."

@@ -64,6 +64,9 @@ pub struct PathsConfig {
     /// MIX files (ra2.mix, language.mix, theme.mix) are loaded from here.
     /// Example: "C:/Program Files/EA Games/Command and Conquer Red Alert II"
     pub ra2_dir: PathBuf,
+    /// Optional external 3D asset root (`assets_3d/` and `assets_3d_parts/`),
+    /// from `[paths] assets_3d_dir`.
+    pub assets_3d_dir: Option<PathBuf>,
     /// Writable VERA profile root, always outside the retail asset folder.
     settings_dir: PathBuf,
     /// Previous profile location, read only during the first VERA.INI import.
@@ -357,6 +360,11 @@ impl GameConfig {
         if config.paths.ra2_dir.is_relative() {
             config.paths.ra2_dir = directory.join(&config.paths.ra2_dir);
         }
+        if let Some(dir) = config.paths.assets_3d_dir.as_mut()
+            && dir.is_relative()
+        {
+            *dir = directory.join(&*dir);
+        }
         for path in [
             &mut config.paths.settings_dir,
             &mut config.paths.legacy_settings_dir,
@@ -369,6 +377,9 @@ impl GameConfig {
 
         log::info!("Loaded config from {}", path.display());
         log::info!("RA2 directory: {}", config.paths.ra2_dir.display());
+        if let Some(dir) = &config.paths.assets_3d_dir {
+            log::info!("3D assets directory: {}", dir.display());
+        }
 
         Ok(config)
     }
@@ -379,6 +390,7 @@ impl GameConfig {
     /// values, so old configs with retired keys (`vsync`, `sim_tick_hz`) load.
     fn parse(contents: &str) -> Result<Self> {
         let mut ra2_dir = None;
+        let mut assets_3d_dir = None;
         let mut settings_dir = None;
         let mut mod_name = None;
         let mut graphics = GraphicsConfig::default();
@@ -411,6 +423,9 @@ impl GameConfig {
             let read = match (section, key) {
                 ("paths", "ra2_dir") => {
                     parse_string(value).map(|path| ra2_dir = Some(PathBuf::from(path)))
+                }
+                ("paths", "assets_3d_dir") => {
+                    parse_string(value).map(|path| assets_3d_dir = Some(PathBuf::from(path)))
                 }
                 ("paths", "settings_dir") => {
                     parse_string(value).map(|path| settings_dir = Some(PathBuf::from(path)))
@@ -455,6 +470,7 @@ impl GameConfig {
             paths: PathsConfig {
                 legacy_settings_dir: settings_dir.clone().unwrap_or_else(|| ra2_dir.clone()),
                 ra2_dir,
+                assets_3d_dir,
                 settings_dir: settings_dir.map_or_else(default_settings_dir, Ok)?,
                 mod_name,
             },
@@ -470,6 +486,7 @@ impl GameConfig {
             paths: PathsConfig {
                 legacy_settings_dir: ra2_dir.clone(),
                 ra2_dir,
+                assets_3d_dir: None,
                 settings_dir: default_settings_dir()?,
                 mod_name: None,
             },
@@ -804,6 +821,21 @@ mod tests {
         assert_eq!(
             config.paths.settings_dir(),
             fixture.0.join("app/client profile")
+        );
+    }
+
+    #[test]
+    fn relative_assets_3d_dir_is_resolved_beside_config() {
+        let fixture = ConfigFixture::new();
+        std::fs::write(
+            fixture.0.join("app/config.toml"),
+            "[paths]\nra2_dir = 'retail files'\nassets_3d_dir = 'custom 3d'\n",
+        )
+        .unwrap();
+        let config = fixture.load().unwrap();
+        assert_eq!(
+            config.paths.assets_3d_dir,
+            Some(fixture.0.join("app/custom 3d"))
         );
     }
 
