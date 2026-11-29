@@ -137,6 +137,21 @@ impl Lasers {
         })
     }
 
+    pub(crate) fn raw_beams(
+        &self,
+    ) -> impl Iterator<Item = (crate::sim::projectile::ProjectileCoord, crate::sim::projectile::ProjectileCoord, [u8; 3], Option<[u8; 3]>, f32, f32)> + '_ {
+        self.live.iter().filter(|l| l.birth.duration > 0).map(|laser| {
+            let inner = laser.color.inner();
+            let outer = match laser.color {
+                LaserDrawColor::Explicit { outer, .. } => outer,
+                LaserDrawColor::House(_) => None,
+            };
+            let fade_t = (1.0 - (laser.age as f32 / laser.birth.duration.max(1) as f32)).clamp(0.05, 1.0);
+            let width = (laser.birth.width.max(1) as f32) * 0.045;
+            (laser.birth.from, laser.birth.to, inner, outer, fade_t, width)
+        })
+    }
+
     pub(crate) fn observations(&self) -> impl Iterator<Item = LaserObservation> + '_ {
         self.live.iter().map(|laser| {
             let (outer, spread) = match laser.birth.color {

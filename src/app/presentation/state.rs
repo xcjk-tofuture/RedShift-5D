@@ -25,6 +25,14 @@ use crate::render::unit_atlas::UnitAtlas;
 use crate::rules::house_colors::{RELATION_ALLY, RELATION_ENEMY, RELATION_SELF};
 use crate::ui::sidebar::{SidebarChromeLayoutSpec, SidebarTab};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingFireEvent3d {
+    pub(crate) attacker_id: u64,
+    pub(crate) weapon_id: crate::sim::intern::InternedId,
+    pub(crate) target: crate::sim::combat::TargetKind,
+    pub(crate) fire_coord: crate::sim::projectile::ProjectileCoord,
+}
+
 pub(crate) struct MatchPresentationState {
     /// Native Techno+3CA waterline cache, captured by drawing and retained in
     /// the snapshot presentation supplement rather than simulation authority.
@@ -209,6 +217,8 @@ pub(crate) struct MatchPresentationState {
     // -- Reusable per-frame scratch buffers (avoid allocation each frame) --
     /// Cell body instance scratch vec — cleared and refilled each frame.
     pub(crate) cached_cell_body_instances: Vec<crate::render::batch::SpriteInstance>,
+    /// Cell coordinates matching `cached_cell_body_instances` 1-to-1 for 3D placement.
+    pub(crate) cached_cell_body_cells: Vec<(u16, u16)>,
     /// The ground tile list of the last draw, handed back so the next draw
     /// fills the same allocation.
     pub(crate) cached_terrain_instances: Vec<crate::render::batch::SpriteInstance>,
@@ -300,6 +310,8 @@ pub(crate) struct MatchPresentationState {
     /// `game_speed` mirrors the launched sim; a moved Game Speed on the menu's
     /// Game Controls page queues an authoritative transition on close.
     pub(crate) in_game_options: crate::ui::shell::in_game_options_state::InGameOptionsState,
+    /// Queued simulation `FireEvent` shots awaiting 3D tracer/flash rendering.
+    pub(crate) pending_fire_events_3d: Vec<PendingFireEvent3d>,
 }
 
 impl MatchPresentationState {

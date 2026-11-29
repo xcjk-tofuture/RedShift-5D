@@ -699,6 +699,7 @@ pub(crate) fn build_display_effect_instances(
     }
     // Ares hook 0x6D9427: its particle records after the Air layer.
     super::particles::build_ares_particle_draws(input, &context, ground_objects);
+    super::projectiles::append_fps_bullet_draws(input, ground_objects);
     observations
 }
 
@@ -1540,11 +1541,23 @@ pub(crate) fn build_weapon_wave_instances(
     let observer = crate::app::input::commands::preferred_local_owner(state)
         .as_deref()
         .and_then(|owner| sim.interner().get(owner));
-    let camera = [
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
-    ]
-    .map(|value| value.floor() as i32);
+    let fps_pip_active = state.match_state.input.camera_3d.enabled
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible;
+    let camera = if fps_pip_active {
+        let (px, py) = crate::app::input::camera_3d::pip_2d_camera_top_left(
+            state,
+            state.render_width() as f32,
+            state.render_height() as f32,
+        );
+        [px.floor() as i32, py.floor() as i32]
+    } else {
+        [
+            state.match_state.input.camera_x,
+            state.match_state.input.camera_y,
+        ]
+        .map(|value| value.floor() as i32)
+    };
     let rules = &state
         .match_state
         .sim_runtime

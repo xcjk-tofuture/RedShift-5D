@@ -106,11 +106,23 @@ pub(crate) fn shp_inputs<'a>(
 ) -> Option<ShpInputs<'a>> {
     let runtime = state.match_state.sim_runtime.presentation()?;
     let presentation = &state.match_state.match_presentation;
-    let camera = [
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
-    ];
-    let building_viewport = crate::app::presentation::render::tactical_world_view(state);
+    let is_3d = state.match_state.input.camera_3d.enabled;
+    let camera = if is_3d {
+        [-32_768.0, -32_768.0]
+    } else {
+        [
+            state.match_state.input.camera_x,
+            state.match_state.input.camera_y,
+        ]
+    };
+    let building_viewport = if is_3d {
+        crate::app::presentation::target_lines::TacticalViewport {
+            camera: [-32_768, -32_768],
+            clip: [0, 0, 65_536, 65_536],
+        }
+    } else {
+        crate::app::presentation::render::tactical_world_view(state)
+    };
     Some(ShpInputs {
         runtime,
         frame: state.match_state.sim_runtime.frame()?,
@@ -120,8 +132,16 @@ pub(crate) fn shp_inputs<'a>(
         voxel_images: &presentation.voxel_images,
         depth_tested_images: super::units::DepthTestedImages::of(state),
         camera,
-        render_size: [state.render_width(), state.render_height()],
-        zoom: state.match_state.input.zoom_level,
+        render_size: if is_3d {
+            [65_536, 65_536]
+        } else {
+            [state.render_width(), state.render_height()]
+        },
+        zoom: if is_3d {
+            1.0
+        } else {
+            state.match_state.input.zoom_level
+        },
         building_viewport,
         axis: depth_axis(state),
         local_owner,
@@ -1681,13 +1701,17 @@ pub(crate) fn build_building_anim_instances(
                 })
     };
     let axis = depth_axis(state);
-    let zoom = state.match_state.input.zoom_level;
-    let viewport = [
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
-        state.render_width() as f32 / zoom,
-        state.render_height() as f32 / zoom,
-    ];
+    let viewport = if state.match_state.input.camera_3d.enabled {
+        [-32_768.0, -32_768.0, 65_536.0, 65_536.0]
+    } else {
+        let zoom = state.match_state.input.zoom_level;
+        [
+            state.match_state.input.camera_x,
+            state.match_state.input.camera_y,
+            state.render_width() as f32 / zoom,
+            state.render_height() as f32 / zoom,
+        ]
+    };
     let admitted_slots = |building| admitted_slot_anims(sim, frame, building, admission);
     // A slot Anim stands on or beside its building, so a building far off
     // the view has none to admit: its cell passes it by before any slot is

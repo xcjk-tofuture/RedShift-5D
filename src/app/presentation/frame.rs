@@ -456,7 +456,11 @@ impl Place {
                 crate::sim::movement::SpeedRules::new(at.rules(), sim.interner(), sim.houses()),
                 display_frame,
             ),
-            moving: crate::sim::movement::motion_query::is_moving(entity),
+            moving: if sim.fps_is_walking(entity.stable_id()) {
+                Some(true)
+            } else {
+                crate::sim::movement::motion_query::is_moving(entity)
+            },
             center_xy: crate::sim::movement::ground_pose::object_center_xy(entity),
             world_z_leptons_off_map: crate::sim::movement::ground_pose::object_world_z_leptons(
                 entity, None,

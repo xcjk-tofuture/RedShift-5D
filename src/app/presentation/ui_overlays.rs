@@ -85,7 +85,7 @@ impl HudMore {
 
 /// What the bomb clock reads of a carrier's bomb.
 #[derive(Clone, Debug)]
-struct HudBomb {
+pub(crate) struct HudBomb {
     /// `Simulation::bomb_seen_by` the local player.
     seen_by_observer: bool,
     /// `Simulation::bomb_clock_frame`; stock GetClockFrame reads no frame
@@ -95,14 +95,19 @@ struct HudBomb {
     /// frame count.
     clock: Option<crate::sim::bomb::BombClock>,
     /// `Simulation::bomb_images`.
-    images: Vec<String>,
+    pub(crate) images: Vec<String>,
 }
 
 impl HudBomb {
     /// `Simulation::bomb_clock_frame` at `binary_frame`, the captured one,
     /// over an image of `frames` frames. `ares_form` is the game's
     /// `RuleSet::ares_form`, which `Simulation::bomb_clock_frame` reads.
-    fn clock_frame(&self, binary_frame: i32, frames: usize, ares_form: bool) -> Option<i32> {
+    pub(crate) fn clock_frame(
+        &self,
+        binary_frame: i32,
+        frames: usize,
+        ares_form: bool,
+    ) -> Option<i32> {
         if ares_form {
             self.clock?.frame(binary_frame, frames)
         } else {
@@ -229,7 +234,7 @@ impl HudFacts {
             .map_or([0, 0], |structure| structure.foundation_leptons)
     }
 
-    fn bomb(&self) -> Option<&HudBomb> {
+    pub(crate) fn bomb(&self) -> Option<&HudBomb> {
         self.more().and_then(|more| more.bomb.as_ref())
     }
 
@@ -661,7 +666,7 @@ impl BuildingStatusTextInstances {
     }
 }
 
-fn status_text_tint(
+pub(crate) fn status_text_tint(
     sim: &crate::sim::world::Simulation,
     entity: &ObjectRecord,
     house_color_map: &HouseColorMap,
@@ -681,7 +686,7 @@ fn status_text_tint(
 /// The shared7BB020/7BAD90/434120 material geometry. Callers supply their
 /// already measured/clipped backing and native glyph origin; group and
 /// Building labels deliberately use different rectangles and alignment.
-fn status_text_instances(
+pub(crate) fn status_text_instances(
     font: &BitFont,
     text: &str,
     origin: [f32; 2],
@@ -1139,7 +1144,7 @@ fn rect_overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
 /// These follow `ares_form`, as the spy bit and `Fake=` do.
 /// RESIDUAL: Ares' observer arms are not ported; an observer sees
 /// what the house it watches sees.
-fn building_status_text(
+pub(crate) fn building_status_text(
     entity: &ObjectRecord,
     object: &crate::rules::object_type::ObjectType,
     allied: bool,
@@ -1172,7 +1177,7 @@ fn building_status_text(
 
 /// Which of DrawExtraInfo's texts a selected building shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuildingStatusText {
+pub(crate) enum BuildingStatusText {
     Primary,
     Power,
     /// Ares' money arm (`TXT_MONEY_FORMAT_1`).
@@ -1304,7 +1309,7 @@ pub(crate) fn self_heal_pip(
 /// (`TechnoClass::DrawExtras 0x006F52D8..0x006F532B`): a cycle of
 /// `SpeedNormalize(14) / 4` frames (at least 2) spread over frames 0..=6,
 /// both signed IDIVs.
-fn repair_wrench_frame(frame: i32, options: &crate::sim::game_options::GameOptions) -> i32 {
+pub(crate) fn repair_wrench_frame(frame: i32, options: &crate::sim::game_options::GameOptions) -> i32 {
     let cycle = (options.speed_normalize(14) / 4).max(2);
     frame % cycle * 6 / (cycle - 1)
 }
@@ -1618,7 +1623,7 @@ fn phobos_insignia_type<'r>(
 /// compiled in, so the stock negative-rank frame19 arm is not reached.
 #[cfg(feature = "phobos")]
 #[allow(clippy::too_many_arguments)]
-fn phobos_insignia_draw<'a>(
+pub(crate) fn phobos_insignia_draw<'a>(
     sim: &crate::sim::world::Simulation,
     entity: &ObjectRecord,
     rules: &RuleSet,
@@ -1744,7 +1749,7 @@ fn ares_insignia_visible(
 /// with (1004E1D7..1004E228). Its TechnoTypeExt and RulesExt keys are read
 /// only the Ares way, so the caller asks [`RuleSet::ares_form`].
 #[cfg(not(feature = "phobos"))]
-fn ares_insignia_draw<'a>(
+pub(crate) fn ares_insignia_draw<'a>(
     sim: &crate::sim::world::Simulation,
     entity: &ObjectRecord,
     object: &crate::rules::object_type::ObjectType,
@@ -1797,7 +1802,7 @@ fn ares_insignia_draw<'a>(
 /// hook's power-off marker is [`power_off_marker_admitted`]. The hook runs
 /// when the Rules were read the Ares way (`RuleSet::ares_form`), which
 /// `EnemyWrench=` and the power toggle's marker state need.
-fn repair_wrench_admitted(
+pub(crate) fn repair_wrench_admitted(
     sim: &crate::sim::world::Simulation,
     entity: &ObjectRecord,
     rules: Option<&RuleSet>,
@@ -1827,7 +1832,7 @@ fn repair_wrench_admitted(
 /// off (BuildingExt `TogglePower_HasPower` +0x51, written by GoOffline
 /// `0x452393` and GoOnline `0x452287`), shown when its owner is the player's
 /// (HouseClass::IsHumanPlayer `0x50B6F0`) or the player is an observer.
-fn power_off_marker_admitted(sim: &crate::sim::world::Simulation, entity: &ObjectRecord) -> bool {
+pub(crate) fn power_off_marker_admitted(sim: &crate::sim::world::Simulation, entity: &ObjectRecord) -> bool {
     let session = sim.session();
     entity.category() == EntityCategory::Structure
         && entity.hud.toggled_off()
@@ -1840,7 +1845,7 @@ fn power_off_marker_admitted(sim: &crate::sim::world::Simulation, entity: &Objec
 /// The Ares hook's frame for both markers (10049FE0): the shape's own frame
 /// count spread over a cycle of `SpeedNormalize(14) / 4` frames (at least
 /// 2), where the stock wrench spreads frames 0..=6 over the cycle less one.
-fn ares_status_marker_frame(
+pub(crate) fn ares_status_marker_frame(
     frame: i32,
     options: &crate::sim::game_options::GameOptions,
     frames: usize,

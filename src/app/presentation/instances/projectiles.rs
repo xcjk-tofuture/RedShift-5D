@@ -384,11 +384,121 @@ pub(crate) fn projectile_draw_instance_for_frame(
 /// the scheme RGB RecalcLighting (`0x0053AD00`) gives it during a storm,
 /// Dominator or nuke flash and after a trigger retint; else the plain theater
 /// Convert.
+#[allow(dead_code)]
 fn bullet_shp_palette_light(kind: &ProjectileType, scheme_rgb: [i32; 3]) -> PaletteLight {
     if kind.firers_palette && !kind.anim_palette {
         PaletteLight::color_scheme(scheme_rgb, 1000)
     } else {
         PaletteLight::plain(53, 1000)
+    }
+}
+
+/// Emit authentic RA2 SHP sprites into the 2D display plan for active non-beam FPS projectiles.
+pub(super) fn append_fps_bullet_draws(
+    input: &super::DisplayEffectInputs<'_>,
+    objects: &mut Vec<PlannedObjectInstance>,
+) {
+    let bullets = input.sim.fps_bullets();
+    if bullets.is_empty() {
+        return;
+    }
+    let (Some(atlas), Some(terrain)) = (input.atlas, input.sim.resolved_terrain()) else {
+        return;
+    };
+    let admission = input.tactical_admission();
+    let scheme = input
+        .local_owner
+        .and_then(|o| {
+            input
+                .house_colors
+                .get(input.sim.interner().resolve(o))
+                .copied()
+        })
+        .unwrap_or(HouseColorIndex(0));
+    let scheme_rgb = input.lighting.color_scheme_rgb();
+    for (idx, b) in bullets.iter().enumerate() {
+        if b.is_beam || b.is_dog_bite || b.projectile_name.is_empty() {
+            continue;
+        }
+        let Some(kind) = input.rules.projectile(&b.projectile_name) else {
+            continue;
+        };
+        if kind.inviso || kind.voxel {
+            continue;
+        }
+        let z_lep = ((b.pos[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+            * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+            .round() as i32;
+        let coord = ProjectileCoord::new(
+            (b.pos[0] * 256.0).round() as i32,
+            (b.pos[2] * 256.0).round() as i32,
+            z_lep,
+        );
+        let point = absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+        if !projection_admitted([point.0, point.1], admission) {
+            continue;
+        }
+        let frame = if kind.rotates {
+            0
+        } else {
+            use crate::util::direction_tables::{
+                DRAGON_FRAME_TABLE, facing16_from_delta, step32_from_facing16,
+            };
+            let facing = facing16_from_delta(
+                (b.vel[0] * 1024.0).round() as i32,
+                (b.vel[2] * 1024.0).round() as i32,
+            );
+            let step = usize::from(step32_from_facing16(facing));
+            DRAGON_FRAME_TABLE[step] as u16
+        };
+        let Some(entry) = atlas.projectile_sprite(&b.projectile_name, kind, frame, scheme) else {
+            continue;
+        };
+        let Some((ground_z, structural)) = super::foot_depth::floor_probe(terrain, coord.x, coord.y) else {
+            continue;
+        };
+        let geom = geometry(coord, ground_z, structural, false, kind.shadow);
+        let depth = crate::render::native_z::depth_for_row(
+            geom.body.point[1] + adjust_for_z_standard(coord.z) as f32,
+            input.axis.origin_y,
+            input.axis.world_height,
+        );
+        let mut pieces = Vec::with_capacity(2);
+        for (piece, pg) in geom
+            .shadow
+            .map(|s| (TerrainPiece::Shadow, s))
+            .into_iter()
+            .chain(std::iter::once((TerrainPiece::Body, geom.body)))
+        {
+            pieces.push(ObjectPieceInstance {
+                target: ObjectTexture::SpriteAtlasEdit(entry.page as usize, piece),
+                render_z: RenderZPolicy::ReadOnly,
+                instance: SpriteInstance {
+                    position: [pg.point[0] + entry.offset_x, pg.point[1] + entry.offset_y],
+                    size: entry.pixel_size,
+                    uv_origin: entry.uv_origin,
+                    uv_size: entry.uv_size,
+                    source_palette: entry.source_palette,
+                    depth,
+                    tint: crate::map::lighting::DEFAULT_TINT,
+                    palette_light: match piece {
+                        TerrainPiece::Shadow => PaletteLight::plain(53, 1000),
+                        _ => bullet_shp_palette_light(kind, scheme_rgb),
+                    },
+                    alpha: 1.0,
+                    z_adjust: pg.z_adjust as f32,
+                    z_gradient: 0,
+                    ..Default::default()
+                },
+            });
+        }
+        let parent = crate::render::tactical_draw_plan::ObjectDraw {
+            id: 0x6D00_0000_0000_0000_u64 + idx as u64,
+            layer: crate::render::tactical_draw_plan::TacticalLayer(3),
+            display_order: 0x6D00_0000_0000_0000_u64 + idx as u64,
+            policy: BlitPolicy::z_read(SpriteEncoding::Plain),
+        };
+        objects.push(PlannedObjectInstance::object(parent, pieces));
     }
 }
 

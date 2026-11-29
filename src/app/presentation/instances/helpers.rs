@@ -893,6 +893,14 @@ impl PassByWindow {
         state: &AppState,
         building_view: Option<crate::app::presentation::target_lines::TacticalViewport>,
     ) -> Self {
+        if state.match_state.input.camera_3d.enabled {
+            return Self {
+                left: -100_000.0,
+                top: -100_000.0,
+                right: 100_000.0,
+                bottom: 100_000.0,
+            };
+        }
         let input = &state.match_state.input;
         let camera = [input.camera_x, input.camera_y];
         let zoom = input.zoom_level;

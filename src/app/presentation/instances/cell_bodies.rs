@@ -51,9 +51,20 @@ pub(crate) struct CellBody {
 /// Unregistered compatibility records retain their old no-depth painting
 /// order; they have no native OverlayType from which to select a draw policy.
 pub(crate) fn submit_cell_body_sweep(
+    bodies: Vec<CellBody>,
+    instances: &mut Vec<SpriteInstance>,
+    draws: &mut Vec<CellBodyDraw>,
+) {
+    let mut cells = Vec::new();
+    submit_cell_body_sweep_with_cells(bodies, instances, draws, &mut cells);
+}
+
+/// Same sweep order as [`submit_cell_body_sweep`], also recording each entry's `(rx, ry)` cell.
+pub(crate) fn submit_cell_body_sweep_with_cells(
     mut bodies: Vec<CellBody>,
     instances: &mut Vec<SpriteInstance>,
     draws: &mut Vec<CellBodyDraw>,
+    cells: &mut Vec<(u16, u16)>,
 ) {
     // One body per cell, so no two keys tie.
     bodies.sort_unstable_by_key(|body| cell_sweep_key(body.cell.0, body.cell.1));
@@ -63,6 +74,7 @@ pub(crate) fn submit_cell_body_sweep(
     for body in painted.chain(swept) {
         instances.push(body.instance);
         draws.push(body.draw);
+        cells.push(body.cell);
     }
 }
 

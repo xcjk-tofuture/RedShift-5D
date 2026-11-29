@@ -148,6 +148,21 @@ impl RadiationBeams {
     pub(crate) fn is_empty(&self) -> bool {
         self.live.is_empty()
     }
+
+    pub(crate) fn raw_beams(
+        &self,
+    ) -> impl Iterator<Item = (crate::sim::projectile::ProjectileCoord, crate::sim::projectile::ProjectileCoord, [u8; 3], i32, i32, bool)> + '_ {
+        self.live.iter().filter(|b| b.active && b.birth.duration > 0).map(|b| {
+            (
+                b.birth.from,
+                b.birth.to,
+                b.birth.color,
+                b.progress,
+                b.birth.duration,
+                b.birth.eruption,
+            )
+        })
+    }
     /// The last composite's lines under the current camera.
     pub(crate) fn shown(&mut self, camera: [i32; 2]) -> &[SurfaceDraw] {
         if camera != self.camera {

@@ -138,6 +138,21 @@ impl ElectricBolts {
         &self.lines
     }
 
+    pub(crate) fn raw_bolts(
+        &self,
+    ) -> impl Iterator<Item = (ProjectileCoord, ProjectileCoord, i32, i32, bool, [Option<[u8; 3]>; 3])> + '_ {
+        self.live.iter().filter(|b| b.decay != 0).map(|b| {
+            (
+                b.birth.from,
+                b.birth.to,
+                b.phase,
+                b.decay,
+                b.birth.alternate_color,
+                b.birth.colors,
+            )
+        })
+    }
+
     pub(crate) fn observations(&self) -> impl Iterator<Item = ElectricBoltObservation> + '_ {
         self.live.iter().map(|bolt| ElectricBoltObservation {
             birth_frame: bolt.birth.frame,

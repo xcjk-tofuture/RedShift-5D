@@ -2518,6 +2518,7 @@ fn finish_simulation_frame(
                 overlay_removals,
                 sound_events: frame_sound_events,
                 sound_events_delivered,
+                fire_events: frame_fire_events,
                 combat_lights,
                 lighting_events,
                 multiplayer_checksum,
@@ -2555,6 +2556,26 @@ fn finish_simulation_frame(
             frame_overlay_removals = overlay_removals;
             frame_committed = tick_result.frame_committed;
             if tick_result.frame_committed {
+                if state.match_state.input.camera_3d.enabled {
+                    let pending = &mut state.match_state.match_presentation.pending_fire_events_3d;
+                    if pending.len() > 256 {
+                        pending.clear();
+                    }
+                    for ev in frame_fire_events {
+                        pending.push(crate::app::presentation::state::PendingFireEvent3d {
+                            attacker_id: ev.attacker_id,
+                            weapon_id: ev.weapon_id,
+                            target: ev.target,
+                            fire_coord: ev.fire_coord,
+                        });
+                    }
+                } else {
+                    state
+                        .match_state
+                        .match_presentation
+                        .pending_fire_events_3d
+                        .clear();
+                }
                 drained_combat_lights =
                     crate::app::presentation::combat_lights::materialize_combat_lights(
                         combat_lights,
@@ -3434,6 +3455,23 @@ fn upsert_overlay_entries(
 }
 
 pub(crate) fn screen_point_to_world(state: &AppState, screen_x: f32, screen_y: f32) -> (f32, f32) {
+    if state.match_state.input.camera_3d.enabled {
+        if state.armed_building_type().is_none()
+            && let Some(entity_world) =
+                crate::app::input::camera_3d::pick_entity_under_ray(state, screen_x, screen_y)
+        {
+            return entity_world;
+        }
+        if let Some((rx, ry, ground_level)) =
+            crate::app::input::camera_3d::screen_to_ray_world_cell(state, screen_x, screen_y)
+        {
+            let lx = (rx * 256.0).round() as i32;
+            let ly = (ry * 256.0).round() as i32;
+            let lz = (ground_level * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                .round() as i32;
+            return crate::util::lepton::absolute_leptons_to_screen(lx, ly, lz);
+        }
+    }
     screen_point_to_world_with_camera(
         (screen_x, screen_y),
         (

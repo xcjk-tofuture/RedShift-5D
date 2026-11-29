@@ -521,18 +521,40 @@ pub(crate) fn unit_visitor<'a>(
         _ => return None,
     };
     let frame = state.match_state.sim_runtime.frame()?;
-    let z = state.match_state.input.zoom_level;
+    let fps_pip = state.match_state.input.camera_3d.enabled
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible;
+    let z = if fps_pip {
+        1.0
+    } else {
+        state.match_state.input.zoom_level
+    };
     // Presentation runs after the just-completed simulation frame; snapshot
     // the one binary frame used by every Drive/Ship Draw_Matrix in this pass.
     let display_binary_frame =
         display_binary_frame_for_committed_session(sim.session().binary_frame());
-    let (cam_x, cam_y, sw, sh) = (
-        state.match_state.input.camera_x,
-        state.match_state.input.camera_y,
+    let (cam_x, cam_y) = if fps_pip {
+        crate::app::input::camera_3d::pip_2d_camera_top_left(
+            state,
+            state.render_width() as f32,
+            state.render_height() as f32,
+        )
+    } else {
+        (
+            state.match_state.input.camera_x,
+            state.match_state.input.camera_y,
+        )
+    };
+    let (sw, sh) = (
         state.render_width() as f32 / z,
         state.render_height() as f32 / z,
     );
-    let admission = super::helpers::TacticalAdmission::of_state(state);
+    let tactical_rect: [u32; 4] = crate::app::input::camera::tactical_viewport_px(state).into();
+    let admission = if fps_pip {
+        super::helpers::TacticalAdmission::of([cam_x, cam_y], tactical_rect, z)
+    } else {
+        super::helpers::TacticalAdmission::of_state(state)
+    };
     let local_owner = crate::app::input::commands::preferred_local_owner_name(state);
     let local_owner_id = local_owner.as_deref().and_then(|o| sim.interner().get(o));
     let ignore_visibility = state.match_state.sandbox_full_visibility;
@@ -553,7 +575,14 @@ pub(crate) fn unit_visitor<'a>(
         .borrow_mut()
         .retain(|id| frame.contains(id));
 
-    let surface_view = crate::app::presentation::render::tactical_surface_line_viewport(state);
+    let mut surface_view = crate::app::presentation::render::tactical_surface_line_viewport(state);
+    if fps_pip {
+        let clip = tactical_rect.map(|v| (v as f32 / z) as i32);
+        surface_view.camera =
+            crate::app::presentation::render::surface_line_camera([cam_x, cam_y], tactical_rect, z);
+        surface_view.clip = clip;
+        surface_view.zoom = 1.0;
+    }
     // What every unit's draw asks by owner or by name, asked once per draw:
     // a house's colour, a type's voxel image flags, and a model's frame
     // count and turret offset.
@@ -2011,6 +2040,7 @@ fn has_lifted_unit_shadow(entity: &crate::app::presentation::frame::ObjectRecord
     use crate::rules::locomotor_type::LocomotorKind;
     entity.category() == EntityCategory::Unit
         && (entity.is_falling_down()
+            || entity.place.flight_height > 0
             || entity.locomotor.as_ref().is_some_and(|l| {
                 matches!(
                     l.active_kind(),
