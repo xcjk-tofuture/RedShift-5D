@@ -6,6 +6,7 @@
 pub(crate) mod autoload;
 pub(crate) mod build_repeat;
 pub(crate) mod camera;
+pub(crate) mod camera_3d;
 pub(crate) mod chat;
 pub(crate) mod commands;
 pub(crate) mod coop_score;

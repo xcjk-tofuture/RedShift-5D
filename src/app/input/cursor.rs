@@ -2377,7 +2377,8 @@ fn apply_cursor_confinement_impl(state: &AppState, verbose: bool) {
             // `WM_MOUSEMOVE` (winit guards the same way in `refresh_os_cursor`),
             // and each spurious move re-runs the enter/leave bookkeeping that
             // decides who owns the pointer image.
-            let wanted = if cursor_clip_wanted(state.platform.cursor_confined, window_foreground) {
+            let fps_capture = crate::app::input::camera_3d::is_fps_input_captured(state);
+            let wanted = if cursor_clip_wanted(state.platform.cursor_confined || fps_capture, window_foreground) {
                 Some((clip.left, clip.top, clip.right, clip.bottom))
             } else {
                 None

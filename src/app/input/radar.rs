@@ -340,6 +340,12 @@ struct Hover {
     lead_moves_to_shroud: bool,
 }
 
+/// True when the radar pixel under the cursor has no command action
+/// (used by minimap press/drag panning).
+pub(crate) fn hover_has_no_action(state: &AppState) -> bool {
+    hover(state).is_none_or(|h| h.action.is_none())
+}
+
 /// The radar pixel under the cursor and its action; `None` off the radar
 /// image, with the radar offline, or on the empty Cell (0,0).
 fn hover(state: &AppState) -> Option<Hover> {

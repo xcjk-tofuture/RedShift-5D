@@ -193,6 +193,9 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     if crate::app::input::campaign_input::is_locked(state) {
         return;
     }
+    if crate::app::input::camera_3d::handle_mouse_button(state, button, pressed) {
+        return;
+    }
     // The stock tactical handler has no middle-button case. VERA's optional
     // wheel zoom takes a press over the battlefield as its reset.
     if button == MouseButton::Middle {
@@ -208,6 +211,9 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     }
     #[cfg(feature = "phobos")]
     if crate::app::input::sw_sidebar::mouse(state, button, pressed) {
+        return;
+    }
+    if crate::app::input::camera_3d::handle_fps_mouse_button(state, button, pressed) {
         return;
     }
     match crate::app::input::gadget_input::handle_mouse_button_event(state, button, pressed) {
@@ -294,6 +300,12 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
     }
     match button {
         MouseButton::Left => {
+            if state.match_state.input.camera_3d.fps_unit_id.is_some() {
+                if btn_state.is_pressed() {
+                    crate::app::input::camera_3d::handle_fps_fire(state);
+                }
+                return;
+            }
             if btn_state.is_pressed() {
                 if crate::app::input::planning_mode::refuse_press_at_cursor(state) {
                     return;
@@ -710,10 +722,8 @@ fn tactical_left_up(state: &mut AppState) {
                         sim,
                         state.rules(),
                     );
-                let world_x: f32 =
-                    sx / state.match_state.input.zoom_level + state.match_state.input.camera_x;
-                let world_y: f32 =
-                    sy / state.match_state.input.zoom_level + state.match_state.input.camera_y;
+                let (world_x, world_y) =
+                    crate::app::match_runtime::sim_tick::screen_point_to_world(state, sx, sy);
                 let fog_ref = if state.match_state.sandbox_full_visibility {
                     None
                 } else {
@@ -782,25 +792,51 @@ fn tactical_left_up(state: &mut AppState) {
                 } else {
                     Some((sim.fog(), sim.house_alliances().as_map()))
                 };
-                let z = state.match_state.input.zoom_level;
-                let (min_x, min_y, max_x, max_y) = (
-                    min_x / z + state.match_state.input.camera_x,
-                    min_y / z + state.match_state.input.camera_y,
-                    max_x / z + state.match_state.input.camera_x,
-                    max_y / z + state.match_state.input.camera_y,
-                );
+                let cam3d_enabled = state.match_state.input.camera_3d.enabled;
+                let (box_min_x, box_min_y, box_max_x, box_max_y) = if cam3d_enabled {
+                    (-1.0e7_f32, -1.0e7_f32, 1.0e7_f32, 1.0e7_f32)
+                } else {
+                    let z = state.match_state.input.zoom_level;
+                    (
+                        min_x / z + state.match_state.input.camera_x,
+                        min_y / z + state.match_state.input.camera_y,
+                        max_x / z + state.match_state.input.camera_x,
+                        max_y / z + state.match_state.input.camera_y,
+                    )
+                };
+                let filter_3d_box = |ids: &[u64]| -> Vec<u64> {
+                    ids.iter()
+                        .copied()
+                        .filter(|&id| {
+                            sim.entities().get(id).is_some_and(|e| {
+                                e.lifecycle.object_alive()
+                                    && !e.lifecycle.in_limbo()
+                                    && crate::app::input::camera_3d::entity_in_screen_box(
+                                        state, e, min_x, min_y, max_x, max_y,
+                                    )
+                            })
+                        })
+                        .collect()
+                };
                 if held_type_select {
+                    let filtered_screen;
+                    let use_screen = if cam3d_enabled {
+                        filtered_screen = filter_3d_box(&screen_order);
+                        &filtered_screen
+                    } else {
+                        &screen_order
+                    };
                     queued_selection = Some(compute_type_select_box_mutation_with_playfield(
                         crate::app::input::entity_pick::presented(state, sim),
-                        &screen_order,
+                        use_screen,
                         scope_order,
                         &current_selection,
                         fog_ref.map(|(fog, _)| fog),
                         preferred_local_owner_name(state).as_deref(),
-                        min_x,
-                        min_y,
-                        max_x,
-                        max_y,
+                        box_min_x,
+                        box_min_y,
+                        box_max_x,
+                        box_max_y,
                         shift,
                         state.rules(),
                         Some(sim.interner()),
@@ -811,17 +847,25 @@ fn tactical_left_up(state: &mut AppState) {
                     let preflight_order = band_preflight_order
                         .as_deref()
                         .unwrap_or(screen_order.as_slice());
+                    let (filtered_pre, filtered_screen);
+                    let (use_pre, use_screen) = if cam3d_enabled {
+                        filtered_pre = filter_3d_box(preflight_order);
+                        filtered_screen = filter_3d_box(&screen_order);
+                        (filtered_pre.as_slice(), &filtered_screen)
+                    } else {
+                        (preflight_order, &screen_order)
+                    };
                     queued_selection = compute_box_selection_snapshot_with_playfield(
                         crate::app::input::entity_pick::presented(state, sim),
-                        preflight_order,
-                        &screen_order,
+                        use_pre,
+                        use_screen,
                         &current_selection,
                         fog_ref,
                         preferred_local_owner_name(state).as_deref(),
-                        min_x,
-                        min_y,
-                        max_x,
-                        max_y,
+                        box_min_x,
+                        box_min_y,
+                        box_max_x,
+                        box_max_y,
                         shift,
                         state.rules(),
                         Some(sim.houses()),
@@ -925,6 +969,17 @@ fn band_caught_drawn_object(
     else {
         return false;
     };
+    if state.match_state.input.camera_3d.enabled {
+        return encounter_order.iter().any(|&id| {
+            sim.entities().get(id).is_some_and(|entity| {
+                entity.lifecycle.object_alive()
+                    && !entity.lifecycle.in_limbo()
+                    && crate::app::input::camera_3d::entity_in_screen_box(
+                        state, entity, min_x, min_y, max_x, max_y,
+                    )
+            })
+        });
+    }
     let z = state.match_state.input.zoom_level;
     crate::app::input::entity_pick::band_rect_contains_drawn_object(
         crate::app::input::entity_pick::presented(state, sim),
@@ -966,15 +1021,30 @@ pub(crate) fn minimap_mouse(state: &mut AppState, button: MouseButton, btn_state
         }
         (MouseButton::Left | MouseButton::Right, true) => {
             crate::app::input::radar::centre_view_at_cursor(state);
+            state.match_state.input.begin_minimap_press(button);
+            state.platform.window.request_redraw();
         }
         (MouseButton::Left, false) => {
-            crate::app::input::radar::finish_order_press(state, MouseButton::Left);
+            if state.match_state.input.minimap_press_button() == Some(MouseButton::Left)
+                && crate::app::input::radar::hover_has_no_action(state)
+            {
+                let _ = state
+                    .match_state
+                    .input
+                    .finish_minimap_press(MouseButton::Left);
+            } else {
+                crate::app::input::radar::finish_order_press(state, MouseButton::Left);
+            }
         }
         (MouseButton::Right, false)
-            if right_click_orders
-                && state.match_state.input.minimap_press_button() == Some(MouseButton::Right) =>
+            if state.match_state.input.minimap_press_button() == Some(MouseButton::Right) =>
         {
-            if cancel_armed_pointer_mode(state) {
+            if !right_click_orders {
+                let _ = state
+                    .match_state
+                    .input
+                    .finish_minimap_press(MouseButton::Right);
+            } else if cancel_armed_pointer_mode(state) {
                 state.match_state.input.cancel_minimap_press();
             } else {
                 crate::app::input::radar::finish_order_press(state, MouseButton::Right);
@@ -1079,6 +1149,18 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
     // is held we do NOT follow the cursor — but still swallow the move so it
     // doesn't begin a unit selection-drag.
     if state.match_state.input.minimap_press_active() {
+        let is_view_drag = !state.persistence.options_profile.right_click_orders
+            && state.match_state.input.minimap_press_button() == Some(MouseButton::Right)
+            || (state.match_state.input.minimap_press_button() == Some(MouseButton::Left)
+                && (!left_click_can_issue_orders(state)
+                    || crate::app::input::radar::hover_has_no_action(state)));
+        if is_view_drag {
+            crate::app::input::radar::centre_view_at_cursor(state);
+            state.platform.window.request_redraw();
+        }
+        return;
+    }
+    if crate::app::input::camera_3d::handle_cursor_moved(state) {
         return;
     }
     // Clamp drag position to the tactical viewport (exclude sidebar area).
@@ -1991,6 +2073,128 @@ fn handle_hotkey_pressed_inner(
     {
         return;
     }
+    if physical_code == KeyCode::F3 {
+        crate::app::input::camera_3d::toggle_3d_mode(state);
+        return;
+    }
+    if physical_code == KeyCode::F4 {
+        crate::app::input::camera_3d::toggle_3d_fog(state);
+        return;
+    }
+    if physical_code == KeyCode::F6 {
+        crate::app::input::camera_3d::toggle_damage_popups(state);
+        return;
+    }
+    if physical_code == KeyCode::F7 && state.match_state.input.camera_3d.enabled {
+        crate::app::input::camera_3d::cycle_render_style_3d(state);
+        return;
+    }
+    let mods = state.match_state.input.hotkey_modifiers;
+    if physical_code == KeyCode::KeyV && !mods.control_key() && !mods.alt_key() {
+        crate::app::input::camera_3d::toggle_fps_roleplay(state);
+        return;
+    }
+    if state.match_state.input.camera_3d.fps_active {
+        match physical_code {
+            KeyCode::Tab | KeyCode::Backquote => {
+                let cam = &mut state.match_state.input.camera_3d;
+                cam.fps_free_cursor_look = !cam.fps_free_cursor_look;
+                cam.clear_drag();
+                let msg = if cam.fps_free_cursor_look {
+                    "FPS 自由瞄准：已锁定（左键连射 | 右键开镜 | E 接管 | Tab/~ 解锁指针）"
+                } else {
+                    "FPS 指针已解锁（可操作侧边栏，右键拖拽转向 | Tab/~ 恢复自由射击）"
+                };
+                crate::app::input::messages::post_selection_navigation_text(state, msg);
+                return;
+            }
+            KeyCode::KeyE => {
+                crate::app::input::camera_3d::hijack_aimed_or_nearest_unit(state);
+                return;
+            }
+            KeyCode::KeyC if state.match_state.input.camera_3d.fps_unit_id.is_some() => {
+                crate::app::input::camera_3d::eject_to_fps_ghost(state);
+                return;
+            }
+            KeyCode::Space => {
+                crate::app::input::camera_3d::handle_fps_fire(state);
+                return;
+            }
+            KeyCode::KeyG => {
+                crate::app::input::camera_3d::handle_fps_deploy(state);
+                return;
+            }
+            KeyCode::KeyF => {
+                crate::app::input::camera_3d::toggle_fps_air_takeoff_land(state);
+                return;
+            }
+            KeyCode::KeyM => {
+                crate::app::input::camera_3d::toggle_fps_radar_hud(state);
+                return;
+            }
+            KeyCode::F5 => {
+                crate::app::input::camera_3d::toggle_fps_third_person(state);
+                return;
+            }
+            KeyCode::Equal | KeyCode::NumpadAdd => {
+                crate::app::input::camera_3d::adjust_fps_pip_zoom(state, 0.25);
+                return;
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                crate::app::input::camera_3d::adjust_fps_pip_zoom(state, -0.25);
+                return;
+            }
+            KeyCode::KeyW
+            | KeyCode::KeyA
+            | KeyCode::KeyS
+            | KeyCode::KeyD
+            | KeyCode::KeyQ
+            | KeyCode::KeyC
+            | KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::ArrowUp
+            | KeyCode::ArrowDown
+            | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight => {
+                state.platform.window.request_redraw();
+                return;
+            }
+            _ => {}
+        }
+    }
+    if state.match_state.input.camera_3d.enabled
+        && !state.match_state.input.camera_3d.fps_active
+        && physical_code == KeyCode::Tab
+        && !mods.control_key()
+        && !mods.alt_key()
+        && !is_offline_skirmish_observer(state)
+    {
+        crate::app::input::camera_3d::toggle_rts_view_lock(state);
+        return;
+    }
+    if state.match_state.input.camera_3d.enabled
+        && !state.match_state.input.camera_3d.rts_view_locked
+    {
+        if !mods.control_key() && !mods.alt_key() {
+            match physical_code {
+                KeyCode::Home => {
+                    state.match_state.input.camera_3d.reset_angles();
+                    state.platform.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyW
+                | KeyCode::KeyA
+                | KeyCode::KeyS
+                | KeyCode::KeyD
+                | KeyCode::KeyQ
+                | KeyCode::KeyE => {
+                    state.platform.window.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
     match resolution {
         HotkeyResolution::Command(command) => dispatch_retail_hotkey(state, command),
         HotkeyResolution::Fallback(HotkeyFallback::DiplomacyDialog) => {
@@ -2011,10 +2215,13 @@ fn handle_hotkey_pressed_inner(
                 .dev_chord()
             {
                 handle_dev_hotkey_pressed(state, physical_code);
+            } else if is_offline_skirmish_observer(state) {
+                handle_observer_shortcut(state, physical_code);
             }
-            // Builds without `dev-overlays` (release) carry no dev chord.
             #[cfg(not(feature = "dev-overlays"))]
-            let _ = physical_code;
+            if is_offline_skirmish_observer(state) {
+                handle_observer_shortcut(state, physical_code);
+            }
         }
     }
     crate::app::presentation::sidebar_render::refresh_sidebar_projection(state);
@@ -2647,6 +2854,105 @@ fn handle_dev_hotkey_pressed(state: &mut AppState, code: winit::keyboard::KeyCod
         }
         _ => {}
     }
+}
+
+fn is_offline_skirmish_observer(state: &AppState) -> bool {
+    if state.match_state.session_mode() != crate::app::match_runtime::session::SessionMode::Skirmish
+        || state.match_state.live_network.is_some()
+    {
+        return false;
+    }
+    state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .is_some_and(|runtime| {
+            let sim = &runtime.simulation;
+            sim.session()
+                .current_house()
+                .is_some_and(|house| sim.session().is_observer_house(house))
+        })
+}
+
+fn handle_observer_shortcut(state: &mut AppState, code: winit::keyboard::KeyCode) {
+    match code {
+        #[cfg(feature = "dev-overlays")]
+        KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::Minus | KeyCode::NumpadSubtract
+            if crate::app::match_runtime::sim_tick::debug_speed_allowed(state) =>
+        {
+            let faster = matches!(code, KeyCode::Equal | KeyCode::NumpadAdd);
+            let speed = state.platform.frame_pacer.change_debug_speed(faster);
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                &format!("Observer speed {speed}x"),
+            );
+        }
+        KeyCode::KeyV => {
+            state.match_state.sandbox_full_visibility = !state.match_state.sandbox_full_visibility;
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                if state.match_state.sandbox_full_visibility {
+                    "Observer fog: OFF"
+                } else {
+                    "Observer fog: ON"
+                },
+            );
+        }
+        KeyCode::Tab => {
+            cycle_observer_camera_to_next_ai(state);
+        }
+        _ => {}
+    }
+}
+
+fn cycle_observer_camera_to_next_ai(state: &mut AppState) {
+    let candidates: Vec<(String, u16, u16)> = {
+        let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let sim = &runtime.simulation;
+        let session = sim.session();
+        sim.houses()
+            .in_order()
+            .filter(|house| {
+                !house.multiplay_passive()
+                    && !house.is_defeated()
+                    && !session.is_observer_house(house.name())
+            })
+            .filter_map(|house| {
+                let name = sim.interner().resolve(house.name()).to_owned();
+                let cell = house.base_center().or_else(|| {
+                    sim.entities()
+                        .values()
+                        .find(|entity| entity.owner() == house.name() && !entity.in_limbo())
+                        .map(|entity| {
+                            let pos = entity.position;
+                            (pos.rx(), pos.ry())
+                        })
+                })?;
+                Some((name, cell.0, cell.1))
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let current = crate::app::input::camera::tactical_centre_cell(state);
+    let current_idx = candidates
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (_, rx, ry))| {
+            let dx = i32::from(*rx) - i32::from(current.0);
+            let dy = i32::from(*ry) - i32::from(current.1);
+            dx * dx + dy * dy
+        })
+        .map_or(0, |(idx, _)| idx);
+    let (name, rx, ry) = &candidates[(current_idx + 1) % candidates.len()];
+    crate::app::input::camera::center_camera_on_cell(state, *rx, *ry);
+    crate::app::input::messages::post_selection_navigation_text(
+        state,
+        &format!("Observer camera: {name}"),
+    );
 }
 
 #[cfg(all(test, tests_app_input_d_z))]

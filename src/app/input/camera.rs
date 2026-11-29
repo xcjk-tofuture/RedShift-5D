@@ -2132,7 +2132,22 @@ pub(crate) fn center_camera_on_lepton_point(
     lepton_y: i32,
     lepton_z: i32,
 ) {
-    let world = crate::util::lepton::absolute_leptons_to_screen(lepton_x, lepton_y, lepton_z);
+    let eff_z = if state.match_state.input.camera_3d.enabled
+        && !state.match_state.input.camera_3d.fps_active
+    {
+        state.match_state.input.camera_3d.target_cell =
+            [lepton_x as f32 / 256.0, lepton_y as f32 / 256.0];
+        if state.match_state.input.camera_3d.rts_view_locked {
+            (state.match_state.input.camera_3d.rts_locked_level
+                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                .round() as i32
+        } else {
+            lepton_z
+        }
+    } else {
+        lepton_z
+    };
+    let world = crate::util::lepton::absolute_leptons_to_screen(lepton_x, lepton_y, eff_z);
     let sw = state.render_width() as f32;
     let sh = state.render_height() as f32;
     let (tactical_w, tactical_h) = tactical_centring_size(state);
@@ -2371,6 +2386,20 @@ fn clamp_camera_point_for_state(
     let origin = (origin_x as f32 / zoom, origin_y as f32 / zoom);
     let point = (point.0 + origin.0, point.1 + origin.1);
     let to_camera = |corner: (f32, f32)| (corner.0 - origin.0, corner.1 - origin.1);
+    let is_3d = state.match_state.input.camera_3d.enabled;
+    let expand_center_for_3d = |area: (f32, f32, f32, f32)| -> (f32, f32, f32, f32) {
+        if !is_3d {
+            return area;
+        }
+        let half_w = (viewport.0 / zoom) * 0.5;
+        let half_h = (viewport.1 / zoom) * 0.5;
+        (
+            area.0 - half_w,
+            area.1 - half_h,
+            area.2 + half_w * 2.0,
+            area.3 + half_h * 2.0,
+        )
+    };
     if let Some(runtime) = state.match_state.sim_runtime.runtime() {
         // The radar rectangle enumerates mode-zero cells. Tactical6D8640
         // instead reads the five final MapClass LocalSize fields directly,
@@ -2382,7 +2411,21 @@ fn clamp_camera_point_for_state(
                 .playfield_authority()
                 .0
                 .map_or(point, |bounds| {
-                    clamp_camera_point_to_local_bounds(point, bounds, viewport, zoom)
+                    let base = if is_3d {
+                        if let Some(grid) = &state.match_state.match_presentation.terrain_grid {
+                            (grid.origin_x, grid.origin_y, grid.world_width, grid.world_height)
+                        } else {
+                            tactical_scroll_rect(bounds)
+                        }
+                    } else {
+                        tactical_scroll_rect(bounds)
+                    };
+                    clamp_camera_point_to_local_bounds_rect(
+                        point,
+                        expand_center_for_3d(base),
+                        viewport,
+                        zoom,
+                    )
                 }),
         );
     }
@@ -2392,17 +2435,27 @@ fn clamp_camera_point_for_state(
     };
     to_camera(clamp_camera_point_to_rect(
         point,
-        (
+        expand_center_for_3d((
             grid.origin_x,
             grid.origin_y,
             grid.world_width,
             grid.world_height,
-        ),
+        )),
         viewport,
         zoom,
     ))
 }
 
+fn clamp_camera_point_to_local_bounds_rect(
+    point: (f32, f32),
+    area: (f32, f32, f32, f32),
+    viewport: (f32, f32),
+    zoom: f32,
+) -> (f32, f32) {
+    clamp_camera_point_to_rect(point, area, viewport, zoom)
+}
+
+#[allow(dead_code)]
 fn clamp_camera_point_to_local_bounds(
     point: (f32, f32),
     bounds: crate::map::playfield::PlayfieldBounds,

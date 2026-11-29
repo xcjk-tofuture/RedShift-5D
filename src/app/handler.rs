@@ -604,6 +604,20 @@ impl ApplicationHandler for App {
         log::info!("Application suspended");
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if let winit::event::DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && let Some(state) = self.state.as_mut()
+            && state.platform.window_active
+        {
+            crate::app::input::camera_3d::handle_fps_raw_motion(state, dx as f32, dy as f32);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         // Android may deliver a queued redraw after suspension. Keep focus and
         // input-release events flowing, but never render on a destroyed surface.
@@ -773,9 +787,86 @@ impl ApplicationHandler for App {
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         let pressed = event.state.is_pressed();
+                        if watching && pressed && !event.repeat {
+                            match code {
+                                KeyCode::F3 => {
+                                    crate::app::input::camera_3d::toggle_3d_mode(state);
+                                    return;
+                                }
+                                KeyCode::F4 => {
+                                    crate::app::input::camera_3d::toggle_3d_fog(state);
+                                    return;
+                                }
+                                KeyCode::F6 => {
+                                    crate::app::input::camera_3d::toggle_damage_popups(state);
+                                    return;
+                                }
+                                KeyCode::KeyV => {
+                                    crate::app::input::camera_3d::toggle_fps_roleplay(state);
+                                    return;
+                                }
+                                KeyCode::KeyE if state.match_state.input.camera_3d.fps_active => {
+                                    crate::app::input::camera_3d::hijack_aimed_or_nearest_unit(state);
+                                    return;
+                                }
+                                KeyCode::KeyC
+                                    if state.match_state.input.camera_3d.fps_unit_id.is_some() =>
+                                {
+                                    crate::app::input::camera_3d::eject_to_fps_ghost(state);
+                                    return;
+                                }
+                                KeyCode::Tab | KeyCode::Backquote
+                                    if state.match_state.input.camera_3d.fps_active =>
+                                {
+                                    let cam = &mut state.match_state.input.camera_3d;
+                                    cam.fps_free_cursor_look = !cam.fps_free_cursor_look;
+                                    cam.clear_drag();
+                                    return;
+                                }
+                                KeyCode::Space if state.match_state.input.camera_3d.fps_active => {
+                                    crate::app::input::camera_3d::handle_fps_fire(state);
+                                    return;
+                                }
+                                KeyCode::KeyG if state.match_state.input.camera_3d.fps_active => {
+                                    crate::app::input::camera_3d::handle_fps_deploy(state);
+                                    return;
+                                }
+                                KeyCode::F5 if state.match_state.input.camera_3d.fps_active => {
+                                    crate::app::input::camera_3d::toggle_fps_third_person(state);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         if replay && code == KeyCode::Escape {
                             if pressed {
                                 event_loop.exit();
+                            }
+                        } else if watching
+                            && (state.match_state.input.camera_3d.enabled
+                                || state.match_state.input.camera_3d.fps_active)
+                            && matches!(
+                                code,
+                                KeyCode::KeyW
+                                    | KeyCode::KeyA
+                                    | KeyCode::KeyS
+                                    | KeyCode::KeyD
+                                    | KeyCode::KeyQ
+                                    | KeyCode::KeyE
+                                    | KeyCode::KeyC
+                                    | KeyCode::Space
+                                    | KeyCode::ShiftLeft
+                                    | KeyCode::ShiftRight
+                                    | KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                            )
+                        {
+                            if pressed {
+                                state.match_state.input.keys_held.insert(code);
+                            } else {
+                                state.match_state.input.keys_held.remove(&code);
                             }
                         } else if watching
                             && crate::app::match_runtime::watching::key(
@@ -804,6 +895,9 @@ impl ApplicationHandler for App {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     state.set_cursor_from_window(position.x as f32, position.y as f32);
+                    if watching {
+                        crate::app::input::camera_3d::handle_cursor_moved(state);
+                    }
                     return;
                 }
                 WindowEvent::MouseInput {
@@ -811,6 +905,20 @@ impl ApplicationHandler for App {
                     button,
                     ..
                 } if watching => {
+                    if crate::app::input::camera_3d::handle_fps_mouse_button(
+                        state,
+                        *button,
+                        button_state.is_pressed(),
+                    ) {
+                        return;
+                    }
+                    if crate::app::input::camera_3d::handle_mouse_button(
+                        state,
+                        *button,
+                        button_state.is_pressed(),
+                    ) {
+                        return;
+                    }
                     crate::app::match_runtime::watching::mouse(
                         state,
                         *button,
@@ -825,6 +933,9 @@ impl ApplicationHandler for App {
                             (position.y as f32 / 30.0).clamp(-3.0, 3.0)
                         }
                     };
+                    if watching && crate::app::input::camera_3d::handle_mouse_wheel(state, lines) {
+                        return;
+                    }
                     crate::app::input::camera::apply_zoom(state, lines);
                     return;
                 }
@@ -1975,6 +2086,9 @@ impl ApplicationHandler for App {
                 {
                     if crate::app::presentation::super_timers::wheel(state, lines) {
                         state.platform.window.request_redraw();
+                        return;
+                    }
+                    if crate::app::input::camera_3d::handle_mouse_wheel(state, lines) {
                         return;
                     }
                     // Optional player setting: over the battlefield the wheel changes the view
