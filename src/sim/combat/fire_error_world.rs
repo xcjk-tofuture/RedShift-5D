@@ -701,13 +701,15 @@ impl FireQuery for WorldQuery<'_, '_> {
             return false;
         };
         let firer = subject.firer;
-        // Standalone 3D FPS direct-control mode multiplies effective weapon reach by 4x
-        // (minimum 24 cells) and lifts MinimumRange so players can shoot smoothly at distant reticles.
+        // Standalone 3D FPS direct-control mode scales effective weapon reach by user's `fps_range_percent`
+        // and lifts MinimumRange so players can shoot smoothly at distant reticles.
         if subject.world.fps_controlled_entity == Some(firer.stable_id()) {
             let src = crate::sim::movement::ground_pose::position_world_xy(&firer.position);
             let dx = i64::from(target_pt.0) - i64::from(src[0]);
             let dy = i64::from(target_pt.1) - i64::from(src[1]);
-            let max_lep = (i64::from(weapon.range_leptons).max(6 * 256) * 4).clamp(24 * 256, 48 * 256);
+            let max_lep = (f64::from(weapon.range_leptons.max(256))
+                * f64::from(subject.world.fps_range_mult()))
+            .round() as i64;
             if dx * dx + dy * dy <= max_lep * max_lep {
                 return true;
             }

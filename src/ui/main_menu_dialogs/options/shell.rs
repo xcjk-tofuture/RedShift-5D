@@ -15,7 +15,8 @@ use super::{
     CUSTOM_END_GAME_MOVIE_HELP, CUSTOM_END_GAME_MOVIE_LABEL, CUSTOM_END_GAME_SCORE_HELP,
     CUSTOM_END_GAME_SCORE_LABEL, Category, ColorVisionMode, DETAILED_EVA_TEXT_HELP,
     DETAILED_EVA_TEXT_LABEL, DISPLAY_AUTO_LABEL, DISPLAY_HELP, DISPLAY_LABEL, DisplayTarget,
-    EDIT_LAYOUT_HELP, EDIT_LAYOUT_LABEL, FULL_SCREEN_HELP, FULL_SCREEN_LABEL, GENERAL_LABEL,
+    EDIT_LAYOUT_HELP, EDIT_LAYOUT_LABEL, FPS_RANGE_SCALE_HELP, FPS_RANGE_SCALE_LABEL,
+    FPS_ROF_SCALE_HELP, FPS_ROF_SCALE_LABEL, FULL_SCREEN_HELP, FULL_SCREEN_LABEL, GENERAL_LABEL,
     HAS_CHECK_FOR_UPDATES, HAS_MODS, HAS_SET_WINDOW_SIZE, HD_MAP_PREVIEWS_HELP,
     HD_MAP_PREVIEWS_LABEL, HD_RADAR_HELP, HD_RADAR_LABEL, HEALTH_BARS_HELP, HEALTH_BARS_LABEL,
     HOUSE_COLOR_STRENGTH_HELP, HOUSE_COLOR_STRENGTH_LABEL, HealthBarMode,
@@ -742,6 +743,12 @@ impl OptionsDialogState {
             LauncherTrackbarId::HouseColorStrength => {
                 return Cow::Owned(tr(HOUSE_COLOR_STRENGTH_LABEL));
             }
+            LauncherTrackbarId::FpsRofScale => {
+                return Cow::Owned(tr(FPS_ROF_SCALE_LABEL));
+            }
+            LauncherTrackbarId::FpsRangeScale => {
+                return Cow::Owned(tr(FPS_RANGE_SCALE_LABEL));
+            }
             LauncherTrackbarId::GameSpeed => &self.game_speed_caption,
         })
     }
@@ -1162,6 +1169,8 @@ impl OptionsDialogState {
                 LauncherTrackbarId::HouseColorStrength => {
                     LauncherStatusHelp::Vera(HOUSE_COLOR_STRENGTH_HELP)
                 }
+                LauncherTrackbarId::FpsRofScale => LauncherStatusHelp::Vera(FPS_ROF_SCALE_HELP),
+                LauncherTrackbarId::FpsRangeScale => LauncherStatusHelp::Vera(FPS_RANGE_SCALE_HELP),
                 // Retail's string for the Game Options speed slider.
                 LauncherTrackbarId::GameSpeed => LauncherStatusHelp::Csf("STT:GameOptSliderSpeed"),
             });

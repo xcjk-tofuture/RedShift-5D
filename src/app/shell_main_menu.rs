@@ -283,6 +283,30 @@ impl crate::app::persistence::options::launcher::LauncherPreviewOperations for A
         // sprite atlas that reads them; Options' accept writes it out.
         self.persistence.options_profile.house_color_strength = strength;
     }
+    fn store_fps_rof_percent(&mut self, percent: u16) {
+        self.persistence.options_profile.fps_rof_percent = percent;
+        let range = self.persistence.options_profile.fps_range_percent;
+        if let Some(rt) = self
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+        {
+            rt.simulation.set_fps_combat_scales(percent, range);
+        }
+        crate::app::persistence::options::persist_options_profile(self);
+    }
+    fn store_fps_range_percent(&mut self, percent: u16) {
+        self.persistence.options_profile.fps_range_percent = percent;
+        let rof = self.persistence.options_profile.fps_rof_percent;
+        if let Some(rt) = self
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+        {
+            rt.simulation.set_fps_combat_scales(rof, percent);
+        }
+        crate::app::persistence::options::persist_options_profile(self);
+    }
 }
 
 struct AppStateLauncherParentOperations<'a> {

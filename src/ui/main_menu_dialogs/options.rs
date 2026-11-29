@@ -176,6 +176,39 @@ pub(crate) const COLOR_VISION_LABEL: &str = "VERA:ColorVision";
 pub(crate) const COLOR_VISION_HELP: &str = "VERA:ColorVisionHelp";
 pub(crate) const RENDER_STYLE_3D_LABEL: &str = "VERA:RenderStyle3D";
 pub(crate) const RENDER_STYLE_3D_HELP: &str = "VERA:RenderStyle3DHelp";
+pub(crate) const FPS_ROF_SCALE_LABEL: &str = "VERA:FpsRofScale";
+pub(crate) const FPS_ROF_SCALE_HELP: &str = "VERA:FpsRofScaleHelp";
+pub(crate) const FPS_RANGE_SCALE_LABEL: &str = "VERA:FpsRangeScale";
+pub(crate) const FPS_RANGE_SCALE_HELP: &str = "VERA:FpsRangeScaleHelp";
+
+/// Discrete 1P/3P fire-rate multipliers in percent (`100` = `1.0x` vanilla ROF).
+pub(crate) const FPS_ROF_SCALE_STEPS: [u16; 9] = [50, 100, 150, 200, 250, 300, 400, 500, 600];
+pub(crate) const FPS_ROF_DEFAULT_POSITION: u8 = 5;
+/// Discrete 1P/3P weapon-range multipliers in percent (`100` = `1.0x` vanilla Range).
+pub(crate) const FPS_RANGE_SCALE_STEPS: [u16; 9] = [100, 150, 200, 250, 300, 400, 500, 600, 800];
+pub(crate) const FPS_RANGE_DEFAULT_POSITION: u8 = 4;
+
+pub(crate) fn fps_rof_percent_for_position(position: u8) -> u16 {
+    FPS_ROF_SCALE_STEPS
+        .get(usize::from(position))
+        .copied()
+        .unwrap_or(FPS_ROF_SCALE_STEPS[usize::from(FPS_ROF_DEFAULT_POSITION)])
+}
+
+pub(crate) fn fps_range_percent_for_position(position: u8) -> u16 {
+    FPS_RANGE_SCALE_STEPS
+        .get(usize::from(position))
+        .copied()
+        .unwrap_or(FPS_RANGE_SCALE_STEPS[usize::from(FPS_RANGE_DEFAULT_POSITION)])
+}
+
+pub(crate) fn fps_scale_position_for_percent(steps: &[u16], percent: u16) -> u8 {
+    steps
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, step)| (**step).abs_diff(percent))
+        .map_or(0, |(idx, _)| idx as u8)
+}
 /// The Display list's first row: the window system's own choice.
 pub(crate) const DISPLAY_AUTO_LABEL: &str = "VERA:DisplayAuto";
 /// VERA's Language list on the General page. Its rows are each language's
@@ -865,6 +898,10 @@ pub(crate) enum LauncherTrackbarId {
     /// the level minus [`crate::rules::house_colors::STRENGTH_MIN`], so the
     /// retail strength is position 0 and the strongest is position 9.
     HouseColorStrength,
+    /// VERA's 1P/3P FPS direct-control fire-rate multiplier (`0.5x`..`6.0x` vanilla ROF).
+    FpsRofScale,
+    /// VERA's 1P/3P FPS direct-control weapon-range multiplier (`1.0x`..`8.0x` vanilla Range).
+    FpsRangeScale,
     /// The in-game menu's Game Speed, the slider of gamemd's Game Controls
     /// (`0xBBB` control `0x529`). No main-menu page has it and the profile
     /// pack leaves it out: the menu sets it up with
@@ -883,6 +920,8 @@ impl LauncherTrackbarId {
             Self::HouseColorStrength => {
                 crate::rules::house_colors::STRENGTH_MAX - crate::rules::house_colors::STRENGTH_MIN
             }
+            Self::FpsRofScale => (FPS_ROF_SCALE_STEPS.len() - 1) as u8,
+            Self::FpsRangeScale => (FPS_RANGE_SCALE_STEPS.len() - 1) as u8,
         }
     }
 
@@ -891,7 +930,12 @@ impl LauncherTrackbarId {
     pub(crate) const fn plaque_reserve(self) -> i32 {
         match self {
             Self::Detail | Self::Difficulty | Self::Scroll | Self::GameSpeed => 0,
-            Self::Score | Self::Sound | Self::Voice | Self::HouseColorStrength => 50,
+            Self::Score
+            | Self::Sound
+            | Self::Voice
+            | Self::HouseColorStrength
+            | Self::FpsRofScale
+            | Self::FpsRangeScale => 50,
         }
     }
 
@@ -1076,6 +1120,10 @@ pub(crate) enum LauncherOptionsEvent {
     CompactSuperTimersChanged(bool),
     /// VERA's team-colour strength, as the level the profile stores.
     HouseColorStrengthChanged(u8),
+    /// VERA's 1P/3P FPS fire-rate multiplier in percent (`100` = `1.0x`).
+    FpsRofScaleChanged(u16),
+    /// VERA's 1P/3P FPS weapon-range multiplier in percent (`100` = `1.0x`).
+    FpsRangeScaleChanged(u16),
     ScorePreview(f32),
     SoundPreview(f32),
     VoicePreview(f32),
@@ -1172,6 +1220,8 @@ pub(crate) struct LauncherOptionsValues {
     /// [`crate::rules::house_colors::STRENGTH_MIN`] less than the level the
     /// profile stores. Position 0 is gamemd's own bands.
     pub(crate) house_color_position: u8,
+    pub(crate) fps_rof_position: u8,
+    pub(crate) fps_range_position: u8,
     pub(crate) score_position: u8,
     pub(crate) sound_position: u8,
     pub(crate) voice_position: u8,
@@ -1217,6 +1267,8 @@ impl Default for LauncherOptionsValues {
             color_vision: ColorVisionMode::Off,
             render_style_3d: RenderStyle3D::Ra2VplExact,
             house_color_position: 0,
+            fps_rof_position: FPS_ROF_DEFAULT_POSITION,
+            fps_range_position: FPS_RANGE_DEFAULT_POSITION,
             score_position: 4,
             sound_position: 7,
             voice_position: 7,
@@ -1373,6 +1425,12 @@ impl OptionsDialogState {
         values.house_color_position = values
             .house_color_position
             .min(LauncherTrackbarId::HouseColorStrength.maximum());
+        values.fps_rof_position = values
+            .fps_rof_position
+            .min(LauncherTrackbarId::FpsRofScale.maximum());
+        values.fps_range_position = values
+            .fps_range_position
+            .min(LauncherTrackbarId::FpsRangeScale.maximum());
         // The 0x497 init sets each trackbar's range and position; every change
         // sends WM_HSCROLL (0x0061E609..0x0061E6AF), whose handler
         // (0x0055FF68) names the position (tables 0x0082A248 / 0x0082A254 /
@@ -1516,6 +1574,8 @@ impl OptionsDialogState {
             LauncherTrackbarId::Sound => self.values.sound_position,
             LauncherTrackbarId::Voice => self.values.voice_position,
             LauncherTrackbarId::HouseColorStrength => self.values.house_color_position,
+            LauncherTrackbarId::FpsRofScale => self.values.fps_rof_position,
+            LauncherTrackbarId::FpsRangeScale => self.values.fps_range_position,
         }
     }
 
@@ -1532,6 +1592,14 @@ impl OptionsDialogState {
     pub(crate) fn trackbar_plaque_text(&self, id: LauncherTrackbarId) -> String {
         match id {
             LauncherTrackbarId::HouseColorStrength => self.house_color_strength().to_string(),
+            LauncherTrackbarId::FpsRofScale => {
+                let pct = fps_rof_percent_for_position(self.values.fps_rof_position);
+                format!("{:.1}x", f32::from(pct) / 100.0)
+            }
+            LauncherTrackbarId::FpsRangeScale => {
+                let pct = fps_range_percent_for_position(self.values.fps_range_position);
+                format!("{:.1}x", f32::from(pct) / 100.0)
+            }
             _ => self.trackbar_position(id).to_string(),
         }
     }
@@ -1552,6 +1620,8 @@ impl OptionsDialogState {
             LauncherTrackbarId::Sound => &mut self.values.sound_position,
             LauncherTrackbarId::Voice => &mut self.values.voice_position,
             LauncherTrackbarId::HouseColorStrength => &mut self.values.house_color_position,
+            LauncherTrackbarId::FpsRofScale => &mut self.values.fps_rof_position,
+            LauncherTrackbarId::FpsRangeScale => &mut self.values.fps_range_position,
         };
         if *slot == position {
             return;
@@ -1600,6 +1670,22 @@ impl OptionsDialogState {
                     .push(LauncherOptionsEvent::HouseColorStrengthChanged(
                         position + crate::rules::house_colors::STRENGTH_MIN,
                     ))
+            }
+            LauncherTrackbarId::FpsRofScale => {
+                self.pending_events
+                    .push(LauncherOptionsEvent::Cue(LauncherCue::GenericClick));
+                self.pending_events
+                    .push(LauncherOptionsEvent::FpsRofScaleChanged(
+                        fps_rof_percent_for_position(position),
+                    ));
+            }
+            LauncherTrackbarId::FpsRangeScale => {
+                self.pending_events
+                    .push(LauncherOptionsEvent::Cue(LauncherCue::GenericClick));
+                self.pending_events
+                    .push(LauncherOptionsEvent::FpsRangeScaleChanged(
+                        fps_range_percent_for_position(position),
+                    ));
             }
         }
     }
@@ -2043,6 +2129,8 @@ impl Category {
             ],
             Self::Controls => &[
                 Setting::Slider(Slider::Scroll),
+                Setting::Slider(Slider::FpsRofScale),
+                Setting::Slider(Slider::FpsRangeScale),
                 Setting::Checkbox(Check::RightClickOrders),
                 Setting::Checkbox(Check::MinimapBeacons),
                 Setting::Checkbox(Check::MouseWheelZoom),
@@ -2725,6 +2813,8 @@ mod tests {
                 Slider::Sound,
                 Slider::Voice,
                 Slider::HouseColorStrength,
+                Slider::FpsRofScale,
+                Slider::FpsRangeScale,
             ]
             .map(Setting::Slider),
         )

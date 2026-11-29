@@ -8,10 +8,11 @@
 use super::audio::{AudioVolume, AudioVolumeOperations, apply_volume};
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::ui::main_menu_dialogs::options::{
-    ColorVisionMode, DisplayTarget, HealthBarMode, LauncherCue, LauncherOptionsEvent,
-    LauncherOptionsLabels, LauncherOptionsPacked, LauncherOptionsValues, LauncherParentResult,
-    OptionsDialogState, RenderStyle3D, SidebarColumns, SidebarSize, Zoom, admitted_initial_position,
-    admitted_volume_position,
+    ColorVisionMode, DisplayTarget, FPS_RANGE_SCALE_STEPS, FPS_ROF_SCALE_STEPS, HealthBarMode,
+    LauncherCue, LauncherOptionsEvent, LauncherOptionsLabels, LauncherOptionsPacked,
+    LauncherOptionsValues, LauncherParentResult, OptionsDialogState, RenderStyle3D,
+    SidebarColumns, SidebarSize, Zoom, admitted_initial_position, admitted_volume_position,
+    fps_scale_position_for_percent,
 };
 
 /// Project the retained signed profile into the fresh native-shaped controls.
@@ -68,6 +69,14 @@ pub(crate) fn launcher_values_from_profile(
         house_color_position: profile
             .house_color_strength
             .saturating_sub(crate::rules::house_colors::STRENGTH_RETAIL),
+        fps_rof_position: fps_scale_position_for_percent(
+            &FPS_ROF_SCALE_STEPS,
+            profile.fps_rof_percent,
+        ),
+        fps_range_position: fps_scale_position_for_percent(
+            &FPS_RANGE_SCALE_STEPS,
+            profile.fps_range_percent,
+        ),
         score_position: admitted_volume_position(profile.score_volume),
         sound_position: admitted_volume_position(profile.sound_volume),
         voice_position: admitted_volume_position(profile.voice_volume),
@@ -170,6 +179,10 @@ pub(crate) trait LauncherPreviewOperations: AudioVolumeOperations {
     fn store_compact_super_timers(&mut self, enabled: bool);
     /// VERA's team-colour strength, as the level the profile stores.
     fn store_house_color_strength(&mut self, strength: u8);
+    /// `[VERA] FpsRofPercent=`: 1P/3P FPS fire-rate multiplier (`100` = `1.0x`), live in match.
+    fn store_fps_rof_percent(&mut self, percent: u16);
+    /// `[VERA] FpsRangePercent=`: 1P/3P FPS weapon-range multiplier (`100` = `1.0x`), live in match.
+    fn store_fps_range_percent(&mut self, percent: u16);
 }
 
 /// Dispatch one already-ordered UI event without an INI write. The three audio
@@ -266,6 +279,12 @@ pub(crate) fn dispatch_launcher_preview_event(
         }
         LauncherOptionsEvent::HouseColorStrengthChanged(strength) => {
             operations.store_house_color_strength(strength);
+        }
+        LauncherOptionsEvent::FpsRofScaleChanged(percent) => {
+            operations.store_fps_rof_percent(percent);
+        }
+        LauncherOptionsEvent::FpsRangeScaleChanged(percent) => {
+            operations.store_fps_range_percent(percent);
         }
         LauncherOptionsEvent::ScorePreview(volume) => {
             apply_volume(operations, AudioVolume::Score, volume, true)

@@ -1434,6 +1434,7 @@ pub struct FpsBullet {
     pub cell_spread: f32,
     pub gravity: f32,
     pub ticks_left: u16,
+    pub max_range_sq: f32,
 }
 
 /// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
@@ -1519,6 +1520,12 @@ pub struct Simulation {
     /// Remaining simulation ticks before the FPS weapon can fire again.
     #[serde(skip)]
     pub(crate) fps_fire_cooldown_ticks: u16,
+    /// User-configurable FPS fire-rate multiplier in percent (`100` = `1.0x` vanilla ROF; default `300` = `3.0x`).
+    #[serde(skip)]
+    pub(crate) fps_rof_percent: u16,
+    /// User-configurable FPS weapon-range multiplier in percent (`100` = `1.0x` vanilla Range; default `300` = `3.0x`).
+    #[serde(skip)]
+    pub(crate) fps_range_percent: u16,
     /// Infantry entity queued to enter firing pose (`DoType::FireUp`) on next step.
     #[serde(skip)]
     pub(crate) fps_pending_infantry_fire: Option<u64>,
@@ -4787,6 +4794,19 @@ impl Simulation {
         }
     }
 
+    pub fn set_fps_combat_scales(&mut self, rof_percent: u16, range_percent: u16) {
+        self.fps_rof_percent = rof_percent.clamp(25, 1000);
+        self.fps_range_percent = range_percent.clamp(50, 1000);
+    }
+
+    pub fn fps_rof_mult(&self) -> f32 {
+        (f32::from(self.fps_rof_percent.clamp(25, 1000)) / 100.0).max(0.25)
+    }
+
+    pub fn fps_range_mult(&self) -> f32 {
+        (f32::from(self.fps_range_percent.clamp(50, 1000)) / 100.0).max(0.5)
+    }
+
     pub fn fps_magnet_held(&self) -> Option<u64> {
         self.fps_magnet_held
     }
@@ -6342,20 +6362,14 @@ impl Simulation {
             .warhead(&warhead_name)
             .map_or(0.0_f32, |wh| wh.cell_spread_f64 as f32);
         let rof = weapon.map_or(12, |w| w.rof);
-        let (rof_div, min_cd, max_cd) = if is_gattling_unit {
-            (3, 1_i32, 26.0_f32)
-        } else if cat == EntityCategory::Unit {
-            (3, 3_i32, 26.0_f32)
-        } else {
-            (4, 1_i32, 14.0_f32)
-        };
-        let base_cooldown = ((rof.max(3)) / rof_div).clamp(min_cd, max_cd as i32) as f32;
+        let rof_mult = self.fps_rof_mult();
+        let base_cooldown = ((rof.max(1) as f32) / rof_mult).round().clamp(1.0, 240.0);
         let cooldown = match vet_rank {
             crate::sim::combat::veterancy::VeterancyRank::Elite => {
-                (base_cooldown * 0.65).round().clamp(min_cd as f32, max_cd) as u16
+                (base_cooldown * 0.65).round().clamp(1.0, 240.0) as u16
             }
             crate::sim::combat::veterancy::VeterancyRank::Veteran => {
-                (base_cooldown * 0.80).round().clamp(min_cd as f32, max_cd) as u16
+                (base_cooldown * 0.80).round().clamp(1.0, 240.0) as u16
             }
             crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cooldown as u16,
         };
@@ -6465,13 +6479,19 @@ impl Simulation {
                 || is_missile_ship
                 || cell_spread > 0.2
                 || (!is_sniper && raw_dmg >= 65));
-        let (vel, gravity, ticks_left, final_dmg, final_spread) = if is_melee {
-            // Brute / Dog / Terror Drone: strictly close-quarters melee swipe (max ~2.9 cells)
-            let melee_speed = if is_dog_bite { 2.95_f32 } else { 2.75_f32 };
+        let range_mult = self.fps_range_mult();
+        let vanilla_range_cells = weapon.map_or(5.0_f32, |w| {
+            ((w.range_leptons.max(256) as f32) / 256.0).max(1.5)
+        });
+        let effective_range_cells = (vanilla_range_cells * range_mult).clamp(2.0, 160.0);
+        let (vel, gravity, ticks_left, max_range_sq, final_dmg, final_spread) = if is_melee {
+            // Brute / Dog / Terror Drone: strictly close-quarters melee swipe (scaled modestly by range multiplier)
+            let melee_reach = (if is_dog_bite { 2.95_f32 } else { 2.75_f32 }) * range_mult.clamp(0.8, 1.8);
             (
-                [dir[0] * melee_speed, dir[1] * melee_speed, dir[2] * melee_speed],
+                [dir[0] * melee_reach, dir[1] * melee_reach, dir[2] * melee_reach],
                 0.0_f32,
                 1_u16,
+                melee_reach * melee_reach,
                 if is_dog_bite { 220 } else { raw_dmg.max(65) },
                 if is_dog_bite { 0.0 } else { cell_spread },
             )
@@ -6481,6 +6501,7 @@ impl Simulation {
                 [0.0_f32, -0.24_f32, 0.0_f32],
                 0.068_f32,
                 55_u16,
+                f32::INFINITY,
                 raw_dmg.max(180),
                 cell_spread.max(2.2),
             )
@@ -6488,54 +6509,115 @@ impl Simulation {
             // Submarines / Boomer naval attack: fast water-skimming torpedo.
             let h_len = dir[0].hypot(dir[2]).max(1e-4);
             let t_speed = 1.15_f32;
+            let ticks = (effective_range_cells / t_speed).ceil().clamp(1.0, 240.0) as u16;
             (
                 [(dir[0] / h_len) * t_speed, 0.0_f32, (dir[2] / h_len) * t_speed],
                 0.0_f32,
-                46_u16,
+                ticks,
+                effective_range_cells * effective_range_cells,
                 raw_dmg.max(95),
                 cell_spread.max(0.75),
             )
         } else if raw_type_upper == "SCHP" && use_deployed_secondary {
             // Deployed Siege Chopper (`SCHD`) fires 160mm ballistic artillery shells.
+            let ballistic_reach = effective_range_cells.max(16.0) * 1.35;
             (
                 [dir[0] * 1.95, dir[1] * 1.95 + 0.14, dir[2] * 1.95],
                 0.022_f32,
-                48_u16,
+                ((ballistic_reach / 1.95).ceil()).clamp(8.0, 240.0) as u16,
+                ballistic_reach * ballistic_reach,
                 raw_dmg.max(90),
                 cell_spread.max(1.0),
             )
         } else if is_ballistic_missile {
             // Dreadnought / Boomer / V3: high-arcing ballistic rocket using velocity vector from caller
-            (dir_xyz, 0.048_f32, 120_u16, raw_dmg.max(125), cell_spread.max(1.65))
+            let ballistic_reach = effective_range_cells.max(20.0) * 1.35;
+            (
+                dir_xyz,
+                0.048_f32,
+                120_u16,
+                ballistic_reach * ballistic_reach,
+                raw_dmg.max(125),
+                cell_spread.max(1.65),
+            )
         } else if is_missile_ship {
             let speed = 2.45_f32;
+            let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
             (
                 [dir[0] * speed, dir[1] * speed, dir[2] * speed],
                 0.0_f32,
-                26_u16,
+                ticks,
+                effective_range_cells * effective_range_cells,
                 raw_dmg,
                 cell_spread.max(0.75),
             )
         } else if is_electric {
-            // Tesla Trooper / Tesla Tank: snappy mid-range jagged lightning arc
-            ([dir[0] * 18.0, dir[1] * 18.0, dir[2] * 18.0], 0.0_f32, 1_u16, raw_dmg.max(60), cell_spread)
+            // Tesla Trooper / Tesla Tank: snappy jagged lightning arc
+            (
+                [dir[0] * effective_range_cells, dir[1] * effective_range_cells, dir[2] * effective_range_cells],
+                0.0_f32,
+                1_u16,
+                effective_range_cells * effective_range_cells,
+                raw_dmg.max(60),
+                cell_spread,
+            )
         } else if is_mirage {
             // Mirage Tank thermal heat-ray: instant hitscan beam, high anti-tank/infantry burn
-            ([dir[0] * 36.0, dir[1] * 36.0, dir[2] * 36.0], 0.0_f32, 1_u16, raw_dmg.max(100), cell_spread)
+            (
+                [dir[0] * effective_range_cells, dir[1] * effective_range_cells, dir[2] * effective_range_cells],
+                0.0_f32,
+                1_u16,
+                effective_range_cells * effective_range_cells,
+                raw_dmg.max(100),
+                cell_spread,
+            )
         } else if is_sniper {
             // Sniper / Virus: ultra-fast pinpoint rifle shot with zero drop
-            ([dir[0] * 9.5, dir[1] * 9.5, dir[2] * 9.5], 0.0_f32, 12_u16, raw_dmg.max(125), 0.0)
+            let speed = 9.5_f32;
+            let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
+            (
+                [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                0.0_f32,
+                ticks,
+                effective_range_cells * effective_range_cells,
+                raw_dmg.max(125),
+                0.0,
+            )
         } else if effective_beam {
-            ([dir[0] * 48.0, dir[1] * 48.0, dir[2] * 48.0], 0.0_f32, 1_u16, raw_dmg, cell_spread)
+            (
+                [dir[0] * effective_range_cells, dir[1] * effective_range_cells, dir[2] * effective_range_cells],
+                0.0_f32,
+                1_u16,
+                effective_range_cells * effective_range_cells,
+                raw_dmg,
+                cell_spread,
+            )
         } else if cat != EntityCategory::Infantry && is_explosive {
-            ([dir[0] * 3.0, dir[1] * 3.0, dir[2] * 3.0], 0.0_f32, 22_u16, raw_dmg, cell_spread)
+            let speed = 3.0_f32;
+            let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
+            (
+                [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                0.0_f32,
+                ticks,
+                effective_range_cells * effective_range_cells,
+                raw_dmg,
+                cell_spread,
+            )
         } else {
             let spd = if is_gattling_unit {
                 4.6_f32 + (gat_stage as f32) * 0.75
             } else {
                 4.4_f32
             };
-            ([dir[0] * spd, dir[1] * spd, dir[2] * spd], 0.0_f32, 14_u16, raw_dmg, cell_spread)
+            let ticks = (effective_range_cells / spd).ceil().clamp(1.0, 240.0) as u16;
+            (
+                [dir[0] * spd, dir[1] * spd, dir[2] * spd],
+                0.0_f32,
+                ticks,
+                effective_range_cells * effective_range_cells,
+                raw_dmg,
+                cell_spread,
+            )
         };
         let logical_shooter_owner = if self.fps_controlled_entity == Some(shooter_id) {
             self.session.current_house().unwrap_or(shooter_owner)
@@ -6564,6 +6646,7 @@ impl Simulation {
             cell_spread: final_spread,
             gravity,
             ticks_left,
+            max_range_sq,
         });
         Some(report_sound)
     }
@@ -6831,7 +6914,17 @@ impl Simulation {
             }
             return;
         }
-        let max_range_lep = 15_f32 * 256.0;
+        let magnet_range_cells = self
+            .substrate
+            .entities
+            .get(caster_id)
+            .and_then(|e| rules.object(self.interner.resolve(e.type_ref())))
+            .and_then(|o| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+            .and_then(|wn| rules.weapon(wn))
+            .map_or(10.0_f32, |w| {
+                ((w.range_leptons.max(256) as f32) / 256.0).max(2.0)
+            });
+        let max_range_lep = magnet_range_cells * self.fps_range_mult() * 256.0;
         let dx_c = (t_xy[0] - caster_xy[0]) as f32;
         let dy_c = (t_xy[1] - caster_xy[1]) as f32;
         if dx_c * dx_c + dy_c * dy_c > max_range_lep * max_range_lep {
@@ -7462,8 +7555,38 @@ impl Simulation {
 
         for mut b in bullets {
             let p0 = b.pos;
-            let delta = b.vel;
-            let p1 = [p0[0] + delta[0], p0[1] + delta[1], p0[2] + delta[2]];
+            let mut delta = b.vel;
+            let mut p1 = [p0[0] + delta[0], p0[1] + delta[1], p0[2] + delta[2]];
+            let mut reached_max_range = false;
+            if b.max_range_sq.is_finite() {
+                let q = [
+                    p0[0] - b.start_pos[0],
+                    p0[1] - b.start_pos[1],
+                    p0[2] - b.start_pos[2],
+                ];
+                let q_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
+                if q_sq >= b.max_range_sq {
+                    continue;
+                }
+                let p1_q = [
+                    p1[0] - b.start_pos[0],
+                    p1[1] - b.start_pos[1],
+                    p1[2] - b.start_pos[2],
+                ];
+                let p1_sq = p1_q[0] * p1_q[0] + p1_q[1] * p1_q[1] + p1_q[2] * p1_q[2];
+                if p1_sq >= b.max_range_sq {
+                    let a = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+                    if a > 1e-8 {
+                        let half_b = q[0] * delta[0] + q[1] * delta[1] + q[2] * delta[2];
+                        let c = q_sq - b.max_range_sq;
+                        let disc = (half_b * half_b - a * c).max(0.0);
+                        let t_edge = ((-half_b + disc.sqrt()) / a).clamp(0.0, 1.0);
+                        delta = [delta[0] * t_edge, delta[1] * t_edge, delta[2] * t_edge];
+                        p1 = [p0[0] + delta[0], p0[1] + delta[1], p0[2] + delta[2]];
+                    }
+                    reached_max_range = true;
+                }
+            }
 
             // 1. Earliest terrain or wall-overlay intersection along p0 -> p1 using exact world elevation scale.
             let mut best_t = 1.0001_f32;
@@ -8200,7 +8323,7 @@ impl Simulation {
                 b.pos = next_pos;
                 b.vel[1] -= b.gravity;
                 b.ticks_left = b.ticks_left.saturating_sub(1);
-                if b.ticks_left > 0 {
+                if !reached_max_range && b.ticks_left > 0 {
                     surviving.push(b);
                 } else if b.is_beam {
                     let bf = self.session.binary_frame() as i32;
@@ -8344,6 +8467,8 @@ impl Simulation {
             fps_damage_taken_events: Vec::new(),
             fps_damage_taken_seq: 0,
             fps_fire_cooldown_ticks: 0,
+            fps_rof_percent: 300,
+            fps_range_percent: 300,
             fps_pending_infantry_fire: None,
             fps_air_landed: false,
             fps_magnet_beam: None,

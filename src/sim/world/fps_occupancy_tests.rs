@@ -836,6 +836,60 @@ fn fps_gattling_tank_ramps_up_charge_and_stage_through_rate_down_ai_ticks() {
     assert_eq!(cooled.stage(), 0);
 }
 
+#[test]
+fn fps_rof_and_range_multipliers_scale_from_vanilla_weapon_stats() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nCost=900\nSpeed=6\nPrimary=Cannon105\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[BuildingTypes]\n0=TOWER\n[TOWER]\nStrength=400\nCost=500\n[Cannon105]\nDamage=100\nROF=60\nRange=5\nWarhead=AP\nProjectile=CannonProj\n[AP]\nVerses=100%,100%,100%,100%,100%\n[CannonProj]\nImage=120MM\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let russians = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 0, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 1, None, false, 0, 20,
+    ));
+
+    let shooter = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 10, 0, &rules, &registry)
+        .expect("spawn shooter");
+    // Target stands 12.0 cells East of shooter (vanilla Range=5 -> hit at >=2.5x, miss at 1.0x).
+    let tower = sim
+        .spawn_object_with_overlay_registry("TOWER", "Russians", 22, 10, 0, &rules, &registry)
+        .expect("spawn tower");
+
+    // 1.0x ROF (100%) and 1.0x Range (100%) -> ROF=60 gives cooldown=60, Range=5 cells cannot reach 12 cells.
+    sim.set_fps_combat_scales(100, 100);
+    assert!(sim
+        .spawn_fps_bullet(shooter, [10.5, 0.7, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.2], false)
+        .is_some());
+    assert_eq!(sim.fps_fire_cooldown_ticks, 60);
+    for _ in 0..10 {
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    assert_eq!(
+        sim.substrate.entities.get(tower).unwrap().health.current(),
+        400,
+        "1.0x vanilla range (5 cells) must expire before reaching 12-cell target"
+    );
+
+    // 3.0x ROF (300%) and 4.0x Range (400%) -> cooldown=20, effective range=20 cells hits 12-cell target.
+    sim.set_fps_combat_scales(300, 400);
+    sim.fps_fire_cooldown_ticks = 0;
+    assert!(sim
+        .spawn_fps_bullet(shooter, [10.5, 0.7, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.2], false)
+        .is_some());
+    assert_eq!(sim.fps_fire_cooldown_ticks, 20);
+    for _ in 0..10 {
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+    }
+    assert!(
+        sim.substrate.entities.get(tower).unwrap().health.current() < 400,
+        "4.0x range (20 cells) must hit target 12 cells away"
+    );
+}
+
+
 
 
 

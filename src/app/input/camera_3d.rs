@@ -544,11 +544,14 @@ pub(crate) fn is_fps_input_captured(state: &AppState) -> bool {
 
 fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
     let viewer_name = crate::app::input::commands::preferred_local_owner_name(state);
+    let rof_percent = state.persistence.options_profile.fps_rof_percent;
+    let range_percent = state.persistence.options_profile.fps_range_percent;
     if let Some(rt) = state
         .match_state
         .sim_runtime
         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
     {
+        rt.simulation.set_fps_combat_scales(rof_percent, range_percent);
         rt.simulation.set_fps_viewer_name(viewer_name.as_deref());
         rt.simulation.set_fps_controlled_entity(unit_id);
     }

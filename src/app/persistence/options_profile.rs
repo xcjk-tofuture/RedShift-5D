@@ -287,6 +287,10 @@ pub(crate) struct RetailOptionsProfile {
     pub(crate) color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode,
     /// `[VERA] RenderStyle3D=`: 3D tactical & FPS rendering style preset.
     pub(crate) render_style_3d: crate::ui::main_menu_dialogs::options::RenderStyle3D,
+    /// `[VERA] FpsRofPercent=`: 1P/3P FPS fire-rate multiplier in percent (`100` = `1.0x`, default `300`).
+    pub(crate) fps_rof_percent: u16,
+    /// `[VERA] FpsRangePercent=`: 1P/3P FPS weapon-range multiplier in percent (`100` = `1.0x`, default `300`).
+    pub(crate) fps_range_percent: u16,
     /// `[VERA] TranslateChat=` and `TranslateMatches=`: the language other
     /// players' online chat is translated into (off by default) and whether
     /// a match's chat is too (on by default). Only the online lobby's Options
@@ -418,6 +422,8 @@ impl Default for RetailOptionsProfile {
             ares: crate::util::ares_launch::AresSetting::Auto,
             color_vision: crate::ui::main_menu_dialogs::options::ColorVisionMode::Off,
             render_style_3d: crate::ui::main_menu_dialogs::options::RenderStyle3D::Ra2VplExact,
+            fps_rof_percent: 300,
+            fps_range_percent: 300,
             chat_translation: Default::default(),
             language: None,
             skipped_update: String::new(),
@@ -443,7 +449,7 @@ pub(crate) struct FormattedProfileSections {
     pub(crate) audio: [(&'static str, String); 7],
     pub(crate) network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
-    pub(crate) vera: [(&'static str, String); 38],
+    pub(crate) vera: [(&'static str, String); 40],
 }
 
 impl RetailOptionsLoad {
@@ -712,6 +718,21 @@ impl RetailOptionsProfile {
                 crate::ui::main_menu_dialogs::options::RenderStyle3D::from_ini_value(
                     vera.read_int("RenderStyle3D", self.render_style_3d.ini_value()),
                 );
+            let raw_rof = vera.read_int("FpsRofPercent", i32::from(self.fps_rof_percent));
+            self.fps_rof_percent = crate::ui::main_menu_dialogs::options::fps_rof_percent_for_position(
+                crate::ui::main_menu_dialogs::options::fps_scale_position_for_percent(
+                    &crate::ui::main_menu_dialogs::options::FPS_ROF_SCALE_STEPS,
+                    raw_rof.clamp(25, 1000) as u16,
+                ),
+            );
+            let raw_range = vera.read_int("FpsRangePercent", i32::from(self.fps_range_percent));
+            self.fps_range_percent =
+                crate::ui::main_menu_dialogs::options::fps_range_percent_for_position(
+                    crate::ui::main_menu_dialogs::options::fps_scale_position_for_percent(
+                        &crate::ui::main_menu_dialogs::options::FPS_RANGE_SCALE_STEPS,
+                        raw_range.clamp(50, 1000) as u16,
+                    ),
+                );
             // `off`, or a tag this build does not offer, is off.
             if let Some(value) = vera.read_name("TranslateChat", 16) {
                 self.chat_translation.language =
@@ -906,6 +927,8 @@ impl RetailOptionsProfile {
                 ),
                 ("ColorVisionMode", self.color_vision.ini_value().to_string()),
                 ("RenderStyle3D", self.render_style_3d.ini_value().to_string()),
+                ("FpsRofPercent", self.fps_rof_percent.to_string()),
+                ("FpsRangePercent", self.fps_range_percent.to_string()),
             ],
         }
     }
@@ -2178,6 +2201,24 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
                 "RenderStyle3D={value} survives the profile writer"
             );
         }
+    }
+
+    #[test]
+    fn fps_combat_scales_read_and_round_trip() {
+        let startup = RetailStartupOptions::default();
+        let defaults = load_snapshot(&startup, b"").retained_profile;
+        assert_eq!(defaults.fps_rof_percent, 300);
+        assert_eq!(defaults.fps_range_percent, 300);
+
+        let input = b"[VERA]\nFpsRofPercent=100\nFpsRangePercent=500\nUnowned=keep\n";
+        let loaded = load_snapshot(&startup, input).retained_profile;
+        assert_eq!(loaded.fps_rof_percent, 100);
+        assert_eq!(loaded.fps_range_percent, 500);
+        let written = String::from_utf8(loaded.transform_settings(input)).unwrap();
+        assert!(written.contains("Unowned=keep"), "{written}");
+        let reloaded = load_snapshot(&startup, written.as_bytes()).retained_profile;
+        assert_eq!(reloaded.fps_rof_percent, 100);
+        assert_eq!(reloaded.fps_range_percent, 500);
     }
 
     /// The three `CustomEndGame*=` switches start off and are independent:
