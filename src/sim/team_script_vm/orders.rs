@@ -35,6 +35,9 @@ impl Simulation {
         mission: MissionId,
         rules: &RuleSet,
     ) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
         let now = self.session.binary_frame();
         let readiness = LiveReadyInputProvider { rules };
         let _ = self.mission_queue_exact(id, mission, 0, now, &readiness);
@@ -43,6 +46,9 @@ impl Simulation {
     /// `vt+0x200` then `vt+0x1EC`: the queued mission commences at once when
     /// the member is ready for it.
     pub(super) fn team_member_commence(&mut self, id: u64, rules: &RuleSet) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
         if self.mission_ready_to_commence(id, rules) {
             let now = self.session.binary_frame();
             let _ = self.substrate.mission_commence_exact(id, now);
@@ -52,6 +58,9 @@ impl Simulation {
     /// `vt+0x3C8` `Assign_Target(NULL)`: `TechnoClass::Assign_Target @
     /// 0x006FCDB0`, Infantry's `0x0051B1F0`.
     pub(super) fn team_member_clear_target(&mut self, id: u64, rules: &RuleSet) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
         let _ = self.assign_target_represented(id, None, rules, None, FrameEffects::default());
     }
 
@@ -64,6 +73,9 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: FrameEffects<'_>,
     ) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
         let _ = self.assign_target_represented(
             id,
             Some(target.target_kind()),
@@ -83,6 +95,9 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: FrameEffects<'_>,
     ) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
         let requested = target.map(|target| match target {
             TeamTarget::Cell { x, y } => {
                 crate::sim::components::NavTargetRef::cell(x as u16, y as u16)

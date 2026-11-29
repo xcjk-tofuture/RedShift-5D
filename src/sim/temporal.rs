@@ -165,7 +165,7 @@ pub struct TemporalLink {
     /// `+0x44` the attacker whose link follows.
     next: Option<u64>,
     /// `+0x48` the warp left; read on the chain head only.
-    warp_remaining: i32,
+    pub(crate) warp_remaining: i32,
 }
 
 /// An object's Temporal state: its own link when it fires a Temporal weapon,
@@ -1612,7 +1612,7 @@ impl Simulation {
 }
 
 impl crate::sim::world::ObjectSubstrate {
-    fn temporal_link_mut(&mut self, attacker: u64) -> Option<&mut TemporalLink> {
+    pub(crate) fn temporal_link_mut(&mut self, attacker: u64) -> Option<&mut TemporalLink> {
         self.entities
             .get_mut(attacker)
             .and_then(|entity| entity.temporal.link.as_deref_mut())

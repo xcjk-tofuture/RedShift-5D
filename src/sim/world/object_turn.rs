@@ -276,6 +276,20 @@ impl Simulation {
         let Some(kind) = admitted else {
             return Ok(LocomotorProcess::default());
         };
+        if self.fps_controlled_entity == Some(stable_id)
+            && matches!(kind, LocomotorKind::Fly | LocomotorKind::Jumpjet)
+            && self.substrate.entities.get(stable_id).is_some_and(|e| {
+                e.health.current() > 0
+                    && !e.landing_for_deploy()
+                    && !e.unit_deploying()
+                    && !e.is_fully_deployed()
+            })
+        {
+            return Ok(LocomotorProcess::admitted());
+        }
+        if self.is_magnet_airborne(stable_id) {
+            return Ok(LocomotorProcess::admitted());
+        }
         // Ares TechnoExt::CreateWithDroppod (10044030) installs the DropPod
         // locomotor over the Foot's own: its Process (`0x004B5B70`) is the
         // one this call makes until the pod lands.
@@ -992,7 +1006,20 @@ impl Simulation {
         }
         let _building_area = was_structure
             .then(|| crate::sim::frame_profile::area(crate::sim::frame_profile::phase::BUILDINGS));
+        let saved_fps_pose = (sim.fps_controlled_entity == Some(stable_id)).then(|| {
+            sim.substrate
+                .entities
+                .get(stable_id)
+                .map(|e| (e.body_facing, e.barrel_facing))
+        }).flatten();
         let mut ai = sim.object_ai_visit_one_with_effects(stable_id, rules, object_ctx);
+        if let Some((bf, bar)) = saved_fps_pose
+            && let Some(e) = sim.substrate.entities.get_mut(stable_id)
+        {
+            e.body_facing = bf;
+            e.barrel_facing = bar;
+            e.rocking = None;
+        }
         if let Some(error) = ai.frame_error.take() {
             return Err(error);
         }

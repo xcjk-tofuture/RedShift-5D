@@ -207,6 +207,9 @@ pub(crate) fn dispatch_mission(
     rules: &RuleSet,
     ctx: ObjectAiCtx<'_>,
 ) -> Option<DamageCommitReceipt> {
+    if sim.fps_controlled_entity == Some(id) {
+        return None;
+    }
     let now = sim.session.binary_frame();
     let entity = sim.substrate.entities.get(id)?;
     if entity.category() != EntityCategory::Aircraft || !entity.mission_handler_due(now) {

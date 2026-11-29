@@ -1724,6 +1724,15 @@ fn commit_entity(
         else {
             break 'receiver;
         };
+        if world.fps_controlled_entity == Some(target_id) {
+            let dmg_taken = caller_damage.read(world, rules);
+            if dmg_taken > 0 {
+                world.record_fps_damage_taken(
+                    (attacker_id != RAD_NO_ATTACKER).then_some(attacker_id),
+                    dmg_taken,
+                );
+            }
+        }
         // Object Tags, Kill and Destroy have already returned, followed by
         // the immediate live-owner House anger update at Techno701E68.
         let _ = house_threat_delta;

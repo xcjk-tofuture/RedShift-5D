@@ -3541,7 +3541,7 @@ impl Simulation {
     /// gamemd-derived: active YR `LogicClass__UnregisterObject @ 0x0055BAE0`
     /// gates removal on the object's membership flag, performs the first-match
     /// stable erase, then repairs that flag.
-    fn unregister_logic_object(&mut self, stable_id: u64) -> bool {
+    pub(super) fn unregister_logic_object(&mut self, stable_id: u64) -> bool {
         let Some(kind) = self.classify_object(stable_id) else {
             return false;
         };
@@ -7461,14 +7461,42 @@ impl Simulation {
         let removed = match kind {
             Some(ObjectKind::Entity) => {
                 let entity = self.substrate.entities.remove(stable_id);
-                if entity
-                    .as_ref()
-                    .is_some_and(|entity| entity.category() == EntityCategory::Structure)
-                {
-                    // Techno+3D3 (ctor6F2F4F) dies with the Building's storage. Limbo retains it;
-                    // physical disposal removes this identity without electing a
-                    // replacement or altering the House's Factory queue slots.
-                    self.production.clear_primary_factory(stable_id);
+                if let Some(ref removed_entity) = entity {
+                    if removed_entity.category() == EntityCategory::Structure {
+                        for (rx, ry) in entity_occupancy_cells(removed_entity) {
+                            self.substrate.occupancy.remove_on_layer(
+                                rx,
+                                ry,
+                                stable_id,
+                                crate::sim::movement::locomotor::MovementLayer::Ground,
+                            );
+                            self.substrate.occupancy.remove_on_layer(
+                                rx,
+                                ry,
+                                stable_id,
+                                crate::sim::movement::locomotor::MovementLayer::Bridge,
+                            );
+                        }
+                        // Techno+3D3 (ctor6F2F4F) dies with the Building's storage. Limbo retains it;
+                        // physical disposal removes this identity without electing a
+                        // replacement or altering the House's Factory queue slots.
+                        self.production.clear_primary_factory(stable_id);
+                    } else {
+                        let rx = removed_entity.position.rx();
+                        let ry = removed_entity.position.ry();
+                        self.substrate.occupancy.remove_on_layer(
+                            rx,
+                            ry,
+                            stable_id,
+                            crate::sim::movement::locomotor::MovementLayer::Ground,
+                        );
+                        self.substrate.occupancy.remove_on_layer(
+                            rx,
+                            ry,
+                            stable_id,
+                            crate::sim::movement::locomotor::MovementLayer::Bridge,
+                        );
+                    }
                 }
                 entity.is_some()
             }

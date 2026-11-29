@@ -142,7 +142,14 @@ impl Simulation {
             );
             ProjectileCoord::new(location.x, location.y, location.z)
         });
-        let owner_current_target = owner.and_then(|entity| entity.attack_target.target());
+        let fps_magnet_override = self
+            .fps_magnet_beam
+            .filter(|(cid, _, _)| Some(*cid) == wave.owner_id());
+        let owner_current_target = if fps_magnet_override.is_some() {
+            wave.target_ref()
+        } else {
+            owner.and_then(|entity| entity.attack_target.target())
+        };
         let owner_fire_coordinate = owner.and_then(|entity| {
             let object = self.interner.object_type(entity.type_ref(), rules)?;
             // GetFLH(0, null) still mirrors by the owner's current burst
@@ -171,6 +178,16 @@ impl Simulation {
                     self.resolved_terrain.as_ref(),
                 )
                 .map(|coords| ProjectileCoord::new(coords.x, coords.y, coords.z))
+            }
+            Some(TargetKind::Cell(_, _)) if fps_magnet_override.is_some() => {
+                let (_, _, aim_world) = fps_magnet_override.expect("checked Some");
+                Some(ProjectileCoord {
+                    x: (aim_world[0] * 256.0).round() as i32,
+                    y: (aim_world[2] * 256.0).round() as i32,
+                    z: ((aim_world[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+                        * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                        .round() as i32,
+                })
             }
             Some(TargetKind::Cell(rx, ry)) => Some(self.wave_cell_target_position(rx, ry)),
             None => None,

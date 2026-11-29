@@ -307,6 +307,9 @@ impl Simulation {
         rules: &RuleSet,
         ctx: ObjectAiCtx<'_>,
     ) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
         let Some(ArrivalStep::Scan {
             drop_tarcom,
             fallback,

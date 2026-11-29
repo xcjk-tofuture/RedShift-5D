@@ -660,7 +660,7 @@ fn unit_fire_tail(
     rules: &RuleSet,
     effects: FrameEffects<'_>,
 ) {
-    if unit_reaches_fire_update(world, id) {
+    if world.fps_controlled_entity != Some(id) && unit_reaches_fire_update(world, id) {
         world.unit_fire_update_tail(
             id,
             fire_error.map_or(
@@ -2801,7 +2801,7 @@ impl LastFireFrame {
     }
 
     /// `Fire_At @ 0x006FF743`: a shot at `frame`.
-    fn record(&mut self, frame: u32) {
+    pub(crate) fn record(&mut self, frame: u32) {
         self.frame = i64::from(frame);
     }
 

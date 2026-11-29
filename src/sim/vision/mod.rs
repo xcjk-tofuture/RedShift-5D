@@ -2052,6 +2052,61 @@ impl FogState {
         self.transition_whole_map_for_owner(owner, cells.into_iter().collect(), false, false);
     }
 
+    /// Reveal and temporarily illuminate a circular radius around the FPS-controlled
+    /// position for `owner` so piloting a unit (including hijacked enemy units) into
+    /// unrevealed terrain is never blocked by pitch-black shroud.
+    pub(crate) fn reveal_fps_circle(
+        &mut self,
+        owner: InternedId,
+        center_rx: u16,
+        center_ry: u16,
+        radius: u16,
+    ) {
+        let (width, height) = (self.width, self.height);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let vis = self
+            .by_owner
+            .get_or_insert_with(owner, || OwnerVisibility::new(width, height));
+        let r_i = i32::from(radius);
+        let r_sq = r_i * r_i;
+        let cx = i32::from(center_rx);
+        let cy = i32::from(center_ry);
+        let x0 = (cx - r_i).max(0) as u16;
+        let y0 = (cy - r_i).max(0) as u16;
+        let x1 = (cx + r_i).min(i32::from(width) - 1) as u16;
+        let y1 = (cy + r_i).min(i32::from(height) - 1) as u16;
+        let mut changed = false;
+        for ry in y0..=y1 {
+            let dy = i32::from(ry) - cy;
+            for rx in x0..=x1 {
+                let dx = i32::from(rx) - cx;
+                if dx * dx + dy * dy > r_sq {
+                    continue;
+                }
+                if let Some(idx) = vis.index(rx, ry) {
+                    let prev_bits = vis.cells[idx];
+                    let g_was = vis.ground_flags[idx] & (GROUND_VISIBLE | GROUND_OPEN)
+                        == (GROUND_VISIBLE | GROUND_OPEN);
+                    vis.shroud_knowledge[idx].reveal(g_was);
+                    vis.set_ground_bits(
+                        idx,
+                        vis.ground_flags[idx] | GROUND_VISIBLE | GROUND_OPEN,
+                    );
+                    vis.cells[idx] |= FLAG_REVEALED | FLAG_VISIBLE;
+                    if vis.cells[idx] != prev_bits {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            vis.tracked.complete = false;
+            self.bump_view_generation();
+        }
+    }
+
     pub(crate) fn rectangular_cells(&self) -> Vec<(u16, u16)> {
         (0..self.height)
             .flat_map(|y| (0..self.width).map(move |x| (x, y)))

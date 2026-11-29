@@ -960,11 +960,18 @@ impl Simulation {
         let Some(doing) = actor.mission_leaf.as_infantry().map(|leaf| leaf.doing()) else {
             return;
         };
-        let moving_now = super::motion_query::is_really_moving_now(
-            actor,
-            super::SpeedRules::new(rules, &self.interner, &self.houses),
-            self.session.binary_frame(),
-        );
+        let fps_walking = Some(id) == self.fps_controlled_entity
+            && self
+                .fps_direct_move
+                .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
+            && !actor.is_fully_deployed()
+            && !deploy_action(doing);
+        let moving_now = fps_walking
+            || super::motion_query::is_really_moving_now(
+                actor,
+                super::SpeedRules::new(rules, &self.interner, &self.houses),
+                self.session.binary_frame(),
+            );
         let requested = if moving_now {
             let jumpjet_type = self
                 .interner
@@ -979,7 +986,9 @@ impl Simulation {
                 if firing {
                     return;
                 }
-                if actor.foot_speed.above_eight_tenths() {
+                if (Some(id) == self.fps_controlled_entity && !self.fps_air_landed)
+                    || actor.foot_speed.above_eight_tenths()
+                {
                     DO_FLY
                 } else {
                     DO_HOVER
@@ -1110,8 +1119,14 @@ impl Simulation {
         //until its destination producer/lifecycle supplies the common query.
         //Evidence: jumpjet_infantry_actions --default-motion (54 original
         //Teleport/Infantry sequencer controls) and existing Walk/Jumpjet rows.
-        let is_moving = super::motion_query::is_moving(actor) == Some(true);
-        let moving = is_moving && actor.foot_speed.above_tenth();
+        let fps_walking = Some(id) == self.fps_controlled_entity
+            && self
+                .fps_direct_move
+                .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
+            && !actor.is_fully_deployed()
+            && !deploy_action(action);
+        let is_moving = fps_walking || super::motion_query::is_moving(actor) == Some(true);
+        let moving = fps_walking || (is_moving && actor.foot_speed.above_tenth());
         // Infantry520D7E..520E00 repeats a stationary designation action
         // while TarCom and the Airstrike link remain. This uses Is_Moving,
         // without the default walk arm's speed threshold.
@@ -1129,10 +1144,27 @@ impl Simulation {
             }
             return;
         }
+        let is_jumpjet = uses_jumpjet_locomotor(actor)
+            && self
+                .interner
+                .object_type_in_category(
+                    actor.type_ref(),
+                    crate::rules::object_type::ObjectCategory::Infantry,
+                    rules,
+                )
+                .is_some_and(|object| object.jumpjet);
         let requested = if moving {
-            if is_prone(actor) { DO_CRAWL } else { DO_WALK }
+            if is_jumpjet && (Some(id) != self.fps_controlled_entity || !self.fps_air_landed) {
+                DO_FLY
+            } else if is_prone(actor) {
+                DO_CRAWL
+            } else {
+                DO_WALK
+            }
         } else if deploy_action(action) {
             DO_DEPLOYED
+        } else if is_jumpjet && Some(id) == self.fps_controlled_entity && !self.fps_air_landed {
+            DO_HOVER
         } else if is_prone(actor) {
             DO_PRONE
         } else {

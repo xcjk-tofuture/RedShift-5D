@@ -299,7 +299,7 @@ impl BodyFrameCounter {
     }
 
     /// `FootClass::AI`'s increment.
-    fn advance(&mut self) {
+    pub(crate) fn advance(&mut self) {
         self.value = self.value.wrapping_add(1);
     }
 

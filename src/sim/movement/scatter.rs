@@ -390,6 +390,9 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: FrameEffects<'_>,
     ) -> Result<bool, String> {
+        if self.fps_controlled_entity == Some(id) {
+            return Ok(false);
+        }
         let Some(entity) = self.substrate.entities.get(id) else {
             return Ok(false);
         };

@@ -85,6 +85,9 @@ pub(crate) fn dispatch_foot_mission(
     rules: &RuleSet,
     ctx: super::ObjectAiCtx<'_>,
 ) -> Result<bool, crate::rules::overlay_types::TiberiumImageError> {
+    if sim.fps_controlled_entity == Some(id) {
+        return Ok(false);
+    }
     let mut bridge_changed = false;
     let now = sim.session.binary_frame();
     if !foot_mission_handler_due(sim, id, now) {

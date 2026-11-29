@@ -697,10 +697,21 @@ impl FireQuery for WorldQuery<'_, '_> {
         let Some(weapon) = subject.weapon_at(subject.weapon_index) else {
             return false;
         };
-        if subject.target_point().is_none() {
+        let Some(target_pt) = subject.target_point() else {
             return false;
-        }
+        };
         let firer = subject.firer;
+        // Standalone 3D FPS direct-control mode multiplies effective weapon reach by 4x
+        // (minimum 24 cells) and lifts MinimumRange so players can shoot smoothly at distant reticles.
+        if subject.world.fps_controlled_entity == Some(firer.stable_id()) {
+            let src = crate::sim::movement::ground_pose::position_world_xy(&firer.position);
+            let dx = i64::from(target_pt.0) - i64::from(src[0]);
+            let dy = i64::from(target_pt.1) - i64::from(src[1]);
+            let max_lep = (i64::from(weapon.range_leptons).max(6 * 256) * 4).clamp(24 * 256, 48 * 256);
+            if dx * dx + dy * dy <= max_lep * max_lep {
+                return true;
+            }
+        }
         match subject.terrain() {
             // GetFireError6FCCEE calls InRange with its original target. A Cell
             // retains its Cell+48/+50 geometry through the existing range

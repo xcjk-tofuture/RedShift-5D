@@ -1471,6 +1471,13 @@ impl DoListHost<QueuedCommand> for WorldCommandHost<'_, '_, '_> {
                 .houses
                 .get(&house.owner)
                 .is_some_and(|state| state.event_dispatch_eligible())
+            || self.sim.fps_controlled_entity.is_some_and(|fps_id| {
+                self.sim
+                    .substrate
+                    .entities
+                    .get(fps_id)
+                    .is_some_and(|ent| ent.owner() == house.owner)
+            })
     }
 
     fn late_entry(&mut self, _house: CommandDispatchHouse, _entry: &QueuedCommand) {}

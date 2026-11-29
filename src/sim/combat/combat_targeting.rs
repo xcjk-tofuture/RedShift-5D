@@ -276,6 +276,9 @@ pub(crate) fn should_retaliate(
     victim_id: u64,
     source_id: u64,
 ) -> bool {
+    if world.fps_controlled_entity == Some(victim_id) {
+        return false;
+    }
     use crate::rules::object_type::Ability;
     let entities = &world.substrate.entities;
     let interner = &world.interner;

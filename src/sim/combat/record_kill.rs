@@ -131,6 +131,7 @@ fn award_ares_kill_experience(
     killer_id: u64,
     victim_id: u64,
     points: i32,
+    fps_controlled: Option<(u64, InternedId)>,
 ) -> Option<u64> {
     use crate::sim::combat::veterancy::VeterancyRank;
     use crate::util::native_x87::{MaskedX87Chop53 as X87, NativeF64Bits};
@@ -230,7 +231,8 @@ fn award_ares_kill_experience(
     };
     let mut recipient = recipient?;
     // 1004F16B..1004F1A3: the recipient's House asks about the killer's.
-    if !alliances.is_allied(interner, entities.get(recipient)?.owner(), killer_house) {
+    let fps_possessed_killer = fps_controlled.is_some_and(|(fid, _)| fid == killer_id);
+    if !fps_possessed_killer && !alliances.is_allied(interner, entities.get(recipient)?.owner(), killer_house) {
         return None;
     }
     // 1004F1A5..1004F1DF: a non-missile spawn of a trainable owner.
@@ -368,6 +370,7 @@ fn record_the_kill(
     victim_cost: i32,
     callback: KillCallback,
     rules: &RuleSet,
+    fps_controlled: Option<(u64, InternedId)>,
 ) -> Option<u64> {
     let Some(victim) = entities.get(victim_id) else {
         return None;
@@ -415,17 +418,43 @@ fn record_the_kill(
         && victim_type.is_some_and(|object| object.insignificant);
     // `0x00702E64` asks the killer's house `HouseClass::IsAlly @ 0x004F9A90`,
     // which reads only the asker's own ally bits: a one-way test.
+    // Respect logical factions for FPS-possessed units and mind-controlled units
+    // so kills involving controlled allies/enemies award XP properly.
+    let resolve_logical_owner = |eid: u64, raw_owner: InternedId| -> InternedId {
+        if let Some((fps_id, fps_house)) = fps_controlled
+            && fps_id == eid
+        {
+            return fps_house;
+        }
+        if let Some(ctrl_id) = entities.get(eid).and_then(|e| e.mind_control.controller())
+            && let Some(ctrl_owner) = entities.get(ctrl_id).map(GameEntity::owner)
+        {
+            return ctrl_owner;
+        }
+        if let Some(house_ctrl) = entities.get(eid).and_then(|e| e.mind_control.house_controller()) {
+            return house_ctrl;
+        }
+        raw_owner
+    };
     let asker = killer_id
-        .and_then(|id| entities.get(id))
-        .map(|killer| killer.owner())
+        .and_then(|id| entities.get(id).map(|k| resolve_logical_owner(id, k.owner())))
         .or(killer_owner);
-    let allied = asker.is_some_and(|asker| alliances.is_allied(interner, asker, victim_owner));
+    let logical_victim_owner = resolve_logical_owner(victim_id, victim_owner);
+    let allied = asker.is_some_and(|asker| alliances.is_allied(interner, asker, logical_victim_owner));
     let points =
         super::veterancy::kill_award_points(victim_cost, victim.veterancy.rank_kind(), allied);
     let promote_now = if rules.ares() {
         killer_id.and_then(|killer_id| {
             award_ares_kill_experience(
-                entities, houses, interner, alliances, rules, killer_id, victim_id, points,
+                entities,
+                houses,
+                interner,
+                alliances,
+                rules,
+                killer_id,
+                victim_id,
+                points,
+                fps_controlled,
             )
         })
     } else {
@@ -535,6 +564,7 @@ impl crate::sim::world::Simulation {
             .object_type(victim.type_ref(), rules)
             .map_or(0, |object| rules.cost_of(object, victim_house.as_ref()));
         self.record_kill_tag_prefix(victim_id, source, context);
+        let fps_controlled = self.fps_controlled_entity.zip(self.session.current_house());
         let promote_now = record_the_kill(
             &mut self.substrate.entities,
             &mut self.houses,
@@ -545,6 +575,7 @@ impl crate::sim::world::Simulation {
             victim_cost,
             callback,
             rules,
+            fps_controlled,
         );
         // Ares1004F2C7: a gunner or an occupant cannot reach its own AI
         // promotion sample, so the hook updates its rank now, without flash.

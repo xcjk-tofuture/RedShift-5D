@@ -498,6 +498,27 @@ impl Wave {
         self.update_geometry_and_cells(context, terrain)
     }
 
+    /// Refreshes a standalone FPS Magnetic wave's live endpoints so 2D map rendering tracks the
+    /// rail and lifted target continuously while the player holds the beam.
+    pub(crate) fn refresh_fps_wave(
+        &mut self,
+        source: ProjectileCoord,
+        target: ProjectileCoord,
+    ) {
+        self.source = source;
+        self.target = target;
+        if self.wave_type <= 3 {
+            let geometry = wave_geometry(self.wave_type, self.source, self.target);
+            self.apply_geometry(geometry);
+            self.direction_octant = geometry.direction_octant;
+        }
+        self.decaying = false;
+        self.active_geometry = true;
+        self.lifetime = 8;
+        self.fade_in = NativeF64Bits::ONE;
+        self.fade_out = NativeF64Bits::POSITIVE_ZERO;
+    }
+
     /// gamemd-derived: `WaveClass::AI @ 0x00760F50` and lifecycle owner
     /// `0x00762AF0`.
     /// Ares WaveClass_Update (Ares.dll 100571A0, hook 0x760F50) keeps the
