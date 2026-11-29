@@ -310,6 +310,7 @@ pub struct World3DRenderer {
     vm_fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
     hud_solid_vbuf: Option<(wgpu::Buffer, usize)>,
     hud_add_vbuf: Option<(wgpu::Buffer, usize)>,
+    custom_assets_root: Option<std::path::PathBuf>,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
     frame_counter: u64,
 }
@@ -955,8 +956,22 @@ impl World3DRenderer {
             vm_fx_add_vbuf: None,
             hud_solid_vbuf: None,
             hud_add_vbuf: None,
+            custom_assets_root: None,
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
+        }
+    }
+
+    /// Sets an external 3D asset root (loaded from `config.toml` `[paths] assets_3d_dir`),
+    /// clearing lazy model caches if the configured path changed.
+    pub fn set_custom_assets_root(&mut self, root: Option<std::path::PathBuf>) {
+        if self.custom_assets_root != root {
+            self.custom_assets_root = root;
+            self.custom_vxls.clear();
+            self.custom_splits.clear();
+            self.custom_glbs.clear();
+            self.viewmodels.clear();
+            self.infantry_pose_sequences = None;
         }
     }
 
@@ -972,17 +987,11 @@ impl World3DRenderer {
     ) -> Option<String> {
         if self.infantry_pose_sequences.is_none() {
             let mut map = HashMap::new();
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
-            let rel = std::path::PathBuf::from("assets_3d/INFANTRY_POSES/manifest.txt");
-            let manifest_path = if rel.is_file() {
-                Some(rel)
-            } else {
-                exe_dir
-                    .map(|d| d.join("assets_3d/INFANTRY_POSES/manifest.txt"))
-                    .filter(|p| p.is_file())
-            };
+            let manifest_path = resolve_custom_3d_path(
+                self.custom_assets_root.as_deref(),
+                "assets_3d/INFANTRY_POSES/manifest.txt",
+                |p| p.is_file(),
+            );
             if let Some(path) = manifest_path
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
@@ -1132,7 +1141,13 @@ impl World3DRenderer {
     ) -> Option<f32> {
         let key = type_id.to_ascii_uppercase();
         if !self.custom_glbs.contains_key(&key) {
-            let loaded = load_custom_glb_from_disk(device, queue, batch, &key);
+            let loaded = load_custom_glb_from_disk(
+                device,
+                queue,
+                batch,
+                self.custom_assets_root.as_deref(),
+                &key,
+            );
             self.custom_glbs.insert(key.clone(), loaded);
         }
         self.custom_glbs
@@ -1153,7 +1168,7 @@ impl World3DRenderer {
     ) -> Option<(Vec<Mat4>, f32, u32)> {
         let key = type_id.to_ascii_uppercase();
         if !self.custom_vxls.contains_key(&key) {
-            let loaded = load_custom_vxl_from_disk(&key).map(|(vxl, hva)| {
+            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(vxl, hva)| {
                 let mut infos = Vec::with_capacity(vxl.limbs.len());
                 let mut max_z_vxl = 16.0_f32;
                 let mut has_native_remap = false;
@@ -1218,7 +1233,7 @@ impl World3DRenderer {
     ) -> Option<(Vec<(u8, usize, Mat4, Vec3)>, f32)> {
         let key = type_id.to_ascii_uppercase();
         if !self.custom_splits.contains_key(&key) {
-            let loaded = load_custom_split_from_disk(&key).map(|(body_vh, part_vhs)| {
+            let loaded = load_custom_split_from_disk(self.custom_assets_root.as_deref(), &key).map(|(body_vh, part_vhs)| {
                 let mut register_vxl_data = |vxl: crate::assets::vxl_file::VxlFile,
                                              hva: Option<crate::assets::hva_file::HvaFile>,
                                              part_slot: u8|
@@ -1856,7 +1871,13 @@ impl World3DRenderer {
         };
         let key = inp.type_key.to_ascii_uppercase();
         if !self.viewmodels.contains_key(&key) {
-            let loaded = load_viewmodel_glb_from_disk(device, queue, batch, &key);
+            let loaded = load_viewmodel_glb_from_disk(
+                device,
+                queue,
+                batch,
+                self.custom_assets_root.as_deref(),
+                &key,
+            );
             self.viewmodels.insert(key.clone(), loaded);
         }
         let Some(Some(vm)) = self.viewmodels.get(&key) else {
@@ -2900,32 +2921,61 @@ fn read_vxl_and_hva(vxl_path: &std::path::Path) -> Option<VxlAndHva> {
     Some((vxl, hva))
 }
 
+fn resolve_custom_3d_path(
+    custom_root: Option<&std::path::Path>,
+    rel: &str,
+    check: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    if let Some(root) = custom_root {
+        let direct = root.join(rel);
+        if check(&direct) {
+            return Some(direct);
+        }
+        if let Some(sub) = rel.strip_prefix("assets_3d/") {
+            let nested = root.join(sub);
+            if check(&nested) {
+                return Some(nested);
+            }
+        }
+        if rel.starts_with("assets_3d_parts/")
+            && root.file_name().is_some_and(|n| n == "assets_3d")
+            && let Some(parent) = root.parent()
+        {
+            let sibling = parent.join(rel);
+            if check(&sibling) {
+                return Some(sibling);
+            }
+        }
+    }
+    let cwd_rel = std::path::PathBuf::from(rel);
+    if check(&cwd_rel) {
+        return Some(cwd_rel);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    if let Some(dir) = exe_dir {
+        let exe_rel = dir.join(rel);
+        if check(&exe_rel) {
+            return Some(exe_rel);
+        }
+    }
+    None
+}
+
 fn load_custom_split_from_disk(
+    custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
 ) -> Option<(VxlAndHva, Vec<(u8, VxlFile, Option<HvaFile>)>)> {
     let mut names = vec![upper_type_id];
     if let Some(alias) = custom_vxl_asset_alias(upper_type_id) {
         names.push(alias);
     }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
-    let mut folder = None;
-    for name in names {
-        let rel = std::path::PathBuf::from(format!("assets_3d_parts/{name}"));
-        if rel.join("BODY.vxl").is_file() {
-            folder = Some(rel);
-            break;
-        }
-        if let Some(dir) = &exe_dir {
-            let exe_rel = dir.join(format!("assets_3d_parts/{name}"));
-            if exe_rel.join("BODY.vxl").is_file() {
-                folder = Some(exe_rel);
-                break;
-            }
-        }
-    }
-    let folder = folder?;
+    let folder = names.into_iter().find_map(|name| {
+        resolve_custom_3d_path(custom_root, &format!("assets_3d_parts/{name}"), |p| {
+            p.join("BODY.vxl").is_file()
+        })
+    })?;
     let body = read_vxl_and_hva(&folder.join("BODY.vxl"))?;
     let mut parts = Vec::new();
     for slot in 1_u8..=4_u8 {
@@ -3274,31 +3324,19 @@ fn split_gawall_into_modular_limbs(orig: &VxlLimb) -> Vec<VxlLimb> {
     vec![post_limb, arm_limb, straight_limb]
 }
 
-fn load_custom_vxl_from_disk(upper_type_id: &str) -> Option<(VxlFile, Option<HvaFile>)> {
+fn load_custom_vxl_from_disk(
+    custom_root: Option<&std::path::Path>,
+    upper_type_id: &str,
+) -> Option<(VxlFile, Option<HvaFile>)> {
     let mut names = vec![upper_type_id];
     if let Some(alias) = custom_vxl_asset_alias(upper_type_id) {
         names.push(alias);
     }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
-    let mut vxl_path = None;
-    for name in names {
-        let vxl_rel = format!("assets_3d/{name}.vxl");
-        let rel_path = std::path::PathBuf::from(&vxl_rel);
-        if rel_path.is_file() {
-            vxl_path = Some(rel_path);
-            break;
-        }
-        if let Some(dir) = &exe_dir {
-            let exe_path = dir.join(&vxl_rel);
-            if exe_path.is_file() {
-                vxl_path = Some(exe_path);
-                break;
-            }
-        }
-    }
-    let vxl_path = vxl_path?;
+    let vxl_path = names.into_iter().find_map(|name| {
+        resolve_custom_3d_path(custom_root, &format!("assets_3d/{name}.vxl"), |p| {
+            p.is_file()
+        })
+    })?;
     let (mut vxl, hva) = read_vxl_and_hva(&vxl_path)?;
     // GAPILL.vxl / GAWALL.vxl encode a positive Z offset on bounds even though voxels start at z = 0,
     // which floats the model above terrain. Shift their Z bounds down so they sit flush at z = 0.
@@ -3427,16 +3465,14 @@ fn load_custom_glb_from_disk(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     batch: &BatchRenderer,
+    custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
 ) -> Option<GpuTexturedMesh> {
-    let glb_rel = format!("assets_3d/{upper_type_id}.glb");
-    let mut candidates = vec![std::path::PathBuf::from(&glb_rel)];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(&glb_rel));
-    }
-    let glb_path = candidates.into_iter().find(|p| p.is_file())?;
+    let glb_path = resolve_custom_3d_path(
+        custom_root,
+        &format!("assets_3d/{upper_type_id}.glb"),
+        |p| p.is_file(),
+    )?;
     let bytes = std::fs::read(&glb_path).ok()?;
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return None;
@@ -3772,16 +3808,14 @@ fn load_viewmodel_glb_from_disk(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     batch: &BatchRenderer,
+    custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
 ) -> Option<GlbHierarchyMesh> {
-    let glb_rel = format!("assets_3d/viewmodels/{upper_type_id}.glb");
-    let mut candidates = vec![std::path::PathBuf::from(&glb_rel)];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(&glb_rel));
-    }
-    let glb_path = candidates.into_iter().find(|p| p.is_file())?;
+    let glb_path = resolve_custom_3d_path(
+        custom_root,
+        &format!("assets_3d/viewmodels/{upper_type_id}.glb"),
+        |p| p.is_file(),
+    )?;
     let bytes = std::fs::read(&glb_path).ok()?;
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return None;

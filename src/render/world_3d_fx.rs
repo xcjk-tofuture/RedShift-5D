@@ -1368,10 +1368,21 @@ mod tests {
 
     #[test]
     fn custom_assets_3d_vxl_and_hva_all_parse() {
-        let dir = std::path::Path::new("target/fast/assets_3d");
-        if !dir.is_dir() {
-            return;
+        let mut candidates = Vec::new();
+        if let Ok(cfg) = crate::util::config::GameConfig::load()
+            && let Some(root) = cfg.paths.assets_3d_dir
+        {
+            candidates.push(root.join("assets_3d"));
+            candidates.push(root);
         }
+        candidates.push(std::path::PathBuf::from("assets_3d"));
+        candidates.push(std::path::PathBuf::from("target/fast/assets_3d"));
+        let Some(dir) = candidates
+            .into_iter()
+            .find(|d| d.is_dir() && d.join("AMCV.vxl").is_file())
+        else {
+            return;
+        };
         let mut vxl_count = 0usize;
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();

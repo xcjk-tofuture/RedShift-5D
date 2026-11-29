@@ -137,10 +137,17 @@ pub(super) fn render_3d_tactical_pass(
 
     let surface_format = state.renderer.gpu.surface_format;
     if state.renderer.world_3d_renderer.is_none() {
-        let renderer = World3DRenderer::new(
+        let mut renderer = World3DRenderer::new(
             &state.renderer.gpu.device,
             surface_format,
             &state.renderer.batch_renderer,
+        );
+        renderer.set_custom_assets_root(
+            state
+                .platform
+                .game_config
+                .as_ref()
+                .and_then(|cfg| cfg.paths.assets_3d_dir.clone()),
         );
         state.renderer.world_3d_renderer = Some(renderer);
     }
