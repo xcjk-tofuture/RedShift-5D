@@ -67,7 +67,11 @@ pub fn launch_session(
         .iter()
         .filter(|opponent| opponent.is_active())
         .count();
-    let requested_players = active_count + 1;
+    let requested_players = if state.player_observer {
+        active_count
+    } else {
+        active_count + 1
+    };
     let capacity = selected_map.player_capacity;
     if capacity < i32::try_from(requested_players).unwrap_or(i32::MAX) {
         return Err(LaunchValidationError::MapCapacityExceeded {
@@ -75,12 +79,23 @@ pub fn launch_session(
             requested_players,
         });
     }
-    // Retail keeps its "at least two players" gate.
-    if active_count == 0 && !allow_single_team {
+    // Retail keeps its "at least two players" gate; an observer needs at least two AIs to watch.
+    let minimum_ai = if state.player_observer { 2 } else { 1 };
+    if active_count < minimum_ai && !allow_single_team {
         return Err(LaunchValidationError::NoEnabledOpponent);
     }
-    // With no opponent active there is no team conflict to report.
-    if state.player_team >= 0 && active_count > 0 && !allow_single_team {
+    if state.player_observer && active_count > 1 && !allow_single_team {
+        let mut teams = state
+            .opponents
+            .iter()
+            .filter(|opponent| opponent.is_active())
+            .map(|opponent| LaunchTeam::from_shell_value(opponent.team));
+        if let Some(LaunchTeam::Team(first_team)) = teams.next()
+            && teams.all(|team| team == LaunchTeam::Team(first_team))
+        {
+            return Err(LaunchValidationError::SameExplicitTeam { team: first_team });
+        }
+    } else if !state.player_observer && state.player_team >= 0 && active_count > 0 && !allow_single_team {
         let local_team = state.player_team as u8;
         let all_active_ai_same_team = state
             .opponents
@@ -187,7 +202,7 @@ pub fn pack_launch_session_without_start_validation(
             raw_slot_index: Some(0),
             name: state.player_name_edit.text.clone(),
             slot: local,
-            role: crate::skirmish_launch::LaunchHumanRole::from_observer(false),
+            role: crate::skirmish_launch::LaunchHumanRole::from_observer(state.player_observer),
         }],
         0,
         opponents,

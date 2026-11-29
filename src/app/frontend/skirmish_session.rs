@@ -1062,8 +1062,10 @@ impl MultiplayerShellRuntime {
         if let Some((_, setup)) = last {
             let shown = SkirmishSavedSetup::capture(state, maps).player;
             let mut setup = setup.clone();
-            setup.player.country = shown.country;
-            setup.player.color = shown.color;
+            if setup.player.country != crate::ui::skirmish_shell::SkirmishCountryChoice::Observer {
+                setup.player.country = shown.country;
+                setup.player.color = shown.color;
+            }
             setup.apply(state, maps);
         }
     }
@@ -1184,7 +1186,7 @@ impl MultiplayerShellRuntime {
                 raw_slot_index: Some(0),
                 name: session.local_player().name.clone(),
                 slot: session.local_slot().clone(),
-                role: crate::skirmish_launch::LaunchHumanRole::from_observer(false),
+                role: session.local_player().role,
             }],
             0,
             Vec::new(),
@@ -1214,22 +1216,37 @@ impl MultiplayerShellRuntime {
         // values behind the raw -1/-2 markers so reopening the shell can show
         // Random without discarding the value selected for this launch.
         let handle_bytes = self.handle_bytes_for(&state.player_name_edit.text);
+        let (side, side_ex, color_index, color_ex) = if resolved.local_player().is_observer() {
+            (
+                self.local_preferences.side,
+                self.local_preferences.side_ex,
+                self.local_preferences.color_index,
+                self.local_preferences.color_ex,
+            )
+        } else {
+            (
+                menu_country_item_data(resolved.local_slot().country),
+                if state.player_country_random {
+                    RANDOM_ITEM_DATA
+                } else {
+                    CONCRETE_ITEM_DATA
+                },
+                i32::from(resolved.local_slot().color_index),
+                if state.player_color_claimed {
+                    CONCRETE_ITEM_DATA
+                } else {
+                    RANDOM_ITEM_DATA
+                },
+            )
+        };
         self.local_preferences = LocalMultiplayerPreferences {
             toggles: self.local_preferences.toggles,
             handle_bytes,
             handle_source: HandleSource::Native,
-            side: menu_country_item_data(resolved.local_slot().country),
-            side_ex: if state.player_country_random {
-                RANDOM_ITEM_DATA
-            } else {
-                CONCRETE_ITEM_DATA
-            },
-            color_index: i32::from(resolved.local_slot().color_index),
-            color_ex: if state.player_color_claimed {
-                CONCRETE_ITEM_DATA
-            } else {
-                RANDOM_ITEM_DATA
-            },
+            side,
+            side_ex,
+            color_index,
+            color_ex,
             game_mode: self.snapshot.game_mode,
         };
         Ok(resolved)

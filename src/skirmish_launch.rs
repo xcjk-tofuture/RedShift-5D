@@ -1068,7 +1068,13 @@ impl ShellRandomAssignmentState {
         rng: &mut SimRng,
         draw_country: &mut impl FnMut(RandomCountryRole, &mut SimRng) -> Result<LaunchCountry, E>,
     ) -> Result<(), E> {
-        let slot = &mut self.resolved.humans[index].slot;
+        let human = &mut self.resolved.humans[index];
+        if human.is_observer() {
+            human.slot.country = LaunchCountry::America;
+            human.slot.country_random = false;
+            return Ok(());
+        }
+        let slot = &mut human.slot;
         if slot.country_random {
             slot.country = draw_country(RandomCountryRole::Human, rng)?;
             slot.country_random = false;
@@ -1099,7 +1105,13 @@ impl ShellRandomAssignmentState {
     }
 
     fn resolve_human_color(&mut self, index: usize, rng: &mut SimRng) {
-        let slot = &mut self.resolved.humans[index].slot;
+        let human = &mut self.resolved.humans[index];
+        if human.is_observer() {
+            human.slot.color_index = crate::rules::skirmish_colors::OBSERVER_PRIORITY;
+            human.slot.color_random = false;
+            return;
+        }
+        let slot = &mut human.slot;
         if slot.color_random {
             let color = draw_collision_free_color(rng, &self.used_colors, self.colors);
             slot.color_index = color;

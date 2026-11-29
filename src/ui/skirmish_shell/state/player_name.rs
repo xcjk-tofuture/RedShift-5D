@@ -325,6 +325,7 @@ impl CountryMenuCatalog {
     ) -> Option<&str> {
         match choice {
             super::SkirmishCountryChoice::Random => Some("STT:PlayerSideRandom"),
+            super::SkirmishCountryChoice::Observer => Some("STT:ObserverToggle"),
             super::SkirmishCountryChoice::Country(country) => self
                 .entries
                 .iter()
@@ -346,6 +347,7 @@ pub struct SkirmishShellState {
     pub player_name_edit: PlayerNameEditState,
     pub player_country: LaunchCountry,
     pub player_country_random: bool,
+    pub player_observer: bool,
     pub player_color_index: usize,
     pub player_color_claimed: bool,
     pub player_start_position: LaunchStartPosition,
@@ -454,6 +456,7 @@ impl Default for SkirmishShellState {
             player_name_edit: PlayerNameEditState::default(),
             player_country: LaunchCountry::default(),
             player_country_random: false,
+            player_observer: false,
             player_color_index: 0,
             player_color_claimed: true,
             // Native population selects Random when the local row owns no
@@ -579,7 +582,7 @@ pub fn drain_pending_ui_sounds(state: &mut SkirmishShellState) -> Vec<SkirmishSh
 }
 
 pub(super) fn inactive_ai_team_default(state: &SkirmishShellState) -> i32 {
-    if state.selected_mode_allies_allowed {
+    if state.selected_mode_allies_allowed && !state.player_observer {
         3
     } else {
         -2
@@ -599,11 +602,19 @@ pub fn player_row_visible(state: &SkirmishShellState, maps: &[MapMenuEntry], row
 }
 
 /// The player rows the selected map admits: the retail eight with no map.
+/// When the local row is `Observer`, it takes no map start, so all `capacity`
+/// map slots remain available for AI rows (`capacity + 1` UI rows total).
 pub fn selected_player_rows(state: &SkirmishShellState, maps: &[MapMenuEntry]) -> usize {
-    maps.get(state.selected_map_idx)
+    let capacity = maps
+        .get(state.selected_map_idx)
         .map_or(SKIRMISH_PLAYER_SLOT_COUNT, |map| {
             admitted_player_rows(map.player_capacity)
-        })
+        });
+    if state.player_observer && capacity > 0 {
+        capacity.saturating_add(1).min(SKIRMISH_MAX_SLOT_COUNT)
+    } else {
+        capacity
+    }
 }
 
 /// A map's player capacity as rows: offline Skirmish seats up to
@@ -621,9 +632,14 @@ pub(super) fn last_first_opponent(rows: usize) -> usize {
 
 fn reset_rows_hidden_by_capacity(state: &mut SkirmishShellState, capacity: i32) {
     let capacity = admitted_player_rows(capacity);
-    state.first_opponent = state.first_opponent.min(last_first_opponent(capacity));
+    let rows = if state.player_observer && capacity > 0 {
+        capacity.saturating_add(1).min(SKIRMISH_MAX_SLOT_COUNT)
+    } else {
+        capacity
+    };
+    state.first_opponent = state.first_opponent.min(last_first_opponent(rows));
     state.opponent_scroll.cancel();
-    let visible_opponents = capacity.saturating_sub(1);
+    let visible_opponents = rows.saturating_sub(1);
     let team_default = inactive_ai_team_default(state);
     for opponent in state.opponents.iter_mut().skip(visible_opponents) {
         opponent.row_type = super::SkirmishAiRowType::None;
@@ -637,11 +653,22 @@ fn reset_rows_hidden_by_capacity(state: &mut SkirmishShellState, capacity: i32) 
         | super::SkirmishComboId::Start(row)
         | super::SkirmishComboId::Team(row) => row,
     });
-    if open_row.is_some_and(|row| row != 0 && row >= capacity) {
+    if open_row.is_some_and(|row| row != 0 && row >= rows) {
         state.open_combo_dropdown = None;
         state.dropdown_scroll_drag = None;
         state.dropdown_scroll_press = None;
     }
+}
+
+pub(super) fn refresh_rows_for_selected_map(
+    state: &mut SkirmishShellState,
+    maps: &[MapMenuEntry],
+) {
+    let capacity = maps
+        .get(state.selected_map_idx)
+        .map(|map| map.player_capacity)
+        .unwrap_or(SKIRMISH_PLAYER_SLOT_COUNT as i32);
+    reset_rows_hidden_by_capacity(state, capacity);
 }
 
 /// Apply the accepted map's capacity to the opponent rows. SkirmishDialog

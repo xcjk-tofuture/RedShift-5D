@@ -91,6 +91,9 @@ pub(crate) fn combo_item_label(state: &AppState, item: SkirmishComboItem) -> Str
         SkirmishComboItem::Country(SkirmishCountryChoice::Random) => {
             localized_label(state, "GUI:RandomAsSymbols", "Random")
         }
+        SkirmishComboItem::Country(SkirmishCountryChoice::Observer) => {
+            localized_label(state, "GUI:Observer", "Observer")
+        }
         SkirmishComboItem::Country(SkirmishCountryChoice::Country(country)) => {
             country_label(state, country)
         }
@@ -681,28 +684,35 @@ pub(super) fn build_shell_text_draws(
         );
     }
 
+    let side_face_label = if shell.player_observer {
+        localized_label(state, "GUI:Observer", "Observer")
+    } else {
+        country_choice_label(state, shell.player_country_random, shell.player_country)
+    };
     push_combo_face_label_draw(
         &mut shell_draws,
         state,
-        &country_choice_label(state, shell.player_country_random, shell.player_country),
+        &side_face_label,
         layout.rows.side_combos[0],
         scale,
     );
     if !shell.player_color_claimed {
         let random_color = localized_label(state, "GUI:RandomAsSymbols", "Random");
-        push_combo_face_label_draw(
+        push_combo_face_label_draw_with_color(
             &mut shell_draws,
             state,
             &random_color,
             layout.color_combos[0],
+            combo_face_text_color(!combo_enabled(shell, maps, SkirmishComboId::Color(0))),
             scale,
         );
     }
-    push_combo_face_label_draw(
+    push_combo_face_label_draw_with_color(
         &mut shell_draws,
         state,
         &combo_item_label(state, SkirmishComboItem::Start(shell.player_start_position)),
         layout.rows.start_combos[0],
+        combo_face_text_color(!combo_enabled(shell, maps, SkirmishComboId::Start(0))),
         scale,
     );
     push_combo_face_label_draw_with_color(

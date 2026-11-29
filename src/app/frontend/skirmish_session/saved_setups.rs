@@ -138,10 +138,13 @@ fn read_seat(tokens: &[&str]) -> SkirmishSetupSeat {
             .map_or(RANDOM_ITEM_DATA, |token| crt_atoi(token))
     };
     SkirmishSetupSeat {
-        country: menu_country_from_item_data(number(0)).map_or(
-            SkirmishCountryChoice::Random,
-            SkirmishCountryChoice::Country,
-        ),
+        country: match number(0) {
+            -3 => SkirmishCountryChoice::Observer,
+            other => menu_country_from_item_data(other).map_or(
+                SkirmishCountryChoice::Random,
+                SkirmishCountryChoice::Country,
+            ),
+        },
         color: usize::try_from(number(1)).ok(),
         start: u8::try_from(number(2))
             .map_or(LaunchStartPosition::Auto, LaunchStartPosition::Position),
@@ -152,6 +155,7 @@ fn read_seat(tokens: &[&str]) -> SkirmishSetupSeat {
 fn seat_value(seat: SkirmishSetupSeat) -> String {
     let country = match seat.country {
         SkirmishCountryChoice::Random => RANDOM_ITEM_DATA,
+        SkirmishCountryChoice::Observer => -3,
         SkirmishCountryChoice::Country(country) => menu_country_item_data(country),
     };
     let color = seat

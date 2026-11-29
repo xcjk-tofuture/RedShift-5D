@@ -134,6 +134,7 @@ pub enum SkirmishComboId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkirmishCountryChoice {
     Random,
+    Observer,
     Country(LaunchCountry),
 }
 

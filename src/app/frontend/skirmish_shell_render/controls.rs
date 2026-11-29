@@ -929,12 +929,11 @@ pub(super) fn push_combo_instances(
         ControlPaint::Combo {
             rect: layout.color_combos[0],
             swatch: swatch_for(
-                shell
-                    .player_color_claimed
+                (!shell.player_observer && shell.player_color_claimed)
                     .then_some(shell.player_color_index),
             ),
             open: open == Some(SkirmishComboId::Color(0)),
-            disabled: false,
+            disabled: !combo_enabled(shell, maps, SkirmishComboId::Color(0)),
         },
         layout.scale,
     );
@@ -945,7 +944,7 @@ pub(super) fn push_combo_instances(
             rect: layout.rows.start_combos[0],
             swatch: None,
             open: open == Some(SkirmishComboId::Start(0)),
-            disabled: false,
+            disabled: !combo_enabled(shell, maps, SkirmishComboId::Start(0)),
         },
         layout.scale,
     );

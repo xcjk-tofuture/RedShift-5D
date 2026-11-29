@@ -101,7 +101,15 @@ fn country_catalog_uses_registered_identity_and_shared_native_eligibility() {
     assert_eq!(country_choices(&rules), expected);
     let mut shell = SkirmishShellState::default();
     shell.refresh_country_catalog(&rules);
-    assert_eq!(combo_items(&shell, &[], SkirmishComboId::Side(0)), expected);
+    assert_eq!(combo_items(&shell, &[], SkirmishComboId::Side(1)), expected);
+    let mut expected_local = Vec::with_capacity(expected.len() + 1);
+    expected_local.push(expected[0]);
+    expected_local.push(SkirmishComboItem::Country(SkirmishCountryChoice::Observer));
+    expected_local.extend_from_slice(&expected[1..]);
+    assert_eq!(
+        combo_items(&shell, &[], SkirmishComboId::Side(0)),
+        expected_local
+    );
 }
 
 #[test]
@@ -1734,7 +1742,11 @@ fn side_combo_exposes_random_country_and_verified_dropdown_cap() {
         items.first().copied(),
         Some(SkirmishComboItem::Country(SkirmishCountryChoice::Random))
     );
-    assert_eq!(items.len(), LaunchCountry::ALL.len() + 1);
+    assert_eq!(
+        items.get(1).copied(),
+        Some(SkirmishComboItem::Country(SkirmishCountryChoice::Observer))
+    );
+    assert_eq!(items.len(), LaunchCountry::ALL.len() + 2);
 
     let dropdown = combo_dropdown_rect(&shell, &layout, &maps, SkirmishComboId::Side(0)).unwrap();
     assert_eq!(dropdown.y, layout.rows.side_combos[0].y + COMBO_FACE_H + 1);
@@ -1750,6 +1762,61 @@ fn side_combo_exposes_random_country_and_verified_dropdown_cap() {
     assert_eq!(content.w, dropdown.w - COMBO_DROPDOWN_SCROLLBAR_W);
     assert_eq!(scrollbar.x, dropdown.x + content.w);
     assert_eq!(scrollbar.h, dropdown.h);
+}
+
+#[test]
+fn observer_skirmish_requires_two_opposing_ai_and_frees_player_seat() {
+    let mut shell = controlled_country_shell();
+    let mut two_player_map = test_map_entry("duel.mmx");
+    two_player_map.player_capacity = 2;
+    let maps = [two_player_map];
+    let modes = stock_skirmish_modes();
+
+    combos::apply_combo_selection(
+        &mut shell,
+        SkirmishComboId::Side(0),
+        SkirmishComboItem::Country(SkirmishCountryChoice::Observer),
+    );
+    assert!(shell.player_observer);
+    assert!(player_row_visible(&shell, &maps, 1));
+    assert!(player_row_visible(&shell, &maps, 2));
+    assert!(!player_row_visible(&shell, &maps, 3));
+    assert!(!combo_enabled(&shell, &maps, SkirmishComboId::Color(0)));
+    assert!(!combo_enabled(&shell, &maps, SkirmishComboId::Start(0)));
+    assert!(!combo_enabled(&shell, &maps, SkirmishComboId::Team(0)));
+
+    // One AI is not enough for an observer match.
+    assert!(matches!(
+        launch_session(&shell, &maps, &modes, false),
+        Err(LaunchValidationError::NoEnabledOpponent)
+    ));
+
+    // Enabling a second AI on the same 2-player map succeeds because Observer takes no map start,
+    // and Observer defaults newly enabled AIs to unallied (None) so they fight each other.
+    combos::apply_combo_selection(
+        &mut shell,
+        SkirmishComboId::AiType(1),
+        SkirmishComboItem::AiType(SkirmishAiRowType::Normal),
+    );
+    let session = launch_session(&shell, &maps, &modes, false).expect("observer 2-AI launch");
+    assert!(session.humans[0].is_observer());
+    assert_eq!(session.opponents.len(), 2);
+
+    // Explicitly putting every active AI on the same team is still rejected.
+    combos::apply_combo_selection(
+        &mut shell,
+        SkirmishComboId::Team(1),
+        SkirmishComboItem::Team(0),
+    );
+    combos::apply_combo_selection(
+        &mut shell,
+        SkirmishComboId::Team(2),
+        SkirmishComboItem::Team(0),
+    );
+    assert!(matches!(
+        launch_session(&shell, &maps, &modes, false),
+        Err(LaunchValidationError::SameExplicitTeam { team: 0 })
+    ));
 }
 
 #[test]

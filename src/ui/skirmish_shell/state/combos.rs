@@ -295,6 +295,18 @@ pub fn combo_items(
         .into_iter()
         .map(SkirmishComboItem::AiType)
         .collect(),
+        SkirmishComboId::Side(0) => {
+            let catalog = state.country_catalog.items();
+            let mut items = Vec::with_capacity(catalog.len() + 1);
+            if let Some((first, rest)) = catalog.split_first() {
+                items.push(*first);
+                items.push(SkirmishComboItem::Country(SkirmishCountryChoice::Observer));
+                items.extend_from_slice(rest);
+            } else {
+                items.push(SkirmishComboItem::Country(SkirmishCountryChoice::Observer));
+            }
+            items
+        }
         SkirmishComboId::Side(_) => state.country_catalog.items().to_vec(),
         SkirmishComboId::Color(row) => available_color_choices(
             state.lobby_colors,
@@ -416,13 +428,13 @@ pub fn selected_combo_item(
             .opponents
             .get(idx)
             .map(|opponent| SkirmishComboItem::AiType(opponent.row_type)),
-        SkirmishComboId::Side(0) => {
-            Some(SkirmishComboItem::Country(if state.player_country_random {
-                SkirmishCountryChoice::Random
-            } else {
-                SkirmishCountryChoice::Country(state.player_country)
-            }))
-        }
+        SkirmishComboId::Side(0) => Some(SkirmishComboItem::Country(if state.player_observer {
+            SkirmishCountryChoice::Observer
+        } else if state.player_country_random {
+            SkirmishCountryChoice::Random
+        } else {
+            SkirmishCountryChoice::Country(state.player_country)
+        })),
         SkirmishComboId::Side(row) => state.opponents.get(row - 1).map(|opponent| {
             SkirmishComboItem::Country(if opponent.country_random {
                 SkirmishCountryChoice::Random
@@ -487,14 +499,15 @@ pub fn combo_enabled(
 pub(super) fn combo_open(state: &SkirmishShellState, id: SkirmishComboId) -> bool {
     match id {
         SkirmishComboId::AiType(_) => true,
-        SkirmishComboId::Side(0) | SkirmishComboId::Color(0) | SkirmishComboId::Start(0) => true,
+        SkirmishComboId::Side(0) => true,
+        SkirmishComboId::Color(0) | SkirmishComboId::Start(0) => !state.player_observer,
         // The whole Team column follows the selected mode's `AlliesAllowed`,
         // the local row included: the native refresh pass reads that byte once
         // and hands it to every one of the eight team controls. With allying
         // forbidden (stock Free For All and Cooperative) the column is dead, so
         // the player cannot put themselves or an AI on a team the mode
         // disallows.
-        SkirmishComboId::Team(0) => state.selected_mode_allies_allowed,
+        SkirmishComboId::Team(0) => !state.player_observer && state.selected_mode_allies_allowed,
         SkirmishComboId::Side(row) | SkirmishComboId::Color(row) | SkirmishComboId::Start(row) => {
             state
                 .opponents
@@ -530,7 +543,7 @@ fn start_position_taken_by_other_row(
     row: usize,
     start: LaunchStartPosition,
 ) -> bool {
-    if state.player_start_position == start && row != 0 {
+    if !state.player_observer && state.player_start_position == start && row != 0 {
         return true;
     }
     state
@@ -564,6 +577,7 @@ fn color_claimed_by_other_row(
     color: usize,
 ) -> Option<usize> {
     if row != 0
+        && !state.player_observer
         && state.player_color_claimed
         && normal_color_index(state, state.player_color_index) == color
     {
@@ -669,9 +683,26 @@ pub(super) fn apply_combo_selection(
         }
         (SkirmishComboId::Side(0), SkirmishComboItem::Country(choice)) => match choice {
             SkirmishCountryChoice::Random => {
+                state.player_observer = false;
                 state.player_country_random = true;
             }
+            SkirmishCountryChoice::Observer => {
+                state.player_observer = true;
+                state.player_country_random = false;
+                state.player_color_claimed = false;
+                state.player_start_position = LaunchStartPosition::Auto;
+                state.player_team = -2;
+                // Avoid putting every AI on Team D by default when watching AI vs AI.
+                if !state.selected_mode_must_ally {
+                    for opponent in &mut state.opponents {
+                        if opponent.team == 3 {
+                            opponent.team = -2;
+                        }
+                    }
+                }
+            }
             SkirmishCountryChoice::Country(country) => {
+                state.player_observer = false;
                 state.player_country_random = false;
                 state.player_country = country;
             }
@@ -679,7 +710,7 @@ pub(super) fn apply_combo_selection(
         (SkirmishComboId::Side(row), SkirmishComboItem::Country(choice)) => {
             if let Some(opponent) = state.opponents.get_mut(row - 1) {
                 match choice {
-                    SkirmishCountryChoice::Random => {
+                    SkirmishCountryChoice::Random | SkirmishCountryChoice::Observer => {
                         opponent.country_random = true;
                     }
                     SkirmishCountryChoice::Country(country) => {
@@ -801,6 +832,9 @@ pub(super) fn handle_combo_mouse_down(
             && let Some(item) = combo_items(state, maps, open.id).get(row).copied()
         {
             apply_combo_selection(state, open.id, item);
+            if matches!(open.id, SkirmishComboId::Side(0)) {
+                super::player_name::refresh_rows_for_selected_map(state, maps);
+            }
         }
         state.open_combo_dropdown = None;
         state.dropdown_scroll_drag = None;

@@ -425,13 +425,16 @@ fn build_skirmish_shell_instances(
     push_trackbar_instances(&mut instances, atlas, layout, shell);
     push_opponent_scrollbar_instances(&mut instances, atlas, layout, shell, maps);
 
-    if let Some(flag) = flag_name_for_country_choice(
-        &shell.country_catalog,
-        shell.player_country_random,
-        shell.player_country,
-    )
-    .and_then(|name| flag_entry(atlas, name))
-    {
+    let local_flag = if shell.player_observer {
+        flag_pcx_for_side_item_data(-3)
+    } else {
+        flag_name_for_country_choice(
+            &shell.country_catalog,
+            shell.player_country_random,
+            shell.player_country,
+        )
+    };
+    if let Some(flag) = local_flag.and_then(|name| flag_entry(atlas, name)) {
         push_flag_entry_clipped_centered(
             &mut instances,
             flag,
