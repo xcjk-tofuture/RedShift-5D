@@ -774,6 +774,35 @@ impl Simulation {
         let Some(target_obj) = self.object_type(target.type_ref(), rules) else {
             return false;
         };
+        if target.category() == EntityCategory::Infantry
+            && (target_obj.jumpjet
+                || target_obj.locomotor == crate::rules::locomotor_type::LocomotorKind::Jumpjet)
+        {
+            return false;
+        }
+        if target.category() == EntityCategory::Aircraft
+            || matches!(
+                target_obj.locomotor,
+                crate::rules::locomotor_type::LocomotorKind::Fly
+                    | crate::rules::locomotor_type::LocomotorKind::Jumpjet
+            )
+        {
+            let cells = self
+                .resolved_terrain
+                .as_ref()
+                .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
+            let height = crate::sim::movement::air_movement::queried_flight_height(
+                target,
+                cells.as_ref(),
+            );
+            let in_air = height > 16
+                || target.locomotor.as_ref().is_some_and(|l| {
+                    l.layer() == crate::sim::movement::locomotor::MovementLayer::Air
+                });
+            if in_air {
+                return false;
+            }
+        }
         can_capture(
             controller,
             CaptureVictimFacts::of(

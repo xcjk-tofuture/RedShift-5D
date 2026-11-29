@@ -777,3 +777,46 @@ fn ares_simple_deployer_converts_to_its_convert_deploy_type() {
     assert_eq!(sim.interner.resolve(entity.type_ref()), "SDEP2");
     assert_eq!(entity.mission_leaf.as_unit().unwrap().deployed(), 0);
 }
+
+/// A `DeployToLand` simple deployer (`SCHP`) refuses deploy when the ground cell
+/// underneath is sloped (`slope_type != 0`) or non-landable water/rock, while
+/// admitting flat clear terrain (`slope_type == 0`).
+#[test]
+fn deploy_to_land_requires_flat_passable_terrain_underneath() {
+    use crate::rules::terrain_rules::LandType;
+    let (mut sim, rules, id) = fixture(&json!({}));
+    assert!(sim.can_deploy_slash_unload(id, &rules));
+
+    sim.resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .cell_mut_for_test(10, 10)
+        .unwrap()
+        .slope_type = 5;
+    assert!(
+        !sim.can_deploy_slash_unload(id, &rules),
+        "sloped cell must block DeployToLand"
+    );
+
+    let cell = sim
+        .resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .cell_mut_for_test(10, 10)
+        .unwrap();
+    cell.slope_type = 0;
+    cell.land_type = LandType::Water.as_index();
+    assert!(
+        !sim.can_deploy_slash_unload(id, &rules),
+        "water cell must block DeployToLand"
+    );
+
+    let cell = sim
+        .resolved_terrain_mut_for_test()
+        .as_mut()
+        .unwrap()
+        .cell_mut_for_test(10, 10)
+        .unwrap();
+    cell.land_type = LandType::Clear.as_index();
+    assert!(sim.can_deploy_slash_unload(id, &rules));
+}

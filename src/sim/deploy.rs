@@ -340,6 +340,13 @@ impl Simulation {
                     return false;
                 }
                 if object.passengers <= 0 {
+                    if object.is_simple_deployer
+                        && object.deploy_to_land
+                        && !entity.is_fully_deployed()
+                        && !self.can_deploy_to_land_at(id, (rx, ry), rules)
+                    {
+                        return false;
+                    }
                     return true;
                 }
                 // Ares 3.0 10049E70 (hook 0x700EEC): a `NoManualUnload`

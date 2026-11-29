@@ -26,6 +26,48 @@ pub(crate) fn is_simple_deployer(sim: &Simulation, entity: &GameEntity, rules: &
 }
 
 impl Simulation {
+    /// Checks whether a `DeployToLand` simple deployer (e.g. `SCHP`) has flat,
+    /// passable ground underneath `(rx, ry)` so it can safely land and deploy.
+    pub(crate) fn can_deploy_to_land_at(
+        &self,
+        id: u64,
+        (rx, ry): (u16, u16),
+        rules: &RuleSet,
+    ) -> bool {
+        let Some(entity) = self.substrate.entities.get(id) else {
+            return false;
+        };
+        if entity.on_bridge() {
+            return false;
+        }
+        if let Some(terrain) = self.resolved_terrain.as_ref() {
+            let Some(cell) = terrain.cell(rx, ry) else {
+                return false;
+            };
+            if cell.slope_type != 0
+                || cell.ground_walk_blocked
+                || cell.base_ground_walk_blocked
+                || cell.bridge_facts.has_structural_bridge()
+                || matches!(
+                    cell.land_type,
+                    x if x == crate::rules::terrain_rules::LandType::Water.as_index()
+                        || x == crate::rules::terrain_rules::LandType::Rock.as_index()
+                )
+            {
+                return false;
+            }
+        }
+        !self
+            .substrate
+            .occupancy
+            .first_building_on_layer(rx, ry, crate::sim::movement::locomotor::MovementLayer::Ground)
+            .and_then(|building| self.substrate.entities.get(building))
+            .and_then(|building| self.object_type(building.type_ref(), rules))
+            .is_some_and(|building| !building.bunker)
+    }
+}
+
+impl Simulation {
     /// Unload73DE6E..73DEC8 observes6E0 before choosing its updater. Pending
     /// animation/landing returns1; completed work queues/commences Guard then
     /// FootUnload4DA2B0 returns450. Neither tail consumes scenario RNG.
@@ -137,6 +179,14 @@ impl Simulation {
             return Ok(());
         }
         let deploy_to_land = object.deploy_to_land;
+        if deploying
+            && deploy_to_land
+            && leaf.deployed() == 0
+            && !entity.landing_for_deploy()
+            && !self.can_deploy_to_land_at(id, (entity.position.rx(), entity.position.ry()), rules)
+        {
+            return Ok(());
+        }
         let configured_anim = object.deploying_anim.clone();
         let object_has_deploying_anim = configured_anim.is_some();
         let active = if deploying {

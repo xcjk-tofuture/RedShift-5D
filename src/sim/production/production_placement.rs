@@ -525,11 +525,12 @@ pub(crate) fn place_production_with_overlays(
             failed_building_unlimbo(sim, rules, owner_id, yard, effects);
             return false;
         }
+        let default_facing = 0;
         let Some(new_sid) = sim.reveal_constructed_object_at_height(
             held.entity_id(),
             rx,
             ry,
-            0,
+            default_facing,
             z,
             crate::sim::world::PlacementEvidence::EvaluateMark,
             rules,
