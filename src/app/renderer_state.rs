@@ -60,6 +60,89 @@ pub(crate) struct RendererState {
     /// gamemd's Z-buffer row seed, which lives as long as its Z buffer: one
     /// per process, until the view's size changes.
     pub(crate) native_z_seed: crate::render::native_z::ZSeed,
+    /// Toggleable 3D tactical renderer, created lazily on first 3D frame.
+    pub(crate) world_3d_renderer: Option<crate::render::world_3d::World3DRenderer>,
+    /// Offscreen 2D Picture-in-Picture target for the FPS minimap viewport.
+    pub(crate) fps_pip_2d_target: Option<FpsPip2dTarget>,
+}
+
+pub(crate) struct FpsPip2dTarget {
+    pub(crate) raw_texture: wgpu::Texture,
+    pub(crate) color_view: wgpu::TextureView,
+    pub(crate) depth_view: wgpu::TextureView,
+    pub(crate) batch_tex: crate::render::batch::BatchTexture,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl FpsPip2dTarget {
+    pub(crate) fn ensure<'a>(
+        slot: &'a mut Option<Self>,
+        gpu: &GpuContext,
+        batch: &BatchRenderer,
+        width: u32,
+        height: u32,
+    ) -> &'a Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let needs_rebuild = slot
+            .as_ref()
+            .is_none_or(|t| t.width != width || t.height != height);
+        if needs_rebuild {
+            let encoded_format = crate::render::webgl::encoded_format(&gpu.device, gpu.surface_format);
+            let view_formats = if encoded_format != gpu.surface_format {
+                vec![encoded_format]
+            } else {
+                Vec::new()
+            };
+            let raw_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("FPS 2D PiP Color Target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: gpu.surface_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &view_formats,
+            });
+            let color_view = raw_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("FPS 2D PiP Depth Target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let batch_tex = batch.wrap_render_texture(&gpu.device, &raw_texture, width, height);
+            *slot = Some(Self {
+                raw_texture,
+                color_view,
+                depth_view,
+                batch_tex,
+                width,
+                height,
+            });
+        }
+        slot.as_ref().expect("just created")
+    }
 }
 
 impl RendererState {

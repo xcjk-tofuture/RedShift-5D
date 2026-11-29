@@ -41,6 +41,7 @@ pub(super) struct WorldInstances {
     /// order, with each instance's draw beside it.
     pub cell_bodies: Vec<SpriteInstance>,
     pub cell_body_draws: Vec<instances::CellBodyDraw>,
+    pub cell_body_cells: Vec<(u16, u16)>,
     /// Represented Display parents in their five retained native layer orders.
     pub object_layers: [super::draw_plan_lowering::ObjectLayerPass; 5],
     /// Native separate FoggedObject drawing pass before live building bases.
@@ -217,17 +218,50 @@ pub(super) fn build_world_instances(
     } else {
         None
     };
-    let terrain = if let Some(grid) = &state.match_state.match_presentation.terrain_grid {
+    let is_3d = state.match_state.input.camera_3d.enabled;
+    let fps_pip_active = is_3d
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible;
+    let pip_cam = fps_pip_active.then(|| {
+        let rw = state.render_width() as f32;
+        let rh = state.render_height() as f32;
+        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw, rh)
+    });
+    let terrain = if (!is_3d || fps_pip_active)
+        && let Some(grid) = &state.match_state.match_presentation.terrain_grid
+    {
+        let (tx, ty, tw, th) = if let Some((px, py)) = pip_cam {
+            let rw_u = state.render_width().max(1);
+            let rh_u = state.render_height().max(1);
+            let (cw, ch) = state.match_state.input.camera_3d.fps_pip_crop_size(rw_u, rh_u);
+            let rw = rw_u as f32;
+            let rh = rh_u as f32;
+            let sc_w = cw as f32;
+            let sc_h = ch as f32;
+            (
+                px + (rw - sc_w) * 0.5,
+                py + (rh - sc_h) * 0.5,
+                sc_w,
+                sc_h,
+            )
+        } else {
+            (
+                state.match_state.input.camera_x,
+                state.match_state.input.camera_y,
+                sw,
+                sh,
+            )
+        };
         // Terrain draws regardless of shroud — the native tile walk has no
         // explored gate (`CellOverlay_TileDraw @ 0x00480350`); the flat shroud
         // curtain blacks out unexplored ground in the multiply pass.
         crate::render::terrain_instances::build_visible_instances(
             grid,
             Some(state.match_state.match_presentation.lighting.grid()),
-            state.match_state.input.camera_x,
-            state.match_state.input.camera_y,
-            sw,
-            sh,
+            tx,
+            ty,
+            tw,
+            th,
             uv_fn,
             state
                 .match_state
@@ -243,6 +277,19 @@ pub(super) fn build_world_instances(
         }
     };
     let terrain_span = terrain_started.elapsed();
+
+    let saved_3d_cam = is_3d.then(|| {
+        let cam = (
+            state.match_state.input.camera_x,
+            state.match_state.input.camera_y,
+            state.match_state.input.zoom_level,
+        );
+        state.match_state.input.camera_x = -32_768.0;
+        state.match_state.input.camera_y = -32_768.0;
+        state.match_state.input.zoom_level = 1.0;
+        cam
+    });
+    let (obj_sw, obj_sh) = if is_3d { (65_536.0, 65_536.0) } else { (sw, sh) };
 
     // Map overlays and walls remain in the fixed per-cell draw plan. Terrain
     // objects join live Ground registrations below; low bridges (LOBRDG*) ride
@@ -273,15 +320,15 @@ pub(super) fn build_world_instances(
     let mut bodies = Vec::new();
     instances::build_overlay_instances(
         state,
-        sw,
-        sh,
+        obj_sw,
+        obj_sh,
         &mut bodies,
         &mut planned_objects,
         display_order,
     );
     // High-bridge bodies read live CellClass bridge fields post-tick (NOT
     // OverlayGrid), then join the ordinary bodies in one native sweep.
-    instances::bridges::build_bridge_body_instances(state, sw, sh, &mut bodies);
+    instances::bridges::build_bridge_body_instances(state, obj_sw, obj_sh, &mut bodies);
     let mut cell_bodies: Vec<SpriteInstance> = std::mem::take(
         &mut state
             .match_state
@@ -289,18 +336,53 @@ pub(super) fn build_world_instances(
             .cached_cell_body_instances,
     );
     cell_bodies.clear();
+    let mut cell_body_cells = std::mem::take(
+        &mut state
+            .match_state
+            .match_presentation
+            .cached_cell_body_cells,
+    );
+    cell_body_cells.clear();
     let mut cell_body_draws = Vec::new();
-    instances::submit_cell_body_sweep(bodies, &mut cell_bodies, &mut cell_body_draws);
+    instances::submit_cell_body_sweep_with_cells(
+        bodies,
+        &mut cell_bodies,
+        &mut cell_body_draws,
+        &mut cell_body_cells,
+    );
     // The shadow sweep keeps the same cell order; accepted pixels write Z.
     let mut bridge_body_shadow: Vec<SpriteInstance> = Vec::new();
     instances::bridges::build_bridge_shadow_instances(state, &mut bridge_body_shadow);
 
+    // In 3D mode (including FPS with PiP), keep the display/SHP plan unbounded (-32768..+32768)
+    // so distant gas clouds, death anims, and fire/smoke effects are never culled to the PiP rect.
+    // Terrain and smudges above already used `pip_cam` when `fps_pip_active` is active.
+
     // Smudges: static crater/scorch decals on top of terrain, under entities.
     // Registered SmudgeType SHPs share the live OverlayAtlas and Cell light
     // grid with the ordinary ground drawing consumers.
-    let smudges = build_smudge_instances(state, sw, sh);
-    let smudge_cuts = smudges.cuts(&terrain.walk);
-    let smudge = smudges.instances;
+    let (smudge, smudge_cuts) = if is_3d && !fps_pip_active {
+        (Vec::new(), Vec::new())
+    } else if let Some((px, py)) = pip_cam {
+        let rw_u = state.render_width().max(1);
+        let rh_u = state.render_height().max(1);
+        let (cw, ch) = state.match_state.input.camera_3d.fps_pip_crop_size(rw_u, rh_u);
+        let rw = rw_u as f32;
+        let rh = rh_u as f32;
+        let sc_w = cw as f32;
+        let sc_h = ch as f32;
+        state.match_state.input.camera_x = px + (rw - sc_w) * 0.5;
+        state.match_state.input.camera_y = py + (rh - sc_h) * 0.5;
+        let smudges = build_smudge_instances(state, sc_w, sc_h);
+        state.match_state.input.camera_x = -32_768.0;
+        state.match_state.input.camera_y = -32_768.0;
+        let cuts = smudges.cuts(&terrain.walk);
+        (smudges.instances, cuts)
+    } else {
+        let smudges = build_smudge_instances(state, sw, sh);
+        let cuts = smudges.cuts(&terrain.walk);
+        (smudges.instances, cuts)
+    };
 
     let objects_started = Instant::now();
     state
@@ -321,7 +403,9 @@ pub(super) fn build_world_instances(
     ) {
         let local_owner = crate::app::input::commands::preferred_local_owner_name(state);
         let shp_inputs = instances::shp_inputs(state, local_owner.as_deref());
-        let mut units = instances::unit_visitor(state, display_order);
+        let mut units = (!is_3d || fps_pip_active)
+            .then(|| instances::unit_visitor(state, display_order))
+            .flatten();
         let mut debris = instances::voxel_anim_visitor(state, display_order);
         let mut shp = shp_inputs
             .as_ref()
@@ -394,20 +478,36 @@ pub(super) fn build_world_instances(
         .zip(state.match_state.sim_runtime.frame())
         .map(|(runtime, frame)| {
             let presentation = &state.match_state.match_presentation;
-            let (x, y, width, height) = crate::app::input::camera::tactical_viewport_px(state);
+            let (x, y, width, height) = if is_3d {
+                (0, 0, 65_536, 65_536)
+            } else {
+                crate::app::input::camera::tactical_viewport_px(state)
+            };
             let local_owner = crate::app::input::commands::preferred_local_owner_name(state)
                 .and_then(|name| runtime.simulation.interner().get(&name));
             instances::DisplayEffectInputs {
                 sim: &runtime.simulation,
                 frame,
                 rules: &runtime.resources.rules,
-                camera: [
-                    state.match_state.input.camera_x,
-                    state.match_state.input.camera_y,
-                ],
-                render_size: [state.render_width(), state.render_height()],
+                camera: if is_3d {
+                    [-32_768.0, -32_768.0]
+                } else {
+                    [
+                        state.match_state.input.camera_x,
+                        state.match_state.input.camera_y,
+                    ]
+                },
+                render_size: if is_3d {
+                    [65_536, 65_536]
+                } else {
+                    [state.render_width(), state.render_height()]
+                },
                 tactical: [x, y, width, height],
-                zoom: state.match_state.input.zoom_level,
+                zoom: if is_3d {
+                    1.0
+                } else {
+                    state.match_state.input.zoom_level
+                },
                 axis: instances::depth_axis(state),
                 z_seed: state.renderer.native_z_seed.seed(),
                 atlas: presentation.sprite_atlas.as_ref(),
@@ -443,6 +543,11 @@ pub(super) fn build_world_instances(
             display_order,
             prepared_building_anims,
         );
+    }
+    if let Some((cx, cy, cz)) = saved_3d_cam {
+        state.match_state.input.camera_x = cx;
+        state.match_state.input.camera_y = cy;
+        state.match_state.input.zoom_level = cz;
     }
 
     // Every dynamic pose consumer, including Bullet46B0C0, has now populated
@@ -684,6 +789,7 @@ pub(super) fn build_world_instances(
         terrain,
         cell_bodies,
         cell_body_draws,
+        cell_body_cells,
         object_layers,
         fogged_objects,
         building_status_text,

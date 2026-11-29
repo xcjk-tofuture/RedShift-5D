@@ -47,6 +47,8 @@ mod placement_gpu_tests;
 mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
+mod view_3d;
+mod view_3d_hud;
 #[cfg(test)]
 pub(crate) use draw_passes::{draw_bridge_shadows, draw_pooled_cell_bodies};
 pub(crate) use draw_passes::{draw_software_cursor, draw_world_window_copy};
@@ -255,9 +257,11 @@ pub(crate) fn render_game(
     // around the view (ALL06, SOV03) or jump the camera in the same trigger
     // (SOV01 SP3.6, action 112); only SOV01's SP4.5b and base-gained shrinks
     // can leave the view outside, until the player scrolls. VERA moves it at once.
+    crate::app::input::camera_3d::sync_2d_camera_to_target(state);
     crate::app::input::camera::clamp_camera_to_playable_area(state, sw, sh);
     // Publish the final view once: world instances, CPU A admission and GPU
     // palette sampling must use this frame's clamped camera and zoom.
+    let depth_axis = crate::app::presentation::instances::depth_axis(state);
     state.renderer.batch_renderer.update_camera(
         &state.renderer.gpu,
         sw,
@@ -265,7 +269,7 @@ pub(crate) fn render_game(
         state.match_state.input.camera_x,
         state.match_state.input.camera_y,
         state.match_state.input.zoom_level,
-        crate::app::presentation::instances::depth_axis(state),
+        depth_axis,
     );
     update_native_z_origin(state);
 
@@ -280,7 +284,7 @@ pub(crate) fn render_game(
     // Wheel zoom is a presentation copy of the fully resolved world. Keep all
     // native source/depth/packed operations on the same one-texel lattice;
     // filtering each sprite (or its palette indices) loses edges and details.
-    if z == 1.0 {
+    if z == 1.0 || state.match_state.input.camera_3d.enabled {
         state.renderer.world_zoom_pass = None;
     } else {
         // When the Options zoom scales the frame, the world also goes
@@ -374,6 +378,12 @@ pub(crate) fn render_game(
     // and A-gated surface stores all sample the same plane.
     let rw = state.render_width();
     let rh = state.render_height();
+    let fps_pip_active = state.match_state.input.camera_3d.enabled
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible;
+    let pip_cam = fps_pip_active.then(|| {
+        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32)
+    });
     // F10 cone: the render feed reads through SimView getters. This site
     // holds `&mut state.shroud_buffer`, so it keeps the field chain and views
     // the runtime directly for split borrows.
@@ -406,17 +416,26 @@ pub(crate) fn render_game(
                 })
             },
         ));
+        let (shroud_cx, shroud_cy, shroud_zoom) = if let Some((px, py)) = pip_cam {
+            (px, py, 1.0)
+        } else {
+            (
+                state.match_state.input.camera_x,
+                state.match_state.input.camera_y,
+                state.match_state.input.zoom_level,
+            )
+        };
         shroud_buf.rebuild_if_needed(
             &state.renderer.gpu.device,
             &state.renderer.gpu.queue,
             encoder,
             view.fog(),
             owner_id,
-            state.match_state.input.camera_x,
-            state.match_state.input.camera_y,
+            shroud_cx,
+            shroud_cy,
             rw,
             rh,
-            state.match_state.input.zoom_level,
+            shroud_zoom,
             cells.as_ref(),
             fog_options,
         );
@@ -493,6 +512,10 @@ pub(crate) fn render_game(
         .match_state
         .match_presentation
         .cached_cell_body_instances = world.cell_bodies;
+    state
+        .match_state
+        .match_presentation
+        .cached_cell_body_cells = world.cell_body_cells;
 
     // A single immutable upload serves System body slots and the distinct
     // late5FFFA0 vector. Neither phase can rewrite another light's slot.
@@ -548,22 +571,72 @@ pub(crate) fn render_game(
     });
     surface.write_cameras(&gpu.queue, renderer.batch_renderer.ui_camera_uniform());
     surface.prepare_packed(&gpu.device, &renderer.terrain_draw_renderer);
-    state.renderer.terrain_draw_renderer.prepare(
-        &state.renderer.gpu.device,
-        state.renderer.combat_light_renderer.composition_texture(),
+    if let Some((pip_cam_x, pip_cam_y)) = pip_cam {
+        let rw = state.render_width().max(1);
+        let rh = state.render_height().max(1);
+        let pip = crate::app::renderer_state::FpsPip2dTarget::ensure(
+            &mut state.renderer.fps_pip_2d_target,
+            &state.renderer.gpu,
+            &state.renderer.batch_renderer,
+            rw,
+            rh,
+        );
+        state.renderer.batch_renderer.update_world_camera_only(
+            &state.renderer.gpu.queue,
+            sw,
+            sh,
+            pip_cam_x,
+            pip_cam_y,
+            1.0,
+            depth_axis,
+        );
+        let pip_pan = state.renderer.native_z_seed.frame([
+            pip_cam_x.round() as i32,
+            pip_cam_y.round() as i32,
+            rw as i32,
+            rh as i32,
+        ]);
         state
             .renderer
-            .world_zoom_pass
-            .as_ref()
-            .map_or(&state.renderer.depth_view, |zoom| zoom.depth_view()),
-        state.renderer.batch_renderer.camera_uniform(),
-    );
+            .batch_renderer
+            .update_native_z_origin(&state.renderer.gpu.queue, 0.0, pip_pan);
+        state
+            .renderer
+            .batch_renderer
+            .set_native_world_resolution(&state.renderer.gpu.queue, [rw, rh]);
+        state.renderer.terrain_draw_renderer.prepare(
+            &state.renderer.gpu.device,
+            &pip.raw_texture,
+            &pip.depth_view,
+            state.renderer.batch_renderer.camera_uniform(),
+        );
+    } else {
+        state.renderer.terrain_draw_renderer.prepare(
+            &state.renderer.gpu.device,
+            state.renderer.combat_light_renderer.composition_texture(),
+            state
+                .renderer
+                .world_zoom_pass
+                .as_ref()
+                .map_or(&state.renderer.depth_view, |zoom| zoom.depth_view()),
+            state.renderer.batch_renderer.camera_uniform(),
+        );
+    }
     let effects_started = render_started.map(|_| Instant::now());
 
     // Tactical6D4673 -> LineTrail556D40 updates once per actual composite.
     // It reads committed Bullet coordinates even when no simulation tick ran.
     // The ring belongs to presentation and survives only until it fades or loads.
-    let viewport = tactical_surface_line_viewport(state);
+    let viewport = if let Some((px, py)) = pip_cam {
+        crate::render::surface_line::SurfaceLineViewport {
+            camera: [px.floor() as i32, py.floor() as i32],
+            clip: [0, 0, rw as i32, rh as i32],
+            z_origin_y: -(state.renderer.native_z_seed.pan()),
+            zoom: 1.0,
+        }
+    } else {
+        tactical_surface_line_viewport(state)
+    };
     let armed_super_weapon = state.armed_super_weapon_type().map(str::to_owned);
     let armed_building = state.armed_building_type().map(str::to_owned);
     let cursor_cell = (armed_super_weapon.is_some() || armed_building.is_some()).then(|| {
@@ -1106,6 +1179,78 @@ fn upload_to_gpu(
         ui_camera
     };
 
+    let mut fps_cameo_icon = Vec::new();
+    let mut fps_pip_minimap = Vec::new();
+    let mut fps_pip_overlay = Vec::new();
+    if state.match_state.input.camera_3d.enabled
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible
+    {
+        let (vx, vy, vw, vh) = crate::app::input::camera::tactical_viewport_px(state);
+        // Bottom-left stacked layout: share the exact resolution-scaled coordinates with `view_3d_hud`.
+        let lay = crate::app::input::camera_3d::fps_pip_hud_layout([vx, vy, vw, vh]);
+        let rad_w = lay.rad_w;
+        let rad_h = lay.rad_h;
+        let pip_x = ui_camera[0] + lay.rad_x0;
+        let pip_y = ui_camera[1] + lay.rad_y0;
+        if let Some(uid) = state.match_state.input.camera_3d.fps_unit_id
+            && let (Some(rt), Some(frame), Some(atlas)) = (
+                state.match_state.sim_runtime.presentation(),
+                state.match_state.sim_runtime.frame(),
+                state.match_state.match_presentation.sidebar_cameo_atlas.as_ref(),
+            )
+            && let Some(ent) = frame.object(uid)
+        {
+            let raw_type = rt.simulation.interner().resolve(ent.type_ref());
+            if let Some(entry) = atlas.cameo(raw_type, false) {
+                fps_cameo_icon.push(crate::render::batch::SpriteInstance {
+                    position: [ui_camera[0] + lay.cameo_pos[0], ui_camera[1] + lay.cameo_pos[1]],
+                    size: lay.cameo_size,
+                    uv_origin: entry.uv_origin,
+                    uv_size: entry.uv_size,
+                    depth: 0.0,
+                    tint: [1.0, 1.0, 1.0],
+                    alpha: 1.0,
+                    ..Default::default()
+                });
+            }
+        }
+        let rw = state.render_width().max(1);
+        let rh = state.render_height().max(1);
+        let (sc_w, sc_h) = state.match_state.input.camera_3d.fps_pip_crop_size(rw, rh);
+        let sc_x = (rw - sc_w) / 2;
+        let sc_y = (rh - sc_h) / 2;
+        fps_pip_minimap.push(crate::render::batch::SpriteInstance {
+            position: [pip_x, pip_y],
+            size: [rad_w, rad_h],
+            uv_origin: [sc_x as f32 / rw as f32, sc_y as f32 / rh as f32],
+            uv_size: [sc_w as f32 / rw as f32, sc_h as f32 / rh as f32],
+            depth: 0.0,
+            tint: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            ..Default::default()
+        });
+        let pcx = pip_x + rad_w * 0.5;
+        let pcy = pip_y + rad_h * 0.5;
+        let fwd = state.match_state.input.camera_3d.flat_forward();
+        let iso_dx = fwd.x - fwd.z;
+        let iso_dy = (fwd.x + fwd.z) * 0.5;
+        let iso_len = (iso_dx * iso_dx + iso_dy * iso_dy).sqrt().max(1e-4);
+        let fx = iso_dx / iso_len;
+        let fy = iso_dy / iso_len;
+        // Clean center (crosshair removed); keep subtle facing pip offset forward
+        fps_pip_overlay.push(crate::render::batch::SpriteInstance {
+            position: [pcx + fx * 15.0 - 2.0, pcy + fy * 15.0 - 2.0],
+            size: [4.0, 4.0],
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            depth: 0.0,
+            tint: [1.0, 0.92, 0.25],
+            alpha: 0.85,
+            ..Default::default()
+        });
+    }
+
     // Recorded ahead of every pass that draws them (`InstanceBufferPool::
     // record_uploads`).
     let renderer = &mut state.renderer;
@@ -1206,6 +1351,9 @@ fn upload_to_gpu(
     pool.upload("tooltip_fill", &tooltip_fill);
     pool.upload("tooltip_border", &tooltip_border);
     pool.upload("tooltip_text", &tooltip_text);
+    pool.upload_following("fps_cameo_icon", &fps_cameo_icon, ui_camera);
+    pool.upload_following("fps_pip_minimap", &fps_pip_minimap, ui_camera);
+    pool.upload_following("fps_pip_overlay", &fps_pip_overlay, ui_camera);
 }
 
 #[cfg(all(test, tests_app_presentation_render))]

@@ -379,8 +379,6 @@ pub(super) fn dispatch_draw_passes(
     // The sidebar's surface is complete before the frame begins; the
     // screen-fixed block copies it in.
     draw_sidebar_surface(state, encoder, data);
-    let pool: &InstanceBufferPool = &state.renderer.instance_pool;
-    let pose_cache = state.renderer.vxl_pose_frame_cache.borrow();
     let world_depth = state
         .renderer
         .world_zoom_pass
@@ -404,6 +402,150 @@ pub(super) fn dispatch_draw_passes(
         .world_zoom_pass
         .as_ref()
         .map_or([x, y, w, h], |zoom| zoom.world_clip([x, y, w, h]));
+    let is_3d = state.match_state.input.camera_3d.enabled;
+    if is_3d {
+        super::view_3d::render_3d_tactical_pass(
+            state,
+            encoder,
+            view,
+            &world_depth,
+            [tac_x, tac_y, tac_w, tac_h],
+            data,
+        );
+        if state.match_state.input.camera_3d.fps_active
+            && state.match_state.input.camera_3d.fps_hud_radar_visible
+            && let Some(pip_targets) = state
+                .renderer
+                .fps_pip_2d_target
+                .as_ref()
+                .map(|p| (p.color_view.clone(), p.depth_view.clone(), p.width, p.height))
+        {
+            let (pip_color_view, pip_depth_view, rw, rh) = pip_targets;
+            let (sc_w, sc_h) = state.match_state.input.camera_3d.fps_pip_crop_size(rw, rh);
+            let sc_x = (rw - sc_w) / 2;
+            let sc_y = (rh - sc_h) / 2;
+            let pip_clip = [sc_x, sc_y, sc_w, sc_h];
+            let pool: &InstanceBufferPool = &state.renderer.instance_pool;
+            let pose_cache = state.renderer.vxl_pose_frame_cache.borrow();
+            let mut pip_pass = begin_main_pass(encoder, &pip_color_view, &pip_depth_view);
+            pip_pass.set_scissor_rect(sc_x, sc_y, sc_w, sc_h);
+            draw_tiles_and_smudges(
+                &mut pip_pass,
+                &state.renderer.batch_renderer,
+                pool,
+                &state.match_state.match_presentation,
+                data.smudge_cuts,
+            );
+            draw_pooled_cell_bodies(
+                &mut pip_pass,
+                &state.renderer.batch_renderer,
+                pool,
+                state.match_state.match_presentation.overlay_atlas.as_ref(),
+                state.match_state.match_presentation.bridge_atlas.as_ref(),
+                "cell_body",
+                data.cell_body_draws,
+            );
+            drop(pip_pass);
+            for (phase, runs) in [
+                (
+                    merge_passes::ObjectDrawPhase::StaticTree,
+                    &data.object_layers[2].static_tree_runs,
+                ),
+                (
+                    merge_passes::ObjectDrawPhase::BuildingBase,
+                    &data.object_layers[2].building_base_runs,
+                ),
+            ] {
+                if runs.is_empty() {
+                    continue;
+                }
+                state
+                    .renderer
+                    .terrain_draw_renderer
+                    .note_external_passes(encoder, 1);
+                merge_passes::draw_native_object_pass(
+                    encoder,
+                    phase,
+                    &pip_color_view,
+                    &pip_depth_view,
+                    &mut state.renderer.terrain_draw_renderer,
+                    pip_clip,
+                    &state.renderer.batch_renderer,
+                    pool.get_page("object_layer", 2),
+                    &data.object_layers[2],
+                    state.match_state.match_presentation.overlay_atlas.as_ref(),
+                    state.match_state.match_presentation.unit_atlas.as_ref(),
+                    Some(&pose_cache),
+                    state.match_state.match_presentation.sprite_atlas.as_ref(),
+                    state.match_state.match_presentation.palette_set.as_ref(),
+                    state
+                        .match_state
+                        .match_presentation
+                        .building_zshape
+                        .as_ref()
+                        .map_or(
+                            state.renderer.batch_renderer.default_zshape_bind_group(),
+                            |z| &z.bind_group,
+                        ),
+                    None,
+                    None,
+                );
+            }
+            state
+                .renderer
+                .terrain_draw_renderer
+                .note_external_passes(encoder, 1);
+            for layer in 0..=4 {
+                merge_passes::draw_native_object_pass(
+                    encoder,
+                    super::merge_passes::ObjectDrawPhase::Display,
+                    &pip_color_view,
+                    &pip_depth_view,
+                    &mut state.renderer.terrain_draw_renderer,
+                    pip_clip,
+                    &state.renderer.batch_renderer,
+                    pool.get_page("object_layer", layer),
+                    &data.object_layers[layer],
+                    state.match_state.match_presentation.overlay_atlas.as_ref(),
+                    state.match_state.match_presentation.unit_atlas.as_ref(),
+                    Some(&pose_cache),
+                    state.match_state.match_presentation.sprite_atlas.as_ref(),
+                    state.match_state.match_presentation.palette_set.as_ref(),
+                    state
+                        .match_state
+                        .match_presentation
+                        .building_zshape
+                        .as_ref()
+                        .map_or(
+                            state.renderer.batch_renderer.default_zshape_bind_group(),
+                            |z| &z.bind_group,
+                        ),
+                    state
+                        .match_state
+                        .match_presentation
+                        .selection_overlay
+                        .as_ref()
+                        .zip(
+                            pool.get_page("object_extras", layer)
+                                .map(|(buffer, _)| buffer),
+                        )
+                        .map(|(overlay, buffer)| {
+                            (overlay, buffer, Some(state.renderer.bit_font.atlas()))
+                        }),
+                    None,
+                );
+            }
+            if !data.surface_effects.is_empty() {
+                state
+                    .renderer
+                    .terrain_draw_renderer
+                    .draw_surface_lines(encoder, &pip_color_view, &[data.surface_effects]);
+            }
+        }
+    }
+    let pool: &InstanceBufferPool = &state.renderer.instance_pool;
+    let pose_cache = state.renderer.vxl_pose_frame_cache.borrow();
+    if !is_3d {
     let ground = GroundFrame {
         terrain: data.terrain,
         smudge: data.smudge,
@@ -1156,6 +1298,13 @@ pub(super) fn dispatch_draw_passes(
     // Resolve wheel zoom once, after every world/depth/destination operation.
     // Timers, sidebar, messages and cursor then draw in frame pixels.
     drop(pass);
+    }
+    let drag_tex = state
+        .match_state
+        .match_presentation
+        .selection_overlay
+        .as_ref()
+        .map(|o| o.drag_texture());
     let (tac_x, tac_y, tac_w, tac_h) = crate::app::input::camera::tactical_viewport_px(state);
     let view = if let Some(zoom) = state.renderer.world_zoom_pass.as_ref() {
         composite_world_with_drag_rect(
@@ -1199,10 +1348,11 @@ pub(super) fn dispatch_draw_passes(
             state.renderer.batch_renderer.ui_camera_bind_group(),
         );
     }
-    let health_cameras = data
-        .object_layers
-        .iter()
-        .any(|layer| !layer.frame_health.is_empty())
+    let health_cameras = (!state.match_state.input.camera_3d.enabled
+        && data
+            .object_layers
+            .iter()
+            .any(|layer| !layer.frame_health.is_empty()))
         .then(|| {
             state.renderer.batch_renderer.create_frame_world_cameras(
                 &state.renderer.gpu.device,
@@ -1433,6 +1583,41 @@ pub(super) fn dispatch_draw_passes(
             );
         }
     }
+    if state.match_state.input.camera_3d.enabled
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible
+    {
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            state
+                .renderer
+                .fps_pip_2d_target
+                .as_ref()
+                .map(|pip| &pip.batch_tex),
+            "fps_pip_minimap",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            solid,
+            "fps_pip_overlay",
+        );
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            state
+                .match_state
+                .match_presentation
+                .sidebar_cameo_atlas
+                .as_ref()
+                .map(|atlas| &atlas.texture),
+            "fps_cameo_icon",
+        );
+    }
     // State 7's 0xCF window over the live battlefield (0x0077D840).
     if let Some(page) = page_draw.as_ref() {
         page.draw(&mut pass, state);
@@ -1494,6 +1679,9 @@ pub(crate) fn draw_software_cursor(
     view: &wgpu::TextureView,
     cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
 ) {
+    if crate::app::input::camera_3d::is_fps_input_captured(state) {
+        return;
+    }
     let Some(texture) = cursor.and_then(|draw| software_cursor_texture(state, draw)) else {
         return;
     };

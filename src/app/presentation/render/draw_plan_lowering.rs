@@ -209,8 +209,7 @@ pub(crate) struct ObjectLayerPass {
     /// Wheel-zoom health commands removed from both world Extras visits.
     /// Indices still refer to the single `extras_instances` upload.
     pub frame_health: Vec<FrameHealthBar>,
-    /// Aligned with `instances`; retained for executable ordering checks.
-    #[cfg(test)]
+    /// Aligned with `instances`; retained for execution ordering and 3D presentation mapping.
     pub owners: Vec<DrawId>,
 }
 
@@ -854,7 +853,6 @@ fn push_object_piece(
         count: 1,
     };
     pass.instances.push(piece.instance);
-    #[cfg(test)]
     pass.owners.push(owner);
     run
 }
