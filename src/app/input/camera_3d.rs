@@ -341,6 +341,13 @@ impl Camera3DState {
         self.last_sent_firing_held = None;
     }
 
+    /// Whether FPS mouselook owns the pointer. `Tab`/`~` releases it to the
+    /// interface and the tactical viewport, so a left click then selects,
+    /// operates cameos and places a ready building instead of firing.
+    pub(crate) fn fps_pointer_captured(&self) -> bool {
+        self.enabled && self.fps_active && self.fps_free_cursor_look
+    }
+
     /// Forward horizontal direction projected onto XZ plane (unit vector).
     pub(crate) fn flat_forward(&self) -> Vec3 {
         if self.fps_active || self.fps_unit_id.is_some() {
@@ -538,8 +545,7 @@ pub(crate) fn toggle_3d_mode(state: &mut AppState) {
 
 /// True when standalone 3D FPS mode owns mouse buttons, scroll, and raw mouselook.
 pub(crate) fn is_fps_input_captured(state: &AppState) -> bool {
-    let cam = &state.match_state.input.camera_3d;
-    cam.enabled && cam.fps_active && cam.fps_free_cursor_look && !state.match_state.paused()
+    state.match_state.input.camera_3d.fps_pointer_captured() && !state.match_state.paused()
 }
 
 fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
@@ -3023,7 +3029,7 @@ pub(crate) fn entity_in_screen_box(
     sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_app_input_a_c))]
 mod tests {
     use super::*;
 
@@ -3084,6 +3090,23 @@ mod tests {
             center_dir.dot(expected_dir) > 0.999,
             "center_dir={center_dir:?}, expected={expected_dir:?}"
         );
+    }
+
+    #[test]
+    fn unlocked_fps_pointer_leaves_left_clicks_to_the_interface() {
+        let mut cam = Camera3DState::default();
+        cam.enabled = true;
+        cam.fps_active = true;
+        cam.fps_unit_id = Some(42);
+        assert!(cam.fps_pointer_captured(), "entering FPS locks the pointer");
+
+        // `Tab`/`~` releases the pointer: the same left click must reach the
+        // sidebar and the tactical viewport instead of firing.
+        cam.fps_free_cursor_look = false;
+        assert!(!cam.fps_pointer_captured());
+
+        cam.fps_free_cursor_look = true;
+        assert!(cam.fps_pointer_captured(), "Tab/~ locks it again");
     }
 
     #[test]

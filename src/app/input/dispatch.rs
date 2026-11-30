@@ -300,7 +300,12 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
     }
     match button {
         MouseButton::Left => {
-            if state.match_state.input.camera_3d.fps_unit_id.is_some() {
+            // The FPS crosshair owns the left button only while the pointer is
+            // captured. `Tab`/`~` hands it back to the interface, so cameo
+            // clicks and a ready building's map placement work in first person.
+            if state.match_state.input.camera_3d.fps_unit_id.is_some()
+                && state.match_state.input.camera_3d.fps_pointer_captured()
+            {
                 if btn_state.is_pressed() {
                     crate::app::input::camera_3d::handle_fps_fire(state);
                 }
@@ -2103,7 +2108,7 @@ fn handle_hotkey_pressed_inner(
                 let msg = if cam.fps_free_cursor_look {
                     "FPS 自由瞄准：已锁定（左键连射 | 右键开镜 | E 接管 | Tab/~ 解锁指针）"
                 } else {
-                    "FPS 指针已解锁（可操作侧边栏，右键拖拽转向 | Tab/~ 恢复自由射击）"
+                    "FPS 指针已解锁（左键操作侧边栏与建筑放置，右键拖拽转向 | Tab/~ 恢复自由射击）"
                 };
                 crate::app::input::messages::post_selection_navigation_text(state, msg);
                 return;
