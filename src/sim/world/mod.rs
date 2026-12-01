@@ -110,6 +110,8 @@ mod fly_process;
 mod frame_error;
 mod lifecycle;
 mod master_frame;
+mod player_rts;
+pub use player_rts::{RtsDirective, RtsTarget};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use master_frame::FrameStep;
 mod load_object_lifecycle;
@@ -298,7 +300,7 @@ use crate::sim::animation;
 use crate::sim::bridge_state::BridgeRuntimeState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::sim::combat::combat_weapon::WeaponSlot;
-use crate::sim::command::CommandEnvelope;
+use crate::sim::command::{Command, CommandEnvelope};
 use crate::sim::components::{AnimClassSpawnDescriptor, DriveCoord, Position};
 use crate::sim::dirty_cells::DirtyCells;
 use crate::sim::entity_store::EntityStore;
@@ -1489,6 +1491,9 @@ pub struct Simulation {
     #[serde(skip)]
     rule_handles: Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
 
+    /// Local skirmish controller assignment, reset with direct input on load.
+    #[serde(skip)]
+    player_rts: Option<player_rts::PlayerRts>,
     /// Entity currently piloted directly by the standalone 3D FPS mode (unhashed, non-serialized).
     #[serde(skip)]
     pub(crate) fps_controlled_entity: Option<u64>,
@@ -4767,10 +4772,39 @@ impl Simulation {
         self.rule_handles
     }
 
+    pub fn take_fps_unit_control(&mut self, id: u64, rules: &RuleSet) {
+        if self.fps_controlled_entity == Some(id) {
+            return;
+        }
+        if self.session.game_mode().is_network() {
+            self.set_fps_controlled_entity(Some(id));
+            return;
+        }
+        let Some(entity) = self.substrate.entities.get(id) else {
+            return;
+        };
+        let owner = self.interner.resolve(entity.owner()).to_owned();
+        // Clear the unit's RTS order before direct control takes ownership.
+        self.apply_command_with_overlays(
+            &owner,
+            &Command::Stop { entity_id: id },
+            rules,
+            Some(rules.overlay_registry()),
+            FrameEffects::default(),
+        );
+        self.set_fps_controlled_entity(Some(id));
+    }
+
+    fn local_fps_controlled_entity(&self) -> Option<u64> {
+        self.fps_controlled_entity
+            .filter(|_| !self.session.game_mode().is_network())
+    }
+
     /// Set or clear the entity piloted directly by standalone 3D FPS mode, and immediately reveal
     /// fog around its position for the local viewer so FPS & 2D PiP never open into black shroud.
     pub fn set_fps_controlled_entity(&mut self, id: Option<u64>) {
         if let Some(prev_id) = self.fps_controlled_entity {
+            self.restore_rts_unit_control(prev_id);
             self.clear_fps_magnet_wave_for(prev_id);
         }
         self.fps_controlled_entity = id;
@@ -8457,6 +8491,7 @@ impl Simulation {
             interner: crate::sim::intern::StringInterner::new(),
             type_tech_levels: TypeTechLevels::default(),
             rule_handles: None,
+            player_rts: None,
             fps_controlled_entity: None,
             fps_viewer_house: None,
             fps_direct_move: None,

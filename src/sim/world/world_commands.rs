@@ -1587,6 +1587,13 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: FrameEffects<'_>,
     ) -> bool {
+        let fps_unit = self.local_fps_controlled_entity();
+        if let Some(id) = fps_unit
+            && matches!(cmd, Command::PlanningRecord { record }
+                if super::planning::planning_record_actor(record) == Some(id))
+        {
+            return false;
+        }
         // Event command receivers clear Plan tokens before applying ordinary
         // orders. Flag2 acknowledges its path without detaching it; use the
         // same payload dispatcher while keeping state installed for callbacks.
@@ -1646,6 +1653,10 @@ impl Simulation {
                 .and_then(|bunker| bunker.bunker.occupant()),
             _ => cmd.megamission_actor(),
         };
+        // A queued order can have been issued just before FPS took control.
+        if ordinary_actor.is_some() && ordinary_actor == fps_unit {
+            return false;
+        }
         if !planned && let Some(actor) = ordinary_actor {
             self.planning_detach_actor(actor);
         }

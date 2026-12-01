@@ -396,13 +396,15 @@ impl Simulation {
     /// producer, which reads the whole selection.
     /// `ares` is [`RuleSet::ares`](crate::rules::ruleset::RuleSet::ares).
     pub fn click_order_receivers(&self, selection: &[u64], ares: bool) -> Vec<u64> {
+        let fps_unit = self.local_fps_controlled_entity();
         selection
             .iter()
             .copied()
             .filter(|&id| {
-                !self.substrate.entities.get(id).is_some_and(|entity| {
-                    entity.berserk.is_active() || (ares && entity.deactivated.is_offline())
-                })
+                fps_unit != Some(id)
+                    && !self.substrate.entities.get(id).is_some_and(|entity| {
+                        entity.berserk.is_active() || (ares && entity.deactivated.is_offline())
+                    })
             })
             .collect()
     }

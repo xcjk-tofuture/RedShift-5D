@@ -323,7 +323,7 @@ impl Simulation {
     /// belongs to Rules.BuildConst becomes the primary and node-zero anchor.
     /// No Alive/Health gate belongs to this list read. TypeFacts retains the
     /// existing Rules BuildConst membership used by all lifecycle writers.
-    fn initialize_house_base_from_build_const(
+    pub(super) fn initialize_house_base_from_build_const(
         &mut self,
         owner: InternedId,
         rules: &RuleSet,
