@@ -364,6 +364,7 @@ pub(crate) fn reset_for_world_replacement(input: &mut crate::app::input::state::
     // The committed ledger named the outgoing world's objects.
     input.selection_committed = None;
     input.camera_3d.reset_for_world_start();
+    input.control_mode = Default::default();
 }
 
 fn category_key(kind: CategoryNavigationKind, category: u8) -> &'static str {

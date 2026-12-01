@@ -95,30 +95,34 @@ pub(super) fn button_text_rect(rect: RectPx, pressed: bool) -> RectPx {
 }
 
 fn text_draws(
-    font: &BitFont,
-    csf: Option<&CsfFile>,
+    app: &AppState,
     theme: SidebarTheme,
     layout: &PauseMenuLayout,
-    states: [PauseMenuButtonState; 8],
+    states: [PauseMenuButtonState; PauseMenuButton::ALL.len()],
     help: Option<LauncherStatusHelp>,
     shared_pause_caption: Option<&str>,
 ) -> Vec<ShellTextDraw> {
+    let font = &app.renderer.bit_font;
+    let csf = app.process_assets.csf.as_ref();
     let mut draws = Vec::new();
     for (button, rect) in layout.buttons() {
         let state = states[button as usize];
-        let label = if button == PauseMenuButton::SharedPause {
-            shared_pause_caption
-                .map(crate::i18n::tr)
-                .unwrap_or_default()
-        } else if button == PauseMenuButton::Resume && shared_pause_caption.is_some() {
-            crate::i18n::tr("VERA:ReturnToGame")
-        } else if button == PauseMenuButton::Keyboard {
-            // BBB's 0x52C caption.
-            caption(csf, "GUI:Keyboard")
-        } else {
-            let control = layout.template.control(button).expect("template button");
-            caption(csf, control.csf_key)
-        };
+        let label =
+            if let Some(key) = crate::app::input::pause_menu::match_control_caption(app, button) {
+                crate::i18n::tr(key)
+            } else if button == PauseMenuButton::SharedPause {
+                shared_pause_caption
+                    .map(crate::i18n::tr)
+                    .unwrap_or_default()
+            } else if button == PauseMenuButton::Resume && shared_pause_caption.is_some() {
+                crate::i18n::tr("VERA:ReturnToGame")
+            } else if button == PauseMenuButton::Keyboard {
+                // BBB's 0x52C caption.
+                caption(csf, "GUI:Keyboard")
+            } else {
+                let control = layout.template.control(button).expect("template button");
+                caption(csf, control.csf_key)
+            };
         draws.push(text_draw(
             font,
             &label,
@@ -164,7 +168,7 @@ pub(crate) fn render_pause_menu_shell(
     state: &mut AppState,
     encoder: &mut wgpu::CommandEncoder,
     destination: &wgpu::Texture,
-    buttons: [PauseMenuButtonState; 8],
+    buttons: [PauseMenuButtonState; PauseMenuButton::ALL.len()],
 ) -> anyhow::Result<()> {
     let in_game_shell::InGameShellGeometry {
         width,
@@ -189,15 +193,7 @@ pub(crate) fn render_pause_menu_shell(
     let font = &state.renderer.bit_font;
     let csf = state.process_assets.csf.as_ref();
     let theme = crate::app::presentation::sidebar_render::current_sidebar_theme(state);
-    let mut texts = text_draws(
-        font,
-        csf,
-        theme,
-        &layout,
-        buttons,
-        help,
-        shared_pause_caption,
-    );
+    let mut texts = text_draws(state, theme, &layout, buttons, help, shared_pause_caption);
     let mut controls = Vec::new();
     let mut overlay = in_game_shell::ShellFrameOverlay::default();
     let page = state.match_state.match_presentation.options_page.as_ref();

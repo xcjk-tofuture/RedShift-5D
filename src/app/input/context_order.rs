@@ -2177,7 +2177,9 @@ pub(crate) fn try_queue_context_order(
     target: ContextOrderTarget,
     select_friendly_clicks: bool,
 ) -> bool {
-    if !state.match_state.sim_runtime.is_installed() {
+    if !state.match_state.sim_runtime.is_installed()
+        || super::control_modes::rts_delegated(state)
+    {
         return false;
     }
     let (target_rx, target_ry) = match target {
@@ -3429,6 +3431,9 @@ pub(crate) fn queue_formation_line(
     state: &mut AppState,
     path: &crate::app::input::formation_line::FormationPath,
 ) -> bool {
+    if super::control_modes::rts_delegated(state) {
+        return false;
+    }
     let order_mode = state.match_state.input.queued_order_mode;
     let Some(owner) = preferred_local_owner(state) else {
         return false;

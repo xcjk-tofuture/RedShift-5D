@@ -1021,7 +1021,9 @@ pub(crate) fn try_schedule_command(
     owner: &str,
     payload: Command,
 ) -> Option<u64> {
-    if state.match_state.match_diagnostics.is_replay_playback() {
+    if state.match_state.match_diagnostics.is_replay_playback()
+        || !super::control_modes::admits_player_command(state, &payload)
+    {
         return None;
     }
     // The relay owns a fixed match clock. Native connection/speed controls
@@ -1141,6 +1143,9 @@ pub(crate) fn schedule_command(state: &mut AppState, owner: &str, payload: Comma
 }
 
 pub(super) fn selection_input_has_capacity(state: &mut AppState, count: usize) -> bool {
+    if super::control_modes::rts_delegated(state) {
+        return false;
+    }
     let blocked = state
         .match_state
         .sim_runtime

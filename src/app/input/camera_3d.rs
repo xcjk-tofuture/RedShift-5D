@@ -11,6 +11,8 @@ use std::f32::consts::{FRAC_PI_4, TAU};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
+use super::control_modes::{PlayMode, play_mode};
+
 const DEFAULT_YAW: f32 = FRAC_PI_4;
 const DEFAULT_PITCH: f32 = 0.523_598_8; // Exact 30-degree dimetric RA2 tilt
 const DEFAULT_DISTANCE: f32 = 24.0;
@@ -559,7 +561,11 @@ fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
     {
         rt.simulation.set_fps_combat_scales(rof_percent, range_percent);
         rt.simulation.set_fps_viewer_name(viewer_name.as_deref());
-        rt.simulation.set_fps_controlled_entity(unit_id);
+        if let Some(id) = unit_id {
+            rt.simulation.take_fps_unit_control(id, &rt.resources.rules);
+        } else {
+            rt.simulation.set_fps_controlled_entity(None);
+        }
     }
 }
 
@@ -682,6 +688,24 @@ fn is_valid_fps_entity(ent: &ObjectRecord) -> bool {
         && ent.health.current() > 0
 }
 
+fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
+    if !is_valid_fps_entity(ent) {
+        return false;
+    }
+    let mode = play_mode(state);
+    mode != PlayMode::Cooperative
+        || mode.can_attach(
+            state.match_state.sim_runtime.presentation()
+                .and_then(|runtime| runtime.simulation.session().current_house()),
+            ent.owner(),
+        )
+}
+
+/// Camera attachment alone never grants direct unit inputs.
+fn controls_attached_unit(state: &AppState) -> bool {
+    play_mode(state).controls_unit() && state.match_state.input.camera_3d.fps_unit_id.is_some()
+}
+
 fn is_preferred_auto_fps_entity(sim: &crate::sim::world::Simulation, ent: &ObjectRecord) -> bool {
     if !is_valid_fps_entity(ent) {
         return false;
@@ -774,7 +798,7 @@ fn find_nearest_fps_unit(
     let mut best_fallback: Option<(u64, f32)> = None;
     for ent in frame.objects() {
         let id = ent.stable_id();
-        if Some(id) == exclude_id || !is_valid_fps_entity(ent) {
+        if Some(id) == exclude_id || !can_attach_to_unit(state, ent) {
             continue;
         }
         let ux = ent.position.rx() as f32 + ent.position.sub_x().to_num::<f32>() / 256.0;
@@ -796,7 +820,8 @@ fn find_nearest_fps_unit(
     best_combat.or(best_fallback).map(|(id, _)| id)
 }
 
-/// Possess ANY alive mobile unit (friendly, enemy, AI, or neutral) in standalone FPS mode.
+/// Attach the camera to a mobile unit. A control preset may give the player
+/// the controls or leave its original mission running for a follow camera.
 pub(crate) fn possess_fps_unit(
     state: &mut AppState,
     unit_id: u64,
@@ -807,7 +832,7 @@ pub(crate) fn possess_fps_unit(
         let sim = &rt.simulation;
         let frame = state.match_state.sim_runtime.frame()?;
         let ent = frame.object(unit_id)?;
-        if !is_valid_fps_entity(ent) {
+        if !can_attach_to_unit(state, ent) {
             return None;
         }
         let owner = sim.interner().resolve(ent.owner()).to_owned();
@@ -819,13 +844,16 @@ pub(crate) fn possess_fps_unit(
             type_name,
             ent.mission.effective().known(),
             facing_u16,
+            sim.session().game_mode().is_network(),
         ))
     });
-    let Some((cat, owner, type_name, prev_mission, facing_u16)) = info else {
+    let Some((cat, owner, type_name, prev_mission, facing_u16, network)) = info else {
         return false;
     };
 
-    if let Some(prev_id) = state.match_state.input.camera_3d.fps_unit_id
+    let has_control = play_mode(state).controls_unit();
+    if has_control
+        && let Some(prev_id) = state.match_state.input.camera_3d.fps_unit_id
         && prev_id != unit_id
         && state.match_state.input.camera_3d.fps_was_moving_keys
         && let Some(prev_owner) = state.match_state.input.camera_3d.fps_unit_owner.clone()
@@ -864,29 +892,57 @@ pub(crate) fn possess_fps_unit(
     cam.fps_prev_vet_rank = None;
     cam.fps_promote_banner = None;
     cam.clear_drag();
-    sync_sim_fps_control(state, Some(unit_id));
-    // Halt any stale AI waypoint/factory-exit/bunker-enter order upon hijack so player has full control.
-    crate::app::input::commands::schedule_command(
-        state,
-        &owner,
-        crate::sim::command::Command::Stop { entity_id: unit_id },
-    );
+    if has_control {
+        sync_sim_fps_control(state, Some(unit_id));
+        if network {
+            crate::app::input::commands::schedule_command(
+                state,
+                &owner,
+                crate::sim::command::Command::Stop { entity_id: unit_id },
+            );
+        }
+    }
     sync_fps_camera_pose(state);
     log::info!(
-        "FPS possessed unit_id={} type={} owner={} prev_mission={:?}",
+        "FPS attached unit_id={} type={} owner={} prev_mission={:?}",
         unit_id,
         type_name,
         owner,
         prev_mission
     );
     if announce {
-        let msg = format!(
-            "FPS 已接管 [{type_name}] (阵营: {owner}) | WASD 移动 | 左键连射 | 右键开镜 | E 夺取/切换 | C 脱离 | V 退出"
-        );
+        let msg = if has_control {
+            format!("FPS 已接管 [{type_name}] | WASD 移动 | 左键连射 | 右键开镜 | E 接管 | C 脱离 | V 退出")
+        } else {
+            format!("正在跟随 [{type_name}] | E 切换单位 | C 脱离 | V 退出")
+        };
         crate::app::input::messages::post_selection_navigation_text(state, &msg);
     }
     state.platform.window.request_redraw();
     true
+}
+
+pub(super) fn apply_play_mode(state: &mut AppState, previous: PlayMode) {
+    let mode = play_mode(state);
+    let Some(id) = state.match_state.input.camera_3d.fps_unit_id else {
+        return;
+    };
+    let valid = state.match_state.sim_runtime.frame()
+        .and_then(|frame| frame.object(id))
+        .is_some_and(|entity| can_attach_to_unit(state, entity));
+    if !valid {
+        eject_to_fps_ghost(state);
+    } else if !mode.controls_unit() {
+        let cam = &mut state.match_state.input.camera_3d;
+        cam.fps_firing_held = false;
+        cam.fps_ads_held = false;
+        cam.fps_was_moving_keys = false;
+        cam.last_sent_firing_held = None;
+        cam.last_sent_direct_move = None;
+        sync_sim_fps_control(state, None);
+    } else if !previous.controls_unit() {
+        possess_fps_unit(state, id, false, false);
+    }
 }
 
 /// Enter or exit Standalone 3D FPS Mode (`V` key).
@@ -926,14 +982,14 @@ pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
             .sim_runtime
             .frame()
             .and_then(|f| f.object(pid))
-            .is_some_and(is_valid_fps_entity)
+            .is_some_and(|ent| can_attach_to_unit(state, ent))
     });
 
     // 2. Currently selected mobile unit (ANY house)
     let selected = picked.or_else(|| {
         state.match_state.sim_runtime.frame().and_then(|f| {
             f.objects()
-                .filter(|e| is_valid_fps_entity(e) && e.selection.is_selected())
+                .filter(|e| can_attach_to_unit(state, e) && e.selection.is_selected())
                 .min_by_key(|e| e.stable_id())
                 .map(|e| e.stable_id())
         })
@@ -965,7 +1021,7 @@ pub(crate) fn find_hijack_target_under_reticle(state: &AppState) -> Option<u64> 
             .sim_runtime
             .frame()
             .and_then(|f| f.object(pid))
-            .is_some_and(is_valid_fps_entity)
+            .is_some_and(|ent| can_attach_to_unit(state, ent))
     }) {
         return Some(pid);
     }
@@ -975,7 +1031,7 @@ pub(crate) fn find_hijack_target_under_reticle(state: &AppState) -> Option<u64> 
     let mut best: Option<(u64, f32)> = None;
     for ent in frame.objects() {
         let id = ent.stable_id();
-        if Some(id) == current_id || !is_valid_fps_entity(ent) {
+        if Some(id) == current_id || !can_attach_to_unit(state, ent) {
             continue;
         }
         let (base, ext) = entity_3d_bounds_for_pos(state, ent.category(), &ent.position, ent.type_ref());
@@ -1022,67 +1078,15 @@ pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
     possess_fps_unit(state, next_id, aimed.is_none(), true)
 }
 
-/// Cycle through live mobile units in the battlefield (`MouseWheel` in FPS mode).
-pub(crate) fn cycle_fps_unit(state: &mut AppState, forward: bool) -> bool {
-    if !state.match_state.input.camera_3d.fps_active {
-        return false;
-    }
-    let current_id = state.match_state.input.camera_3d.fps_unit_id;
-    let mut ids: Vec<u64> = state
-        .match_state
-        .sim_runtime
-        .presentation()
-        .and_then(|rt| {
-            let sim = &rt.simulation;
-            let frame = state.match_state.sim_runtime.frame()?;
-            let preferred: Vec<u64> = frame
-                .objects()
-                .filter(|e| is_preferred_auto_fps_entity(sim, e))
-                .map(|e| e.stable_id())
-                .collect();
-            Some(if !preferred.is_empty() {
-                preferred
-            } else {
-                frame
-                    .objects()
-                    .filter(|e| is_valid_fps_entity(e))
-                    .map(|e| e.stable_id())
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
-    if ids.is_empty() {
-        return false;
-    }
-    ids.sort_unstable();
-    let next_id = match current_id.and_then(|cid| ids.iter().position(|&x| x == cid)) {
-        Some(idx) if ids.len() > 1 => {
-            if forward {
-                ids[(idx + 1) % ids.len()]
-            } else {
-                ids[(idx + ids.len() - 1) % ids.len()]
-            }
-        }
-        _ => ids[0],
-    };
-    possess_fps_unit(state, next_id, true, true)
-}
-
 /// Eject from the currently piloted unit into FPS Ghost Free-Roam (`C` key when piloting).
 pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
-    let cam = &mut state.match_state.input.camera_3d;
+    let cam = &state.match_state.input.camera_3d;
     if !cam.fps_active {
         return false;
     }
-    let prev_id = cam.fps_unit_id.take();
-    let prev_owner = cam.fps_unit_owner.take();
-    let was_moving = cam.fps_was_moving_keys;
-    cam.fps_base_world_y = None;
-    cam.fps_was_moving_keys = false;
-    cam.fps_ghost_y_offset = cam.fps_ghost_y_offset.max(0.8);
-    if let Some(pid) = prev_id
-        && was_moving
-        && let Some(owner) = prev_owner
+    if let Some(pid) = cam.fps_unit_id
+        && cam.fps_was_moving_keys && controls_attached_unit(state)
+        && let Some(owner) = cam.fps_unit_owner.clone()
     {
         crate::app::input::commands::schedule_command(
             state,
@@ -1090,6 +1094,12 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
             crate::sim::command::Command::Stop { entity_id: pid },
         );
     }
+    let cam = &mut state.match_state.input.camera_3d;
+    cam.fps_unit_id = None;
+    cam.fps_unit_owner = None;
+    cam.fps_base_world_y = None;
+    cam.fps_was_moving_keys = false;
+    cam.fps_ghost_y_offset = cam.fps_ghost_y_offset.max(0.8);
     sync_sim_fps_direct_move(state, None);
     sync_sim_fps_control(state, None);
     crate::app::input::messages::post_selection_navigation_text(
@@ -1103,20 +1113,10 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
 /// Exit Standalone 3D FPS mode cleanly back into 3D tactical camera (never exits 3D to 2D).
 pub(crate) fn exit_fps_roleplay(state: &mut AppState, stop_moving: bool) {
     let was_active = state.match_state.input.camera_3d.fps_active;
-    let prev_id = state.match_state.input.camera_3d.fps_unit_id.take();
-    let prev_owner = state.match_state.input.camera_3d.fps_unit_owner.take();
-    let was_moving = state.match_state.input.camera_3d.fps_was_moving_keys;
-    state.match_state.input.camera_3d.fps_active = false;
-    state.match_state.input.camera_3d.fps_base_world_y = None;
-    state.match_state.input.camera_3d.fps_ghost_y_offset = 0.0;
-    state.match_state.input.camera_3d.fps_was_moving_keys = false;
-    state.match_state.input.camera_3d.fps_prev_vet_rank = None;
-    state.match_state.input.camera_3d.fps_promote_banner = None;
-    state.match_state.input.camera_3d.clear_drag();
-    if let Some(unit_id) = prev_id
-        && stop_moving
-        && was_moving
-        && let Some(owner) = prev_owner
+    let cam = &state.match_state.input.camera_3d;
+    if let Some(unit_id) = cam.fps_unit_id
+        && stop_moving && cam.fps_was_moving_keys && controls_attached_unit(state)
+        && let Some(owner) = cam.fps_unit_owner.clone()
     {
         crate::app::input::commands::schedule_command(
             state,
@@ -1124,6 +1124,15 @@ pub(crate) fn exit_fps_roleplay(state: &mut AppState, stop_moving: bool) {
             crate::sim::command::Command::Stop { entity_id: unit_id },
         );
     }
+    state.match_state.input.camera_3d.fps_unit_id = None;
+    state.match_state.input.camera_3d.fps_unit_owner = None;
+    state.match_state.input.camera_3d.fps_active = false;
+    state.match_state.input.camera_3d.fps_base_world_y = None;
+    state.match_state.input.camera_3d.fps_ghost_y_offset = 0.0;
+    state.match_state.input.camera_3d.fps_was_moving_keys = false;
+    state.match_state.input.camera_3d.fps_prev_vet_rank = None;
+    state.match_state.input.camera_3d.fps_promote_banner = None;
+    state.match_state.input.camera_3d.clear_drag();
     sync_sim_fps_direct_move(state, None);
     sync_sim_fps_control(state, None);
     if was_active {
@@ -1168,7 +1177,7 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     };
     let sim = &rt.simulation;
     let raw_ent = frame.object(unit_id);
-    let alive_ent = raw_ent.filter(|ent| is_valid_fps_entity(ent));
+    let alive_ent = raw_ent.filter(|ent| can_attach_to_unit(state, ent));
     let Some(ent) = alive_ent else {
         let (exists, alive, in_limbo, hp, mission) = raw_ent.map_or(
             (false, false, false, 0, None),
@@ -1200,9 +1209,9 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         cam.fps_ghost_y_offset = 1.0;
         sync_sim_fps_control(state, None);
         let msg = if exists && alive && in_limbo {
-            "座驾已进入建筑或载具！已保持 FPS 自由视角（对准任意单位按 E 接管，滚轮切换，V 退出）"
+            "座驾已进入建筑或载具！已保持 FPS 自由视角（对准单位按 E，V 退出）"
         } else {
-            "座驾已被摧毁！已保持 FPS 自由视角（对准任意单位按 E 接管，滚轮切换，V 退出）"
+            "座驾已被摧毁！已保持 FPS 自由视角（对准单位按 E，V 退出）"
         };
         crate::app::input::messages::post_selection_navigation_text(state, msg);
         return;
@@ -1322,6 +1331,14 @@ pub(crate) fn handle_fps_mouse_button(
     if !is_fps_input_captured(state) {
         return false;
     }
+    if !play_mode(state).controls_unit() {
+        if pressed && (button == MouseButton::Middle ||
+            button == MouseButton::Left && state.match_state.input.camera_3d.fps_unit_id.is_none())
+        {
+            hijack_aimed_or_nearest_unit(state);
+        }
+        return true;
+    }
     match button {
         MouseButton::Left => {
             state.match_state.input.camera_3d.fps_firing_held = pressed;
@@ -1364,6 +1381,9 @@ fn fps_tracer_style_for_type(type_upper: &str) -> ([f32; 3], bool) {
 
 /// Fire a genuine 3D projectile from the possessed unit toward the crosshair convergence point.
 pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
+    if !controls_attached_unit(state) {
+        return false;
+    }
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return false;
     };
@@ -1788,6 +1808,9 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
 
 /// Deploy or undeploy the possessed unit (`G` key in first-person mode).
 pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
+    if !controls_attached_unit(state) {
+        return false;
+    }
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return false;
     };
@@ -2129,15 +2152,12 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     true
 }
 
-/// Cycle FPS target units on wheel in FPS mode, or zoom orbit distance in 3D tactical mode (including Tab locked view).
+/// Zoom orbit distance in 3D tactical mode. FPS keeps the attached unit on the wheel.
 pub(crate) fn handle_mouse_wheel(state: &mut AppState, lines: f32) -> bool {
     if !state.match_state.input.camera_3d.enabled {
         return false;
     }
     if state.match_state.input.camera_3d.fps_active {
-        if lines.abs() > 0.01 {
-            cycle_fps_unit(state, lines > 0.0);
-        }
         return true;
     }
     if !crate::app::input::camera::cursor_over_battlefield(state) {
@@ -2221,6 +2241,9 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             state.platform.window.request_redraw();
         }
         if let Some(fps_id) = state.match_state.input.camera_3d.fps_unit_id {
+            if !controls_attached_unit(state) {
+                return;
+            }
             let sprint = held.contains(&KeyCode::ShiftLeft) || held.contains(&KeyCode::ShiftRight);
             let aim_yaw_rad = if state.match_state.input.camera_3d.fps_third_person {
                 if let Some((eye, vp_mat, vp)) = active_camera_state_and_vp(state) {
@@ -2591,7 +2614,7 @@ pub(crate) fn toggle_fps_third_person(state: &mut AppState) {
 /// Toggle vertical takeoff / landing state (`F` key) for airborne-capable FPS units.
 pub(crate) fn toggle_fps_air_takeoff_land(state: &mut AppState) {
     let cam = &state.match_state.input.camera_3d;
-    if !cam.fps_active || cam.fps_unit_id.is_none() {
+    if !cam.fps_active || !controls_attached_unit(state) {
         return;
     }
     if !cam.fps_unit_air_capable {
@@ -2742,6 +2765,19 @@ fn ray_intersect_terrain_forward(
         t += step;
     }
     None
+}
+
+pub(super) fn pick_ground_cell(state: &AppState, x: f32, y: f32) -> Option<(u16, u16)> {
+    let (eye, view_proj, viewport) = active_camera_state_and_vp(state)?;
+    let (origin, direction) = screen_ray_from_vp(eye, view_proj, viewport, x, y)?;
+    let runtime = state.match_state.sim_runtime.presentation()?;
+    let terrain = runtime.simulation.resolved_terrain()?;
+    let (rx, ry, _, _) = ray_intersect_terrain_forward(Some(terrain), origin, direction)?;
+    if rx < 0.0 || ry < 0.0 {
+        return None;
+    }
+    let cell = (rx.floor() as u16, ry.floor() as u16);
+    terrain.cell(cell.0, cell.1).map(|_| cell)
 }
 
 fn ray_intersect_terrain(

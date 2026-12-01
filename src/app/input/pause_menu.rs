@@ -2,6 +2,7 @@
 //! FF; rendering and hit-testing share the loaded side-art geometry
 //! (72FC60,60B000,60B350,60B7A0).
 
+use crate::app::input::control_modes::{self, AiOrder, PlayMode};
 use crate::app::match_runtime::session::{PauseEventLimiters, SessionMode, WallBucketTimer};
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::{App, AppState};
@@ -156,6 +157,15 @@ pub(crate) fn current_layout(state: &AppState) -> Option<PauseMenuLayout> {
         Some(Category::Gameplay) => layout.raise_internet_group(),
         Some(_) => layout.internet = None,
         None => {}
+    }
+    if category == Some(Category::GameControls) && control_modes::modes_available(state) {
+        layout.show_match_controls(
+            shell.width,
+            shell.height,
+            shell.button_size,
+            control_modes::play_mode(state) == PlayMode::Cooperative,
+            control_modes::rts_delegated(state),
+        );
     }
     Some(layout)
 }
@@ -495,7 +505,37 @@ fn close_page(state: &mut AppState, apply_speed: bool) {
     }
 }
 
-pub(crate) fn button_states(state: &AppState) -> [PauseMenuButtonState; 8] {
+fn button_mode(button: PauseMenuButton) -> Option<PlayMode> {
+    match button {
+        PauseMenuButton::PlayManual => Some(PlayMode::Manual),
+        PauseMenuButton::PlayCooperative => Some(PlayMode::Cooperative),
+        PauseMenuButton::PlayObserver => Some(PlayMode::Observer),
+        _ => None,
+    }
+}
+
+pub(crate) fn match_control_caption(
+    state: &AppState,
+    button: PauseMenuButton,
+) -> Option<&'static str> {
+    use PauseMenuButton::*;
+    Some(match button {
+        PlayManual => "VERA:PlayModeManual",
+        PlayCooperative => "VERA:PlayModeCooperative",
+        PlayObserver => "VERA:PlayModeObserver",
+        RtsHandoff if control_modes::rts_delegated(state) => "VERA:TakeRtsControl",
+        RtsHandoff => "VERA:DelegateRtsControl",
+        AiAttack => "VERA:RtsOrderAttack",
+        AiGuard => "VERA:RtsOrderGuard",
+        AiDefend => "VERA:RtsOrderDefend",
+        AiRally => "VERA:RtsOrderRally",
+        _ => return None,
+    })
+}
+
+pub(crate) fn button_states(
+    state: &AppState,
+) -> [PauseMenuButtonState; PauseMenuButton::ALL.len()] {
     let interaction = state.match_state.match_presentation.pause_menu_interaction;
     // Native4F17D9..4F1832 applies559C20 eligibility to Load/Delete only, and
     // only in modes0/5; BBA/FF have neither control.
@@ -506,11 +546,13 @@ pub(crate) fn button_states(state: &AppState) -> [PauseMenuButtonState; 8] {
         .options_page
         .as_ref()
         .is_some_and(|page| page.dialog.category() == Category::GameControls);
+    let mode = control_modes::play_mode(state);
     PauseMenuButton::ALL.map(|button| PauseMenuButtonState {
         pressed: interaction.is_pressed(button),
         // C5 timer highlighting is separate from pointer hover. VERA lights
         // Game Controls while its page shows, as a tab.
-        highlighted: button == PauseMenuButton::GameControls && controls_page,
+        highlighted: (button == PauseMenuButton::GameControls && controls_page)
+            || button_mode(button) == Some(mode),
         enabled: if button == PauseMenuButton::SharedPause {
             multiplayer_control(state).is_some_and(|control| control.enabled)
         } else {
@@ -536,6 +578,19 @@ pub(crate) fn hovered_help(state: &AppState) -> Option<LauncherStatusHelp> {
     let hovered = presentation.pause_menu_interaction.hovered?;
     if hovered == PauseMenuButton::Keyboard {
         return Some(LauncherStatusHelp::Csf(IN_GAME_KEYBOARD_HELP));
+    }
+    if match_control_caption(state, hovered).is_some() {
+        return Some(LauncherStatusHelp::Vera(match hovered {
+            PauseMenuButton::PlayManual => "VERA:PlayModeManualHelp",
+            PauseMenuButton::PlayCooperative => "VERA:PlayModeCooperativeHelp",
+            PauseMenuButton::PlayObserver => "VERA:PlayModeObserverHelp",
+            PauseMenuButton::RtsHandoff => "VERA:RtsHandoffHelp",
+            PauseMenuButton::AiAttack => "VERA:RtsOrderAttackHelp",
+            PauseMenuButton::AiGuard => "VERA:RtsOrderGuardHelp",
+            PauseMenuButton::AiDefend => "VERA:RtsOrderDefendHelp",
+            PauseMenuButton::AiRally => "VERA:RtsOrderRallyHelp",
+            _ => return None,
+        }));
     }
     template.control(hovered)?.help.map(LauncherStatusHelp::Csf)
 }
@@ -678,6 +733,26 @@ fn activate(state: &mut AppState, button: PauseMenuButton) {
             state,
             crate::ui::shell::keyboard::KeyboardParent::GameControls,
         ),
+        PauseMenuButton::PlayManual
+        | PauseMenuButton::PlayCooperative
+        | PauseMenuButton::PlayObserver => {
+            if let Some(mode) = button_mode(button) {
+                control_modes::set_play_mode(state, mode);
+            }
+        }
+        PauseMenuButton::RtsHandoff => {
+            control_modes::toggle_rts_control(state);
+        }
+        PauseMenuButton::AiAttack => activate_ai_order(state, AiOrder::Attack),
+        PauseMenuButton::AiGuard => activate_ai_order(state, AiOrder::Guard),
+        PauseMenuButton::AiDefend => activate_ai_order(state, AiOrder::Defend),
+        PauseMenuButton::AiRally => activate_ai_order(state, AiOrder::Rally),
+    }
+}
+
+fn activate_ai_order(state: &mut AppState, order: AiOrder) {
+    if control_modes::issue_ai_order(state, order) {
+        activate(state, PauseMenuButton::Resume);
     }
 }
 

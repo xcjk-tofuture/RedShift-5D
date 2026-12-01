@@ -36,6 +36,8 @@ pub(crate) struct MatchDiagnosticsState {
     replay_playback: Option<ReplayPlaybackState>,
     replay_capture_output: Option<PathBuf>,
     replay_artifact_sha256: Option<String>,
+    /// RTS delegation changes the live world outside the recorded input stream.
+    pub(crate) replay_excluded_by_rts_delegation: bool,
     /// The startup refusal the active segment already logged.
     replay_startup_refusal: Option<String>,
 }
@@ -488,7 +490,7 @@ impl MatchDiagnosticsState {
         &mut self,
         runtime: &crate::sim::runtime::SimRuntime,
     ) -> Option<&mut ReplayLog> {
-        if self.is_replay_playback() {
+        if self.is_replay_playback() || self.replay_excluded_by_rts_delegation {
             return None;
         }
         // Trainer changes are deliberately outside the ordinary command log.

@@ -327,6 +327,7 @@ pub(super) fn render_3d_tactical_pass(
         .retain(|(_, _, born)| now_secs - *born <= 2.60);
 
     let impact_owner = crate::app::input::commands::preferred_local_owner(state);
+    let directly_controlled = crate::app::input::control_modes::play_mode(state).controls_unit();
     let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() else {
         return;
     };
@@ -963,7 +964,9 @@ pub(super) fn render_3d_tactical_pass(
             let mut shp_anchor_idx: Option<usize> = None;
             let mut replaced = false;
             let mut base_model_h = 0.0_f32;
-            let is_fps_self_3p = Some(entity.stable_id()) == fps_unit_id && cam_state.fps_third_person;
+            let is_fps_self_3p = Some(entity.stable_id()) == fps_unit_id
+                && cam_state.fps_third_person
+                && directly_controlled;
             let slope_type = live_terrain
                 .and_then(|t| t.cell(pos.rx(), pos.ry()))
                 .map_or(0, |c| if c.slope_type <= 16 { c.slope_type } else { 0 });

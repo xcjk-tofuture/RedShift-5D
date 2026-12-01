@@ -309,6 +309,7 @@ pub(crate) struct MatchInputState {
     saved_building_placement: Option<SavedBuildingPlacement>,
     /// Free-camera orbital state for the toggleable 3D tactical view (`F3`).
     pub(crate) camera_3d: super::camera_3d::Camera3DState,
+    pub(crate) control_mode: super::control_modes::ControlModeState,
 }
 
 /// `DisplayClass +0x1174`, kept here as the foundation's top-left Cell, and `+0x1181`,
@@ -594,6 +595,7 @@ impl MatchInputState {
             cursor_coordinates: false,
             retail_screenshot_requested: false,
             camera_3d: super::camera_3d::Camera3DState::default(),
+            control_mode: super::control_modes::ControlModeState::default(),
         }
     }
 

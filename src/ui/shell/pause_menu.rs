@@ -34,6 +34,14 @@ pub enum PauseMenuButton {
     /// gamemd opens from BBB's 0x52C. [`PauseMenuLayout::add_options_button`]
     /// places it under the Options button where the sidebar has a row for it.
     Keyboard,
+    PlayManual,
+    PlayCooperative,
+    PlayObserver,
+    RtsHandoff,
+    AiAttack,
+    AiGuard,
+    AiDefend,
+    AiRally,
 }
 
 impl PauseMenuButton {
@@ -45,7 +53,7 @@ impl PauseMenuButton {
         Self::Abort,
         Self::Resume,
     ];
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 16] = [
         Self::GameControls,
         Self::Load,
         Self::Save,
@@ -54,6 +62,14 @@ impl PauseMenuButton {
         Self::Resume,
         Self::SharedPause,
         Self::Keyboard,
+        Self::PlayManual,
+        Self::PlayCooperative,
+        Self::PlayObserver,
+        Self::RtsHandoff,
+        Self::AiAttack,
+        Self::AiGuard,
+        Self::AiDefend,
+        Self::AiRally,
     ];
 }
 
@@ -343,7 +359,7 @@ pub const OPTIONS_COLUMN: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PauseMenuLayout {
     pub template: PauseMenuTemplate,
-    buttons: [Option<RectPx>; 8],
+    buttons: [Option<RectPx>; PauseMenuButton::ALL.len()],
     /// The rows of the Options page's own sidebar buttons, of which
     /// [`Self::page_column`] gives the first `shown_rows`.
     page_rows: [RectPx; OPTIONS_COLUMN],
@@ -363,8 +379,39 @@ impl PauseMenuLayout {
         self.template
             .buttons()
             .iter()
-            .chain([&PauseMenuButton::SharedPause, &PauseMenuButton::Keyboard])
+            .chain(&PauseMenuButton::ALL[PauseMenuButton::NATIVE.len()..])
             .filter_map(|button| Some((*button, self.button(*button)?)))
+    }
+
+    /// The controls occupy the space to the right of the Game Controls page's
+    /// sliders, leaving the stock sidebar and its buttons in place.
+    pub(crate) fn show_match_controls(
+        &mut self,
+        width: i32,
+        height: i32,
+        [button_width, button_height]: [i32; 2],
+        can_handoff: bool,
+        ai_delegated: bool,
+    ) {
+        use PauseMenuButton::*;
+
+        let first = in_game_shell::ordinary_child_rect(
+            RectPx::new(405, 94, button_width, button_height),
+            width,
+            height,
+        );
+        let controls = [PlayManual, PlayCooperative, PlayObserver]
+            .into_iter()
+            .chain(can_handoff.then_some(RtsHandoff))
+            .chain(
+                [AiAttack, AiGuard, AiDefend, AiRally]
+                    .into_iter()
+                    .filter(|_| ai_delegated),
+            );
+        for (row, button) in controls.enumerate() {
+            self.buttons[button as usize] =
+                Some(first.translate(0, row as i32 * (button_height + 4)));
+        }
     }
 
     /// The sidebar rows of the Options page's own buttons, top to bottom:
@@ -447,7 +494,7 @@ impl PauseMenuLayout {
             }
         });
         self.shown_rows = Some(OPTIONS_COLUMN);
-        self.buttons = [None; 8];
+        self.buttons = [None; PauseMenuButton::ALL.len()];
     }
 
     /// FF's group heads the Game Options page, which VERA shows on the left of
@@ -490,7 +537,7 @@ pub fn pause_menu_layout(
     button_size: [i32; 2],
     template: PauseMenuTemplate,
 ) -> PauseMenuLayout {
-    let mut buttons = [None; 8];
+    let mut buttons = [None; PauseMenuButton::ALL.len()];
     for button in template.buttons() {
         let control = template.control(*button).expect("template button");
         let dlu = control.dlu_rect;
@@ -660,6 +707,66 @@ mod tests {
                 assert!(row(5).y <= button_first.button(Resume).unwrap().y);
             }
         }
+    }
+
+    #[test]
+    fn delegated_match_controls_fit_alongside_stock_game_controls() {
+        use crate::ui::main_menu_dialogs::options::{Category, shell::LauncherOptionsLayout};
+        use PauseMenuButton::*;
+
+        let (width, height) = (640, 480);
+        let shell = in_game_shell::allied_fixture_layout(width, height);
+        let mut menu =
+            pause_menu_layout(width, height, shell, [125, 25], PauseMenuTemplate::Offline);
+        menu.add_options_button();
+        let options = LauncherOptionsLayout::in_game(
+            (width, height),
+            menu.page_column(),
+            Category::GameControls,
+            false,
+            true,
+            false,
+            (width as u32, height as u32),
+        );
+        let native = menu;
+        menu.show_match_controls(width, height, [125, 25], true, true);
+        let originals = native
+            .buttons()
+            .map(|(_, rect)| rect)
+            .chain(options.buttons.iter().map(|&(_, rect)| rect))
+            .chain(options.labels.iter().map(|&(rect, _)| rect))
+            .chain(options.checkboxes.iter().map(|&(_, rect)| rect))
+            .chain(options.trackbars.iter().map(|&(_, rect)| rect))
+            .collect::<Vec<_>>();
+        let mut previous_bottom = 0;
+        for button in [
+            PlayManual,
+            PlayCooperative,
+            PlayObserver,
+            RtsHandoff,
+            AiAttack,
+            AiGuard,
+            AiDefend,
+            AiRally,
+        ] {
+            let rect = menu.button(button).unwrap();
+            assert!(rect.y >= previous_bottom && rect.y + rect.h < menu.footer.y);
+            for existing in &originals {
+                assert!(
+                    rect.x + rect.w <= existing.x
+                        || existing.x + existing.w <= rect.x
+                        || rect.y + rect.h <= existing.y
+                        || existing.y + existing.h <= rect.y,
+                    "{button:?} overlaps {existing:?}"
+                );
+            }
+            previous_bottom = rect.y + rect.h;
+        }
+        let mut manual = native;
+        manual.show_match_controls(width, height, [125, 25], false, false);
+        assert!(manual.button(PlayObserver).is_some());
+        assert!(manual.button(RtsHandoff).is_none());
+        assert!(manual.button(AiAttack).is_none());
     }
 
     /// The Options column takes Game Controls' row and the six under it, and
