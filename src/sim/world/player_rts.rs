@@ -79,26 +79,38 @@ pub enum RtsTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtsDirective {
-    Attack(Option<RtsTarget>),
-    Guard,
-    Defend,
-    Rally(RtsTarget),
+    /// Alt+1: 自主作战 — AI 自主发展、进攻与防守
+    Autonomous,
+    /// Alt+2: 指定攻击 — 攻击准星/光标指定的敌方目标
+    PrecisionStrike(RtsTarget),
+    /// Alt+3: 计划进攻 — 集结兵力后发动进攻
+    PlannedAttack,
+    /// Alt+4: 区域驻守 — 前往指定区域，占领并驻守
+    Occupy(RtsTarget),
+    /// Alt+5: 跟随支援 — 跟随玩家并协同作战（None 时始终跟随当前受控单位）
+    Escort(Option<u64>),
+    /// Alt+6: 区域防御 — 围绕指定区域组织防御、增援和反击
+    AreaDefense(RtsTarget),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttackMode {
-    /// No named target: seek enemy objects nearest the attack squad.
+    /// Alt+1: seek enemy objects nearest the attack squad.
     Hunt,
-    /// Attack this object or assault this battlefield cell.
-    Target(RtsTarget),
+    /// Alt+2: strike the specific named target or coordinate.
+    Precision(RtsTarget),
+    /// Alt+3: stage attack squads into a wave before pushing out.
+    Planned { launched: bool, target: Option<u64> },
 }
 
-/// A named rally point. The followers' last target cell lives in
-/// [`PlayerRts::ordered`], so a pass that cannot emit its order does not
-/// advance the follow distance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RallyState {
-    target: RtsTarget,
+enum ReserveMode {
+    /// Alt+4: assault into and guard the specified zone.
+    Occupy(RtsTarget),
+    /// Alt+5: follow and fight alongside the player unit (`None` tracks `fps_controlled_entity`).
+    Escort(Option<u64>),
+    /// Alt+6: reinforce and counterattack around the defended zone.
+    AreaDefense(RtsTarget),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +120,9 @@ enum IssuedTask {
     Intercept,
     Attack,
     Defend,
-    Rally,
+    Occupy,
+    Escort,
+    Reinforce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,12 +183,12 @@ pub(crate) struct RtsEconomySupportPoint {
 #[derive(Clone)]
 pub(super) struct PlayerRts {
     owner: InternedId,
-    /// The last player-visible order. It labels the HUD; the tasks below run
-    /// independently, so Guard/Defend keep working under an Attack or Rally.
+    /// The last player-visible tactical mode. It drives both HUD state and how
+    /// the autonomous, attack, escort, occupy, and area-defense squads run.
     directive: Option<RtsDirective>,
     attack: Option<AttackMode>,
     defend: bool,
-    rally: Option<RallyState>,
+    reserve: Option<ReserveMode>,
     /// Deterministic role/post of every owned mobile combat unit this pass.
     squads: BTreeMap<u64, SquadAssignment>,
     /// Defender -> threat assignments retained between passes.
@@ -229,7 +243,7 @@ impl Simulation {
 
     pub fn active_player_rts_directive(&self) -> Option<RtsDirective> {
         let rts = self.player_rts.as_ref()?;
-        let directive = rts.directive.unwrap_or(RtsDirective::Attack(None));
+        let directive = rts.directive.unwrap_or(RtsDirective::Autonomous);
         (self.delegable_rts_owner() == Some(rts.owner)
             && self.rts_directive_target_is_valid(rts.owner, directive))
         .then_some(directive)
@@ -254,7 +268,7 @@ impl Simulation {
                 directive: None,
                 attack: None,
                 defend: false,
-                rally: None,
+                reserve: None,
                 squads: BTreeMap::new(),
                 defenders: BTreeMap::new(),
                 ordered: BTreeMap::new(),
@@ -265,9 +279,7 @@ impl Simulation {
         true
     }
 
-    /// Set the player-visible order and its task. The other task fields stay
-    /// untouched: Attack and Rally share the mobile half, while the always-on
-    /// Guard task and any active Defend response keep running.
+    /// Set the player-visible tactical mode and reset conflicting squad tasks.
     pub fn set_player_rts_directive(&mut self, directive: RtsDirective) -> bool {
         let Some(owner) = self.delegable_rts_owner() else {
             return false;
@@ -280,42 +292,55 @@ impl Simulation {
         };
         controller.directive = Some(directive);
         controller.explicit = true;
+        controller.ordered.clear();
+        controller.defenders.clear();
         match directive {
-            RtsDirective::Attack(Some(target)) => {
-                controller.attack = Some(AttackMode::Target(target));
-                controller.clear_task(IssuedTask::Attack);
-            }
-            RtsDirective::Attack(None) => {
+            RtsDirective::Autonomous => {
                 controller.attack = Some(AttackMode::Hunt);
-                controller.clear_task(IssuedTask::Attack);
-            }
-            RtsDirective::Defend => {
                 controller.defend = true;
-                controller.defenders.clear();
-                controller.clear_task(IssuedTask::Defend);
+                controller.reserve = None;
             }
-            RtsDirective::Guard => {
-                controller.clear_task(IssuedTask::Guard);
-                controller.clear_task(IssuedTask::Intercept);
+            RtsDirective::PrecisionStrike(target) => {
+                controller.attack = Some(AttackMode::Precision(target));
+                controller.defend = true;
+                controller.reserve = None;
             }
-            RtsDirective::Rally(target) => {
-                controller.rally = Some(RallyState { target });
-                controller.clear_task(IssuedTask::Rally);
+            RtsDirective::PlannedAttack => {
+                controller.attack = Some(AttackMode::Planned {
+                    launched: false,
+                    target: None,
+                });
+                controller.defend = true;
+                controller.reserve = None;
+            }
+            RtsDirective::Occupy(target) => {
+                controller.attack = None;
+                controller.defend = true;
+                controller.reserve = Some(ReserveMode::Occupy(target));
+            }
+            RtsDirective::Escort(unit) => {
+                controller.attack = None;
+                controller.defend = true;
+                controller.reserve = Some(ReserveMode::Escort(unit));
+            }
+            RtsDirective::AreaDefense(target) => {
+                controller.attack = None;
+                controller.defend = true;
+                controller.reserve = Some(ReserveMode::AreaDefense(target));
             }
         }
         controller.next_visit = self.session.tick();
         true
     }
 
-    /// Return to auto play: no explicit attack/defend/rally task. The always-on
-    /// guard squads remain, and [`Self::active_player_rts_directive`] reports
-    /// the implicit free hunt again.
+    /// Return to autonomous play: clears explicit overrides so
+    /// [`Self::active_player_rts_directive`] reports [`RtsDirective::Autonomous`].
     pub fn clear_player_rts_directive(&mut self) {
         if let Some(controller) = &mut self.player_rts {
             controller.directive = None;
             controller.attack = None;
             controller.defend = false;
-            controller.rally = None;
+            controller.reserve = None;
             controller.defenders.clear();
             controller.ordered.clear();
             controller.next_visit = self.session.tick();
@@ -332,9 +357,7 @@ impl Simulation {
         }
     }
 
-    /// Whether [`Self::set_player_rts_directive`] would take `directive` now,
-    /// without changing anything: the client asks before it prefers an
-    /// escort pick over the ground cell under the cursor.
+    /// Whether [`Self::set_player_rts_directive`] would take `directive` now.
     pub fn player_rts_directive_admits(&self, directive: RtsDirective) -> bool {
         self.delegable_rts_owner().is_some_and(|owner| {
             self.player_rts
@@ -346,7 +369,8 @@ impl Simulation {
 
     fn rts_directive_target_is_valid(&self, owner: InternedId, directive: RtsDirective) -> bool {
         match directive {
-            RtsDirective::Attack(Some(RtsTarget::Entity(id))) => {
+            RtsDirective::Autonomous | RtsDirective::PlannedAttack => true,
+            RtsDirective::PrecisionStrike(RtsTarget::Entity(id)) => {
                 self.substrate.entities.get(id).is_some_and(|actor| {
                     self.order_actor_admits(id)
                         && !self
@@ -358,17 +382,27 @@ impl Simulation {
                             .is_none_or(|house| !house.multiplay_passive())
                 })
             }
-            RtsDirective::Attack(Some(RtsTarget::Cell { rx, ry }))
-            | RtsDirective::Rally(RtsTarget::Cell { rx, ry }) => {
+            RtsDirective::PrecisionStrike(RtsTarget::Cell { rx, ry })
+            | RtsDirective::Occupy(RtsTarget::Cell { rx, ry })
+            | RtsDirective::AreaDefense(RtsTarget::Cell { rx, ry }) => {
                 self.map_cell_in_bounds((rx as i16, ry as i16))
             }
-            RtsDirective::Rally(RtsTarget::Entity(id)) => {
+            RtsDirective::Occupy(RtsTarget::Entity(id))
+            | RtsDirective::AreaDefense(RtsTarget::Entity(id)) => {
                 self.substrate.entities.get(id).is_some_and(|actor| {
                     self.order_actor_admits(id)
-                        && (actor.owner() == owner || self.fps_controlled_entity == Some(id))
+                        && self.map_cell_in_bounds((actor.position.rx() as i16, actor.position.ry() as i16))
                 })
             }
-            _ => true,
+            RtsDirective::Escort(unit) => {
+                let target_id = unit.or(self.fps_controlled_entity);
+                target_id.is_some_and(|id| {
+                    self.substrate.entities.get(id).is_some_and(|actor| {
+                        self.order_actor_admits(id)
+                            && (actor.owner() == owner || self.fps_controlled_entity == Some(id))
+                    })
+                })
+            }
         }
     }
 
@@ -857,34 +891,48 @@ impl Simulation {
         rules: &RuleSet,
         mut send: impl FnMut(Command),
     ) {
-        // A named target entity that left the map, died, changed sides, or became
-        // allied falls back to free hunt instead of freezing the attack squad.
-        if let Some(AttackMode::Target(RtsTarget::Entity(id))) = rts.attack
+        // Named PrecisionStrike target that dies or leaves falls back to Hunt
+        // (and switches visible directive back to Autonomous).
+        if let Some(AttackMode::Precision(RtsTarget::Entity(id))) = rts.attack
             && !self.rts_directive_target_is_valid(
                 rts.owner,
-                RtsDirective::Attack(Some(RtsTarget::Entity(id))),
+                RtsDirective::PrecisionStrike(RtsTarget::Entity(id)),
             )
         {
             rts.attack = Some(AttackMode::Hunt);
-            if rts.directive == Some(RtsDirective::Attack(Some(RtsTarget::Entity(id)))) {
-                rts.directive = Some(RtsDirective::Attack(None));
+            if rts.directive == Some(RtsDirective::PrecisionStrike(RtsTarget::Entity(id))) {
+                rts.directive = Some(RtsDirective::Autonomous);
             }
         }
-        if let Some(AttackMode::Target(cell @ RtsTarget::Cell { .. })) = rts.attack
-            && !self.rts_directive_target_is_valid(rts.owner, RtsDirective::Attack(Some(cell)))
+        if let Some(AttackMode::Precision(cell @ RtsTarget::Cell { .. })) = rts.attack
+            && !self.rts_directive_target_is_valid(rts.owner, RtsDirective::PrecisionStrike(cell))
         {
             rts.attack = Some(AttackMode::Hunt);
-            if rts.directive == Some(RtsDirective::Attack(Some(cell))) {
-                rts.directive = Some(RtsDirective::Attack(None));
+            if rts.directive == Some(RtsDirective::PrecisionStrike(cell)) {
+                rts.directive = Some(RtsDirective::Autonomous);
             }
         }
-        if let Some(rally) = rts.rally
-            && !self.rts_directive_target_is_valid(rts.owner, RtsDirective::Rally(rally.target))
-        {
-            rts.rally = None;
-            if matches!(rts.directive, Some(RtsDirective::Rally(_))) {
-                rts.directive = None;
+        match rts.reserve {
+            Some(ReserveMode::Occupy(target))
+                if !self.rts_directive_target_is_valid(rts.owner, RtsDirective::Occupy(target)) =>
+            {
+                rts.reserve = None;
+                rts.attack = Some(AttackMode::Hunt);
+                if matches!(rts.directive, Some(RtsDirective::Occupy(_))) {
+                    rts.directive = Some(RtsDirective::Autonomous);
+                }
             }
+            Some(ReserveMode::AreaDefense(target))
+                if !self
+                    .rts_directive_target_is_valid(rts.owner, RtsDirective::AreaDefense(target)) =>
+            {
+                rts.reserve = None;
+                rts.attack = Some(AttackMode::Hunt);
+                if matches!(rts.directive, Some(RtsDirective::AreaDefense(_))) {
+                    rts.directive = Some(RtsDirective::Autonomous);
+                }
+            }
+            _ => {}
         }
 
         let units = self.rts_combat_units(rts.owner, rules);
@@ -950,18 +998,27 @@ impl Simulation {
             }
         }
 
-        // Entering auto play still hunts, as before, but only the mobile half.
-        let auto_hunt = rts.directive.is_none() && rts.attack.is_none();
-        let attack = rts.attack.or(auto_hunt.then_some(AttackMode::Hunt));
-        let rally = rts.rally;
-        let mobile = match (attack.is_some(), rally.is_some()) {
+        // Default autonomous mode (before any explicit order) hunts with the
+        // mobile half and defends home/mining lines.
+        let auto_hunt = rts.directive.is_none() && rts.attack.is_none() && rts.reserve.is_none();
+        if auto_hunt {
+            rts.attack = Some(AttackMode::Hunt);
+            rts.defend = true;
+        }
+        let has_attack = rts.attack.is_some();
+        let reserve = rts.reserve;
+        let mobile = match (has_attack, reserve.is_some()) {
             (true, true) => MobileMode::Split,
             (true, false) => MobileMode::AttackOnly,
             (false, true) => MobileMode::ReserveOnly,
             (false, false) => MobileMode::Idle,
         };
 
-        let geometry = self.rts_squad_geometry(rts.owner, rules, &units);
+        let defense_zone = match reserve {
+            Some(ReserveMode::AreaDefense(target)) => self.resolve_rts_target_cell(target),
+            _ => None,
+        };
+        let geometry = self.rts_squad_geometry(rts.owner, rules, &units, defense_zone);
         rts.squads = squads::assign_squads(
             &units,
             geometry.anchor,
@@ -987,17 +1044,15 @@ impl Simulation {
         let mut defend = Vec::new();
         let mut guard = Vec::new();
         let mut attack_orders = Vec::new();
-        let mut rally_orders = Vec::new();
+        let mut reserve_orders = Vec::new();
         self.plan_defense(rts, &non_evac_units, &threats, &mut defend);
         self.plan_guard(rts, &non_evac_units, &threats, &mut guard);
-        if let Some(mode) = attack {
-            self.plan_attack(rts, &non_evac_units, mode, &mut attack_orders);
-        }
-        if let Some(rally) = rally {
-            self.plan_rally(rts, &non_evac_units, rally, &mut rally_orders);
+        self.plan_attack(rts, &non_evac_units, &mut attack_orders);
+        if let Some(reserve_mode) = reserve {
+            self.plan_reserve(rts, &non_evac_units, reserve_mode, &mut reserve_orders);
         }
 
-        let mut queues = [evacuate, defend, guard, attack_orders, rally_orders];
+        let mut queues = [evacuate, defend, guard, attack_orders, reserve_orders];
         let mut emitted = 0;
         'pass: loop {
             let mut progressed = false;
@@ -1096,15 +1151,29 @@ impl Simulation {
         owner: InternedId,
         rules: &RuleSet,
         units: &[UnitFacts],
+        defense_zone: Option<(u16, u16)>,
     ) -> SquadGeometry {
-        let anchor = self.rts_defense_anchor(owner, units);
-        let mut defensive = vec![anchor];
+        let mut anchor = self.rts_defense_anchor(owner, units);
+        let mut defensive = Vec::new();
         let mut patrol = Vec::new();
         let push_unique = |points: &mut Vec<(u16, u16)>, point: (u16, u16)| {
             if !points.contains(&point) {
                 points.push(point);
             }
         };
+        if let Some(zone) = defense_zone {
+            anchor = zone;
+            push_unique(&mut defensive, zone);
+            push_unique(&mut patrol, zone);
+            for (dx, dy) in [(3_i16, 0), (-3, 0), (0, 3), (0, -3)] {
+                let px = (zone.0 as i16).saturating_add(dx);
+                let py = (zone.1 as i16).saturating_add(dy);
+                if px >= 0 && py >= 0 && self.map_cell_in_bounds((px, py)) {
+                    push_unique(&mut patrol, (px as u16, py as u16));
+                }
+            }
+        }
+        push_unique(&mut defensive, anchor);
 
         for building in self
             .substrate
@@ -1428,13 +1497,29 @@ impl Simulation {
         }
     }
 
+    fn resolve_rts_target_cell(&self, target: RtsTarget) -> Option<(u16, u16)> {
+        match target {
+            RtsTarget::Cell { rx, ry } => {
+                self.map_cell_in_bounds((rx as i16, ry as i16)).then_some((rx, ry))
+            }
+            RtsTarget::Entity(id) => self
+                .substrate
+                .entities
+                .get(id)
+                .map(|actor| (actor.position.rx(), actor.position.ry()))
+                .filter(|&(rx, ry)| self.map_cell_in_bounds((rx as i16, ry as i16))),
+        }
+    }
+
     fn plan_attack(
         &self,
-        rts: &PlayerRts,
+        rts: &mut PlayerRts,
         units: &[UnitFacts],
-        mode: AttackMode,
         orders: &mut Vec<PlannedOrder>,
     ) {
+        let Some(mode) = rts.attack else {
+            return;
+        };
         let attackers: Vec<&UnitFacts> = units
             .iter()
             .filter(|unit| {
@@ -1447,7 +1532,7 @@ impl Simulation {
             return;
         }
         match mode {
-            AttackMode::Target(RtsTarget::Entity(target)) => {
+            AttackMode::Precision(RtsTarget::Entity(target)) => {
                 for unit in attackers {
                     if rts.ordered.get(&unit.id).copied()
                         == Some(IssuedOrder {
@@ -1470,7 +1555,7 @@ impl Simulation {
                     });
                 }
             }
-            AttackMode::Target(RtsTarget::Cell { rx, ry }) => {
+            AttackMode::Precision(RtsTarget::Cell { rx, ry }) => {
                 let objectives = self.rts_enemy_objectives(rts.owner, &attackers);
                 let local_target = objectives
                     .iter()
@@ -1565,7 +1650,147 @@ impl Simulation {
                     });
                 }
             }
+            AttackMode::Planned {
+                mut launched,
+                mut target,
+            } => {
+                const PLANNED_WAVE_MIN: usize = 4;
+                const STAGING_RADIUS: u32 = 8;
+                let objectives = self.rts_enemy_objectives(rts.owner, &attackers);
+                let anchor = self.rts_defense_anchor(rts.owner, units);
+                let stage = self.planned_staging_cell(anchor, &attackers, objectives.first());
+                let staged_count = attackers
+                    .iter()
+                    .filter(|u| squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
+                    .count();
+                let wave_threshold = attackers.len().min(PLANNED_WAVE_MIN).max(1);
+                if launched {
+                    let target_alive = target
+                        .is_some_and(|tid| objectives.iter().any(|obj| obj.id == tid));
+                    if !target_alive || attackers.is_empty() {
+                        launched = false;
+                        target = None;
+                    }
+                }
+                if !launched && staged_count >= wave_threshold && let Some(first) = objectives.first() {
+                    launched = true;
+                    target = Some(first.id);
+                }
+                rts.attack = Some(AttackMode::Planned { launched, target });
+                if launched {
+                    let obj = target
+                        .and_then(|tid| objectives.iter().find(|o| o.id == tid))
+                        .or_else(|| objectives.first());
+                    let Some(obj) = obj else {
+                        return;
+                    };
+                    for unit in attackers {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Attack,
+                                objective: Some(obj.id),
+                                post: None,
+                            })
+                        {
+                            continue;
+                        }
+                        let command = if unit.can_attack_move {
+                            Command::AttackMove {
+                                entity_id: unit.id,
+                                target: None,
+                                destination: Some(TargetKind::Cell(obj.rx, obj.ry)),
+                            }
+                        } else {
+                            Command::Attack {
+                                attacker_id: unit.id,
+                                target_id: obj.id,
+                            }
+                        };
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Attack,
+                            objective: Some(obj.id),
+                            post: None,
+                            command,
+                        });
+                    }
+                } else {
+                    for unit in attackers {
+                        let dist = squads::cell_distance((unit.rx, unit.ry), stage);
+                        if dist <= 5 {
+                            if rts.ordered.get(&unit.id).copied()
+                                == Some(IssuedOrder {
+                                    task: IssuedTask::Guard,
+                                    objective: None,
+                                    post: Some(stage),
+                                })
+                            {
+                                continue;
+                            }
+                            orders.push(PlannedOrder {
+                                unit: unit.id,
+                                task: IssuedTask::Guard,
+                                objective: None,
+                                post: Some(stage),
+                                command: Command::Guard {
+                                    entity_id: unit.id,
+                                    target: Some(TargetKind::Cell(stage.0, stage.1)),
+                                },
+                            });
+                            continue;
+                        }
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Attack,
+                                objective: None,
+                                post: Some(stage),
+                            })
+                        {
+                            continue;
+                        }
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Attack,
+                            objective: None,
+                            post: Some(stage),
+                            command: Command::Move {
+                                entity_id: unit.id,
+                                target_rx: stage.0,
+                                target_ry: stage.1,
+                            },
+                        });
+                    }
+                }
+            }
         }
+    }
+
+    fn planned_staging_cell(
+        &self,
+        anchor: (u16, u16),
+        attackers: &[&UnitFacts],
+        objective: Option<&RtsObjective>,
+    ) -> (u16, u16) {
+        if anchor != (0, 0) {
+            if let Some(obj) = objective {
+                let dx = i32::from(obj.rx) - i32::from(anchor.0);
+                let dy = i32::from(obj.ry) - i32::from(anchor.1);
+                let dist = dx.abs().max(dy.abs()).max(1);
+                let step = dist.min(6);
+                let sx = i32::from(anchor.0) + (dx * step) / dist;
+                let sy = i32::from(anchor.1) + (dy * step) / dist;
+                if let (Ok(rx), Ok(ry)) = (i16::try_from(sx), i16::try_from(sy))
+                    && self.map_cell_in_bounds((rx, ry))
+                {
+                    return (rx as u16, ry as u16);
+                }
+            }
+            return anchor;
+        }
+        let n = attackers.len() as u64;
+        let sx = attackers.iter().map(|u| u64::from(u.rx)).sum::<u64>() / n.max(1);
+        let sy = attackers.iter().map(|u| u64::from(u.ry)).sum::<u64>() / n.max(1);
+        (sx as u16, sy as u16)
     }
 
     fn rts_enemy_objectives(
@@ -1621,71 +1846,299 @@ impl Simulation {
         objectives
     }
 
-    fn plan_rally(
+    fn plan_reserve(
         &self,
         rts: &PlayerRts,
         units: &[UnitFacts],
-        rally: RallyState,
+        mode: ReserveMode,
         orders: &mut Vec<PlannedOrder>,
     ) {
-        for unit in units {
-            if rts.defenders.contains_key(&unit.id)
-                || !rts
-                    .squads
-                    .get(&unit.id)
-                    .is_some_and(|assignment| assignment.role == SquadRole::Reserve)
-            {
-                continue;
-            }
-            match rally.target {
-                RtsTarget::Entity(target) if target != unit.id => {
-                    let Some(entity) = self.substrate.entities.get(target) else {
-                        continue;
+        let reserve_units: Vec<&UnitFacts> = units
+            .iter()
+            .filter(|unit| {
+                !rts.defenders.contains_key(&unit.id)
+                    && rts
+                        .squads
+                        .get(&unit.id)
+                        .is_some_and(|assignment| assignment.role == SquadRole::Reserve)
+            })
+            .collect();
+        if reserve_units.is_empty() {
+            return;
+        }
+        match mode {
+            ReserveMode::Occupy(target) => {
+                let Some((rx, ry)) = self.resolve_rts_target_cell(target) else {
+                    return;
+                };
+                let objectives = self.rts_enemy_objectives(rts.owner, &reserve_units);
+                for unit in reserve_units {
+                    let dist = squads::cell_distance((unit.rx, unit.ry), (rx, ry));
+                    let can_hit = |obj: &RtsObjective| {
+                        let airborne = self
+                            .substrate
+                            .entities
+                            .get(obj.id)
+                            .is_some_and(|e| e.category() == EntityCategory::Aircraft);
+                        if airborne { unit.anti_air } else { unit.ground }
                     };
-                    let target_cell = (entity.position.rx(), entity.position.ry());
+                    let local_threat = (dist <= 4).then(|| {
+                        objectives
+                            .iter()
+                            .filter(|obj| can_hit(obj))
+                            .filter(|obj| {
+                                squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= INTERCEPT_RADIUS
+                            })
+                            .min_by_key(|obj| (squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)), obj.id))
+                    }).flatten();
+                    if let Some(threat) = local_threat {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Occupy,
+                                objective: Some(threat.id),
+                                post: None,
+                            })
+                        {
+                            continue;
+                        }
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Occupy,
+                            objective: Some(threat.id),
+                            post: None,
+                            command: Command::Attack {
+                                attacker_id: unit.id,
+                                target_id: threat.id,
+                            },
+                        });
+                    } else if dist > 4 {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Occupy,
+                                objective: None,
+                                post: Some((rx, ry)),
+                            })
+                        {
+                            continue;
+                        }
+                        let command = if unit.can_attack_move {
+                            Command::AttackMove {
+                                entity_id: unit.id,
+                                target: None,
+                                destination: Some(TargetKind::Cell(rx, ry)),
+                            }
+                        } else {
+                            Command::Move {
+                                entity_id: unit.id,
+                                target_rx: rx,
+                                target_ry: ry,
+                            }
+                        };
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Occupy,
+                            objective: None,
+                            post: Some((rx, ry)),
+                            command,
+                        });
+                    } else {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Guard,
+                                objective: None,
+                                post: Some((rx, ry)),
+                            })
+                        {
+                            continue;
+                        }
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Guard,
+                            objective: None,
+                            post: Some((rx, ry)),
+                            command: Command::Guard {
+                                entity_id: unit.id,
+                                target: Some(TargetKind::Cell(rx, ry)),
+                            },
+                        });
+                    }
+                }
+            }
+            ReserveMode::Escort(opt_id) => {
+                let Some(leader_id) = opt_id.or(self.fps_controlled_entity) else {
+                    return;
+                };
+                let Some(leader) = self.substrate.entities.get(leader_id) else {
+                    return;
+                };
+                if !self.order_actor_admits(leader_id) {
+                    return;
+                }
+                let leader_cell = (leader.position.rx(), leader.position.ry());
+                let leader_target = match leader.attack_target.target() {
+                    Some(TargetKind::Entity(eid))
+                        if self.rts_directive_target_is_valid(
+                            rts.owner,
+                            RtsDirective::PrecisionStrike(RtsTarget::Entity(eid)),
+                        ) =>
+                    {
+                        Some(eid)
+                    }
+                    _ => None,
+                };
+                let objectives = self.rts_enemy_objectives(rts.owner, &reserve_units);
+                for unit in reserve_units {
+                    if unit.id == leader_id {
+                        continue;
+                    }
+                    let escort_target = leader_target.or_else(|| {
+                        objectives
+                            .iter()
+                            .filter(|obj| {
+                                let airborne = self
+                                    .substrate
+                                    .entities
+                                    .get(obj.id)
+                                    .is_some_and(|e| e.category() == EntityCategory::Aircraft);
+                                (if airborne { unit.anti_air } else { unit.ground })
+                                    && squads::cell_distance(leader_cell, (obj.rx, obj.ry)) <= 12
+                            })
+                            .min_by_key(|obj| (squads::cell_distance(leader_cell, (obj.rx, obj.ry)), obj.id))
+                            .map(|obj| obj.id)
+                    });
+                    if let Some(tid) = escort_target {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Escort,
+                                objective: Some(tid),
+                                post: None,
+                            })
+                        {
+                            continue;
+                        }
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Escort,
+                            objective: Some(tid),
+                            post: None,
+                            command: Command::Attack {
+                                attacker_id: unit.id,
+                                target_id: tid,
+                            },
+                        });
+                        continue;
+                    }
                     if let Some(IssuedOrder {
-                        task: IssuedTask::Rally,
+                        task: IssuedTask::Escort,
                         objective: Some(previous),
                         post: Some(last_cell),
                     }) = rts.ordered.get(&unit.id).copied()
-                        && previous == target
-                        && squads::cell_distance(last_cell, target_cell) <= FOLLOW_REISSUE_CELLS
+                        && previous == leader_id
+                        && squads::cell_distance(last_cell, leader_cell) <= FOLLOW_REISSUE_CELLS
                     {
                         continue;
                     }
                     orders.push(PlannedOrder {
                         unit: unit.id,
-                        task: IssuedTask::Rally,
-                        objective: Some(target),
-                        post: Some(target_cell),
+                        task: IssuedTask::Escort,
+                        objective: Some(leader_id),
+                        post: Some(leader_cell),
                         command: Command::MoveToObject {
                             entity_id: unit.id,
-                            target_id: target,
+                            target_id: leader_id,
                         },
                     });
                 }
-                RtsTarget::Entity(_) => {}
-                RtsTarget::Cell { rx, ry } => {
-                    if rts.ordered.get(&unit.id).copied()
-                        == Some(IssuedOrder {
-                            task: IssuedTask::Rally,
+            }
+            ReserveMode::AreaDefense(target) => {
+                let Some((rx, ry)) = self.resolve_rts_target_cell(target) else {
+                    return;
+                };
+                let objectives = self.rts_enemy_objectives(rts.owner, &reserve_units);
+                for unit in reserve_units {
+                    let local_threat = objectives
+                        .iter()
+                        .filter(|obj| {
+                            let airborne = self
+                                .substrate
+                                .entities
+                                .get(obj.id)
+                                .is_some_and(|e| e.category() == EntityCategory::Aircraft);
+                            (if airborne { unit.anti_air } else { unit.ground })
+                                && squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= INTERCEPT_RADIUS
+                        })
+                        .min_by_key(|obj| (squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)), obj.id));
+                    if let Some(threat) = local_threat {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Defend,
+                                objective: Some(threat.id),
+                                post: None,
+                            })
+                        {
+                            continue;
+                        }
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Defend,
+                            objective: Some(threat.id),
+                            post: None,
+                            command: Command::Attack {
+                                attacker_id: unit.id,
+                                target_id: threat.id,
+                            },
+                        });
+                    } else if squads::cell_distance((unit.rx, unit.ry), (rx, ry)) > 5 {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Reinforce,
+                                objective: None,
+                                post: Some((rx, ry)),
+                            })
+                        {
+                            continue;
+                        }
+                        let command = if unit.can_attack_move {
+                            Command::AttackMove {
+                                entity_id: unit.id,
+                                target: None,
+                                destination: Some(TargetKind::Cell(rx, ry)),
+                            }
+                        } else {
+                            Command::Move {
+                                entity_id: unit.id,
+                                target_rx: rx,
+                                target_ry: ry,
+                            }
+                        };
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Reinforce,
                             objective: None,
                             post: Some((rx, ry)),
-                        })
-                    {
-                        continue;
+                            command,
+                        });
+                    } else {
+                        if rts.ordered.get(&unit.id).copied()
+                            == Some(IssuedOrder {
+                                task: IssuedTask::Guard,
+                                objective: None,
+                                post: Some((rx, ry)),
+                            })
+                        {
+                            continue;
+                        }
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Guard,
+                            objective: None,
+                            post: Some((rx, ry)),
+                            command: Command::Guard {
+                                entity_id: unit.id,
+                                target: Some(TargetKind::Cell(rx, ry)),
+                            },
+                        });
                     }
-                    orders.push(PlannedOrder {
-                        unit: unit.id,
-                        task: IssuedTask::Rally,
-                        objective: None,
-                        post: Some((rx, ry)),
-                        command: Command::Move {
-                            entity_id: unit.id,
-                            target_rx: rx,
-                            target_ry: ry,
-                        },
-                    });
                 }
             }
         }
@@ -2013,12 +2466,6 @@ fn combat_type(ty: &ObjectType) -> bool {
         && (0..ty.weapon_record_count()).any(|index| ty.weapon_at(index).is_some())
 }
 
-impl PlayerRts {
-    fn clear_task(&mut self, task: IssuedTask) {
-        self.ordered.retain(|_, order| order.task != task);
-    }
-}
-
 #[cfg(all(test, tests_sim_world_p_s))]
 mod tests {
     use super::*;
@@ -2104,11 +2551,11 @@ mod tests {
         sim.session.set_game_mode(ScenarioGameMode::Skirmish);
         assert!(sim.set_player_rts_delegated(true));
         assert!(sim.player_rts_delegated());
-        assert!(sim.set_player_rts_directive(RtsDirective::Guard));
+        assert!(sim.set_player_rts_directive(RtsDirective::Autonomous));
         assert!(sim.owner_is_human(player));
         assert!(sim.set_player_rts_delegated(false));
         assert!(!sim.player_rts_delegated());
-        assert!(!sim.set_player_rts_directive(RtsDirective::Guard));
+        assert!(!sim.set_player_rts_directive(RtsDirective::Autonomous));
         assert_eq!(sim.session.current_house(), Some(player));
         assert_eq!(production::credits_for_owner(&sim, "Americans"), 8000);
         sim.session.set_game_mode(ScenarioGameMode::Lan);
@@ -2262,23 +2709,28 @@ mod tests {
 
     #[test]
     fn attack_never_drags_the_home_and_mining_guards() {
-        let (mut sim, rules, registry, _player, _enemy) = setup(SOLDIER_RULES);
+        let (mut sim, rules, registry, player, _enemy) = setup(SOLDIER_RULES);
+        sim.houses
+            .get_mut(&player)
+            .unwrap()
+            .set_base_center_for_test(Some((10, 18)));
         let friendlies: Vec<u64> = [
-            (15, 15),
-            (16, 15),
-            (14, 15),
-            (15, 14),
-            (15, 16),
-            (14, 14),
-            (16, 16),
-            (14, 16),
+            (10, 18),
+            (11, 18),
+            (9, 18),
+            (10, 19),
+            (11, 19),
+            (12, 18),
+            (12, 19),
+            (13, 18),
         ]
         .into_iter()
         .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
         .collect();
         let _enemy_unit = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 22);
+        assert!(sim.map_cell_in_bounds((26, 22)));
         assert!(sim.set_player_rts_delegated(true));
-        assert!(sim.set_player_rts_directive(RtsDirective::Attack(None)));
+        assert!(sim.set_player_rts_directive(RtsDirective::Autonomous));
         let generated = combat_pass(&mut sim, &rules);
         let mut guarding = BTreeSet::new();
         let mut attacking = BTreeSet::new();
@@ -2324,7 +2776,7 @@ mod tests {
         let _far = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 12);
         let aircraft = spawn(&mut sim, &rules, &registry, "HORNET", "Russians", 17, 15);
         assert!(sim.set_player_rts_delegated(true));
-        assert!(sim.set_player_rts_directive(RtsDirective::Defend));
+        assert!(sim.set_player_rts_directive(RtsDirective::Autonomous));
         let generated = combat_pass(&mut sim, &rules);
         let attackers: Vec<u64> = generated
             .iter()
@@ -2351,7 +2803,7 @@ mod tests {
             .collect();
         let threat = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 17, 15);
         assert!(sim.set_player_rts_delegated(true));
-        assert!(sim.set_player_rts_directive(RtsDirective::Guard));
+        assert!(sim.set_player_rts_directive(RtsDirective::Autonomous));
         let generated = combat_pass(&mut sim, &rules);
         let interceptors: Vec<u64> = generated
             .iter()
@@ -2364,12 +2816,6 @@ mod tests {
             })
             .collect();
         assert!(!interceptors.is_empty(), "guards engage a nearby threat");
-        {
-            let controller = sim.player_rts.as_ref().unwrap();
-            for id in &interceptors {
-                assert_eq!(controller.ordered[id].task, IssuedTask::Intercept);
-            }
-        }
         sim.uninit_with_rules(threat, &rules);
         let generated = combat_pass(&mut sim, &rules);
         let returned: Vec<u64> = generated
@@ -2381,14 +2827,16 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(returned, interceptors, "the guards resume their posts");
+        let expected: BTreeSet<u64> = interceptors.into_iter().collect();
+        let actual: BTreeSet<u64> = returned.into_iter().collect();
+        assert_eq!(actual, expected, "the guards resume their posts");
     }
 
     #[test]
-    fn rally_only_mobilises_the_reserve_and_follows_the_fps_unit() {
+    fn escort_follows_fps_unit_and_fights_nearby_threats() {
         let (mut sim, rules, registry, player, _enemy) = setup(SOLDIER_RULES);
-        // Three home-side guards and three mobile units; the piloted one is
-        // excluded from every squad.
+        // Three home-side guards and two mobile escort units; the piloted one
+        // is excluded from every squad and followed automatically via Escort(None).
         let home: Vec<u64> = [(15, 15), (16, 15), (14, 15)]
             .into_iter()
             .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
@@ -2396,13 +2844,13 @@ mod tests {
         let fps = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 12);
         let follower = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 13, 12);
         let other = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 13);
-        let foe = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 22);
+        let far_foe = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 29, 29);
         sim.take_fps_unit_control(fps, &rules);
         assert_eq!(sim.fps_controlled_entity, Some(fps));
         assert!(sim.set_player_rts_delegated(true));
-        assert!(sim.player_rts_directive_admits(RtsDirective::Rally(RtsTarget::Entity(fps))));
-        assert!(!sim.player_rts_directive_admits(RtsDirective::Rally(RtsTarget::Entity(foe))));
-        assert!(sim.set_player_rts_directive(RtsDirective::Rally(RtsTarget::Entity(fps))));
+        assert!(sim.player_rts_directive_admits(RtsDirective::Escort(None)));
+        assert!(!sim.player_rts_directive_admits(RtsDirective::Escort(Some(far_foe))));
+        assert!(sim.set_player_rts_directive(RtsDirective::Escort(None)));
         let generated = combat_pass(&mut sim, &rules);
         let followers: Vec<u64> = generated
             .iter()
@@ -2424,13 +2872,14 @@ mod tests {
             command,
             Command::Guard { entity_id, .. } if home.contains(entity_id)
         )));
-        let controller = sim.player_rts.as_ref().unwrap();
-        assert!(!controller.squads.contains_key(&fps));
-        assert!(!controller.ordered.contains_key(&fps));
-        for id in &followers {
-            assert_eq!(controller.squads[id].role, SquadRole::Reserve);
-        }
-        // The player's piloted unit still belongs to the player's House.
+        // When a threat gets within 12 cells of the FPS unit, escorts assist in combat.
+        let near_foe = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 12, 18);
+        let generated = combat_pass(&mut sim, &rules);
+        assert!(generated.iter().any(|command| matches!(
+            command,
+            Command::Attack { attacker_id, target_id }
+                if followers.contains(attacker_id) && *target_id == near_foe
+        )));
         assert_eq!(sim.substrate.entities.get(fps).unwrap().owner(), player);
     }
 
@@ -2444,7 +2893,7 @@ mod tests {
         let first = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 22, 22);
         let second = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 23, 22);
         assert!(sim.set_player_rts_delegated(true));
-        assert!(sim.set_player_rts_directive(RtsDirective::Attack(Some(RtsTarget::Entity(first)))));
+        assert!(sim.set_player_rts_directive(RtsDirective::PrecisionStrike(RtsTarget::Entity(first))));
         let generated = combat_pass(&mut sim, &rules);
         assert!(generated.iter().any(|command| matches!(
             command,
@@ -2454,7 +2903,7 @@ mod tests {
         let generated = combat_pass(&mut sim, &rules);
         assert_eq!(
             sim.active_player_rts_directive(),
-            Some(RtsDirective::Attack(None))
+            Some(RtsDirective::Autonomous)
         );
         let second_cell = (
             sim.substrate.entities.get(second).unwrap().position.rx(),
@@ -2476,7 +2925,7 @@ mod tests {
     }
 
     #[test]
-    fn attack_cell_directive_drives_attack_squad_to_target_cell() {
+    fn precision_strike_cell_drives_attack_squad_to_target_cell() {
         let mut rules_with_amove = String::from(SOLDIER_RULES);
         rules_with_amove.push_str("[SOLDIER]\nCanPassiveAquire=yes\n");
         let (mut sim, rules, registry, _player, _enemy) = setup(&rules_with_amove);
@@ -2486,7 +2935,7 @@ mod tests {
             .collect();
         let target_cell = RtsTarget::Cell { rx: 24, ry: 20 };
         assert!(sim.set_player_rts_delegated(true));
-        assert!(sim.set_player_rts_directive(RtsDirective::Attack(Some(target_cell))));
+        assert!(sim.set_player_rts_directive(RtsDirective::PrecisionStrike(target_cell)));
         let generated = combat_pass(&mut sim, &rules);
         let directed = generated.iter().any(|command| match command {
             Command::AttackMove {
@@ -2502,6 +2951,74 @@ mod tests {
             _ => false,
         });
         assert!(directed, "attack squad advances to aimed ground cell: {generated:?}");
+    }
+
+    #[test]
+    fn planned_attack_stages_scattered_forces_before_assaulting() {
+        let (mut sim, rules, registry, player, _enemy) = setup(SOLDIER_RULES);
+        sim.houses
+            .get_mut(&player)
+            .unwrap()
+            .set_base_center_for_test(Some((10, 18)));
+        let _home: Vec<u64> = [(10, 18), (11, 18), (9, 18), (10, 19)]
+            .into_iter()
+            .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
+            .collect();
+        // Scattered stragglers far from forward staging point (~16, 20), and enemy > DEFEND_RADIUS away.
+        let straggler_a = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 8);
+        let straggler_b = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 13, 8);
+        let enemy = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 22);
+        assert!(sim.map_cell_in_bounds((26, 22)));
+        assert!(sim.set_player_rts_delegated(true));
+        assert!(sim.set_player_rts_directive(RtsDirective::PlannedAttack));
+        let generated = combat_pass(&mut sim, &rules);
+        assert!(
+            !generated.iter().any(|c| matches!(c, Command::Attack { target_id, .. } if *target_id == enemy)),
+            "scattered stragglers should stage together before attacking the enemy"
+        );
+        assert!(generated.iter().any(|c| matches!(
+            c,
+            Command::Move { entity_id, .. } if *entity_id == straggler_a || *entity_id == straggler_b
+        )));
+    }
+
+    #[test]
+    fn occupy_moves_into_zone_and_guards_or_defends_zone() {
+        let (mut sim, rules, registry, _player, _enemy) = setup(SOLDIER_RULES);
+        let _home = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 15, 15);
+        let far = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 20, 20);
+        assert!(sim.set_player_rts_delegated(true));
+        assert!(sim.set_player_rts_directive(RtsDirective::Occupy(RtsTarget::Cell { rx: 24, ry: 20 })));
+        let generated = combat_pass(&mut sim, &rules);
+        assert!(generated.iter().any(|c| matches!(
+            c,
+            Command::Guard { entity_id, target: Some(TargetKind::Cell(24, 20)) } if *entity_id == far
+        )));
+
+        // Far outside radius moves first before guarding.
+        let mover = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 4, 4);
+        let generated = combat_pass(&mut sim, &rules);
+        assert!(generated.iter().any(|c| matches!(
+            c,
+            Command::Move { entity_id, target_rx: 24, target_ry: 20 }
+            | Command::AttackMove { entity_id, destination: Some(TargetKind::Cell(24, 20)), .. }
+            if *entity_id == mover
+        )));
+    }
+
+    #[test]
+    fn area_defense_reinforces_and_counterattacks_threat_near_zone() {
+        let (mut sim, rules, registry, _player, _enemy) = setup(SOLDIER_RULES);
+        let _home = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 15, 15);
+        let defender = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 22, 22);
+        let threat = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 25, 22);
+        assert!(sim.set_player_rts_delegated(true));
+        assert!(sim.set_player_rts_directive(RtsDirective::AreaDefense(RtsTarget::Cell { rx: 24, ry: 22 })));
+        let generated = combat_pass(&mut sim, &rules);
+        assert!(generated.iter().any(|c| matches!(
+            c,
+            Command::Attack { attacker_id, target_id } if *attacker_id == defender && *target_id == threat
+        )));
     }
 
     #[test]

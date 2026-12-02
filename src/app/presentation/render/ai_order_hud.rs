@@ -76,10 +76,12 @@ pub(super) fn instances(
                 }
             }
         }
-        let mut caption = |label, y, scale| {
+        let mut caption = |label, y, max_scale: f32| {
+            let natural = font.text_width(label).max(1) as f32;
+            let scale = max_scale.min((width - 6.0).max(8.0) / natural);
             text.extend(font.build_text(
                 label,
-                center - font.text_width(label) as f32 * scale * 0.5,
+                center - natural * scale * 0.5,
                 y,
                 scale,
                 0.0,
@@ -88,7 +90,7 @@ pub(super) fn instances(
             ));
         };
         if spacious {
-            caption(label, bottom - 23.0, 0.85);
+            caption(label, bottom - 24.0, 0.85);
         }
         caption(order.shortcut_label(), bottom - 12.0, 0.85);
         // A short state tag names the distinction in words as well as colour,
@@ -116,8 +118,22 @@ pub(super) fn instances(
 
 fn ai_order_icon(order: AiOrder) -> (&'static str, [&'static str; 9]) {
     match order {
-        AiOrder::Attack => (
-            "ATTACK",
+        AiOrder::Autonomous => (
+            "自主作战",
+            [
+                "..#####..",
+                ".#.....#.",
+                "#..###..#",
+                "#.#...#.#",
+                "#.#.#.#.#",
+                "#.#...#.#",
+                "#..###..#",
+                ".#.....#.",
+                "..#####..",
+            ],
+        ),
+        AiOrder::PrecisionStrike => (
+            "指定攻击",
             [
                 "....#....",
                 "..#####..",
@@ -130,22 +146,50 @@ fn ai_order_icon(order: AiOrder) -> (&'static str, [&'static str; 9]) {
                 "....#....",
             ],
         ),
-        AiOrder::Guard => (
-            "GUARD",
+        AiOrder::PlannedAttack => (
+            "计划进攻",
             [
-                ".........",
-                ".........",
+                "....#....",
+                "...###...",
                 "..#####..",
-                ".##...##.",
-                "#..###..#",
-                ".##...##.",
+                "....#....",
+                "..#.#.#..",
+                ".##.#.##.",
+                "#...#...#",
+                "....#....",
+                "...###...",
+            ],
+        ),
+        AiOrder::Occupy => (
+            "区域驻守",
+            [
+                ".##......",
+                ".####....",
+                ".######..",
+                ".####....",
+                ".#.......",
+                ".#...###.",
+                ".#..#...#",
+                ".#..#...#",
+                "###..###.",
+            ],
+        ),
+        AiOrder::Escort => (
+            "跟随支援",
+            [
+                "....#....",
+                "...###...",
                 "..#####..",
                 ".........",
+                "..#...#..",
+                ".###.###.",
+                "#########",
+                "..#...#..",
                 ".........",
             ],
         ),
-        AiOrder::Defend => (
-            "DEFEND",
+        AiOrder::AreaDefense => (
+            "区域防御",
             [
                 "..#####..",
                 ".#.....#.",
@@ -155,20 +199,6 @@ fn ai_order_icon(order: AiOrder) -> (&'static str, [&'static str; 9]) {
                 ".#..#..#.",
                 "..#...#..",
                 "...#.#...",
-                "....#....",
-            ],
-        ),
-        AiOrder::Rally => (
-            "RALLY",
-            [
-                "....#....",
-                "...###...",
-                ".........",
-                ".#.....#.",
-                "##..#..##",
-                ".#.....#.",
-                ".........",
-                "...###...",
                 "....#....",
             ],
         ),

@@ -31,29 +31,38 @@ impl PlayMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AiOrder {
-    Attack,
-    Guard,
-    Defend,
-    Rally,
+    Autonomous,
+    PrecisionStrike,
+    PlannedAttack,
+    Occupy,
+    Escort,
+    AreaDefense,
 }
 
 impl AiOrder {
-    pub(crate) const ALL: [Self; 4] = [Self::Attack, Self::Guard, Self::Defend, Self::Rally];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Autonomous,
+        Self::PrecisionStrike,
+        Self::PlannedAttack,
+        Self::Occupy,
+        Self::Escort,
+        Self::AreaDefense,
+    ];
 
     pub(crate) const fn shortcut_label(self) -> &'static str {
         match self {
-            Self::Attack => "ALT+1",
-            Self::Guard => "ALT+2",
-            Self::Defend => "ALT+3",
-            Self::Rally => "ALT+4",
+            Self::Autonomous => "ALT+1",
+            Self::PrecisionStrike => "ALT+2",
+            Self::PlannedAttack => "ALT+3",
+            Self::Occupy => "ALT+4",
+            Self::Escort => "ALT+5",
+            Self::AreaDefense => "ALT+6",
         }
     }
 }
 
-/// The Alt+1..4 chord for an AI order. A bare or Ctrl/Shift-marked digit is
-/// not one: those stay with control groups and retail hotkeys, and the caller
-/// runs this before the stock hotkey table so a delegated match cannot assign
-/// or select group 1..4 by accident.
+/// The Alt+1..6 chord for an AI tactical order. Bare digits and Ctrl/Shift
+/// chords remain with control groups and stock hotkeys.
 pub(super) fn ai_order_shortcut(
     key: KeyCode,
     alt: bool,
@@ -64,10 +73,12 @@ pub(super) fn ai_order_shortcut(
         return None;
     }
     match key {
-        KeyCode::Digit1 => Some(AiOrder::Attack),
-        KeyCode::Digit2 => Some(AiOrder::Guard),
-        KeyCode::Digit3 => Some(AiOrder::Defend),
-        KeyCode::Digit4 => Some(AiOrder::Rally),
+        KeyCode::Digit1 => Some(AiOrder::Autonomous),
+        KeyCode::Digit2 => Some(AiOrder::PrecisionStrike),
+        KeyCode::Digit3 => Some(AiOrder::PlannedAttack),
+        KeyCode::Digit4 => Some(AiOrder::Occupy),
+        KeyCode::Digit5 => Some(AiOrder::Escort),
+        KeyCode::Digit6 => Some(AiOrder::AreaDefense),
         _ => None,
     }
 }
@@ -186,10 +197,12 @@ pub(crate) fn active_ai_order(state: &AppState) -> Option<AiOrder> {
         .simulation
         .active_player_rts_directive()?;
     Some(match directive {
-        RtsDirective::Attack(_) => AiOrder::Attack,
-        RtsDirective::Guard => AiOrder::Guard,
-        RtsDirective::Defend => AiOrder::Defend,
-        RtsDirective::Rally(_) => AiOrder::Rally,
+        RtsDirective::Autonomous => AiOrder::Autonomous,
+        RtsDirective::PrecisionStrike(_) => AiOrder::PrecisionStrike,
+        RtsDirective::PlannedAttack => AiOrder::PlannedAttack,
+        RtsDirective::Occupy(_) => AiOrder::Occupy,
+        RtsDirective::Escort(_) => AiOrder::Escort,
+        RtsDirective::AreaDefense(_) => AiOrder::AreaDefense,
     })
 }
 
@@ -202,18 +215,21 @@ pub(crate) fn pending_ai_order(state: &AppState) -> Option<AiOrder> {
         .map(|order| order.order)
 }
 
-pub(crate) fn fps_order_buttons(radar: camera_3d::FpsPipHudLayout) -> [(AiOrder, [f32; 4]); 4] {
-    let gap = (5.0 * radar.scale).round();
-    let height = ((radar.rad_h - 3.0 * gap) / 4.0).floor();
-    let x0 = radar.rad_x1 + gap * 2.0;
-    let x1 = x0 + (80.0 * radar.scale).round();
+pub(crate) fn fps_order_buttons(radar: camera_3d::FpsPipHudLayout) -> [(AiOrder, [f32; 4]); 6] {
+    let gap = (4.0 * radar.scale).round().max(2.0);
+    let height = ((radar.rad_h - 2.0 * gap) / 3.0).floor();
+    let width = (76.0 * radar.scale).round();
+    let base_x = radar.rad_x1 + gap * 2.0;
     std::array::from_fn(|index| {
-        let y0 = radar.rad_y0 + index as f32 * (height + gap);
-        (AiOrder::ALL[index], [x0, y0, x1, y0 + height])
+        let row = (index / 2) as f32;
+        let col = (index % 2) as f32;
+        let x0 = base_x + col * (width + gap);
+        let y0 = radar.rad_y0 + row * (height + gap);
+        (AiOrder::ALL[index], [x0, y0, x0 + width, y0 + height])
     })
 }
 
-pub(crate) fn order_buttons(state: &AppState) -> Option<[(AiOrder, [f32; 4]); 4]> {
+pub(crate) fn order_buttons(state: &AppState) -> Option<[(AiOrder, [f32; 4]); 6]> {
     if state.match_state.match_presentation.in_game_menu.is_open() || !rts_delegated(state) {
         return None;
     }
@@ -221,23 +237,17 @@ pub(crate) fn order_buttons(state: &AppState) -> Option<[(AiOrder, [f32; 4]); 4]
     let radar = camera_3d::fps_pip_hud_layout([x, y, w, h]);
     let cam = &state.match_state.input.camera_3d;
     if cam.enabled && cam.fps_active {
-        // The PiP minimap and its info card own the battlefield's bottom-left
-        // in FPS. Stack the orders to their right, radar toggled or not (the
-        // hidden-radar path still keeps that space free of other HUD art), so
-        // they never cover the minimap or the `[M] RADAR` hint. If the window
-        // is too narrow to fit them there, show none rather than draw over
-        // the PiP.
         let buttons = fps_order_buttons(radar);
-        let fits = buttons[3].1[2] <= (x + w) as f32
+        let fits = buttons[5].1[2] <= (x + w) as f32
             && buttons[0].1[1] >= y as f32
-            && buttons[3].1[3] <= (y + h) as f32;
+            && buttons[5].1[3] <= (y + h) as f32;
         return fits.then_some(buttons);
     }
     let gap = 4.0;
     let left = x as f32 + 8.0;
     let bottom = (y + h) as f32 - 8.0;
-    let width = ((w as f32 - 16.0 - 3.0 * gap) / 4.0).min(64.0);
-    if width < 34.0 || h < 60 {
+    let width = ((w as f32 - 16.0 - 5.0 * gap) / 6.0).min(64.0);
+    if width < 30.0 || h < 60 {
         return None;
     }
     Some(std::array::from_fn(|i| {
@@ -250,7 +260,7 @@ fn contains([x0, y0, x1, y1]: [f32; 4], (x, y): (f32, f32)) -> bool {
     x >= x0 && y >= y0 && x < x1 && y < y1
 }
 
-fn order_button_at(buttons: [(AiOrder, [f32; 4]); 4], point: (f32, f32)) -> Option<AiOrder> {
+fn order_button_at(buttons: [(AiOrder, [f32; 4]); 6], point: (f32, f32)) -> Option<AiOrder> {
     buttons
         .into_iter()
         .find_map(|(order, bounds)| contains(bounds, point).then_some(order))
@@ -456,20 +466,44 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
     }
     cancel_pending_order(state);
     match order {
-        AiOrder::Guard => apply_directive(state, RtsDirective::Guard),
-        AiOrder::Defend => apply_directive(state, RtsDirective::Defend),
-        // Cooperative FPS immediately aims Attack / Rally along the crosshair
-        // without unlocking mouselook; 2D, 3D tactical, and Observer modes enter
-        // cursor beacon targeting.
-        AiOrder::Attack | AiOrder::Rally if is_cooperative_fps(state) => {
+        AiOrder::Autonomous => {
+            apply_directive_with_msg(state, RtsDirective::Autonomous, "已切换：自主作战。")
+        }
+        AiOrder::PlannedAttack => {
+            apply_directive_with_msg(state, RtsDirective::PlannedAttack, "已切换：计划进攻（正在集结兵力）。")
+        }
+        AiOrder::Escort => {
+            if directive_admitted(state, RtsDirective::Escort(None)) {
+                return apply_directive_with_msg(
+                    state,
+                    RtsDirective::Escort(None),
+                    "已切换：跟随支援（跟随玩家协同作战）。",
+                );
+            }
+            if is_cooperative_fps(state) {
+                messages::post_selection_navigation_text(
+                    state,
+                    "当前未附身己方单位，无法启用跟随支援。",
+                );
+                return false;
+            }
+            begin_pending_order(state, order)
+        }
+        // Targeted modes: Cooperative FPS aims along the crosshair without
+        // unlocking mouselook; 2D, 3D tactical, and Observer use cursor picking.
+        AiOrder::PrecisionStrike | AiOrder::Occupy | AiOrder::AreaDefense
+            if is_cooperative_fps(state) =>
+        {
             let (entity, cell) = camera_3d::pick_fps_crosshair_target(state);
             let Some(directive) = resolve_pointed_directive(state, order, entity, cell) else {
-                messages::post_selection_navigation_text(state, "准星未指向有效目标或位置。");
+                messages::post_selection_navigation_text(state, "准星未指向有效目标或区域。");
                 return false;
             };
             apply_directive(state, directive)
         }
-        AiOrder::Attack | AiOrder::Rally => begin_pending_order(state, order),
+        AiOrder::PrecisionStrike | AiOrder::Occupy | AiOrder::AreaDefense => {
+            begin_pending_order(state, order)
+        }
     }
 }
 
@@ -482,27 +516,41 @@ fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
     let control = &mut state.match_state.input.control_mode;
     control.pending = Some(pending);
     control.pressed_hud = false;
-    let prompt = if order == AiOrder::Attack {
-        "左键点选敌方单位或进攻位置，右键取消。"
-    } else {
-        "左键点选集结位置或己方单位（跟随护卫），右键取消。"
+    let prompt = match order {
+        AiOrder::PrecisionStrike => "左键点选敌方单位或打击位置，右键取消。",
+        AiOrder::Occupy => "左键点选需要占领并驻守的区域，右键取消。",
+        AiOrder::Escort => "左键点选要跟随支援的己方单位，右键取消。",
+        AiOrder::AreaDefense => "左键点选需要组织防御的区域，右键取消。",
+        _ => "左键点选目标位置，右键取消。",
     };
     messages::post_selection_navigation_text(state, prompt);
     state.platform.window.request_redraw();
     true
 }
 
-fn apply_directive(state: &mut AppState, directive: RtsDirective) -> bool {
+fn apply_directive_with_msg(state: &mut AppState, directive: RtsDirective, text: &str) -> bool {
     let accepted = state
         .match_state
         .sim_runtime
         .write_sim(SimWrite::Command)
         .is_some_and(|runtime| runtime.simulation.set_player_rts_directive(directive));
     if accepted {
-        messages::post_selection_navigation_text(state, "已下达部队指令。");
+        messages::post_selection_navigation_text(state, text);
         state.platform.window.request_redraw();
     }
     accepted
+}
+
+fn apply_directive(state: &mut AppState, directive: RtsDirective) -> bool {
+    let text = match directive {
+        RtsDirective::Autonomous => "已切换：自主作战。",
+        RtsDirective::PrecisionStrike(_) => "已下达：指定攻击。",
+        RtsDirective::PlannedAttack => "已切换：计划进攻。",
+        RtsDirective::Occupy(_) => "已下达：区域驻守。",
+        RtsDirective::Escort(_) => "已切换：跟随支援。",
+        RtsDirective::AreaDefense(_) => "已下达：区域防御。",
+    };
+    apply_directive_with_msg(state, directive, text)
 }
 
 pub(super) fn cancel_pending_order(state: &mut AppState) -> bool {
@@ -550,27 +598,39 @@ fn resolve_pointed_directive(
     cell: Option<(u16, u16)>,
 ) -> Option<RtsDirective> {
     match order {
-        AiOrder::Attack => {
+        AiOrder::PrecisionStrike => {
             if let Some(id) = entity {
-                let directive = RtsDirective::Attack(Some(RtsTarget::Entity(id)));
+                let directive = RtsDirective::PrecisionStrike(RtsTarget::Entity(id));
                 if directive_admitted(state, directive) {
                     return Some(directive);
                 }
             }
             cell.and_then(|c| terrain_cell(state, c))
-                .map(|(rx, ry)| RtsDirective::Attack(Some(RtsTarget::Cell { rx, ry })))
+                .map(|(rx, ry)| RtsDirective::PrecisionStrike(RtsTarget::Cell { rx, ry }))
         }
-        AiOrder::Rally => {
-            if let Some(id) = entity {
-                let directive = RtsDirective::Rally(RtsTarget::Entity(id));
-                if directive_admitted(state, directive) {
-                    return Some(directive);
-                }
+        AiOrder::Occupy => {
+            if let Some((rx, ry)) = cell.and_then(|c| terrain_cell(state, c)) {
+                return Some(RtsDirective::Occupy(RtsTarget::Cell { rx, ry }));
             }
-            cell.and_then(|c| terrain_cell(state, c))
-                .map(|(rx, ry)| RtsDirective::Rally(RtsTarget::Cell { rx, ry }))
+            entity.and_then(|id| {
+                let directive = RtsDirective::Occupy(RtsTarget::Entity(id));
+                directive_admitted(state, directive).then_some(directive)
+            })
         }
-        _ => None,
+        AiOrder::Escort => entity.and_then(|id| {
+            let directive = RtsDirective::Escort(Some(id));
+            directive_admitted(state, directive).then_some(directive)
+        }),
+        AiOrder::AreaDefense => {
+            if let Some((rx, ry)) = cell.and_then(|c| terrain_cell(state, c)) {
+                return Some(RtsDirective::AreaDefense(RtsTarget::Cell { rx, ry }));
+            }
+            entity.and_then(|id| {
+                let directive = RtsDirective::AreaDefense(RtsTarget::Entity(id));
+                directive_admitted(state, directive).then_some(directive)
+            })
+        }
+        AiOrder::Autonomous | AiOrder::PlannedAttack => None,
     }
 }
 
@@ -633,31 +693,37 @@ mod tests {
         let radar = camera_3d::fps_pip_hud_layout(viewport);
         let buttons = fps_order_buttons(radar);
         assert_eq!(buttons.map(|(order, _)| order), AiOrder::ALL);
-        let mut bottom = radar.rad_y0;
-        for (_, [x0, y0, x1, y1]) in buttons {
-            assert!(x0 > radar.rad_x1 && x1 < (viewport[0] + viewport[2]) as f32);
-            assert!(y0 >= bottom && y1 <= radar.rad_y1);
-            bottom = y1;
+        for (i, (_, [x0, y0, x1, y1])) in buttons.iter().enumerate() {
+            assert!(*x0 > radar.rad_x1 && *x1 < (viewport[0] + viewport[2]) as f32);
+            assert!(*y0 >= radar.rad_y0 && *y1 <= radar.rad_y1);
+            for (j, (_, [ox0, oy0, ox1, oy1])) in buttons.iter().enumerate() {
+                if i != j {
+                    let disjoint = *x1 <= *ox0 || *ox1 <= *x0 || *y1 <= *oy0 || *oy1 <= *y0;
+                    assert!(disjoint, "button {i} overlaps button {j}");
+                }
+            }
         }
     }
 
-    /// A delegated match takes Alt+1..4 before the retail table, while a bare
+    /// A delegated match takes Alt+1..6 before the retail table, while a bare
     /// digit (control groups) and any Ctrl/Shift chord stay with the stock
     /// hotkeys.
     #[test]
     fn alt_digits_order_without_stealing_control_groups() {
         for (key, order) in [
-            (KeyCode::Digit1, AiOrder::Attack),
-            (KeyCode::Digit2, AiOrder::Guard),
-            (KeyCode::Digit3, AiOrder::Defend),
-            (KeyCode::Digit4, AiOrder::Rally),
+            (KeyCode::Digit1, AiOrder::Autonomous),
+            (KeyCode::Digit2, AiOrder::PrecisionStrike),
+            (KeyCode::Digit3, AiOrder::PlannedAttack),
+            (KeyCode::Digit4, AiOrder::Occupy),
+            (KeyCode::Digit5, AiOrder::Escort),
+            (KeyCode::Digit6, AiOrder::AreaDefense),
         ] {
             assert_eq!(ai_order_shortcut(key, true, false, false), Some(order));
             assert_eq!(ai_order_shortcut(key, false, false, false), None);
             assert_eq!(ai_order_shortcut(key, true, true, false), None);
             assert_eq!(ai_order_shortcut(key, true, false, true), None);
         }
-        assert_eq!(ai_order_shortcut(KeyCode::Digit5, true, false, false), None);
+        assert_eq!(ai_order_shortcut(KeyCode::Digit7, true, false, false), None);
         assert_eq!(ai_order_shortcut(KeyCode::KeyQ, true, false, false), None);
     }
 
@@ -694,19 +760,23 @@ mod tests {
         });
         assert_eq!(
             order_button_at(buttons, (10.0, 100.0)),
-            Some(AiOrder::Attack)
+            Some(AiOrder::Autonomous)
         );
         assert_eq!(
             order_button_at(buttons, (73.9, 145.9)),
-            Some(AiOrder::Attack)
+            Some(AiOrder::Autonomous)
         );
         assert_eq!(
             order_button_at(buttons, (80.0, 120.0)),
-            Some(AiOrder::Guard)
+            Some(AiOrder::PrecisionStrike)
         );
         assert_eq!(
             order_button_at(buttons, (150.0, 120.0)),
-            Some(AiOrder::Defend)
+            Some(AiOrder::PlannedAttack)
+        );
+        assert_eq!(
+            order_button_at(buttons, (360.0, 120.0)),
+            Some(AiOrder::AreaDefense)
         );
         assert_eq!(order_button_at(buttons, (74.0, 120.0)), None);
         assert_eq!(order_button_at(buttons, (500.0, 200.0)), None);
@@ -716,21 +786,31 @@ mod tests {
     /// AI is already running. The pick must read first, then the directive.
     #[test]
     fn pending_outranks_active_which_outranks_hover() {
-        use AiOrder::{Attack, Guard};
+        use AiOrder::{Autonomous, PrecisionStrike};
         assert_eq!(
-            order_visual(Attack, Some(Attack), Some(Attack), Some(Attack)),
+            order_visual(
+                PrecisionStrike,
+                Some(PrecisionStrike),
+                Some(PrecisionStrike),
+                Some(PrecisionStrike)
+            ),
             AiOrderVisual::Pending
         );
         assert_eq!(
-            order_visual(Attack, None, Some(Attack), Some(Attack)),
+            order_visual(PrecisionStrike, None, Some(PrecisionStrike), Some(PrecisionStrike)),
             AiOrderVisual::Active
         );
         assert_eq!(
-            order_visual(Attack, None, None, Some(Attack)),
+            order_visual(PrecisionStrike, None, None, Some(PrecisionStrike)),
             AiOrderVisual::Hovered
         );
         assert_eq!(
-            order_visual(Attack, Some(Guard), Some(Guard), Some(Guard)),
+            order_visual(
+                PrecisionStrike,
+                Some(Autonomous),
+                Some(Autonomous),
+                Some(Autonomous)
+            ),
             AiOrderVisual::Idle
         );
     }
@@ -745,7 +825,7 @@ mod tests {
             cam.fps_active = true;
             cam.rts_view_locked = true;
             cam.fps_free_cursor_look = captured;
-            let pending = PendingOrder::capture(AiOrder::Rally, &mut cam);
+            let pending = PendingOrder::capture(AiOrder::AreaDefense, &mut cam);
             assert!(!cam.fps_free_cursor_look, "picking frees the pointer");
             assert!(cam.rts_view_locked, "camera lock is not a pointer lock");
             pending.restore_pointer(&mut cam);
