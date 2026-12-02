@@ -461,7 +461,7 @@ fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
     let prompt = if order == AiOrder::Attack {
         "左键点选敌方单位或建筑，右键取消。"
     } else {
-        "左键点选地图上的集结位置，右键取消。"
+        "左键点选集结位置或己方单位（跟随护卫），右键取消。"
     };
     messages::post_selection_navigation_text(state, prompt);
     state.platform.window.request_redraw();
@@ -551,13 +551,46 @@ pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: b
             target.map(|id| RtsDirective::Attack(Some(id)))
         }
         AiOrder::Rally => {
-            let target = if state.match_state.input.camera_3d.enabled {
-                camera_3d::pick_ground_cell(state, x, y)
+            // A pick on one of the player's own units (the flown FPS unit
+            // included) makes the reserve escort it; the simulation's own
+            // admission refuses anything else, so the pick then falls back
+            // to the ground cell under the cursor.
+            let escort = if state.match_state.input.camera_3d.enabled {
+                camera_3d::pick_entity_id_under_ray(
+                    state,
+                    x,
+                    y,
+                    (!state.match_state.input.camera_3d.fps_third_person)
+                        .then_some(state.match_state.input.camera_3d.fps_unit_id)
+                        .flatten(),
+                )
             } else {
-                let cell = screen_point_to_world_cell(state, x, y);
-                terrain_cell(state, cell)
+                entity_pick::cursor_hover_object(state)
+                    .and_then(|hover| hover.techno())
+                    .map(|target| target.stable_id)
             };
-            target.map(|(rx, ry)| RtsDirective::Rally(RtsTarget::Cell { rx, ry }))
+            let escort_accepted = escort.is_some_and(|id| {
+                state
+                    .match_state
+                    .sim_runtime
+                    .presentation()
+                    .is_some_and(|runtime| {
+                        runtime
+                            .simulation
+                            .player_rts_directive_admits(RtsDirective::Rally(RtsTarget::Entity(id)))
+                    })
+            });
+            if escort_accepted {
+                escort.map(|id| RtsDirective::Rally(RtsTarget::Entity(id)))
+            } else {
+                let target = if state.match_state.input.camera_3d.enabled {
+                    camera_3d::pick_ground_cell(state, x, y)
+                } else {
+                    let cell = screen_point_to_world_cell(state, x, y);
+                    terrain_cell(state, cell)
+                };
+                target.map(|(rx, ry)| RtsDirective::Rally(RtsTarget::Cell { rx, ry }))
+            }
         }
         _ => None,
     };

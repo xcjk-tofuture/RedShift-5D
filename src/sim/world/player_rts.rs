@@ -32,8 +32,8 @@ use crate::map::entities::EntityCategory;
 use crate::rules::object_type::ObjectType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
-use crate::sim::ai_base_site::{SiteKey, find_base_building_site};
 use crate::sim::ai_base_building::expansion::{self, BudgetPlan, ExpansionPhase};
+use crate::sim::ai_base_site::{SiteKey, find_base_building_site};
 use crate::sim::ai_unit_choice::UnitChoiceKind;
 use crate::sim::combat::TargetKind;
 use crate::sim::command::{Command, CommandEnvelope};
@@ -321,6 +321,18 @@ impl Simulation {
         }
     }
 
+    /// Whether [`Self::set_player_rts_directive`] would take `directive` now,
+    /// without changing anything: the client asks before it prefers an
+    /// escort pick over the ground cell under the cursor.
+    pub fn player_rts_directive_admits(&self, directive: RtsDirective) -> bool {
+        self.delegable_rts_owner().is_some_and(|owner| {
+            self.player_rts
+                .as_ref()
+                .is_some_and(|rts| rts.owner == owner)
+                && self.rts_directive_target_is_valid(owner, directive)
+        })
+    }
+
     fn rts_directive_target_is_valid(&self, owner: InternedId, directive: RtsDirective) -> bool {
         match directive {
             RtsDirective::Attack(Some(id)) => {
@@ -433,14 +445,7 @@ impl Simulation {
                 .flatten()
                 .filter(|&(x, y)| {
                     self.map_cell_in_bounds((x as i16, y as i16))
-                        && production::is_within_build_area(
-                            self,
-                            rules,
-                            &owner_name,
-                            ty,
-                            x,
-                            y,
-                        )
+                        && production::is_within_build_area(self, rules, &owner_name, ty, x, y)
                 });
             let (x, y) = match planned {
                 Some((x, y)) => (x as i16, y as i16),
@@ -557,15 +562,13 @@ impl Simulation {
             let choice = choices
                 .iter()
                 .filter(|option| {
-                    if option.queue_category != category
-                        || !option.enabled
-                        || option.at_build_limit
+                    if option.queue_category != category || !option.enabled || option.at_build_limit
                     {
                         return false;
                     }
                     let name = self.interner.resolve(option.type_id);
-                    let priority = economy_budget
-                        .is_some_and(|plan| plan.protects_unit(rules, name));
+                    let priority =
+                        economy_budget.is_some_and(|plan| plan.protects_unit(rules, name));
                     may_spend(spendable, option.cost, priority)
                 })
                 .filter_map(|option| {
@@ -1672,7 +1675,7 @@ mod tests {
         .into_iter()
         .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
         .collect();
-        let _enemy_unit = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 26);
+        let _enemy_unit = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 22);
         assert!(sim.set_player_rts_delegated(true));
         assert!(sim.set_player_rts_directive(RtsDirective::Attack(None)));
         let generated = combat_pass(&mut sim, &rules);
@@ -1792,9 +1795,12 @@ mod tests {
         let fps = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 12);
         let follower = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 13, 12);
         let other = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 13);
+        let foe = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 22);
         sim.take_fps_unit_control(fps, &rules);
         assert_eq!(sim.fps_controlled_entity, Some(fps));
         assert!(sim.set_player_rts_delegated(true));
+        assert!(sim.player_rts_directive_admits(RtsDirective::Rally(RtsTarget::Entity(fps))));
+        assert!(!sim.player_rts_directive_admits(RtsDirective::Rally(RtsTarget::Entity(foe))));
         assert!(sim.set_player_rts_directive(RtsDirective::Rally(RtsTarget::Entity(fps))));
         let generated = combat_pass(&mut sim, &rules);
         let followers: Vec<u64> = generated
@@ -1834,8 +1840,8 @@ mod tests {
             .into_iter()
             .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
             .collect();
-        let first = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 26, 26);
-        let second = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 28, 26);
+        let first = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 22, 22);
+        let second = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 23, 22);
         assert!(sim.set_player_rts_delegated(true));
         assert!(sim.set_player_rts_directive(RtsDirective::Attack(Some(first))));
         let generated = combat_pass(&mut sim, &rules);

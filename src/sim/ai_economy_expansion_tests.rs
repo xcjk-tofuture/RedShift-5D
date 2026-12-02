@@ -21,20 +21,20 @@ const RULES: &str = "[General]\nHarvesterUnit=HARV\nBaseUnit=MCV\n\
     [InfantryTypes]\n[AircraftTypes]\n\
     [VehicleTypes]\n0=HARV\n1=MCV\n2=TANK\n\
     [BuildingTypes]\n0=YARD\n1=REF\n2=WEAP\n3=POW\n4=WALL\n5=TECH\n\
-    [YARD]\nStrength=1000\nConstructionYard=yes\nFactory=BuildingType\nCost=3000\n\
+    [YARD]\nStrength=1000\nConstructionYard=yes\nFactory=BuildingType\nCost=3000\nTechLevel=1\n\
     ProtectWithWall=yes\nPower=-50\nOwner=Americans\n\
-    [REF]\nStrength=1000\nRefinery=yes\nResourceDestination=yes\nCost=2000\n\
+    [REF]\nStrength=1000\nRefinery=yes\nResourceDestination=yes\nCost=2000\nTechLevel=1\n\
     Owner=Americans\nAdjacent={adjacent}\n\
-    [WEAP]\nStrength=1000\nWeaponsFactory=yes\nFactory=UnitType\nCost=2000\n\
+    [WEAP]\nStrength=1000\nWeaponsFactory=yes\nFactory=UnitType\nCost=2000\nTechLevel=1\n\
     Owner=Americans\n\
-    [POW]\nStrength=750\nPower=100\nCost=600\nOwner=Americans\n\
-    [WALL]\nStrength=300\nWall=yes\nAIBasePlanningSide=0\nCost=100\nOwner=Americans\n\
-    [TECH]\nStrength=1000\nCost=1500\nOwner=Americans\n\
-    [HARV]\nStrength=600\nHarvester=yes\nResourceGatherer=yes\nCost=1400\n\
+    [POW]\nStrength=750\nPower=100\nCost=600\nTechLevel=1\nOwner=Americans\n\
+    [WALL]\nStrength=300\nWall=yes\nAIBasePlanningSide=0\nCost=100\nTechLevel=1\nOwner=Americans\n\
+    [TECH]\nStrength=1000\nCost=1500\nTechLevel=1\nOwner=Americans\n\
+    [HARV]\nStrength=600\nHarvester=yes\nResourceGatherer=yes\nCost=1400\nTechLevel=1\n\
     Owner=Americans\nSpeed=4\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
-    [MCV]\nStrength=1000\nCost=2000\nOwner=Americans\nDeploysInto=YARD\nSpeed=4\n\
+    [MCV]\nStrength=1000\nCost=2000\nTechLevel=1\nOwner=Americans\nDeploysInto=YARD\nSpeed=4\n\
     Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
-    [TANK]\nStrength=300\nCost=700\nOwner=Americans\nPrimary=Rifle\nSpeed=6\n\
+    [TANK]\nStrength=300\nCost=700\nTechLevel=1\nOwner=Americans\nPrimary=Rifle\nSpeed=6\n\
     Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
     [Rifle]\nDamage=10\nROF=30\nRange=5\nProjectile=Invisible\nWarhead=SA\n\
     [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n";
@@ -50,21 +50,20 @@ fn rules_with(adjacent: i32) -> RuleSet {
         .expect("economy-expansion test rules parse")
 }
 
-fn rules() -> RuleSet {
-    rules_with(3)
-}
-
 fn fixture(credits: i32, adjacent: i32) -> (Simulation, RuleSet, InternedId, PathGrid) {
     let rules = rules_with(adjacent);
     let mut sim = Simulation::new();
     let grid = flat_arena(&mut sim, &rules);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    sim.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
     sim.session
         .set_game_mode(ScenarioGameMode::from_legacy_nonzero(true));
     let owner = sim.interner.intern("Americans");
     let country = sim.interner.intern("Americans");
     let mut house = HouseState::new(owner, 0, Some(country), false, credits, 10);
-    house.set_base_center((8, 8));
-    house.anchor_base_plan((8, 8));
+    house.set_base_center((12, 12));
+    house.anchor_base_plan((12, 12));
     sim.houses.register(house);
     (sim, rules, owner, grid)
 }
@@ -92,9 +91,9 @@ fn enable(sim: &mut Simulation, owner: InternedId) {
 }
 
 fn base_buildings(sim: &mut Simulation, rules: &RuleSet) {
-    spawn(sim, rules, "YARD", 8, 8);
-    spawn(sim, rules, "REF", 12, 8);
-    spawn(sim, rules, "WEAP", 8, 12);
+    spawn(sim, rules, "YARD", 12, 12);
+    spawn(sim, rules, "REF", 16, 12);
+    spawn(sim, rules, "WEAP", 12, 16);
 }
 
 fn harvester_index(rules: &RuleSet) -> i32 {
@@ -155,8 +154,8 @@ fn three_economy_failures_are_distinguished() {
     {
         let (mut sim, rules, owner, _grid) = fixture(5_000, 3);
         base_buildings(&mut sim, &rules);
-        spawn(&mut sim, &rules, "HARV", 10, 12);
-        for cell in [(10, 10), (11, 10), (10, 11), (11, 11)] {
+        spawn(&mut sim, &rules, "HARV", 16, 15);
+        for cell in [(19, 13), (20, 13), (19, 14), (20, 14)] {
             place_tiberium_on_map(&mut sim, cell, ResourceType::Ore, 6);
         }
         economy(&mut sim, owner, 1, 1, 1);
@@ -181,8 +180,8 @@ fn three_economy_failures_are_distinguished() {
     {
         let (mut sim, rules, owner, _grid) = fixture(5_000, 3);
         base_buildings(&mut sim, &rules);
-        spawn(&mut sim, &rules, "HARV", 10, 12);
-        for cell in [(24, 24), (25, 24), (24, 25), (25, 25)] {
+        spawn(&mut sim, &rules, "HARV", 16, 15);
+        for cell in [(27, 27), (28, 27), (27, 28), (28, 28)] {
             place_tiberium_on_map(&mut sim, cell, ResourceType::Ore, 6);
         }
         economy(&mut sim, owner, 1, 1, 1);
@@ -207,15 +206,15 @@ fn far_ore(sim: &mut Simulation, center: (u16, u16)) {
 #[test]
 fn in_build_range_expansion_queues_a_refinery_at_the_new_field() {
     let (mut sim, rules, owner, _grid) = fixture(20_000, 24);
-    spawn(&mut sim, &rules, "YARD", 8, 8);
-    far_ore(&mut sim, (24, 24));
+    spawn(&mut sim, &rules, "YARD", 12, 12);
+    far_ore(&mut sim, (27, 27));
     economy(&mut sim, owner, 1, 1, 1);
 
     let memory = *sim.houses[&owner].ai_production().economy_expansion();
     let plan = plan_expansion(&sim, &rules, owner, None, &memory).expect("an expansion plan");
     assert_eq!(plan.method, ExpansionMethod::Refinery, "{plan:?}");
     assert!(
-        chebyshev(plan.site, (24, 24)) <= 8,
+        chebyshev(plan.site, (27, 27)) <= 8,
         "the refinery site is near the new field: {plan:?}"
     );
     assert!(plan.cost > 0, "the start cost is reported");
@@ -224,18 +223,18 @@ fn in_build_range_expansion_queues_a_refinery_at_the_new_field() {
 #[test]
 fn out_of_range_expansion_requires_an_mcv_and_completes_only_on_income() {
     let (mut sim, rules, owner, _grid) = fixture(20_000, 3);
-    spawn(&mut sim, &rules, "YARD", 8, 8);
-    spawn(&mut sim, &rules, "WEAP", 8, 12);
-    spawn(&mut sim, &rules, "HARV", 10, 12);
-    spawn(&mut sim, &rules, "TANK", 12, 12);
-    spawn(&mut sim, &rules, "TANK", 13, 12);
+    spawn(&mut sim, &rules, "YARD", 12, 12);
+    spawn(&mut sim, &rules, "WEAP", 12, 16);
+    spawn(&mut sim, &rules, "HARV", 16, 15);
+    spawn(&mut sim, &rules, "TANK", 17, 15);
+    spawn(&mut sim, &rules, "TANK", 18, 15);
     economy(&mut sim, owner, 1, 1, 1);
     sim.houses
         .get_mut(&owner)
         .unwrap()
         .tracking_mut_for_test()
         .set_naval_land_for_test(4, 0, 0);
-    far_ore(&mut sim, (26, 26));
+    far_ore(&mut sim, (25, 25));
 
     let memory = *sim.houses[&owner].ai_production().economy_expansion();
     let plan = plan_expansion(&sim, &rules, owner, None, &memory).expect("an expansion plan");
@@ -268,9 +267,19 @@ fn out_of_range_expansion_requires_an_mcv_and_completes_only_on_income() {
         "the new base queues a refinery"
     );
 
-    let offset = if plan.site.0 + 4 < 31 { 4 } else { -4 };
-    let refinery_cell = ((plan.site.0 as i32 + offset) as u16, plan.site.1);
-    spawn(&mut sim, &rules, "REF", refinery_cell.0, refinery_cell.1);
+    let refinery_cell = [(-4_i32, 0), (4, 0), (0, -4), (0, 4)]
+        .into_iter()
+        .filter_map(|(dx, dy)| {
+            Some((
+                u16::try_from(i32::from(plan.site.0) + dx).ok()?,
+                u16::try_from(i32::from(plan.site.1) + dy).ok()?,
+            ))
+        })
+        .find(|&(x, y)| {
+            sim.spawn_object("REF", "Americans", x, y, 0, &rules)
+                .is_some()
+        })
+        .expect("expansion refinery spawns near new yard");
     sim.session.set_binary_frame_for_test(150);
     super::step_expansion(&mut sim, &rules, owner, None, 150);
     assert!(
@@ -319,8 +328,8 @@ fn out_of_range_expansion_requires_an_mcv_and_completes_only_on_income() {
 #[test]
 fn allied_wall_plan_never_covers_the_war_factory_exit() {
     let (mut sim, rules, owner, grid) = fixture(10_000, 3);
-    let yard = spawn(&mut sim, &rules, "YARD", 8, 8);
-    let factory = spawn(&mut sim, &rules, "WEAP", 11, 9);
+    let yard = spawn(&mut sim, &rules, "YARD", 12, 12);
+    let factory = spawn(&mut sim, &rules, "WEAP", 15, 13);
     let _ = (yard, factory);
     economy(&mut sim, owner, 0, 0, 1);
     let yard_index = rules.building_type_index("YARD").unwrap();
@@ -332,7 +341,7 @@ fn allied_wall_plan_never_covers_the_war_factory_exit() {
         .set_nodes_for_test(vec![
             BasePlanNode {
                 type_or_control: yard_index,
-                packed_cell: pack_base_plan_cell(8, 8),
+                packed_cell: pack_base_plan_cell(12, 12),
                 filled: false,
                 retry_count: 0,
             },
@@ -369,8 +378,8 @@ fn allied_wall_plan_never_covers_the_war_factory_exit() {
 
     // The Allied war factory footprint and its one-cell exit ring.
     let (width, height) = rules.object("WEAP").unwrap().foundation.dimensions();
-    let footprint: BTreeSet<(u16, u16)> = (11..11 + width)
-        .flat_map(|x| (9..9 + height).map(move |y| (x, y)))
+    let footprint: BTreeSet<(u16, u16)> = (15..15 + width)
+        .flat_map(|x| (13..13 + height).map(move |y| (x, y)))
         .collect();
     let mut exit_ring = BTreeSet::new();
     for &(x, y) in &footprint {
@@ -467,8 +476,7 @@ fn delegated_recovery_saves_for_the_last_harvester_instead_of_buying_a_tank() {
     delegated_house(&mut sim, owner);
     sim.session.set_binary_frame_for_test(1_000);
 
-    let commands =
-        sim.delegated_production_for_test(owner, &rules, None, FrameEffects::default());
+    let commands = sim.delegated_production_for_test(owner, &rules, None, FrameEffects::default());
     let queued = queued_types(&sim, &commands);
     assert!(
         !queued.iter().any(|name| name.eq_ignore_ascii_case("TANK")),
@@ -479,8 +487,7 @@ fn delegated_recovery_saves_for_the_last_harvester_instead_of_buying_a_tank() {
     // queues the replacement gatherer.
     add_credits(&mut sim.houses, owner, 700);
     sim.session.set_binary_frame_for_test(1_100);
-    let commands =
-        sim.delegated_production_for_test(owner, &rules, None, FrameEffects::default());
+    let commands = sim.delegated_production_for_test(owner, &rules, None, FrameEffects::default());
     let queued = queued_types(&sim, &commands);
     assert!(
         queued.iter().any(|name| name.eq_ignore_ascii_case("HARV")),
@@ -492,34 +499,34 @@ fn delegated_recovery_saves_for_the_last_harvester_instead_of_buying_a_tank() {
 fn route_clearance_and_idle_mcv_selection_never_take_the_fps_unit() {
     let (mut sim, rules, owner, _grid) = fixture(10_000, 3);
     base_buildings(&mut sim, &rules);
-    far_ore(&mut sim, (14, 14));
+    far_ore(&mut sim, (19, 14));
     economy(&mut sim, owner, 1, 1, 1);
-    let fps_tank = spawn(&mut sim, &rules, "TANK", 13, 13);
-    let escort = spawn(&mut sim, &rules, "TANK", 12, 12);
+    let fps_tank = spawn(&mut sim, &rules, "TANK", 18, 15);
+    let escort = spawn(&mut sim, &rules, "TANK", 17, 15);
     sim.take_fps_unit_control(fps_tank, &rules);
     assert_eq!(sim.fps_controlled_entity, Some(fps_tank));
 
-    let escorts = route_clearance_escorts(&sim, &rules, owner, (14, 14));
+    let escorts = route_clearance_escorts(&sim, &rules, owner, (19, 14));
     assert_eq!(escorts, vec![escort], "the piloted tank is not an escort");
     assert!(!escorts.contains(&fps_tank));
 
-    let mcv = spawn(&mut sim, &rules, "MCV", 17, 8);
+    let mcv = spawn(&mut sim, &rules, "MCV", 21, 12);
     sim.take_fps_unit_control(mcv, &rules);
     assert_eq!(
-        idle_mcv_near(&sim, &rules, owner, (8, 8)),
+        idle_mcv_near(&sim, &rules, owner, (12, 12)),
         None,
         "a piloted MCV is not an idle expansion MCV"
     );
     sim.set_fps_controlled_entity(None);
-    assert_eq!(idle_mcv_near(&sim, &rules, owner, (8, 8)), Some(mcv));
+    assert_eq!(idle_mcv_near(&sim, &rules, owner, (12, 12)), Some(mcv));
 }
 
 #[test]
 fn a_blocked_route_posts_the_guards_on_the_ore_cell() {
     let (mut sim, rules, owner, _grid) = fixture(5_000, 3);
     base_buildings(&mut sim, &rules);
-    spawn(&mut sim, &rules, "HARV", 10, 12);
-    for cell in [(10, 10), (11, 10), (10, 11), (11, 11)] {
+    spawn(&mut sim, &rules, "HARV", 16, 15);
+    for cell in [(19, 13), (20, 13), (19, 14), (20, 14)] {
         place_tiberium_on_map(&mut sim, cell, ResourceType::Ore, 6);
     }
     economy(&mut sim, owner, 1, 1, 1);
@@ -537,7 +544,7 @@ fn a_blocked_route_posts_the_guards_on_the_ore_cell() {
         .expect("the blocked ore cell is a support point");
     assert!(blocked.needs_escort);
     assert!(
-        chebyshev((blocked.rx, blocked.ry), (10, 10)) <= 1,
+        chebyshev((blocked.rx, blocked.ry), (19, 13)) <= 1,
         "the patrol post is the blocked ore cell"
     );
     assert_eq!(
@@ -547,11 +554,7 @@ fn a_blocked_route_posts_the_guards_on_the_ore_cell() {
     );
 }
 
-fn producer_exit_ring(
-    rules: &RuleSet,
-    name: &str,
-    origin: (u16, u16),
-) -> BTreeSet<(u16, u16)> {
+fn producer_exit_ring(rules: &RuleSet, name: &str, origin: (u16, u16)) -> BTreeSet<(u16, u16)> {
     let ty = rules.object(name).expect("producer type");
     let mut footprint = BTreeSet::new();
     for (dx, dy) in ty.foundation.cell_offsets() {
@@ -581,11 +584,11 @@ fn producer_exit_ring(
 #[test]
 fn autofill_filter_never_seals_weapons_factory_or_refinery_exits() {
     let (mut sim, rules, owner, _grid) = fixture(10_000, 3);
-    spawn(&mut sim, &rules, "YARD", 8, 8);
-    spawn(&mut sim, &rules, "WEAP", 11, 9);
-    spawn(&mut sim, &rules, "REF", 5, 12);
-    let factory_ring = producer_exit_ring(&rules, "WEAP", (11, 9));
-    let refinery_ring = producer_exit_ring(&rules, "REF", (5, 12));
+    spawn(&mut sim, &rules, "YARD", 12, 12);
+    spawn(&mut sim, &rules, "WEAP", 15, 13);
+    spawn(&mut sim, &rules, "REF", 9, 16);
+    let factory_ring = producer_exit_ring(&rules, "WEAP", (15, 13));
+    let refinery_ring = producer_exit_ring(&rules, "REF", (9, 16));
     assert!(!factory_ring.is_empty() && !refinery_ring.is_empty());
 
     let mut gap: Vec<(u16, u16)> = factory_ring
@@ -593,11 +596,11 @@ fn autofill_filter_never_seals_weapons_factory_or_refinery_exits() {
         .copied()
         .chain(refinery_ring.iter().copied())
         .collect();
-    gap.push((2, 2));
+    gap.push((10, 11));
     let filtered = filter_autofill_cells(&sim, &rules, owner, gap);
     assert_eq!(
         filtered,
-        vec![(2, 2)],
+        vec![(10, 11)],
         "autofill may not fill a producer exit ring"
     );
     let walls: BTreeSet<(u16, u16)> = filtered.into_iter().collect();

@@ -1606,16 +1606,15 @@ pub(crate) fn delegated_economy_tick(
 }
 
 /// Enable or disable the opt-in stock-computer economy pass for a house.
+#[allow(dead_code)]
 pub(crate) fn set_enhanced(sim: &mut Simulation, owner: InternedId, enabled: bool) {
     if let Some(house) = sim.houses.get_mut(&owner) {
-        house
-            .ai_production_mut()
-            .economy_expansion_mut()
-            .enhanced = enabled;
+        house.ai_production_mut().economy_expansion_mut().enhanced = enabled;
     }
 }
 
 /// Choose the automatic-wall policy for a managed house.
+#[allow(dead_code)]
 pub(crate) fn set_wall_protection(
     sim: &mut Simulation,
     owner: InternedId,
@@ -1701,7 +1700,6 @@ pub(crate) fn perimeter_walls_allowed(sim: &Simulation, owner: InternedId) -> bo
 /// One producer/refinery whose exit ring must stay connected.
 struct ExitArea {
     footprint: BTreeSet<(u16, u16)>,
-    origin: (u16, u16),
 }
 
 fn is_exit_producer(ty: &ObjectType) -> bool {
@@ -1749,7 +1747,7 @@ fn exit_areas(
             footprint.insert((x, y));
         }
         if !footprint.is_empty() {
-            areas.push(ExitArea { footprint, origin });
+            areas.push(ExitArea { footprint });
         }
     }
     areas

@@ -5261,6 +5261,16 @@ impl Simulation {
                             ent.native_crush_immunity.grant();
                         }
                     }
+                    // For `UndeployDelay >= 0` `DeployFire=` infantry (YURI/YURIPR),
+                    // fire the `AreaFire` deploy pulse (`PsiWave`/`SuperPsiWave`) on `G`.
+                    if object.deploy_fire && object.undeploy_delay >= 0 {
+                        let _ = self.fps_fire_deploy_area_weapon(
+                            id,
+                            rules,
+                            overlay_registry,
+                            effects,
+                        );
+                    }
                     Ok(true)
                 }
             }
@@ -7558,6 +7568,7 @@ impl Simulation {
         }
         self.fps_fire_cooldown_ticks = self.fps_fire_cooldown_ticks.saturating_sub(1);
         self.fps_magnet_cooldown = self.fps_magnet_cooldown.saturating_sub(1);
+        self.step_fps_deployed_infantry(rules, overlay_registry, effects);
         self.step_fps_magnetron(rules, overlay_registry, effects);
         self.step_fps_magnet_falling(rules, overlay_registry, effects);
         if self.fps_bullets.is_empty() {

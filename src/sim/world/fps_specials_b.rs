@@ -42,9 +42,7 @@ use crate::rules::object_type::ObjectType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::warhead_type::WarheadType;
-use crate::sim::combat::{
-    EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TargetKind,
-};
+use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TargetKind};
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
@@ -138,7 +136,10 @@ fn fps_click_weapon<'r>(
     rules.weapon(name)
 }
 
-fn click_special(weapon: Option<&crate::rules::weapon_type::WeaponType>, rules: &RuleSet) -> FpsClickAction {
+fn click_special(
+    weapon: Option<&crate::rules::weapon_type::WeaponType>,
+    rules: &RuleSet,
+) -> FpsClickAction {
     if weapon.is_some_and(|weapon| weapon.suicide) {
         return FpsClickAction::Suicide;
     }
@@ -161,20 +162,12 @@ fn click_special(weapon: Option<&crate::rules::weapon_type::WeaponType>, rules: 
 }
 
 /// The `G` route for one live unit.
-pub fn fps_deploy_action(
-    sim: &Simulation,
-    id: u64,
-    rules: &RuleSet,
-) -> FpsDeployAction {
+pub fn fps_deploy_action(sim: &Simulation, id: u64, rules: &RuleSet) -> FpsDeployAction {
     fps_special_profile(sim, id, rules).map_or(FpsDeployAction::None, |profile| profile.deploy)
 }
 
 /// Whether one live unit can use the FPS chrono-jump path.
-pub fn fps_unit_has_chrono_jump(
-    sim: &Simulation,
-    id: u64,
-    rules: &RuleSet,
-) -> bool {
+pub fn fps_unit_has_chrono_jump(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
     fps_special_profile(sim, id, rules).is_some_and(|profile| profile.chrono_teleport)
 }
 
@@ -214,12 +207,7 @@ pub fn fps_special_profile(
 /// Whether `target` is a building C4 may be planted on: `CanC4=`, alive, not
 /// dying/selling, not `InvisibleInGame=`, not invulnerable. The same gates as
 /// `Command::PlantC4` (`world_commands.rs`, `InfantryExt::GetInfiltrateAction`).
-pub fn fps_c4_target_admits(
-    sim: &Simulation,
-    saboteur: u64,
-    target: u64,
-    rules: &RuleSet,
-) -> bool {
+pub fn fps_c4_target_admits(sim: &Simulation, saboteur: u64, target: u64, rules: &RuleSet) -> bool {
     let (Some(attacker), Some(building)) = (
         sim.substrate.entities.get(saboteur),
         sim.substrate.entities.get(target),
@@ -273,9 +261,7 @@ pub fn fps_click_action(
     let Some(profile) = fps_special_profile(sim, id, rules) else {
         return FpsClickAction::Fire;
     };
-    if profile.c4
-        && target.is_some_and(|target| fps_c4_target_admits(sim, id, target, rules))
-    {
+    if profile.c4 && target.is_some_and(|target| fps_c4_target_admits(sim, id, target, rules)) {
         return FpsClickAction::PlantC4;
     }
     profile.click
@@ -302,8 +288,7 @@ fn fps_detonation(
         source_id: shooter,
         target: target.map_or(ProjectileTarget::None, ProjectileTarget::Entity),
         impact: coord,
-        payload: ProjectilePayload::new(damage, warhead, None, false)
-            .with_installed_weapon(weapon),
+        payload: ProjectilePayload::new(damage, warhead, None, false).with_installed_weapon(weapon),
         reason: ProjectileDetonationReason::ReachedTarget,
     }
 }
@@ -344,23 +329,24 @@ impl Simulation {
         // A stock IvanBomb ignores the weapon; the Ares arm needs the
         // planting weapon. Fall back to the shooter's primary when the FPS
         // caller has no weapon name.
-        let auto_weapon = self
-            .substrate
-            .entities
-            .get(shooter)
-            .and_then(|entity| {
-                let object = self.object_type(entity.type_ref(), rules)?;
-                crate::sim::combat::combat_weapon::primary_for_tier(
-                    object,
-                    entity.veterancy.rank(),
-                )
+        let auto_weapon = self.substrate.entities.get(shooter).and_then(|entity| {
+            let object = self.object_type(entity.type_ref(), rules)?;
+            crate::sim::combat::combat_weapon::primary_for_tier(object, entity.veterancy.rank())
                 .map(str::to_owned)
-            });
+        });
         let weapon_ref = weapon_name
             .map(|name| self.interner.intern(name))
             .or_else(|| auto_weapon.map(|name| self.interner.intern(&name)));
-        let detonation =
-            || fps_detonation(shooter, target, warhead_ref, damage, weapon_ref, impact_world);
+        let detonation = || {
+            fps_detonation(
+                shooter,
+                target,
+                warhead_ref,
+                damage,
+                weapon_ref,
+                impact_world,
+            )
+        };
         match action {
             SpecialDetonationAction::MindControl => {
                 if target.is_none() {
@@ -406,16 +392,11 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: FrameEffects<'_>,
     ) -> bool {
-        let Some((strength, suicide)) = self
-            .substrate
-            .entities
-            .get(shooter)
-            .and_then(|entity| {
-                let object = self.object_type(entity.type_ref(), rules)?;
-                let weapon = fps_click_weapon(entity, object, rules);
-                Some((object.strength, weapon.is_some_and(|weapon| weapon.suicide)))
-            })
-        else {
+        let Some((strength, suicide)) = self.substrate.entities.get(shooter).and_then(|entity| {
+            let object = self.object_type(entity.type_ref(), rules)?;
+            let weapon = fps_click_weapon(entity, object, rules);
+            Some((object.strength, weapon.is_some_and(|weapon| weapon.suicide)))
+        }) else {
             return false;
         };
         if !suicide {
@@ -517,6 +498,154 @@ impl Simulation {
             .is_some_and(|building| building.building.pending_c4_detonation.pending().is_some())
     }
 
+    /// If an FPS-piloted Terror Drone (`DRON`) is currently inside a vehicle via
+    /// [`FootParasite`], return that live host entity so the FPS camera can ride
+    /// along instead of ejecting to Ghost spectator.
+    pub fn fps_parasite_host(&self, drone_id: u64) -> Option<u64> {
+        let drone = self.substrate.entities.get(drone_id)?;
+        if !drone.lifecycle.object_alive() || !drone.lifecycle.in_limbo() {
+            return None;
+        }
+        self.substrate.entities.values().find_map(|victim| {
+            let vid = victim.stable_id();
+            (vid != drone_id
+                && victim.lifecycle.object_alive()
+                && !victim.lifecycle.in_limbo()
+                && victim.health.current() > 0
+                && victim.parasite.eater() == Some(drone_id))
+            .then_some(vid)
+        })
+    }
+
+    /// Fire a `DeployFire=` infantryman's `AreaFire=` deploy weapon (e.g.
+    /// Yuri's `PsiWave`, Yuri Prime's `SuperPsiWave`, or Desolator's
+    /// `RadEruptionWeapon`) at its own cell through the existing
+    /// `FireSubject`/`commit_fire_visit` owners.
+    pub(crate) fn fps_fire_deploy_area_weapon(
+        &mut self,
+        id: u64,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) -> bool {
+        let Some((weapon_index, at)) = self
+            .substrate
+            .entities
+            .get(id)
+            .filter(|e| {
+                e.category() == EntityCategory::Infantry
+                    && e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+            })
+            .and_then(|actor| {
+                let object = self.object_type(actor.type_ref(), rules)?;
+                if !object.deployer || !object.deploy_fire {
+                    return None;
+                }
+                let (idx, deployed) = crate::sim::combat::combat_weapon::deploy_weapon(
+                    object,
+                    actor.veterancy.rank(),
+                );
+                let (wname, _) = deployed?;
+                let weapon = rules.weapon(wname)?;
+                if !weapon.area_fire {
+                    return None;
+                }
+                let at = self.own_map_cell(id)?;
+                Some((idx, at))
+            })
+        else {
+            return false;
+        };
+        let target = TargetKind::Cell(at.0, at.1);
+        let Some(actor) = self.substrate.entities.get(id) else {
+            return false;
+        };
+        let Some(object) = self.object_type(actor.type_ref(), rules) else {
+            return false;
+        };
+        let error = crate::sim::combat::fire_error_world::FireSubject {
+            world: self,
+            rules,
+            overlay_registry,
+            fog: None,
+            firer: actor,
+            obj: object,
+            target: Some(target),
+            weapon_index,
+        }
+        .fire_error(true);
+        if error != crate::sim::combat::fire_error::FireError::Ok {
+            return false;
+        }
+        let _ = self.commit_fire_visit(
+            crate::sim::combat::world_fire::FireVisit::Direct {
+                id,
+                target,
+                weapon_index,
+            },
+            rules,
+            overlay_registry,
+            effects,
+        );
+        let _ = self.infantry_do_action(id, 29, false, rules, effects);
+        true
+    }
+
+    /// Maintain the FPS-piloted deployed infantry's continuous `DeployFire=`
+    /// radiation aura (`DESO`), since `dispatch_foot_mission` deliberately
+    /// skips the piloted entity.
+    pub(crate) fn step_fps_deployed_infantry(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        let Some(id) = self.fps_controlled_entity else {
+            return;
+        };
+        let should_erupt = self
+            .substrate
+            .entities
+            .get(id)
+            .filter(|e| {
+                e.category() == EntityCategory::Infantry
+                    && e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+                    && e.infantry_deploy_doing()
+            })
+            .and_then(|actor| {
+                let object = self.object_type(actor.type_ref(), rules)?;
+                let is_desolator = if rules.ares_form() {
+                    object.techno_combat().roles().is_desolator()
+                } else {
+                    object.immune_to_radiation
+                };
+                if !object.deployer || !object.deploy_fire || !is_desolator {
+                    return None;
+                }
+                let (_, deployed) = crate::sim::combat::combat_weapon::deploy_weapon(
+                    object,
+                    actor.veterancy.rank(),
+                );
+                let (wname, _) = deployed?;
+                let weapon = rules.weapon(wname)?;
+                if !weapon.area_fire {
+                    return None;
+                }
+                let at = self.own_map_cell(id)?;
+                let below = self.radiation.site_at(at).is_none_or(|site| {
+                    crate::sim::radiation::RadiationState::current_site_level(site)
+                        < weapon.rad_level / 3
+                });
+                Some(below)
+            })
+            .unwrap_or(false);
+        if should_erupt {
+            let _ = self.fps_fire_deploy_area_weapon(id, rules, overlay_registry, effects);
+        }
+    }
+
     /// Resolve an FPS `G` teleport for any `Teleporter=`/Teleport-locomotor
     /// unit through the native Teleport state machine
     /// (`teleport_move_to`, which starts the relocation and its ChronoDelay).
@@ -529,16 +658,22 @@ impl Simulation {
         rules: &RuleSet,
         effects: FrameEffects<'_>,
     ) -> Result<[f32; 3], &'static str> {
-        let Some((object_ok, category)) = self.substrate.entities.get(id).filter(|entity| {
-            entity.lifecycle.object_alive()
-                && !entity.lifecycle.in_limbo()
-                && entity.health.current() > 0
-        }).and_then(|entity| {
-            Some((
-                fps_unit_can_chrono_teleport(self.object_type(entity.type_ref(), rules)?),
-                entity.category(),
-            ))
-        }) else {
+        let Some((object_ok, category)) = self
+            .substrate
+            .entities
+            .get(id)
+            .filter(|entity| {
+                entity.lifecycle.object_alive()
+                    && !entity.lifecycle.in_limbo()
+                    && entity.health.current() > 0
+            })
+            .and_then(|entity| {
+                Some((
+                    fps_unit_can_chrono_teleport(self.object_type(entity.type_ref(), rules)?),
+                    entity.category(),
+                ))
+            })
+        else {
             return Err("当前单位已失效");
         };
         if !object_ok || category == EntityCategory::Structure {
@@ -553,7 +688,11 @@ impl Simulation {
             let Some(terrain) = self.resolved_terrain.as_ref() else {
                 return Err("地形未就绪");
             };
-            if rx < 0 || ry < 0 || rx >= i32::from(terrain.width()) || ry >= i32::from(terrain.height()) {
+            if rx < 0
+                || ry < 0
+                || rx >= i32::from(terrain.width())
+                || ry >= i32::from(terrain.height())
+            {
                 return Err("目标超出地图边界");
             }
             let Some(cell) = terrain.cell(rx as u16, ry as u16) else {
@@ -589,11 +728,7 @@ impl Simulation {
 
 /// Convenience for callers that only have a type: whether the unit's rules
 /// carry a `Suicide=` weapon (Terrorist / Demolition Truck).
-pub fn fps_type_has_suicide_weapon(
-    rules: &RuleSet,
-    object: &ObjectType,
-    rank: u16,
-) -> bool {
+pub fn fps_type_has_suicide_weapon(rules: &RuleSet, object: &ObjectType, rank: u16) -> bool {
     crate::sim::combat::combat_weapon::primary_for_tier(object, rank)
         .and_then(|name| rules.weapon(name))
         .is_some_and(|weapon| weapon.suicide)
@@ -670,6 +805,7 @@ RadSiteWarhead=RadSite
 6=TemporalWH
 7=SA
 8=RadSite
+9=PsiPulse
 [Projectiles]
 0=Invisible
 [YURI]
@@ -761,12 +897,12 @@ Speed=100
 Projectile=Invisible
 Warhead=Controller
 [PsiWave]
-Damage=1
-ROF=100
-Range=10
+Damage=250
+ROF=50
+Range=1
 AreaFire=yes
 Projectile=Invisible
-Warhead=Controller
+Warhead=PsiPulse
 [MultipleMindControlTank]
 Damage=3
 ROF=10
@@ -833,7 +969,14 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 [RadBeamWH]
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 [RadEruptionWH]
+Radiation=yes
 CellSpread=10
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[PsiPulse]
+CellSpread=3
+PercentAtMax=.85
+PsychicDamage=yes
+AffectsAllies=no
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 [ParasiteWH]
 Parasite=yes
@@ -850,7 +993,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 ";
 
     fn rules() -> RuleSet {
-        let ini = IniFile::from_str(INI);
+        let ini = crate::sim::arena_fixture::clear_ground_ini(INI);
         let mut art_text = String::new();
         for name in [
             "YURI", "IVAN", "CIVAN", "DESO", "DRON", "CLEG", "SEAL", "CCOMAND", "TERROR",
@@ -1008,6 +1151,16 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             sim.substrate.entities.get(tank).unwrap().parasite.eater(),
             Some(drone)
         );
+        if sim
+            .substrate
+            .entities
+            .get(drone)
+            .unwrap()
+            .lifecycle
+            .in_limbo()
+        {
+            assert_eq!(sim.fps_parasite_host(drone), Some(tank));
+        }
     }
 
     #[test]
@@ -1129,6 +1282,38 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
                 .get(deso)
                 .unwrap()
                 .infantry_deploy_doing()
+        );
+    }
+
+    /// `G` on a piloted Yuri enters the retail deployed stance and fires its
+    /// `DeployFireWeapon` (`PsiWave` / `SuperPsiWave`) psychic shockwave at
+    /// nearby enemies without any manual target selection.
+    #[test]
+    fn deployed_yuri_fires_its_psi_wave_from_the_deployed_stance() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let yuri = spawn(&mut sim, &rules, "YURI", "Americans", 10, 10);
+        let foe = spawn(&mut sim, &rules, "SEAL", "Russians", 11, 10);
+        let before = sim.substrate.entities.get(foe).unwrap().health.current();
+        sim.take_fps_unit_control(yuri, &rules);
+        assert_eq!(
+            sim.toggle_fps_deploy(&rules, Some(&rules.overlay_registry())),
+            Ok(true)
+        );
+        assert!(
+            sim.substrate
+                .entities
+                .get(yuri)
+                .unwrap()
+                .infantry_deploy_doing()
+        );
+        for _ in 0..10 {
+            sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+        let after = sim.substrate.entities.get(foe);
+        assert!(
+            after.is_none_or(|e| !e.lifecycle.object_alive() || e.health.current() < before),
+            "deployed YURI's PsiWave must strike nearby enemies"
         );
     }
 }

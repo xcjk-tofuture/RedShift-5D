@@ -1334,7 +1334,18 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     let sim = &rt.simulation;
     let raw_ent = frame.object(unit_id);
     let alive_ent = raw_ent.filter(|ent| can_attach_to_unit(state, ent));
-    let Some(ent) = alive_ent else {
+    let parasite_host = if alive_ent.is_none()
+        && raw_ent.is_some_and(|e| e.is_object_alive() && e.in_limbo())
+    {
+        sim.fps_parasite_host(unit_id).and_then(|host_id| {
+            frame
+                .object(host_id)
+                .filter(|h| h.is_object_alive() && !h.in_limbo() && h.health.current() > 0)
+        })
+    } else {
+        None
+    };
+    let Some(ent) = alive_ent.or(parasite_host) else {
         let (exists, alive, in_limbo, hp, mission) = raw_ent.map_or(
             (false, false, false, 0, None),
             |e| {
@@ -1373,9 +1384,11 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         return;
     };
     let owner_name = sim.interner().resolve(ent.owner()).to_owned();
-    let raw_type_name = sim.interner().resolve(ent.type_ref());
+    let raw_type_name = sim
+        .interner()
+        .resolve(raw_ent.unwrap_or(ent).type_ref());
     let unit_type_upper = raw_type_name.to_ascii_uppercase();
-    let is_deployed = ent.is_fully_deployed();
+    let is_deployed = alive_ent.is_some() && ent.is_fully_deployed();
     let loco_air = rt
         .resources
         .rules
@@ -1416,7 +1429,9 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         } else {
             gy
         });
-    let eye_h = if ent.category() == EntityCategory::Infantry && is_deployed {
+    let eye_h = if parasite_host.is_some() {
+        fps_eye_height_for_category(ent.category()) + 0.45
+    } else if ent.category() == EntityCategory::Infantry && is_deployed {
         0.38
     } else {
         fps_eye_height_for_category(ent.category())
