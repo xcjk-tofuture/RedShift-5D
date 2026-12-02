@@ -434,6 +434,22 @@ pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool
             && state.match_state.input.camera_3d.fps_unit_id == Some(*entity_id))
 }
 
+fn uses_fps_crosshair_targeting(
+    mode: PlayMode,
+    camera_3d_enabled: bool,
+    fps_active: bool,
+) -> bool {
+    mode == PlayMode::Cooperative && camera_3d_enabled && fps_active
+}
+
+fn is_cooperative_fps(state: &AppState) -> bool {
+    uses_fps_crosshair_targeting(
+        play_mode(state),
+        state.match_state.input.camera_3d.enabled,
+        state.match_state.input.camera_3d.fps_active,
+    )
+}
+
 pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
     if !modes_available(state) || !rts_delegated(state) {
         return false;
@@ -442,9 +458,17 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
     match order {
         AiOrder::Guard => apply_directive(state, RtsDirective::Guard),
         AiOrder::Defend => apply_directive(state, RtsDirective::Defend),
-        // Attack and Rally are aimed at a place or a target. Both delegated
-        // modes enter the beacon pick for them: Cooperative only changes who
-        // can also fly a unit, not whether the AI order is directed.
+        // Cooperative FPS immediately aims Attack / Rally along the crosshair
+        // without unlocking mouselook; 2D, 3D tactical, and Observer modes enter
+        // cursor beacon targeting.
+        AiOrder::Attack | AiOrder::Rally if is_cooperative_fps(state) => {
+            let (entity, cell) = camera_3d::pick_fps_crosshair_target(state);
+            let Some(directive) = resolve_pointed_directive(state, order, entity, cell) else {
+                messages::post_selection_navigation_text(state, "准星未指向有效目标或位置。");
+                return false;
+            };
+            apply_directive(state, directive)
+        }
         AiOrder::Attack | AiOrder::Rally => begin_pending_order(state, order),
     }
 }
@@ -459,7 +483,7 @@ fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
     control.pending = Some(pending);
     control.pressed_hud = false;
     let prompt = if order == AiOrder::Attack {
-        "左键点选敌方单位或建筑，右键取消。"
+        "左键点选敌方单位或进攻位置，右键取消。"
     } else {
         "左键点选集结位置或己方单位（跟随护卫），右键取消。"
     };
@@ -511,6 +535,45 @@ fn terrain_cell(state: &AppState, cell: (u16, u16)) -> Option<(u16, u16)> {
         .flatten()
 }
 
+fn directive_admitted(state: &AppState, directive: RtsDirective) -> bool {
+    state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .is_some_and(|runtime| runtime.simulation.player_rts_directive_admits(directive))
+}
+
+fn resolve_pointed_directive(
+    state: &AppState,
+    order: AiOrder,
+    entity: Option<u64>,
+    cell: Option<(u16, u16)>,
+) -> Option<RtsDirective> {
+    match order {
+        AiOrder::Attack => {
+            if let Some(id) = entity {
+                let directive = RtsDirective::Attack(Some(RtsTarget::Entity(id)));
+                if directive_admitted(state, directive) {
+                    return Some(directive);
+                }
+            }
+            cell.and_then(|c| terrain_cell(state, c))
+                .map(|(rx, ry)| RtsDirective::Attack(Some(RtsTarget::Cell { rx, ry })))
+        }
+        AiOrder::Rally => {
+            if let Some(id) = entity {
+                let directive = RtsDirective::Rally(RtsTarget::Entity(id));
+                if directive_admitted(state, directive) {
+                    return Some(directive);
+                }
+            }
+            cell.and_then(|c| terrain_cell(state, c))
+                .map(|(rx, ry)| RtsDirective::Rally(RtsTarget::Cell { rx, ry }))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
     let Some(pending) = state.match_state.input.control_mode.pending else {
         return false;
@@ -532,68 +595,26 @@ pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: b
         return true;
     }
     let (x, y) = state.cursor_position();
-    let directive = match pending.order {
-        AiOrder::Attack => {
-            let target = if state.match_state.input.camera_3d.enabled {
-                camera_3d::pick_entity_id_under_ray(
-                    state,
-                    x,
-                    y,
-                    (!state.match_state.input.camera_3d.fps_third_person)
-                        .then_some(state.match_state.input.camera_3d.fps_unit_id)
-                        .flatten(),
-                )
-            } else {
-                entity_pick::cursor_hover_object(state)
-                    .and_then(|hover| hover.techno())
-                    .map(|target| target.stable_id)
-            };
-            target.map(|id| RtsDirective::Attack(Some(id)))
-        }
-        AiOrder::Rally => {
-            // A pick on one of the player's own units (the flown FPS unit
-            // included) makes the reserve escort it; the simulation's own
-            // admission refuses anything else, so the pick then falls back
-            // to the ground cell under the cursor.
-            let escort = if state.match_state.input.camera_3d.enabled {
-                camera_3d::pick_entity_id_under_ray(
-                    state,
-                    x,
-                    y,
-                    (!state.match_state.input.camera_3d.fps_third_person)
-                        .then_some(state.match_state.input.camera_3d.fps_unit_id)
-                        .flatten(),
-                )
-            } else {
-                entity_pick::cursor_hover_object(state)
-                    .and_then(|hover| hover.techno())
-                    .map(|target| target.stable_id)
-            };
-            let escort_accepted = escort.is_some_and(|id| {
-                state
-                    .match_state
-                    .sim_runtime
-                    .presentation()
-                    .is_some_and(|runtime| {
-                        runtime
-                            .simulation
-                            .player_rts_directive_admits(RtsDirective::Rally(RtsTarget::Entity(id)))
-                    })
-            });
-            if escort_accepted {
-                escort.map(|id| RtsDirective::Rally(RtsTarget::Entity(id)))
-            } else {
-                let target = if state.match_state.input.camera_3d.enabled {
-                    camera_3d::pick_ground_cell(state, x, y)
-                } else {
-                    let cell = screen_point_to_world_cell(state, x, y);
-                    terrain_cell(state, cell)
-                };
-                target.map(|(rx, ry)| RtsDirective::Rally(RtsTarget::Cell { rx, ry }))
-            }
-        }
-        _ => None,
+    let entity = if state.match_state.input.camera_3d.enabled {
+        camera_3d::pick_entity_id_under_ray(
+            state,
+            x,
+            y,
+            (!state.match_state.input.camera_3d.fps_third_person)
+                .then_some(state.match_state.input.camera_3d.fps_unit_id)
+                .flatten(),
+        )
+    } else {
+        entity_pick::cursor_hover_object(state)
+            .and_then(|hover| hover.techno())
+            .map(|target| target.stable_id)
     };
+    let cell = if state.match_state.input.camera_3d.enabled {
+        camera_3d::pick_ground_cell(state, x, y)
+    } else {
+        Some(screen_point_to_world_cell(state, x, y))
+    };
+    let directive = resolve_pointed_directive(state, pending.order, entity, cell);
     if directive.is_some_and(|directive| apply_directive(state, directive)) {
         cancel_pending_order(state);
     } else {
@@ -731,5 +752,15 @@ mod tests {
             assert_eq!(cam.fps_free_cursor_look, captured);
             assert!(cam.rts_view_locked);
         }
+    }
+
+    #[test]
+    fn cooperative_fps_routes_attack_and_rally_to_crosshair_unlike_2d_or_3d_or_observer() {
+        assert!(uses_fps_crosshair_targeting(PlayMode::Cooperative, true, true));
+        assert!(!uses_fps_crosshair_targeting(PlayMode::Cooperative, true, false));
+        assert!(!uses_fps_crosshair_targeting(PlayMode::Cooperative, false, false));
+        assert!(!uses_fps_crosshair_targeting(PlayMode::Observer, true, true));
+        assert!(!uses_fps_crosshair_targeting(PlayMode::Observer, true, false));
+        assert!(!uses_fps_crosshair_targeting(PlayMode::Manual, true, true));
     }
 }

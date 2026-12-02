@@ -2662,7 +2662,7 @@ impl Simulation {
         // (`BuildingTypeClass::Flush_For_Placement @ 0x0045EE70`), so its
         // allied blockers make way for the next try.
         if !placeable
-            && !self.owner_is_human(owner_id)
+            && (!self.owner_is_human(owner_id) || self.player_rts_owns(owner_id))
             && let Some(yard) = yard
         {
             crate::sim::build_site::flush_for_placement(

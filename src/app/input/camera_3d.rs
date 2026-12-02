@@ -3192,6 +3192,48 @@ pub(super) fn pick_ground_cell(state: &AppState, x: f32, y: f32) -> Option<(u16,
     terrain.cell(cell.0, cell.1).map(|_| cell)
 }
 
+/// Raycasts from the FPS crosshair center (screen viewport center), advancing
+/// past the player's own unit in third-person so foreground/rear geometry
+/// never steals an Attack or Rally aim.
+pub(super) fn pick_fps_crosshair_target(state: &AppState) -> (Option<u64>, Option<(u16, u16)>) {
+    let Some((eye, view_proj, viewport)) = active_camera_state_and_vp(state) else {
+        return (None, None);
+    };
+    let cx = viewport[0] as f32 + viewport[2] as f32 * 0.5;
+    let cy = viewport[1] as f32 + viewport[3] as f32 * 0.5;
+    let cam = &state.match_state.input.camera_3d;
+    let entity = pick_entity_id_under_ray(state, cx, cy, cam.fps_unit_id);
+    let cell = (|| {
+        let (origin, direction) = screen_ray_from_vp(eye, view_proj, viewport, cx, cy)?;
+        let runtime = state.match_state.sim_runtime.presentation()?;
+        let terrain = runtime.simulation.resolved_terrain()?;
+        let forward_clearance_t = if cam.fps_third_person {
+            let base_y = cam.fps_base_world_y.unwrap_or(0.0);
+            let unit_p = Vec3::new(cam.target_cell[0], base_y + 0.55, cam.target_cell[1]);
+            (unit_p - origin).dot(direction).max(2.75) + 1.35
+        } else {
+            0.0
+        };
+        let fwd_orig = origin + direction * forward_clearance_t;
+        let (rx, ry) = if let Some((rx, ry, _, _)) =
+            ray_intersect_terrain_forward(Some(terrain), fwd_orig, direction)
+        {
+            (rx, ry)
+        } else if direction.y <= 0.04 {
+            let ahead = fwd_orig + direction * 24.0;
+            (ahead.x, ahead.z)
+        } else {
+            return None;
+        };
+        if rx < 0.0 || ry < 0.0 {
+            return None;
+        }
+        let cell = (rx.floor() as u16, ry.floor() as u16);
+        terrain.cell(cell.0, cell.1).map(|_| cell)
+    })();
+    (entity, cell)
+}
+
 fn ray_intersect_terrain(
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     ray_orig: Vec3,
