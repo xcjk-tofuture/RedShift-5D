@@ -115,9 +115,13 @@ pub(super) fn assign_squads(
     }
 
     let count = units.len();
-    // At least one guard; at most half the roster is home-side. A lone unit
-    // never leaves home, so no directive can pull the whole army away.
-    let home_count = ((count + 1) / 2).max(1).min(count);
+    // At least one guard. Up to 8 units keep half home-side; larger armies
+    // scale home guards more gently so ~65-75% push decisively on offense.
+    let home_count = if count <= 8 {
+        ((count + 1) / 2).max(1).min(count)
+    } else {
+        (4 + (count - 8) / 4).min(6).min(count)
+    };
     let patrol_count = if home_count >= 2 { home_count / 2 } else { 0 };
     let home_guard_count = home_count - patrol_count;
 
