@@ -355,7 +355,13 @@ pub(super) fn hud_mouse(state: &mut AppState, button: MouseButton, pressed: bool
     }
     if let Some(previous) = control.pressed_order.take() {
         if pointed == Some(previous) {
-            issue_ai_order(state, previous);
+            if resolve_hud_button_click(pending_ai_order(state), previous)
+                == HudClickAction::CancelPending
+            {
+                cancel_pending_order(state);
+            } else {
+                issue_ai_order(state, previous);
+            }
         }
         return true;
     }
@@ -480,6 +486,13 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
                     "已切换：跟随支援（跟随玩家协同作战）。",
                 );
             }
+            if let Some(unit_id) = selected_escort_unit(state) {
+                return apply_directive_with_msg(
+                    state,
+                    RtsDirective::Escort(Some(unit_id)),
+                    "已切换：跟随支援（跟随所选单位协同作战）。",
+                );
+            }
             if is_cooperative_fps(state) {
                 messages::post_selection_navigation_text(
                     state,
@@ -581,6 +594,31 @@ fn terrain_cell(state: &AppState, cell: (u16, u16)) -> Option<(u16, u16)> {
     cell_in_bounds(cell, (terrain.width(), terrain.height()))
         .then(|| terrain.cell(cell.0, cell.1).map(|_| cell))
         .flatten()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HudClickAction {
+    CancelPending,
+    IssueOrder(AiOrder),
+}
+
+fn resolve_hud_button_click(pending: Option<AiOrder>, clicked: AiOrder) -> HudClickAction {
+    if pending == Some(clicked) {
+        HudClickAction::CancelPending
+    } else {
+        HudClickAction::IssueOrder(clicked)
+    }
+}
+
+fn selected_escort_unit(state: &AppState) -> Option<u64> {
+    let runtime = state.match_state.sim_runtime.presentation()?;
+    let frame = state.match_state.sim_runtime.frame()?;
+    frame
+        .objects()
+        .filter(|actor| actor.selection.is_selected())
+        .map(|actor| actor.stable_id())
+        .filter(|&id| runtime.simulation.player_rts_directive_admits(RtsDirective::Escort(Some(id))))
+        .min()
 }
 
 fn directive_admitted(state: &AppState, directive: RtsDirective) -> bool {
@@ -842,5 +880,21 @@ mod tests {
         assert!(!uses_fps_crosshair_targeting(PlayMode::Observer, true, true));
         assert!(!uses_fps_crosshair_targeting(PlayMode::Observer, true, false));
         assert!(!uses_fps_crosshair_targeting(PlayMode::Manual, true, true));
+    }
+
+    #[test]
+    fn reclicking_pending_order_button_cancels_instead_of_relocking() {
+        assert_eq!(
+            resolve_hud_button_click(Some(AiOrder::Escort), AiOrder::Escort),
+            HudClickAction::CancelPending
+        );
+        assert_eq!(
+            resolve_hud_button_click(Some(AiOrder::Escort), AiOrder::AreaDefense),
+            HudClickAction::IssueOrder(AiOrder::AreaDefense)
+        );
+        assert_eq!(
+            resolve_hud_button_click(None, AiOrder::Escort),
+            HudClickAction::IssueOrder(AiOrder::Escort)
+        );
     }
 }

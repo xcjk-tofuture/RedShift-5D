@@ -56,6 +56,8 @@ pub(super) struct UnitFacts {
     pub can_attack_move: bool,
     pub damage: i32,
     pub health: i32,
+    pub deployer: bool,
+    pub deployed: bool,
     /// No moving NavCom, no attack target and no running attack-move: the
     /// same idle guard state the single-directive controller used to admit.
     pub idle_guard: bool,
@@ -175,6 +177,8 @@ mod tests {
             can_attack_move: true,
             damage: 10,
             health: 100,
+            deployer: false,
+            deployed: false,
             idle_guard: true,
         }
     }

@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use crate::map::entities::EntityCategory;
-use crate::rules::object_type::ObjectType;
+use crate::rules::object_type::{FactoryType, ObjectType};
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::ai_base_building::expansion::{self, BudgetPlan, ExpansionPhase};
@@ -61,7 +61,18 @@ const RTS_ORDERS_PER_PASS: usize = 16;
 /// object it is attacking is a defend threat.
 const DEFEND_RADIUS: u32 = 14;
 /// A guard or patrol unit engages a threat this close to its post.
-const INTERCEPT_RADIUS: u32 = 9;
+const INTERCEPT_RADIUS: u32 = 10;
+/// Precision strike cell assault zone radius.
+const STRIKE_ZONE_RADIUS: u32 = 12;
+/// Occupy zone hold and engagement radii.
+const OCCUPY_HOLD_RADIUS: u32 = 6;
+const OCCUPY_ENGAGE_RADIUS: u32 = 12;
+/// Area defense zone hold and counterattack radii.
+const AREA_DEFENSE_HOLD_RADIUS: u32 = 6;
+const AREA_DEFENSE_ENGAGE_RADIUS: u32 = 16;
+/// Minimum wave sizes for Autonomous strike teams vs full Planned assaults.
+const AUTO_STRIKE_MIN: usize = 4;
+const PLANNED_WAVE_MIN: usize = 6;
 /// Defenders per threat, before the available-capability limit.
 const DEFENDERS_PER_THREAT: usize = 4;
 /// Threats and free-hunt objectives considered per pass; nearest first, so a
@@ -95,11 +106,11 @@ pub enum RtsDirective {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttackMode {
-    /// Alt+1: seek enemy objects nearest the attack squad.
-    Hunt,
+    /// Alt+1: stage a small strike group before pushing exposed enemy targets.
+    Hunt { launched: bool, target: Option<u64> },
     /// Alt+2: strike the specific named target or coordinate.
     Precision(RtsTarget),
-    /// Alt+3: stage attack squads into a wave before pushing out.
+    /// Alt+3: stage attack squads into a full wave before pushing out.
     Planned { launched: bool, target: Option<u64> },
 }
 
@@ -116,6 +127,7 @@ enum ReserveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssuedTask {
     Evacuate,
+    DeployInfantry,
     Guard,
     Intercept,
     Attack,
@@ -201,6 +213,8 @@ pub(super) struct PlayerRts {
     /// manual order the player issued before delegating.
     explicit: bool,
     next_visit: u64,
+    /// Consecutive passes where a finished ready building had no placeable cell.
+    building_place_stalls: u8,
 }
 
 impl Simulation {
@@ -274,6 +288,7 @@ impl Simulation {
                 ordered: BTreeMap::new(),
                 explicit: false,
                 next_visit: self.session.tick(),
+                building_place_stalls: 0,
             });
         }
         true
@@ -296,7 +311,10 @@ impl Simulation {
         controller.defenders.clear();
         match directive {
             RtsDirective::Autonomous => {
-                controller.attack = Some(AttackMode::Hunt);
+                controller.attack = Some(AttackMode::Hunt {
+                    launched: false,
+                    target: None,
+                });
                 controller.defend = true;
                 controller.reserve = None;
             }
@@ -398,7 +416,8 @@ impl Simulation {
                 let target_id = unit.or(self.fps_controlled_entity);
                 target_id.is_some_and(|id| {
                     self.substrate.entities.get(id).is_some_and(|actor| {
-                        self.order_actor_admits(id)
+                        actor.lifecycle.object_alive()
+                            && actor.health.current() > 0
                             && (actor.owner() == owner || self.fps_controlled_entity == Some(id))
                     })
                 })
@@ -425,7 +444,9 @@ impl Simulation {
             rts.next_visit = now.saturating_add(RTS_PASS_FRAMES);
             let execute = now.saturating_add(1);
             let mut send = |payload| generated.push(CommandEnvelope::new(owner, execute, payload));
-            self.delegated_production(owner, rules, registry, effects, &mut send);
+            let mut stalls = rts.building_place_stalls;
+            self.delegated_production(owner, rules, registry, effects, &mut stalls, &mut send);
+            rts.building_place_stalls = stalls;
             self.delegated_combat(&mut rts, rules, &mut send);
         }
         self.player_rts = Some(rts);
@@ -437,6 +458,7 @@ impl Simulation {
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
         effects: FrameEffects<'_>,
+        building_place_stalls: &mut u8,
         mut send: impl FnMut(Command),
     ) {
         let expansion_owns_mcv = matches!(
@@ -499,84 +521,114 @@ impl Simulation {
             self.initialize_house_base_from_build_const(owner, rules, registry, effects);
         }
         let owner_name = self.interner.resolve(owner).to_owned();
-        for building in production::ready_buildings_for_owner(self, rules, &owner_name) {
-            let name = self.interner.resolve(building.type_id);
-            let Some(ty) = rules.object(name) else {
-                continue;
-            };
-            // A refinery the expansion director queued goes to its planned
-            // ore site first. The ordinary plan site remains the fallback when
-            // the expansion site is out of bounds or out of the build area.
-            let planned = ty
-                .resource_destination
-                .then(|| expansion::planned_refinery_site(self, owner))
-                .flatten()
-                .filter(|&(x, y)| {
-                    self.map_cell_in_bounds((x as i16, y as i16))
-                        && production::is_within_build_area(self, rules, &owner_name, ty, x, y)
-                });
-            let (x, y) = match planned {
-                Some((x, y)) => (x as i16, y as i16),
-                None => {
-                    find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary, registry)
+        let ready_buildings = production::ready_buildings_for_owner(self, rules, &owner_name);
+        if ready_buildings.is_empty() {
+            *building_place_stalls = 0;
+        } else {
+            for building in ready_buildings {
+                let name = self.interner.resolve(building.type_id);
+                let Some(ty) = rules.object(name) else {
+                    continue;
+                };
+                // A refinery the expansion director queued goes to its planned
+                // ore site first. The ordinary plan site remains the fallback when
+                // the expansion site is out of bounds or out of the build area.
+                let planned = ty
+                    .resource_destination
+                    .then(|| expansion::planned_refinery_site(self, owner))
+                    .flatten()
+                    .filter(|&(x, y)| {
+                        self.map_cell_in_bounds((x as i16, y as i16))
+                            && production::is_within_build_area(self, rules, &owner_name, ty, x, y)
+                    });
+                let primary_site = match planned {
+                    Some((x, y)) => (x as i16, y as i16),
+                    None => find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary, registry),
+                };
+                let valid_site = |site: (i16, i16)| {
+                    site != (0, 0)
+                        && self.map_cell_in_bounds(site)
+                        && production::is_within_build_area(
+                            self,
+                            rules,
+                            &owner_name,
+                            ty,
+                            site.0 as u16,
+                            site.1 as u16,
+                        )
+                        && crate::sim::build_site::can_place_building_at(
+                            self, rules, registry, ty, site, None, None, None,
+                        )
+                };
+                let chosen_site = if valid_site(primary_site) {
+                    Some(primary_site)
+                } else {
+                    self.find_fallback_building_site(owner, &owner_name, ty, rules, registry)
+                };
+                if let Some((x, y)) = chosen_site {
+                    *building_place_stalls = 0;
+                    // Match the placed building to its native plan node. The
+                    // actual PLACE receiver still validates the foundation.
+                    if let Some(index) = rules.building_type_index(name)
+                        && let Some(node) =
+                            crate::sim::ai_base_building::find_node(self, rules, owner, index, registry)
+                    {
+                        self.houses
+                            .get_mut(&owner)
+                            .unwrap()
+                            .base_plan_mut()
+                            .assign_site(
+                                node,
+                                crate::sim::base_plan::pack_base_plan_cell(i32::from(x), i32::from(y)),
+                            );
+                    }
+                    send(Command::PlaceReadyBuilding {
+                        type_id: building.type_id,
+                        rx: x as u16,
+                        ry: y as u16,
+                    });
+                } else {
+                    *building_place_stalls = building_place_stalls.saturating_add(1);
+                    if *building_place_stalls >= 3 {
+                        *building_place_stalls = 0;
+                        send(Command::CancelProductionByType {
+                            type_id: building.type_id,
+                            all: false,
+                        });
+                    }
                 }
-            };
-            if (x, y) != (0, 0)
-                && self.map_cell_in_bounds((x, y))
-                && production::is_within_build_area(
-                    self,
-                    rules,
-                    &owner_name,
-                    ty,
-                    x as u16,
-                    y as u16,
-                )
-            {
-                // Match the placed building to its native plan node. The
-                // actual PLACE receiver still validates the foundation.
-                if let Some(index) = rules.building_type_index(name)
-                    && let Some(node) =
-                        crate::sim::ai_base_building::find_node(self, rules, owner, index, registry)
-                {
-                    self.houses
-                        .get_mut(&owner)
-                        .unwrap()
-                        .base_plan_mut()
-                        .assign_site(
-                            node,
-                            crate::sim::base_plan::pack_base_plan_cell(i32::from(x), i32::from(y)),
-                        );
-                }
-                send(Command::PlaceReadyBuilding {
-                    type_id: building.type_id,
-                    rx: x as u16,
-                    ry: y as u16,
-                });
             }
         }
 
-        // Pull from stock AI choices, but consume them through the ordinary
-        // House factory queues that the sidebar already owns.
+        // Pull from stock AI choices, but supersede wall clutter with a clean
+        // RTS build order (Power -> Refinery -> Barracks -> War Factory ->
+        // Defenses & Tech) so base development never stalls behind walls.
         crate::sim::ai_base_building::choose_building(self, rules, owner, registry);
-        // The director's rate-limited pass ran inside `choose_building`; this
-        // seam exposes the credits it must keep before anything else spends.
         let economy_budget = self.delegated_economy_expansion(owner, rules);
         let house = &self.houses[&owner];
         let tracking = house.tracking();
         let war_factories = tracking.war_factories();
         let refineries = tracking.resource_destinations();
-        let power_short = self.power_states.get(&owner).is_some_and(|power| {
-            power.total_drain() > power.total_output()
-                || power.blackout_remaining(self.session.binary_frame()) > 0
-        });
+        let gatherers = tracking.resource_gatherers();
+        let (power_out, power_drain, blackout) = self
+            .power_states
+            .get(&owner)
+            .map_or((0, 0, false), |power| {
+                (
+                    power.total_output(),
+                    power.total_drain(),
+                    power.blackout_remaining(self.session.binary_frame()) > 0,
+                )
+            });
+        let power_short = power_drain > power_out || blackout;
+        let power_low_headroom = refineries >= 1 && power_out.saturating_sub(power_drain) < 40;
+        let bld_counts = self.delegated_building_snapshot(owner, rules);
         let building_type = house.ai_production().building_choice();
         let building_name = rules
             .building_type_at(building_type)
             .map(|ty| ty.id.as_str());
         let choices = production::build_options_for_owner(self, rules, &owner_name);
         let money = production::credits_for_owner(self, &owner_name);
-        // Local wallet copy: commands are only queued here, so subtract each
-        // queued cost to keep later categories from spending the same credits.
         let mut spendable = money;
         let can_queue = |sim: &Self, category| {
             sim.production
@@ -585,38 +637,80 @@ impl Simulation {
                 .is_none_or(|slot| slot.object.is_none())
         };
         let building_slot_idle = can_queue(self, ProductionCategory::Building);
-        let eligible_building = choices.iter().find(|option| {
-            option.enabled
+        // Never allow wall blocks or gates to clog the base or eat factory queues.
+        let non_wall_building = |option: &&production::BuildOption| {
+            option.queue_category == ProductionCategory::Building
+                && option.enabled
                 && !option.at_build_limit
-                && building_name == Some(self.interner.resolve(option.type_id))
-        });
-        let find_building = |pred: &dyn Fn(&ObjectType) -> bool| {
-            choices.iter().find(|option| {
-                option.queue_category == ProductionCategory::Building
-                    && option.enabled
-                    && !option.at_build_limit
-                    && rules
-                        .object(self.interner.resolve(option.type_id))
-                        .is_some_and(pred)
-            })
+                && rules
+                    .object(self.interner.resolve(option.type_id))
+                    .is_some_and(|ty| !ty.wall && !ty.gate)
         };
-        let refinery_opt = find_building(&|ty| ty.refinery);
-        let power_opt = find_building(&|ty| ty.power > 0);
-        let war_factory_opt = find_building(&|ty| ty.weapons_factory);
+        let eligible_building = choices
+            .iter()
+            .filter(non_wall_building)
+            .find(|option| building_name == Some(self.interner.resolve(option.type_id)));
+        let best_building = |pred: &dyn Fn(&ObjectType) -> i32| {
+            choices
+                .iter()
+                .filter(non_wall_building)
+                .filter_map(|option| {
+                    let ty = rules.object(self.interner.resolve(option.type_id))?;
+                    let score = pred(ty);
+                    (score > 0).then_some((score, option))
+                })
+                .max_by_key(|&(score, opt)| (score, -opt.cost, opt.type_id))
+                .map(|(_, opt)| opt)
+        };
+        let power_opt = best_building(&|ty| ty.power);
+        let refinery_opt = best_building(&|ty| i32::from(ty.refinery));
+        let barracks_opt = best_building(&|ty| {
+            i32::from(ty.factory_type() == Some(FactoryType::InfantryType))
+        });
+        let war_factory_opt = best_building(&|ty| i32::from(ty.weapons_factory));
+        let radar_opt = best_building(&|ty| {
+            if ty.radar {
+                2
+            } else if ty.factory_type() == Some(FactoryType::AircraftType) {
+                1
+            } else {
+                0
+            }
+        });
+        let airfield_opt =
+            best_building(&|ty| i32::from(ty.factory_type() == Some(FactoryType::AircraftType)));
+        let tech_opt =
+            best_building(&|ty| i32::from(rules.is_build_tech(&ty.id) && !ty.super_weapon.is_some()));
+        let want_aa_defense = bld_counts.aa_defenses <= bld_counts.ground_defenses / 2;
+        let defense_opt = best_building(&|ty| {
+            if !is_defense_turret(ty) {
+                return 0;
+            }
+            let aa = i32::from(ty.anti_air_value > 0);
+            let ground = i32::from(ty.anti_armor_value > 0 || ty.anti_infantry_value > 0 || ty.primary().is_some());
+            let base_val = ty.anti_armor_value + ty.anti_air_value + ty.anti_infantry_value + 100;
+            if want_aa_defense && aa > 0 {
+                base_val + 5000
+            } else if !want_aa_defense && ground > 0 {
+                base_val + 3000
+            } else {
+                base_val
+            }
+        });
+
         let economy_reserve = economy_budget.map_or(0, |plan| plan.reserve);
         let economy_building_opt = economy_budget.and_then(|plan| {
-            choices.iter().find(|option| {
-                option.queue_category == ProductionCategory::Building
-                    && option.enabled
-                    && !option.at_build_limit
-                    && plan.protects_building(rules, self.interner.resolve(option.type_id))
-            })
+            choices
+                .iter()
+                .filter(non_wall_building)
+                .find(|option| plan.protects_building(rules, self.interner.resolve(option.type_id)))
         });
-        // Prioritize essential economy/power/war-factory tech ahead of optional
-        // base clutter (walls, duplicate power/barracks, or low-priority defenses).
-        // When `economy_budget` protects a critical building (e.g. Refinery or
-        // WarFactory), prefer it directly so non-protected buildings never
-        // deadlock against `economy_reserve`.
+
+        // Strategic RTS Base Architect:
+        // 1) Critical power & economy recovery;
+        // 2) Core opening: Power -> Refinery -> Barracks -> War Factory;
+        // 3) First base defense -> 2nd Refinery -> Radar -> Defenses (up to 4) ->
+        //    Tech Center -> 2nd War Factory -> Airfield -> Expansion & Defenses (up to 6).
         let desired_building = if building_slot_idle {
             if let Some(protected_bldg) = economy_building_opt {
                 if power_short
@@ -627,28 +721,58 @@ impl Simulation {
                 } else {
                     Some(protected_bldg)
                 }
-            } else if refineries == 0 {
-                eligible_building
-                    .filter(|option| {
-                        rules
-                            .object(self.interner.resolve(option.type_id))
-                            .is_some_and(|ty| ty.refinery || ty.power > 0)
-                    })
-                    .or(refinery_opt)
-                    .or(eligible_building)
-            } else if power_short && power_opt.is_some() {
+            } else if (power_short || bld_counts.power_plants == 0) && power_opt.is_some() {
                 power_opt
+            } else if refineries == 0 && refinery_opt.is_some() {
+                refinery_opt
+            } else if bld_counts.barracks == 0 && barracks_opt.is_some() {
+                barracks_opt
             } else if war_factories == 0 && war_factory_opt.is_some() {
                 war_factory_opt
+            } else if power_low_headroom && power_opt.is_some() {
+                power_opt
+            } else if bld_counts.defenses == 0 && defense_opt.is_some() {
+                defense_opt
+            } else if refineries < 2 && refinery_opt.is_some() {
+                refinery_opt
+            } else if bld_counts.radars == 0 && radar_opt.is_some() {
+                radar_opt
+            } else if bld_counts.defenses < 4 && defense_opt.is_some() {
+                defense_opt
+            } else if bld_counts.tech_centers == 0 && tech_opt.is_some() {
+                tech_opt
+            } else if war_factories < 2 && war_factory_opt.is_some() {
+                war_factory_opt
+            } else if bld_counts.airfields == 0 && airfield_opt.is_some() {
+                airfield_opt
+            } else if refineries < 3 && refinery_opt.is_some() {
+                refinery_opt
+            } else if bld_counts.defenses < 6 && defense_opt.is_some() {
+                defense_opt
             } else {
-                eligible_building
+                eligible_building.filter(|opt| {
+                    let Some(ty) = rules.object(self.interner.resolve(opt.type_id)) else {
+                        return false;
+                    };
+                    if ty.factory_type() == Some(FactoryType::InfantryType) && bld_counts.barracks >= 2 {
+                        return false;
+                    }
+                    if is_defense_turret(ty) && bld_counts.defenses >= 6 {
+                        return false;
+                    }
+                    true
+                })
             }
         } else {
             None
         };
-        // Always reserve credits for an idle Construction Yard's planned/essential
-        // building (e.g. a 2000-credit War Factory or Refinery) so cheap 100-credit
-        // infantry never bleeds the treasury dry before construction starts.
+        let reserve_building = economy_building_opt.is_some()
+            || power_short
+            || bld_counts.power_plants == 0
+            || refineries == 0
+            || bld_counts.barracks == 0
+            || war_factories == 0
+            || power_low_headroom;
         let mut building_reserve = 0;
         let ready_to_queue = desired_building.filter(|option| {
             let name = self.interner.resolve(option.type_id);
@@ -662,7 +786,9 @@ impl Simulation {
                 type_id: building.type_id,
             });
             spendable = spendable.saturating_sub(building.cost);
-        } else if let Some(waiting) = desired_building {
+        } else if reserve_building
+            && let Some(waiting) = desired_building
+        {
             building_reserve = waiting.cost;
         }
         if eligible_building.is_none() || ready_to_queue.is_some() {
@@ -681,6 +807,18 @@ impl Simulation {
         let (infantry_count, vehicle_count, aa_count, owned_type_counts) =
             self.delegated_force_snapshot(owner, rules);
         let combat_total = infantry_count + vehicle_count;
+
+        // Keep an extra harvester queued once we have a War Factory and active combat armor.
+        let harvester_wanted = if war_factories > 0 && refineries > 0 {
+            let per_ref = self.houses[&owner]
+                .difficulty_value(&rules.general.harvesters_per_refinery)
+                .max(1);
+            per_ref.saturating_mul(refineries).min(4)
+        } else {
+            0
+        };
+        let need_extra_harvester =
+            war_factories > 0 && refineries > 0 && gatherers < harvester_wanted && vehicle_count >= 2;
 
         // When a War Factory stands and is ready to produce, reserve up to one
         // desired combat vehicle's cost so Infantry does not spend those credits
@@ -740,9 +878,6 @@ impl Simulation {
             let wanted = rules
                 .type_array_at(kind.category(), wanted)
                 .map(|ty| ty.id.as_str());
-            // Cap unscripted infantry spam: before War Factory only build a tiny
-            // early guard if surplus allows; after War Factory keep a balanced
-            // vehicle-to-infantry army mix.
             if category == ProductionCategory::Infantry && wanted.is_none() {
                 let cap = if war_factories == 0 {
                     3
@@ -778,6 +913,8 @@ impl Simulation {
                     let ty = rules.object(name)?;
                     if preferred {
                         Some((0_i32, 0_i32, -option.cost, option.cost, option.type_id))
+                    } else if need_extra_harvester && ty.resource_gatherer {
+                        Some((0_i32, -1_i32, -option.cost, option.cost, option.type_id))
                     } else if combat_type(ty) {
                         let count_owned =
                             owned_type_counts.get(&option.type_id).copied().unwrap_or(0);
@@ -811,7 +948,8 @@ impl Simulation {
         effects: FrameEffects<'_>,
     ) -> Vec<Command> {
         let mut generated = Vec::new();
-        self.delegated_production(owner, rules, registry, effects, |command| {
+        let mut stalls = 0;
+        self.delegated_production(owner, rules, registry, effects, &mut stalls, |command| {
             generated.push(command)
         });
         generated
@@ -899,7 +1037,10 @@ impl Simulation {
                 RtsDirective::PrecisionStrike(RtsTarget::Entity(id)),
             )
         {
-            rts.attack = Some(AttackMode::Hunt);
+            rts.attack = Some(AttackMode::Hunt {
+                launched: false,
+                target: None,
+            });
             if rts.directive == Some(RtsDirective::PrecisionStrike(RtsTarget::Entity(id))) {
                 rts.directive = Some(RtsDirective::Autonomous);
             }
@@ -907,7 +1048,10 @@ impl Simulation {
         if let Some(AttackMode::Precision(cell @ RtsTarget::Cell { .. })) = rts.attack
             && !self.rts_directive_target_is_valid(rts.owner, RtsDirective::PrecisionStrike(cell))
         {
-            rts.attack = Some(AttackMode::Hunt);
+            rts.attack = Some(AttackMode::Hunt {
+                launched: false,
+                target: None,
+            });
             if rts.directive == Some(RtsDirective::PrecisionStrike(cell)) {
                 rts.directive = Some(RtsDirective::Autonomous);
             }
@@ -917,7 +1061,10 @@ impl Simulation {
                 if !self.rts_directive_target_is_valid(rts.owner, RtsDirective::Occupy(target)) =>
             {
                 rts.reserve = None;
-                rts.attack = Some(AttackMode::Hunt);
+                rts.attack = Some(AttackMode::Hunt {
+                    launched: false,
+                    target: None,
+                });
                 if matches!(rts.directive, Some(RtsDirective::Occupy(_))) {
                     rts.directive = Some(RtsDirective::Autonomous);
                 }
@@ -927,8 +1074,23 @@ impl Simulation {
                     .rts_directive_target_is_valid(rts.owner, RtsDirective::AreaDefense(target)) =>
             {
                 rts.reserve = None;
-                rts.attack = Some(AttackMode::Hunt);
+                rts.attack = Some(AttackMode::Hunt {
+                    launched: false,
+                    target: None,
+                });
                 if matches!(rts.directive, Some(RtsDirective::AreaDefense(_))) {
+                    rts.directive = Some(RtsDirective::Autonomous);
+                }
+            }
+            Some(ReserveMode::Escort(opt_id))
+                if !self.rts_directive_target_is_valid(rts.owner, RtsDirective::Escort(opt_id)) =>
+            {
+                rts.reserve = None;
+                rts.attack = Some(AttackMode::Hunt {
+                    launched: false,
+                    target: None,
+                });
+                if matches!(rts.directive, Some(RtsDirective::Escort(_))) {
                     rts.directive = Some(RtsDirective::Autonomous);
                 }
             }
@@ -1002,7 +1164,10 @@ impl Simulation {
         // mobile half and defends home/mining lines.
         let auto_hunt = rts.directive.is_none() && rts.attack.is_none() && rts.reserve.is_none();
         if auto_hunt {
-            rts.attack = Some(AttackMode::Hunt);
+            rts.attack = Some(AttackMode::Hunt {
+                launched: false,
+                target: None,
+            });
             rts.defend = true;
         }
         let has_attack = rts.attack.is_some();
@@ -1026,7 +1191,7 @@ impl Simulation {
             &geometry.patrol,
             mobile,
         );
-        let threats = self.rts_threats(rts.owner, &geometry);
+        let threats = self.rts_threats(rts.owner, &geometry, defense_zone);
         rts.defenders.retain(|defender, threat| {
             by_id.contains_key(defender)
                 && rts
@@ -1045,14 +1210,28 @@ impl Simulation {
         let mut guard = Vec::new();
         let mut attack_orders = Vec::new();
         let mut reserve_orders = Vec::new();
+        let mut deploy_orders = Vec::new();
         self.plan_defense(rts, &non_evac_units, &threats, &mut defend);
         self.plan_guard(rts, &non_evac_units, &threats, &mut guard);
         self.plan_attack(rts, &non_evac_units, &mut attack_orders);
         if let Some(reserve_mode) = reserve {
             self.plan_reserve(rts, &non_evac_units, reserve_mode, &mut reserve_orders);
         }
+        self.plan_gi_deploy(
+            rts,
+            &non_evac_units,
+            &[&defend, &guard, &attack_orders, &reserve_orders],
+            &mut deploy_orders,
+        );
 
-        let mut queues = [evacuate, defend, guard, attack_orders, reserve_orders];
+        let mut queues = [
+            evacuate,
+            defend,
+            guard,
+            attack_orders,
+            reserve_orders,
+            deploy_orders,
+        ];
         let mut emitted = 0;
         'pass: loop {
             let mut progressed = false;
@@ -1124,6 +1303,11 @@ impl Simulation {
                 continue;
             }
             let (anti_air, ground, damage) = weapon_capabilities(rules, ty);
+            let deployer = actor.category() == EntityCategory::Infantry
+                && ty.deployer
+                && ty.deploy_fire
+                && ty.undeploy_delay <= -1;
+            let deployed = actor.is_fully_deployed() || actor.infantry_deploy_doing();
             let idle_guard = matches!(
                 actor.mission.effective().known(),
                 Some(MissionType::Guard | MissionType::AreaGuard)
@@ -1140,6 +1324,8 @@ impl Simulation {
                 damage,
                 health: actor.health.current(),
                 idle_guard,
+                deployer,
+                deployed,
             });
         }
         units.sort_by_key(|unit| unit.id);
@@ -1153,7 +1339,7 @@ impl Simulation {
         units: &[UnitFacts],
         defense_zone: Option<(u16, u16)>,
     ) -> SquadGeometry {
-        let mut anchor = self.rts_defense_anchor(owner, units);
+        let anchor = self.rts_defense_anchor(owner, units);
         let mut defensive = Vec::new();
         let mut patrol = Vec::new();
         let push_unique = |points: &mut Vec<(u16, u16)>, point: (u16, u16)| {
@@ -1161,11 +1347,21 @@ impl Simulation {
                 points.push(point);
             }
         };
+        // Keep base home anchor intact while giving any player-designated
+        // area-defense zone a realistic perimeter patrol ring around it.
         if let Some(zone) = defense_zone {
-            anchor = zone;
             push_unique(&mut defensive, zone);
             push_unique(&mut patrol, zone);
-            for (dx, dy) in [(3_i16, 0), (-3, 0), (0, 3), (0, -3)] {
+            for (dx, dy) in [
+                (5_i16, 0),
+                (-5, 0),
+                (0, 5),
+                (0, -5),
+                (4, 4),
+                (-4, 4),
+                (4, -4),
+                (-4, -4),
+            ] {
                 let px = (zone.0 as i16).saturating_add(dx);
                 let py = (zone.1 as i16).saturating_add(dy);
                 if px >= 0 && py >= 0 && self.map_cell_in_bounds((px, py)) {
@@ -1268,7 +1464,12 @@ impl Simulation {
         }
     }
 
-    fn rts_threats(&self, owner: InternedId, geometry: &SquadGeometry) -> Vec<RtsThreat> {
+    fn rts_threats(
+        &self,
+        owner: InternedId,
+        geometry: &SquadGeometry,
+        defense_zone: Option<(u16, u16)>,
+    ) -> Vec<RtsThreat> {
         let mut threats = Vec::new();
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
@@ -1295,6 +1496,9 @@ impl Simulation {
                 continue;
             }
             let near_asset = squads::cell_distance(point, geometry.anchor) <= DEFEND_RADIUS
+                || defense_zone.is_some_and(|zone| {
+                    squads::cell_distance(point, zone) <= AREA_DEFENSE_ENGAGE_RADIUS
+                })
                 || geometry
                     .defensive
                     .iter()
@@ -1557,134 +1761,19 @@ impl Simulation {
             }
             AttackMode::Precision(RtsTarget::Cell { rx, ry }) => {
                 let objectives = self.rts_enemy_objectives(rts.owner, &attackers);
-                let local_target = objectives
+                let zone_targets: Vec<&RtsObjective> = objectives
                     .iter()
-                    .find(|obj| squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= INTERCEPT_RADIUS);
-                for unit in attackers {
-                    if rts.ordered.get(&unit.id).copied()
-                        == Some(IssuedOrder {
-                            task: IssuedTask::Attack,
-                            objective: None,
-                            post: Some((rx, ry)),
-                        })
-                    {
-                        continue;
-                    }
-                    let command = if unit.can_attack_move {
-                        Command::AttackMove {
-                            entity_id: unit.id,
-                            target: None,
-                            destination: Some(TargetKind::Cell(rx, ry)),
-                        }
-                    } else if let Some(obj) = local_target {
-                        Command::Attack {
-                            attacker_id: unit.id,
-                            target_id: obj.id,
-                        }
-                    } else {
-                        Command::Move {
-                            entity_id: unit.id,
-                            target_rx: rx,
-                            target_ry: ry,
-                        }
-                    };
-                    orders.push(PlannedOrder {
-                        unit: unit.id,
-                        task: IssuedTask::Attack,
-                        objective: None,
-                        post: Some((rx, ry)),
-                        command,
-                    });
-                }
-            }
-            AttackMode::Hunt => {
-                let objectives = self.rts_enemy_objectives(rts.owner, &attackers);
-                for unit in attackers {
-                    let previous = rts.ordered.get(&unit.id).copied();
-                    let previous_target = match previous {
-                        Some(IssuedOrder {
-                            task: IssuedTask::Attack,
-                            objective: Some(target),
-                            ..
-                        }) => Some(target),
-                        _ => None,
-                    };
-                    let distance_to = |objective: &RtsObjective| {
-                        squads::cell_distance((unit.rx, unit.ry), (objective.rx, objective.ry))
-                    };
-                    // Leave a surviving local target alone; after it dies the
-                    // squad picks the next nearest enemy, so an aggressive
-                    // order continues instead of freezing.
-                    let pick = objectives
+                    .filter(|obj| {
+                        squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= STRIKE_ZONE_RADIUS
+                    })
+                    .collect();
+                for (rank, unit) in attackers.iter().enumerate() {
+                    let local_target = zone_targets
                         .iter()
-                        .find(|objective| previous_target != Some(objective.id))
-                        .or_else(|| {
-                            objectives.iter().find(|objective| {
-                                previous_target == Some(objective.id) && distance_to(objective) > 4
-                            })
-                        });
-                    let Some(objective) = pick else {
-                        continue;
-                    };
-                    if previous_target == Some(objective.id) && distance_to(objective) <= 4 {
-                        continue;
-                    }
-                    let command = if unit.can_attack_move {
-                        Command::AttackMove {
-                            entity_id: unit.id,
-                            target: None,
-                            destination: Some(TargetKind::Cell(objective.rx, objective.ry)),
-                        }
-                    } else {
-                        Command::Attack {
-                            attacker_id: unit.id,
-                            target_id: objective.id,
-                        }
-                    };
-                    orders.push(PlannedOrder {
-                        unit: unit.id,
-                        task: IssuedTask::Attack,
-                        objective: Some(objective.id),
-                        post: None,
-                        command,
-                    });
-                }
-            }
-            AttackMode::Planned {
-                mut launched,
-                mut target,
-            } => {
-                const PLANNED_WAVE_MIN: usize = 4;
-                const STAGING_RADIUS: u32 = 8;
-                let objectives = self.rts_enemy_objectives(rts.owner, &attackers);
-                let anchor = self.rts_defense_anchor(rts.owner, units);
-                let stage = self.planned_staging_cell(anchor, &attackers, objectives.first());
-                let staged_count = attackers
-                    .iter()
-                    .filter(|u| squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
-                    .count();
-                let wave_threshold = attackers.len().min(PLANNED_WAVE_MIN).max(1);
-                if launched {
-                    let target_alive = target
-                        .is_some_and(|tid| objectives.iter().any(|obj| obj.id == tid));
-                    if !target_alive || attackers.is_empty() {
-                        launched = false;
-                        target = None;
-                    }
-                }
-                if !launched && staged_count >= wave_threshold && let Some(first) = objectives.first() {
-                    launched = true;
-                    target = Some(first.id);
-                }
-                rts.attack = Some(AttackMode::Planned { launched, target });
-                if launched {
-                    let obj = target
-                        .and_then(|tid| objectives.iter().find(|o| o.id == tid))
-                        .or_else(|| objectives.first());
-                    let Some(obj) = obj else {
-                        return;
-                    };
-                    for unit in attackers {
+                        .copied()
+                        .min_by_key(|obj| (squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)), obj.id));
+                    let post = self.zone_spread_post((rx, ry), rank, 2);
+                    if let Some(obj) = local_target {
                         if rts.ordered.get(&unit.id).copied()
                             == Some(IssuedOrder {
                                 task: IssuedTask::Attack,
@@ -1713,56 +1802,204 @@ impl Simulation {
                             post: None,
                             command,
                         });
+                        continue;
                     }
-                } else {
-                    for unit in attackers {
-                        let dist = squads::cell_distance((unit.rx, unit.ry), stage);
-                        if dist <= 5 {
-                            if rts.ordered.get(&unit.id).copied()
-                                == Some(IssuedOrder {
-                                    task: IssuedTask::Guard,
-                                    objective: None,
-                                    post: Some(stage),
-                                })
-                            {
-                                continue;
-                            }
-                            orders.push(PlannedOrder {
-                                unit: unit.id,
-                                task: IssuedTask::Guard,
-                                objective: None,
-                                post: Some(stage),
-                                command: Command::Guard {
-                                    entity_id: unit.id,
-                                    target: Some(TargetKind::Cell(stage.0, stage.1)),
-                                },
-                            });
-                            continue;
-                        }
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Attack,
-                                objective: None,
-                                post: Some(stage),
-                            })
-                        {
-                            continue;
-                        }
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
+                    if rts.ordered.get(&unit.id).copied()
+                        == Some(IssuedOrder {
                             task: IssuedTask::Attack,
                             objective: None,
-                            post: Some(stage),
-                            command: Command::Move {
-                                entity_id: unit.id,
-                                target_rx: stage.0,
-                                target_ry: stage.1,
-                            },
-                        });
+                            post: Some(post),
+                        })
+                    {
+                        continue;
                     }
+                    let command = if unit.can_attack_move {
+                        Command::AttackMove {
+                            entity_id: unit.id,
+                            target: None,
+                            destination: Some(TargetKind::Cell(post.0, post.1)),
+                        }
+                    } else {
+                        Command::Move {
+                            entity_id: unit.id,
+                            target_rx: post.0,
+                            target_ry: post.1,
+                        }
+                    };
+                    orders.push(PlannedOrder {
+                        unit: unit.id,
+                        task: IssuedTask::Attack,
+                        objective: None,
+                        post: Some(post),
+                        command,
+                    });
                 }
             }
+            AttackMode::Hunt { launched, target } => {
+                let (next_launched, next_target) = self.plan_staged_attack(
+                    rts,
+                    units,
+                    &attackers,
+                    AUTO_STRIKE_MIN,
+                    true,
+                    launched,
+                    target,
+                    orders,
+                );
+                rts.attack = Some(AttackMode::Hunt {
+                    launched: next_launched,
+                    target: next_target,
+                });
+            }
+            AttackMode::Planned { launched, target } => {
+                let min_wave = attackers.len().min(PLANNED_WAVE_MIN).max(1);
+                let (next_launched, next_target) = self.plan_staged_attack(
+                    rts,
+                    units,
+                    &attackers,
+                    min_wave,
+                    false,
+                    launched,
+                    target,
+                    orders,
+                );
+                rts.attack = Some(AttackMode::Planned {
+                    launched: next_launched,
+                    target: next_target,
+                });
+            }
         }
+    }
+
+    /// Stage attackers at a forward rally cell until a cohesive squad gathers
+    /// (`min_wave`) or, in Autonomous mode, an enemy pushes near the staging ground.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_staged_attack(
+        &self,
+        rts: &PlayerRts,
+        units: &[UnitFacts],
+        attackers: &[&UnitFacts],
+        min_wave: usize,
+        allow_near_engage: bool,
+        mut launched: bool,
+        mut target: Option<u64>,
+        orders: &mut Vec<PlannedOrder>,
+    ) -> (bool, Option<u64>) {
+        const STAGING_RADIUS: u32 = 8;
+        const NEAR_ENGAGE_RADIUS: u32 = 10;
+        let objectives = self.rts_enemy_objectives(rts.owner, attackers);
+        let anchor = self.rts_defense_anchor(rts.owner, units);
+        let stage = self.planned_staging_cell(anchor, attackers, objectives.first());
+        let staged_count = attackers
+            .iter()
+            .filter(|u| squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
+            .count();
+        let nearest_enemy_dist = objectives
+            .first()
+            .map_or(u32::MAX, |obj| squads::cell_distance(stage, (obj.rx, obj.ry)));
+        if launched {
+            let target_alive = target.is_some_and(|tid| objectives.iter().any(|obj| obj.id == tid));
+            if !target_alive || attackers.is_empty() {
+                launched = false;
+                target = None;
+            }
+        }
+        if !launched
+            && (staged_count >= min_wave
+                || (allow_near_engage
+                    && nearest_enemy_dist <= NEAR_ENGAGE_RADIUS
+                    && !attackers.is_empty()))
+            && let Some(first) = objectives.first()
+        {
+            launched = true;
+            target = Some(first.id);
+        }
+        if launched {
+            let obj = target
+                .and_then(|tid| objectives.iter().find(|o| o.id == tid))
+                .or_else(|| objectives.first());
+            let Some(obj) = obj else {
+                return (false, None);
+            };
+            for unit in attackers {
+                if rts.ordered.get(&unit.id).copied()
+                    == Some(IssuedOrder {
+                        task: IssuedTask::Attack,
+                        objective: Some(obj.id),
+                        post: None,
+                    })
+                {
+                    continue;
+                }
+                let command = if unit.can_attack_move {
+                    Command::AttackMove {
+                        entity_id: unit.id,
+                        target: None,
+                        destination: Some(TargetKind::Cell(obj.rx, obj.ry)),
+                    }
+                } else {
+                    Command::Attack {
+                        attacker_id: unit.id,
+                        target_id: obj.id,
+                    }
+                };
+                orders.push(PlannedOrder {
+                    unit: unit.id,
+                    task: IssuedTask::Attack,
+                    objective: Some(obj.id),
+                    post: None,
+                    command,
+                });
+            }
+        } else {
+            for (rank, unit) in attackers.iter().enumerate() {
+                let post = self.zone_spread_post(stage, rank, 2);
+                let dist = squads::cell_distance((unit.rx, unit.ry), stage);
+                if dist <= 5 {
+                    if rts.ordered.get(&unit.id).copied()
+                        == Some(IssuedOrder {
+                            task: IssuedTask::Guard,
+                            objective: None,
+                            post: Some(post),
+                        })
+                    {
+                        continue;
+                    }
+                    orders.push(PlannedOrder {
+                        unit: unit.id,
+                        task: IssuedTask::Guard,
+                        objective: None,
+                        post: Some(post),
+                        command: Command::Guard {
+                            entity_id: unit.id,
+                            target: Some(TargetKind::Cell(post.0, post.1)),
+                        },
+                    });
+                    continue;
+                }
+                if rts.ordered.get(&unit.id).copied()
+                    == Some(IssuedOrder {
+                        task: IssuedTask::Attack,
+                        objective: None,
+                        post: Some(post),
+                    })
+                {
+                    continue;
+                }
+                orders.push(PlannedOrder {
+                    unit: unit.id,
+                    task: IssuedTask::Attack,
+                    objective: None,
+                    post: Some(post),
+                    command: Command::Move {
+                        entity_id: unit.id,
+                        target_rx: post.0,
+                        target_ry: post.1,
+                    },
+                });
+            }
+        }
+        (launched, target)
     }
 
     fn planned_staging_cell(
@@ -1871,98 +2108,17 @@ impl Simulation {
                 let Some((rx, ry)) = self.resolve_rts_target_cell(target) else {
                     return;
                 };
-                let objectives = self.rts_enemy_objectives(rts.owner, &reserve_units);
-                for unit in reserve_units {
-                    let dist = squads::cell_distance((unit.rx, unit.ry), (rx, ry));
-                    let can_hit = |obj: &RtsObjective| {
-                        let airborne = self
-                            .substrate
-                            .entities
-                            .get(obj.id)
-                            .is_some_and(|e| e.category() == EntityCategory::Aircraft);
-                        if airborne { unit.anti_air } else { unit.ground }
-                    };
-                    let local_threat = (dist <= 4).then(|| {
-                        objectives
-                            .iter()
-                            .filter(|obj| can_hit(obj))
-                            .filter(|obj| {
-                                squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= INTERCEPT_RADIUS
-                            })
-                            .min_by_key(|obj| (squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)), obj.id))
-                    }).flatten();
-                    if let Some(threat) = local_threat {
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Occupy,
-                                objective: Some(threat.id),
-                                post: None,
-                            })
-                        {
-                            continue;
-                        }
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
-                            task: IssuedTask::Occupy,
-                            objective: Some(threat.id),
-                            post: None,
-                            command: Command::Attack {
-                                attacker_id: unit.id,
-                                target_id: threat.id,
-                            },
-                        });
-                    } else if dist > 4 {
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Occupy,
-                                objective: None,
-                                post: Some((rx, ry)),
-                            })
-                        {
-                            continue;
-                        }
-                        let command = if unit.can_attack_move {
-                            Command::AttackMove {
-                                entity_id: unit.id,
-                                target: None,
-                                destination: Some(TargetKind::Cell(rx, ry)),
-                            }
-                        } else {
-                            Command::Move {
-                                entity_id: unit.id,
-                                target_rx: rx,
-                                target_ry: ry,
-                            }
-                        };
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
-                            task: IssuedTask::Occupy,
-                            objective: None,
-                            post: Some((rx, ry)),
-                            command,
-                        });
-                    } else {
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Guard,
-                                objective: None,
-                                post: Some((rx, ry)),
-                            })
-                        {
-                            continue;
-                        }
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
-                            task: IssuedTask::Guard,
-                            objective: None,
-                            post: Some((rx, ry)),
-                            command: Command::Guard {
-                                entity_id: unit.id,
-                                target: Some(TargetKind::Cell(rx, ry)),
-                            },
-                        });
-                    }
-                }
+                self.plan_zone_hold(
+                    rts,
+                    &reserve_units,
+                    (rx, ry),
+                    OCCUPY_HOLD_RADIUS,
+                    OCCUPY_ENGAGE_RADIUS,
+                    3,
+                    IssuedTask::Occupy,
+                    IssuedTask::Occupy,
+                    orders,
+                );
             }
             ReserveMode::Escort(opt_id) => {
                 let Some(leader_id) = opt_id.or(self.fps_controlled_entity) else {
@@ -2054,93 +2210,256 @@ impl Simulation {
                 let Some((rx, ry)) = self.resolve_rts_target_cell(target) else {
                     return;
                 };
-                let objectives = self.rts_enemy_objectives(rts.owner, &reserve_units);
-                for unit in reserve_units {
-                    let local_threat = objectives
-                        .iter()
-                        .filter(|obj| {
-                            let airborne = self
-                                .substrate
-                                .entities
-                                .get(obj.id)
-                                .is_some_and(|e| e.category() == EntityCategory::Aircraft);
-                            (if airborne { unit.anti_air } else { unit.ground })
-                                && squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= INTERCEPT_RADIUS
-                        })
-                        .min_by_key(|obj| (squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)), obj.id));
-                    if let Some(threat) = local_threat {
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Defend,
-                                objective: Some(threat.id),
-                                post: None,
-                            })
-                        {
-                            continue;
-                        }
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
-                            task: IssuedTask::Defend,
-                            objective: Some(threat.id),
-                            post: None,
-                            command: Command::Attack {
-                                attacker_id: unit.id,
-                                target_id: threat.id,
-                            },
-                        });
-                    } else if squads::cell_distance((unit.rx, unit.ry), (rx, ry)) > 5 {
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Reinforce,
-                                objective: None,
-                                post: Some((rx, ry)),
-                            })
-                        {
-                            continue;
-                        }
-                        let command = if unit.can_attack_move {
-                            Command::AttackMove {
-                                entity_id: unit.id,
-                                target: None,
-                                destination: Some(TargetKind::Cell(rx, ry)),
-                            }
-                        } else {
-                            Command::Move {
-                                entity_id: unit.id,
-                                target_rx: rx,
-                                target_ry: ry,
-                            }
-                        };
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
-                            task: IssuedTask::Reinforce,
-                            objective: None,
-                            post: Some((rx, ry)),
-                            command,
-                        });
-                    } else {
-                        if rts.ordered.get(&unit.id).copied()
-                            == Some(IssuedOrder {
-                                task: IssuedTask::Guard,
-                                objective: None,
-                                post: Some((rx, ry)),
-                            })
-                        {
-                            continue;
-                        }
-                        orders.push(PlannedOrder {
-                            unit: unit.id,
-                            task: IssuedTask::Guard,
-                            objective: None,
-                            post: Some((rx, ry)),
-                            command: Command::Guard {
-                                entity_id: unit.id,
-                                target: Some(TargetKind::Cell(rx, ry)),
-                            },
-                        });
-                    }
-                }
+                self.plan_zone_hold(
+                    rts,
+                    &reserve_units,
+                    (rx, ry),
+                    AREA_DEFENSE_HOLD_RADIUS,
+                    AREA_DEFENSE_ENGAGE_RADIUS,
+                    4,
+                    IssuedTask::Defend,
+                    IssuedTask::Reinforce,
+                    orders,
+                );
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_zone_hold(
+        &self,
+        rts: &PlayerRts,
+        reserve_units: &[&UnitFacts],
+        (rx, ry): (u16, u16),
+        hold_radius: u32,
+        engage_radius: u32,
+        spread_spacing: i16,
+        engage_task: IssuedTask,
+        move_task: IssuedTask,
+        orders: &mut Vec<PlannedOrder>,
+    ) {
+        let objectives = self.rts_enemy_objectives(rts.owner, reserve_units);
+        for (rank, unit) in reserve_units.iter().enumerate() {
+            let local_threat = objectives
+                .iter()
+                .filter(|obj| {
+                    let airborne = self
+                        .substrate
+                        .entities
+                        .get(obj.id)
+                        .is_some_and(|e| e.category() == EntityCategory::Aircraft);
+                    (if airborne { unit.anti_air } else { unit.ground })
+                        && squads::cell_distance((rx, ry), (obj.rx, obj.ry)) <= engage_radius
+                })
+                .min_by_key(|obj| (squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)), obj.id));
+            if let Some(threat) = local_threat {
+                if rts.ordered.get(&unit.id).copied()
+                    == Some(IssuedOrder {
+                        task: engage_task,
+                        objective: Some(threat.id),
+                        post: None,
+                    })
+                {
+                    continue;
+                }
+                orders.push(PlannedOrder {
+                    unit: unit.id,
+                    task: engage_task,
+                    objective: Some(threat.id),
+                    post: None,
+                    command: Command::Attack {
+                        attacker_id: unit.id,
+                        target_id: threat.id,
+                    },
+                });
+                continue;
+            }
+            let dist_center = squads::cell_distance((unit.rx, unit.ry), (rx, ry));
+            let post = if dist_center > hold_radius + 3 {
+                (rx, ry)
+            } else {
+                self.zone_spread_post((rx, ry), rank, spread_spacing)
+            };
+            let dist_post = squads::cell_distance((unit.rx, unit.ry), post);
+            let settled = dist_center <= hold_radius && (rank == 0 || dist_post <= 3);
+            if !settled {
+                if rts.ordered.get(&unit.id).copied()
+                    == Some(IssuedOrder {
+                        task: move_task,
+                        objective: None,
+                        post: Some(post),
+                    })
+                {
+                    continue;
+                }
+                let command = if unit.can_attack_move {
+                    Command::AttackMove {
+                        entity_id: unit.id,
+                        target: None,
+                        destination: Some(TargetKind::Cell(post.0, post.1)),
+                    }
+                } else {
+                    Command::Move {
+                        entity_id: unit.id,
+                        target_rx: post.0,
+                        target_ry: post.1,
+                    }
+                };
+                orders.push(PlannedOrder {
+                    unit: unit.id,
+                    task: move_task,
+                    objective: None,
+                    post: Some(post),
+                    command,
+                });
+            } else {
+                if rts.ordered.get(&unit.id).copied()
+                    == Some(IssuedOrder {
+                        task: IssuedTask::Guard,
+                        objective: None,
+                        post: Some(post),
+                    })
+                {
+                    continue;
+                }
+                orders.push(PlannedOrder {
+                    unit: unit.id,
+                    task: IssuedTask::Guard,
+                    objective: None,
+                    post: Some(post),
+                    command: Command::Guard {
+                        entity_id: unit.id,
+                        target: Some(TargetKind::Cell(post.0, post.1)),
+                    },
+                });
+            }
+        }
+    }
+
+    fn plan_gi_deploy(
+        &self,
+        rts: &PlayerRts,
+        units: &[UnitFacts],
+        prior_queues: &[&[PlannedOrder]],
+        orders: &mut Vec<PlannedOrder>,
+    ) {
+        for unit in units {
+            if !unit.deployer {
+                continue;
+            }
+            let moving_this_pass = prior_queues.iter().any(|queue| {
+                queue.iter().any(|order| {
+                    order.unit == unit.id
+                        && matches!(
+                            order.command,
+                            Command::Move { .. }
+                                | Command::AttackMove { .. }
+                                | Command::MoveToObject { .. }
+                        )
+                })
+            });
+            let issued_this_pass = prior_queues
+                .iter()
+                .flat_map(|q| q.iter())
+                .any(|order| order.unit == unit.id);
+            if unit.deployed {
+                let stalled_deployed_mover = moving_this_pass
+                    || matches!(
+                        rts.ordered.get(&unit.id).map(|o| (o.task, o.post)),
+                        Some((
+                            IssuedTask::Evacuate
+                                | IssuedTask::Reinforce
+                                | IssuedTask::Escort
+                                | IssuedTask::Occupy
+                                | IssuedTask::Intercept,
+                            _,
+                        ))
+                    )
+                    || matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
+                            task: IssuedTask::Attack,
+                            post: Some(post),
+                            ..
+                        }) if squads::cell_distance((unit.rx, unit.ry), *post) > 3
+                    );
+                if stalled_deployed_mover
+                    && rts.ordered.get(&unit.id).copied()
+                        != Some(IssuedOrder {
+                            task: IssuedTask::DeployInfantry,
+                            objective: None,
+                            post: None,
+                        })
+                {
+                    orders.push(PlannedOrder {
+                        unit: unit.id,
+                        task: IssuedTask::DeployInfantry,
+                        objective: None,
+                        post: None,
+                        command: Command::ToggleInfantryDeploy {
+                            entity_id: unit.id,
+                        },
+                    });
+                }
+                continue;
+            }
+            if moving_this_pass {
+                continue;
+            }
+            let holds_post = unit.idle_guard
+                || (!issued_this_pass
+                    && matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
+                            task: IssuedTask::Guard,
+                            post: Some(post),
+                            ..
+                        }) if squads::cell_distance((unit.rx, unit.ry), *post) <= 2
+                    ));
+            if holds_post
+                && rts.ordered.get(&unit.id).copied()
+                    != Some(IssuedOrder {
+                        task: IssuedTask::DeployInfantry,
+                        objective: None,
+                        post: None,
+                    })
+            {
+                orders.push(PlannedOrder {
+                    unit: unit.id,
+                    task: IssuedTask::DeployInfantry,
+                    objective: None,
+                    post: None,
+                    command: Command::ToggleInfantryDeploy {
+                        entity_id: unit.id,
+                    },
+                });
+            }
+        }
+    }
+
+    fn zone_spread_post(&self, (rx, ry): (u16, u16), rank: usize, spacing: i16) -> (u16, u16) {
+        if rank == 0 || spacing <= 0 {
+            return (rx, ry);
+        }
+        let diag = ((spacing * 3) / 4).max(1);
+        let ring = [
+            (spacing, 0),
+            (-spacing, 0),
+            (0, spacing),
+            (0, -spacing),
+            (diag, diag),
+            (-diag, diag),
+            (diag, -diag),
+            (-diag, -diag),
+        ];
+        let layer = i16::try_from(((rank - 1) / ring.len()) + 1).unwrap_or(1);
+        let (dx, dy) = ring[(rank - 1) % ring.len()];
+        let cx = (rx as i16).saturating_add(dx.saturating_mul(layer));
+        let cy = (ry as i16).saturating_add(dy.saturating_mul(layer));
+        if cx >= 0 && cy >= 0 && self.map_cell_in_bounds((cx, cy)) {
+            (cx as u16, cy as u16)
+        } else {
+            (rx, ry)
         }
     }
 
@@ -2403,6 +2722,133 @@ impl Simulation {
         }
         (infantry_count, vehicle_count, aa_count, counts)
     }
+
+    fn delegated_building_snapshot(&self, owner: InternedId, rules: &RuleSet) -> BuildingCounts {
+        let mut counts = BuildingCounts::default();
+        for actor in self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+        {
+            let id = actor.stable_id();
+            if actor.owner() != owner || !self.order_actor_admits(id) {
+                continue;
+            }
+            let Some(ty) = self.entity_object_type(actor, rules) else {
+                continue;
+            };
+            if ty.power > 0 {
+                counts.power_plants += 1;
+            }
+            if ty.factory_type() == Some(FactoryType::InfantryType) {
+                counts.barracks += 1;
+            }
+            if ty.radar {
+                counts.radars += 1;
+            }
+            if rules.is_build_tech(&ty.id) && ty.super_weapon.is_none() {
+                counts.tech_centers += 1;
+            }
+            if ty.factory_type() == Some(FactoryType::AircraftType) {
+                counts.airfields += 1;
+            }
+            if is_defense_turret(ty) {
+                counts.defenses += 1;
+                if ty.anti_air_value > 0 {
+                    counts.aa_defenses += 1;
+                }
+                if ty.anti_armor_value > 0
+                    || ty.anti_infantry_value > 0
+                    || ty.primary().is_some()
+                {
+                    counts.ground_defenses += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn find_fallback_building_site(
+        &self,
+        owner: InternedId,
+        owner_name: &str,
+        ty: &ObjectType,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+    ) -> Option<(i16, i16)> {
+        let base = self
+            .houses
+            .get(&owner)
+            .map(|h| h.base_plan_center())
+            .filter(|&c| c != (0, 0))
+            .unwrap_or_else(|| self.rts_defense_anchor(owner, &[]));
+        if base == (0, 0) {
+            return None;
+        }
+        let cx = i16::try_from(base.0).ok()?;
+        let cy = i16::try_from(base.1).ok()?;
+        for radius in 1_i16..=18 {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs() != radius && dy.abs() != radius {
+                        continue;
+                    }
+                    let sx = cx.saturating_add(dx);
+                    let sy = cy.saturating_add(dy);
+                    if sx < 0 || sy < 0 || !self.map_cell_in_bounds((sx, sy)) {
+                        continue;
+                    }
+                    if production::is_within_build_area(
+                        self,
+                        rules,
+                        owner_name,
+                        ty,
+                        sx as u16,
+                        sy as u16,
+                    ) && crate::sim::build_site::can_place_building_at(
+                        self,
+                        rules,
+                        registry,
+                        ty,
+                        (sx, sy),
+                        None,
+                        None,
+                        None,
+                    ) {
+                        return Some((sx, sy));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct BuildingCounts {
+    power_plants: usize,
+    barracks: usize,
+    radars: usize,
+    tech_centers: usize,
+    airfields: usize,
+    defenses: usize,
+    aa_defenses: usize,
+    ground_defenses: usize,
+}
+
+fn is_defense_turret(ty: &ObjectType) -> bool {
+    !ty.wall
+        && !ty.gate
+        && !ty.construction_yard
+        && !ty.refinery
+        && !ty.weapons_factory
+        && ty.power <= 0
+        && ty.factory_type().is_none()
+        && ty.super_weapon.is_none()
+        && (ty.primary().is_some()
+            || ty.anti_air_value > 0
+            || ty.anti_armor_value > 0
+            || ty.anti_infantry_value > 0)
 }
 
 fn cell_in_mcv_exclusion((rx, ry): (u16, u16), (ox, oy, w, h): (i16, i16, i16, i16)) -> bool {
@@ -3163,6 +3609,209 @@ mod tests {
         assert!(
             cmds.iter().any(|c| matches!(c, Command::QueueProduction { type_id } if sim.interner.resolve(*type_id) == "MTNK")),
             "expected GAWEAP to prioritize MTNK over cheap infantry: cmds={cmds:?} opts={opts:?} eb={eb:?}"
+        );
+    }
+
+    #[test]
+    fn delegated_production_skips_walls_and_builds_real_defenses() {
+        let base_rules = concat!(
+            "[AI]\nBuildConst=GACNST\nBuildPower=GAPOWR\nBuildBarracks=GAPILE\nBuildRefinery=GAREFN\nBuildWeapons=GAWEAP\nBuildDefenses=GAPILL\n",
+            "[General]\nHarvesterUnit=HARV\nHarvestersPerRefinery=1,1,1\n",
+            "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n",
+            "[BuildingTypes]\n0=CABHUT\n1=GACNST\n2=GAPOWR\n3=GAPILE\n4=GAREFN\n5=GAWEAP\n6=GAWALL\n7=GAPILL\n",
+            "[VehicleTypes]\n0=HARV\n",
+            "[InfantryTypes]\n2=E1\n",
+            "[GACNST]\nCost=2500\nStrength=1000\nConstructionYard=yes\nFactory=BuildingType\nTechLevel=1\nOwner=Americans\n",
+            "[GAPOWR]\nCost=800\nStrength=750\nPower=300\nTechLevel=1\nOwner=Americans\nPrerequisite=GACNST\n",
+            "[GAPILE]\nCost=500\nStrength=600\nPower=-10\nFactory=InfantryType\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPOWR\n",
+            "[GAREFN]\nCost=2000\nStrength=1000\nPower=-50\nRefinery=yes\nResourceDestination=yes\nStorage=1000\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPOWR\n",
+            "[GAWEAP]\nCost=2000\nStrength=1000\nPower=-50\nFactory=UnitType\nWeaponsFactory=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAREFN\n",
+            "[GAWALL]\nCost=100\nStrength=200\nWall=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GACNST\n",
+            "[GAPILL]\nCost=500\nStrength=400\nPower=-10\nPrimary=Rifle\nAntiInfantryValue=5\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPILE\n",
+            "[HARV]\nCost=1400\nStrength=600\nSpeed=5\nHarvester=yes\nResourceGatherer=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAWEAP\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[E1]\nCost=100\nStrength=100\nSpeed=4\nPrimary=Rifle\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPILE\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Rifle]\nDamage=20\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[GACNST]\nFoundation=4x4\n[GAPOWR]\nFoundation=2x2\n[GAPILE]\nFoundation=2x2\n[GAREFN]\nFoundation=3x3\n[GAWEAP]\nFoundation=3x4\n[GAWALL]\nFoundation=1x1\n[GAPILL]\nFoundation=1x1\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                base_rules, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let mut house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        house.set_base_center_for_test(Some((15, 15)));
+        sim.houses.register(house);
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 12, 12);
+        spawn(&mut sim, &rules, &registry, "GAPOWR", "Americans", 16, 12);
+        spawn(&mut sim, &rules, &registry, "GAPILE", "Americans", 16, 15);
+        spawn(&mut sim, &rules, &registry, "GAREFN", "Americans", 12, 17);
+        spawn(&mut sim, &rules, &registry, "HARV", "Americans", 10, 18);
+        spawn(&mut sim, &rules, &registry, "GAWEAP", "Americans", 20, 12);
+        sim.advance_master_frame(
+            &[],
+            &rules,
+            Some(&registry),
+            67,
+            TickLane::Ordinary,
+            false,
+            FrameEffects::default(),
+        )
+        .unwrap();
+        let cur = production::credits_for_owner(&sim, "Americans");
+        crate::sim::credit_income::add_credits(&mut sim.houses, player, 3000 - cur);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let cmds = sim.delegated_production_for_test(
+            player,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(c, Command::QueueProduction { type_id } if sim.interner.resolve(*type_id) == "GAWALL")),
+            "must never queue wall blocks (GAWALL): {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::QueueProduction { type_id } if sim.interner.resolve(*type_id) == "GAPILL")),
+            "expected first base defense turret (GAPILL) after War Factory: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn autonomous_stages_small_strike_group_before_marching_across_map() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[BuildingTypes]\n0=CABHUT\n1=GACNST\n",
+            "[InfantryTypes]\n2=SOLDIER\n",
+            "[GACNST]\nStrength=1000\nConstructionYard=yes\nTechLevel=1\nOwner=Americans\n",
+            "[SOLDIER]\nStrength=100\nSpeed=4\nSpeedType=Foot\nPrimary=Rifle\nCanPassiveAquire=yes\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Rifle]\nDamage=20\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str("[GACNST]\nFoundation=2x2\n");
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let rival = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(player, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(rival, 1, None, false, 0, 10));
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        // Fixed Construction Yard keeps the defense anchor at (8, 15) inside the isometric diamond.
+        let _yard = spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 8, 15);
+        // Far enemy (25, 22) is 11 cells from forward stage ~(14, 17), outside NEAR_ENGAGE_RADIUS (10).
+        let enemy = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 25, 22);
+        let _home: Vec<u64> = [(10, 15), (11, 15)]
+            .into_iter()
+            .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
+            .collect();
+        // Only 2 attackers near forward rally -> below AUTO_STRIKE_MIN (4) -> must stage first.
+        let s1 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 14, 17);
+        let s2 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 15, 17);
+        assert!(sim.set_player_rts_delegated(true));
+        let cmds = combat_pass(&mut sim, &rules);
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                Command::Attack { target_id, .. } if *target_id == enemy
+            ) || matches!(
+                c,
+                Command::AttackMove { destination: Some(TargetKind::Cell(rx, ry)), .. } if (*rx, *ry) == (25, 22)
+            )),
+            "2 lone attackers should not trickle-charge across the map: {cmds:?}"
+        );
+
+        // Reinforce up to >= 4 staged Attack-role units at the forward rally cell -> coordinated strike launches!
+        let _s3 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 14, 18);
+        let _s4 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 15, 18);
+        let _s5 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 16, 18);
+        let _home2 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 10, 16);
+        let _home3 = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 11, 16);
+        let _ = (s1, s2);
+        let cmds = combat_pass(&mut sim, &rules);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Attack { target_id, .. } if *target_id == enemy
+            ) || matches!(
+                c,
+                Command::AttackMove { destination: Some(TargetKind::Cell(rx, ry)), .. } if (*rx, *ry) == (25, 22)
+            )),
+            "4 staged attackers should launch together: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn deployable_infantry_automatically_deploys_when_holding_post() {
+        let gi_rules = concat!(
+            "[AI]\nBuildConst=GACNST\n",
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[BuildingTypes]\n0=CABHUT\n1=GACNST\n",
+            "[InfantryTypes]\n2=E1\n",
+            "[E1]\nStrength=130\nSpeed=4\nSpeedType=Foot\nPrimary=Rifle\nSecondary=Rifle\nDeployer=yes\nDeployFire=yes\nUndeployDelay=-1\nTechLevel=1\nOwner=Americans\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Rifle]\nDamage=25\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let (mut sim, rules, registry, player, _enemy) = setup(gi_rules);
+        sim.houses
+            .get_mut(&player)
+            .unwrap()
+            .set_base_center_for_test(Some((12, 12)));
+        let gi = spawn(&mut sim, &rules, &registry, "E1", "Americans", 12, 12);
+        assert!(sim.set_player_rts_delegated(true));
+        let cmds = combat_pass(&mut sim, &rules);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::ToggleInfantryDeploy { entity_id } if *entity_id == gi
+            )),
+            "stationary guarding GI should auto-deploy: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn escort_without_target_falls_back_cleanly_to_autonomous_when_fps_unit_missing() {
+        let (mut sim, rules, registry, _player, _enemy) = setup(SOLDIER_RULES);
+        let _home = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 12, 12);
+        let leader = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 13, 12);
+        assert!(sim.set_player_rts_delegated(true));
+        sim.take_fps_unit_control(leader, &rules);
+        assert!(sim.set_player_rts_directive(RtsDirective::Escort(None)));
+        sim.set_fps_controlled_entity(None);
+        let _ = combat_pass(&mut sim, &rules);
+        assert_eq!(
+            sim.active_player_rts_directive(),
+            Some(RtsDirective::Autonomous)
+        );
+    }
+
+    #[test]
+    fn area_defense_engages_across_16_cell_zone_and_keeps_home_defenders() {
+        let (mut sim, rules, registry, player, _enemy) = setup(SOLDIER_RULES);
+        sim.houses
+            .get_mut(&player)
+            .unwrap()
+            .set_base_center_for_test(Some((4, 4)));
+        let _home = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 4, 4);
+        let defender = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 14, 14);
+        // Threat 15 cells from defense center (inside 16-cell AREA_DEFENSE_ENGAGE_RADIUS, beyond old 10-cell radius).
+        let threat = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 29, 14);
+        assert!(sim.set_player_rts_delegated(true));
+        assert!(sim.set_player_rts_directive(RtsDirective::AreaDefense(RtsTarget::Cell { rx: 14, ry: 14 })));
+        let cmds = combat_pass(&mut sim, &rules);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Attack { attacker_id, target_id }
+                if *attacker_id == defender && *target_id == threat
+            )),
+            "area defense should engage threats up to 16 cells from zone center: {cmds:?}"
         );
     }
 }
