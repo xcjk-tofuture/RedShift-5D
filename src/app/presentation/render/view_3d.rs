@@ -16,14 +16,16 @@ use crate::render::terrain_draw::TerrainPiece;
 use crate::render::vxl_raster;
 use crate::render::world_3d::{
     BillboardBatch, BillboardInstanceGpu, Camera3DUniform, MeshInstanceGpu, VXL_TO_WORLD_SCALE,
-    VoxelInstanceGpu, VoxelMeshKey, World3DRenderer, limb_local_transform, sample_terrain_world_y,
-    shp_screen_rect_to_world_anchor, vxl_to_world_basis,
+    VoxelInstanceGpu, VoxelMeshKey, World3DRenderer, limb_local_transform,
+    limb_local_transform_with_scale, sample_terrain_world_y, shp_screen_rect_to_world_anchor,
+    vxl_to_world_basis,
 };
 use crate::render::world_3d_fx::{
     FxVertex3D, push_beam_segment, push_electric_bolt_3d, push_glow_disc,
     push_magnetron_ribbon_3d_ex, push_nuke_thruster_3d, push_rad_beam_3d, push_storm_cloud_3d,
 };
 use crate::rules::house_colors;
+use crate::rules::voxel_asset_catalog::VoxelPart;
 use crate::rules::voxel_frame_catalog::{
     object_draws_turret_parts, object_voxel_turret_index, voxel_image_id,
 };
@@ -118,6 +120,38 @@ fn voxel_limb_local_bounds_max_y(final_mat: Mat4, limb: &crate::assets::vxl_file
         }
     }
     max_y
+}
+
+fn world_voxel_limb_pose(
+    part: &VoxelPart,
+    limb_idx: usize,
+    frame: u32,
+    siege_chopper_rotor_phase: Option<f32>,
+) -> Mat4 {
+    let limbs = &part.vxl().limbs;
+    let limb = &limbs[limb_idx];
+    let root_scale = limbs[0].scale;
+    let local = |frame| {
+        limb_local_transform_with_scale(limb, frame, part.hva(), limb_idx, root_scale)
+    };
+    let spin = siege_chopper_rotor_phase.and_then(|phase| {
+        // Retail SCHP.HVA advances CYLINDER19 about -Z and CYLINDER57 about
+        // +Y by 30 and 90 degrees respectively. DUMMY01 is the stationary hull.
+        match limb.name.as_str() {
+            "CYLINDER19" => Some(Mat4::from_rotation_z(-phase)),
+            "CYLINDER57" => Some(Mat4::from_rotation_y(3.0 * phase)),
+            _ => None,
+        }
+    });
+    let Some(spin) = spin else {
+        return local(frame);
+    };
+
+    // Mesh vertices start at the section bounds' minimum. The shaft is at
+    // the HVA section origin, whose translation uses limb zero's scale
+    // (native 0x005F823E). Spin in that section space before placing it.
+    let corner = Vec3::from_slice(&limb.bounds[..3]);
+    local(0) * Mat4::from_translation(-corner) * spin * Mat4::from_translation(corner)
 }
 
 /// Render the full 3D tactical viewport (terrain heightmap, 3D voxels, and SHP billboards).
@@ -2250,18 +2284,6 @@ pub(super) fn render_3d_tactical_pass(
 
                     let eid_cur = entity.stable_id();
                     let raw_upper_vxl = raw_type.to_ascii_uppercase();
-                    let has_turret_part_cur = (cat == EntityCategory::Structure
-                        || object_draws_turret_parts(
-                            drawn_object_type,
-                            entity.current_turret_index(),
-                        ))
-                        && model
-                            .gun_parts(object_voxel_turret_index(
-                                drawn_object_type,
-                                entity.current_turret_index(),
-                            ))
-                            .0
-                            .is_some();
                     let is_rotor_unit = cat == EntityCategory::Aircraft
                         || drawn_object_type.is_some_and(|o| {
                             o.turret_spins
@@ -2270,24 +2292,20 @@ pub(super) fn render_3d_tactical_pass(
                         })
                         || matches!(drawn_upper.as_str(), "DISK" | "SCHP" | "SHAD" | "ZEP");
                     let rotor_active = is_rotor_unit && !entity.is_fully_deployed();
-                    let mut push_part = |part: &crate::rules::voxel_asset_catalog::VoxelPart,
+                    let siege_chopper_rotor_phase = (drawn_upper == "SCHP" && rotor_active)
+                        .then(|| (now_secs as f32 * 22.0) + eid_cur as f32);
+                    let mut push_part = |part: &VoxelPart,
                                          part_tag: u8,
                                          turret_index: i32,
                                          part_anchor: Mat4,
                                          pose_mat: Mat4,
                                          anim_frame: u32| {
-                        let vxl = part.vxl();
-                        let hva = part.hva();
-                        let root_scale = vxl.limbs.first().map_or(1.0, |l| l.scale);
-                        for (limb_idx, limb) in vxl.limbs.iter().enumerate() {
-                            if part_tag == 0
-                                && drawn_upper == "SCHP"
-                                && has_turret_part_cur
-                                && (limb.name.to_ascii_lowercase().contains("rotor")
-                                    || (vxl.limbs.len() >= 2 && limb_idx > 0))
-                            {
-                                continue;
-                            }
+                        let rotor_phase = if part_tag == 0 {
+                            siege_chopper_rotor_phase
+                        } else {
+                            None
+                        };
+                        for (limb_idx, limb) in part.vxl().limbs.iter().enumerate() {
                             let key = VoxelMeshKey::new(
                                 part_model_id,
                                 part_tag,
@@ -2297,30 +2315,7 @@ pub(super) fn render_3d_tactical_pass(
                             if !world_3d.ensure_voxel_limb_mesh(device, key, limb) {
                                 continue;
                             }
-                            let local = if drawn_upper == "SCHP"
-                                && part_tag == 0
-                                && rotor_active
-                                && (limb.name.to_ascii_lowercase().contains("rotor")
-                                    || (vxl.limbs.len() >= 2 && limb_idx > 0))
-                            {
-                                let base_local = crate::render::world_3d::limb_local_transform_with_scale(
-                                    limb, anim_frame, hva, limb_idx, root_scale,
-                                );
-                                let cx = (limb.bounds[0] + limb.bounds[3]) * 0.5;
-                                let cy = (limb.bounds[1] + limb.bounds[4]) * 0.5;
-                                let hub = base_local.transform_point3(Vec3::new(cx, cy, 0.0));
-                                let spin = Mat4::from_rotation_z(
-                                    (now_secs as f32 * 22.0) + entity.stable_id() as f32,
-                                );
-                                Mat4::from_translation(hub)
-                                    * spin
-                                    * Mat4::from_translation(-hub)
-                                    * base_local
-                            } else {
-                                crate::render::world_3d::limb_local_transform_with_scale(
-                                    limb, anim_frame, hva, limb_idx, root_scale,
-                                )
-                            };
+                            let local = world_voxel_limb_pose(part, limb_idx, anim_frame, rotor_phase);
                             let final_mat = part_anchor * pose_mat * local;
                             if let Some((lmin, lmax)) = world_3d.voxel_limb_local_bounds(&key) {
                                 expand_aabb_xform(
@@ -2404,18 +2399,7 @@ pub(super) fn render_3d_tactical_pass(
                         0
                     };
                     if !replaced && let Some(body) = model.body() {
-                        let schp_body_rot = if drawn_upper == "SCHP"
-                            && rotor_active
-                            && !has_turret_part_cur
-                            && body.vxl().limbs.len() >= 2
-                        {
-                            // Ensure `SCHP` top rotor limb spins in 3D even when its HVA only has 1 frame
-                            // or no separate `SCHPTUR` turret VXL exists.
-                            body_rot
-                        } else {
-                            body_rot
-                        };
-                        push_part(body, 0, 0, body_anchor, schp_body_rot, rotor_hva_frame);
+                        push_part(body, 0, 0, body_anchor, body_rot, rotor_hva_frame);
                     }
 
                     if cat == EntityCategory::Structure
@@ -5427,9 +5411,39 @@ fn terrain_billboard_replaced(
         && owner_id.is_some_and(|id| replaced_terrain_ids.contains(&id))
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn siege_chopper_flight_parts_match_retail_rotor_axes_and_hubs() {
+        let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
+            return;
+        };
+        let part = VoxelPart::load(&assets, "SCHP", true).expect("retail Siege Chopper VXL and HVA");
+        assert_eq!(part.hva().unwrap().frame_count, 2);
+        assert_eq!(part.vxl().limbs.len(), 3);
+        for (idx, limb) in part.vxl().limbs.iter().enumerate() {
+            let rest = world_voxel_limb_pose(&part, idx, 0, None);
+            let authored = world_voxel_limb_pose(&part, idx, 1, None);
+            let turning =
+                world_voxel_limb_pose(&part, idx, 0, Some(std::f32::consts::FRAC_PI_6));
+            assert!(turning.abs_diff_eq(authored, 0.002), "{}", limb.name);
+
+            let hub = -Vec3::from_slice(&limb.bounds[..3]);
+            let at_other_angles = world_voxel_limb_pose(&part, idx, 1, Some(1.13));
+            assert!(
+                at_other_angles.transform_point3(hub).abs_diff_eq(rest.transform_point3(hub), 0.002),
+                "{} drifted around the helicopter",
+                limb.name,
+            );
+            if limb.name == "DUMMY01" {
+                assert!(at_other_angles.abs_diff_eq(rest, 0.002));
+            } else {
+                assert!(!at_other_angles.abs_diff_eq(rest, 0.002));
+            }
+        }
+    }
 
     #[test]
     fn terrain_billboard_keeps_fallback_for_each_unreplaced_owner() {

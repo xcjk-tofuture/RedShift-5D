@@ -113,6 +113,8 @@ mod frame_error;
 mod lifecycle;
 mod master_frame;
 mod player_rts;
+#[cfg(all(test, tests_sim_world_p_s))]
+mod player_rts_diagnostics;
 pub use player_rts::{RtsDirective, RtsTarget};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use master_frame::FrameStep;
