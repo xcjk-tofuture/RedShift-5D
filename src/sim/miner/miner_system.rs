@@ -859,7 +859,11 @@ const STAGING_MIN_CELLS: i32 = 3;
 /// SpeedType Wheel, no zone, MovementZone Normal, bridges allowed, no height
 /// or occupancy check and no target cell (frame-modulo pick). `None` is the
 /// (0, 0) no-cell answer.
-fn refinery_staging_cell(sim: &Simulation, rules: &RuleSet, bay: u64) -> Option<(u16, u16)> {
+pub(crate) fn refinery_staging_cell(
+    sim: &Simulation,
+    rules: &RuleSet,
+    bay: u64,
+) -> Option<(u16, u16)> {
     use crate::rules::locomotor_type::SpeedType;
     use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
     let building = sim.substrate.entities.get(bay)?;

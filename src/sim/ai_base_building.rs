@@ -64,6 +64,12 @@
 
 use std::hash::{Hash, Hasher};
 
+/// VERA's opt-in economy director, delegated-RTS economy pass and
+/// exit-preserving automatic-wall policy. Kept under the existing AI owner so
+/// `sim/mod.rs` needs no change; see the module docs for the interface.
+#[path = "ai_economy_expansion.rs"]
+pub(crate) mod expansion;
+
 use crate::rules::object_type::{FactoryType, ObjectCategory, ObjectType};
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
@@ -110,6 +116,10 @@ pub struct HouseAiProduction {
     /// `AiFactorySlot` order. None is Phobos' null pointer.
     #[serde(default)]
     parallel_factories: [Option<u64>; 5],
+    /// VERA's opt-in economy/expansion director state and automatic-wall
+    /// policy. Default is entirely inert (stock behavior).
+    #[serde(default)]
+    vera_economy: expansion::EconomyMemory,
 }
 
 impl Default for HouseAiProduction {
@@ -122,6 +132,7 @@ impl Default for HouseAiProduction {
             naval_allowed: true,
             parallel_reservations: [0; 5],
             parallel_factories: [None; 5],
+            vera_economy: expansion::EconomyMemory::default(),
         }
     }
 }
@@ -140,6 +151,11 @@ impl Hash for HouseAiProduction {
         if self.parallel_factories != [None; 5] {
             b"phobos-parallel-ai-factories-v1".hash(hasher);
             self.parallel_factories.hash(hasher);
+        }
+        // VERA extension state; keep the older hash while unset.
+        if self.vera_economy != expansion::EconomyMemory::default() {
+            b"vera-economy-expansion-v1".hash(hasher);
+            self.vera_economy.hash(hasher);
         }
     }
 }
@@ -495,6 +511,10 @@ pub(crate) fn choose_building(
     owner: InternedId,
     registry: Option<&OverlayTypeRegistry>,
 ) {
+    // The delegated local RTS has no stock strategy tick; run its economy
+    // director here, where the delegated production pass already calls the
+    // shared building chooser.
+    expansion::delegated_economy_tick(sim, rules, owner, registry);
     let Some(house) = sim.houses.get(&owner) else {
         return;
     };
@@ -541,14 +561,17 @@ pub(crate) fn choose_building(
         let percent = sim.houses.get(&owner).map_or(0, |house| {
             house.difficulty_value(&rules.general.ai_pick_wall_defense_percent)
         });
+        let wall_mode = expansion::wall_mode(sim, owner);
         if draw < percent
             && build_walls(
                 &sim.interner,
                 &sim.substrate,
+                sim.path_grid.as_deref(),
                 &mut sim.houses,
                 rules,
                 owner,
                 index,
+                wall_mode,
             )
         {
             if let Some(house) = sim.houses.get_mut(&owner) {
@@ -608,6 +631,11 @@ fn scan_base_perimeter(sim: &mut Simulation, rules: &RuleSet, owner: InternedId)
     use crate::map::cell_index::NativeCellIdentity;
     use crate::map::resolved_terrain::NativeCellQuery;
 
+    // VERA-managed houses skip the stock automatic perimeter unless they
+    // explicitly asked for stock walls.
+    if !expansion::perimeter_walls_allowed(sim, owner) {
+        return;
+    }
     let (Some(house), Some(terrain)) = (sim.houses.get(&owner), sim.resolved_terrain.as_ref())
     else {
         // Mapless component fixtures have no native CellClass receiver.
@@ -758,14 +786,25 @@ fn scan_base_perimeter(sim: &mut Simulation, rules: &RuleSet, owner: InternedId)
             return;
         }
     }
+    //508ABA..508BA0 appends after every preexisting node, walls then gates.
+    // Exit preservation applies to perimeter walls and gap repairs too.
+    let all: Vec<BasePlanNode> = nodes.0.into_iter().chain(nodes.1).collect();
+    let all = expansion::filter_wall_nodes(
+        &sim.interner,
+        &sim.substrate,
+        sim.path_grid.as_deref(),
+        rules,
+        owner,
+        all,
+    );
     let house = sim
         .houses
         .get_mut(&owner)
         .expect("retained perimeter owner");
-    //508ABA..508BA0 appends after every preexisting node, walls then gates.
-    for node in nodes.0.into_iter().chain(nodes.1) {
+    for node in all {
         let plan = house.base_plan_mut();
-        plan.insert(plan.nodes().len(), node);
+        let at = plan.nodes().len();
+        plan.insert(at, node);
     }
     house
         .base_reservation_mut()
@@ -1114,7 +1153,19 @@ fn place_building(
                 .ai_production_mut()
                 .release_parallel(ObjectCategory::Building, false);
         }
-        crate::sim::production::autofill_walls(sim, rules, registry, ty, (rx, ry), owner, effects);
+        // VERA-managed houses skip automatic gap repair (another automatic
+        // wall) unless stock walls were explicitly requested.
+        if expansion::autofill_allowed(sim, owner) {
+            crate::sim::production::autofill_walls(
+                sim,
+                rules,
+                registry,
+                ty,
+                (rx, ry),
+                owner,
+                effects,
+            );
+        }
         return true;
     }
     let z = sim.terrain_cell_level(rx, ry).unwrap_or(0);
@@ -1442,11 +1493,16 @@ fn plan_node(houses: &Houses, owner: InternedId, index: usize) -> BasePlanNode {
 fn build_walls(
     interner: &StringInterner,
     substrate: &ObjectSubstrate,
+    path_grid: Option<&crate::sim::pathfinding::PathGrid>,
     houses: &mut Houses,
     rules: &RuleSet,
     owner: InternedId,
     index: usize,
+    mode: expansion::WallMode,
 ) -> bool {
+    if mode == expansion::WallMode::Disabled {
+        return false;
+    }
     let Some(house) = houses.get(&owner) else {
         return false;
     };
@@ -1457,7 +1513,7 @@ fn build_walls(
             .entities
             .get(node_building(substrate, owner, &nodes[at])?)?;
         let ty = interner.object_type(building.type_ref(), rules)?;
-        ty.protect_with_wall.then(|| {
+        (ty.protect_with_wall && expansion::wall_protects(mode, rules, ty)).then(|| {
             (
                 (building.position.rx() as i16, building.position.ry() as i16),
                 crate::sim::ai_base_site::foundation_size(ty),
@@ -1467,6 +1523,12 @@ fn build_walls(
     let Some((at, walls)) = walls else {
         return false;
     };
+    // Never let the ring seal a war factory, barracks, refinery or airfield;
+    // an unsafe set is dropped whole rather than walled.
+    let walls = expansion::filter_wall_nodes(interner, substrate, path_grid, rules, owner, walls);
+    if walls.is_empty() {
+        return false;
+    }
     if let Some(house) = houses.get_mut(&owner) {
         for node in walls {
             house.base_plan_mut().insert_after(at, node);

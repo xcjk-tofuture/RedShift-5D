@@ -49,6 +49,7 @@ mod status_gpu_tests;
 mod target_laser_gpu_tests;
 mod view_3d;
 mod view_3d_hud;
+mod ai_order_hud;
 #[cfg(test)]
 pub(crate) use draw_passes::{draw_bridge_shadows, draw_pooled_cell_bodies};
 pub(crate) use draw_passes::{draw_software_cursor, draw_world_window_copy};
@@ -1170,6 +1171,7 @@ fn upload_to_gpu(
     // The sidebar's streams scroll with the UI camera, and its text with it
     // unless a raster already placed that on the surface.
     let ui_camera = state.renderer.batch_renderer.ui_camera_uniform().camera_pos;
+    let (ai_order_shapes, ai_order_text) = ai_order_hud::instances(state, ui_camera);
     let text_camera = if matches!(
         crate::app::presentation::sidebar_surface::column_text(state),
         crate::app::presentation::sidebar_surface::ColumnText::Surface(Some(_))
@@ -1354,6 +1356,8 @@ fn upload_to_gpu(
     pool.upload_following("fps_cameo_icon", &fps_cameo_icon, ui_camera);
     pool.upload_following("fps_pip_minimap", &fps_pip_minimap, ui_camera);
     pool.upload_following("fps_pip_overlay", &fps_pip_overlay, ui_camera);
+    pool.upload_following("ai_order_shapes", &ai_order_shapes, ui_camera);
+    pool.upload_following("ai_order_text", &ai_order_text, ui_camera);
 }
 
 #[cfg(all(test, tests_app_presentation_render))]

@@ -1618,6 +1618,18 @@ pub(super) fn dispatch_draw_passes(
             "fps_cameo_icon",
         );
     }
+    for (texture, key) in [
+        (solid, "ai_order_shapes"),
+        (Some(state.renderer.bit_font.atlas()), "ai_order_text"),
+    ] {
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            texture,
+            key,
+        );
+    }
     // State 7's 0xCF window over the live battlefield (0x0077D840).
     if let Some(page) = page_draw.as_ref() {
         page.draw(&mut pass, state);

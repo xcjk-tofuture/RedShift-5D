@@ -82,14 +82,14 @@ thread_local! {
 /// BuildRefinery=` and `BuildWeapons=` types (`HouseClass::
 /// FirstBuildableFromArray @ 0x005051E0`) and its first `[General]
 /// HarvesterUnit=` (the `Owner=` scan each body inlines).
-struct EconomyTypes<'r> {
-    refinery: Option<&'r ObjectType>,
-    war_factory: Option<&'r ObjectType>,
-    harvester: Option<&'r ObjectType>,
+pub(crate) struct EconomyTypes<'r> {
+    pub(crate) refinery: Option<&'r ObjectType>,
+    pub(crate) war_factory: Option<&'r ObjectType>,
+    pub(crate) harvester: Option<&'r ObjectType>,
 }
 
 impl<'r> EconomyTypes<'r> {
-    fn of(sim: &Simulation, rules: &'r RuleSet, house: &HouseState) -> Self {
+    pub(crate) fn of(sim: &Simulation, rules: &'r RuleSet, house: &HouseState) -> Self {
         let country = sim.interner.resolve(house.house_type_id());
         let super_weapons = sim.session.game_options().super_weapons;
         Self {

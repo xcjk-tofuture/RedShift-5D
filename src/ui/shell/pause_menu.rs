@@ -38,10 +38,6 @@ pub enum PauseMenuButton {
     PlayCooperative,
     PlayObserver,
     RtsHandoff,
-    AiAttack,
-    AiGuard,
-    AiDefend,
-    AiRally,
 }
 
 impl PauseMenuButton {
@@ -53,7 +49,7 @@ impl PauseMenuButton {
         Self::Abort,
         Self::Resume,
     ];
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 12] = [
         Self::GameControls,
         Self::Load,
         Self::Save,
@@ -66,10 +62,6 @@ impl PauseMenuButton {
         Self::PlayCooperative,
         Self::PlayObserver,
         Self::RtsHandoff,
-        Self::AiAttack,
-        Self::AiGuard,
-        Self::AiDefend,
-        Self::AiRally,
     ];
 }
 
@@ -391,7 +383,6 @@ impl PauseMenuLayout {
         height: i32,
         [button_width, button_height]: [i32; 2],
         can_handoff: bool,
-        ai_delegated: bool,
     ) {
         use PauseMenuButton::*;
 
@@ -402,12 +393,7 @@ impl PauseMenuLayout {
         );
         let controls = [PlayManual, PlayCooperative, PlayObserver]
             .into_iter()
-            .chain(can_handoff.then_some(RtsHandoff))
-            .chain(
-                [AiAttack, AiGuard, AiDefend, AiRally]
-                    .into_iter()
-                    .filter(|_| ai_delegated),
-            );
+            .chain(can_handoff.then_some(RtsHandoff));
         for (row, button) in controls.enumerate() {
             self.buttons[button as usize] =
                 Some(first.translate(0, row as i32 * (button_height + 4)));
@@ -729,7 +715,7 @@ mod tests {
             (width as u32, height as u32),
         );
         let native = menu;
-        menu.show_match_controls(width, height, [125, 25], true, true);
+        menu.show_match_controls(width, height, [125, 25], true);
         let originals = native
             .buttons()
             .map(|(_, rect)| rect)
@@ -739,16 +725,7 @@ mod tests {
             .chain(options.trackbars.iter().map(|&(_, rect)| rect))
             .collect::<Vec<_>>();
         let mut previous_bottom = 0;
-        for button in [
-            PlayManual,
-            PlayCooperative,
-            PlayObserver,
-            RtsHandoff,
-            AiAttack,
-            AiGuard,
-            AiDefend,
-            AiRally,
-        ] {
+        for button in [PlayManual, PlayCooperative, PlayObserver, RtsHandoff] {
             let rect = menu.button(button).unwrap();
             assert!(rect.y >= previous_bottom && rect.y + rect.h < menu.footer.y);
             for existing in &originals {
@@ -763,10 +740,42 @@ mod tests {
             previous_bottom = rect.y + rect.h;
         }
         let mut manual = native;
-        manual.show_match_controls(width, height, [125, 25], false, false);
+        manual.show_match_controls(width, height, [125, 25], false);
         assert!(manual.button(PlayObserver).is_some());
         assert!(manual.button(RtsHandoff).is_none());
-        assert!(manual.button(AiAttack).is_none());
+    }
+
+    /// The match controls are the three play modes and, only when the local
+    /// player may hand the house to the AI, the handoff toggle. AI order rows
+    /// do not exist in the menu at all.
+    #[test]
+    fn match_controls_hold_only_modes_and_the_handoff_toggle() {
+        use PauseMenuButton::*;
+
+        let (width, height) = (640, 480);
+        let shell = in_game_shell::allied_fixture_layout(width, height);
+        for (can_handoff, expected) in [(true, 4), (false, 3)] {
+            let mut menu =
+                pause_menu_layout(width, height, shell, [125, 25], PauseMenuTemplate::Offline);
+            menu.show_match_controls(width, height, [125, 25], can_handoff);
+            let rows = [PlayManual, PlayCooperative, PlayObserver, RtsHandoff]
+                .into_iter()
+                .filter_map(|button| menu.button(button).map(|rect| (button, rect)))
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), expected);
+            for pair in rows.windows(2) {
+                assert!(
+                    pair[0].1.y + pair[0].1.h <= pair[1].1.y,
+                    "{:?} overlaps {:?}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+            let last = rows.last().unwrap().1;
+            assert!(last.y + last.h < menu.footer.y);
+            assert!(menu.button(SharedPause).is_none());
+            assert!(menu.button(Keyboard).is_none());
+        }
     }
 
     /// The Options column takes Game Controls' row and the six under it, and

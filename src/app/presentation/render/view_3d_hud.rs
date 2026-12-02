@@ -13,7 +13,6 @@
 
 use crate::app::AppState;
 use crate::app::input::camera_3d;
-use crate::app::input::control_modes::{self, AiOrder};
 use crate::app::presentation::instances::cell_shows_objects;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::{NativeCellQuery, ResolvedTerrainGrid};
@@ -3091,47 +3090,6 @@ fn append_fps_crosshair(
             push_hud_rect(fx_add_verts, rad_x0, rad_y0, rad_x0 + 2.0, rad_y1, 0.012, accent);
             push_hud_rect(fx_add_verts, rad_x1 - 2.0, rad_y0, rad_x1, rad_y1, 0.012, accent);
 
-            if control_modes::rts_delegated(state) {
-                let active = control_modes::active_ai_order(state);
-                let pending = control_modes::pending_ai_order(state);
-                let hovered = control_modes::pointed_fps_order(state);
-                for (order, [x0, y0, x1, y1]) in control_modes::fps_order_buttons(lay) {
-                    let (label, icon) = ai_order_icon(order);
-                    let (fill, ink) = if pending == Some(order) {
-                        ([0.20, 0.12, 0.04, 0.97], [1.0, 0.75, 0.35, 1.0])
-                    } else if active == Some(order) {
-                        ([0.04, 0.18, 0.13, 0.97], [0.35, 1.0, 0.70, 1.0])
-                    } else if hovered == Some(order) {
-                        ([0.11, 0.17, 0.22, 0.95], [0.82, 0.95, 1.0, 1.0])
-                    } else {
-                        ([0.04, 0.07, 0.10, 0.90], [0.43, 0.60, 0.70, 0.93])
-                    };
-                    push_hud_rect(fx_solid_verts, x0, y0, x1, y1, 0.055, fill);
-                    push_hud_rect(fx_add_verts, x0, y0, x0 + 2.0, y1, 0.012, ink);
-                    let cx = (x0 + x1) * 0.5;
-                    let pixel = (1.8 * s).round().max(1.0);
-                    let left = cx - 4.5 * pixel;
-                    let top = y0 + (4.0 * s).round();
-                    for (row, bits) in icon.iter().enumerate() {
-                        for (col, &bit) in bits.as_bytes().iter().enumerate() {
-                            if bit == b'#' {
-                                let x = left + col as f32 * pixel;
-                                let y = top + row as f32 * pixel;
-                                push_hud_rect(fx_add_verts, x, y, x + pixel, y + pixel, 0.012, ink);
-                            }
-                        }
-                    }
-                    push_hud_text(
-                        fx_solid_verts,
-                        fx_add_verts,
-                        label,
-                        cx,
-                        y1 - (9.0 * s).round(),
-                        (1.6 * s).max(1.0),
-                        ink,
-                    );
-                }
-            }
         } else {
             // Compact `[M] HUD` toggle hint when hidden
             let px0 = vx0 + 14.0;
@@ -3656,55 +3614,6 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '*' => [0b101, 0b010, 0b111, 0b010, 0b101],
         '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
         _ => [0b000; 5],
-    }
-}
-
-fn ai_order_icon(order: AiOrder) -> (&'static str, [&'static str; 9]) {
-    match order {
-        AiOrder::Attack => ("ATTACK", [
-            "....#....",
-            "..#####..",
-            ".#..#..#.",
-            ".#.....#.",
-            "###.#.###",
-            ".#.....#.",
-            ".#..#..#.",
-            "..#####..",
-            "....#....",
-        ]),
-        AiOrder::Guard => ("GUARD", [
-            ".........",
-            ".........",
-            "..#####..",
-            ".##...##.",
-            "#..###..#",
-            ".##...##.",
-            "..#####..",
-            ".........",
-            ".........",
-        ]),
-        AiOrder::Defend => ("DEFEND", [
-            "..#####..",
-            ".#.....#.",
-            ".#..#..#.",
-            ".#..#..#.",
-            ".######..",
-            ".#..#..#.",
-            "..#...#..",
-            "...#.#...",
-            "....#....",
-        ]),
-        AiOrder::Rally => ("RALLY", [
-            "....#....",
-            "...###...",
-            ".........",
-            ".#.....#.",
-            "##..#..##",
-            ".#.....#.",
-            ".........",
-            "...###...",
-            "....#....",
-        ]),
     }
 }
 

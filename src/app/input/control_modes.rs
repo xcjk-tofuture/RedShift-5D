@@ -1,6 +1,7 @@
 //! Offline control presets and the UI's one-shot AI order targeting.
 
 use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
 
 use super::{camera, camera_3d, entity_pick, messages};
 use crate::app::AppState;
@@ -38,6 +39,54 @@ pub(crate) enum AiOrder {
 
 impl AiOrder {
     pub(crate) const ALL: [Self; 4] = [Self::Attack, Self::Guard, Self::Defend, Self::Rally];
+
+    pub(crate) const fn shortcut_label(self) -> &'static str {
+        match self {
+            Self::Attack => "ALT+1",
+            Self::Guard => "ALT+2",
+            Self::Defend => "ALT+3",
+            Self::Rally => "ALT+4",
+        }
+    }
+}
+
+/// The Alt+1..4 chord for an AI order. A bare or Ctrl/Shift-marked digit is
+/// not one: those stay with control groups and retail hotkeys, and the caller
+/// runs this before the stock hotkey table so a delegated match cannot assign
+/// or select group 1..4 by accident.
+pub(super) fn ai_order_shortcut(
+    key: KeyCode,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+) -> Option<AiOrder> {
+    if !alt || ctrl || shift {
+        return None;
+    }
+    match key {
+        KeyCode::Digit1 => Some(AiOrder::Attack),
+        KeyCode::Digit2 => Some(AiOrder::Guard),
+        KeyCode::Digit3 => Some(AiOrder::Defend),
+        KeyCode::Digit4 => Some(AiOrder::Rally),
+        _ => None,
+    }
+}
+
+pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool {
+    let modifiers = state.match_state.input.hotkey_modifiers;
+    let Some(order) = ai_order_shortcut(
+        key,
+        modifiers.alt_key(),
+        modifiers.control_key(),
+        modifiers.shift_key(),
+    ) else {
+        return false;
+    };
+    if !rts_delegated(state) || state.match_state.paused() {
+        return false;
+    }
+    issue_ai_order(state, order);
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -47,11 +96,64 @@ struct PendingOrder {
     left_pressed_in_battlefield: bool,
 }
 
+impl PendingOrder {
+    /// Take the pointer for beacon placement. Whatever pointer lock the mode
+    /// was in (FPS mouselook, its OS counterpart, or a free RTS cursor) is
+    /// remembered and restored by [`Self::restore_pointer`]. `rts_view_locked`
+    /// is a camera-only lock and is deliberately left alone.
+    fn capture(order: AiOrder, cam: &mut camera_3d::Camera3DState) -> Self {
+        let previous_mouselook = cam.fps_free_cursor_look;
+        cam.fps_free_cursor_look = false;
+        cam.clear_drag();
+        Self {
+            order,
+            previous_mouselook,
+            left_pressed_in_battlefield: false,
+        }
+    }
+
+    fn restore_pointer(self, cam: &mut camera_3d::Camera3DState) {
+        cam.fps_free_cursor_look = self.previous_mouselook;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ControlModeState {
     mode: PlayMode,
     pending: Option<PendingOrder>,
     pressed_order: Option<AiOrder>,
+    /// A left press swallowed by the FPS PiP HUD, so only its own release is
+    /// swallowed with it and a battlefield drag's release still reaches the
+    /// tactical handler.
+    pressed_hud: bool,
+}
+
+/// How an AI order button reads: a pending pick beats the issued directive,
+/// which beats hover, which beats idle. Rendering only maps this to colours
+/// and borders.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AiOrderVisual {
+    Pending,
+    Active,
+    Hovered,
+    Idle,
+}
+
+pub(crate) fn order_visual(
+    order: AiOrder,
+    pending: Option<AiOrder>,
+    active: Option<AiOrder>,
+    hovered: Option<AiOrder>,
+) -> AiOrderVisual {
+    if pending == Some(order) {
+        AiOrderVisual::Pending
+    } else if active == Some(order) {
+        AiOrderVisual::Active
+    } else if hovered == Some(order) {
+        AiOrderVisual::Hovered
+    } else {
+        AiOrderVisual::Idle
+    }
 }
 
 pub(crate) fn play_mode(state: &AppState) -> PlayMode {
@@ -111,38 +213,135 @@ pub(crate) fn fps_order_buttons(radar: camera_3d::FpsPipHudLayout) -> [(AiOrder,
     })
 }
 
-pub(crate) fn pointed_fps_order(state: &AppState) -> Option<AiOrder> {
-    let cam = &state.match_state.input.camera_3d;
-    if !cam.fps_active
-        || !cam.fps_hud_radar_visible
-        || cam.fps_pointer_captured()
-        || !rts_delegated(state)
-    {
+pub(crate) fn order_buttons(state: &AppState) -> Option<[(AiOrder, [f32; 4]); 4]> {
+    if state.match_state.match_presentation.in_game_menu.is_open() || !rts_delegated(state) {
         return None;
     }
     let (x, y, w, h) = camera::tactical_viewport_px(state);
-    let (cx, cy) = state.cursor_position();
-    fps_order_buttons(camera_3d::fps_pip_hud_layout([x, y, w, h]))
+    let radar = camera_3d::fps_pip_hud_layout([x, y, w, h]);
+    let cam = &state.match_state.input.camera_3d;
+    if cam.enabled && cam.fps_active {
+        // The PiP minimap and its info card own the battlefield's bottom-left
+        // in FPS. Stack the orders to their right, radar toggled or not (the
+        // hidden-radar path still keeps that space free of other HUD art), so
+        // they never cover the minimap or the `[M] RADAR` hint. If the window
+        // is too narrow to fit them there, show none rather than draw over
+        // the PiP.
+        let buttons = fps_order_buttons(radar);
+        let fits = buttons[3].1[2] <= (x + w) as f32
+            && buttons[0].1[1] >= y as f32
+            && buttons[3].1[3] <= (y + h) as f32;
+        return fits.then_some(buttons);
+    }
+    let gap = 4.0;
+    let left = x as f32 + 8.0;
+    let bottom = (y + h) as f32 - 8.0;
+    let width = ((w as f32 - 16.0 - 3.0 * gap) / 4.0).min(64.0);
+    if width < 34.0 || h < 60 {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        let x = left + i as f32 * (width + gap);
+        (AiOrder::ALL[i], [x, bottom - 46.0, x + width, bottom])
+    }))
+}
+
+fn contains([x0, y0, x1, y1]: [f32; 4], (x, y): (f32, f32)) -> bool {
+    x >= x0 && y >= y0 && x < x1 && y < y1
+}
+
+fn order_button_at(buttons: [(AiOrder, [f32; 4]); 4], point: (f32, f32)) -> Option<AiOrder> {
+    buttons
         .into_iter()
-        .find_map(|(order, [x0, y0, x1, y1])| {
-            (cx >= x0 && cy >= y0 && cx < x1 && cy < y1).then_some(order)
-        })
+        .find_map(|(order, bounds)| contains(bounds, point).then_some(order))
+}
+
+pub(crate) fn pointed_order(state: &AppState) -> Option<AiOrder> {
+    if state.match_state.input.camera_3d.fps_pointer_captured() {
+        return None;
+    }
+    order_button_at(order_buttons(state)?, state.cursor_position())
+}
+
+/// Whether the pointer is over an FPS PiP HUD element that owns its clicks:
+/// the minimap aperture, the unit info card above it, or the compact
+/// `[M] RADAR` hint that replaces them while the radar is hidden. It returns
+/// false while FPS mouselook owns the pointer (the cursor is then the
+/// crosshair, not a free pointer).
+fn fps_hud_blocks_pointer(state: &AppState) -> bool {
+    let cam = &state.match_state.input.camera_3d;
+    if !(cam.enabled && cam.fps_active) || cam.fps_pointer_captured() {
+        return false;
+    }
+    let (x, y, w, h) = camera::tactical_viewport_px(state);
+    let point = state.cursor_position();
+    if cam.fps_hud_radar_visible {
+        let radar = camera_3d::fps_pip_hud_layout([x, y, w, h]);
+        contains(
+            [radar.rad_x0, radar.card_y0, radar.rad_x1, radar.rad_y1],
+            point,
+        )
+    } else {
+        // `view_3d_hud`'s compact `[M] RADAR` hint at the bottom-left.
+        let px0 = x as f32 + 14.0;
+        let py1 = (y + h) as f32 - 12.0;
+        contains([px0, py1 - 20.0, px0 + 82.0, py1], point)
+    }
+}
+
+/// The one gate a beacon target click passes: a pending pick, a free pointer
+/// (FPS mouselook unlocked), the battlefield (never the sidebar or minimap)
+/// and no HUD element under the pointer. Anything else is a refusal, not a
+/// world pick.
+fn pending_targeting_ready(
+    pending: bool,
+    pointer_captured: bool,
+    over_battlefield: bool,
+    over_hud: bool,
+) -> bool {
+    pending && !pointer_captured && over_battlefield && !over_hud
+}
+
+pub(super) fn targeting_battlefield(state: &AppState) -> bool {
+    if state.match_state.match_presentation.in_game_menu.is_open() || state.match_state.paused() {
+        return false;
+    }
+    let cam = &state.match_state.input.camera_3d;
+    pending_targeting_ready(
+        pending_ai_order(state).is_some(),
+        cam.fps_pointer_captured(),
+        camera::cursor_over_battlefield(state),
+        pointed_order(state).is_some() || fps_hud_blocks_pointer(state),
+    )
 }
 
 pub(super) fn hud_mouse(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
+    let pointed = pointed_order(state);
+    let over_fps_hud = fps_hud_blocks_pointer(state);
+    if button == MouseButton::Right {
+        // Right-click on an order button or the PiP HUD is the cancel gesture
+        // while picking, and never reaches the battlefield as a world order.
+        if pointed.is_some() || over_fps_hud {
+            if !pressed {
+                cancel_pending_order(state);
+            }
+            return true;
+        }
+        return false;
+    }
     if button != MouseButton::Left {
         return false;
     }
-    let pointed = pointed_fps_order(state);
     let control = &mut state.match_state.input.control_mode;
     if pressed {
         control.pressed_order = pointed;
+        control.pressed_hud = pointed.is_none() && over_fps_hud;
         if pointed.is_some()
             && let Some(pending) = &mut control.pending
         {
             pending.left_pressed_in_battlefield = false;
         }
-        return pointed.is_some();
+        return pointed.is_some() || control.pressed_hud;
     }
     if let Some(previous) = control.pressed_order.take() {
         if pointed == Some(previous) {
@@ -150,7 +349,9 @@ pub(super) fn hud_mouse(state: &mut AppState, button: MouseButton, pressed: bool
         }
         return true;
     }
-    false
+    // Only the release that pairs with a HUD press is swallowed; a battlefield
+    // drag that ends over the HUD still finishes in the tactical handler.
+    std::mem::take(&mut control.pressed_hud)
 }
 
 pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
@@ -191,6 +392,7 @@ fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
     if accepted {
         cancel_pending_order(state);
         state.match_state.input.control_mode.pressed_order = None;
+        state.match_state.input.control_mode.pressed_hud = false;
         if delegated {
             state.match_state.input.cancel_building_placement();
             if !state
@@ -237,41 +439,33 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
         return false;
     }
     cancel_pending_order(state);
-    match (play_mode(state), order) {
-        (_, AiOrder::Guard) => apply_directive(state, RtsDirective::Guard),
-        (_, AiOrder::Defend) => apply_directive(state, RtsDirective::Defend),
-        (PlayMode::Cooperative, AiOrder::Attack) => {
-            apply_directive(state, RtsDirective::Attack(None))
-        }
-        (PlayMode::Cooperative, AiOrder::Rally) => {
-            if let Some(id) = state.match_state.input.camera_3d.fps_unit_id {
-                apply_directive(state, RtsDirective::Rally(RtsTarget::Entity(id)))
-            } else {
-                messages::post_selection_navigation_text(
-                    state,
-                    "先接管一名己方移动单位，再向它集结。",
-                );
-                false
-            }
-        }
-        (PlayMode::Observer, AiOrder::Attack | AiOrder::Rally) => {
-            let input = &mut state.match_state.input;
-            input.control_mode.pending = Some(PendingOrder {
-                order,
-                previous_mouselook: input.camera_3d.fps_free_cursor_look,
-                left_pressed_in_battlefield: false,
-            });
-            input.camera_3d.fps_free_cursor_look = false;
-            let prompt = if order == AiOrder::Attack {
-                "左键点选敌方单位或建筑，右键取消。"
-            } else {
-                "左键点选地图上的集结位置，右键取消。"
-            };
-            messages::post_selection_navigation_text(state, prompt);
-            true
-        }
-        _ => false,
+    match order {
+        AiOrder::Guard => apply_directive(state, RtsDirective::Guard),
+        AiOrder::Defend => apply_directive(state, RtsDirective::Defend),
+        // Attack and Rally are aimed at a place or a target. Both delegated
+        // modes enter the beacon pick for them: Cooperative only changes who
+        // can also fly a unit, not whether the AI order is directed.
+        AiOrder::Attack | AiOrder::Rally => begin_pending_order(state, order),
     }
+}
+
+fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
+    // A band, minimap press or formation line already down when the pick
+    // starts must not outlive it: the beacon click then owns the button, and
+    // its release is consumed by `target_mouse`.
+    state.match_state.input.cancel_tactical_drag();
+    let pending = PendingOrder::capture(order, &mut state.match_state.input.camera_3d);
+    let control = &mut state.match_state.input.control_mode;
+    control.pending = Some(pending);
+    control.pressed_hud = false;
+    let prompt = if order == AiOrder::Attack {
+        "左键点选敌方单位或建筑，右键取消。"
+    } else {
+        "左键点选地图上的集结位置，右键取消。"
+    };
+    messages::post_selection_navigation_text(state, prompt);
+    state.platform.window.request_redraw();
+    true
 }
 
 fn apply_directive(state: &mut AppState, directive: RtsDirective) -> bool {
@@ -288,13 +482,33 @@ fn apply_directive(state: &mut AppState, directive: RtsDirective) -> bool {
 }
 
 pub(super) fn cancel_pending_order(state: &mut AppState) -> bool {
-    let input = &mut state.match_state.input;
-    let Some(pending) = input.control_mode.pending.take() else {
+    let Some(pending) = state.match_state.input.control_mode.pending.take() else {
         return false;
     };
-    input.camera_3d.fps_free_cursor_look = pending.previous_mouselook;
+    pending.restore_pointer(&mut state.match_state.input.camera_3d);
     state.platform.window.request_redraw();
     true
+}
+
+/// Whether a map cell lies inside a `width` x `height` cell grid. The 2D
+/// screen inverse clamps only its low edge, so an off-map click can still
+/// name a cell past the right or bottom edge; the beacon pick refuses it.
+fn cell_in_bounds(cell: (u16, u16), (width, height): (u16, u16)) -> bool {
+    cell.0 < width && cell.1 < height
+}
+
+/// The map cell under a screen point when the terrain has it: the gate a 2D
+/// rally pick passes before it becomes a directive.
+fn terrain_cell(state: &AppState, cell: (u16, u16)) -> Option<(u16, u16)> {
+    let terrain = state
+        .match_state
+        .sim_runtime
+        .presentation()?
+        .simulation
+        .resolved_terrain()?;
+    cell_in_bounds(cell, (terrain.width(), terrain.height()))
+        .then(|| terrain.cell(cell.0, cell.1).map(|_| cell))
+        .flatten()
 }
 
 pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
@@ -310,8 +524,7 @@ pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: b
     if button != MouseButton::Left {
         return false;
     }
-    let over_battlefield =
-        camera::cursor_over_battlefield(state) && pointed_fps_order(state).is_none();
+    let over_battlefield = targeting_battlefield(state);
     if let Some(armed) = state.match_state.input.control_mode.pending.as_mut() {
         armed.left_pressed_in_battlefield = pressed && over_battlefield;
     }
@@ -326,7 +539,9 @@ pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: b
                     state,
                     x,
                     y,
-                    state.match_state.input.camera_3d.fps_unit_id,
+                    (!state.match_state.input.camera_3d.fps_third_person)
+                        .then_some(state.match_state.input.camera_3d.fps_unit_id)
+                        .flatten(),
                 )
             } else {
                 entity_pick::cursor_hover_object(state)
@@ -339,7 +554,8 @@ pub(super) fn target_mouse(state: &mut AppState, button: MouseButton, pressed: b
             let target = if state.match_state.input.camera_3d.enabled {
                 camera_3d::pick_ground_cell(state, x, y)
             } else {
-                Some(screen_point_to_world_cell(state, x, y))
+                let cell = screen_point_to_world_cell(state, x, y);
+                terrain_cell(state, cell)
             };
             target.map(|(rx, ry)| RtsDirective::Rally(RtsTarget::Cell { rx, ry }))
         }
@@ -368,6 +584,119 @@ mod tests {
             assert!(x0 > radar.rad_x1 && x1 < (viewport[0] + viewport[2]) as f32);
             assert!(y0 >= bottom && y1 <= radar.rad_y1);
             bottom = y1;
+        }
+    }
+
+    /// A delegated match takes Alt+1..4 before the retail table, while a bare
+    /// digit (control groups) and any Ctrl/Shift chord stay with the stock
+    /// hotkeys.
+    #[test]
+    fn alt_digits_order_without_stealing_control_groups() {
+        for (key, order) in [
+            (KeyCode::Digit1, AiOrder::Attack),
+            (KeyCode::Digit2, AiOrder::Guard),
+            (KeyCode::Digit3, AiOrder::Defend),
+            (KeyCode::Digit4, AiOrder::Rally),
+        ] {
+            assert_eq!(ai_order_shortcut(key, true, false, false), Some(order));
+            assert_eq!(ai_order_shortcut(key, false, false, false), None);
+            assert_eq!(ai_order_shortcut(key, true, true, false), None);
+            assert_eq!(ai_order_shortcut(key, true, false, true), None);
+        }
+        assert_eq!(ai_order_shortcut(KeyCode::Digit5, true, false, false), None);
+        assert_eq!(ai_order_shortcut(KeyCode::KeyQ, true, false, false), None);
+    }
+
+    /// A beacon click needs every condition; the minimap, sidebar and FPS PiP
+    /// HUD are closed to it even while a pick is waiting.
+    #[test]
+    fn a_pending_pick_only_targets_the_open_battlefield() {
+        assert!(pending_targeting_ready(true, false, true, false));
+        assert!(!pending_targeting_ready(false, false, true, false));
+        assert!(!pending_targeting_ready(true, true, true, false));
+        assert!(!pending_targeting_ready(true, false, false, false));
+        assert!(!pending_targeting_ready(true, false, true, true));
+    }
+
+    /// The 2D screen inverse clamps only the low edge, so the pick rejects a
+    /// cell past the grid's right or bottom edge instead of ordering there.
+    #[test]
+    fn out_of_bounds_cells_are_refused() {
+        assert!(cell_in_bounds((0, 0), (64, 48)));
+        assert!(cell_in_bounds((63, 47), (64, 48)));
+        assert!(!cell_in_bounds((64, 0), (64, 48)));
+        assert!(!cell_in_bounds((0, 48), (64, 48)));
+        assert!(!cell_in_bounds((0, 0), (0, 0)));
+    }
+
+    /// Hit-testing follows the drawn rectangles: the top/left edges belong to
+    /// the button and the bottom/right edges do not, so a click beside the
+    /// strip (sidebar, minimap) picks no order.
+    #[test]
+    fn only_the_drawn_button_rectangles_take_the_click() {
+        let buttons = std::array::from_fn(|i| {
+            let x = 10.0 + i as f32 * 70.0;
+            (AiOrder::ALL[i], [x, 100.0, x + 64.0, 146.0])
+        });
+        assert_eq!(
+            order_button_at(buttons, (10.0, 100.0)),
+            Some(AiOrder::Attack)
+        );
+        assert_eq!(
+            order_button_at(buttons, (73.9, 145.9)),
+            Some(AiOrder::Attack)
+        );
+        assert_eq!(
+            order_button_at(buttons, (80.0, 120.0)),
+            Some(AiOrder::Guard)
+        );
+        assert_eq!(
+            order_button_at(buttons, (150.0, 120.0)),
+            Some(AiOrder::Defend)
+        );
+        assert_eq!(order_button_at(buttons, (74.0, 120.0)), None);
+        assert_eq!(order_button_at(buttons, (500.0, 200.0)), None);
+    }
+
+    /// Pending is the pick waiting for its click; active is the directive the
+    /// AI is already running. The pick must read first, then the directive.
+    #[test]
+    fn pending_outranks_active_which_outranks_hover() {
+        use AiOrder::{Attack, Guard};
+        assert_eq!(
+            order_visual(Attack, Some(Attack), Some(Attack), Some(Attack)),
+            AiOrderVisual::Pending
+        );
+        assert_eq!(
+            order_visual(Attack, None, Some(Attack), Some(Attack)),
+            AiOrderVisual::Active
+        );
+        assert_eq!(
+            order_visual(Attack, None, None, Some(Attack)),
+            AiOrderVisual::Hovered
+        );
+        assert_eq!(
+            order_visual(Attack, Some(Guard), Some(Guard), Some(Guard)),
+            AiOrderVisual::Idle
+        );
+    }
+
+    /// Entering a pick releases FPS mouselook; cancelling puts the previous
+    /// lock back, whichever it was, and leaves the camera-only RTS lock alone.
+    #[test]
+    fn leaving_a_pick_restores_the_previous_pointer_lock() {
+        for captured in [true, false] {
+            let mut cam = camera_3d::Camera3DState::default();
+            cam.enabled = true;
+            cam.fps_active = true;
+            cam.rts_view_locked = true;
+            cam.fps_free_cursor_look = captured;
+            let pending = PendingOrder::capture(AiOrder::Rally, &mut cam);
+            assert!(!cam.fps_free_cursor_look, "picking frees the pointer");
+            assert!(cam.rts_view_locked, "camera lock is not a pointer lock");
+            pending.restore_pointer(&mut cam);
+            assert_eq!(cam.fps_free_cursor_look, captured);
+            assert!(cam.rts_view_locked);
         }
     }
 }

@@ -2,7 +2,7 @@
 //! FF; rendering and hit-testing share the loaded side-art geometry
 //! (72FC60,60B000,60B350,60B7A0).
 
-use crate::app::input::control_modes::{self, AiOrder, PlayMode};
+use crate::app::input::control_modes::{self, PlayMode};
 use crate::app::match_runtime::session::{PauseEventLimiters, SessionMode, WallBucketTimer};
 use crate::app::persistence::options_profile::RetailOptionsProfile;
 use crate::app::{App, AppState};
@@ -164,7 +164,6 @@ pub(crate) fn current_layout(state: &AppState) -> Option<PauseMenuLayout> {
             shell.height,
             shell.button_size,
             control_modes::play_mode(state) == PlayMode::Cooperative,
-            control_modes::rts_delegated(state),
         );
     }
     Some(layout)
@@ -525,10 +524,6 @@ pub(crate) fn match_control_caption(
         PlayObserver => "VERA:PlayModeObserver",
         RtsHandoff if control_modes::rts_delegated(state) => "VERA:TakeRtsControl",
         RtsHandoff => "VERA:DelegateRtsControl",
-        AiAttack => "VERA:RtsOrderAttack",
-        AiGuard => "VERA:RtsOrderGuard",
-        AiDefend => "VERA:RtsOrderDefend",
-        AiRally => "VERA:RtsOrderRally",
         _ => return None,
     })
 }
@@ -585,10 +580,6 @@ pub(crate) fn hovered_help(state: &AppState) -> Option<LauncherStatusHelp> {
             PauseMenuButton::PlayCooperative => "VERA:PlayModeCooperativeHelp",
             PauseMenuButton::PlayObserver => "VERA:PlayModeObserverHelp",
             PauseMenuButton::RtsHandoff => "VERA:RtsHandoffHelp",
-            PauseMenuButton::AiAttack => "VERA:RtsOrderAttackHelp",
-            PauseMenuButton::AiGuard => "VERA:RtsOrderGuardHelp",
-            PauseMenuButton::AiDefend => "VERA:RtsOrderDefendHelp",
-            PauseMenuButton::AiRally => "VERA:RtsOrderRallyHelp",
             _ => return None,
         }));
     }
@@ -743,16 +734,6 @@ fn activate(state: &mut AppState, button: PauseMenuButton) {
         PauseMenuButton::RtsHandoff => {
             control_modes::toggle_rts_control(state);
         }
-        PauseMenuButton::AiAttack => activate_ai_order(state, AiOrder::Attack),
-        PauseMenuButton::AiGuard => activate_ai_order(state, AiOrder::Guard),
-        PauseMenuButton::AiDefend => activate_ai_order(state, AiOrder::Defend),
-        PauseMenuButton::AiRally => activate_ai_order(state, AiOrder::Rally),
-    }
-}
-
-fn activate_ai_order(state: &mut AppState, order: AiOrder) {
-    if control_modes::issue_ai_order(state, order) {
-        activate(state, PauseMenuButton::Resume);
     }
 }
 

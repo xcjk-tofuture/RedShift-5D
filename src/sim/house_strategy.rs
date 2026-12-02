@@ -177,6 +177,9 @@ fn building_strategy(
         }
     }
 
+    // VERA's opt-in economy director (no-op unless the house enabled it).
+    crate::sim::ai_base_building::expansion::computer_economy_tick(sim, rules, owner, registry);
+
     sim.scenario_rng
         .next_range_i32_inclusive(1, 7)
         .wrapping_add(RESCHEDULE_BASE_FRAMES)

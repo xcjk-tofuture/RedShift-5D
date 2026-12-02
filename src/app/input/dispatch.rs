@@ -2078,13 +2078,21 @@ fn handle_hotkey_pressed_inner(
     resolution: HotkeyResolution,
     physical_code: winit::keyboard::KeyCode,
 ) {
-    if physical_code == KeyCode::Escape && super::control_modes::cancel_pending_order(state) {
+    if matches!(physical_code, KeyCode::Escape | KeyCode::Tab | KeyCode::Backquote)
+        && super::control_modes::cancel_pending_order(state)
+    {
         return;
     }
     if crate::app::input::campaign_input::is_locked(state)
         && resolution != HotkeyResolution::Command(HotkeyCommand::Options)
     {
         return;
+    }
+    if super::control_modes::handle_order_shortcut(state, physical_code) {
+        return;
+    }
+    if matches!(physical_code, KeyCode::F3 | KeyCode::KeyV) {
+        super::control_modes::cancel_pending_order(state);
     }
     if physical_code == KeyCode::F3 {
         crate::app::input::camera_3d::toggle_3d_mode(state);

@@ -9,6 +9,7 @@
 use crate::rules::object_type::ObjectType;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::ai_base_building::expansion;
 use crate::sim::intern::InternedId;
 use crate::sim::world::{FrameEffects, Simulation};
 
@@ -140,6 +141,13 @@ pub(crate) fn autofill_walls(
     let Some(overlay_id) = linked_overlay_id(object_type, registry) else {
         return;
     };
+    // VERA-managed houses only auto-fill under an explicit stock wall policy.
+    // BuildingExit bypasses the base-plan gate in ai_base_building, so the
+    // policy is enforced here too; unmanaged houses stay on the native policy.
+    let managed = expansion::managed_house(sim, owner);
+    if !expansion::autofill_allowed(sim, owner) {
+        return;
+    }
     let owner_name = sim.interner.resolve(owner).to_owned();
     for direction in CARDINAL_DIRECTIONS {
         let gap = scan_autofill_direction(
@@ -153,6 +161,13 @@ pub(crate) fn autofill_walls(
             direction,
             None,
         );
+        // A managed house must never seal a war factory, barracks, airfield
+        // or refinery exit while gapping its wall.
+        let gap = if managed {
+            expansion::filter_autofill_cells(sim, rules, owner, gap)
+        } else {
+            gap
+        };
         for (rx, ry) in gap {
             //5888CE constructs through BuildingType45E880/Building43B740;
             //the shared constructor owns Scenario RNG, IDs and tracking.

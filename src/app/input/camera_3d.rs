@@ -104,6 +104,17 @@ pub(crate) fn fps_pip_hud_layout(viewport_rect: [u32; 4]) -> FpsPipHudLayout {
     }
 }
 
+/// A deploy/undeploy conversion that replaces the piloted entity with a new
+/// stable id (Slave Miner `<->` deployed refinery). The camera keeps the view
+/// on the origin cell until the successor type appears, then re-attaches.
+#[derive(Debug, Clone)]
+pub(crate) struct FpsDeploySuccessor {
+    pub(crate) source_id: u64,
+    pub(crate) target_type_upper: String,
+    pub(crate) rx: u16,
+    pub(crate) ry: u16,
+}
+
 /// Free-camera state for the 3D perspective tactical pass (`F3` toggle).
 #[derive(Debug, Clone)]
 pub(crate) struct Camera3DState {
@@ -177,6 +188,13 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_smooth_turn_bank: f32,
     pub(crate) fps_smooth_pitch_lean: f32,
     pub(crate) fps_cleg_last_warp_secs: f64,
+    /// Deploy/undeploy conversion in flight (`SMIN` <-> `YAREFN`): the sim
+    /// retires the old entity and spawns the successor with a new stable id,
+    /// so the camera re-attaches when that id shows up near the origin cell.
+    pub(crate) fps_deploy_successor: Option<FpsDeploySuccessor>,
+    /// Last C4 building the FPS fire button ordered the unit to walk to, so a
+    /// held trigger does not re-issue `Command::PlantC4` every shot interval.
+    pub(crate) fps_c4_order_target: Option<u64>,
     pub(crate) fps_shot_count: u32,
     pub(crate) fps_vm_ads_t: f32,
     pub(crate) fps_vm_muzzle_world: Option<Vec3>,
@@ -252,6 +270,8 @@ impl Default for Camera3DState {
             fps_smooth_turn_bank: 0.0,
             fps_smooth_pitch_lean: 0.0,
             fps_cleg_last_warp_secs: -10.0,
+            fps_deploy_successor: None,
+            fps_c4_order_target: None,
             fps_shot_count: 0,
             fps_vm_ads_t: 0.0,
             fps_vm_muzzle_world: None,
@@ -309,6 +329,8 @@ impl Camera3DState {
         self.fps_base_world_y = None;
         self.fps_ghost_y_offset = 0.0;
         self.fps_was_moving_keys = false;
+        self.fps_deploy_successor = None;
+        self.fps_c4_order_target = None;
         self.clear_drag();
         self.reset_fps_feedback();
     }
@@ -688,8 +710,52 @@ fn is_valid_fps_entity(ent: &ObjectRecord) -> bool {
         && ent.health.current() > 0
 }
 
+/// A deployed miner building (`UndeploysInto=` a harvester/slave miner) stays
+/// attachable so `G` can pack it up again and the view can rotate. It is not
+/// a driveable unit: no WASD and no ordinary firing.
+fn is_deployed_miner_structure(state: &AppState, ent: &ObjectRecord) -> bool {
+    if ent.category() != EntityCategory::Structure
+        || !ent.is_object_alive()
+        || ent.in_limbo()
+        || ent.health.current() <= 0
+    {
+        return false;
+    }
+    let Some(rt) = state.match_state.sim_runtime.presentation() else {
+        return false;
+    };
+    let type_name = rt.simulation.interner().resolve(ent.type_ref());
+    rt.resources.rules.object(type_name).is_some_and(|object| {
+        crate::sim::world::fps_specials_a::fps_is_deployed_miner_building(
+            object,
+            &rt.resources.rules,
+        )
+    })
+}
+
+/// A freed `SLAV` is possessable; an enslaved one stays bound to its
+/// manager's harvest cycle.
+fn slave_can_be_possessed(state: &AppState, ent: &ObjectRecord) -> bool {
+    let Some(rt) = state.match_state.sim_runtime.presentation() else {
+        return true;
+    };
+    let type_name = rt.simulation.interner().resolve(ent.type_ref());
+    if !type_name.eq_ignore_ascii_case("SLAV") {
+        return true;
+    }
+    rt.simulation
+        .entities()
+        .get(ent.stable_id())
+        .is_none_or(|entity| {
+            crate::sim::world::fps_specials_a::fps_slave_can_be_possessed(entity)
+        })
+}
+
 fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
-    if !is_valid_fps_entity(ent) {
+    if !(is_valid_fps_entity(ent) || is_deployed_miner_structure(state, ent)) {
+        return false;
+    }
+    if !slave_can_be_possessed(state, ent) {
         return false;
     }
     let mode = play_mode(state);
@@ -712,6 +778,16 @@ fn is_preferred_auto_fps_entity(sim: &crate::sim::world::Simulation, ent: &Objec
     }
     let type_name = sim.interner().resolve(ent.type_ref());
     if is_harvester_type_name(type_name) {
+        return false;
+    }
+    if type_name.eq_ignore_ascii_case("SLAV")
+        && sim
+            .entities()
+            .get(ent.stable_id())
+            .is_some_and(|entity| {
+                !crate::sim::world::fps_specials_a::fps_slave_can_be_possessed(entity)
+            })
+    {
         return false;
     }
     !matches!(
@@ -1169,6 +1245,86 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return;
     };
+    // Deploy/undeploy conversion in flight: the sim retires the old entity and
+    // spawns its `DeploysInto=`/`UndeploysInto=` successor with a new stable
+    // id. Keep the view on the origin cell and re-attach as soon as that type
+    // appears instead of ejecting to the ghost camera.
+    if state
+        .match_state
+        .input
+        .camera_3d
+        .fps_deploy_successor
+        .is_some()
+    {
+        let successor = {
+            let Some(rt) = state.match_state.sim_runtime.presentation() else {
+                return;
+            };
+            let Some(frame) = state.match_state.sim_runtime.frame() else {
+                return;
+            };
+            let pending = state
+                .match_state
+                .input
+                .camera_3d
+                .fps_deploy_successor
+                .as_ref()
+                .expect("checked above")
+                .clone();
+            let source_alive = frame
+                .object(pending.source_id)
+                .is_some_and(|e| e.is_object_alive() && !e.in_limbo() && e.health.current() > 0);
+            if source_alive {
+                None
+            } else {
+                let sim = &rt.simulation;
+                let mut found = None;
+                for candidate in frame.objects() {
+                    if !candidate.is_object_alive()
+                        || candidate.in_limbo()
+                        || candidate.health.current() <= 0
+                    {
+                        continue;
+                    }
+                    if !sim
+                        .interner()
+                        .resolve(candidate.type_ref())
+                        .eq_ignore_ascii_case(&pending.target_type_upper)
+                    {
+                        continue;
+                    }
+                    let dx = i32::from(candidate.position.rx()) - i32::from(pending.rx);
+                    let dy = i32::from(candidate.position.ry()) - i32::from(pending.ry);
+                    if dx.abs() > 8 || dy.abs() > 8 {
+                        continue;
+                    }
+                    if !can_attach_to_unit(state, candidate) {
+                        continue;
+                    }
+                    found = Some(candidate.stable_id());
+                    break;
+                }
+                Some(found)
+            }
+        };
+        if let Some(found) = successor {
+            if let Some(new_id) = found {
+                let cam = &mut state.match_state.input.camera_3d;
+                cam.fps_deploy_successor = None;
+                cam.fps_unit_id = Some(new_id);
+                cam.fps_unit_owner = None;
+                cam.fps_ghost_y_offset = 0.0;
+                cam.fps_was_moving_keys = false;
+                if play_mode(state).controls_unit() {
+                    sync_sim_fps_control(state, Some(new_id));
+                }
+                sync_fps_camera_pose(state);
+            }
+            // The conversion has not produced its successor yet, or it has
+            // just been re-attached; in both cases there is no ghost ejection.
+            return;
+        }
+    }
     let Some(rt) = state.match_state.sim_runtime.presentation() else {
         return;
     };
@@ -1372,7 +1528,7 @@ fn fps_tracer_style_for_type(type_upper: &str) -> ([f32; 3], bool) {
         "SREF" | "ATESLA" => ([0.35, 0.92, 1.0], true),
         "SHK" | "TESLA" | "TTNK" => ([0.45, 0.80, 1.0], true),
         "MGTK" => ([1.0, 0.44, 0.14], true),
-        "CLEG" => ([0.25, 0.85, 1.0], true),
+        "CLEG" | "CIVAN" | "CCOMAND" => ([0.25, 0.85, 1.0], true),
         "DESO" | "VIRUS" => ([0.32, 1.0, 0.35], true),
         "YURI" | "YURIPR" | "INIT" => ([0.85, 0.35, 1.0], true),
         _ => ([1.0, 0.78, 0.28], false),
@@ -1480,6 +1636,107 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         .map_or((EntityCategory::Unit, None, 0), |e| {
             (e.category(), Some(e.pose.turret), e.current_turret_index())
         });
+    if unit_cat == EntityCategory::Structure {
+        // A deployed miner building is attached only so `G` can pack it up:
+        // no direct drive and no ordinary fire.
+        return false;
+    }
+    let aim_target_id = pick_entity_id_under_ray(state, aim_x, aim_y, Some(unit_id));
+
+    // Stream B left-click dispatch: a C4 infantryman aiming at an admissible
+    // `CanC4=` building plants the charge instead of firing. Standing off the
+    // foundation falls back to the ordinary `Command::PlantC4` walk-in.
+    let click_action = state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .map(|rt| {
+            crate::sim::world::fps_specials_b::fps_click_action(
+                &rt.simulation,
+                unit_id,
+                aim_target_id,
+                &rt.resources.rules,
+            )
+        });
+    if click_action == Some(crate::sim::world::fps_specials_b::FpsClickAction::PlantC4) {
+        let Some(target_id) = aim_target_id else {
+            return false;
+        };
+        let planted = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+            .map(|rt| {
+                rt.simulation.fps_plant_c4(
+                    unit_id,
+                    target_id,
+                    &rt.resources.rules,
+                    Some(rt.resources.rules.overlay_registry()),
+                    crate::sim::world::FrameEffects::default(),
+                )
+            });
+        if planted == Some(true) {
+            state.match_state.input.camera_3d.fps_c4_order_target = Some(target_id);
+            crate::app::input::messages::post_selection_navigation_text(state, "已安放 C4 炸弹");
+            state.platform.window.request_redraw();
+            return true;
+        }
+        if state.match_state.input.camera_3d.fps_c4_order_target != Some(target_id) {
+            state.match_state.input.camera_3d.fps_c4_order_target = Some(target_id);
+            if let Some(owner) = state.match_state.input.camera_3d.fps_unit_owner.clone() {
+                crate::app::input::commands::schedule_command(
+                    state,
+                    &owner,
+                    crate::sim::command::Command::PlantC4 {
+                        attacker_id: unit_id,
+                        target_building_id: target_id,
+                    },
+                );
+                crate::app::input::messages::post_selection_navigation_text(
+                    state,
+                    "正在接近目标安放 C4",
+                );
+            }
+        }
+        return true;
+    }
+
+    // Stream A fire gates: no invented round from an unarmed miner, no dog on
+    // a non-infantry/Unnatural target, and no shot whose Verses are zero.
+    let admission = state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .map(|rt| {
+            crate::sim::world::fps_specials_a::fps_fire_admission(
+                &rt.simulation,
+                unit_id,
+                aim_target_id,
+                &rt.resources.rules,
+            )
+        });
+    let denial = match admission {
+        Some(crate::sim::world::fps_specials_a::FpsFireAdmission::NoWeapon) => {
+            Some("该单位没有可用的武器")
+        }
+        Some(crate::sim::world::fps_specials_a::FpsFireAdmission::UnnaturalTarget) => {
+            Some("目标无法被该单位攻击")
+        }
+        Some(crate::sim::world::fps_specials_a::FpsFireAdmission::NonInfantryTarget) => {
+            Some("攻击犬只能咬步兵")
+        }
+        Some(crate::sim::world::fps_specials_a::FpsFireAdmission::NoArmorDamage) => {
+            Some("当前武器无法伤害该装甲")
+        }
+        _ => None,
+    };
+    if let Some(msg) = denial {
+        if now_secs - state.match_state.input.camera_3d.fps_last_shot_secs >= 0.6 {
+            state.match_state.input.camera_3d.fps_last_shot_secs = now_secs;
+            crate::app::input::messages::post_selection_navigation_text(state, msg);
+        }
+        return false;
+    }
 
     // Find true forward convergence along the crosshair ray.
     // In 3rd-person, advance the terrain ray origin past the player's own unit so foreground/rear
@@ -1494,7 +1751,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         0.0
     };
     let fwd_ray_orig = ray_orig + ray_dir * forward_clearance_t;
-    let aim_world_pt = if let Some(target_id) = pick_entity_id_under_ray(state, aim_x, aim_y, Some(unit_id))
+    let aim_world_pt = if let Some(target_id) = aim_target_id
         && let Some(pt) = state
             .match_state
             .sim_runtime
@@ -1748,8 +2005,9 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                 ]
             };
             for s_orig in twin_origins {
-                let r = rt.simulation.spawn_fps_bullet(
+                let r = rt.simulation.spawn_fps_bullet_with_target(
                     unit_id,
+                    aim_target_id,
                     s_orig.to_array(),
                     bullet_dir.to_array(),
                     &rt.resources.rules,
@@ -1762,8 +2020,9 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
             }
             rep
         } else {
-            rt.simulation.spawn_fps_bullet(
+            rt.simulation.spawn_fps_bullet_with_target(
                 unit_id,
+                aim_target_id,
                 spawn_origin.to_array(),
                 bullet_dir.to_array(),
                 &rt.resources.rules,
@@ -1814,62 +2073,109 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return false;
     };
-    if state.match_state.input.camera_3d.fps_unit_type_upper == "CLEG" {
-        if let Some((eye, vp_mat, vp)) = active_camera_state_and_vp(state)
-            && let Some((ray_orig, ray_dir)) = screen_ray_from_vp(
-                eye,
-                vp_mat,
-                vp,
-                vp[0] + vp[2] * 0.5,
-                vp[1] + vp[3] * 0.5,
-            )
-        {
-            let target_pt = {
-                let terrain = state
-                    .match_state
-                    .sim_runtime
-                    .presentation()
-                    .and_then(|v| v.simulation.resolved_terrain());
-                if let Some((_, _, _, hit_t)) = ray_intersect_terrain_forward(terrain, ray_orig, ray_dir)
-                {
-                    ray_orig + ray_dir * hit_t.clamp(2.0, 18.0)
-                } else {
-                    ray_orig + ray_dir * 12.0
-                }
+
+    // Classify the G action from rules: ChronoTeleport / InfantryDeploy /
+    // UnitDeployFire, plus the stream-A `SMIN` <-> refinery conversion whose
+    // successor has a new stable id.
+    let Some((action, successor, chrono_miner)) = state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .and_then(|rt| {
+            let sim = &rt.simulation;
+            let rules = &rt.resources.rules;
+            let entity = sim.entities().get(unit_id)?;
+            let raw_type = sim.interner().resolve(entity.type_ref()).to_owned();
+            let object = rules.object(&raw_type)?;
+            let action = crate::sim::world::fps_specials_b::fps_deploy_action(sim, unit_id, rules);
+            let special = crate::sim::world::fps_specials_a::fps_deploy_special(
+                object,
+                entity.category(),
+                rules,
+            );
+            let successor = match &special {
+                Some(crate::sim::world::fps_specials_a::FpsDeploySpecial::UnitDeploysInto(target))
+                | Some(
+                    crate::sim::world::fps_specials_a::FpsDeploySpecial::BuildingUndeploysInto(
+                        target,
+                    ),
+                ) => Some((
+                    target.to_ascii_uppercase(),
+                    entity.position.rx(),
+                    entity.position.ry(),
+                )),
+                _ => None,
             };
-            let res = state
-                .match_state
-                .sim_runtime
-                .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
-                .map(|rt| {
-                    rt.simulation.fps_chrono_teleport(
+            let chrono_miner = object.teleporter && object.harvester;
+            Some((action, successor, chrono_miner))
+        })
+    else {
+        return false;
+    };
+
+    if action == crate::sim::world::fps_specials_b::FpsDeployAction::ChronoTeleport {
+        if !chrono_miner {
+            // Chrono Legionnaire / Chrono Commando / Chrono Ivan and every
+            // other `Teleporter=` infantry warp to the crosshair cell.
+            return fps_chrono_deploy_to_aim(state, unit_id);
+        }
+        // Chrono Miner: only a full hold warps home. An empty one keeps
+        // ordinary driving (and can be micro-adjusted into its refinery),
+        // so G refuses instead of flinging it across the map.
+        let res = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+            .map(|rt| {
+                let rules = &rt.resources.rules;
+                match crate::sim::world::fps_specials_a::fps_chrono_return_destination(
+                    &mut rt.simulation,
+                    unit_id,
+                    rules,
+                ) {
+                    Some((rx, ry)) => rt.simulation.fps_chrono_teleport_to(
                         unit_id,
-                        target_pt.x,
-                        target_pt.z,
-                        &rt.resources.rules,
-                    )
-                });
-            if let Some(Ok(dest)) = res {
+                        f32::from(rx) + 0.5,
+                        f32::from(ry) + 0.5,
+                        rules,
+                        crate::sim::world::FrameEffects::default(),
+                    ),
+                    None => Err("矿车尚未装满，无法超时空回矿"),
+                }
+            });
+        return match res {
+            Some(Ok(dest)) => {
+                let cam = &state.match_state.input.camera_3d;
+                let from = Vec3::new(
+                    cam.target_cell[0],
+                    cam.fps_base_world_y.unwrap_or(0.0) + 0.35,
+                    cam.target_cell[1],
+                );
                 state
                     .match_state
                     .input
                     .camera_3d
                     .fps_pending_tracers
-                    .push((eye - Vec3::Y * 0.2, Vec3::from_array(dest), [0.25, 0.92, 1.0], true));
+                    .push((from, Vec3::from_array(dest), [0.25, 0.92, 1.0], true));
                 sync_fps_camera_pose(state);
                 crate::app::input::messages::post_selection_navigation_text(
                     state,
-                    "超时空兵传送成功！",
+                    "矿车已超时空返回精炼厂集结点",
                 );
                 state.platform.window.request_redraw();
-                return true;
-            } else if let Some(Err(msg)) = res {
-                crate::app::input::messages::post_selection_navigation_text(state, msg);
-                return false;
+                true
             }
-        }
-        return false;
+            Some(Err(msg)) => {
+                crate::app::input::messages::post_selection_navigation_text(state, msg);
+                false
+            }
+            None => false,
+        };
     }
+
+    // Everything else uses the shared deploy entry: infantry deployer stances
+    // (Yuri/Desolator), deploy-fire units (Chaos Drone), MCVs and the deployed
+    // miner building's pack-up branch.
     state.match_state.input.camera_3d.fps_was_moving_keys = false;
     let outcome = state
         .match_state
@@ -1882,6 +2188,18 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
     let Some(res) = outcome else {
         return false;
     };
+    if res.is_ok()
+        && let Some((target_type_upper, rx, ry)) = successor
+    {
+        // The sim retires the old entity and spawns the successor later; the
+        // camera follows that new id instead of ejecting to the ghost.
+        state.match_state.input.camera_3d.fps_deploy_successor = Some(FpsDeploySuccessor {
+            source_id: unit_id,
+            target_type_upper,
+            rx,
+            ry,
+        });
+    }
     sync_fps_camera_pose(state);
     match res {
         Ok(true) => {
@@ -1904,6 +2222,67 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             crate::app::input::messages::post_selection_navigation_text(state, msg);
             false
         }
+    }
+}
+
+/// Warp any `Teleporter=`/Teleport-locomotor FPS unit to the crosshair cell
+/// through the single chrono owner (`fps_chrono_teleport_to`).
+fn fps_chrono_deploy_to_aim(state: &mut AppState, unit_id: u64) -> bool {
+    let Some((eye, vp_mat, vp)) = active_camera_state_and_vp(state) else {
+        return false;
+    };
+    let Some((ray_orig, ray_dir)) = screen_ray_from_vp(
+        eye,
+        vp_mat,
+        vp,
+        vp[0] + vp[2] * 0.5,
+        vp[1] + vp[3] * 0.5,
+    ) else {
+        return false;
+    };
+    let target_pt = {
+        let terrain = state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .and_then(|v| v.simulation.resolved_terrain());
+        if let Some((_, _, _, hit_t)) = ray_intersect_terrain_forward(terrain, ray_orig, ray_dir) {
+            ray_orig + ray_dir * hit_t.clamp(2.0, 18.0)
+        } else {
+            ray_orig + ray_dir * 12.0
+        }
+    };
+    let res = state
+        .match_state
+        .sim_runtime
+        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+        .map(|rt| {
+            rt.simulation.fps_chrono_teleport_to(
+                unit_id,
+                target_pt.x,
+                target_pt.z,
+                &rt.resources.rules,
+                crate::sim::world::FrameEffects::default(),
+            )
+        });
+    match res {
+        Some(Ok(dest)) => {
+            state
+                .match_state
+                .input
+                .camera_3d
+                .fps_pending_tracers
+                .push((eye - Vec3::Y * 0.2, Vec3::from_array(dest), [0.25, 0.92, 1.0], true));
+            sync_fps_camera_pose(state);
+            crate::app::input::messages::post_selection_navigation_text(state, "超时空传送成功！");
+            state.platform.window.request_redraw();
+            true
+        }
+        Some(Err(msg)) => {
+            crate::app::input::messages::post_selection_navigation_text(state, msg);
+            false
+        }
+        None => false,
     }
 }
 
@@ -2282,12 +2661,12 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 state.match_state.input.camera_3d.fps_yaw
             };
             let aim_facing = world_yaw_to_ra2_facing(aim_yaw_rad);
-            let (is_aircraft, has_turret) = state
+            let (is_aircraft, has_turret, unit_category) = state
                 .match_state
                 .sim_runtime
                 .frame()
                 .and_then(|f| f.object(fps_id))
-                .map_or((false, false), |ent| {
+                .map_or((false, false, EntityCategory::Unit), |ent| {
                     let cat = ent.category();
                     let raw = state
                         .match_state
@@ -2300,15 +2679,32 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                         .presentation()
                         .and_then(|rt| rt.resources.rules.object(raw))
                         .is_some_and(|o| o.has_turret);
-                    (cat == EntityCategory::Aircraft, obj_turret)
+                    (cat == EntityCategory::Aircraft, obj_turret, cat)
                 });
             let cam = &state.match_state.input.camera_3d;
             let dir =
                 (cam.flat_forward() * move_fwd + cam.flat_right() * move_right).normalize_or_zero();
             let speed_scale = if sprint { 1.35_f32 } else { 1.0_f32 };
-            let moving = dir.length_squared() > 0.01;
-            let is_cleg = cam.fps_unit_type_upper == "CLEG";
-            let (vx, vz) = if moving && !is_cleg {
+            // A deployed miner building only turns the view; WASD and fire are
+            // locked. Chrono infantry warps on held movement, while a Chrono
+            // Miner keeps ordinary driving (and uses G to return home).
+            let can_drive =
+                crate::sim::world::fps_specials_a::fps_direct_drive_allowed(unit_category);
+            let chrono_jump = can_drive
+                && !is_harvester_type_name(&cam.fps_unit_type_upper)
+                && state
+                    .match_state
+                    .sim_runtime
+                    .presentation()
+                    .is_some_and(|rt| {
+                        crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
+                            &rt.simulation,
+                            fps_id,
+                            &rt.resources.rules,
+                        )
+                    });
+            let moving = can_drive && dir.length_squared() > 0.01;
+            let (vx, vz) = if moving && !chrono_jump {
                 (dir.x * speed_scale, dir.z * speed_scale)
             } else {
                 (0.0, 0.0)
@@ -2317,7 +2713,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 // Aircraft have no independent turret: keep body heading locked to look/flight yaw
                 // so WASD strafe/reverse never whips the nose 90/180 deg and triggers Z-axis spin.
                 aim_yaw_rad
-            } else if is_cleg {
+            } else if chrono_jump {
                 aim_yaw_rad
             } else if moving {
                 dir.z.atan2(dir.x).rem_euclid(TAU)
@@ -2327,7 +2723,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 state.match_state.input.camera_3d.fps_smooth_body_yaw
             };
             let cam = &mut state.match_state.input.camera_3d;
-            cam.fps_was_moving_keys = moving && !is_cleg;
+            cam.fps_was_moving_keys = moving && !chrono_jump;
             let turn_err = shortest_angle_diff(cam.fps_smooth_body_yaw, target_body_yaw);
             let aim_err = shortest_angle_diff(cam.fps_smooth_aim_yaw, aim_yaw_rad);
             let body_rate = if is_aircraft { 10.5 } else { 10.5 };
@@ -2361,7 +2757,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             {
                 state.platform.window.request_redraw();
             }
-            if is_cleg && moving && now_secs - state.match_state.input.camera_3d.fps_cleg_last_warp_secs >= 0.34 {
+            if chrono_jump && moving && now_secs - state.match_state.input.camera_3d.fps_cleg_last_warp_secs >= 0.34 {
                 let start_x = state.match_state.input.camera_3d.target_cell[0];
                 let start_z = state.match_state.input.camera_3d.target_cell[1];
                 let base_y = state.match_state.input.camera_3d.fps_base_world_y.unwrap_or(0.0);
@@ -2379,11 +2775,12 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                         .sim_runtime
                         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
                         .map(|rt| {
-                            rt.simulation.fps_chrono_teleport(
+                            rt.simulation.fps_chrono_teleport_to(
                                 fps_id,
                                 tx,
                                 tz,
                                 &rt.resources.rules,
+                                crate::sim::world::FrameEffects::default(),
                             )
                         });
                     if let Some(Ok(dest)) = res {

@@ -40,6 +40,8 @@ mod frame_channel;
 mod frame_effects;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod fps_occupancy_tests;
+pub mod fps_specials_a;
+pub mod fps_specials_b;
 mod idle_sleep;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod idle_sleep_tests;
@@ -1431,6 +1433,10 @@ pub struct FpsBullet {
     pub is_electric: bool,
     pub is_prism: bool,
     pub is_dog_bite: bool,
+    /// Stream-A melee shape (Brute smash / dog bite / Terror Drone). `None`
+    /// for an ordinary ranged shot, including `BRUT`-spelled Brutes the old
+    /// name table missed.
+    pub melee_kind: Option<fps_specials_a::FpsMeleeKind>,
     pub is_repair: bool,
     pub is_explosive: bool,
     pub cell_spread: f32,
@@ -5157,118 +5163,22 @@ impl Simulation {
             .add(new_rx, new_ry, id, target_layer, sub_cell, insertion);
     }
 
-    /// Chrono-Teleport an FPS-controlled Chrono Legionnaire (`CLEG`) to `(target_wx, target_wz)`.
+    /// Deprecated FPS chrono adapter kept as a thin delegate: the single
+    /// owner of the FPS chrono jump is [`Self::fps_chrono_teleport_to`].
     pub fn fps_chrono_teleport(
         &mut self,
         unit_id: u64,
         target_wx: f32,
         target_wz: f32,
-        _rules: &crate::rules::ruleset::RuleSet,
+        rules: &crate::rules::ruleset::RuleSet,
     ) -> Result<[f32; 3], &'static str> {
-        let Some((old_rx, old_ry, cat, is_cleg)) = self
-            .substrate
-            .entities
-            .get(unit_id)
-            .filter(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0)
-            .map(|e| {
-                let raw = self.interner.resolve(e.type_ref());
-                (
-                    e.position.rx(),
-                    e.position.ry(),
-                    e.category(),
-                    raw.eq_ignore_ascii_case("CLEG"),
-                )
-            })
-        else {
-            return Err("当前单位已失效");
-        };
-        if !is_cleg || cat != EntityCategory::Infantry {
-            return Err("当前单位不支持超时空传送");
-        }
-        let target_x_lep = (target_wx * 256.0).round() as i32;
-        let target_y_lep = (target_wz * 256.0).round() as i32;
-        let new_rx_i = crate::util::lepton::lepton_to_cell(target_x_lep);
-        let new_ry_i = crate::util::lepton::lepton_to_cell(target_y_lep);
-        let Some(terrain) = self.resolved_terrain.as_ref() else {
-            return Err("地形未就绪");
-        };
-        if new_rx_i < 0
-            || new_ry_i < 0
-            || new_rx_i >= i32::from(terrain.width())
-            || new_ry_i >= i32::from(terrain.height())
-        {
-            return Err("目标超出地图边界");
-        }
-        let new_rx = new_rx_i as u16;
-        let new_ry = new_ry_i as u16;
-        if !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
-            (i32::from(new_rx), i32::from(new_ry)),
-            self.playfield_bounds,
-            Some(terrain),
-        ) {
-            return Err("目标位于战区外");
-        }
-        let Some(cell) = terrain.cell(new_rx, new_ry) else {
-            return Err("无效目标格");
-        };
-        if matches!(
-            cell.land_type,
-            x if x == crate::rules::terrain_rules::LandType::Water as u8
-                || x == crate::rules::terrain_rules::LandType::Rock as u8
-                || x == crate::rules::terrain_rules::LandType::Wall as u8
-        ) {
-            return Err("目标格不可着陆");
-        }
-        let cell_level = cell.level;
-        let blocked_by_struct = self.substrate.entities.values().any(|e| {
-            if e.stable_id() == unit_id
-                || e.category() != EntityCategory::Structure
-                || !e.lifecycle.object_alive()
-                || e.lifecycle.in_limbo()
-                || e.health.current() <= 0
-            {
-                return false;
-            }
-            let raw = self.interner.resolve(e.type_ref());
-            let (fw, fh) = _rules
-                .object(raw)
-                .map_or((1, 1), |o| o.foundation.dimensions());
-            let rx0 = e.position.rx();
-            let ry0 = e.position.ry();
-            new_rx >= rx0
-                && new_rx < rx0.saturating_add(fw.max(1))
-                && new_ry >= ry0
-                && new_ry < ry0.saturating_add(fh.max(1))
-        });
-        if blocked_by_struct {
-            return Err("目标格已被建筑占据");
-        }
-        let terrain_ref = self.resolved_terrain.as_ref();
-        Self::temporal_release_if_warping(
-            &mut self.substrate,
-            &mut self.houses,
-            &mut self.power_states,
+        self.fps_chrono_teleport_to(
             unit_id,
-            _rules.ares_form(),
-        );
-        self.fps_direct_move = None;
-        if let Some(ent) = self.substrate.entities.get_mut(unit_id) {
-            ent.navigation.stop_moving();
-            ent.navigation.store_nav_com(None);
-            ent.attack_target.set(None);
-            ent.on_bridge.store(false);
-            if let Some(loco) = ent.locomotor.as_mut() {
-                loco.store_ground_layer(false);
-            }
-            ent.position.put_world_xy([target_x_lep, target_y_lep]);
-            ent.position.set_height(false, 0, terrain_ref, None);
-        }
-        self.sync_fps_entity_occupancy(unit_id, old_rx, old_ry);
-        if new_rx != old_rx || new_ry != old_ry {
-            self.reveal_fps_surroundings();
-        }
-        let ground_y = f32::from(cell_level as i8) * crate::map::terrain::ELEVATION_TO_WORLD;
-        Ok([target_wx, ground_y + 0.35, target_wz])
+            target_wx,
+            target_wz,
+            rules,
+            FrameEffects::default(),
+        )
     }
 
     pub fn toggle_fps_deploy(
@@ -5426,7 +5336,27 @@ impl Simulation {
                     Err("当前单位不支持部署")
                 }
             }
-            _ => Err("当前单位不支持部署"),
+            EntityCategory::Structure => {
+                // Deployed miner (`SMIN` -> refinery and back): the building's
+                // `Selling` mission packs it up and `finish_undeploy` spawns
+                // the `UndeploysInto=` unit with a new stable id.
+                let Some(object) = rules.object(&raw_type) else {
+                    return Err("无法读取建筑配置");
+                };
+                match fps_specials_a::fps_deploy_special(
+                    object,
+                    EntityCategory::Structure,
+                    rules,
+                ) {
+                    Some(fps_specials_a::FpsDeploySpecial::BuildingUndeploysInto(_)) => {
+                        if !self.undeploy_building(id, rules, overlay_registry, effects) {
+                            return Err("当前建筑无法收回成单位");
+                        }
+                        Ok(false)
+                    }
+                    _ => Err("当前建筑不支持部署"),
+                }
+            }
         }
     }
 
@@ -5478,6 +5408,17 @@ impl Simulation {
             ent.attack_target.set(None);
             ent.navigation.stop_moving();
             ent.navigation.store_nav_com(None);
+        }
+        // A deployed miner building stays attached only so `G` can pack it up
+        // and the player can look around; WASD drive is disabled.
+        if self
+            .substrate
+            .entities
+            .get(id)
+            .is_some_and(|e| !fps_specials_a::fps_direct_drive_allowed(e.category()))
+        {
+            self.fps_direct_move = None;
+            return;
         }
         let (
             old_rx,
@@ -6274,6 +6215,23 @@ impl Simulation {
         color: [f32; 3],
         is_beam: bool,
     ) -> Option<String> {
+        self.spawn_fps_bullet_with_target(
+            shooter_id, None, origin_xyz, dir_xyz, rules, color, is_beam,
+        )
+    }
+
+    /// As [`Self::spawn_fps_bullet`], with the aimed target id so the stream-A
+    /// admission gates and native weapon-slot selection can see it.
+    pub fn spawn_fps_bullet_with_target(
+        &mut self,
+        shooter_id: u64,
+        target_id: Option<u64>,
+        origin_xyz: [f32; 3],
+        dir_xyz: [f32; 3],
+        rules: &RuleSet,
+        color: [f32; 3],
+        is_beam: bool,
+    ) -> Option<String> {
         if self.fps_fire_cooldown_ticks > 0 {
             return None;
         }
@@ -6294,8 +6252,8 @@ impl Simulation {
         let cat = ent.category();
         let vet_u16 = ent.veterancy.rank();
         let vet_rank = ent.veterancy.rank_kind();
-        let raw_type = self.interner.resolve(ent.type_ref());
-        let obj = rules.object(raw_type);
+        let raw_type = self.interner.resolve(ent.type_ref()).to_string();
+        let obj = rules.object(&raw_type);
         let inf_deployed = cat == EntityCategory::Infantry
             && (ent.is_fully_deployed()
                 || ent
@@ -6313,7 +6271,36 @@ impl Simulation {
         let is_gattling_unit = obj.is_some_and(|o| o.is_gattling);
         let gat_stage = ent.gattling.stage().clamp(0, 2);
         let gat_aa_aim = is_gattling_unit && dir[1] > 0.25;
-        let weapon = obj
+        // A deployed miner building is an FPS view attachment only; it keeps
+        // responding to G but never fires. Stream-A types with no `Primary=`
+        // (CMIN/SMIN) and dog bites the retail gates refuse must not invent a
+        // 28-damage SA round.
+        if cat == EntityCategory::Structure {
+            return None;
+        }
+        let fps_admission = fps_specials_a::fps_fire_admission(self, shooter_id, target_id, rules);
+        if !matches!(
+            fps_admission,
+            fps_specials_a::FpsFireAdmission::Allowed
+                | fps_specials_a::FpsFireAdmission::NotSpecial
+        ) {
+            return None;
+        }
+        // Terrorist / Demolition Truck: `TechnoClass::FireAt`'s Suicide arm
+        // damages its owner for Strength and launches no bullet.
+        if fps_specials_b::fps_click_action(self, shooter_id, None, rules)
+            == fps_specials_b::FpsClickAction::Suicide
+        {
+            let rof = obj
+                .and_then(|o| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
+                .and_then(|name| rules.weapon(name))
+                .map_or(30.0, |w| w.rof.max(1) as f32);
+            self.fps_fire_cooldown_ticks =
+                ((rof / self.fps_rof_mult()).round() as u16).clamp(1, 240);
+            let _ = self.fps_suicide_shot(shooter_id, rules, None, FrameEffects::default());
+            return Some(String::new());
+        }
+        let mut weapon = obj
             .and_then(|o| {
                 if o.is_gattling {
                     let slot = (gat_stage as usize) * 2 + usize::from(gat_aa_aim);
@@ -6344,9 +6331,22 @@ impl Simulation {
             })
             .and_then(|wname| rules.weapon(wname));
 
+        // Stream A: feed the native `What_Weapon_Should_I_Use` ladder the
+        // aimed target so the Brute selects `Smash` against armor/buildings
+        // instead of its anti-infantry punch; unarmed miners were rejected
+        // above by the admission gate.
+        if fps_admission == fps_specials_a::FpsFireAdmission::Allowed
+            && let Some(choice) =
+                fps_specials_a::fps_select_weapon(self, shooter_id, target_id, rules)
+            && let Some(selected) = rules.weapon(&choice.weapon)
+        {
+            weapon = Some(selected);
+        }
+
         let is_repair = weapon.is_some_and(|w| w.damage < 0);
-        let is_dog_bite = matches!(raw_type_upper.as_str(), "DOG" | "ADOG" | "YDOG" | "YADOG");
-        let is_melee = is_dog_bite || matches!(raw_type_upper.as_str(), "BRUT" | "DRON");
+        let melee_kind = obj.and_then(|o| fps_specials_a::fps_melee_kind(o, &raw_type));
+        let is_dog_bite = melee_kind == Some(fps_specials_a::FpsMeleeKind::DogBite);
+        let is_melee = melee_kind.is_some();
         let is_prism = raw_type_upper == "SREF";
         let is_mirage = raw_type_upper == "MGTK";
         let is_sniper = matches!(raw_type_upper.as_str(), "SNIPE" | "VIRUS")
@@ -6519,14 +6519,18 @@ impl Simulation {
         });
         let effective_range_cells = (vanilla_range_cells * range_mult).clamp(2.0, 160.0);
         let (vel, gravity, ticks_left, max_range_sq, final_dmg, final_spread) = if is_melee {
-            // Brute / Dog / Terror Drone: strictly close-quarters melee swipe (scaled modestly by range multiplier)
-            let melee_reach = (if is_dog_bite { 2.95_f32 } else { 2.75_f32 }) * range_mult.clamp(0.8, 1.8);
+            // Brute / Dog / Terror Drone: strictly close-quarters melee swipe.
+            // The reach comes from the shared stream-A table so `BRUTE` and
+            // `BRUT` both stay in melee; the hit applies the retail dog bite
+            // (220 vs infantry, 0 otherwise) in `step_fps_bullets`.
+            let kind = melee_kind.expect("is_melee implies a melee kind");
+            let melee_reach = fps_specials_a::fps_melee_reach_cells(kind, range_mult);
             (
                 [dir[0] * melee_reach, dir[1] * melee_reach, dir[2] * melee_reach],
                 0.0_f32,
                 1_u16,
                 melee_reach * melee_reach,
-                if is_dog_bite { 220 } else { raw_dmg.max(65) },
+                if is_dog_bite { raw_dmg } else { raw_dmg.max(65) },
                 if is_dog_bite { 0.0 } else { cell_spread },
             )
         } else if is_kirov {
@@ -6675,6 +6679,7 @@ impl Simulation {
             is_electric,
             is_prism,
             is_dog_bite,
+            melee_kind,
             is_repair,
             is_explosive,
             cell_spread: final_spread,
@@ -7830,9 +7835,9 @@ impl Simulation {
                             .house_alliances
                             .is_allied(&self.interner, effective_shooter_owner, target_owner);
                     hit_enemy = !is_ally;
-                    let is_temporal = rules
-                        .warhead(&b.warhead_name)
-                        .is_some_and(|w| w.temporal);
+                    let wh = rules.warhead(&b.warhead_name);
+                    let is_temporal = wh.is_some_and(|w| w.temporal);
+                    let is_ivan_bomb = wh.is_some_and(|w| w.ivan_bomb);
                     if b.is_repair && is_ally {
                         let event = crate::sim::combat::EntityDamageEvent::area(
                             tid,
@@ -7867,78 +7872,104 @@ impl Simulation {
                             .get(tid)
                             .map_or(before_hp, |e| e.health.current());
                         damage_dealt = (after_hp - before_hp).max(0);
-                    } else if hit_enemy && is_temporal {
-                        let already_warping = self
-                            .substrate
-                            .entities
-                            .get(b.shooter_id)
-                            .is_some_and(|e| e.temporal.warp_target() == Some(tid));
-                        if !already_warping {
-                            self.temporal_detonation(
+                    } else if hit_enemy || is_ivan_bomb {
+                        // Stream B: MindControl / IvanBomb / Parasite / Temporal
+                        // warheads are inert on the ordinary damage arm. The
+                        // shared detonation adapter claims those impacts; the
+                        // already-warping Temporal case keeps advancing the
+                        // existing link instead of restarting the warp.
+                        let already_warping = hit_enemy
+                            && is_temporal
+                            && self
+                                .substrate
+                                .entities
+                                .get(b.shooter_id)
+                                .is_some_and(|e| e.temporal.warp_target() == Some(tid));
+                        if already_warping {
+                            if let Some(link) = self.substrate.temporal_link_mut(b.shooter_id) {
+                                link.warp_remaining =
+                                    link.warp_remaining.saturating_sub(b.damage.max(30));
+                            }
+                            damage_dealt = b.damage.max(30);
+                            killed = self
+                                .substrate
+                                .entities
+                                .get(tid)
+                                .is_none_or(|e| !e.lifecycle.object_alive());
+                        } else if !b.is_dog_bite
+                            && self.fps_apply_special_hit(
                                 b.shooter_id,
-                                crate::sim::temporal::TemporalShotTarget::Object(tid),
+                                Some(tid),
+                                &b.warhead_name,
+                                b.damage,
+                                None,
+                                hit_pos,
                                 rules,
                                 overlay_registry,
                                 effects,
+                            )
+                        {
+                            damage_dealt = b.damage.max(1);
+                            killed = self
+                                .substrate
+                                .entities
+                                .get(tid)
+                                .is_none_or(|e| !e.lifecycle.object_alive());
+                        } else if hit_enemy {
+                            // Stream A melee shapes: a dog's retail bite is
+                            // lethal only to infantry (0 otherwise), replacing
+                            // the old unconditional 4; the Brute and Terror
+                            // Drone keep their weapon damage with the FPS floor.
+                            let applied_dmg = b.melee_kind.map_or(b.damage, |kind| {
+                                fps_specials_a::fps_melee_hit_damage(kind, target_cat, b.damage)
+                            });
+                            let event = crate::sim::combat::EntityDamageEvent::area(
+                                tid,
+                                applied_dmg,
+                                0,
+                                b.shooter_id,
+                                b.shooter_house,
+                                b.warhead_id,
                             );
-                        } else if let Some(link) = self.substrate.temporal_link_mut(b.shooter_id) {
-                            link.warp_remaining =
-                                link.warp_remaining.saturating_sub(b.damage.max(30));
-                        }
-                        damage_dealt = b.damage.max(30);
-                        killed = self
-                            .substrate
-                            .entities
-                            .get(tid)
-                            .is_none_or(|e| !e.lifecycle.object_alive());
-                    } else if hit_enemy {
-                        let applied_dmg = if b.is_dog_bite {
-                            if target_cat == EntityCategory::Infantry {
-                                220
-                            } else {
-                                4
-                            }
-                        } else {
-                            b.damage
-                        };
-                        let event = crate::sim::combat::EntityDamageEvent::area(
-                            tid,
-                            applied_dmg,
-                            0,
-                            b.shooter_id,
-                            b.shooter_house,
-                            b.warhead_id,
-                        );
-                        let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
-                            .with_effects(effects);
-                        let (death, pings, _dmg) =
-                            crate::sim::combat::world_receiver::commit_receiver(
-                                self,
-                                &mut run,
-                                crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
+                            let mut run =
+                                crate::sim::combat::world_receiver::ReceiverRun::default()
+                                    .with_effects(effects);
+                            let (death, pings, _dmg) =
+                                crate::sim::combat::world_receiver::commit_receiver(
+                                    self,
+                                    &mut run,
+                                    crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(
+                                        event,
+                                    ),
+                                    rules,
+                                    overlay_registry,
+                                );
+                            let navigation = run.finish();
+                            let _ = self.absorb_noncombat_damage_effects(
                                 rules,
                                 overlay_registry,
+                                death,
+                                pings,
+                                navigation,
+                                effects,
                             );
-                        let navigation = run.finish();
-                        let _ = self.absorb_noncombat_damage_effects(
-                            rules,
-                            overlay_registry,
-                            death,
-                            pings,
-                            navigation,
-                            effects,
-                        );
-                        let (after_hp, after_alive) = self
-                            .substrate
-                            .entities
-                            .get(tid)
-                            .map_or((0, false), |e| (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0));
-                        killed = before_hp > 0 && !after_alive;
-                        damage_dealt = if killed {
-                            (before_hp - after_hp).max(before_hp).max(1)
-                        } else {
-                            (before_hp - after_hp).max(0)
-                        };
+                            let (after_hp, after_alive) = self
+                                .substrate
+                                .entities
+                                .get(tid)
+                                .map_or((0, false), |e| {
+                                    (
+                                        e.health.current(),
+                                        e.lifecycle.object_alive() && e.health.current() > 0,
+                                    )
+                                });
+                            killed = before_hp > 0 && !after_alive;
+                            damage_dealt = if killed {
+                                (before_hp - after_hp).max(before_hp).max(1)
+                            } else {
+                                (before_hp - after_hp).max(0)
+                            };
+                        }
                     }
                 }
 

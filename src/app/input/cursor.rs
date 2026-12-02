@@ -113,6 +113,9 @@ pub(crate) fn current_cursor_feedback_kind(
     state: &AppState,
     targets: &CursorTargets,
 ) -> Option<CursorFeedbackKind> {
+    if super::control_modes::targeting_battlefield(state) {
+        return Some(CursorFeedbackKind::PlaceBeacon);
+    }
     crate::app::match_runtime::sim_host::home_answer(
         &state.match_state.sim_runtime,
         &state.match_state.input.cursor_feedback_seen,
