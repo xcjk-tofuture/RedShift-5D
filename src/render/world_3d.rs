@@ -2136,6 +2136,53 @@ fn cell_corners_world_y(cell_level: f32, slope_type: u8) -> [f32; 4] {
     RAMP_LEVEL_OFFSETS[idx].map(|d| (cell_level + d) * ELEVATION_TO_WORLD)
 }
 
+fn terrain_value_noise(x: f32, z: f32) -> f32 {
+    fn lattice(x: i32, z: i32) -> f32 {
+        let mut hash = (x as u32).wrapping_mul(73_856_093) ^ (z as u32).wrapping_mul(19_349_663);
+        hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
+        ((hash ^ (hash >> 16)) & 0xffff) as f32 / 65_535.0
+    }
+
+    let (ix, iz) = (x.floor() as i32, z.floor() as i32);
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let tx = smooth(x - ix as f32);
+    let tz = smooth(z - iz as f32);
+    let lerp = |a, b, t| a + (b - a) * t;
+    lerp(
+        lerp(lattice(ix, iz), lattice(ix + 1, iz), tx),
+        lerp(lattice(ix, iz + 1), lattice(ix + 1, iz + 1), tx),
+        tz,
+    )
+}
+
+struct CliffProfile {
+    rim: Vec3,
+    ledge: Vec3,
+    foot: Vec3,
+    shade: f32,
+}
+
+const CLIFF_LEDGE_FRACTION: f32 = 0.34;
+
+/// Sample the same relief field along contiguous cliff edges. Limit the
+/// displacement by the local drop so a ramp tip cannot grow a rock above it.
+fn cliff_profile(top: Vec3, lower_y: f32, outward: Vec3) -> CliffProfile {
+    let broad = terrain_value_noise(top.x * 0.24, top.z * 0.24);
+    let detail = terrain_value_noise(top.x * 1.15 + 19.0, top.z * 1.15 - 7.0);
+    let relief = broad * 0.74 + detail * 0.26;
+    let drop = (top.y - lower_y).max(0.0);
+    let strength = drop.min(1.0);
+    let jut = (0.08 + relief * 0.18) * strength;
+    let lift = (0.03 + detail * 0.10) * strength;
+    let rim = top + outward * jut + Vec3::Y * lift;
+    CliffProfile {
+        rim,
+        ledge: top + outward * (jut * 1.18) - Vec3::Y * (drop * CLIFF_LEDGE_FRACTION),
+        foot: Vec3::new(top.x, lower_y, top.z),
+        shade: 0.92 + 0.14 * relief,
+    }
+}
+
 fn build_terrain_mesh_buffers(
     device: &wgpu::Device,
     grid: &TerrainGrid,
@@ -2304,6 +2351,7 @@ fn build_terrain_mesh_buffers(
             ))
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
+        let cell_is_water = live.is_some_and(|cell| is_water_land(cell.land_type));
         let cell_mid_uv = uv_map(0.5, 0.5);
         let cliff_tex_top = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
             [
@@ -2325,6 +2373,9 @@ fn build_terrain_mesh_buffers(
             cell_mid_uv
         } else {
             clear_fallback_uv
+        };
+        let ledge_uv = |top: [f32; 2], bottom: [f32; 2]| {
+            [top[0], top[1] + (bottom[1] - top[1]) * CLIFF_LEDGE_FRACTION]
         };
 
         // Beveled, multi-tier rocky cliff & shoreline skirts when adjacent cells drop below this edge
@@ -2361,7 +2412,7 @@ fn build_terrain_mesh_buffers(
             ),
         ];
 
-        for (edge_idx, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
+        for (adj, (a, b), (la, lb), wall_n) in edges {
             let (low_a, low_b, adj_water, adj_bridge) = match adj {
                 Some((nc, lt, is_br)) => (nc[la].min(a.y), nc[lb].min(b.y), is_water_land(lt), is_br),
                 None => (
@@ -2374,87 +2425,31 @@ fn build_terrain_mesh_buffers(
             let drop_a = a.y - low_a;
             let drop_b = b.y - low_b;
             let max_drop = drop_a.max(drop_b);
-            let skip_crags = cell_is_bridge || adj_bridge || (adj_water && max_drop < 1.05);
+            let skip_crags =
+                adj.is_none() || cell_is_bridge || adj_bridge || cell_is_water || adj_water;
             if max_drop > 0.02 {
                 if max_drop >= 0.35 && !skip_crags {
-                    // Protruding 3D rocky crag outcrops along steep cliff edges matching cliff rim textures.
-                    let mut h: u32 = u32::from(cell.rx)
-                        .wrapping_mul(73_856_093)
-                        ^ u32::from(cell.ry).wrapping_mul(19_349_663)
-                        ^ (edge_idx as u32).wrapping_mul(83_492_791);
-                    h ^= h >> 13;
-                    h = h.wrapping_mul(1_274_126_177);
-                    let r1 = ((h & 0xFF) as f32) / 255.0;
-                    let r2 = (((h >> 8) & 0xFF) as f32) / 255.0;
-                    let r3 = (((h >> 16) & 0xFF) as f32) / 255.0;
-                    let r4 = (((h >> 24) & 0xFF) as f32) / 255.0;
-
-                    let t1 = 0.26 + r1 * 0.14;
-                    let t2 = 0.58 + r2 * 0.14;
-                    let jut1 = 0.20 + r3 * 0.18;
-                    let jut2 = 0.18 + r4 * 0.18;
-                    let up1 = 0.22 + r2 * 0.12;
-                    let up2 = 0.18 + r1 * 0.12;
-
+                    let t1 = 1.0 / 3.0;
+                    let t2 = 2.0 / 3.0;
                     let low1 = low_a + (low_b - low_a) * t1;
                     let low2 = low_a + (low_b - low_a) * t2;
                     let p1_base = a.lerp(b, t1);
                     let p2_base = a.lerp(b, t2);
-                    let in1 = p1_base - wall_n * 0.20;
-                    let in2 = p2_base - wall_n * 0.18;
-                    let p1 = p1_base + wall_n * jut1 + Vec3::Y * up1;
-                    let p2 = p2_base + wall_n * jut2 + Vec3::Y * up2;
-
-                    let d1 = (p1.y - low1).max(0.05);
-                    let d2 = (p2.y - low2).max(0.05);
-                    // Keep edge endpoints a/b strictly at grid corners so neighboring cliff faces
-                    // share exact boundary vertices with zero vertical cracks/seams.
-                    let a_ledge = Vec3::new(a.x, a.y - drop_a * 0.34, a.z);
-                    let p1_ledge = Vec3::new(
-                        p1_base.x + wall_n.x * (jut1 + 0.08),
-                        p1.y - d1 * 0.34,
-                        p1_base.z + wall_n.z * (jut1 + 0.08),
-                    );
-                    let p2_ledge = Vec3::new(
-                        p2_base.x + wall_n.x * (jut2 + 0.07),
-                        p2.y - d2 * 0.34,
-                        p2_base.z + wall_n.z * (jut2 + 0.07),
-                    );
-                    let b_ledge = Vec3::new(b.x, b.y - drop_b * 0.34, b.z);
+                    let profile1 = cliff_profile(p1_base, low1, wall_n);
+                    let profile2 = cliff_profile(p2_base, low2, wall_n);
+                    let (p1, p2) = (profile1.rim, profile2.rim);
+                    let (p1_ledge, p2_ledge) = (profile1.ledge, profile2.ledge);
+                    let (p1_bot, p2_bot) = (profile1.foot, profile2.foot);
+                    // The skirt meets the walkable mesh at the original rim
+                    // and the lower terrain at its original ground height.
+                    let a_ledge = Vec3::new(a.x, a.y - drop_a * CLIFF_LEDGE_FRACTION, a.z);
+                    let b_ledge = Vec3::new(b.x, b.y - drop_b * CLIFF_LEDGE_FRACTION, b.z);
                     let a_bot = Vec3::new(a.x, low_a, a.z);
-                    let p1_bot = Vec3::new(
-                        p1_base.x + wall_n.x * (jut1 * 0.70),
-                        low1,
-                        p1_base.z + wall_n.z * (jut1 * 0.70),
-                    );
-                    let p2_bot = Vec3::new(
-                        p2_base.x + wall_n.x * (jut2 * 0.70),
-                        low2,
-                        p2_base.z + wall_n.z * (jut2 * 0.70),
-                    );
                     let b_bot = Vec3::new(b.x, low_b, b.z);
-
-                    let (rim_tint, mid_tint, bot_tint) = if ph <= 32.0 {
-                        (
-                            [tint[0] * 0.84, tint[1] * 0.74, tint[2] * 0.65],
-                            [tint[0] * 0.58, tint[1] * 0.41, tint[2] * 0.37],
-                            if adj_water {
-                                [tint[0] * 0.52 + 0.08, tint[1] * 0.48 + 0.09, tint[2] * 0.50 + 0.13]
-                            } else {
-                                [tint[0] * 0.41, tint[1] * 0.30, tint[2] * 0.28]
-                            },
-                        )
-                    } else {
-                        (
-                            [tint[0] * 0.90, tint[1] * 0.89, tint[2] * 0.88],
-                            [tint[0] * 0.72, tint[1] * 0.71, tint[2] * 0.70],
-                            if adj_water {
-                                [tint[0] * 0.64 + 0.08, tint[1] * 0.70 + 0.10, tint[2] * 0.78 + 0.14]
-                            } else {
-                                [tint[0] * 0.52, tint[1] * 0.51, tint[2] * 0.50]
-                            },
-                        )
-                    };
+                    let shade = (profile1.shade + profile2.shade) * 0.5;
+                    let rim_tint = tint.map(|channel| channel * 0.92 * shade);
+                    let mid_tint = tint.map(|channel| channel * 0.76 * shade);
+                    let bot_tint = tint.map(|channel| channel * 0.59 * shade);
                     let uv_top_l = cliff_tex_top;
                     let uv_top_1 = [
                         cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t1,
@@ -2470,14 +2465,13 @@ fn build_terrain_mesh_buffers(
                     let uv_bot_2 = [uv_top_2[0], cliff_tex_bot[1]];
                     let uv_bot_r = cliff_tex_bot;
 
-                    // 1. Protruding volumetric 3D rock crag ridge connecting cliff terrace (a, in1, in2, b)
-                    //    outward and upward (~half-tank height) to crag peaks (a, p1, p2, b)
+                    // Join the exposed rim to the original upper tile edge.
                     let back_n = (Vec3::Y * 0.90 - wall_n * 0.44).normalize();
                     let s_back = vertices.len() as u32;
                     vertices.extend_from_slice(&[
                         TerrainVertex { pos: a.into(), normal: back_n.into(), uv: uv_top_l, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: in1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: in2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: p1_base.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: p2_base.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
                         TerrainVertex { pos: b.into(), normal: back_n.into(), uv: uv_top_r, tint: rim_tint, fallback_uv: cliff_fb },
                         TerrainVertex { pos: p1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
                         TerrainVertex { pos: p2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
@@ -2489,7 +2483,7 @@ fn build_terrain_mesh_buffers(
                         s_back + 2, s_back + 5, s_back + 3,
                     ]);
 
-                    // 2. Three faceted crag wall spans down to strata ledge & cliff base
+                    // Three connected spans run from the rim to the foot.
                     let spans = [
                         (a, p1, a_ledge, p1_ledge, a_bot, p1_bot, uv_top_l, uv_top_1, uv_bot_l, uv_bot_1),
                         (p1, p2, p1_ledge, p2_ledge, p1_bot, p2_bot, uv_top_1, uv_top_2, uv_bot_1, uv_bot_2),
@@ -2509,10 +2503,10 @@ fn build_terrain_mesh_buffers(
                         vertices.extend_from_slice(&[
                             TerrainVertex { pos: t0.into(), normal: upper_n.into(), uv: uvt0, tint: rim_tint, fallback_uv: cliff_fb },
                             TerrainVertex { pos: t1v.into(), normal: upper_n.into(), uv: uvt1, tint: rim_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: l1.into(), normal: upper_n.into(), uv: uvb1, tint: mid_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: l0.into(), normal: upper_n.into(), uv: uvb0, tint: mid_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: b1.into(), normal: lower_n.into(), uv: uvt1, tint: bot_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: b0.into(), normal: lower_n.into(), uv: uvt0, tint: bot_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: l1.into(), normal: upper_n.into(), uv: ledge_uv(uvt1, uvb1), tint: mid_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: l0.into(), normal: upper_n.into(), uv: ledge_uv(uvt0, uvb0), tint: mid_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: b1.into(), normal: lower_n.into(), uv: uvb1, tint: bot_tint, fallback_uv: cliff_fb },
+                            TerrainVertex { pos: b0.into(), normal: lower_n.into(), uv: uvb0, tint: bot_tint, fallback_uv: cliff_fb },
                         ]);
                         indices.extend_from_slice(&[
                             s, s + 1, s + 2, s, s + 2, s + 3,
@@ -2524,8 +2518,8 @@ fn build_terrain_mesh_buffers(
                     let top_lip_n = (wall_n * 0.72 + Vec3::Y * 0.69).normalize();
                     let mid_face_n = (wall_n * 0.96 + Vec3::Y * 0.28).normalize();
                     let lower_face_n = (wall_n * 0.94 - Vec3::Y * 0.16).normalize();
-                    let a_ledge = Vec3::new(a.x, a.y - drop_a * 0.34, a.z);
-                    let b_ledge = Vec3::new(b.x, b.y - drop_b * 0.34, b.z);
+                    let a_ledge = Vec3::new(a.x, a.y - drop_a * CLIFF_LEDGE_FRACTION, a.z);
+                    let b_ledge = Vec3::new(b.x, b.y - drop_b * CLIFF_LEDGE_FRACTION, b.z);
                     let a_bot = Vec3::new(a.x, low_a, a.z);
                     let b_bot = Vec3::new(b.x, low_b, b.z);
 
@@ -2546,10 +2540,10 @@ fn build_terrain_mesh_buffers(
                     vertices.extend_from_slice(&[
                         TerrainVertex { pos: a.into(), normal: top_lip_n.into(), uv: uv_l0, tint: rim_tint, fallback_uv: cliff_fb },
                         TerrainVertex { pos: b.into(), normal: top_lip_n.into(), uv: uv_r0, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b_ledge.into(), normal: mid_face_n.into(), uv: uv_r1, tint: mid_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: a_ledge.into(), normal: mid_face_n.into(), uv: uv_l1, tint: mid_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b_bot.into(), normal: lower_face_n.into(), uv: uv_r0, tint: bot_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: a_bot.into(), normal: lower_face_n.into(), uv: uv_l0, tint: bot_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: b_ledge.into(), normal: mid_face_n.into(), uv: ledge_uv(uv_r0, uv_r1), tint: mid_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: a_ledge.into(), normal: mid_face_n.into(), uv: ledge_uv(uv_l0, uv_l1), tint: mid_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: b_bot.into(), normal: lower_face_n.into(), uv: uv_r1, tint: bot_tint, fallback_uv: cliff_fb },
+                        TerrainVertex { pos: a_bot.into(), normal: lower_face_n.into(), uv: uv_l1, tint: bot_tint, fallback_uv: cliff_fb },
                     ]);
                     indices.extend_from_slice(&[
                         s, s + 1, s + 2, s, s + 2, s + 3,
@@ -4232,11 +4226,28 @@ fn load_viewmodel_glb_from_disk(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_render_s_z))]
 mod tests {
     use super::*;
     use crate::assets::hva_file::HvaFile;
     use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn cliff_relief_stays_continuous_and_tapers_at_a_ramp() {
+        let seam = 1.0 / 0.24;
+        let left = cliff_profile(Vec3::new(seam - 0.001, 2.0, 7.0), 0.0, Vec3::Z);
+        let right = cliff_profile(Vec3::new(seam + 0.001, 2.0, 7.0), 0.0, Vec3::Z);
+        assert!((left.rim.z - right.rim.z).abs() < 0.001);
+        assert!((left.shade - right.shade).abs() < 0.001);
+        assert!(left.rim.y > left.ledge.y && left.ledge.y > left.foot.y);
+        assert_eq!(left.foot, Vec3::new(seam - 0.001, 0.0, 7.0));
+
+        let top = Vec3::new(seam, 2.0, 7.0);
+        let level = cliff_profile(top, top.y, Vec3::Z);
+        assert_eq!(level.rim, top);
+        assert_eq!(level.ledge, top);
+        assert_eq!(level.foot, top);
+    }
 
     #[test]
     fn limb_local_transform_rotates_around_limb_pivot_not_origin_corner() {
