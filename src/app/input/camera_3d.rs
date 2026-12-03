@@ -188,6 +188,9 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_smooth_turn_bank: f32,
     pub(crate) fps_smooth_pitch_lean: f32,
     pub(crate) fps_cleg_last_warp_secs: f64,
+    /// Recovery time for the next chrono-walk step, scaled by the distance of
+    /// the last successful hop (`fps_chrono_walk_cooldown_secs`).
+    pub(crate) fps_cleg_cooldown_secs: f64,
     /// Deploy/undeploy conversion in flight (`SMIN` <-> `YAREFN`): the sim
     /// retires the old entity and spawns the successor with a new stable id,
     /// so the camera re-attaches when that id shows up near the origin cell.
@@ -270,6 +273,7 @@ impl Default for Camera3DState {
             fps_smooth_turn_bank: 0.0,
             fps_smooth_pitch_lean: 0.0,
             fps_cleg_last_warp_secs: -10.0,
+            fps_cleg_cooldown_secs: 0.25,
             fps_deploy_successor: None,
             fps_c4_order_target: None,
             fps_shot_count: 0,
@@ -1558,6 +1562,16 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return false;
     };
+    let ctrl_held = state
+        .match_state
+        .input
+        .keys_held
+        .contains(&KeyCode::ControlLeft)
+        || state
+            .match_state
+            .input
+            .keys_held
+            .contains(&KeyCode::ControlRight);
     let now_secs = state
         .match_state
         .input
@@ -1612,9 +1626,6 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                 None,
             )
         });
-    if unit_type_upper == "TELE" {
-        return true;
-    }
     let (mut tracer_col, is_beam) = gunner_style.unwrap_or_else(|| fps_tracer_style_for_type(&unit_type_upper));
     if let Some(st) = gat_stage_opt {
         tracer_col = match st {
@@ -1657,6 +1668,75 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         return false;
     }
     let aim_target_id = pick_entity_id_under_ray(state, aim_x, aim_y, Some(unit_id));
+
+    // Magnetron (`TELE`): a single click lifts an aimed vehicle or beams an
+    // aimed building directly. Continuous hold-to-lift/drop is driven by
+    // `step_held_keys`; Ctrl force-fire lets it target the player's own side.
+    if unit_type_upper == "TELE" {
+        let aim_world = if let Some(target_id) = aim_target_id {
+            state
+                .match_state
+                .sim_runtime
+                .frame()
+                .and_then(|f| f.object(target_id))
+                .map(|ent| {
+                    let (b, e) = entity_3d_bounds_for_pos(
+                        state,
+                        ent.category(),
+                        &ent.position,
+                        ent.type_ref(),
+                    );
+                    Vec3::new(b.x, b.y + e.y * 0.55, b.z)
+                })
+                .unwrap_or_else(|| ray_orig + ray_dir * 8.0)
+        } else if let Some((_, _, _, hit_t)) = ray_intersect_terrain_forward(
+            state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|v| v.simulation.resolved_terrain()),
+            ray_orig,
+            ray_dir,
+        ) {
+            ray_orig + ray_dir * hit_t.clamp(2.0, 16.0)
+        } else {
+            ray_orig + ray_dir * 12.0
+        };
+        if let Some(target_id) = aim_target_id {
+            let outcome = state
+                .match_state
+                .sim_runtime
+                .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+                .and_then(|rt| {
+                    rt.simulation.set_fps_force_fire_held(ctrl_held);
+                    crate::sim::world::fps_units_sov_yuri::fps_magnetron_dual_attack(
+                        &mut rt.simulation,
+                        unit_id,
+                        target_id,
+                        aim_world.to_array(),
+                        ctrl_held,
+                        &rt.resources.rules,
+                        Some(rt.resources.rules.overlay_registry()),
+                        crate::sim::world::FrameEffects::default(),
+                    )
+                });
+            if let Some(outcome) = outcome {
+                if let Some(message) = outcome.message {
+                    crate::app::input::messages::post_selection_navigation_text(state, message);
+                }
+                if let Some((from, to, color, hostile)) = outcome.tracer {
+                    state
+                        .match_state
+                        .input
+                        .camera_3d
+                        .fps_pending_tracers
+                        .push((Vec3::from_array(from), Vec3::from_array(to), color, hostile));
+                }
+                state.platform.window.request_redraw();
+            }
+        }
+        return true;
+    }
 
     // Stream B left-click dispatch: a C4 infantryman aiming at an admissible
     // `CanC4=` building plants the charge instead of firing. Standing off the
@@ -1954,7 +2034,12 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                 .is_some_and(|c| c.land_type == crate::rules::terrain_rules::LandType::Water as u8)
         })
     };
-    let bsub_torpedo = unit_type_upper == "BSUB" && aim_is_water;
+    let boomer_cruise = state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .is_some_and(|rt| rt.simulation.fps_boomer_is_cruise_mode(unit_id));
+    let bsub_torpedo = unit_type_upper == "BSUB" && !boomer_cruise && aim_is_water;
     let is_ballistic_missile =
         !bsub_torpedo && matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "BSUB" | "V3");
     let right_vec = ray_dir.cross(Vec3::Y).normalize_or(Vec3::X);
@@ -2008,6 +2093,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
     {
         if is_ballistic_missile && matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "BSUB") {
+            rt.simulation.set_fps_force_fire_held(ctrl_held);
             let mut rep = None;
             let twin_origins = if !third_person
                 && let Some(alt) = state.match_state.input.camera_3d.fps_vm_muzzle_alt_world
@@ -2035,6 +2121,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
             }
             rep
         } else {
+            rt.simulation.set_fps_force_fire_held(ctrl_held);
             rt.simulation.spawn_fps_bullet_with_target(
                 unit_id,
                 aim_target_id,
@@ -2088,11 +2175,21 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return false;
     };
+    let ctrl_held = state
+        .match_state
+        .input
+        .keys_held
+        .contains(&KeyCode::ControlLeft)
+        || state
+            .match_state
+            .input
+            .keys_held
+            .contains(&KeyCode::ControlRight);
 
     // Classify the G action from rules: ChronoTeleport / InfantryDeploy /
     // UnitDeployFire, plus the stream-A `SMIN` <-> refinery conversion whose
     // successor has a new stable id.
-    let Some((action, successor, chrono_miner)) = state
+    let Some((action, successor, chrono_miner, raw_upper)) = state
         .match_state
         .sim_runtime
         .presentation()
@@ -2122,70 +2219,88 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
                 _ => None,
             };
             let chrono_miner = object.teleporter && object.harvester;
-            Some((action, successor, chrono_miner))
+            let chrono_jump = crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
+                sim, unit_id, rules,
+            );
+            Some((
+                action,
+                successor,
+                chrono_miner,
+                chrono_jump,
+                raw_type.to_ascii_uppercase(),
+            ))
         })
     else {
         return false;
     };
 
-    if action == crate::sim::world::fps_specials_b::FpsDeployAction::ChronoTeleport {
+    if action == crate::sim::world::fps_specials_b::FpsDeployAction::ChronoTeleport
+        || (!chrono_miner && chrono_jump)
+    {
         if !chrono_miner {
-            // Chrono Legionnaire / Chrono Commando / Chrono Ivan and every
-            // other `Teleporter=` infantry warp to the crosshair cell.
-            return fps_chrono_deploy_to_aim(state, unit_id);
+            // Chrono Legionnaire / Commando / Ivan move with WASD/arrow
+            // chrono-walks; G must not fling them to the crosshair.
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                "超时空军团兵请直接使用 WASD/方向键 传送移动",
+            );
+            state.platform.window.request_redraw();
+            return true;
         }
-        // Chrono Miner: only a full hold warps home. An empty one keeps
-        // ordinary driving (and can be micro-adjusted into its refinery),
-        // so G refuses instead of flinging it across the map.
-        let res = state
+        // Chrono Miner: G performs the same unconditional return-home as R
+        // (partial or empty holds included) through the shared special owner.
+        return handle_fps_special_r(state);
+    }
+
+    // Chaos Drone G releases its nerve gas; Yuri/Yuri Prime emit the psi
+    // shockwave. Both route through the Soviet/Yuri adapter owners.
+    if raw_upper == "CAOS" {
+        let affected = state
             .match_state
             .sim_runtime
             .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
             .map(|rt| {
-                let rules = &rt.resources.rules;
-                match crate::sim::world::fps_specials_a::fps_chrono_return_destination(
+                crate::sim::world::fps_units_sov_yuri::fps_chaos_drone_gas(
                     &mut rt.simulation,
                     unit_id,
-                    rules,
-                ) {
-                    Some((rx, ry)) => rt.simulation.fps_chrono_teleport_to(
-                        unit_id,
-                        f32::from(rx) + 0.5,
-                        f32::from(ry) + 0.5,
-                        rules,
-                        crate::sim::world::FrameEffects::default(),
-                    ),
-                    None => Err("矿车尚未装满，无法超时空回矿"),
-                }
-            });
-        return match res {
-            Some(Ok(dest)) => {
-                let cam = &state.match_state.input.camera_3d;
-                let from = Vec3::new(
-                    cam.target_cell[0],
-                    cam.fps_base_world_y.unwrap_or(0.0) + 0.35,
-                    cam.target_cell[1],
-                );
-                state
-                    .match_state
-                    .input
-                    .camera_3d
-                    .fps_pending_tracers
-                    .push((from, Vec3::from_array(dest), [0.25, 0.92, 1.0], true));
-                sync_fps_camera_pose(state);
-                crate::app::input::messages::post_selection_navigation_text(
-                    state,
-                    "矿车已超时空返回精炼厂集结点",
-                );
-                state.platform.window.request_redraw();
-                true
-            }
-            Some(Err(msg)) => {
-                crate::app::input::messages::post_selection_navigation_text(state, msg);
-                false
-            }
-            None => false,
-        };
+                    ctrl_held,
+                    &rt.resources.rules,
+                )
+            })
+            .unwrap_or(0);
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            if affected > 0 {
+                format!("混沌无人机释放神经毒气（{affected} 个目标）")
+            } else {
+                "神经毒气未命中新目标".to_string()
+            },
+        );
+        state.platform.window.request_redraw();
+        return true;
+    }
+    if raw_upper == "YURI" || raw_upper == "YURIPR" {
+        let struck = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+            .map(|rt| {
+                crate::sim::world::fps_units_sov_yuri::fps_yuri_psi_shockwave(
+                    &mut rt.simulation,
+                    unit_id,
+                    ctrl_held,
+                    &rt.resources.rules,
+                    Some(rt.resources.rules.overlay_registry()),
+                    crate::sim::world::FrameEffects::default(),
+                )
+            })
+            .unwrap_or(0);
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            format!("心灵震荡波命中 {struck} 个目标"),
+        );
+        state.platform.window.request_redraw();
+        return true;
     }
 
     // Everything else uses the shared deploy entry: infantry deployer stances
@@ -2238,6 +2353,136 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             false
         }
     }
+}
+
+/// Apply one unified sim interaction result to the FPS camera: message,
+/// tracer, and a same-owner re-attach when the adapter replaced the unit.
+fn apply_fps_interact_result(
+    state: &mut AppState,
+    result: crate::sim::world::FpsInteractResult,
+) -> bool {
+    if !result.consumed {
+        return false;
+    }
+    if let Some(message) = result.message {
+        crate::app::input::messages::post_selection_navigation_text(state, message);
+    }
+    if let Some((from, to, color, hostile)) = result.tracer {
+        state
+            .match_state
+            .input
+            .camera_3d
+            .fps_pending_tracers
+            .push((Vec3::from_array(from), Vec3::from_array(to), color, hostile));
+    }
+    if let Some(new_id) = result.new_attached_id {
+        let cam = &state.match_state.input.camera_3d;
+        if cam.fps_unit_id != Some(new_id) {
+            let current_owner = cam.fps_unit_owner.clone();
+            let same_owner = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| {
+                    let entity = rt.simulation.entities().get(new_id)?;
+                    Some(
+                        rt.simulation
+                            .interner()
+                            .resolve(entity.owner())
+                            .to_owned()
+                            == current_owner.as_deref().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or(false);
+            // Only follow a replacement the player already owns (deploy
+            // successor, boarded transport); never hijack an enemy target.
+            if same_owner {
+                let _ = possess_fps_unit(state, new_id, false, false);
+            }
+        }
+    }
+    sync_fps_camera_pose(state);
+    state.platform.window.request_redraw();
+    true
+}
+
+/// `F` interaction for the piloted unit (engineer/spy/C4/garrison/transport/
+/// miner, then Soviet/Yuri specials). Non-consuming air units fall back to the
+/// takeoff/landing toggle.
+pub(crate) fn handle_fps_interact(state: &mut AppState) -> bool {
+    if !controls_attached_unit(state) {
+        return false;
+    }
+    let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
+        return false;
+    };
+    let ctrl_held = state
+        .match_state
+        .input
+        .keys_held
+        .contains(&KeyCode::ControlLeft)
+        || state
+            .match_state
+            .input
+            .keys_held
+            .contains(&KeyCode::ControlRight);
+    let (target_id, aim_cell) = pick_fps_crosshair_target(state);
+    let result = state
+        .match_state
+        .sim_runtime
+        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+        .map(|rt| {
+            rt.simulation.fps_handle_interact_f(
+                unit_id,
+                target_id,
+                aim_cell,
+                ctrl_held,
+                &rt.resources.rules,
+                Some(rt.resources.rules.overlay_registry()),
+                crate::sim::world::FrameEffects::default(),
+            )
+        });
+    if let Some(result) = result
+        && result.consumed
+    {
+        return apply_fps_interact_result(state, result);
+    }
+    if state.match_state.input.camera_3d.fps_unit_air_capable {
+        toggle_fps_air_takeoff_land(state);
+        return true;
+    }
+    false
+}
+
+/// `R` special for the piloted unit (weapon toggles, RTB/rearm, unload-all,
+/// chrono-miner return, Soviet/Yuri switches).
+pub(crate) fn handle_fps_special_r(state: &mut AppState) -> bool {
+    if !controls_attached_unit(state) {
+        return false;
+    }
+    let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
+        return false;
+    };
+    let (target_id, _aim_cell) = pick_fps_crosshair_target(state);
+    let result = state
+        .match_state
+        .sim_runtime
+        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+        .map(|rt| {
+            rt.simulation.fps_handle_special_r(
+                unit_id,
+                target_id,
+                &rt.resources.rules,
+                Some(rt.resources.rules.overlay_registry()),
+                crate::sim::world::FrameEffects::default(),
+            )
+        });
+    if let Some(result) = result
+        && result.consumed
+    {
+        return apply_fps_interact_result(state, result);
+    }
+    false
 }
 
 /// Warp any `Teleporter=`/Teleport-locomotor FPS unit to the crosshair cell
@@ -2718,7 +2963,20 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                             &rt.resources.rules,
                         )
                     });
-            let moving = can_drive && dir.length_squared() > 0.01;
+            let robot_blocked = state.match_state.input.camera_3d.fps_unit_type_upper == "ROBO"
+                && state
+                    .match_state
+                    .sim_runtime
+                    .presentation()
+                    .is_some_and(|rt| {
+                        crate::sim::world::fps_units_allied::fps_robot_tank_operational(
+                            &rt.simulation,
+                            fps_id,
+                            &rt.resources.rules,
+                        )
+                        .is_err()
+                    });
+            let moving = can_drive && dir.length_squared() > 0.01 && !robot_blocked;
             let (vx, vz) = if moving && !chrono_jump {
                 (dir.x * speed_scale, dir.z * speed_scale)
             } else {
@@ -2772,7 +3030,11 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             {
                 state.platform.window.request_redraw();
             }
-            if chrono_jump && moving && now_secs - state.match_state.input.camera_3d.fps_cleg_last_warp_secs >= 0.34 {
+            if chrono_jump
+                && moving
+                && now_secs - state.match_state.input.camera_3d.fps_cleg_last_warp_secs
+                    >= state.match_state.input.camera_3d.fps_cleg_cooldown_secs
+            {
                 let start_x = state.match_state.input.camera_3d.target_cell[0];
                 let start_z = state.match_state.input.camera_3d.target_cell[1];
                 let base_y = state.match_state.input.camera_3d.fps_base_world_y.unwrap_or(0.0);
@@ -2804,8 +3066,15 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                     }
                 }
                 if let Some(dest) = warped_dest {
+                    let dist_cells = ((dest[0] - start_x).powi(2)
+                        + (dest[2] - start_z).powi(2))
+                    .sqrt();
                     let cam = &mut state.match_state.input.camera_3d;
                     cam.fps_cleg_last_warp_secs = now_secs;
+                    cam.fps_cleg_cooldown_secs =
+                        crate::sim::world::fps_specials_b::fps_chrono_walk_cooldown_secs(
+                            dist_cells,
+                        );
                     cam.fps_pending_tracers.push((
                         Vec3::new(start_x, base_y + 0.48, start_z),
                         Vec3::from_array(dest),
@@ -2820,6 +3089,16 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             // Continuous weapon fire & Magnetron (`TELE`) hold-to-levitate / release-to-drop beam
             let fire_held = state.match_state.input.camera_3d.fps_firing_held
                 || state.match_state.input.keys_held.contains(&KeyCode::Space);
+            let ctrl_held = state
+                .match_state
+                .input
+                .keys_held
+                .contains(&KeyCode::ControlLeft)
+                || state
+                    .match_state
+                    .input
+                    .keys_held
+                    .contains(&KeyCode::ControlRight);
             sync_sim_fps_firing_held(state, fire_held);
             let is_magnetron = state.match_state.input.camera_3d.fps_unit_type_upper == "TELE";
             if is_magnetron {
@@ -2853,6 +3132,9 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                                 .sim_runtime
                                 .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
                             {
+                                // Ctrl must be latched before the sim step
+                                // reads it for the allied-target guard.
+                                rt.simulation.set_fps_force_fire_held(ctrl_held);
                                 rt.simulation.set_fps_magnet_beam(Some((
                                     fps_id,
                                     target_id,

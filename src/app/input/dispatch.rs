@@ -2149,7 +2149,11 @@ fn handle_hotkey_pressed_inner(
                 return;
             }
             KeyCode::KeyF => {
-                crate::app::input::camera_3d::toggle_fps_air_takeoff_land(state);
+                crate::app::input::camera_3d::handle_fps_interact(state);
+                return;
+            }
+            KeyCode::KeyR => {
+                crate::app::input::camera_3d::handle_fps_special_r(state);
                 return;
             }
             KeyCode::KeyM => {
