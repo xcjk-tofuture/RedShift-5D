@@ -60,7 +60,7 @@ pub const BRIDGE_SHADOW_EW_DY: i32 = 7;
 /// CellClass::DrawOverlay_Body @ 0047F6A0 uses the raw +11E byte.
 /// Only states 0 and 9 add g_LatinSquare; native caller controls exercise
 /// every table entry in tools/spatial_oracle/bridge_body_render.json.
-fn compute_bridge_body_shp_frame(state: u8, rx: u16, ry: u16) -> u8 {
+pub(crate) fn compute_bridge_body_shp_frame(state: u8, rx: u16, ry: u16) -> u8 {
     if state == 0 || state == 9 {
         state + BRIDGE_BODY_LATIN_SQUARE[usize::from((ry & 3) * 4 + (rx & 3))]
     } else {
@@ -71,7 +71,7 @@ fn compute_bridge_body_shp_frame(state: u8, rx: u16, ry: u16) -> u8 {
 /// State-dependent Y term in CellClass::Get_Draw_Offset480110.
 /// Projection owns signed level/camera; the atlas owns OverlayType Y bias.
 /// The unraised EF identity has its own -15 term, independently of IsRubble.
-pub(super) fn cell_overlay_y_offset(overlay: u8, flags: u32, state: u8) -> f32 {
+pub(crate) fn cell_overlay_y_offset(overlay: u8, flags: u32, state: u8) -> f32 {
     if flags & crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF != 0 {
         match state {
             9..=17 => BRIDGE_BODY_Y_OFFSET_STATE_9_TO_17,

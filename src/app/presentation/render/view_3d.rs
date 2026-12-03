@@ -3857,339 +3857,90 @@ pub(super) fn render_3d_tactical_pass(
     let mut ground_overlay_billboards: Vec<BillboardInstanceGpu> = Vec::new();
     let mut bridge_deck_billboards: Vec<BillboardInstanceGpu> = Vec::new();
     let mut wall_billboards: Vec<BillboardInstanceGpu> = Vec::new();
-    let live_path_grid = sim_pres.and_then(|rt| rt.simulation.path_grid());
-
-    let has_3d_concrete_bridge = world_3d
-        .custom_glb_max_y(device, queue, batch_renderer, "BRIDGE_CONCRETE_INTACT")
-        .is_some();
-    let has_3d_wood_bridge = world_3d
-        .custom_glb_max_y(device, queue, batch_renderer, "BRIDGE_WOOD_INTACT")
-        .is_some();
-
-    // Render ALL 3D concrete high bridges directly from map terrain + path grid so 3D bridges
-    // never vanish or flicker with 2D isometric viewport culling, and delete 2D bridge deck textures.
-    if has_3d_concrete_bridge
-        && let (Some(terrain), Some(pg)) = (live_terrain, live_path_grid)
-    {
-        let mut visited_high_bridges: std::collections::HashSet<(u16, u16)> =
-            std::collections::HashSet::new();
-        let is_bridge_corridor = |ux: u16, uy: u16| -> bool {
-            pg.cell(ux, uy).is_some_and(|c| c.has_structural_bridge())
-                || terrain.cell(ux, uy).is_some_and(|tc| {
-                    tc.high_bridge_deck_level().is_some()
-                        || (tc.bridge_facts.raw_flags
-                            & (crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
-                                | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP))
-                            != 0
+    use super::view_3d_bridges::{deck_spans, fallback_billboard, is_bridge_overlay};
+    if let (Some(terrain), Some(overlays)) = (live_terrain, live_overlay_grid) {
+        let visible = |rx, ry| {
+            !fog_enabled
+                || fog_viewer_id.is_none_or(|viewer| {
+                    sim_pres.is_some_and(|rt| {
+                        let fog = rt.simulation.fog();
+                        fog.is_cell_revealed(viewer, rx, ry)
+                            && !fog.is_cell_gap_covered(viewer, rx, ry)
+                    })
                 })
         };
-        let mw = terrain.width();
-        let mh = terrain.height();
-        for ry in 0..mh {
-            for rx in 0..mw {
-                if visited_high_bridges.contains(&(rx, ry))
-                    || !pg.cell(rx, ry).is_some_and(|c| c.has_structural_bridge())
-                {
-                    continue;
-                }
-                let mut queue_cells = vec![(rx, ry)];
-                let mut all_cells = Vec::new();
-                visited_high_bridges.insert((rx, ry));
-                while let Some((cx, cy)) = queue_cells.pop() {
-                    all_cells.push((cx, cy));
-                    for (dx, dy) in [(-1_i32, 0), (1, 0), (0, -1), (0, 1)] {
-                        let nx = cx as i32 + dx;
-                        let ny = cy as i32 + dy;
-                        if nx >= 0 && ny >= 0 {
-                            let (ux, uy) = (nx as u16, ny as u16);
-                            if ux < mw
-                                && uy < mh
-                                && !visited_high_bridges.contains(&(ux, uy))
-                                && is_bridge_corridor(ux, uy)
-                            {
-                                visited_high_bridges.insert((ux, uy));
-                                queue_cells.push((ux, uy));
-                            }
-                        }
-                    }
-                }
-                let any_visible = !fog_enabled
-                    || fog_viewer_id.is_none_or(|viewer| {
-                        sim_pres.is_some_and(|rt| {
-                            let fog = rt.simulation.fog();
-                            all_cells.iter().any(|&(cx, cy)| {
-                                fog.is_cell_revealed(viewer, cx, cy)
-                                    && !fog.is_cell_gap_covered(viewer, cx, cy)
-                            })
-                        })
-                    });
-                if !any_visible {
-                    continue;
-                }
-                let min_x_all = all_cells.iter().map(|c| c.0).min().unwrap_or(rx);
-                let max_x_all = all_cells.iter().map(|c| c.0).max().unwrap_or(rx);
-                let min_y_all = all_cells.iter().map(|c| c.1).min().unwrap_or(ry);
-                let max_y_all = all_cells.iter().map(|c| c.1).max().unwrap_or(ry);
-                let Some(deck_level) = all_cells
-                    .iter()
-                    .filter_map(|&(cx, cy)| {
-                        terrain.cell(cx, cy).and_then(|c| c.high_bridge_deck_level())
-                    })
-                    .max()
-                    .map(|d| d as i8)
-                else {
-                    continue;
-                };
-                let deck_top_y = f32::from(deck_level) * ELEVATION_TO_WORLD + 0.068;
-                const CONCRETE_TOP_OFFSET_Y: f32 = 0.002;
-
-                let along_x = (max_x_all - min_x_all) >= (max_y_all - min_y_all);
-                let is_span_cell = |cx: u16, cy: u16| -> bool {
-                    let has_bridge_surface = pg.cell(cx, cy).is_some_and(|c| c.has_structural_bridge())
-                        || terrain.cell(cx, cy).is_some_and(|c| {
-                            c.high_bridge_deck_level().is_some()
-                                || (c.bridge_facts.has_transition_flag()
-                                    && (c.level as i8) < deck_level)
-                        });
-                    if !has_bridge_surface {
-                        return false;
-                    }
-                    let on_high_bank = terrain
-                        .cell(cx, cy)
-                        .is_some_and(|c| (c.level as i8) >= deck_level && c.slope_type == 0);
-                    !on_high_bank
-                };
-                let any_broken_in_corridor = all_cells.iter().any(|&(cx, cy)| {
-                    pg.cell(cx, cy).is_some_and(|c| !c.has_structural_bridge())
-                        && terrain.cell(cx, cy).is_some_and(|tc| {
-                            (tc.bridge_facts.raw_flags
-                                & crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP)
-                                != 0
-                        })
-                });
-
-                let (axis_min, axis_max) = if along_x {
-                    (min_x_all, max_x_all)
-                } else {
-                    (min_y_all, max_y_all)
-                };
-                let slice_cells = |pos: u16| -> Vec<(u16, u16)> {
-                    all_cells
-                        .iter()
-                        .copied()
-                        .filter(|&(cx, cy)| {
-                            (if along_x { cx } else { cy }) == pos && is_span_cell(cx, cy)
-                        })
-                        .collect()
-                };
-
-                let mut segments: Vec<(u16, u16, u16, u16, bool)> = Vec::new();
-                let mut seg_start: Option<u16> = None;
-                let mut perp_min = u16::MAX;
-                let mut perp_max = 0_u16;
-                for p in axis_min..=axis_max {
-                    let slice = slice_cells(p);
-                    if !slice.is_empty() {
-                        if seg_start.is_none() {
-                            seg_start = Some(p);
-                            perp_min = u16::MAX;
-                            perp_max = 0;
-                        }
-                        for (cx, cy) in slice {
-                            let pv = if along_x { cy } else { cx };
-                            perp_min = perp_min.min(pv);
-                            perp_max = perp_max.max(pv);
-                        }
-                    } else if let Some(s) = seg_start.take() {
-                        let touches_break = any_broken_in_corridor
-                            && (p <= axis_max || s > axis_min);
-                        segments.push((s, p - 1, perp_min, perp_max, touches_break));
-                    }
-                }
-                if let Some(s) = seg_start {
-                    let touches_break = any_broken_in_corridor && s > axis_min;
-                    segments.push((s, axis_max, perp_min, perp_max, touches_break));
-                }
-
-                let bridge_damaged_state = all_cells.iter().any(|&(cx, cy)| {
-                    live_overlay_grid.is_some_and(|og| og.cell(cx, cy).overlay_data >= 9)
-                });
-                let lt = lighting_grid.bridge_body_tint_at((rx, ry));
-                let tint_alpha = [lt[0], lt[1], lt[2], 1.0];
-                for &(s0, s1, p0, p1, touches_break) in &segments {
-                    let len_raw = f32::from(s1 - s0 + 1);
-                    if len_raw < 1.0 {
-                        continue;
-                    }
-                    let len_cells = (len_raw + 0.36).max(1.36);
-                    let wid_cells = f32::from(p1 - p0 + 1).clamp(1.95, 3.10);
-                    let (cx, cz, rot_y) = if along_x {
-                        (
-                            (f32::from(s0) + f32::from(s1) + 1.0) * 0.5,
-                            (f32::from(p0) + f32::from(p1) + 1.0) * 0.5,
-                            0.0_f32,
-                        )
-                    } else {
-                        (
-                            (f32::from(p0) + f32::from(p1) + 1.0) * 0.5,
-                            (f32::from(s0) + f32::from(s1) + 1.0) * 0.5,
-                            std::f32::consts::FRAC_PI_2,
-                        )
-                    };
-                    let asset_key = if touches_break
-                        && world_3d
-                            .custom_glb_max_y(device, queue, batch_renderer, "BRIDGE_CONCRETE_HEAVY_DAMAGE")
-                            .is_some()
-                    {
-                        "BRIDGE_CONCRETE_HEAVY_DAMAGE"
-                    } else if bridge_damaged_state
-                        && world_3d
-                            .custom_glb_max_y(device, queue, batch_renderer, "BRIDGE_CONCRETE_DAMAGED")
-                            .is_some()
-                    {
-                        "BRIDGE_CONCRETE_DAMAGED"
-                    } else {
-                        "BRIDGE_CONCRETE_INTACT"
-                    };
-                    if touches_break && emit_smoke_tick {
-                        let edge_x = if along_x { f32::from(s1) + 0.5 } else { cx };
-                        let edge_z = if along_x { cz } else { f32::from(s1) + 0.5 };
-                        world_3d.vfx.spawn_damage_smoke(
-                            Vec3::new(edge_x, deck_top_y + 0.12, edge_z),
-                            true,
-                            0.9,
-                        );
-                    }
-                    let model = Mat4::from_translation(Vec3::new(
-                        cx,
-                        deck_top_y - CONCRETE_TOP_OFFSET_Y,
-                        cz,
-                    )) * Mat4::from_rotation_y(rot_y)
-                        * Mat4::from_scale(Vec3::new(
-                            len_cells / 12.17,
-                            1.0,
-                            wid_cells / 5.06,
-                        ));
-                    mesh_draws.push((
-                        asset_key.to_string(),
-                        MeshInstanceGpu {
-                            model: model.to_cols_array_2d(),
-                            tint_alpha,
-                        },
-                    ));
+        let mut modeled = HashSet::new();
+        for span in deck_spans(terrain, overlays) {
+            let ((x0, x1), (y0, y1)) = span.cell_bounds();
+            if !(y0..=y1).any(|ry| (x0..=x1).any(|rx| visible(rx, ry))) {
+                continue;
+            }
+            if emit_smoke_tick {
+                for edge in span.break_edges(terrain).into_iter().flatten() {
+                    world_3d.vfx.spawn_damage_smoke(edge, true, 0.9);
                 }
             }
+            let (intact, damaged) = span.asset_keys();
+            let Some((key, model)) = damaged.into_iter().chain([intact]).find_map(|key| {
+                world_3d.custom_glb_max_y(device, queue, batch_renderer, key)?;
+                let bounds = world_3d.custom_glb_local_bounds(key)?;
+                span.model(bounds).map(|model| (key, model))
+            }) else {
+                continue;
+            };
+            let tint = if span.raised() {
+                lighting_grid.bridge_body_tint_at((x0, y0))
+            } else {
+                lighting_grid.terrain_tile_tint_at((x0, y0))
+            };
+            mesh_draws.push((
+                key.to_string(),
+                MeshInstanceGpu {
+                    model: model.to_cols_array_2d(),
+                    tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                },
+            ));
+            modeled.extend(
+                (y0..=y1).flat_map(|ry| (x0..=x1).map(move |rx| (rx, ry))),
+            );
         }
-    }
 
-    // Render ALL 3D wooden low bridges directly from overlay grid so 3D wood spans stay visible
-    // at any camera angle, suppressing 2D bridge textures underneath.
-    if has_3d_wood_bridge
-        && let Some(ogrid) = live_overlay_grid
-    {
-        let mut visited_low_bridges: std::collections::HashSet<(u16, u16)> =
-            std::collections::HashSet::new();
-        let is_lb = |cx: u16, cy: u16| -> bool {
-            ogrid.cell(cx, cy).overlay_id.is_some_and(|oid| {
-                !crate::rules::overlay_types::is_high_bridge_index(oid)
-                    && presentation.overlay_names.get(&oid).is_some_and(|n| {
-                        let u = n.to_ascii_uppercase();
-                        u.starts_with("LOBRDG") || u.starts_with("LOBRDB")
-                    })
-            })
-        };
-        let mw = ogrid.width();
-        let mh = ogrid.height();
-        for ry in 0..mh {
-            for rx in 0..mw {
-                if visited_low_bridges.contains(&(rx, ry)) || !is_lb(rx, ry) {
-                    continue;
-                }
-                let mut queue_cells = vec![(rx, ry)];
-                let mut span_cells = Vec::new();
-                visited_low_bridges.insert((rx, ry));
-                let (mut min_x, mut max_x, mut min_y, mut max_y) = (rx, rx, ry, ry);
-                while let Some((cx, cy)) = queue_cells.pop() {
-                    span_cells.push((cx, cy));
-                    min_x = min_x.min(cx);
-                    max_x = max_x.max(cx);
-                    min_y = min_y.min(cy);
-                    max_y = max_y.max(cy);
-                    for (dx, dy) in [(-1_i32, 0), (1, 0), (0, -1), (0, 1)] {
-                        let nx = cx as i32 + dx;
-                        let ny = cy as i32 + dy;
-                        if nx >= 0 && ny >= 0 {
-                            let (ux, uy) = (nx as u16, ny as u16);
-                            if ux < mw
-                                && uy < mh
-                                && !visited_low_bridges.contains(&(ux, uy))
-                                && is_lb(ux, uy)
-                            {
-                                visited_low_bridges.insert((ux, uy));
-                                queue_cells.push((ux, uy));
-                            }
-                        }
-                    }
-                }
-                let any_visible = !fog_enabled
-                    || fog_viewer_id.is_none_or(|viewer| {
-                        sim_pres.is_some_and(|rt| {
-                            let fog = rt.simulation.fog();
-                            span_cells.iter().any(|&(cx, cy)| {
-                                fog.is_cell_revealed(viewer, cx, cy)
-                                    && !fog.is_cell_gap_covered(viewer, cx, cy)
-                            })
-                        })
-                    });
-                if !any_visible {
-                    continue;
-                }
-                let span_w_x = f32::from(max_x - min_x + 1);
-                let span_w_y = f32::from(max_y - min_y + 1);
-                let floor_y = span_cells
-                    .iter()
-                    .map(|&(cx, cy)| {
-                        sample_terrain_world_y(live_terrain, cx as f32 + 0.5, cy as f32 + 0.5)
-                    })
-                    .fold(f32::INFINITY, f32::min);
-                let base_y = if floor_y.is_finite() { floor_y } else { 0.0 };
-                const WOOD_TOP_OFFSET_Y: f32 = 0.011;
-                let (len_cells, wid_cells, rot_y) = if span_w_x >= span_w_y {
-                    (span_w_x.max(1.0), span_w_y.clamp(1.8, 3.0), 0.0_f32)
-                } else {
-                    (span_w_y.max(1.0), span_w_x.clamp(1.8, 3.0), std::f32::consts::FRAC_PI_2)
-                };
-                let cx = (f32::from(min_x) + f32::from(max_x) + 1.0) * 0.5;
-                let cz = (f32::from(min_y) + f32::from(max_y) + 1.0) * 0.5;
-                let is_damaged = span_cells
-                    .iter()
-                    .any(|&(cx, cy)| ogrid.cell(cx, cy).overlay_data >= 9);
-                let wood_key = if is_damaged
-                    && world_3d
-                        .custom_glb_max_y(device, queue, batch_renderer, "BRIDGE_WOOD_DAMAGED")
-                        .is_some()
-                {
-                    "BRIDGE_WOOD_DAMAGED"
-                } else {
-                    "BRIDGE_WOOD_INTACT"
-                };
-                let lt = lighting_grid.terrain_tile_tint_at((rx, ry));
-                let model = Mat4::from_translation(Vec3::new(
-                    cx,
-                    base_y + 0.145 - WOOD_TOP_OFFSET_Y,
-                    cz,
-                )) * Mat4::from_rotation_y(rot_y)
-                    * Mat4::from_scale(Vec3::new(
-                        (len_cells + 0.16) / 12.58,
-                        1.0,
-                        wid_cells / 3.14,
+        // A missing model falls back to the live overlay's art, independently
+        // of the camera used to gather the 2D terrain pass.
+        for cell in terrain.iter() {
+            let (rx, ry) = (cell.rx, cell.ry);
+            let overlay = overlays.cell(rx, ry);
+            let Some(id) = overlay.overlay_id else { continue };
+            let Some(name) = presentation.overlay_names.get(&id) else { continue };
+            if !is_bridge_overlay(id, Some(name)) || !visible(rx, ry) {
+                continue;
+            }
+            let raised = crate::render::bridge_atlas::is_high_bridge_body_identity(id, name);
+            if raised && cell.bridge_flags() & crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF == 0 {
+                continue;
+            }
+            if modeled.contains(&(rx, ry)) && (raised || cell.slope_type == 0) {
+                continue;
+            }
+            let state = overlay.overlay_data;
+            let ground_y = f32::from(cell.level as i8) * ELEVATION_TO_WORLD;
+            if raised {
+                let frame = crate::app::presentation::instances::bridges::compute_bridge_body_shp_frame(
+                    state, rx, ry,
+                );
+                if let Some(art) = bridge_atlas.and_then(|atlas| atlas.body_entry(name, u16::from(frame))) {
+                    bridge_deck_billboards.push(fallback_billboard(
+                        cell, id, state, art, 4.0, ground_y,
+                        lighting_grid.bridge_body_tint_at((rx, ry)),
                     ));
-                mesh_draws.push((
-                    wood_key.to_string(),
-                    MeshInstanceGpu {
-                        model: model.to_cols_array_2d(),
-                        tint_alpha: [lt[0], lt[1], lt[2], 1.0],
-                    },
+                }
+            } else if let Some(art) = overlay_atlas.and_then(|atlas| {
+                let key = |frame| crate::render::overlay_atlas::OverlaySpriteKey { name: name.clone(), frame };
+                atlas.get(&key(i32::from(state))).or_else(|| atlas.get(&key(0)))
+            }) {
+                ground_overlay_billboards.push(fallback_billboard(
+                    cell, id, state, art, 0.0, ground_y,
+                    lighting_grid.terrain_tile_tint_at((rx, ry)),
                 ));
             }
         }
@@ -4238,38 +3989,7 @@ pub(super) fn render_3d_tactical_pass(
         ];
 
         match draw.atlas {
-            CellBodyAtlas::Bridge => {
-                // Keep the 3D bridge model and delete the 2D flat bridge deck sprite texture
-                // whenever 3D concrete bridge geometry is loaded.
-                if !has_3d_concrete_bridge {
-                    let level_i8 = cell_level as i8;
-                    let is_water_cell = live_terrain
-                        .and_then(|t| t.cell(rx, ry))
-                        .is_some_and(|c| c.land_type == crate::rules::terrain_rules::LandType::Water as u8);
-                    let deck_world_y = if is_water_cell || level_i8 < 2 {
-                        (f32::from(level_i8) + 4.0) * ELEVATION_TO_WORLD + 0.055
-                    } else {
-                        f32::from(level_i8) * ELEVATION_TO_WORLD + 0.055
-                    };
-                    let deck_screen_cy = cell_ground_cy - 60.0;
-                    let dpx = (inst.position[0] + inst.size[0] * 0.5) - cell_ground_cx;
-                    let dpy = (inst.position[1] + inst.size[1]) - deck_screen_cy;
-                    let dx_cell = 0.5 * (dpx / 30.0 + dpy / 15.0);
-                    let dz_cell = 0.5 * (dpy / 15.0 - dpx / 30.0);
-                    bridge_deck_billboards.push(BillboardInstanceGpu {
-                        anchor_world: [rx as f32 + 0.5 + dx_cell, deck_world_y, ry as f32 + 0.5 + dz_cell],
-                        size_world: [
-                            inst.size[0] * VXL_TO_WORLD_SCALE,
-                            inst.size[1] * (2.0 * VXL_TO_WORLD_SCALE),
-                        ],
-                        uv_origin: inst.uv_origin,
-                        uv_size: inst.uv_size,
-                        tint_alpha,
-                        source_palette: inst.source_palette,
-                        tilt_up_blend: -1.0,
-                    });
-                }
-            }
+            CellBodyAtlas::Bridge => {}
             CellBodyAtlas::Overlay => {
                 let overlay_id = live_overlay_grid.and_then(|g| g.cell(rx, ry).overlay_id);
                 let flags = overlay_id.and_then(|id| overlay_registry.and_then(|reg| reg.flags(id)));
@@ -4277,13 +3997,9 @@ pub(super) fn render_3d_tactical_pass(
                 let is_tiberium = flags.is_some_and(|f| f.tiberium);
                 let is_crate = flags.is_some_and(|f| f.crate_type);
                 let overlay_name = overlay_id.and_then(|id| presentation.overlay_names.get(&id));
-                let is_high_bridge =
-                    overlay_id.is_some_and(crate::rules::overlay_types::is_high_bridge_index);
-                let is_low_bridge = !is_high_bridge
-                    && overlay_name.is_some_and(|name| {
-                        let upper = name.to_ascii_uppercase();
-                        upper.starts_with("LOBRDG") || upper.starts_with("LOBRDB")
-                    });
+                if overlay_id.is_some_and(|id| is_bridge_overlay(id, overlay_name.map(String::as_str))) {
+                    continue;
+                }
                 let ground_y =
                     sample_terrain_world_y(live_terrain, rx as f32 + 0.5, ry as f32 + 0.5);
 
@@ -4421,30 +4137,6 @@ pub(super) fn render_3d_tactical_pass(
                                 tilt_up_blend: 0.24,
                             });
                         }
-                    }
-                } else if is_high_bridge && has_3d_concrete_bridge {
-                    // 3D concrete high bridge geometry replaces flat 2D bridge deck/ramp sprites.
-                } else if is_low_bridge {
-                    if !has_3d_wood_bridge {
-                        let lift_px = cell_ground_cy - (inst.position[1] + inst.size[1] * 0.5);
-                        let lift_world = (lift_px / 15.0).clamp(0.0, 2.0) * ELEVATION_TO_WORLD;
-                        let bridge_y = ground_y + lift_world.max(0.06);
-                        let dpx = (inst.position[0] + inst.size[0] * 0.5) - cell_ground_cx;
-                        let dpy = inst.size[1] * 0.5;
-                        let dx_cell = 0.5 * (dpx / 30.0 + dpy / 15.0);
-                        let dz_cell = 0.5 * (dpy / 15.0 - dpx / 30.0);
-                        ground_overlay_billboards.push(BillboardInstanceGpu {
-                            anchor_world: [rx as f32 + 0.5 + dx_cell, bridge_y, ry as f32 + 0.5 + dz_cell],
-                            size_world: [
-                                inst.size[0] * VXL_TO_WORLD_SCALE,
-                                inst.size[1] * (2.0 * VXL_TO_WORLD_SCALE),
-                            ],
-                            uv_origin: inst.uv_origin,
-                            uv_size: inst.uv_size,
-                            tint_alpha,
-                            source_palette: inst.source_palette,
-                            tilt_up_blend: -1.0,
-                        });
                     }
                 } else {
                     let mut rendered_3d_resource = false;
