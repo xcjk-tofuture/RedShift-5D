@@ -1,0 +1,2745 @@
+//! FPS-mode simulation bridges for Soviet and Yuri special units.
+//!
+//! The standalone 3D FPS controller in `world/mod.rs` and
+//! `app/input/camera_3d.rs` predates these units: it fires the primary weapon
+//! unconditionally, cannot operate a Tesla Coil, a Crazy Ivan bomb, an APC, a
+//! garrison, an engineer, a V3 launcher, a Dreadnought, a Boomer, a Boris
+//! laser designation or any of the per-unit Yuri mechanics. This module owns
+//! the FPS-specific entry points and delegates every effect to the existing
+//! runtime owners instead of duplicating their rules:
+//!
+//! - `tesla_charging` (`acquire_adjacent_tesla_coil`, `update_tesla_charge`)
+//! - `bomb` (`bomb_attach`)
+//! - `miner` (`find_docking_bay`), `fps_specials_a` (`fps_harvest_ore_step`)
+//! - `passenger` (`board_passenger`), `transport_unload` (`unit_mission_unload`)
+//! - `building_entry` (`foot_enter_nearest_occupiable`),
+//!   `passenger::garrison_eject` (vacate)
+//! - `world_orders` (`engineer_building_action`, the per-cell engineer body)
+//! - `airstrike` (`airstrike_detonation`)
+//! - `spawn_manager` (`set_target`, `spawn_manager_ai`; the manager launches
+//!   the real `V3ROCKET`/`DMISL`/`CMISL` entities, so AA can intercept them)
+//! - `capture_manager` (`CaptureManagerState`, the Mastermind overload row)
+//! - `combat::parasite` (`parasite_attach`, `parasite_exit_unit`)
+//! - `radiation` (`apply_detonation`) for the Demolition Truck
+//! - `locomotor_lift` / the shared FPS magnet beam for the Magnetron
+//!
+//! The module owns only the FPS key routing and the per-unit mode state that
+//! `world/mod.rs` embeds as one `FpsSovYuriModeState` field. It never edits
+//! `world/mod.rs`, `camera_3d.rs` or `dispatch.rs`; wiring is applied by the
+//! shared entry agent.
+
+#![allow(dead_code)]
+
+use crate::map::entities::EntityCategory;
+use crate::rules::object_type::{ObjectType, WEAPON_SLOT_PRIMARY};
+use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::ruleset::RuleSet;
+use crate::rules::weapon_type::WeaponType;
+use crate::sim::combat::combat_weapon;
+use crate::sim::combat::{
+    EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TargetKind,
+};
+use crate::sim::components::NavTargetRef;
+use crate::sim::game_entity::GameEntity;
+use crate::sim::intern::InternedId;
+use crate::sim::mission::authority::LiveReadyInputProvider;
+use crate::sim::mission::{MissionId, MissionType};
+use crate::sim::movement::locomotor::MovementLayer;
+use crate::sim::spawn_manager::{SpawnManagerMode, SpawnSlotState};
+use crate::sim::world::{EngineerBuildingAction, FrameEffects, Simulation};
+use std::collections::BTreeMap;
+
+/// The FPS weapon mode toggled by `R` on Boris.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FpsBorisWeaponMode {
+    /// The ordinary `AKM` rifle shot.
+    #[default]
+    Rifle,
+    /// Designate a building for the MiG air strike.
+    LaserAirstrike,
+}
+
+/// The FPS weapon mode toggled by `R` on the Boomer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FpsBoomerWeaponMode {
+    /// The ordinary torpedo weapon.
+    #[default]
+    Torpedo,
+    /// The spawn-manager cruise-missile volley.
+    CruiseMissile,
+}
+
+/// One player-visible poison cloud left by a `VIRUS` kill.
+#[derive(Debug, Clone, Default)]
+pub struct FpsVirusCloud {
+    /// The killing house (the cloud damages its enemies).
+    pub owner: InternedId,
+    /// Stable id of the killing `VIRUS` infantryman.
+    pub owner_id: u64,
+    /// Center cell.
+    pub rx: u16,
+    pub ry: u16,
+    /// Damage applied to each admitted target per pulse.
+    pub damage: i32,
+    /// Radius in cells.
+    pub radius_cells: f32,
+    /// Remaining lifetime in ticks.
+    pub ticks_left: u32,
+    /// Ticks between pulses.
+    pub tick_interval: u32,
+    /// Accumulated ticks since the last pulse.
+    pub tick_accum: u32,
+    /// A force-fire cloud also poisons the caster's allies.
+    pub force_fire: bool,
+    /// Warhead used for the pulse damage.
+    pub warhead: InternedId,
+}
+
+/// All FPS state owned by the Soviet/Yuri special-unit bridge. `world/mod.rs`
+/// only needs to embed this one field.
+#[derive(Debug, Clone, Default)]
+pub struct FpsSovYuriModeState {
+    pub boris_mode: BTreeMap<u64, FpsBorisWeaponMode>,
+    pub boomer_mode: BTreeMap<u64, FpsBoomerWeaponMode>,
+    pub mastermind_overload_tick: BTreeMap<u64, u32>,
+    pub disk_hover_tick: BTreeMap<u64, u32>,
+    pub virus_clouds: Vec<FpsVirusCloud>,
+}
+
+/// What an FPS `F`/`R`/special action did this frame.
+#[derive(Debug, Clone, Default)]
+pub struct FpsSovYuriOutcome {
+    /// The action claimed the key press; the caller must not run its fallback.
+    pub consumed: bool,
+    /// HUD feedback for the player.
+    pub message: Option<String>,
+    /// Optional `(from, to, color, hostile)` world-space tracer.
+    pub tracer: Option<([f32; 3], [f32; 3], [f32; 3], bool)>,
+    /// A target the action newly attached to (Ivan bomb, transport passenger,
+    /// Tesla charger).
+    pub new_attached_id: Option<u64>,
+}
+
+impl FpsSovYuriOutcome {
+    fn consumed(message: impl Into<String>) -> Self {
+        Self {
+            consumed: true,
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+
+    fn silent() -> Self {
+        Self {
+            consumed: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// The world-space aim of an FPS click/`F` key.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FpsSovYuriAim {
+    /// The entity under the crosshair, when any.
+    pub target_id: Option<u64>,
+    /// The ground cell under the crosshair (force-fire / terrain aim).
+    pub cell: Option<(u16, u16)>,
+    /// The exact world-space impact point for tracers.
+    pub world: Option<[f32; 3]>,
+    /// Ctrl force-fire: friendly targets become legal where a special allows
+    /// it.
+    pub force_fire: bool,
+}
+
+const IVAN_PLANT_RANGE_CELLS: f32 = 3.5;
+const TRANSPORT_INTERACT_RANGE_CELLS: f32 = 3.5;
+const ENGINEER_INTERACT_RANGE_CELLS: f32 = 3.5;
+
+const VIRUS_CLOUD_TICKS: u32 = 300;
+const VIRUS_CLOUD_INTERVAL: u32 = 10;
+const VIRUS_CLOUD_RADIUS_CELLS: f32 = 1.5;
+const VIRUS_CLOUD_FALLBACK_DAMAGE: i32 = 25;
+
+const DISK_BLACKOUT_FRAMES: i32 = 90;
+const DISK_DEFENSE_STUN_FRAMES: i32 = 90;
+const DISK_REFINERY_SIPHON_CREDITS: i32 = 100;
+const DISK_HOVER_PERIOD: u32 = 30;
+
+const CHAOS_GAS_RADIUS_CELLS: f32 = 3.0;
+const CHAOS_GAS_BERSERK_FRAMES: i32 = 450;
+
+const ENGINEER_REPAIR_FACTOR: f64 = 1.0;
+
+fn type_name(sim: &Simulation, id: u64) -> Option<String> {
+    let entity = sim.substrate.entities.get(id)?;
+    Some(sim.interner.resolve(entity.type_ref()).to_ascii_uppercase())
+}
+
+fn object_of<'r>(sim: &Simulation, id: u64, rules: &'r RuleSet) -> Option<&'r ObjectType> {
+    let entity = sim.substrate.entities.get(id)?;
+    sim.object_type(entity.type_ref(), rules)
+}
+
+fn is_live(sim: &Simulation, id: u64) -> bool {
+    sim.substrate.entities.get(id).is_some_and(|entity| {
+        entity.lifecycle.object_alive()
+            && !entity.lifecycle.in_limbo()
+            && entity.health.current() > 0
+            && !entity.death.is_dying()
+    })
+}
+
+fn is_ally(sim: &Simulation, asker: InternedId, other: InternedId) -> bool {
+    asker == other || sim.house_alliances.is_allied(&sim.interner, asker, other)
+}
+
+fn entity_cell(sim: &Simulation, id: u64) -> Option<(u16, u16)> {
+    let entity = sim.substrate.entities.get(id)?;
+    Some((entity.position.rx(), entity.position.ry()))
+}
+
+fn cell_distance_cells(a: (u16, u16), b: (u16, u16)) -> f32 {
+    let dx = f32::from(a.0) - f32::from(b.0);
+    let dy = f32::from(a.1) - f32::from(b.1);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn entity_distance_cells(sim: &Simulation, a: u64, b: u64) -> Option<f32> {
+    let a = sim.substrate.entities.get(a)?;
+    let b = sim.substrate.entities.get(b)?;
+    let ca = crate::sim::movement::ground_pose::object_get_coords(
+        a,
+        sim.resolved_terrain.as_ref(),
+    );
+    let cb = crate::sim::movement::ground_pose::object_get_coords(
+        b,
+        sim.resolved_terrain.as_ref(),
+    );
+    let dx = f64::from(ca.x) - f64::from(cb.x);
+    let dy = f64::from(ca.y) - f64::from(cb.y);
+    Some(((dx * dx + dy * dy).sqrt() / 256.0) as f32)
+}
+
+fn entity_world(sim: &Simulation, id: u64) -> Option<[f32; 3]> {
+    let entity = sim.substrate.entities.get(id)?;
+    let location =
+        crate::sim::movement::ground_pose::object_location(entity, sim.resolved_terrain.as_ref());
+    Some([
+        location.x as f32 / 256.0,
+        (location.z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+            * crate::map::terrain::ELEVATION_TO_WORLD
+            + 0.42,
+        location.y as f32 / 256.0,
+    ])
+}
+
+fn cell_world(cell: (u16, u16)) -> [f32; 3] {
+    [f32::from(cell.0) + 0.5, 0.3, f32::from(cell.1) + 0.5]
+}
+
+fn aim_world(sim: &Simulation, aim: &FpsSovYuriAim) -> [f32; 3] {
+    aim.world
+        .or_else(|| aim.target_id.and_then(|id| entity_world(sim, id)))
+        .or_else(|| aim.cell.map(cell_world))
+        .unwrap_or([0.0, 0.0, 0.0])
+}
+
+fn tracer(sim: &Simulation, from: u64, to: u64, color: [f32; 3], hostile: bool) -> Option<([f32; 3], [f32; 3], [f32; 3], bool)> {
+    Some((entity_world(sim, from)?, entity_world(sim, to)?, color, hostile))
+}
+
+/// The target cell or entity an aim names, for the spawn-manager's
+/// `SetTarget`.
+fn aim_target_kind(aim: &FpsSovYuriAim) -> Option<TargetKind> {
+    aim.target_id
+        .map(TargetKind::Entity)
+        .or_else(|| aim.cell.map(|(rx, ry)| TargetKind::Cell(rx, ry)))
+        .or_else(|| {
+            aim.world.map(|[wx, _, wz]| {
+                TargetKind::Cell(wx.max(0.0).floor() as u16, wz.max(0.0).floor() as u16)
+            })
+        })
+}
+
+/// The nearest live entity within `radius` cells, in stable-id order.
+fn nearest_live_in_range(
+    sim: &Simulation,
+    source: u64,
+    radius_cells: f32,
+    predicate: impl Fn(&GameEntity) -> bool,
+) -> Option<u64> {
+    let mut best: Option<(f32, u64)> = None;
+    for (id, entity) in sim.substrate.entities.iter_sorted() {
+        if id == source || !predicate(entity) || !is_live(sim, id) {
+            continue;
+        }
+        let Some(distance) = entity_distance_cells(sim, source, id) else {
+            continue;
+        };
+        if distance > radius_cells {
+            continue;
+        }
+        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn aimed_live(sim: &Simulation, aim: &FpsSovYuriAim, predicate: impl Fn(&GameEntity) -> bool) -> Option<u64> {
+    aim.target_id
+        .filter(|&id| is_live(sim, id) && sim.substrate.entities.get(id).is_some_and(predicate))
+}
+
+fn cell_in_foundation(
+    cell: (u16, u16),
+    building_cell: (u16, u16),
+    dimensions: (u16, u16),
+) -> bool {
+    cell.0 >= building_cell.0
+        && cell.1 >= building_cell.1
+        && cell.0 < building_cell.0.saturating_add(dimensions.0.max(1))
+        && cell.1 < building_cell.1.saturating_add(dimensions.1.max(1))
+}
+
+fn selected_weapon<'r>(
+    entity: &GameEntity,
+    object: &'r ObjectType,
+    rules: &'r RuleSet,
+) -> Option<&'r WeaponType> {
+    let rank = entity.veterancy.rank();
+    let (_, deployed) = combat_weapon::deploy_weapon(object, rank);
+    let name = deployed
+        .map(|(name, _)| name)
+        .or_else(|| combat_weapon::secondary_for_tier(object, rank))
+        .or_else(|| combat_weapon::primary_for_tier(object, rank))
+        .or_else(|| object.weapon_at(WEAPON_SLOT_PRIMARY))?;
+    rules.weapon(name)
+}
+
+fn primary_weapon<'r>(
+    entity: &GameEntity,
+    object: &'r ObjectType,
+    rules: &'r RuleSet,
+) -> Option<&'r WeaponType> {
+    let rank = entity.veterancy.rank();
+    let name = combat_weapon::primary_for_tier(object, rank)
+        .or_else(|| object.weapon_at(WEAPON_SLOT_PRIMARY))?;
+    rules.weapon(name)
+}
+
+fn has_primary_weapon(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
+    let Some(entity) = sim.substrate.entities.get(id) else {
+        return false;
+    };
+    let Some(object) = sim.object_type(entity.type_ref(), rules) else {
+        return false;
+    };
+    primary_weapon(entity, object, rules).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// F key: per-unit interaction dispatcher
+// ---------------------------------------------------------------------------
+
+/// `F` on the piloted unit. The caller only needs to embed
+/// [`FpsSovYuriModeState`] and pass the current crosshair.
+pub fn fps_sov_yuri_interact_f(
+    sim: &mut Simulation,
+    _state: &mut FpsSovYuriModeState,
+    id: u64,
+    aim: FpsSovYuriAim,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let Some(upper) = type_name(sim, id) else {
+        return FpsSovYuriOutcome::default();
+    };
+    match upper.as_str() {
+        "SHK" => interact_tesla_trooper(sim, id, rules, overlay_registry, effects),
+        "IVAN" | "CIVAN" => interact_ivan(sim, id, &aim, rules),
+        "HARV" => interact_war_miner(sim, id, rules, overlay_registry, effects),
+        "HTK" | "FLAKT" | "SAPC" | "YAPC" => {
+            interact_transport(sim, id, &aim, rules, overlay_registry, effects)
+        }
+        "INIT" => interact_initiate(sim, id, rules, overlay_registry, effects),
+        "ENGI" => interact_engineer(sim, id, &aim, rules, overlay_registry, effects),
+        "TERROR" | "DTRUCK" => {
+            interact_suicide(sim, id, &upper, rules, overlay_registry, effects)
+        }
+        _ => FpsSovYuriOutcome::default(),
+    }
+}
+
+/// Tesla Trooper: acquire an adjacent owned overpowerable coil through
+/// `tesla_charging`, immediately deliver the ElectricAssault impact and sample
+/// the overpower latch. The shared `F` never fires a bullet.
+fn interact_tesla_trooper(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    // A stale target makes `acquire_adjacent_tesla_coil` refuse; clear it so a
+    // repeated F press refreshes the ring instead of doing nothing.
+    let _ = sim.assign_target_represented(id, None, rules, None, effects);
+    if !sim.acquire_adjacent_tesla_coil(id, rules, overlay_registry, effects) {
+        return FpsSovYuriOutcome::consumed("附近没有可充能的特斯拉线圈");
+    }
+    let Some(coil) = sim
+        .substrate
+        .entities
+        .get(id)
+        .and_then(|entity| match entity.attack_target.target() {
+            Some(TargetKind::Entity(target)) => Some(target),
+            _ => None,
+        })
+    else {
+        return FpsSovYuriOutcome::consumed("特斯拉线圈已失效");
+    };
+    // Bullet::Detonate46937A: the ElectricAssault impact refreshes the coil's
+    // charger list, then Building4400F9 samples the overpower latch.
+    sim.substrate
+        .electric_assault_detonation(id, Some(coil), rules.ares_form());
+    let (interner, substrate, power_states) = (&sim.interner, &mut sim.substrate, &sim.power_states);
+    Simulation::update_tesla_charge(interner, substrate, power_states, coil, rules);
+    let overpowered = sim
+        .substrate
+        .entities
+        .get(coil)
+        .is_some_and(|building| building.building.tesla_charge.is_overpowered());
+    let mut outcome = FpsSovYuriOutcome::consumed(if overpowered {
+        "特斯拉线圈已过载"
+    } else {
+        "特斯拉线圈充能中"
+    });
+    outcome.new_attached_id = Some(coil);
+    outcome.tracer = tracer(sim, id, coil, [0.65, 0.85, 1.0], false)
+        .or_else(|| Some(([0.0; 3], [0.0; 3], [0.65, 0.85, 1.0], false)));
+    outcome
+}
+
+/// Crazy Ivan (`IVAN`/`CIVAN`): plant a timed bomb on the aimed or nearest
+/// vehicle, infantryman or building within 3.5 cells. Native `BombListClass`
+/// admits friendly carriers too, so no alliance filter belongs here.
+fn interact_ivan(
+    sim: &mut Simulation,
+    id: u64,
+    aim: &FpsSovYuriAim,
+    rules: &RuleSet,
+) -> FpsSovYuriOutcome {
+    let target = aimed_live(sim, aim, |entity| {
+        matches!(
+            entity.category(),
+            EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Structure
+        )
+    })
+    .or_else(|| {
+        nearest_live_in_range(sim, id, IVAN_PLANT_RANGE_CELLS, |entity| {
+            matches!(
+                entity.category(),
+                EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Structure
+            )
+        })
+    });
+    let Some(target) = target else {
+        return FpsSovYuriOutcome::consumed("附近没有可放置炸弹的目标");
+    };
+    if sim
+        .substrate
+        .entities
+        .get(target)
+        .is_some_and(|entity| entity.bomb.is_some())
+    {
+        let mut outcome = FpsSovYuriOutcome::consumed("目标身上已有炸弹");
+        outcome.new_attached_id = Some(target);
+        return outcome;
+    }
+    sim.bomb_attach(id, Some(target), None, rules);
+    let attached = sim
+        .substrate
+        .entities
+        .get(target)
+        .is_some_and(|entity| entity.bomb.is_some());
+    let mut outcome = if attached {
+        FpsSovYuriOutcome::consumed("已放置定时炸弹")
+    } else {
+        FpsSovYuriOutcome::consumed("无法在该目标上放置炸弹")
+    };
+    if attached {
+        outcome.new_attached_id = Some(target);
+    }
+    outcome.tracer = tracer(sim, id, target, [1.0, 0.35, 0.25], true);
+    outcome
+}
+
+/// War Miner: F mines the current or an adjacent ore cell. Left click stays
+/// free for the type's self-defence `M60`.
+fn interact_war_miner(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    if !sim
+        .substrate
+        .entities
+        .get(id)
+        .and_then(|entity| entity.miner.as_ref())
+        .is_some()
+    {
+        return FpsSovYuriOutcome::consumed("该单位没有采矿舱");
+    }
+    if sim
+        .substrate
+        .entities
+        .get(id)
+        .and_then(|entity| entity.miner.as_ref())
+        .is_some_and(|miner| miner.is_full())
+    {
+        return FpsSovYuriOutcome::consumed("矿舱已满，请返回精炼厂");
+    }
+    match crate::sim::world::fps_specials_a::fps_harvest_ore_step(
+        sim,
+        id,
+        rules,
+        overlay_registry,
+        effects,
+    ) {
+        Ok((gained, stored)) => {
+            FpsSovYuriOutcome::consumed(format!("已采集矿石 +{gained}（矿舱 {stored}）"))
+        }
+        Err(message) => FpsSovYuriOutcome::consumed(message),
+    }
+}
+
+/// Transport (`HTK`/`FLAKT`/`SAPC`/`YAPC`) F: board the aimed or nearest
+/// friendly passenger, else start the clean unload path when cargo is present.
+fn interact_transport(
+    sim: &mut Simulation,
+    id: u64,
+    aim: &FpsSovYuriAim,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let (cargo_count, carrier_owner) = {
+        let Some(carrier) = sim.substrate.entities.get(id) else {
+            return FpsSovYuriOutcome::consumed("运输单位已失效");
+        };
+        (
+            carrier.passenger_role().cargo().map_or(0, |cargo| cargo.count()),
+            carrier.owner(),
+        )
+    };
+    let eligible = |entity: &GameEntity| {
+        matches!(
+            entity.category(),
+            EntityCategory::Infantry | EntityCategory::Unit
+        ) && is_ally(sim, carrier_owner, entity.owner())
+    };
+    let aimed = aimed_live(sim, aim, |entity| {
+        eligible(entity)
+            && entity
+                .passenger_role()
+                .inside_transport_id()
+                .is_none()
+    });
+    let target = aimed.or_else(|| {
+        nearest_live_in_range(sim, id, TRANSPORT_INTERACT_RANGE_CELLS, |entity| {
+            eligible(entity)
+                && entity
+                    .passenger_role()
+                    .inside_transport_id()
+                    .is_none()
+        })
+    });
+    if let Some(passenger) = target {
+        let arm = match sim
+            .substrate
+            .entities
+            .get(passenger)
+            .map(GameEntity::category)
+        {
+            Some(EntityCategory::Infantry) => crate::sim::passenger::BoardingArm::InfantryTransport,
+            Some(EntityCategory::Unit) => crate::sim::passenger::BoardingArm::UnitTransport,
+            _ => {
+                return FpsSovYuriOutcome::consumed("该单位无法登上运输载具");
+            }
+        };
+        if crate::sim::passenger::board_passenger(
+            sim,
+            rules,
+            passenger,
+            id,
+            arm,
+            overlay_registry,
+            effects,
+        ) {
+            let mut outcome = FpsSovYuriOutcome::consumed("乘客已登车");
+            outcome.new_attached_id = Some(passenger);
+            return outcome;
+        }
+        return FpsSovYuriOutcome::consumed("乘客无法登车（舱位不足或状态不符）");
+    }
+    if cargo_count == 0 {
+        return FpsSovYuriOutcome::consumed("附近没有可搭载的友军，货舱为空");
+    }
+    fps_transport_unload(sim, id, rules, overlay_registry, effects);
+    FpsSovYuriOutcome::consumed(format!("正在卸下 {cargo_count} 名乘客"))
+}
+
+fn fps_transport_unload(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) {
+    let category = sim.substrate.entities.get(id).map(GameEntity::category);
+    match category {
+        Some(EntityCategory::Aircraft) => {
+            let _ = crate::sim::transport_unload::mission_unload(
+                sim,
+                id,
+                rules,
+                overlay_registry,
+                effects,
+            );
+        }
+        Some(EntityCategory::Unit) => {
+            let _ = crate::sim::transport_unload::unit_mission_unload(
+                sim,
+                id,
+                rules,
+                overlay_registry,
+                effects,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Initiate: garrison the nearest `CanOccupyBuildings` structure, or vacate
+/// the structure the infantryman currently occupies.
+fn interact_initiate(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    if sim
+        .substrate
+        .entities
+        .get(id)
+        .is_some_and(|entity| entity.lifecycle.in_limbo())
+    {
+        let host = sim.substrate.entities.iter_sorted().find_map(|(building_id, building)| {
+            building
+                .passenger_role()
+                .occupants()
+                .ids()
+                .contains(&id)
+                .then_some(building_id)
+        });
+        let Some(host) = host else {
+            return FpsSovYuriOutcome::consumed("当前不在可撤离的建筑内");
+        };
+        let ejected = crate::sim::passenger::garrison_eject::sell_building_occupants(
+            sim,
+            rules,
+            overlay_registry,
+            host,
+            crate::sim::passenger::garrison_eject::GarrisonEjectMode::Release,
+            effects,
+        );
+        return if ejected > 0 {
+            FpsSovYuriOutcome::consumed("已撤出建筑")
+        } else {
+            FpsSovYuriOutcome::consumed("无法撤出建筑")
+        };
+    }
+    if sim.foot_enter_nearest_occupiable(id, rules, overlay_registry, effects) {
+        FpsSovYuriOutcome::consumed("正在进入可驻守建筑")
+    } else {
+        FpsSovYuriOutcome::consumed("附近没有可驻守建筑")
+    }
+}
+
+/// Engineer: capture an enemy/neutral building, repair a damaged allied
+/// building or a bridge hut, through the shared engineer action owner.
+fn interact_engineer(
+    sim: &mut Simulation,
+    id: u64,
+    aim: &FpsSovYuriAim,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let target = aimed_live(sim, aim, |entity| {
+        entity.category() == EntityCategory::Structure
+    })
+    .or_else(|| {
+        nearest_live_in_range(sim, id, ENGINEER_INTERACT_RANGE_CELLS, |entity| {
+            entity.category() == EntityCategory::Structure
+        })
+    });
+    let Some(target) = target else {
+        return FpsSovYuriOutcome::consumed("附近没有可作业的建筑");
+    };
+    let Some(action) = sim.engineer_building_action(id, target, rules) else {
+        return FpsSovYuriOutcome::consumed("无法对该建筑执行工程作业");
+    };
+    let description = match action {
+        EngineerBuildingAction::Capture => "正在占领建筑",
+        EngineerBuildingAction::Damage => "正在破坏建筑",
+        EngineerBuildingAction::Repair(_) => "正在修复建筑",
+        EngineerBuildingAction::EnterHospital => "正在进入医院",
+        EngineerBuildingAction::EnterGrinder => "正在进入回收站",
+        EngineerBuildingAction::NoEnter => return FpsSovYuriOutcome::consumed("无法进入该建筑"),
+    };
+    // Retail Capture: take the building as the destination and queue the
+    // Capture mission; when the engineer already stands on the foundation the
+    // per-cell body executes the capture/repair in this same press.
+    let _ = sim.assign_destination_represented(
+        id,
+        Some(NavTargetRef::object(target)),
+        rules,
+        overlay_registry,
+        effects,
+    );
+    let now = sim.session.binary_frame();
+    let _ = sim.mission_queue_exact(
+        id,
+        MissionId::from_known(MissionType::Capture),
+        1,
+        now,
+        &LiveReadyInputProvider { rules },
+    );
+    let on_foundation = entity_cell(sim, id).is_some_and(|engineer_cell| {
+        entity_cell(sim, target).is_some_and(|building_cell| {
+            object_of(sim, target, rules).is_some_and(|object| {
+                cell_in_foundation(
+                    engineer_cell,
+                    building_cell,
+                    object.foundation.dimensions(),
+                )
+            })
+        })
+    });
+    if on_foundation {
+        let _ = sim.infantry_per_cell_building_entry(id, rules, overlay_registry, effects);
+    }
+    let mut outcome = FpsSovYuriOutcome::consumed(description);
+    outcome.new_attached_id = Some(target);
+    outcome.tracer = tracer(sim, id, target, [0.4, 1.0, 0.5], false);
+    outcome
+}
+
+/// Terrorist / Demolition Truck: detonate immediately. The Demolition Truck
+/// leaves radiation at the detonation cell.
+fn interact_suicide(
+    sim: &mut Simulation,
+    id: u64,
+    upper: &str,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let before = sim.substrate.entities.get(id).and_then(|entity| {
+        let object = sim.object_type(entity.type_ref(), rules)?;
+        let weapon = primary_weapon(entity, object, rules);
+        Some((
+            (entity.position.rx(), entity.position.ry()),
+            entity.owner(),
+            (
+                weapon.map_or(500, |weapon| weapon.rad_level.max(50)),
+                weapon
+                    .and_then(|weapon| weapon.warhead.as_deref())
+                    .and_then(|warhead| rules.warhead(warhead))
+                    .map_or(4, |warhead| warhead.cell_spread_f64.trunc() as i32),
+                weapon.and_then(|weapon| weapon.rad_type.clone()),
+            ),
+        ))
+    });
+    if !sim.fps_suicide_shot(id, rules, overlay_registry, effects) {
+        return FpsSovYuriOutcome::consumed("当前无法自爆");
+    }
+    if upper == "DTRUCK"
+        && let Some(((rx, ry), owner, (rad_level, spread, rad_type))) = before
+    {
+        let detonation = crate::sim::radiation::RadDetonation {
+            rx,
+            ry,
+            rad_level,
+            spread,
+            rad_type,
+            firing_house: Some(owner),
+            invoker: Some(id),
+        };
+        let frame = sim.session.binary_frame();
+        let theater = sim.session.theater().to_owned();
+        sim.radiation.apply_detonation(
+            detonation,
+            frame,
+            &theater,
+            rules,
+            sim.resolved_terrain.as_ref(),
+            &mut sim.lighting_sources,
+        );
+        return FpsSovYuriOutcome::consumed("自爆并释放辐射");
+    }
+    FpsSovYuriOutcome::consumed("已自爆")
+}
+
+// ---------------------------------------------------------------------------
+// R key: special switch / RTB dispatcher
+// ---------------------------------------------------------------------------
+
+/// `R` on the piloted unit: Boris and Boomer weapon switches, War Miner RTB,
+/// or the transports' Unload-All hotkey.
+pub fn fps_sov_yuri_special_r(
+    sim: &mut Simulation,
+    state: &mut FpsSovYuriModeState,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let Some(upper) = type_name(sim, id) else {
+        return FpsSovYuriOutcome::default();
+    };
+    match upper.as_str() {
+        "BORIS" => {
+            let mode = state.boris_mode.entry(id).or_default();
+            *mode = match mode {
+                FpsBorisWeaponMode::Rifle => FpsBorisWeaponMode::LaserAirstrike,
+                FpsBorisWeaponMode::LaserAirstrike => FpsBorisWeaponMode::Rifle,
+            };
+            FpsSovYuriOutcome::consumed(match mode {
+                FpsBorisWeaponMode::Rifle => "鲍里斯：步枪",
+                FpsBorisWeaponMode::LaserAirstrike => "鲍里斯：激光空袭指示",
+            })
+        }
+        "HARV" => war_miner_return_to_refinery(sim, id, rules, overlay_registry, effects),
+        "BSUB" => {
+            let mode = state.boomer_mode.entry(id).or_default();
+            *mode = match mode {
+                FpsBoomerWeaponMode::Torpedo => FpsBoomerWeaponMode::CruiseMissile,
+                FpsBoomerWeaponMode::CruiseMissile => FpsBoomerWeaponMode::Torpedo,
+            };
+            FpsSovYuriOutcome::consumed(match mode {
+                FpsBoomerWeaponMode::Torpedo => "雷鸣潜艇：鱼雷",
+                FpsBoomerWeaponMode::CruiseMissile => "雷鸣潜艇：巡航导弹",
+            })
+        }
+        "HTK" | "FLAKT" | "SAPC" | "YAPC" => {
+            let count = sim
+                .substrate
+                .entities
+                .get(id)
+                .and_then(|entity| entity.passenger_role().cargo().map(|cargo| cargo.count()))
+                .unwrap_or(0);
+            if count == 0 {
+                return FpsSovYuriOutcome::consumed("货舱为空");
+            }
+            fps_transport_unload(sim, id, rules, overlay_registry, effects);
+            FpsSovYuriOutcome::consumed(format!("全部卸下 {count} 名乘客"))
+        }
+        _ => FpsSovYuriOutcome::default(),
+    }
+}
+
+fn war_miner_return_to_refinery(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let Some(dock_types) = sim
+        .substrate
+        .entities
+        .get(id)
+        .and_then(|entity| {
+            entity
+                .miner
+                .as_ref()
+                .map(|_| sim.object_type(entity.type_ref(), rules))
+        })
+        .flatten()
+        .map(|object| object.dock.clone())
+        .filter(|dock| !dock.is_empty())
+    else {
+        return FpsSovYuriOutcome::consumed("该采矿车没有配置精炼厂坞");
+    };
+    let Some(bay) = crate::sim::miner::miner_system::find_docking_bay(
+        sim,
+        rules,
+        id,
+        &dock_types,
+        false,
+        false,
+        effects,
+    ) else {
+        return FpsSovYuriOutcome::consumed("没有可用的精炼厂");
+    };
+    let _ = sim.assign_destination_represented(
+        id,
+        Some(NavTargetRef::object(bay)),
+        rules,
+        overlay_registry,
+        effects,
+    );
+    let now = sim.session.binary_frame();
+    let _ = sim.mission_queue_exact(
+        id,
+        MissionId::from_known(MissionType::Harvest),
+        1,
+        now,
+        &LiveReadyInputProvider { rules },
+    );
+    let mut outcome = FpsSovYuriOutcome::consumed("正在返回精炼厂");
+    outcome.new_attached_id = Some(bay);
+    outcome.tracer = tracer(sim, id, bay, [0.9, 0.9, 0.4], false);
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Boris laser airstrike
+// ---------------------------------------------------------------------------
+
+/// Boris' Left Click in `LaserAirstrike` mode: lock the aimed enemy building
+/// (or a friendly one under Ctrl force-fire) for `AirstrikeClass::StartStrike`,
+/// summoning the real MiGs through `create_airstrike_aircraft`. In `Rifle`
+/// mode this returns `None` so the ordinary `AKM` bullet fires.
+pub fn fps_boris_laser_airstrike(
+    sim: &mut Simulation,
+    state: &FpsSovYuriModeState,
+    id: u64,
+    aim: FpsSovYuriAim,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> Option<FpsSovYuriOutcome> {
+    let upper = type_name(sim, id)?;
+    if upper != "BORIS" {
+        return None;
+    }
+    if state
+        .boris_mode
+        .get(&id)
+        .copied()
+        .unwrap_or_default()
+        != FpsBorisWeaponMode::LaserAirstrike
+    {
+        return None;
+    }
+    let target = aim.target_id?;
+    let target_entity = sim.substrate.entities.get(target)?;
+    if target_entity.category() != EntityCategory::Structure {
+        return None;
+    }
+    let owner = sim
+        .substrate
+        .entities
+        .get(id)
+        .map(GameEntity::owner)?;
+    if !aim.force_fire && is_ally(sim, owner, target_entity.owner()) {
+        return Some(FpsSovYuriOutcome::consumed("不能对友军建筑呼叫空袭"));
+    }
+    let linked = sim
+        .substrate
+        .entities
+        .get(id)
+        .is_some_and(|entity| entity.airstrike_link().is_some() || entity.has_airstrike_marker());
+    if !linked {
+        return Some(FpsSovYuriOutcome::consumed("没有可用的空袭支援"));
+    }
+    sim.airstrike_detonation(id, Some(target), rules, effects);
+    let mut outcome = FpsSovYuriOutcome::consumed("激光指示已锁定，米格即将空袭");
+    outcome.tracer = Some((
+        entity_world(sim, id).unwrap_or([0.0; 3]),
+        entity_world(sim, target).unwrap_or_else(|| {
+            aim.cell
+                .map(cell_world)
+                .unwrap_or([0.0; 3])
+        }),
+        [1.0, 0.15, 0.1],
+        true,
+    ));
+    Some(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Spawn-manager missiles (V3, Dreadnought, Boomer)
+// ---------------------------------------------------------------------------
+
+/// Fire the aimed missile volley of a `V3`, `DRED`/`DREAD` or a Boomer in
+/// `CruiseMissile` mode.
+///
+/// The parent's `SpawnManagerState` owns the pool: the docked `ReadyDocked`
+/// slots are the available rounds, the slot timers enforce
+/// `SpawnReloadRate`/`SpawnRegenRate`, and the manager's `SpawnTimer` enforces
+/// the inter-launch cadence. This function only hands the target to the
+/// manager and asks it to run; the manager launches the real
+/// `V3ROCKET`/`DMISL`/`CMISL` children in the world, so AA defenses can
+/// intercept them in flight. The volley size is exactly the ready subset of
+/// `slots()`, never an invented count.
+pub fn fps_try_fire_spawner_missiles(
+    sim: &mut Simulation,
+    state: &FpsSovYuriModeState,
+    id: u64,
+    aim: FpsSovYuriAim,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> Option<FpsSovYuriOutcome> {
+    let upper = type_name(sim, id)?;
+    let expected_type = match upper.as_str() {
+        "V3" => "V3ROCKET",
+        "DRED" | "DREAD" => "DMISL",
+        "BSUB" => {
+            let cruise_mode = state
+                .boomer_mode
+                .get(&id)
+                .copied()
+                .unwrap_or_default()
+                == FpsBoomerWeaponMode::CruiseMissile;
+            let non_water_aim = aim
+                .target_id
+                .and_then(|tid| sim.substrate.entities.get(tid))
+                .is_some_and(|ent| {
+                    ent.category() == EntityCategory::Structure
+                        || !sim
+                            .object_type(ent.type_ref(), rules)
+                            .is_some_and(|o| o.naval || o.underwater)
+                })
+                || aim.cell.or_else(|| {
+                    aim.world.map(|[wx, _, wz]| {
+                        (wx.max(0.0).floor() as u16, wz.max(0.0).floor() as u16)
+                    })
+                }).is_some_and(|(rx, ry)| {
+                    sim.resolved_terrain.as_ref().is_some_and(|t| {
+                        t.cell(rx, ry).is_some_and(|c| {
+                            c.land_type != crate::rules::terrain_rules::LandType::Water as u8
+                        })
+                    })
+                });
+            if !cruise_mode && !non_water_aim {
+                return None;
+            }
+            "CMISL"
+        }
+        _ => return None,
+    };
+    let target = aim_target_kind(&aim)?;
+    let frame = sim.session.binary_frame() as i32;
+    let (slots_len, ready, timer_left, pool_name, mode) = {
+        let entity = sim.substrate.entities.get(id)?;
+        let manager = entity.spawn_manager.as_ref()?;
+        let pool_name = sim.interner.resolve(manager.spawn_type()).to_ascii_uppercase();
+        (
+            manager.slots().len(),
+            manager
+                .slots()
+                .iter()
+                .filter(|slot| slot.state() == SpawnSlotState::ReadyDocked)
+                .count(),
+            manager.spawn_timer().remaining(frame),
+            pool_name,
+            manager.mode(),
+        )
+    };
+    if !pool_name.eq_ignore_ascii_case(expected_type) {
+        return None;
+    }
+    if ready == 0 || mode == SpawnManagerMode::Returning {
+        return Some(FpsSovYuriOutcome::consumed(format!(
+            "导弹舱装填中（0/{slots_len}）"
+        )));
+    }
+    if timer_left > 0 {
+        return Some(FpsSovYuriOutcome::consumed(format!(
+            "导弹发射器冷却中（{timer_left} 帧）"
+        )));
+    }
+    if let Some(manager) = sim
+        .substrate
+        .entities
+        .get_mut(id)
+        .and_then(|entity| entity.spawn_manager.as_mut())
+    {
+        manager.set_target(Some(target));
+    }
+    // The 20/10-frame manager AI gate is the native cadence; a call that lands
+    // between visits queues the target and the next visit launches.
+    crate::sim::spawn_manager::spawn_manager_ai(sim, rules, id, overlay_registry, effects);
+    let mut outcome = FpsSovYuriOutcome::consumed(format!(
+        "导弹已锁定目标：{ready}/{slots_len} 枚待发"
+    ));
+    outcome.tracer = Some((
+        entity_world(sim, id).unwrap_or([0.0; 3]),
+        match target {
+            TargetKind::Entity(target) => entity_world(sim, target),
+            TargetKind::Cell(rx, ry) => Some(cell_world((rx, ry))),
+        }
+        .unwrap_or([0.0; 3]),
+        [0.85, 0.9, 1.0],
+        true,
+    ));
+    Some(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Virus toxic cloud
+// ---------------------------------------------------------------------------
+
+/// A `VIRUS` kill leaves a timed poison cloud at the victim's death cell.
+pub fn fps_virus_on_kill_spawn_cloud(
+    sim: &Simulation,
+    state: &mut FpsSovYuriModeState,
+    virus_id: u64,
+    victim_id: u64,
+    force_fire: bool,
+    rules: &RuleSet,
+) -> bool {
+    if type_name(sim, virus_id).as_deref() != Some("VIRUS") {
+        return false;
+    }
+    let (Some(virus), Some(victim)) = (
+        sim.substrate.entities.get(virus_id),
+        sim.substrate.entities.get(victim_id),
+    ) else {
+        return false;
+    };
+    if victim.category() != EntityCategory::Infantry
+        || (victim.health.current() > 0 && victim.lifecycle.object_alive())
+    {
+        return false;
+    }
+    let Some(object) = sim.object_type(virus.type_ref(), rules) else {
+        return false;
+    };
+    let damage = primary_weapon(virus, object, rules)
+        .map_or(VIRUS_CLOUD_FALLBACK_DAMAGE, |weapon| weapon.damage.max(1));
+    let warhead = primary_weapon(virus, object, rules)
+        .and_then(|weapon| weapon.warhead.as_deref())
+        .map(|name| sim.interner.intern(name))
+        .unwrap_or_else(|| sim.interner.intern(&rules.bridge_warheads.c4_name));
+    state.virus_clouds.push(FpsVirusCloud {
+        owner: virus.owner(),
+        owner_id: virus_id,
+        rx: victim.position.rx(),
+        ry: victim.position.ry(),
+        damage,
+        radius_cells: VIRUS_CLOUD_RADIUS_CELLS,
+        ticks_left: VIRUS_CLOUD_TICKS,
+        tick_interval: VIRUS_CLOUD_INTERVAL,
+        tick_accum: 0,
+        force_fire,
+        warhead,
+    });
+    true
+}
+
+/// Advance every live virus cloud. Each pulse damages non-friendly (or, under
+/// force-fire, all non-immune) infantry inside the cloud. Returns the number
+/// of clouds still alive.
+pub fn fps_step_virus_clouds(
+    sim: &mut Simulation,
+    state: &mut FpsSovYuriModeState,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> usize {
+    let clouds = std::mem::take(&mut state.virus_clouds);
+    let mut remaining = Vec::with_capacity(clouds.len());
+    for mut cloud in clouds {
+        cloud.ticks_left = cloud.ticks_left.saturating_sub(1);
+        cloud.tick_accum = cloud.tick_accum.saturating_add(1);
+        if cloud.tick_accum >= cloud.tick_interval.max(1) {
+            cloud.tick_accum = 0;
+            let victims: Vec<u64> = sim
+                .substrate
+                .entities
+                .iter_sorted()
+                .filter_map(|(id, entity)| {
+                    if entity.category() != EntityCategory::Infantry || id == cloud.owner_id {
+                        return None;
+                    }
+                    if !entity.lifecycle.object_alive()
+                        || entity.lifecycle.in_limbo()
+                        || entity.health.current() <= 0
+                    {
+                        return None;
+                    }
+                    if !cloud.force_fire && is_ally(sim, cloud.owner, entity.owner()) {
+                        return None;
+                    }
+                    let object = sim.object_type(entity.type_ref(), rules)?;
+                    if object.immune || object.immune_to_poison {
+                        return None;
+                    }
+                    let cell = (entity.position.rx(), entity.position.ry());
+                    (cell_distance_cells((cloud.rx, cloud.ry), cell) <= cloud.radius_cells)
+                        .then_some(id)
+                })
+                .collect();
+            for victim in victims {
+                let event = EntityDamageEvent::direct_receiver(
+                    victim,
+                    cloud.damage,
+                    0,
+                    cloud.owner_id,
+                    Some(cloud.owner),
+                    cloud.warhead,
+                    ReceiverCallFlags {
+                        ignore_defenses: false,
+                        arg6: false,
+                    },
+                );
+                sim.commit_direct_damage_receiver(rules, overlay_registry, event, effects);
+            }
+        }
+        if cloud.ticks_left > 0 {
+            remaining.push(cloud);
+        }
+    }
+    state.virus_clouds = remaining;
+    state.virus_clouds.len()
+}
+
+// ---------------------------------------------------------------------------
+// Mastermind overload
+// ---------------------------------------------------------------------------
+
+/// One FPS tick of the Mastermind overload (`CaptureManagerClass::Update
+/// @ 0x00471A50`). While the captive count exceeds `OverloadCount[0]`, the
+/// matching `OverloadFrames=` row gates a self-hit with `C4Warhead=`.
+/// Returns the damage applied this tick (0 when no pulse fired).
+pub fn fps_step_mastermind_overload(
+    sim: &mut Simulation,
+    mode: &mut FpsSovYuriModeState,
+    mind_id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> i32 {
+    let Some((count, pip)) = sim
+        .substrate
+        .entities
+        .get(mind_id)
+        .and_then(|entity| entity.capture_manager.as_ref())
+        .map(|manager| {
+            let count = manager.count();
+            (count, manager.overload_pip_state(count))
+        })
+    else {
+        let _ = mode.mastermind_overload_tick.remove(&mind_id);
+        return 0;
+    };
+    let Some(&first) = rules.mind_control.overload_count.first() else {
+        let _ = mode.mastermind_overload_tick.remove(&mind_id);
+        return 0;
+    };
+    if count <= first || pip.is_none() {
+        let _ = mode.mastermind_overload_tick.remove(&mind_id);
+        return 0;
+    }
+    let mut index = 0usize;
+    while index + 1 < rules.mind_control.overload_count.len() {
+        index += 1;
+        if count <= rules.mind_control.overload_count[index] {
+            break;
+        }
+    }
+    let frames = rules
+        .mind_control
+        .overload_frames
+        .get(index)
+        .copied()
+        .unwrap_or(0)
+        .max(1) as u32;
+    let tick = mode.mastermind_overload_tick.entry(mind_id).or_insert(0);
+    *tick = tick.wrapping_add(1);
+    if *tick < frames {
+        return 0;
+    }
+    *tick = 0;
+    let damage = rules
+        .mind_control
+        .overload_damage
+        .get(index)
+        .copied()
+        .unwrap_or(0);
+    if damage <= 0 {
+        return 0;
+    }
+    let warhead = sim.interner.intern(&rules.bridge_warheads.c4_name);
+    let event = EntityDamageEvent::direct_receiver(
+        mind_id,
+        damage,
+        0,
+        RAD_NO_ATTACKER,
+        None,
+        warhead,
+        ReceiverCallFlags {
+            ignore_defenses: true,
+            arg6: false,
+        },
+    );
+    sim.commit_direct_damage_receiver(rules, overlay_registry, event, effects);
+    damage
+}
+
+// ---------------------------------------------------------------------------
+// Floating Disc hover
+// ---------------------------------------------------------------------------
+
+/// A `DISK` hovering directly above a hostile (or force-fired) building
+/// applies one of three effects every `DISK_HOVER_PERIOD` ticks:
+///
+/// - a power plant (`Power>0`) blackouts the victim house,
+/// - a refinery (`Refinery=yes`) has credits siphoned to the disc owner,
+/// - a building with a primary weapon has its rearm timer stunned.
+pub fn fps_step_floating_disc_hover(
+    sim: &mut Simulation,
+    mode: &mut FpsSovYuriModeState,
+    disk_id: u64,
+    force_fire: bool,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsSovYuriOutcome {
+    let _ = (overlay_registry, effects);
+    if type_name(sim, disk_id).as_deref() != Some("DISK") {
+        return FpsSovYuriOutcome::default();
+    }
+    let Some(disk_cell) = entity_cell(sim, disk_id) else {
+        return FpsSovYuriOutcome::default();
+    };
+    let Some(building_id) = sim.substrate.occupancy.first_building_on_layer(
+        disk_cell.0,
+        disk_cell.1,
+        MovementLayer::Ground,
+    ) else {
+        let _ = mode.disk_hover_tick.remove(&disk_id);
+        return FpsSovYuriOutcome::consumed("下方没有建筑");
+    };
+    let (Some(disk_owner), Some(building_owner), Some(object)) = (
+        sim.substrate.entities.get(disk_id).map(GameEntity::owner),
+        sim.substrate
+            .entities
+            .get(building_id)
+            .map(GameEntity::owner),
+        object_of(sim, building_id, rules),
+    ) else {
+        return FpsSovYuriOutcome::default();
+    };
+    if !force_fire && is_ally(sim, disk_owner, building_owner) {
+        let _ = mode.disk_hover_tick.remove(&disk_id);
+        return FpsSovYuriOutcome::consumed("不能干扰友军建筑");
+    }
+    let tick = mode.disk_hover_tick.entry(disk_id).or_insert(0);
+    *tick = tick.wrapping_add(1);
+    if *tick % DISK_HOVER_PERIOD != 0 {
+        return FpsSovYuriOutcome::silent();
+    }
+    let (is_power_plant, is_refinery) = (object.power > 0, object.refinery);
+    let is_defense =
+        !is_power_plant && !is_refinery && has_primary_weapon(sim, building_id, rules);
+    let frame = sim.session.binary_frame();
+    let mut outcome = FpsSovYuriOutcome::silent();
+    if is_power_plant {
+        sim.power_states
+            .house_mut(building_owner)
+            .start_blackout(frame, DISK_BLACKOUT_FRAMES);
+        outcome.message = Some("悬浮飞碟切断了电力供应".to_owned());
+    } else if is_refinery {
+        let available = sim
+            .houses
+            .get(&building_owner)
+            .map_or(0, |house| house.economy().credits());
+        let siphon = available.clamp(0, DISK_REFINERY_SIPHON_CREDITS);
+        if siphon > 0 {
+            if let Some(house) = sim.houses.get_mut(&building_owner) {
+                house.economy_mut().add_credits(-siphon);
+            }
+            if let Some(house) = sim.houses.get_mut(&disk_owner) {
+                house.economy_mut().add_credits(siphon);
+            }
+        }
+        outcome.message = Some(format!("悬浮飞碟吸取资金 +{siphon}"));
+    } else if is_defense {
+        if let Some(building) = sim.substrate.entities.get_mut(building_id) {
+            building
+                .rearm_timer
+                .start(frame as i32, DISK_DEFENSE_STUN_FRAMES);
+        }
+        outcome.message = Some("悬浮飞碟瘫痪了防御武器".to_owned());
+    } else {
+        outcome.message = Some("悬浮飞碟悬浮于目标上方".to_owned());
+    }
+    outcome.tracer = tracer(sim, disk_id, building_id, [1.0, 0.2, 0.9], true);
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Magnetron dual attack
+// ---------------------------------------------------------------------------
+
+/// `TELE` Magnetron left click. Vehicles levitate on the shared FPS magnet
+/// beam; buildings cannot be lifted, so they take the direct Mag-beam weapon
+/// attack instead.
+pub fn fps_magnetron_dual_attack(
+    sim: &mut Simulation,
+    id: u64,
+    target_id: u64,
+    aim_world: [f32; 3],
+    force_fire: bool,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> Option<FpsSovYuriOutcome> {
+    if type_name(sim, id).as_deref() != Some("TELE") || !is_live(sim, target_id) {
+        return None;
+    }
+    let (caster_owner, target_owner, target_category) = {
+        let caster = sim.substrate.entities.get(id)?;
+        let target = sim.substrate.entities.get(target_id)?;
+        (caster.owner(), target.owner(), target.category())
+    };
+    if !force_fire && is_ally(sim, caster_owner, target_owner) {
+        return Some(FpsSovYuriOutcome::consumed("不能对友军使用磁暴光束"));
+    }
+    match target_category {
+        EntityCategory::Structure => {
+            fps_magnetron_building_beam(
+                sim,
+                id,
+                target_id,
+                force_fire,
+                rules,
+                overlay_registry,
+                effects,
+            )
+        }
+        EntityCategory::Unit => {
+            if fps_magnetron_vehicle_beam(sim, id, target_id, aim_world) {
+                let mut outcome = FpsSovYuriOutcome::consumed("磁暴光束已举起载具");
+                outcome.new_attached_id = Some(target_id);
+                outcome.tracer = tracer(sim, id, target_id, [0.7, 0.85, 1.0], false);
+                Some(outcome)
+            } else {
+                Some(FpsSovYuriOutcome::consumed("无法举起该载具"))
+            }
+        }
+        _ => Some(FpsSovYuriOutcome::consumed("磁暴光束只能作用于载具或建筑")),
+    }
+}
+
+/// Levitate/pull a vehicle on the existing FPS magnet beam. Release crash
+/// damage is applied by `step_fps_magnetron`/`step_fps_magnet_falling`.
+pub fn fps_magnetron_vehicle_beam(
+    sim: &mut Simulation,
+    id: u64,
+    target_id: u64,
+    aim_world: [f32; 3],
+) -> bool {
+    if type_name(sim, id).as_deref() != Some("TELE") || !is_live(sim, target_id) {
+        return false;
+    }
+    if sim
+        .substrate
+        .entities
+        .get(target_id)
+        .is_some_and(|target| target.category() != EntityCategory::Unit)
+    {
+        return false;
+    }
+    let _ = sim.set_fps_magnet_beam(Some((id, Some(target_id), aim_world)));
+    true
+}
+
+/// A building cannot be lifted, so the Magnetron fires its Mag-beam weapon
+/// directly through the shared fire transaction.
+pub fn fps_magnetron_building_beam(
+    sim: &mut Simulation,
+    id: u64,
+    target_id: u64,
+    force_fire: bool,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> Option<FpsSovYuriOutcome> {
+    if type_name(sim, id).as_deref() != Some("TELE") || !is_live(sim, target_id) {
+        return None;
+    }
+    let (caster_owner, target_owner, target_category) = {
+        let caster = sim.substrate.entities.get(id)?;
+        let target = sim.substrate.entities.get(target_id)?;
+        (caster.owner(), target.owner(), target.category())
+    };
+    if target_category != EntityCategory::Structure {
+        return None;
+    }
+    if !force_fire && is_ally(sim, caster_owner, target_owner) {
+        return Some(FpsSovYuriOutcome::consumed("不能对友军建筑使用磁暴光束"));
+    }
+    let target = TargetKind::Entity(target_id);
+    let error = crate::sim::combat::fire_error_world::FireSubject {
+        world: &*sim,
+        rules,
+        overlay_registry,
+        fog: None,
+        firer: sim.substrate.entities.get(id)?,
+        obj: object_of(sim, id, rules)?,
+        target: Some(target),
+        weapon_index: 0,
+    }
+    .fire_error(true);
+    if error != crate::sim::combat::fire_error::FireError::Ok {
+        return Some(FpsSovYuriOutcome::consumed("磁暴光束无法击中该建筑"));
+    }
+    let _ = sim.commit_fire_visit(
+        crate::sim::combat::world_fire::FireVisit::Direct {
+            id,
+            target,
+            weapon_index: 0,
+        },
+        rules,
+        overlay_registry,
+        effects,
+    );
+    let mut outcome = FpsSovYuriOutcome::consumed("磁暴光束轰击建筑");
+    outcome.tracer = tracer(sim, id, target_id, [0.7, 0.85, 1.0], true);
+    Some(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Chaos Drone gas
+// ---------------------------------------------------------------------------
+
+/// `CAOS` nerve gas: every hostile infantryman/vehicle within
+/// `CHAOS_GAS_RADIUS_CELLS` becomes berserk (`TechnoClass+0x298`) and attacks
+/// its own side. Returns how many units were newly affected.
+pub fn fps_chaos_drone_gas(
+    sim: &mut Simulation,
+    id: u64,
+    force_fire: bool,
+    rules: &RuleSet,
+) -> usize {
+    if type_name(sim, id).as_deref() != Some("CAOS") {
+        return 0;
+    }
+    let Some(owner) = sim.substrate.entities.get(id).map(GameEntity::owner) else {
+        return 0;
+    };
+    let Some(center) = entity_cell(sim, id) else {
+        return 0;
+    };
+    let candidates: Vec<u64> = sim
+        .substrate
+        .entities
+        .iter_sorted()
+        .filter_map(|(victim, entity)| {
+            if victim == id
+                || !matches!(
+                    entity.category(),
+                    EntityCategory::Infantry | EntityCategory::Unit
+                )
+                || !is_live(sim, victim)
+            {
+                return None;
+            }
+            if !force_fire && is_ally(sim, owner, entity.owner()) {
+                return None;
+            }
+            let cell = (entity.position.rx(), entity.position.ry());
+            (cell_distance_cells(center, cell) <= CHAOS_GAS_RADIUS_CELLS).then_some(victim)
+        })
+        .collect();
+    let mut affected = 0;
+    for victim in candidates {
+        if let Some(entity) = sim.substrate.entities.get_mut(victim)
+            && entity.berserk.start(CHAOS_GAS_BERSERK_FRAMES)
+        {
+            affected += 1;
+        }
+    }
+    let _ = rules;
+    affected
+}
+
+// ---------------------------------------------------------------------------
+// Yuri / Yuri Prime
+// ---------------------------------------------------------------------------
+
+/// `YURI`/`YURIPR` deployed `PsiWave`/`SuperPsiWave` shockwave. Yuri Prime
+/// strictly skips every allied entity; Yuri's wave uses the same ally filter
+/// unless force-fired. Immune-to-psionics targets are skipped. Returns how
+/// many entities were struck.
+pub fn fps_yuri_psi_shockwave(
+    sim: &mut Simulation,
+    id: u64,
+    force_fire: bool,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> usize {
+    let Some(upper) = type_name(sim, id) else {
+        return 0;
+    };
+    if !matches!(upper.as_str(), "YURI" | "YURIPR") {
+        return 0;
+    }
+    let Some((owner, center)) = sim
+        .substrate
+        .entities
+        .get(id)
+        .map(|entity| (entity.owner(), (entity.position.rx(), entity.position.ry())))
+    else {
+        return 0;
+    };
+    let Some((damage, radius_cells, warhead_id)) = (|| {
+        let entity = sim.substrate.entities.get(id)?;
+        let object = sim.object_type(entity.type_ref(), rules)?;
+        let weapon = selected_weapon(entity, object, rules)?;
+        let warhead = rules.weapon_warhead(weapon)?;
+        let warhead_id = weapon
+            .warhead
+            .as_deref()
+            .map(|name| sim.interner.intern(name))?;
+        Some((
+            weapon.damage,
+            warhead.cell_spread_f64.max(0.0) as f32,
+            warhead_id,
+        ))
+    })() else {
+        return 0;
+    };
+    if damage <= 0 {
+        return 0;
+    }
+    let strict_allies = upper == "YURIPR";
+    let victims: Vec<u64> = sim
+        .substrate
+        .entities
+        .iter_sorted()
+        .filter_map(|(victim, entity)| {
+            if victim == id || !is_live(sim, victim) {
+                return None;
+            }
+            let allied = is_ally(sim, owner, entity.owner());
+            if allied && (strict_allies || !force_fire) {
+                return None;
+            }
+            let object = sim.object_type(entity.type_ref(), rules)?;
+            if object.immune
+                || object.immune_to_psionic_weapons
+                || object.immune_to_psionics
+            {
+                return None;
+            }
+            let cell = (entity.position.rx(), entity.position.ry());
+            (cell_distance_cells(center, cell) <= radius_cells).then_some(victim)
+        })
+        .collect();
+    let mut struck = 0;
+    for victim in victims {
+        let event = EntityDamageEvent::direct_receiver(
+            victim,
+            damage,
+            0,
+            id,
+            Some(owner),
+            warhead_id,
+            ReceiverCallFlags {
+                ignore_defenses: false,
+                arg6: false,
+            },
+        );
+        sim.commit_direct_damage_receiver(rules, overlay_registry, event, effects);
+        struck += 1;
+    }
+    let _ = strict_allies;
+    struck
+}
+
+/// Whether this Yuri infantryman may mind-control `target_id`. Stock `YURI`
+/// (warhead `[Controller]`) cannot capture buildings; `YURIPR` (Yuri Prime)
+/// can. The shared owner carries the armour and building gates.
+pub fn fps_yuri_mind_control_admits(
+    sim: &Simulation,
+    yuri_id: u64,
+    target_id: u64,
+    rules: &RuleSet,
+) -> bool {
+    let Some(entity) = sim.substrate.entities.get(yuri_id) else {
+        return false;
+    };
+    let Some(object) = sim.object_type(entity.type_ref(), rules) else {
+        return false;
+    };
+    let Some(weapon) = primary_weapon(entity, object, rules) else {
+        return false;
+    };
+    let Some(warhead) = rules.weapon_warhead(weapon) else {
+        return false;
+    };
+    crate::sim::world::fps_specials_b::fps_mind_control_admits(
+        sim, yuri_id, target_id, warhead, rules,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Per-unit helper adapters
+// ---------------------------------------------------------------------------
+
+/// `DESO` deployed radiation aura step, through the shared deploy-area owner.
+pub fn fps_desolator_radiation_aura_step(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> bool {
+    if type_name(sim, id).as_deref() != Some("DESO") {
+        return false;
+    }
+    if !sim
+        .substrate
+        .entities
+        .get(id)
+        .is_some_and(|entity| entity.infantry_deploy_doing())
+    {
+        return false;
+    }
+    sim.fps_fire_deploy_area_weapon(id, rules, overlay_registry, effects)
+}
+
+/// `SCHP` Siege Chopper: grounded deploy-fire is available when the type has a
+/// deploy weapon and the aircraft is on the ground.
+pub fn fps_siege_chopper_can_ground_attack(
+    sim: &Simulation,
+    id: u64,
+    rules: &RuleSet,
+) -> bool {
+    if type_name(sim, id).as_deref() != Some("SCHP") {
+        return false;
+    }
+    let Some(entity) = sim.substrate.entities.get(id) else {
+        return false;
+    };
+    let Some(object) = sim.object_type(entity.type_ref(), rules) else {
+        return false;
+    };
+    let (_, deployed) = combat_weapon::deploy_weapon(object, entity.veterancy.rank());
+    let grounded = crate::sim::movement::air_movement::current_fly_height(
+        entity,
+        sim.resolved_terrain.as_ref(),
+    ) <= 0;
+    grounded && deployed.is_some()
+}
+
+/// `GATT` spin-down when the Gattling unit is not firing. Returns true when a
+/// decay step was requested.
+pub fn fps_gattling_spin_down(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    effects: FrameEffects<'_>,
+) -> bool {
+    let Some(entity) = sim.substrate.entities.get(id) else {
+        return false;
+    };
+    if entity.attack_target.target().is_some() || entity.gattling.value() <= 0 {
+        return false;
+    }
+    sim.gattling_update(id, rules, 1, effects);
+    true
+}
+
+/// `BRUTE` crush immunity: `OmniCrushResistant=` or an infantryman whose
+/// `Crushable=` key is off.
+pub fn fps_brute_immune_to_crush(object: &ObjectType) -> bool {
+    object.omni_crush_resistant
+        || (object.category == crate::rules::object_type::ObjectCategory::Infantry
+            && !object.crushable)
+}
+
+/// `ZEP` lethal-damage crash check. A Kirov at zero health above ground enters
+/// `FootClass::Crash` instead of vanishing.
+pub fn fps_zeppelin_crash_on_lethal(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> bool {
+    if type_name(sim, id).as_deref() != Some("ZEP") {
+        return false;
+    }
+    let Some(entity) = sim.substrate.entities.get(id) else {
+        return false;
+    };
+    if entity.health.current() > 0 || entity.crash.is_crashing() {
+        return false;
+    }
+    sim.foot_crash(id, None, rules, overlay_registry, effects)
+}
+
+/// `SLAV` liberation: when an `SMIN`/slave refinery master has died, free its
+/// slaves instead of leaving them bound to a dead manager.
+pub fn fps_slave_liberation_check(
+    sim: &mut Simulation,
+    master_id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> bool {
+    let Some(nodes) = sim
+        .substrate
+        .entities
+        .get(master_id)
+        .and_then(|master| master.slave_manager.as_ref())
+        .map(|manager| manager.slaves().count())
+    else {
+        return false;
+    };
+    if nodes == 0 {
+        return false;
+    }
+    let dead = sim.substrate.entities.get(master_id).is_none_or(|master| {
+        !master.lifecycle.object_alive()
+            || master.health.current() <= 0
+            || master.death.is_dying()
+    });
+    if !dead {
+        return false;
+    }
+    sim.free_slaves(master_id, None, None, rules, overlay_registry, effects);
+    true
+}
+
+/// `SQD` Squid grapple: attach the Squid to a vehicle/ship through the shared
+/// parasite owner (the victim AI selects the grapple progression).
+pub fn fps_squid_grapple(
+    sim: &mut Simulation,
+    squid_id: u64,
+    target_id: u64,
+    rules: &RuleSet,
+    effects: FrameEffects<'_>,
+) -> bool {
+    if type_name(sim, squid_id).as_deref() != Some("SQD") {
+        return false;
+    }
+    let Some(target) = sim.substrate.entities.get(target_id) else {
+        return false;
+    };
+    if !matches!(
+        target.category(),
+        EntityCategory::Unit | EntityCategory::Structure
+    ) || !is_live(sim, target_id)
+    {
+        return false;
+    }
+    sim.parasite_attach(squid_id, Some(target_id), rules, effects);
+    sim.substrate
+        .entities
+        .get(target_id)
+        .is_some_and(|target| target.parasite.eater() == Some(squid_id))
+}
+
+/// `SUB` torpedo readiness: the submarine is surfaced/unlimboed and its
+/// primary torpedo weapon resolves.
+pub fn fps_sub_torpedo_ready(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
+    if type_name(sim, id).as_deref() != Some("SUB") {
+        return false;
+    }
+    is_live(sim, id) && has_primary_weapon(sim, id, rules)
+}
+
+/// `DRON` removal check: a Terror Drone's host that has entered a repair bay
+/// or reload bay is repaired, so the drone is expelled and destroyed.
+pub fn fps_terror_drone_eject_check(
+    sim: &mut Simulation,
+    host_id: u64,
+    rules: &RuleSet,
+    effects: FrameEffects<'_>,
+) -> bool {
+    let Some(drone_id) = sim
+        .substrate
+        .entities
+        .get(host_id)
+        .and_then(|host| host.parasite.eater())
+    else {
+        return false;
+    };
+    if type_name(sim, drone_id).as_deref() != Some("DRON") {
+        return false;
+    }
+    let repair_bay = sim
+        .substrate
+        .entities
+        .get(host_id)
+        .filter(|host| host.lifecycle.in_limbo())
+        .and_then(|host| {
+            sim.substrate.occupancy.first_building_on_layer(
+                host.position.rx(),
+                host.position.ry(),
+                MovementLayer::Ground,
+            )
+        })
+        .and_then(|building_id| {
+            sim.substrate
+                .entities
+                .get(building_id)
+                .and_then(|building| sim.object_type(building.type_ref(), rules))
+        })
+        .is_some_and(|object| object.unit_repair || object.unit_reload);
+    if repair_bay {
+        sim.parasite_exit_unit(drone_id, rules, effects);
+        return true;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers used by the engine wiring
+// ---------------------------------------------------------------------------
+
+/// The weapon the FPS path should install for a `VIRUS` cloud: the killer's
+/// primary warhead handle, or the stock C4 warhead when none resolves.
+pub fn fps_virus_cloud_warhead(sim: &Simulation, id: u64, rules: &RuleSet) -> Option<InternedId> {
+    let entity = sim.substrate.entities.get(id)?;
+    let object = sim.object_type(entity.type_ref(), rules)?;
+    Some(
+        primary_weapon(entity, object, rules)
+            .and_then(|weapon| weapon.warhead.as_deref())
+            .map(|name| sim.interner.intern(name))
+            .unwrap_or_else(|| sim.interner.intern(&rules.bridge_warheads.c4_name)),
+    )
+}
+
+/// The `EngineerDamage`/`EngineerCaptureLevel` split is owned by
+/// `engineer_building_action`; this helper only exposes the repair health
+/// factor a caller may use for HUD previews.
+pub fn fps_engineer_repair_factor() -> f64 {
+    ENGINEER_REPAIR_FACTOR
+}
+
+#[cfg(all(test, tests_sim_world_c_o))]
+mod tests {
+    use super::*;
+    use crate::sim::capture_manager::CaptureManagerState;
+    use crate::sim::house_state::HouseState;
+    use crate::sim::world::entry_test_fixture;
+
+    const SOV_YURI_RULES: &str = "\
+[General]\n\
+V3RocketType=V3ROCKET\n\
+DMislType=DMISL\n\
+CMislType=CMISL\n\
+[CombatDamage]\n\
+C4Warhead=SA\n\
+OverloadCount=3,6,10,50\n\
+OverloadDamage=0,50,100,500\n\
+OverloadFrames=30,60,60,60\n\
+[InfantryTypes]\n\
+0=SHK\n\
+1=IVAN\n\
+2=CIVAN\n\
+3=INIT\n\
+4=ENGI\n\
+5=TERROR\n\
+6=BORIS\n\
+7=VIRUS\n\
+8=YURI\n\
+9=YURIPR\n\
+10=GI\n\
+11=GATT\n\
+12=BRUTE\n\
+13=SLAV\n\
+14=DRON\n\
+15=SQD\n\
+[VehicleTypes]\n\
+0=HARV\n\
+1=HTK\n\
+2=SAPC\n\
+3=YAPC\n\
+4=V3\n\
+5=DRED\n\
+6=TELE\n\
+7=CAOS\n\
+8=DTRUCK\n\
+9=MTNK\n\
+10=SUB\n\
+11=SMIN\n\
+12=MIND\n\
+[BuildingTypes]\n\
+0=TESLA\n\
+1=NAPULS\n\
+2=YAREFN\n\
+3=GAPILE\n\
+4=REPAIRBAY\n\
+5=BARRACKS\n\
+[AircraftTypes]\n\
+0=DISK\n\
+1=ZEP\n\
+2=SCHP\n\
+3=BSUB\n\
+4=V3ROCKET\n\
+5=DMISL\n\
+6=CMISL\n\
+7=MIG\n\
+[SHK]\n\
+Strength=130\n\
+Speed=4\n\
+Primary=TeslaZap\n\
+Secondary=TeslaZap\n\
+[IVAN]\n\
+Strength=100\n\
+Speed=4\n\
+Primary=IvanBombGun\n\
+[CIVAN]\n\
+Strength=100\n\
+Speed=4\n\
+Primary=IvanBombGun\n\
+[INIT]\n\
+Strength=75\n\
+Speed=4\n\
+Primary=M60\n\
+[ENGI]\n\
+Strength=75\n\
+Speed=4\n\
+Engineer=yes\n\
+[TERROR]\n\
+Strength=75\n\
+Speed=6\n\
+Explodes=yes\n\
+Primary=TerrorBomb\n\
+[BORIS]\n\
+Strength=200\n\
+Speed=4\n\
+Primary=AKM\n\
+AirstrikeTeam=2\n\
+EliteAirstrikeTeam=2\n\
+AirstrikeTeamType=MIG\n\
+EliteAirstrikeTeamType=MIG\n\
+AirstrikeRechargeTime=100\n\
+EliteAirstrikeRechargeTime=100\n\
+[VIRUS]\n\
+Strength=125\n\
+Speed=4\n\
+Primary=VirusGun\n\
+[YURI]\n\
+Strength=100\n\
+Speed=4\n\
+Deployer=yes\n\
+DeployFire=yes\n\
+DeployFireWeapon=1\n\
+Primary=MindControl\n\
+Secondary=PsiWave\n\
+[YURIPR]\n\
+Strength=200\n\
+Speed=4\n\
+Deployer=yes\n\
+DeployFire=yes\n\
+DeployFireWeapon=1\n\
+Primary=MindControl\n\
+Secondary=SuperPsiWave\n\
+[GI]\n\
+Strength=125\n\
+Speed=4\n\
+Primary=M60\n\
+[GATT]\n\
+Strength=150\n\
+Speed=4\n\
+Primary=M60\n\
+[BRUTE]\n\
+Strength=300\n\
+Armor=none\n\
+Speed=4\n\
+Crushable=no\n\
+Primary=M60\n\
+[SLAV]\n\
+Strength=125\n\
+Speed=4\n\
+Primary=M60\n\
+[DRON]\n\
+Strength=100\n\
+Speed=8\n\
+Primary=DroneJump\n\
+[SQD]\n\
+Strength=100\n\
+Speed=6\n\
+Primary=SquidGrab\n\
+[HARV]\n\
+Strength=1000\n\
+Armor=heavy\n\
+Speed=4\n\
+Harvester=yes\n\
+Storage=20\n\
+Dock=YAREFN\n\
+Primary=M60\n\
+[HTK]\n\
+Strength=200\n\
+Armor=light\n\
+Speed=6\n\
+Passengers=5\n\
+[YAPC]\n\
+Strength=250\n\
+Armor=light\n\
+Speed=5\n\
+Passengers=5\n\
+[V3]\n\
+Strength=200\n\
+Armor=light\n\
+Speed=5\n\
+Spawns=V3ROCKET\n\
+SpawnsNumber=1\n\
+SpawnRegenRate=300\n\
+SpawnReloadRate=60\n\
+Primary=V3Launcher\n\
+[DRED]\n\
+Strength=800\n\
+Armor=heavy\n\
+Speed=4\n\
+Spawns=DMISL\n\
+SpawnsNumber=2\n\
+SpawnRegenRate=300\n\
+SpawnReloadRate=80\n\
+Primary=Torpedo\n\
+[TELE]\n\
+Strength=300\n\
+Armor=light\n\
+Speed=6\n\
+Primary=MagnetBeam\n\
+[CAOS]\n\
+Strength=200\n\
+Armor=light\n\
+Speed=8\n\
+Primary=M60\n\
+[DTRUCK]\n\
+Strength=200\n\
+Speed=4\n\
+Explodes=yes\n\
+Primary=DemolitionCharge\n\
+[MTNK]\n\
+Strength=400\n\
+Armor=heavy\n\
+Speed=5\n\
+Primary=M60\n\
+[SUB]\n\
+Strength=400\n\
+Armor=heavy\n\
+Speed=5\n\
+Primary=Torpedo\n\
+[SMIN]\n\
+Strength=2000\n\
+Armor=heavy\n\
+Speed=3\n\
+Enslaves=SLAV\n\
+SlavesNumber=2\n\
+Primary=M60\n\
+[MIND]\n\
+Strength=500\n\
+Armor=heavy\n\
+Speed=4\n\
+Primary=MultipleMindControlTank\n\
+[TESLA]\n\
+Strength=600\n\
+Armor=steel\n\
+Power=-75\n\
+Overpowerable=yes\n\
+Foundation=1x1\n\
+Primary=TeslaZap\n\
+[NAPULS]\n\
+Strength=750\n\
+Armor=steel\n\
+Power=100\n\
+Foundation=2x2\n\
+[YAREFN]\n\
+Strength=1000\n\
+Armor=wood\n\
+Refinery=yes\n\
+Foundation=3x2\n\
+DockUnload=yes\n\
+[GAPILE]\n\
+Strength=500\n\
+Armor=steel\n\
+Power=-50\n\
+Foundation=1x1\n\
+Primary=M60\n\
+[REPAIRBAY]\n\
+Strength=800\n\
+Armor=steel\n\
+UnitRepair=yes\n\
+Foundation=3x3\n\
+[BARRACKS]\n\
+Strength=500\n\
+Armor=wood\n\
+CanBeOccupied=yes\n\
+Foundation=2x2\n\
+CanOccupyFire=yes\n\
+[SAPC]\n\
+Strength=250\n\
+Armor=light\n\
+Speed=6\n\
+Passengers=5\n\
+[DISK]\n\
+Strength=400\n\
+Armor=light\n\
+Speed=10\n\
+Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+Primary=DiskLaser\n\
+[ZEP]\n\
+Strength=2000\n\
+Armor=heavy\n\
+Speed=4\n\
+Locomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\n\
+JumpJet=yes\n\
+BalloonHover=yes\n\
+Primary=M60\n\
+[SCHP]\n\
+Strength=300\n\
+Armor=light\n\
+Speed=8\n\
+Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+Deployer=yes\n\
+DeployFire=yes\n\
+Primary=M60\n\
+Secondary=M60\n\
+[BSUB]\n\
+Strength=800\n\
+Armor=heavy\n\
+Speed=4\n\
+Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+Spawns=CMISL\n\
+SpawnsNumber=2\n\
+SpawnRegenRate=300\n\
+SpawnReloadRate=80\n\
+Primary=Torpedo\n\
+[V3ROCKET]\n\
+Strength=100\n\
+Armor=none\n\
+Speed=12\n\
+MissileSpawn=yes\n\
+Locomotor={B7B49766-E576-11D3-9BD9-00104B972FE8}\n\
+[DMISL]\n\
+Strength=100\n\
+Armor=none\n\
+Speed=12\n\
+MissileSpawn=yes\n\
+Locomotor={B7B49766-E576-11D3-9BD9-00104B972FE8}\n\
+[CMISL]\n\
+Strength=100\n\
+Armor=none\n\
+Speed=12\n\
+MissileSpawn=yes\n\
+Locomotor={B7B49766-E576-11D3-9BD9-00104B972FE8}\n\
+[MIG]\n\
+Strength=200\n\
+Armor=light\n\
+Speed=14\n\
+Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+Primary=M60\n\
+[TeslaZap]\n\
+Damage=20\n\
+ROF=60\n\
+Range=6\n\
+Projectile=Invisible\n\
+Warhead=TeslaWH\n\
+[IvanBombGun]\n\
+Damage=0\n\
+ROF=100\n\
+Range=3\n\
+Projectile=Invisible\n\
+Warhead=IvanWH\n\
+[AKM]\n\
+Damage=20\n\
+ROF=15\n\
+Range=6\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
+[M60]\n\
+Damage=15\n\
+ROF=20\n\
+Range=5\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
+[VirusGun]\n\
+Damage=25\n\
+ROF=30\n\
+Range=5\n\
+Projectile=Invisible\n\
+Warhead=VirusWH\n\
+[DroneJump]\n\
+Damage=50\n\
+ROF=100\n\
+Range=1\n\
+Projectile=Invisible\n\
+Warhead=ParasiteWH\n\
+[SquidGrab]\n\
+Damage=50\n\
+ROF=100\n\
+Range=2\n\
+Projectile=Invisible\n\
+Warhead=ParasiteWH\n\
+[MindControl]\n\
+Damage=1\n\
+ROF=200\n\
+Range=7\n\
+Projectile=Invisible\n\
+Warhead=Controller\n\
+[PsiWave]\n\
+Damage=50\n\
+ROF=50\n\
+Range=1\n\
+AreaFire=yes\n\
+Projectile=Invisible\n\
+Warhead=PsiPulse\n\
+[SuperPsiWave]\n\
+Damage=100\n\
+ROF=50\n\
+Range=1\n\
+AreaFire=yes\n\
+Projectile=Invisible\n\
+Warhead=SuperPsiWaveWH\n\
+[V3Launcher]\n\
+Damage=1\n\
+ROF=100\n\
+Range=25\n\
+Spawner=yes\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
+[Torpedo]\n\
+Damage=50\n\
+ROF=80\n\
+Range=8\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
+[MagnetBeam]\n\
+Damage=20\n\
+ROF=60\n\
+Range=8\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
+[MultipleMindControlTank]\n\
+Damage=3\n\
+ROF=10\n\
+Range=6\n\
+InfiniteMindControl=yes\n\
+Projectile=Invisible\n\
+Warhead=Controller\n\
+[DemolitionCharge]\n\
+Damage=400\n\
+ROF=100\n\
+Range=1\n\
+RadLevel=500\n\
+Suicide=yes\n\
+Projectile=Invisible\n\
+Warhead=Super\n\
+[DiskLaser]\n\
+Damage=50\n\
+ROF=60\n\
+Range=8\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
+[Warheads]\n\
+0=SA\n\
+1=Super\n\
+2=TeslaWH\n\
+3=IvanWH\n\
+4=VirusWH\n\
+5=ParasiteWH\n\
+6=Controller\n\
+7=PsiPulse\n\
+8=SuperPsiWaveWH\n\
+[SA]\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[Super]\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[TeslaWH]\n\
+ElectricAssault=yes\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[IvanWH]\n\
+IvanBomb=yes\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[VirusWH]\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[ParasiteWH]\n\
+Parasite=yes\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[Controller]\n\
+MindControl=yes\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[PsiPulse]\n\
+CellSpread=3\n\
+AffectsAllies=no\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[SuperPsiWaveWH]\n\
+CellSpread=3\n\
+AffectsAllies=no\n\
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+[Projectiles]\n\
+0=Invisible\n\
+[Invisible]\n\
+Inviso=yes\n\
+";
+
+    fn fixture() -> (Simulation, RuleSet) {
+        let (mut sim, rules, _registry) = entry_test_fixture::fixture_with_rules(SOV_YURI_RULES);
+        let owner = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(owner, 0, None, true, 10_000, 10));
+        let enemy = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(enemy, 0, None, true, 10_000, 10));
+        sim.session.set_current_house_for_test(Some(owner));
+        (sim, rules)
+    }
+
+    fn spawn(sim: &mut Simulation, rules: &RuleSet, kind: &str, owner: &str, rx: u16, ry: u16) -> u64 {
+        sim.spawn_object(kind, owner, rx, ry, 0, rules)
+            .unwrap_or_else(|| panic!("spawn {kind}"))
+    }
+
+    fn aim_at(target: u64) -> FpsSovYuriAim {
+        FpsSovYuriAim {
+            target_id: Some(target),
+            ..FpsSovYuriAim::default()
+        }
+    }
+
+    #[test]
+    fn boris_and_boomer_r_toggle_their_weapon_modes() {
+        let (mut sim, rules) = fixture();
+        let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
+        let boomer = spawn(&mut sim, &rules, "BSUB", "Russians", 12, 10);
+        let mut state = FpsSovYuriModeState::default();
+
+        let out = fps_sov_yuri_special_r(&mut sim, &mut state, boris, &rules, None, FrameEffects::default());
+        assert!(out.consumed);
+        assert_eq!(state.boris_mode.get(&boris), Some(&FpsBorisWeaponMode::LaserAirstrike));
+        assert!(out.message.as_deref().unwrap().contains("激光"));
+
+        let out = fps_sov_yuri_special_r(&mut sim, &mut state, boomer, &rules, None, FrameEffects::default());
+        assert!(out.consumed);
+        assert_eq!(state.boomer_mode.get(&boomer), Some(&FpsBoomerWeaponMode::CruiseMissile));
+    }
+
+    #[test]
+    fn ivan_plants_a_bomb_on_a_friendly_tank() {
+        let (mut sim, rules) = fixture();
+        let ivan = spawn(&mut sim, &rules, "IVAN", "Americans", 10, 10);
+        let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 11, 10);
+        let mut state = FpsSovYuriModeState::default();
+
+        let out = fps_sov_yuri_interact_f(
+            &mut sim,
+            &mut state,
+            ivan,
+            aim_at(tank),
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(out.consumed, "F is owned by the Ivan interaction");
+        assert_eq!(out.new_attached_id, Some(tank));
+        assert!(sim.bomb_carriers().contains(&tank));
+        assert!(sim.substrate.entities.get(tank).unwrap().bomb.is_some());
+    }
+
+    #[test]
+    fn tesla_trooper_charges_an_adjacent_owned_coil() {
+        let (mut sim, rules) = fixture();
+        let shocked = spawn(&mut sim, &rules, "SHK", "Americans", 10, 10);
+        let coil = spawn(&mut sim, &rules, "TESLA", "Americans", 11, 10);
+        let mut state = FpsSovYuriModeState::default();
+
+        let out = fps_sov_yuri_interact_f(
+            &mut sim,
+            &mut state,
+            shocked,
+            FpsSovYuriAim::default(),
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(out.consumed);
+        assert_eq!(out.new_attached_id, Some(coil));
+        let building = sim.substrate.entities.get(coil).unwrap();
+        assert!(building.building.tesla_charge.chargers().contains(&shocked));
+        assert!(building.building.tesla_charge.is_overpowered());
+    }
+
+    #[test]
+    fn transport_f_boards_a_nearby_friendly_gi() {
+        let (mut sim, rules) = fixture();
+        let apc = spawn(&mut sim, &rules, "SAPC", "Americans", 10, 10);
+        let gi = spawn(&mut sim, &rules, "GI", "Americans", 11, 10);
+        let mut state = FpsSovYuriModeState::default();
+
+        let out = fps_sov_yuri_interact_f(
+            &mut sim,
+            &mut state,
+            apc,
+            FpsSovYuriAim::default(),
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(out.consumed);
+        assert_eq!(out.new_attached_id, Some(gi));
+        assert!(sim.substrate.entities.get(gi).unwrap().lifecycle.in_limbo());
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(apc)
+                .unwrap()
+                .passenger_role()
+                .passenger_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn terrorist_f_self_destructs() {
+        let (mut sim, rules) = fixture();
+        let terror = spawn(&mut sim, &rules, "TERROR", "Americans", 10, 10);
+        let mut state = FpsSovYuriModeState::default();
+        let out = fps_sov_yuri_interact_f(
+            &mut sim,
+            &mut state,
+            terror,
+            FpsSovYuriAim::default(),
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(out.consumed);
+        assert!(
+            sim.substrate
+                .entities
+                .get(terror)
+                .is_none_or(|entity| entity.health.current() <= 0)
+        );
+    }
+
+    #[test]
+    fn mastermind_overload_damages_after_four_captives() {
+        let (mut sim, rules) = fixture();
+        let mind = spawn(&mut sim, &rules, "MIND", "Americans", 10, 10);
+        {
+            let entity = sim.substrate.entities.get_mut(mind).unwrap();
+            entity.capture_manager = Some(Box::new(CaptureManagerState::with_victims_for_test(
+                3,
+                true,
+                &[1, 2, 3, 4],
+            )));
+        }
+        let before = sim.substrate.entities.get(mind).unwrap().health.current();
+        let mut state = FpsSovYuriModeState::default();
+        let mut total = 0;
+        for _ in 0..61 {
+            total += fps_step_mastermind_overload(
+                &mut sim,
+                &mut state,
+                mind,
+                &rules,
+                None,
+                FrameEffects::default(),
+            );
+        }
+        assert!(total > 0, "a damaging overload row must fire");
+        assert!(sim.substrate.entities.get(mind).unwrap().health.current() < before);
+    }
+
+    #[test]
+    fn floating_disc_blackouts_a_power_plant_below_it() {
+        let (mut sim, rules) = fixture();
+        let plant = spawn(&mut sim, &rules, "NAPULS", "Americans", 10, 10);
+        let disk = spawn(&mut sim, &rules, "DISK", "Russians", 10, 10);
+        let mut state = FpsSovYuriModeState::default();
+        state.disk_hover_tick.insert(disk, DISK_HOVER_PERIOD - 1);
+        let out = fps_step_floating_disc_hover(
+            &mut sim,
+            &mut state,
+            disk,
+            false,
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(out.message.as_deref().unwrap().contains("电力"));
+        let owner = sim.interner.intern("Americans");
+        let frame = sim.session.binary_frame();
+        assert!(
+            sim.power_states
+                .get(&owner)
+                .is_some_and(|power| power.blackout_remaining(frame) > 0)
+        );
+        assert!(sim.substrate.entities.get(plant).is_some());
+    }
+
+    #[test]
+    fn virus_kill_cloud_poisons_enemy_infantry() {
+        let (mut sim, rules) = fixture();
+        let virus = spawn(&mut sim, &rules, "VIRUS", "Americans", 10, 10);
+        let victim = spawn(&mut sim, &rules, "GI", "Russians", 10, 11);
+        let walker = spawn(&mut sim, &rules, "GI", "Russians", 11, 11);
+        sim.substrate.entities.get_mut(victim).unwrap().health.set(0);
+        let mut state = FpsSovYuriModeState::default();
+        assert!(fps_virus_on_kill_spawn_cloud(
+            &sim, &mut state, virus, victim, false, &rules
+        ));
+        assert_eq!(state.virus_clouds.len(), 1);
+        let before = sim.substrate.entities.get(walker).unwrap().health.current();
+        for _ in 0..12 {
+            fps_step_virus_clouds(&mut sim, &mut state, &rules, None, FrameEffects::default());
+        }
+        assert!(sim.substrate.entities.get(walker).unwrap().health.current() < before);
+    }
+
+    #[test]
+    fn yuri_prime_shockwave_spares_allies_while_yuri_cannot_capture_buildings() {
+        let (mut sim, rules) = fixture();
+        let prime = spawn(&mut sim, &rules, "YURIPR", "Americans", 10, 10);
+        let ally = spawn(&mut sim, &rules, "GI", "Americans", 11, 10);
+        let foe = spawn(&mut sim, &rules, "GI", "Russians", 10, 11);
+        let ally_before = sim.substrate.entities.get(ally).unwrap().health.current();
+        let foe_before = sim.substrate.entities.get(foe).unwrap().health.current();
+        let struck = fps_yuri_psi_shockwave(
+            &mut sim,
+            prime,
+            true,
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(struck >= 1);
+        assert_eq!(
+            sim.substrate.entities.get(ally).unwrap().health.current(),
+            ally_before,
+            "Yuri Prime strictly skips allied entities even under force-fire"
+        );
+        assert!(sim.substrate.entities.get(foe).unwrap().health.current() < foe_before);
+
+        let barracks = spawn(&mut sim, &rules, "BARRACKS", "Russians", 14, 14);
+        let yuri = spawn(&mut sim, &rules, "YURI", "Americans", 13, 14);
+        assert!(!fps_yuri_mind_control_admits(&sim, yuri, barracks, &rules));
+        assert!(fps_yuri_mind_control_admits(&sim, prime, barracks, &rules));
+    }
+
+    #[test]
+    fn spawner_volley_counts_the_ready_docked_slots() {
+        let (mut sim, rules) = fixture();
+        let dread = spawn(&mut sim, &rules, "DRED", "Americans", 10, 10);
+        let target = spawn(&mut sim, &rules, "MTNK", "Russians", 12, 10);
+        let state = FpsSovYuriModeState::default();
+        let slots = sim
+            .substrate
+            .entities
+            .get(dread)
+            .unwrap()
+            .spawn_manager
+            .as_ref()
+            .expect("Dreadnought has a spawn manager")
+            .slots()
+            .len();
+        assert_eq!(slots, 2);
+        let out = fps_try_fire_spawner_missiles(
+            &mut sim,
+            &state,
+            dread,
+            aim_at(target),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("a Dreadnought missile volley is handled");
+        assert!(out.consumed);
+        let message = out.message.expect("HUD feedback");
+        assert!(
+            message.contains(&format!("/{slots}")),
+            "volley size must match slots(): {message}"
+        );
+    }
+
+    #[test]
+    fn boris_airstrike_is_rifle_until_the_mode_toggles() {
+        let (mut sim, rules) = fixture();
+        let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
+        let target = spawn(&mut sim, &rules, "BARRACKS", "Russians", 12, 10);
+        let mut state = FpsSovYuriModeState::default();
+        assert!(
+            fps_boris_laser_airstrike(
+                &mut sim,
+                &state,
+                boris,
+                aim_at(target),
+                &rules,
+                None,
+                FrameEffects::default()
+            )
+            .is_none(),
+            "Rifle mode falls through to the AKM bullet"
+        );
+        state
+            .boris_mode
+            .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
+        let out = fps_boris_laser_airstrike(
+            &mut sim,
+            &state,
+            boris,
+            aim_at(target),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("LaserAirstrike mode owns the click");
+        assert!(out.consumed);
+        assert_eq!(out.new_attached_id, None);
+        assert!(out.tracer.is_some());
+    }
+
+    #[test]
+    fn chaos_drone_gas_berserks_enemy_units() {
+        let (mut sim, rules) = fixture();
+        let drone = spawn(&mut sim, &rules, "CAOS", "Americans", 10, 10);
+        let foe = spawn(&mut sim, &rules, "GI", "Russians", 11, 10);
+        let affected = fps_chaos_drone_gas(&mut sim, drone, false, &rules);
+        assert_eq!(affected, 1);
+        assert!(sim.substrate.entities.get(foe).unwrap().berserk.is_active());
+    }
+
+    #[test]
+    fn helper_adapters_are_crisp() {
+        let (_sim, rules) = fixture();
+        let brute = rules.object("BRUTE").expect("BRUTE");
+        assert!(fps_brute_immune_to_crush(brute));
+        let gi = rules.object("GI").expect("GI");
+        assert!(!fps_brute_immune_to_crush(gi));
+
+        let (mut sim, rules) = fixture();
+        let mine = spawn(&mut sim, &rules, "SMIN", "Americans", 10, 10);
+        {
+            let entity = sim.substrate.entities.get_mut(mine).unwrap();
+            entity.health.set(0);
+        }
+        assert!(fps_slave_liberation_check(
+            &mut sim,
+            mine,
+            &rules,
+            None,
+            FrameEffects::default()
+        ));
+    }
+}
