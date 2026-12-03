@@ -263,6 +263,12 @@ impl SpawnManagerState {
         self.update_timer.resume(frame);
     }
 
+    /// Expire the AI polling gate so an explicit FPS fire click launches
+    /// immediately without waiting for the 10/20-frame background cadence.
+    pub(crate) fn trigger_ai_now(&mut self, frame: i32) {
+        self.update_timer = CdTimer::started(frame, 0);
+    }
+
     /// Ares EMPulse::updateSpawnManager (10063070) on the manager's two
     /// timers, the SpawnTimer (`+0x5C`) then the UpdateTimer (`+0x50`):
     /// `held` pauses each at its time left (0 at least), otherwise each
@@ -1065,8 +1071,14 @@ pub(crate) fn commit_spawn_manager_pool(
     ) else {
         return;
     };
+    let frame = host.frame();
     for index in 0..host.manager_ref().slots.len() {
-        if host.manager_ref().slots[index].spawn.is_none() {
+        let slot = &host.manager_ref().slots[index];
+        // Respect active `Regenerating` cooldown timers when a spawned Hornet or
+        // missile has been destroyed so dead spawns do not respawn prematurely.
+        if slot.spawn.is_none()
+            && (slot.state != SpawnSlotState::Regenerating || slot.timer.expired(frame))
+        {
             fill_slot(&mut host, index);
         }
     }
@@ -1646,30 +1658,48 @@ fn launch_coordinate(
     let obj = sim.object_type(owner.type_ref(), rules)?;
     let weapon = crate::sim::combat::combat_weapon::primary_for_tier(obj, owner.veterancy.rank())
         .and_then(|id| rules.weapon(id));
+    let is_carrier = sim
+        .interner
+        .resolve(owner.type_ref())
+        .eq_ignore_ascii_case("CARRIER");
     let burst = burst_parity.unwrap_or_else(|| owner.weapon_burst.index());
-    let base = if burst == 0 {
+    let base = if burst == 0 || is_carrier {
         Default::default()
     } else {
         fire_coord::firer_art(rules, obj)
             .map_or_else(Default::default, |art| art.second_spawn_offset)
     };
-    let fire = fire_coord::fire_coordinate(
-        sim,
-        rules,
-        &fire_coord::FireSource::of_entity(owner),
-        obj,
-        if weapon.is_some_and(|weapon| weapon.spawner) {
-            0
-        } else {
-            1
-        },
-        (burst & 1) as u8,
-        base,
-    );
-    let mut coord = crate::sim::components::DriveCoord {
-        x: fire.coord.x,
-        y: fire.coord.y,
-        z: fire.coord.z.wrapping_add(LAUNCH_Z_LIFT_LEPTONS),
+    let mut coord = if is_carrier && !cmisl_pool(sim, rules, spawn_type) {
+        // Aircraft Carrier Hornets emerge from the center hangar deck rather than
+        // staggered laterally off the hull perimeter.
+        let center = crate::sim::movement::ground_pose::object_get_coords(
+            owner,
+            sim.resolved_terrain.as_ref(),
+        );
+        crate::sim::components::DriveCoord {
+            x: center.x,
+            y: center.y,
+            z: center.z.wrapping_add(LAUNCH_Z_LIFT_LEPTONS),
+        }
+    } else {
+        let fire = fire_coord::fire_coordinate(
+            sim,
+            rules,
+            &fire_coord::FireSource::of_entity(owner),
+            obj,
+            if weapon.is_some_and(|weapon| weapon.spawner) {
+                0
+            } else {
+                1
+            },
+            (burst & 1) as u8,
+            base,
+        );
+        crate::sim::components::DriveCoord {
+            x: fire.coord.x,
+            y: fire.coord.y,
+            z: fire.coord.z.wrapping_add(LAUNCH_Z_LIFT_LEPTONS),
+        }
     };
     if cmisl_pool(sim, rules, spawn_type) {
         coord.x = coord.x.wrapping_sub(CMISL_LAUNCH_OFFSET_LEPTONS[0]);

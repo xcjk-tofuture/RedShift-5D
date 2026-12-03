@@ -374,8 +374,12 @@ pub fn fps_open_topped_passenger_shots(
             continue;
         };
         let rank = passenger.veterancy.rank();
-        let weapon_name = if aim_airborne {
+        let weapon_name = if aim_airborne
+            || object.open_transport_weapon == 1
+            || (object.open_transport_weapon < 0 && object.deployer)
+        {
             crate::sim::combat::combat_weapon::secondary_for_tier(object, rank)
+                .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(object, rank))
         } else {
             crate::sim::combat::combat_weapon::primary_for_tier(object, rank)
         };
@@ -579,6 +583,17 @@ impl Simulation {
                 if infantry || !self.parasite_can_infect(shooter, Some(target_id), rules) {
                     return false;
                 }
+                if self
+                    .substrate
+                    .entities
+                    .get(shooter)
+                    .is_some_and(|entity| !entity.lifecycle.in_limbo())
+                {
+                    self.techno_limbo_with_context(
+                        shooter,
+                        super::UninitContext::new(rules, registry).with_effects(effects),
+                    );
+                }
                 self.parasite_attach(shooter, Some(target_id), rules, effects);
                 true
             }
@@ -673,12 +688,24 @@ impl Simulation {
             )
         };
         let (bx, by, (fw, fh)) = foundation;
+        let max_bx = bx.saturating_add(fw.max(1)).saturating_sub(1);
+        let max_by = by.saturating_add(fh.max(1)).saturating_sub(1);
+        let cx = infantry_cell.0.clamp(bx, max_bx);
+        let cy = infantry_cell.1.clamp(by, max_by);
+        let dx = i32::from(infantry_cell.0) - i32::from(cx);
+        let dy = i32::from(infantry_cell.1) - i32::from(cy);
+        if dx * dx + dy * dy > 6 {
+            return false;
+        }
+        // When standing adjacent to a large building's outer perimeter, step
+        // onto the nearest foundation cell so `infantry_per_cell_c4` lands on
+        // the structure regardless of which wall the saboteur approached.
         if infantry_cell.0 < bx
             || infantry_cell.1 < by
-            || infantry_cell.0 >= bx.saturating_add(fw.max(1))
-            || infantry_cell.1 >= by.saturating_add(fh.max(1))
+            || infantry_cell.0 > max_bx
+            || infantry_cell.1 > max_by
         {
-            return false;
+            crate::sim::world::fps_units_allied::move_to_cell(self, saboteur, (cx, cy));
         }
         let frame = self.session.binary_frame();
         if self
@@ -1499,16 +1526,16 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             sim.substrate.entities.get(tank).unwrap().parasite.eater(),
             Some(drone)
         );
-        if sim
-            .substrate
-            .entities
-            .get(drone)
-            .unwrap()
-            .lifecycle
-            .in_limbo()
-        {
-            assert_eq!(sim.fps_parasite_host(drone), Some(tank));
-        }
+        assert!(
+            sim.substrate
+                .entities
+                .get(drone)
+                .unwrap()
+                .lifecycle
+                .in_limbo(),
+            "attached parasite enters limbo instead of staying standing on the map"
+        );
+        assert_eq!(sim.fps_parasite_host(drone), Some(tank));
     }
 
     #[test]
@@ -2051,19 +2078,19 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         let snipe = spawn(&mut sim, &rules, "SNIPE", "Americans", 12, 10);
         assert!(crate::sim::passenger::board_passenger(
             &mut sim,
-            bfrt,
-            ggi,
-            crate::sim::passenger::BoardingArm::Unit,
             &rules,
+            ggi,
+            bfrt,
+            crate::sim::passenger::BoardingArm::InfantryTransport,
             Some(rules.overlay_registry()),
             FrameEffects::default(),
         ));
         assert!(crate::sim::passenger::board_passenger(
             &mut sim,
-            bfrt,
-            snipe,
-            crate::sim::passenger::BoardingArm::Unit,
             &rules,
+            snipe,
+            bfrt,
+            crate::sim::passenger::BoardingArm::InfantryTransport,
             Some(rules.overlay_registry()),
             FrameEffects::default(),
         ));

@@ -39,7 +39,7 @@
 #![allow(dead_code)]
 
 use crate::map::entities::EntityCategory;
-use crate::rules::locomotor_type::{MovementZone, SpeedType};
+use crate::rules::locomotor_type::MovementZone;
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::combat::{
@@ -110,6 +110,246 @@ const REACH_5_0_CELLS_SQ: i64 = 1280 * 1280;
 
 /// Damage a Dolphin's rescue pulse deals to the entangled squid.
 const SONIC_RESCUE_DAMAGE: i32 = 100;
+
+/// Interact `F` with friendly special facilities (`YAPOWR` Bio Reactor
+/// infantry garrison/eject and `YAGRND` Grinder unit recycling) ahead of
+/// faction-specific unit handlers so every faction's infantry and vehicles can
+/// use them in FPS mode.
+pub(crate) fn fps_special_facility_interact_f(
+    sim: &mut Simulation,
+    unit_id: u64,
+    target_id: Option<u64>,
+    aim_cell: Option<(u16, u16)>,
+    force_fire: bool,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> FpsUnitActionOutcome {
+    if force_fire {
+        return FpsUnitActionOutcome::noop();
+    }
+    let Some((unit_cat, unit_owner, is_engineer)) = sim.substrate.entities.get(unit_id).and_then(|e| {
+        if !entity_is_usable(e) {
+            return None;
+        }
+        let obj = sim.object_type(e.type_ref(), rules)?;
+        Some((e.category(), e.owner(), obj.engineer))
+    }) else {
+        return FpsUnitActionOutcome::noop();
+    };
+
+    // 1. Piloting a Bio Reactor (`InfantryAbsorb=yes`): pressing F ejects one
+    // absorbed infantryman cleanly back onto the field.
+    if unit_cat == EntityCategory::Structure {
+        let is_absorber = sim
+            .substrate
+            .entities
+            .get(unit_id)
+            .and_then(|e| sim.object_type(e.type_ref(), rules))
+            .is_some_and(|o| o.infantry_absorb);
+        if is_absorber {
+            let ejected = crate::sim::transport_unload::building_mission_unload_absorber(
+                sim,
+                rules,
+                unit_id,
+                overlay_registry,
+                effects,
+            );
+            return if ejected > 0 {
+                FpsUnitActionOutcome::done("已从生化反应炉释放 1 名驻扎步兵")
+            } else {
+                FpsUnitActionOutcome::done("生化反应炉内没有可释放的步兵")
+            };
+        }
+        return FpsUnitActionOutcome::noop();
+    }
+
+    // Also allow an infantryman currently absorbed inside a Bio Reactor to eject on F.
+    let reactor_holding = sim
+        .substrate
+        .entities
+        .values()
+        .find(|b| {
+            b.category() == EntityCategory::Structure
+                && entity_is_usable(b)
+                && sim
+                    .object_type(b.type_ref(), rules)
+                    .is_some_and(|o| o.infantry_absorb)
+                && b.passenger_role()
+                    .cargo()
+                    .is_some_and(|c| c.passengers().contains(&unit_id))
+        })
+        .map(GameEntity::stable_id);
+    if let Some(reactor_id) = reactor_holding {
+        let ejected = crate::sim::transport_unload::building_mission_unload_absorber(
+            sim,
+            rules,
+            reactor_id,
+            overlay_registry,
+            effects,
+        );
+        return if ejected > 0 {
+            FpsUnitActionOutcome::done("步兵已撤离生化反应炉")
+        } else {
+            FpsUnitActionOutcome::done("步兵暂时无法撤离生化反应炉")
+        };
+    }
+
+    let resolved_target = resolve_target(sim, target_id, aim_cell);
+    let is_friendly_facility = |sim_ref: &Simulation, bid: u64| -> Option<(bool, bool, bool)> {
+        let b = sim_ref.substrate.entities.get(bid)?;
+        if b.category() != EntityCategory::Structure || !entity_is_usable(b) {
+            return None;
+        }
+        if !crate::sim::combat::combat_weapon::is_ally_by_object(
+            Some(&sim_ref.house_alliances),
+            &sim_ref.interner,
+            unit_owner,
+            b.owner(),
+        ) {
+            return None;
+        }
+        let obj = sim_ref.object_type(b.type_ref(), rules)?;
+        let damaged = b.health.current() < obj.strength;
+        Some((obj.infantry_absorb, obj.grinding, damaged))
+    };
+
+    let facility = resolved_target
+        .filter(|&bid| {
+            is_friendly_facility(sim, bid)
+                .is_some_and(|(absorbs, grinds, _)| (absorbs && unit_cat == EntityCategory::Infantry) || grinds)
+        })
+        .or_else(|| {
+            sim.substrate
+                .entities
+                .values()
+                .filter(|b| {
+                    let bid = b.stable_id();
+                    is_friendly_facility(sim, bid).is_some_and(|(absorbs, grinds, _)| {
+                        (absorbs && unit_cat == EntityCategory::Infantry) || grinds
+                    }) && within_reach(sim, rules, unit_id, bid, REACH_2_5_CELLS_SQ)
+                })
+                .min_by_key(|b| {
+                    (
+                        footprint_distance_sq_leptons(sim, rules, unit_id, b.stable_id())
+                            .unwrap_or(i64::MAX),
+                        b.stable_id(),
+                    )
+                })
+                .map(GameEntity::stable_id)
+        });
+
+    let Some(facility_id) = facility else {
+        return FpsUnitActionOutcome::noop();
+    };
+    let Some((absorbs, grinds, facility_damaged)) = is_friendly_facility(sim, facility_id) else {
+        return FpsUnitActionOutcome::noop();
+    };
+
+    // 2. Friendly Bio Reactor (`InfantryAbsorb=yes`): Infantry enters to generate extra power.
+    if absorbs && unit_cat == EntityCategory::Infantry {
+        if !within_reach(sim, rules, unit_id, facility_id, REACH_3_0_CELLS_SQ) {
+            return FpsUnitActionOutcome::done("距离生化反应炉太远");
+        }
+        let roger = crate::sim::radio::transmit(
+            sim,
+            unit_id,
+            facility_id,
+            crate::sim::radio::RadioMessage::CanEnter,
+            crate::sim::radio::RadioPayload::default(),
+            rules,
+            effects,
+        ) == crate::sim::radio::RadioResponse::Roger;
+        if !roger {
+            return FpsUnitActionOutcome::done("生化反应炉驻扎席位已满或无法进入");
+        }
+        let tracer = entity_tracer(sim, unit_id, facility_id);
+        let Some(cell) = nearest_foundation_cell(sim, rules, unit_id, facility_id) else {
+            return FpsUnitActionOutcome::done("找不到反应炉入口");
+        };
+        move_to_cell(sim, unit_id, cell);
+        let _ = sim.assign_destination_represented(
+            unit_id,
+            Some(NavTargetRef::object(facility_id)),
+            rules,
+            overlay_registry,
+            effects,
+        );
+        let _ = sim.mission_queue_exact(
+            unit_id,
+            MissionId::from_known(MissionType::Enter),
+            0,
+            sim.session.binary_frame(),
+            &LiveReadyInputProvider { rules },
+        );
+        if board_passenger(
+            sim,
+            rules,
+            unit_id,
+            facility_id,
+            BoardingArm::InfantryBuilding,
+            overlay_registry,
+            effects,
+        ) {
+            let mut out = FpsUnitActionOutcome::done("步兵已入驻生化反应炉供电（按 F/G 可释放）");
+            out.new_attached_id = Some(facility_id);
+            return out.with_tracer(tracer);
+        }
+        return FpsUnitActionOutcome::done("进入生化反应炉失败");
+    }
+
+    // 3. Friendly Grinder (`Grinding=yes`): non-aircraft units/infantry recycle themselves
+    // into house credits. (A damaged Grinder prioritizes an Engineer's repair first.)
+    if grinds && matches!(unit_cat, EntityCategory::Infantry | EntityCategory::Unit) {
+        if is_engineer && facility_damaged {
+            return FpsUnitActionOutcome::noop();
+        }
+        if !within_reach(sim, rules, unit_id, facility_id, REACH_3_0_CELLS_SQ) {
+            return FpsUnitActionOutcome::done("距离回收厂太远");
+        }
+        let facility_owner = sim
+            .substrate
+            .entities
+            .get(facility_id)
+            .map_or(unit_owner, GameEntity::owner);
+        let credits_before =
+            crate::sim::credit_income::available_money(&sim.houses, facility_owner);
+        let tracer = entity_tracer(sim, unit_id, facility_id);
+        let Some(cell) = nearest_foundation_cell(sim, rules, unit_id, facility_id) else {
+            return FpsUnitActionOutcome::done("找不到回收厂入口");
+        };
+        move_to_cell(sim, unit_id, cell);
+        let _ = sim.assign_destination_represented(
+            unit_id,
+            Some(NavTargetRef::object(facility_id)),
+            rules,
+            overlay_registry,
+            effects,
+        );
+        let frame = sim.session.binary_frame();
+        let _ = sim.mission_queue_exact(
+            unit_id,
+            MissionId::from_known(MissionType::Eaten),
+            0,
+            frame,
+            &LiveReadyInputProvider { rules },
+        );
+        let _ = sim.substrate.mission_commence_exact(unit_id, frame);
+        if sim.foot_per_cell_eaten(unit_id, rules, overlay_registry, effects) {
+            let credits_after =
+                crate::sim::credit_income::available_money(&sim.houses, facility_owner);
+            let gained = credits_after.saturating_sub(credits_before);
+            sim.set_fps_controlled_entity(None);
+            return FpsUnitActionOutcome::done(format!(
+                "单位已投入回收厂变卖（+{gained} 资金，视角已释放）"
+            ))
+            .with_tracer(tracer);
+        }
+        return FpsUnitActionOutcome::done("回收厂无法处理该单位");
+    }
+
+    FpsUnitActionOutcome::noop()
+}
 
 /// F interaction: engineer repair/capture, spy infiltration/disguise, C4,
 /// garrison, transport load/unload, chrono-miner harvest and Dolphin rescue.
@@ -193,7 +433,9 @@ pub fn fps_allied_interact_f(
             overlay_registry,
             effects,
         ) {
-            Ok((gained, _stored)) => FpsUnitActionOutcome::done(format!("已采集矿石（+{gained}）")),
+            Ok((gained, stored)) => {
+                FpsUnitActionOutcome::done(format!("已采集矿石 +{gained}（矿舱 {stored}）"))
+            }
             Err(message) => FpsUnitActionOutcome {
                 consumed: true,
                 message: Some(message.to_string()),
@@ -313,7 +555,7 @@ fn engineer_interact(
     if target_category == EntityCategory::Unit
         && target_name == "FV"
         && allied
-        && within_reach(sim, unit_id, target_id, REACH_3_0_CELLS_SQ)
+        && within_reach(sim, rules, unit_id, target_id, REACH_3_0_CELLS_SQ)
     {
         if !can_enter_transport(sim, rules, unit_id, target_id) {
             return FpsUnitActionOutcome {
@@ -348,7 +590,7 @@ fn engineer_interact(
             ..FpsUnitActionOutcome::default()
         };
     }
-    if !within_reach(sim, unit_id, target_id, REACH_3_0_CELLS_SQ) {
+    if !within_reach(sim, rules, unit_id, target_id, REACH_3_0_CELLS_SQ) {
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("距离目标太远".to_string()),
@@ -555,7 +797,7 @@ fn spy_interact(
                 ..FpsUnitActionOutcome::default()
             };
         }
-        if !within_reach(sim, unit_id, target_id, REACH_4_0_CELLS_SQ) {
+        if !within_reach(sim, rules, unit_id, target_id, REACH_4_0_CELLS_SQ) {
             return FpsUnitActionOutcome {
                 consumed: true,
                 message: Some("距离目标太远".to_string()),
@@ -576,7 +818,7 @@ fn spy_interact(
                 ..FpsUnitActionOutcome::default()
             };
         }
-        if !within_reach(sim, unit_id, target_id, REACH_4_0_CELLS_SQ) {
+        if !within_reach(sim, rules, unit_id, target_id, REACH_4_0_CELLS_SQ) {
             return FpsUnitActionOutcome {
                 consumed: true,
                 message: Some("距离目标太远".to_string()),
@@ -654,17 +896,16 @@ fn c4_interact(
         .map(GameEntity::owner)
         .unwrap_or(target_owner);
 
-    // Tanya / E7 also destroy an enemy naval vessel at close range.
+    // Tanya / E7 can C4-destroy any non-allied enemy vehicle/naval vessel at close range.
     if matches!(type_name, "TANY" | "E7")
         && target_category == EntityCategory::Unit
-        && target_naval
         && !crate::sim::combat::combat_weapon::is_ally_by_object(
             Some(&sim.house_alliances),
             &sim.interner,
             saboteur_owner,
             target_owner,
         )
-        && within_reach(sim, unit_id, target_id, REACH_2_0_CELLS_SQ)
+        && within_reach(sim, rules, unit_id, target_id, REACH_2_5_CELLS_SQ)
     {
         let strength = target_strength.max(1);
         let tracer = entity_tracer(sim, unit_id, target_id);
@@ -679,7 +920,11 @@ fn c4_interact(
         );
         return FpsUnitActionOutcome {
             consumed: true,
-            message: Some("已炸毁敌方舰船".to_string()),
+            message: Some(if target_naval {
+                "已炸毁敌方舰船".to_string()
+            } else {
+                "已用 C4 炸毁敌方坦克/载具".to_string()
+            }),
             tracer,
             new_attached_id: None,
             target_damage: Some((target_id, strength, true)),
@@ -689,7 +934,11 @@ fn c4_interact(
     if target_category != EntityCategory::Structure {
         return FpsUnitActionOutcome {
             consumed: true,
-            message: Some("C4 只能安放在建筑或 Tanya 的敌方舰船上".to_string()),
+            message: Some(if matches!(type_name, "TANY" | "E7") {
+                "请靠近并瞄准敌方建筑、坦克或舰船进行爆破".to_string()
+            } else {
+                "C4 只能安放在建筑或 Tanya 的敌方载具上".to_string()
+            }),
             ..FpsUnitActionOutcome::default()
         };
     }
@@ -705,7 +954,7 @@ fn c4_interact(
             ..FpsUnitActionOutcome::default()
         };
     }
-    if !within_reach(sim, unit_id, target_id, REACH_2_5_CELLS_SQ) {
+    if !within_reach(sim, rules, unit_id, target_id, REACH_2_5_CELLS_SQ) {
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("距离目标太远".to_string()),
@@ -803,7 +1052,7 @@ fn garrison_interact(
             ..FpsUnitActionOutcome::default()
         };
     }
-    if !within_reach(sim, unit_id, target_id, REACH_2_5_CELLS_SQ) {
+    if !within_reach(sim, rules, unit_id, target_id, REACH_2_5_CELLS_SQ) {
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("距离目标太远".to_string()),
@@ -873,7 +1122,7 @@ fn transport_interact(
                 target,
                 allows_vehicles,
             )
-            && within_reach(sim, unit_id, target, REACH_4_0_CELLS_SQ)
+            && within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ)
     });
     let candidate = aimed.or_else(|| {
         if cargo_count > 0 {
@@ -1010,7 +1259,7 @@ fn nearest_eligible_passenger(
         .map(|(_, id)| id)
 }
 
-fn transport_unload_all(
+pub(crate) fn transport_unload_all(
     sim: &mut Simulation,
     unit_id: u64,
     rules: &RuleSet,
@@ -1173,7 +1422,7 @@ fn dolphin_interact(
     let victim = target_id
         .filter(|&target| {
             victim_is_friendly_entangled(sim, dolphin_owner, target)
-                && within_reach(sim, unit_id, target, REACH_5_0_CELLS_SQ)
+                && within_reach(sim, rules, unit_id, target, REACH_5_0_CELLS_SQ)
         })
         .or_else(|| {
             nearest_entangled_friend(sim, dolphin_owner, unit_id, REACH_5_0_CELLS_SQ)
@@ -1468,32 +1717,100 @@ fn aircraft_rtb(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
-    let (cell, dock) = {
-        let cell = sim.aircraft_find_nearest_friendly_airfield(unit_id, rules);
-        let dock = sim
-            .substrate
-            .occupancy
-            .first_building_on_layer(
-                cell.0.max(0) as u16,
-                cell.1.max(0) as u16,
-                MovementLayer::Ground,
-            )
-            .or_else(|| {
-                sim.aircraft_find_docking_bay(unit_id, rules, effects)
-            });
-        (cell, dock)
+    let (unit_owner, dock_types) = match sim.substrate.entities.get(unit_id) {
+        Some(e) => (
+            e.owner(),
+            sim.object_type(e.type_ref(), rules)
+                .map(|o| o.dock.clone())
+                .unwrap_or_default(),
+        ),
+        None => return FpsUnitActionOutcome::noop(),
     };
-    if cell == (0, 0) && dock.is_none() {
+    let dock = sim.aircraft_find_docking_bay(unit_id, rules, effects).or_else(|| {
+        let own_pos = sim
+            .substrate
+            .entities
+            .get(unit_id)
+            .map(|e| (e.position.rx() as i32, e.position.ry() as i32))?;
+        sim.substrate
+            .entities
+            .values()
+            .filter(|b| {
+                b.category() == EntityCategory::Structure
+                    && b.lifecycle.object_alive()
+                    && !b.lifecycle.in_limbo()
+                    && b.health.current() > 0
+                    && b.owner() == unit_owner
+                    && sim.object_type(b.type_ref(), rules).is_some_and(|bo| {
+                        let bname = sim.interner.resolve(b.type_ref());
+                        dock_types.iter().any(|d| d.eq_ignore_ascii_case(bname)) || bo.helipad
+                    })
+            })
+            .min_by_key(|b| {
+                let dx = i32::from(b.position.rx()) - own_pos.0;
+                let dy = i32::from(b.position.ry()) - own_pos.1;
+                (dx * dx + dy * dy, b.stable_id())
+            })
+            .map(GameEntity::stable_id)
+    });
+    let Some(airfield_id) = dock else {
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("没有可用的友方机场".to_string()),
             ..FpsUnitActionOutcome::default()
         };
+    };
+    let cell = sim.aircraft_find_nearest_friendly_airfield(unit_id, rules);
+    let (target_cell, target_xy) = sim
+        .substrate
+        .entities
+        .get(airfield_id)
+        .and_then(|b| {
+            let object = sim.object_type(b.type_ref(), rules)?;
+            let center = ground_pose::object_get_coords(b, sim.resolved_terrain.as_ref());
+            let dock_cap = object.number_of_docks.max(1) as usize;
+            let assigned_slot = b.radio_contacts.find_slot(unit_id).or_else(|| {
+                (0..dock_cap).find(|&s| b.radio_contacts.slot(s).is_none())
+            });
+            let offset = assigned_slot
+                .and_then(|slot| object.pads.get(slot))
+                .map_or((0, 0, 0), |pad| pad.lepton_offset);
+            let px = center.x.wrapping_add(offset.0);
+            let py = center.y.wrapping_add(offset.1);
+            let cell_x = (px / 256).max(0) as u16;
+            let cell_y = (py / 256).max(0) as u16;
+            Some(((cell_x, cell_y), [px, py]))
+        })
+        .unwrap_or_else(|| {
+            let cx = cell.0.max(0) as u16;
+            let cy = cell.1.max(0) as u16;
+            ((cx, cy), [i32::from(cx) * 256 + 128, i32::from(cy) * 256 + 128])
+        });
+    let (cur_ammo, max_ammo, cur_xy) = sim
+        .substrate
+        .entities
+        .get(unit_id)
+        .map(|e| {
+            let (cur, max) = e.ammo().map_or((0, 0), |a| (a.current(), a.max()));
+            let xy = ground_pose::position_world_xy(&e.position);
+            (cur, max, xy)
+        })
+        .unwrap_or((0, 0, [0, 0]));
+    if max_ammo > 0 && cur_ammo >= max_ammo {
+        return FpsUnitActionOutcome {
+            consumed: true,
+            message: Some(format!("弹药已满（{cur_ammo}/{max_ammo}），无需返航补弹")),
+            ..FpsUnitActionOutcome::default()
+        };
     }
-    sim.substrate.set_aircraft_dock(unit_id, dock);
+    let dx = (target_xy[0] as f32 / 256.0) - (cur_xy[0] as f32 / 256.0);
+    let dy = (target_xy[1] as f32 / 256.0) - (cur_xy[1] as f32 / 256.0);
+    let dist_cells = dx.hypot(dy);
+    let reload_interval_ticks = ((rules.general.reload_rate * 900.0).round() as i32).clamp(20, 600);
+    sim.substrate.set_aircraft_dock(unit_id, Some(airfield_id));
     let _ = sim.assign_destination_represented(
         unit_id,
-        Some(NavTargetRef::cell(cell.0.max(0) as u16, cell.1.max(0) as u16)),
+        Some(NavTargetRef::cell(target_cell.0, target_cell.1)),
         rules,
         overlay_registry,
         effects,
@@ -1505,26 +1822,28 @@ fn aircraft_rtb(
         sim.session.binary_frame(),
         &LiveReadyInputProvider { rules },
     );
-    let _ = sim.mission_commence_exact(unit_id, sim.session.binary_frame());
-    sim.set_fps_air_landed(true);
-    let refilled = sim
-        .substrate
-        .entities
-        .get_mut(unit_id)
-        .and_then(GameEntity::ammo_mut)
-        .map(|ammo| {
-            ammo.refill();
-            ammo.current()
-        });
+    let _ = sim.substrate.mission_commence_exact(unit_id, sim.session.binary_frame());
+    let already_at_pad = dist_cells <= 0.45;
+    sim.set_fps_air_landed(already_at_pad);
+    sim.fps_aircraft_rtb = Some(crate::sim::world::FpsAircraftRtbState {
+        aircraft_id: unit_id,
+        airfield_id,
+        target_cell,
+        target_xy,
+        reload_cooldown_ticks: reload_interval_ticks,
+        reload_interval_ticks,
+    });
+    let message = if already_at_pad {
+        format!("已在机场降落，正在冷却补弹（{cur_ammo}/{max_ammo}）")
+    } else {
+        format!("正在飞回机场降落补弹（当前 {cur_ammo}/{max_ammo}）")
+    };
     FpsUnitActionOutcome {
         consumed: true,
-        message: Some(match refilled {
-            Some(count) => format!("已返航机场并补满弹药（{count}）"),
-            None => "已返航机场".to_string(),
-        }),
+        message: Some(message),
         tracer: Some((
             entity_world(sim, unit_id),
-            cell_world(cell.0.max(0) as u16, cell.1.max(0) as u16, 0.5),
+            cell_world(target_cell.0, target_cell.1, 0.5),
             TRACER_COLOUR,
             true,
         )),
@@ -1906,12 +2225,19 @@ pub fn fps_carrier_or_dest_sync_spawns(
         rules,
         effects,
     );
-    let before = sim
+    let (before, prev_mode, timer_expired) = sim
         .substrate
         .entities
         .get(ship_id)
         .and_then(|ship| ship.spawn_manager.as_ref())
-        .map_or(0, |manager| manager.count_docked_spawns());
+        .map_or((0, crate::sim::spawn_manager::SpawnManagerMode::Idle, false), |m| {
+            (
+                m.count_docked_spawns(),
+                m.mode(),
+                m.spawn_timer().expired(sim.session.binary_frame() as i32),
+            )
+        });
+    let frame = sim.session.binary_frame() as i32;
     if let Some(manager) = sim
         .substrate
         .entities
@@ -1919,14 +2245,36 @@ pub fn fps_carrier_or_dest_sync_spawns(
         .and_then(|ship| ship.spawn_manager.as_mut())
     {
         manager.set_target(target);
+        if before > 0 && timer_expired {
+            manager.trigger_ai_now(frame);
+        }
     }
-    crate::sim::spawn_manager::spawn_manager_ai(
-        sim,
-        rules,
-        ship_id,
-        effects.overlay_registry(),
-        effects,
-    );
+    if before > 0 {
+        crate::sim::spawn_manager::spawn_manager_ai(
+            sim,
+            rules,
+            ship_id,
+            effects.overlay_registry(),
+            effects,
+        );
+        if prev_mode == crate::sim::spawn_manager::SpawnManagerMode::Idle && timer_expired {
+            if let Some(manager) = sim
+                .substrate
+                .entities
+                .get_mut(ship_id)
+                .and_then(|ship| ship.spawn_manager.as_mut())
+            {
+                manager.trigger_ai_now(frame);
+            }
+            crate::sim::spawn_manager::spawn_manager_ai(
+                sim,
+                rules,
+                ship_id,
+                effects.overlay_registry(),
+                effects,
+            );
+        }
+    }
     let after = sim
         .substrate
         .entities
@@ -1995,7 +2343,7 @@ pub fn fps_allied_mcv_toggle_deploy(
                 ..FpsUnitActionOutcome::default()
             };
         }
-        let _ = sim.mission_commence_exact(unit_id, sim.session.binary_frame());
+        let _ = sim.substrate.mission_commence_exact(unit_id, sim.session.binary_frame());
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("基地车展开中".to_string()),
@@ -2080,20 +2428,131 @@ fn resolve_target(
     })
 }
 
-fn within_reach(sim: &Simulation, a: u64, b: u64, reach_sq: i64) -> bool {
-    let Some((a, b)) = sim
+/// Compute the squared horizontal distance in leptons between entity `a` and
+/// entity `b`, measuring against the nearest edge of any `Structure`
+/// `Foundation=WxH` rectangle so large buildings are equally reachable from
+/// every side.
+pub(crate) fn footprint_distance_sq_leptons(
+    sim: &Simulation,
+    rules: &RuleSet,
+    a: u64,
+    b: u64,
+) -> Option<i64> {
+    let (a, b) = sim
         .substrate
         .entities
         .get(a)
-        .zip(sim.substrate.entities.get(b))
-    else {
-        return false;
+        .zip(sim.substrate.entities.get(b))?;
+    let a_pos = ground_pose::position_world_coord(&a.position);
+    let b_pos = ground_pose::position_world_coord(&b.position);
+
+    let (ax, ay) = if b.category() == EntityCategory::Structure {
+        (i64::from(a_pos.x), i64::from(a_pos.y))
+    } else if a.category() == EntityCategory::Structure {
+        let (fw, fh) = sim
+            .object_type(a.type_ref(), rules)
+            .map_or((1, 1), |o| o.foundation.dimensions());
+        let min_x = i64::from(a.position.rx()) * 256;
+        let min_y = i64::from(a.position.ry()) * 256;
+        let max_x = i64::from(a.position.rx().saturating_add(fw.max(1))) * 256;
+        let max_y = i64::from(a.position.ry().saturating_add(fh.max(1))) * 256;
+        let clamped_x = min_x.max(max_x.min(i64::from(b_pos.x)));
+        let clamped_y = min_y.max(max_y.min(i64::from(b_pos.y)));
+        let dx = i64::from(b_pos.x) - clamped_x;
+        let dy = i64::from(b_pos.y) - clamped_y;
+        return Some(dx * dx + dy * dy);
+    } else {
+        let dx = i64::from(a_pos.x) - i64::from(b_pos.x);
+        let dy = i64::from(a_pos.y) - i64::from(b_pos.y);
+        return Some(dx * dx + dy * dy);
     };
-    let first = ground_pose::position_world_coord(&a.position);
-    let second = ground_pose::position_world_coord(&b.position);
-    let dx = i64::from(first.x) - i64::from(second.x);
-    let dy = i64::from(first.y) - i64::from(second.y);
-    dx * dx + dy * dy <= reach_sq
+
+    let (fw, fh) = sim
+        .object_type(b.type_ref(), rules)
+        .map_or((1, 1), |o| o.foundation.dimensions());
+    let min_x = i64::from(b.position.rx()) * 256;
+    let min_y = i64::from(b.position.ry()) * 256;
+    let max_x = i64::from(b.position.rx().saturating_add(fw.max(1))) * 256;
+    let max_y = i64::from(b.position.ry().saturating_add(fh.max(1))) * 256;
+    let clamped_x = ax.clamp(min_x, max_x);
+    let clamped_y = ay.clamp(min_y, max_y);
+    let dx = ax - clamped_x;
+    let dy = ay - clamped_y;
+    Some(dx * dx + dy * dy)
+}
+
+fn within_reach(sim: &Simulation, rules: &RuleSet, a: u64, b: u64, reach_sq: i64) -> bool {
+    footprint_distance_sq_leptons(sim, rules, a, b).is_some_and(|dist_sq| dist_sq <= reach_sq)
+}
+
+/// If `attacker` is `TANY` or `E7` aiming at a non-allied live `Unit` within
+/// close C4 reach (`<= 2.5` cells), detonate it with C4 immediately.
+pub(crate) fn fps_tanya_c4_unit_if_close(
+    sim: &mut Simulation,
+    attacker_id: u64,
+    target_id: u64,
+    force_fire: bool,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    effects: FrameEffects<'_>,
+) -> Option<FpsUnitActionOutcome> {
+    let (attacker_type, attacker_owner, target_owner, target_category, target_strength, target_naval) = {
+        let attacker = sim.substrate.entities.get(attacker_id)?;
+        if !entity_is_usable(attacker) {
+            return None;
+        }
+        let target = sim.substrate.entities.get(target_id)?;
+        if !entity_is_usable(target) {
+            return None;
+        }
+        let obj = sim.object_type(target.type_ref(), rules)?;
+        (
+            sim.interner.resolve(attacker.type_ref()).to_ascii_uppercase(),
+            attacker.owner(),
+            target.owner(),
+            target.category(),
+            obj.strength,
+            obj.naval,
+        )
+    };
+    if !matches!(attacker_type.as_str(), "TANY" | "E7") || target_category != EntityCategory::Unit {
+        return None;
+    }
+    if !force_fire
+        && crate::sim::combat::combat_weapon::is_ally_by_object(
+            Some(&sim.house_alliances),
+            &sim.interner,
+            attacker_owner,
+            target_owner,
+        )
+    {
+        return None;
+    }
+    if !within_reach(sim, rules, attacker_id, target_id, REACH_2_5_CELLS_SQ) {
+        return None;
+    }
+    let strength = target_strength.max(1);
+    let tracer = entity_tracer(sim, attacker_id, target_id);
+    apply_c4_damage(
+        sim,
+        attacker_id,
+        target_id,
+        strength,
+        rules,
+        overlay_registry,
+        effects,
+    );
+    Some(FpsUnitActionOutcome {
+        consumed: true,
+        message: Some(if target_naval {
+            "已炸毁敌方舰船".to_string()
+        } else {
+            "已用 C4 炸毁敌方坦克/载具".to_string()
+        }),
+        tracer,
+        new_attached_id: None,
+        target_damage: Some((target_id, strength, true)),
+    })
 }
 
 fn consume_entity(
@@ -2136,7 +2595,7 @@ fn apply_c4_damage(
     sim.commit_direct_damage_receiver(rules, overlay_registry, event, effects);
 }
 
-fn nearest_foundation_cell(
+pub(crate) fn nearest_foundation_cell(
     sim: &Simulation,
     rules: &RuleSet,
     unit_id: u64,
@@ -2168,7 +2627,7 @@ fn nearest_foundation_cell(
     best.map(|(_, x, y)| (x, y))
 }
 
-fn move_to_cell(sim: &mut Simulation, unit_id: u64, cell: (u16, u16)) {
+pub(crate) fn move_to_cell(sim: &mut Simulation, unit_id: u64, cell: (u16, u16)) {
     let Some(old) = sim
         .substrate
         .entities
@@ -3041,6 +3500,44 @@ Warhead=SquidWH
     }
 
     #[test]
+    fn orca_rtb_does_not_land_or_refill_instantly_in_place() {
+        let (mut sim, rules, registry) = scene();
+        let pad = spawn(&mut sim, &rules, "GAAIRC", "Americans", 24, 10);
+        let orca = spawn(&mut sim, &rules, "ORCA", "Americans", 10, 10);
+        sim.set_fps_controlled_entity(Some(orca));
+        assert_eq!(
+            fps_allied_aircraft_check_and_consume_ammo(&mut sim, orca, &rules),
+            Ok(1)
+        );
+        assert_eq!(
+            fps_allied_aircraft_check_and_consume_ammo(&mut sim, orca, &rules),
+            Ok(0)
+        );
+        let out = fps_allied_special_r(
+            &mut sim,
+            orca,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(out.consumed);
+        assert!(
+            !sim.fps_air_landed(),
+            "ORCA far from airfield must fly back instead of landing in place"
+        );
+        assert_eq!(
+            sim.substrate.entities.get(orca).unwrap().ammo().unwrap().current(),
+            0,
+            "ORCA must not refill ammo instantly before flying home and waiting reload cooldown"
+        );
+        assert!(
+            sim.fps_aircraft_rtb.is_some_and(|rtb| rtb.airfield_id == pad),
+            "ORCA RTB tracks target airfield for flight + timed reload"
+        );
+    }
+
+    #[test]
     fn dolphin_frees_a_friendly_vessel_from_a_squid() {
         let (mut sim, rules, registry) = scene();
         let dolphin = spawn(&mut sim, &rules, "DLPH", "Americans", 10, 10);
@@ -3086,5 +3583,285 @@ Warhead=SquidWH
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert!(outcome.message.is_some());
+    }
+
+    #[test]
+    fn large_foundation_building_c4_works_from_every_edge() {
+        let ini = "\
+            [General]\n\
+            [CombatDamage]\nC4Warhead=Super\n\
+            [InfantryTypes]\n0=TANY\n\
+            [BuildingTypes]\n0=GACNST\n\
+            [TANY]\nStrength=200\nArmor=none\nSpeed=4\nC4=yes\nSize=1\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n\
+            [GACNST]\nStrength=1500\nArmor=heavy\nCanC4=yes\n\
+        ";
+        let art = crate::rules::ini_parser::IniFile::from_str("[GACNST]\nFoundation=3x3\n");
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(ini, &art);
+        let americans = sim.interner.intern("Americans");
+        let russians = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+        sim.houses
+            .register(HouseState::new(russians, 0, None, false, 10_000, 10));
+        let gacnst = spawn(&mut sim, &rules, "GACNST", "Russians", 14, 14);
+        // Stand adjacent to the South-East perimeter of the 3x3 GACNST at (17, 16):
+        // distance to origin (14,14) is >3.6 cells, but distance to foundation is <1 cell.
+        let tany = spawn(&mut sim, &rules, "TANY", "Americans", 17, 16);
+        let out = fps_allied_interact_f(
+            &mut sim,
+            tany,
+            Some(gacnst),
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(out.consumed, "{out:?}");
+        assert!(
+            sim.substrate
+                .entities
+                .get(gacnst)
+                .unwrap()
+                .building
+                .pending_c4_detonation
+                .pending()
+                .is_some(),
+            "C4 must plant from the far perimeter of a 3x3 building: {out:?}"
+        );
+    }
+
+    #[test]
+    fn tanya_c4_destroys_enemy_tank_on_f_and_close_click() {
+        let (mut sim, rules, registry) = scene();
+        let tany = spawn(&mut sim, &rules, "TANY", "Americans", 10, 10);
+        let tank1 = spawn(&mut sim, &rules, "MTNK", "Russians", 11, 10);
+        let tank2 = spawn(&mut sim, &rules, "MTNK", "Russians", 10, 11);
+
+        let f_out = fps_allied_interact_f(
+            &mut sim,
+            tany,
+            Some(tank1),
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(f_out.consumed && f_out.target_damage.is_some_and(|(id, _, lethal)| id == tank1 && lethal));
+        assert!(
+            sim.substrate
+                .entities
+                .get(tank1)
+                .is_none_or(|e| !e.lifecycle.object_alive() || e.health.current() <= 0)
+        );
+
+        let lmb_out = fps_tanya_c4_unit_if_close(
+            &mut sim,
+            tany,
+            tank2,
+            false,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        )
+        .expect("Tanya close LMB C4 destroys enemy vehicle");
+        assert!(lmb_out.consumed);
+        assert!(
+            sim.substrate
+                .entities
+                .get(tank2)
+                .is_none_or(|e| !e.lifecycle.object_alive() || e.health.current() <= 0)
+        );
+    }
+
+    #[test]
+    fn carrier_hornet_regen_cooldown_is_not_instant_on_sync() {
+        let (mut sim, rules, _registry) = scene();
+        let carrier = spawn(&mut sim, &rules, "CARRIER", "Americans", 10, 10);
+        let target = spawn(&mut sim, &rules, "GAPOWR", "Russians", 20, 10);
+        crate::sim::spawn_manager::commit_spawn_manager_pool(
+            &mut sim,
+            carrier,
+            &rules,
+            FrameEffects::default(),
+        );
+        let first_hornet = sim
+            .substrate
+            .entities
+            .get(carrier)
+            .unwrap()
+            .spawn_manager
+            .as_ref()
+            .unwrap()
+            .slots()
+            .iter()
+            .find_map(|s| s.spawn())
+            .expect("docked hornet");
+        // Kill the first hornet -> enters Regenerating with non-zero SpawnRegenRate timer.
+        let ctx = crate::sim::world::UninitContext::with_rules(&rules);
+        sim.uninit_with_context(first_hornet, ctx);
+        let before = sim
+            .substrate
+            .entities
+            .get(carrier)
+            .unwrap()
+            .spawn_manager
+            .as_ref()
+            .unwrap()
+            .count_docked_spawns();
+        assert!(before < 3, "destroyed Hornet slot enters regen cooldown: {before}");
+
+        let _ = fps_carrier_or_dest_sync_spawns(
+            &mut sim,
+            carrier,
+            Some(target),
+            None,
+            false,
+            false,
+            &rules,
+            FrameEffects::default(),
+        );
+        let after = sim
+            .substrate
+            .entities
+            .get(carrier)
+            .unwrap()
+            .spawn_manager
+            .as_ref()
+            .unwrap()
+            .count_docked_spawns();
+        assert!(
+            after < 3,
+            "destroyed Hornet must respect SpawnRegenRate cooldown rather than instant respawn"
+        );
+    }
+
+    #[test]
+    fn bio_reactor_infantry_garrison_and_grinder_unit_recycle() {
+        let facility_ini = "\
+            [General]\nRefundPercent=50%\n\
+            [InfantryTypes]\n0=GI\n\
+            [VehicleTypes]\n0=MTNK\n\
+            [BuildingTypes]\n0=YAPOWR\n1=YAGRND\n\
+            [GI]\nStrength=125\nArmor=none\nSpeed=4\nOccupier=yes\nSize=1\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n\
+            [MTNK]\nStrength=300\nCost=800\nArmor=heavy\nSpeed=6\nCrusher=yes\nSize=2\nLocomotor={4A582741-9839-11D1-B709-00A024DDAFD1}\n\
+            [YAPOWR]\nStrength=600\nArmor=wood\nInfantryAbsorb=yes\nPassengers=5\nSizeLimit=1\nExtraPower=100\nPower=150\n\
+            [YAGRND]\nStrength=800\nArmor=wood\nGrinding=yes\n\
+        ";
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[YAPOWR]\nFoundation=2x2\n[YAGRND]\nFoundation=2x2\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                facility_ini,
+                &art,
+            );
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 1000, 10));
+        sim.session.set_current_house_for_test(Some(americans));
+
+        let reactor = spawn(&mut sim, &rules, "YAPOWR", "Americans", 13, 13);
+        let grinder = spawn(&mut sim, &rules, "YAGRND", "Americans", 18, 13);
+        let gi = spawn(&mut sim, &rules, "GI", "Americans", 13, 15);
+        let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 18, 15);
+
+        // Infantry garrisons friendly Bio Reactor on F
+        let enter_out = fps_special_facility_interact_f(
+            &mut sim,
+            gi,
+            Some(reactor),
+            None,
+            false,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(enter_out.consumed && enter_out.new_attached_id == Some(reactor), "{enter_out:?}");
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(reactor)
+                .and_then(|b| b.passenger_role().cargo())
+                .map_or(0, |c| c.count()),
+            1,
+            "infantry absorbed into Bio Reactor"
+        );
+
+        // Pressing F while attached to Bio Reactor ejects absorbed infantry cleanly
+        let eject_out = fps_special_facility_interact_f(
+            &mut sim,
+            reactor,
+            None,
+            None,
+            false,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(eject_out.consumed, "{eject_out:?}");
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(reactor)
+                .and_then(|b| b.passenger_role().cargo())
+                .map_or(0, |c| c.count()),
+            0
+        );
+
+        // Tank recycles itself into Grinder on F and credits the house
+        sim.set_fps_controlled_entity(Some(tank));
+        let money_before = crate::sim::credit_income::available_money(&sim.houses, americans);
+        let grind_out = fps_special_facility_interact_f(
+            &mut sim,
+            tank,
+            Some(grinder),
+            None,
+            false,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(grind_out.consumed, "{grind_out:?}");
+        let money_after = crate::sim::credit_income::available_money(&sim.houses, americans);
+        assert!(money_after > money_before, "Grinder refunded tank credits: {money_before} -> {money_after}");
+        assert!(sim.fps_controlled_entity.is_none(), "FPS view released after unit recycled");
+    }
+
+    #[test]
+    fn airfield_rtb_targets_exact_docking_pad_offset() {
+        let pad_ini = "\
+            [General]\n\
+            [AircraftTypes]\n0=ORCA\n\
+            [BuildingTypes]\n0=GAAIRC\n\
+            [ORCA]\nStrength=200\nArmor=light\nSpeed=10\nAmmo=2\nInitialAmmo=2\nDock=GAAIRC\nAirportBound=yes\nLocomotor={4A582746-9839-11d1-B709-00A024DDAFD1}\n\
+            [GAAIRC]\nStrength=1000\nArmor=wood\nFoundation=2x2\nHelipad=yes\nNumberOfDocks=4\nDock=ORCA\n\
+        ";
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[GAAIRC]\nDockingOffset0=256,-128,0\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(pad_ini, &art);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+        let airfield = spawn(&mut sim, &rules, "GAAIRC", "Americans", 15, 15);
+        let orca = spawn(&mut sim, &rules, "ORCA", "Americans", 10, 14);
+        let _ = fps_allied_aircraft_check_and_consume_ammo(&mut sim, orca, &rules);
+        let center = ground_pose::object_get_coords(
+            sim.substrate.entities.get(airfield).unwrap(),
+            sim.resolved_terrain.as_ref(),
+        );
+        let rtb_out = fps_allied_special_r(
+            &mut sim,
+            orca,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(rtb_out.consumed);
+        let rtb = sim.fps_aircraft_rtb.expect("RTB state");
+        assert_eq!(rtb.target_xy, [center.x + 256, center.y - 128]);
     }
 }

@@ -8,7 +8,8 @@ use crate::app::presentation::render::draw_passes::DrawPassData;
 use crate::map::entities::EntityCategory;
 use crate::map::terrain::ELEVATION_TO_WORLD;
 use crate::map::voxel_pose::{
-    compute_slope_rotation, ground_locomotor_matrix, normal_fly_locomotor_matrix, voxel_body_facing,
+    compute_slope_rotation, ground_locomotor_matrix, normal_fly_locomotor_matrix,
+    rocket_locomotor_matrix, voxel_body_facing,
 };
 use crate::render::batch::SpriteInstance;
 use crate::render::draw_state::FX_SHADOW;
@@ -191,6 +192,18 @@ pub(super) fn render_3d_tactical_pass(
         .map(|id| id.to_ascii_uppercase());
     let drag_rect_opt = state.match_state.input.selection_state.drag_rect();
     let fps_unit_id = state.match_state.input.camera_3d.fps_unit_id;
+    let fps_view_unit_id = fps_unit_id.map(|uid| {
+        if let (Some(rt), Some(frame)) = (
+            state.match_state.sim_runtime.presentation(),
+            state.match_state.sim_runtime.frame(),
+        ) && frame.object(uid).is_some_and(|e| e.in_limbo())
+            && let Some(host_id) = rt.simulation.fps_parasite_host(uid)
+        {
+            host_id
+        } else {
+            uid
+        }
+    });
     let now_secs = wall_clock_secs();
     let fps_unit_state_now = fps_unit_id.and_then(|uid| {
         let rt = state.match_state.sim_runtime.presentation()?;
@@ -702,7 +715,7 @@ pub(super) fn render_3d_tactical_pass(
                     )
                 })
                 .map(|inv| (inv.kind(), inv.effect_tint_intensity(256, binary_frame_i32)));
-            if Some(entity.stable_id()) == fps_unit_id && !cam_state.fps_third_person {
+            if Some(entity.stable_id()) == fps_view_unit_id && !cam_state.fps_third_person {
                 replaced_entity_ids.insert(entity.stable_id());
                 fps_self_hidden_screens.push(entity.pose.screen);
                 let pos = &entity.position;
@@ -998,7 +1011,7 @@ pub(super) fn render_3d_tactical_pass(
             let mut shp_anchor_idx: Option<usize> = None;
             let mut replaced = false;
             let mut base_model_h = 0.0_f32;
-            let is_fps_self_3p = Some(entity.stable_id()) == fps_unit_id
+            let is_fps_self_3p = Some(entity.stable_id()) == fps_view_unit_id
                 && cam_state.fps_third_person
                 && directly_controlled;
             let slope_type = live_terrain
@@ -2156,25 +2169,44 @@ pub(super) fn render_3d_tactical_pass(
                 && (!is_nuke_silo || nuke_open_frame > 0)
                 && object_type
                     .is_some_and(|obj| obj.turret_anim_is_voxel && entity.is_object_alive());
-            let drawn_vxl_type = if cat == EntityCategory::Unit && entity.is_fully_deployed() {
-                object_type
-                    .and_then(|o| o.unloading_class.as_deref())
-                    .unwrap_or(raw_type)
+            let docked_spawns = entity
+                .spawn_manager
+                .as_ref()
+                .map(|m| m.count_docked_spawns());
+            let total_spawns = object_type.map_or(0, |o| o.spawns_number.max(0) as usize);
+            let no_spawn_alt_name = if cat == EntityCategory::Unit
+                && !entity.is_fully_deployed()
+                && object_type.is_some_and(|o| o.no_spawn_alt)
+                && let Some(docked) = docked_spawns
+                && (docked == 0 || (total_spawns > 1 && docked < total_spawns))
+            {
+                let alt = format!("{raw_type}WO");
+                unit_atlas.model(&alt).is_some().then_some(alt)
             } else {
-                raw_type
+                None
             };
+            let drawn_vxl_type: std::borrow::Cow<'_, str> =
+                if cat == EntityCategory::Unit && entity.is_fully_deployed() {
+                    object_type
+                        .and_then(|o| o.unloading_class.as_deref())
+                        .map_or(std::borrow::Cow::Borrowed(raw_type), std::borrow::Cow::Borrowed)
+                } else if let Some(alt) = no_spawn_alt_name.as_ref() {
+                    std::borrow::Cow::Borrowed(alt.as_str())
+                } else {
+                    std::borrow::Cow::Borrowed(raw_type)
+                };
             let drawn_object_type = rules
-                .and_then(|r| r.object(drawn_vxl_type))
+                .and_then(|r| r.object(drawn_vxl_type.as_ref()))
                 .or(object_type);
             if !mirage_disguised_3d
                 && (entity.is_voxel()
                     || matches!(cat, EntityCategory::Unit | EntityCategory::Aircraft)
                     || wants_structure_turret_vxl)
             {
-                let voxel_id = voxel_image_id(drawn_vxl_type, rules);
+                let voxel_id = voxel_image_id(drawn_vxl_type.as_ref(), rules);
                 let (part_model_id, matched_model) =
-                    if let Some(m) = unit_atlas.model(drawn_vxl_type) {
-                        (drawn_vxl_type, Some(m))
+                    if let Some(m) = unit_atlas.model(drawn_vxl_type.as_ref()) {
+                        (drawn_vxl_type.as_ref(), Some(m))
                     } else {
                         (voxel_id.as_str(), unit_atlas.model(&voxel_id))
                     };
@@ -2195,6 +2227,8 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                                 * Mat4::from_rotation_y(cam_state.fps_smooth_pitch_lean)
                                 * Mat4::from_rotation_x(cam_state.fps_smooth_turn_bank)
+                        } else if entity.locomotor.as_ref().is_some_and(|l| l.rocket().is_some()) {
+                            rocket_locomotor_matrix(body_step, entity.pose.rocket_pitch)
                         } else {
                             normal_fly_locomotor_matrix(
                                 body_step,
@@ -2414,7 +2448,7 @@ pub(super) fn render_3d_tactical_pass(
                         );
                         let (turret_part, barrel_part) = model.gun_parts(turret_index);
                         let turret_offset_leptons = rules
-                            .and_then(|r| r.art().get(drawn_vxl_type))
+                            .and_then(|r| r.art().get(drawn_vxl_type.as_ref()))
                             .map_or(0, |a| a.turret_offset);
                         let spin_turret_now = rotor_active
                             && (drawn_object_type.is_some_and(|o| o.turret_spins)
@@ -2536,6 +2570,72 @@ pub(super) fn render_3d_tactical_pass(
                                     cam_up,
                                     [1.0, 0.30, 0.06, 0.62 * heat_pulse],
                                 );
+                            }
+                        }
+                    }
+                    // Render docked warheads directly on Dreadnought `DREDWO` lying flat
+                    // (0 pitch) so remaining missiles match the deck until launch animation;
+                    // Carrier Hornets emerge from the center hangar (no deck roof lineup)
+                    // and Destroyer already includes its aft ASW chopper in DEST.VXL.
+                    if !replaced
+                        && cat == EntityCategory::Unit
+                        && let Some(docked) = docked_spawns
+                        && docked > 0
+                        && let Some(host_body) = model.body()
+                        && let Some(host_limb0) = host_body.vxl().limbs.first()
+                    {
+                        let hb = host_limb0.bounds;
+                        let hdx = (hb[3] - hb[0]).max(1.0);
+                        let hdy = (hb[4] - hb[1]).max(1.0);
+                        let hdz = (hb[5] - hb[2]).max(1.0);
+                        let (child_id, offsets_and_pitch): (&str, Vec<([f32; 3], f32)>) =
+                            if no_spawn_alt_name.is_some()
+                                && matches!(raw_upper_vxl.as_str(), "DRED" | "DREAD")
+                            {
+                                (
+                                    "DMISL",
+                                    (0..docked.min(2))
+                                        .map(|idx| {
+                                            let side = if idx == 0 { -0.18 } else { 0.18 };
+                                            (
+                                                [
+                                                    hb[0] + hdx * 0.45,
+                                                    hb[1] + hdy * (0.5 + side),
+                                                    hb[2] + hdz * 0.68,
+                                                ],
+                                                0.0_f32,
+                                            )
+                                        })
+                                        .collect(),
+                                )
+                            } else {
+                                ("", Vec::new())
+                            };
+                        if !child_id.is_empty()
+                            && let Some(child_model) = unit_atlas.model(child_id)
+                            && let Some(child_body) = child_model.body()
+                        {
+                            for (off, pitch_y) in offsets_and_pitch {
+                                let mount_pose = body_rot
+                                    * Mat4::from_translation(Vec3::from_array(off))
+                                    * Mat4::from_rotation_y(pitch_y);
+                                for (cl_idx, c_limb) in child_body.vxl().limbs.iter().enumerate() {
+                                    let ckey = VoxelMeshKey::new(child_id, 0, 0, cl_idx);
+                                    if !world_3d.ensure_voxel_limb_mesh(device, ckey, c_limb) {
+                                        continue;
+                                    }
+                                    let clocal = world_voxel_limb_pose(child_body, cl_idx, 0, None);
+                                    let cmat = body_anchor * mount_pose * clocal;
+                                    voxel_draws.push((
+                                        ckey,
+                                        VoxelInstanceGpu {
+                                            model: cmat.to_cols_array_2d(),
+                                            tint_alpha,
+                                            remap_and_pal: [remap_row, 0],
+                                            slice_params: [1.0, 0.0, 1.0, 0.0],
+                                        },
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3163,13 +3263,12 @@ pub(super) fn render_3d_tactical_pass(
                 }
                 continue;
             }
+            let is_building_slot = anim.building_slot().is_some();
             let attached_owner = anim
                 .owner_entity()
                 .or_else(|| anim.building_slot().map(|(owner, _)| owner));
             if let Some(owner_id) = attached_owner {
-                if replaced_structure_ids.contains(&owner_id)
-                    || replaced_entity_ids.contains(&owner_id)
-                {
+                if is_building_slot && replaced_structure_ids.contains(&owner_id) {
                     hidden_3d_effect_ids.insert(anim_id);
                     let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(
                         coord.x, coord.y, coord.z,
@@ -3190,12 +3289,12 @@ pub(super) fn render_3d_tactical_pass(
                     if pos_fog_visible(wpos) {
                         let gy = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
                         effect_world_positions
-                            .insert(anim_id, Vec3::new(wpos.x, wpos.y.max(gy + 0.05), wpos.z));
+                            .insert(anim_id, Vec3::new(wpos.x, wpos.y.max(gy + 0.08), wpos.z));
                     }
                 }
                 continue;
             }
-            if type_name.eq_ignore_ascii_case("RING1") || type_name.contains("MOVEFLSH") {
+            if type_name.contains("MOVEFLSH") {
                 hidden_3d_effect_ids.insert(anim_id);
                 let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(
                     coord.x, coord.y, coord.z,

@@ -2981,7 +2981,7 @@ fn append_fps_crosshair(
                     (1.6 * s).max(1.1),
                     [0.72, 0.88, 0.96, 0.88],
                 );
-                if cam_3d.fps_unit_air_capable {
+                if cam_3d.fps_unit_manual_vtol_capable {
                     let air_tag = if cam_3d.fps_unit_air_landed { "F LAND" } else { "F AIR" };
                     let air_col = if cam_3d.fps_unit_air_landed {
                         [1.0, 0.78, 0.28, 0.95]
@@ -2996,6 +2996,26 @@ fn append_fps_crosshair(
                         card_y0 + 31.0 * s,
                         (1.5 * s).max(1.1),
                         air_col,
+                    );
+                } else if cam_3d.fps_unit_air_capable {
+                    push_hud_text(
+                        fx_solid_verts,
+                        fx_add_verts,
+                        "R RTB",
+                        st_x1 - 52.0 * s,
+                        card_y0 + 31.0 * s,
+                        (1.5 * s).max(1.1),
+                        [0.36, 0.95, 1.0, 0.95],
+                    );
+                } else if cam_3d.fps_unit_is_transport {
+                    push_hud_text(
+                        fx_solid_verts,
+                        fx_add_verts,
+                        "G EXIT",
+                        st_x1 - 54.0 * s,
+                        card_y0 + 31.0 * s,
+                        (1.5 * s).max(1.1),
+                        [0.86, 0.88, 0.36, 0.92],
                     );
                 } else if cam_3d.fps_unit_is_deployed {
                     push_hud_text(
@@ -3055,6 +3075,107 @@ fn append_fps_crosshair(
                     };
                     push_hud_rect(fx_solid_verts, bar_x0, lay.hp_bar_y0, bar_x1, lay.hp_bar_y1, 0.030, [0.10, 0.12, 0.14, 0.92]);
                     push_hud_rect(fx_add_verts, bar_x0, lay.hp_bar_y0, fill_x1, lay.hp_bar_y1, 0.012, hp_col);
+                }
+                if let Some(uid) = cam_3d.fps_unit_id
+                    && let Some(sim_pres) = state.match_state.sim_runtime.presentation()
+                {
+                    let telem = sim_pres
+                        .simulation
+                        .fps_hud_telemetry(uid, &sim_pres.resources.rules);
+                    let bx0 = lay.hp_bar_x0;
+                    let bx1 = lay.hp_bar_x1;
+                    let by0 = lay.bar2_y0;
+                    let by1 = lay.bar2_y1;
+                    if let Some((cur_a, max_a, progress, docked)) = telem.rtb_reload {
+                        let ratio = if docked {
+                            progress
+                        } else if max_a > 0 {
+                            (cur_a as f32 / max_a as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let col = if docked {
+                            [0.25, 0.92, 1.0, 0.96]
+                        } else {
+                            [1.0, 0.72, 0.20, 0.94]
+                        };
+                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
+                        push_hud_rect(fx_add_verts, bx0, by0, bx0 + (bx1 - bx0) * ratio, by1, 0.012, col);
+                        let lbl = if docked {
+                            format!("RELOAD {cur_a}/{max_a} {:>3}%", (progress * 100.0).round() as i32)
+                        } else {
+                            format!("RTB {cur_a}/{max_a}")
+                        };
+                        push_hud_text(
+                            fx_solid_verts,
+                            fx_add_verts,
+                            &lbl,
+                            bx0 + (bx1 - bx0) * 0.5,
+                            by0 - 5.0 * s,
+                            (1.25 * s).max(0.95),
+                            col,
+                        );
+                    } else if let Some((cur_a, max_a, is_spawner)) = telem.ammo {
+                        let ratio = if max_a > 0 {
+                            (cur_a as f32 / max_a as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let col = if cur_a == 0 {
+                            [0.98, 0.26, 0.20, 0.96]
+                        } else {
+                            [1.0, 0.78, 0.22, 0.96]
+                        };
+                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
+                        push_hud_rect(fx_add_verts, bx0, by0, bx0 + (bx1 - bx0) * ratio, by1, 0.012, col);
+                        let lbl = if is_spawner {
+                            format!("ORD {cur_a}/{max_a}")
+                        } else {
+                            format!("AMMO {cur_a}/{max_a}")
+                        };
+                        push_hud_text(
+                            fx_solid_verts,
+                            fx_add_verts,
+                            &lbl,
+                            bx0 + (bx1 - bx0) * 0.5,
+                            by0 - 5.0 * s,
+                            (1.25 * s).max(0.95),
+                            [0.98, 0.90, 0.62, 0.95],
+                        );
+                    } else if let Some((stored, bales, max_bales)) = telem.miner_cargo {
+                        let ratio = (bales as f32 / max_bales.max(1) as f32).clamp(0.0, 1.0);
+                        let col = if bales >= max_bales {
+                            [0.36, 0.98, 0.45, 0.96]
+                        } else {
+                            [1.0, 0.80, 0.18, 0.96]
+                        };
+                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
+                        push_hud_rect(fx_add_verts, bx0, by0, bx0 + (bx1 - bx0) * ratio, by1, 0.012, col);
+                        let funds = telem.treasury.map_or(0, |(c, _)| c);
+                        let lbl = format!("ORE ${stored} ({bales}/{max_bales}) BANK ${funds}");
+                        push_hud_text(
+                            fx_solid_verts,
+                            fx_add_verts,
+                            &lbl,
+                            bx0 + (bx1 - bx0) * 0.5,
+                            by0 - 5.0 * s,
+                            (1.2 * s).max(0.9),
+                            [1.0, 0.92, 0.52, 0.96],
+                        );
+                    } else if let Some((credits, ref_cnt)) = telem.treasury {
+                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
+                        push_hud_rect(fx_add_verts, bx0, by0, bx1, by1, 0.012, [1.0, 0.82, 0.22, 0.92]);
+                        let lbl = format!("REF ${credits} (x{ref_cnt})");
+                        push_hud_text(
+                            fx_solid_verts,
+                            fx_add_verts,
+                            &lbl,
+                            bx0 + (bx1 - bx0) * 0.5,
+                            by0 - 5.0 * s,
+                            (1.25 * s).max(0.95),
+                            [1.0, 0.92, 0.52, 0.96],
+                        );
+                    }
                 }
             } else {
                 // Ghost Free-Roam banner above radar

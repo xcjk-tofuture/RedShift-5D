@@ -46,6 +46,18 @@ pub fn normal_fly_locomotor_matrix(step: u8, pitch: f32, roll: f32) -> Mat4 {
     frame
 }
 
+/// `RocketLocomotionClass::Draw_Matrix @ 0x00663470`: body facing rotated
+/// about local Y by `-pitch` (radians above horizon) so positive pitch raises
+/// the nose on climb and negative pitch dives nose-tip down toward the ground.
+pub fn rocket_locomotor_matrix(step: u8, pitch: f32) -> Mat4 {
+    let facing = voxel_body_facing(step);
+    if pitch == 0.0 || !pitch.is_finite() {
+        return facing;
+    }
+    let (sin, cos) = voxel_table_rotation(-pitch);
+    affine::rotate_y(facing, sin, cos)
+}
+
 /// Fly4CF6A0..4CF71E crashing matrix: yaw, sideways X, then forwards Y.
 /// The caller samples height and adds the gated type pitch to forwards.
 pub fn crash_fly_locomotor_matrix(step: u8, [sideways, forwards]: [f32; 2]) -> Mat4 {

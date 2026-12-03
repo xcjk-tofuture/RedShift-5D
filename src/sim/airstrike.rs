@@ -230,6 +230,39 @@ impl Simulation {
         target: u64,
     ) {
         let frame = session.binary_frame() as i32;
+        let stale: Vec<(u64, Option<u64>)> = substrate
+            .entities
+            .iter_sorted()
+            .filter_map(|(id, e)| {
+                (id != target
+                    && e.category() == EntityCategory::Structure
+                    && e.airstrike.link == Some(owner))
+                .then(|| {
+                    let replacement = substrate
+                        .entities
+                        .iter_sorted()
+                        .filter_map(|(other_id, other)| {
+                            (other_id != owner
+                                && other
+                                    .airstrike
+                                    .manager
+                                    .as_ref()
+                                    .is_some_and(|m| m.target == Some(id)))
+                            .then_some(other_id)
+                        })
+                        .next_back();
+                    (id, replacement)
+                })
+            })
+            .collect();
+        for (id, replacement) in stale {
+            if let Some(e) = substrate.entities.get_mut(id) {
+                e.airstrike.link = replacement;
+                if replacement.is_none() {
+                    e.airstrike_tint.stop(frame);
+                }
+            }
+        }
         if let Some(e) = substrate
             .entities
             .get_mut(target)
@@ -365,12 +398,17 @@ impl Simulation {
                     .then_some(id)
                 })
                 .next_back();
-            self.substrate
+            let target_mut = self
+                .substrate
                 .entities
                 .get_mut(target)
-                .unwrap()
-                .airstrike
-                .link = replacement;
+                .unwrap();
+            target_mut.airstrike.link = replacement;
+            if replacement.is_none() {
+                target_mut
+                    .airstrike_tint
+                    .stop(self.session.binary_frame() as i32);
+            }
         }
         self.substrate.airstrike_manager_mut(owner).unwrap().target = None;
     }

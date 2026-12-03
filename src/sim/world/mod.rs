@@ -1452,6 +1452,35 @@ pub struct FpsBullet {
     pub max_range_sq: f32,
 }
 
+/// Summary telemetry read by the bottom-left FPS unit status card (ammo,
+/// spawner bay stock, airfield/bay reload progress, harvester cargo, and
+/// refinery funds).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FpsHudTelemetry {
+    /// `(current, max, is_spawner_ordnance)` when the piloted unit tracks
+    /// `Ammo=` rounds (`ORCA`/`BEAG`) or docked spawner slots (`CARRIER`/`DEST`/`V3`/`DRED`/`BSUB`).
+    pub ammo: Option<(i32, i32, bool)>,
+    /// `(cur, max, progress_0_to_1, active_docked_reload)` when an aircraft is
+    /// RTB/rearming on an airfield pad OR a spawner slot is regenerating.
+    pub rtb_reload: Option<(i32, i32, f32, bool)>,
+    /// `(stored_credits, current_bales, max_bales)` for harvesters.
+    pub miner_cargo: Option<(i32, i32, i32)>,
+    /// `(house_credits, refinery_count)` shown for miners or refinery structures.
+    pub treasury: Option<(i32, usize)>,
+}
+
+/// Active FPS aircraft Return-To-Base flight and per-round pad reload cooldown (`R`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FpsAircraftRtbState {
+    pub aircraft_id: u64,
+    pub airfield_id: u64,
+    pub target_cell: (u16, u16),
+    /// Exact parking-slot center in world leptons (includes `DockingOffset0..3`).
+    pub target_xy: [i32; 2],
+    pub reload_cooldown_ticks: i32,
+    pub reload_interval_ticks: i32,
+}
+
 /// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
 #[derive(Debug, Clone, Copy)]
 pub struct FpsImpactEvent {
@@ -1570,6 +1599,21 @@ pub struct Simulation {
     /// Whether an FPS-piloted airborne unit is explicitly landed via the takeoff/land toggle (`F`).
     #[serde(skip)]
     pub(crate) fps_air_landed: bool,
+    /// Pending FPS aircraft RTB flight and pad reload cooldown (`R`).
+    #[serde(skip)]
+    pub(crate) fps_aircraft_rtb: Option<FpsAircraftRtbState>,
+    /// Exact world-space reticle aim hint set right before `spawn_fps_bullet_with_target`
+    /// so ballistic/spawner missiles (`V3`, `DRED`, `BSUB`, `CARRIER`, `DEST`)
+    /// target the crosshair point instead of tracing parabolic launch pitch into the sky.
+    #[serde(skip)]
+    pub(crate) fps_aim_world_hint: Option<[f32; 3]>,
+    /// Optional status feedback produced inside `spawn_fps_bullet_with_target`
+    /// (e.g., Boris out-of-range notice, Tanya tank C4 confirmation, spawner CD).
+    #[serde(skip)]
+    pub(crate) fps_fire_feedback: Option<String>,
+    /// Pending FPS war-miner auto-return drive to refinery bay `(miner_id, bay_id)` (`R`).
+    #[serde(skip)]
+    pub(crate) fps_miner_auto_return: Option<(u64, u64)>,
     /// Active FPS Magnetron beam command `(caster_id, hint_target_id, aim_world)`.
     #[serde(skip)]
     pub(crate) fps_magnet_beam: Option<(u64, Option<u64>, [f32; 3])>,
@@ -1598,11 +1642,11 @@ pub struct Simulation {
     /// fire on their own weapon ROFs rather than the hull's cadence.
     #[serde(skip)]
     pub(crate) fps_passenger_cooldowns: BTreeMap<u64, u16>,
-    /// Most recent aim `(transport_id, origin_xyz, dir_xyz)` while firing an
+    /// Most recent aim `(transport_id, origin_xyz, dir_xyz, aim_world_hint)` while firing an
     /// `OpenTopped=yes` transport, allowing `step_fps_bullets` to dispatch
-    /// newly-ready passengers between hull shots while trigger is held.
+    /// newly-ready passengers converging on the reticle point.
     #[serde(skip)]
-    pub(crate) fps_open_topped_last_aim: Option<(u64, [f32; 3], [f32; 3])>,
+    pub(crate) fps_open_topped_last_aim: Option<(u64, [f32; 3], [f32; 3], Option<[f32; 3]>)>,
     /// Factories, the enqueue stamp and the primary-factory flags.
     pub(crate) production: ProductionState,
     /// Live terrain objects and their cell, animation and spawner indexes.
@@ -4856,6 +4900,10 @@ impl Simulation {
         }
         self.fps_controlled_entity = id;
         self.fps_air_landed = false;
+        self.fps_aircraft_rtb = None;
+        self.fps_aim_world_hint = None;
+        self.fps_fire_feedback = None;
+        self.fps_miner_auto_return = None;
         self.fps_firing_held = false;
         self.fps_force_fire_held = false;
         self.fps_sov_yuri_state = fps_units_sov_yuri::FpsSovYuriModeState::default();
@@ -5085,6 +5133,25 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: FrameEffects<'_>,
     ) -> FpsInteractResult {
+        let facility = fps_units_allied::fps_special_facility_interact_f(
+            self,
+            unit_id,
+            target_id,
+            aim_cell,
+            force_fire,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        if facility.consumed {
+            return FpsInteractResult {
+                consumed: true,
+                message: facility.message,
+                tracer: facility.tracer,
+                new_attached_id: facility.new_attached_id,
+                target_damage: facility.target_damage,
+            };
+        }
         let allied = fps_units_allied::fps_allied_interact_f(
             self,
             unit_id,
@@ -5501,11 +5568,35 @@ impl Simulation {
                         Ok(true)
                     }
                 } else if is_transport {
-                    let _ = crate::sim::deploy::issue_order(self, id, rules, effects);
-                    let _ = self
+                    // Transports (`BFRT`, `FV`, `LCRF`, `SAPC`) have no deploy stance:
+                    // pressing G immediately unloads embarked passengers.
+                    let unloaded = fps_units_allied::transport_unload_all(
+                        self,
+                        id,
+                        rules,
+                        overlay_registry,
+                        effects,
+                    );
+                    if unloaded > 0 {
+                        Ok(true)
+                    } else {
+                        Err("运输舱内没有可释放的步兵/乘员")
+                    }
+                } else if rules.object(&raw_type).is_some_and(|o| o.harvester) {
+                    let has_cargo = self
                         .substrate
-                        .mission_commence_exact(id, self.session.binary_frame());
-                    Ok(true)
+                        .entities
+                        .get(id)
+                        .and_then(|e| e.miner.as_ref())
+                        .is_some_and(|m| !m.cargo().is_empty());
+                    if !has_cargo {
+                        return Err("矿舱为空，无需倒矿");
+                    }
+                    if fps_specials_a::fps_unload_miner_if_at_refinery(self, id, rules).is_some() {
+                        Ok(true)
+                    } else {
+                        Err("请先驶近己方精炼厂再按 G 手动倒矿（按 R 自动回矿场）")
+                    }
                 } else {
                     Err("当前单位不支持部署")
                 }
@@ -5517,6 +5608,19 @@ impl Simulation {
                 let Some(object) = rules.object(&raw_type) else {
                     return Err("无法读取建筑配置");
                 };
+                if object.infantry_absorb {
+                    let ejected = crate::sim::transport_unload::building_mission_unload_absorber(
+                        self,
+                        rules,
+                        id,
+                        overlay_registry,
+                        effects,
+                    );
+                    if ejected > 0 {
+                        return Ok(false);
+                    }
+                    return Err("生化反应炉内没有可释放的步兵");
+                }
                 match fps_specials_a::fps_deploy_special(
                     object,
                     EntityCategory::Structure,
@@ -5554,6 +5658,145 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     ) {
         self.step_fps_direct_control_with_effects(rules, overlay_registry, FrameEffects::default());
+    }
+
+    /// Advance pending FPS autopilot orders (aircraft airfield RTB + cooldown
+    /// reload, or war-miner auto-return to refinery) when no manual WASD input
+    /// is overriding them.
+    fn step_fps_autopilot_move(
+        &mut self,
+        id: u64,
+        old_rx: u16,
+        old_ry: u16,
+        cur_xy: [i32; 2],
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+    ) -> Option<(f32, f32, u16)> {
+        if let Some(mut rtb) = self.fps_aircraft_rtb {
+            if rtb.aircraft_id != id {
+                self.fps_aircraft_rtb = None;
+            } else {
+                let airfield_live = self.substrate.entities.get(rtb.airfield_id).is_some_and(|b| {
+                    b.lifecycle.object_alive() && !b.lifecycle.in_limbo() && b.health.current() > 0
+                });
+                if !airfield_live {
+                    self.fps_aircraft_rtb = None;
+                    self.fps_air_landed = false;
+                    return None;
+                }
+                let tx = rtb.target_xy[0] as f32 / 256.0;
+                let ty = rtb.target_xy[1] as f32 / 256.0;
+                let cx = cur_xy[0] as f32 / 256.0;
+                let cy = cur_xy[1] as f32 / 256.0;
+                let dx = tx - cx;
+                let dy = ty - cy;
+                let dist = dx.hypot(dy);
+                if dist > 0.25 {
+                    self.fps_air_landed = false;
+                    let nx = dx / dist;
+                    let ny = dy / dist;
+                    return Some((nx, ny, Self::world_dir_to_ra2_facing(nx, ny)));
+                }
+                if dist > 0.04
+                    && let Some(e) = self.substrate.entities.get_mut(id)
+                {
+                    // Align cleanly onto the exact airfield parking-slot center.
+                    let step_x = (cur_xy[0] + rtb.target_xy[0]) / 2;
+                    let step_y = (cur_xy[1] + rtb.target_xy[1]) / 2;
+                    e.position.put_world_xy([step_x, step_y]);
+                }
+                self.fps_air_landed = true;
+                self.substrate.set_aircraft_dock(id, Some(rtb.airfield_id));
+                let ground_z = crate::sim::movement::ground_pose::ground_surface_z_at(
+                    cur_xy,
+                    false,
+                    self.resolved_terrain.as_ref(),
+                    None,
+                )
+                .unwrap_or_else(|| {
+                    self.resolved_terrain
+                        .as_ref()
+                        .and_then(|t| t.cell(old_rx, old_ry))
+                        .map_or(0, |c| {
+                            i32::from(c.level as i8)
+                                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                        })
+                });
+                let near_pad = self
+                    .substrate
+                    .entities
+                    .get(id)
+                    .and_then(|e| e.position.exact_z_leptons())
+                    .unwrap_or(ground_z)
+                    <= ground_z + 48;
+                if near_pad {
+                    rtb.reload_cooldown_ticks -= 1;
+                    if rtb.reload_cooldown_ticks <= 0 {
+                        let full = self
+                            .substrate
+                            .entities
+                            .get_mut(id)
+                            .and_then(crate::sim::game_entity::GameEntity::ammo_mut)
+                            .is_none_or(|ammo| {
+                                if ammo.current() < ammo.max() {
+                                    ammo.reload_round();
+                                }
+                                ammo.current() >= ammo.max()
+                            });
+                        if full {
+                            self.fps_aircraft_rtb = None;
+                            return None;
+                        }
+                        rtb.reload_cooldown_ticks = rtb.reload_interval_ticks;
+                    }
+                }
+                self.fps_aircraft_rtb = Some(rtb);
+                return None;
+            }
+        }
+        if let Some((miner_id, bay_id)) = self.fps_miner_auto_return {
+            if miner_id != id {
+                self.fps_miner_auto_return = None;
+                return None;
+            }
+            let r = rules?;
+            if fps_specials_a::fps_unload_miner_if_at_refinery(self, id, r).is_some()
+                || self
+                    .substrate
+                    .entities
+                    .get(id)
+                    .and_then(|e| e.miner.as_ref())
+                    .is_none_or(|m| m.cargo().is_empty())
+            {
+                self.fps_miner_auto_return = None;
+                return None;
+            }
+            let Some((bx, by)) = self.substrate.entities.get(bay_id).and_then(|b| {
+                (b.lifecycle.object_alive() && !b.lifecycle.in_limbo() && b.health.current() > 0)
+                    .then(|| {
+                        let (fw, fh) = self
+                            .object_type(b.type_ref(), r)
+                            .map_or((1, 1), |o| o.foundation.dimensions());
+                        (
+                            f32::from(b.position.rx()) + f32::from(fw) * 0.5,
+                            f32::from(b.position.ry()) + f32::from(fh) * 0.5,
+                        )
+                    })
+            }) else {
+                self.fps_miner_auto_return = None;
+                return None;
+            };
+            let cx = cur_xy[0] as f32 / 256.0;
+            let cy = cur_xy[1] as f32 / 256.0;
+            let dx = bx - cx;
+            let dy = by - cy;
+            let dist = dx.hypot(dy);
+            if dist > 0.2 {
+                let nx = dx / dist;
+                let ny = dy / dist;
+                return Some((nx, ny, Self::world_dir_to_ra2_facing(nx, ny)));
+            }
+        }
+        None
     }
 
     pub(super) fn step_fps_direct_control_with_effects(
@@ -5676,7 +5919,33 @@ impl Simulation {
         };
         let layer_before = rules.and_then(|r| self.entity_display_layer(id, r));
         self.step_fps_gattling(id, rules, effects);
-        let Some((vx, vz, aim_facing)) = self.fps_direct_move else {
+        let manual_moving = self
+            .fps_direct_move
+            .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3);
+        if manual_moving {
+            self.fps_aircraft_rtb = None;
+            self.fps_miner_auto_return = None;
+            if self.fps_air_landed
+                && is_airborne
+                && rules
+                    .and_then(|r| {
+                        self.substrate
+                            .entities
+                            .get(id)
+                            .and_then(|e| self.object_type(e.type_ref(), r))
+                    })
+                    .is_some_and(|o| o.airport_bound)
+            {
+                self.fps_air_landed = false;
+            }
+        }
+        let effective_move = if manual_moving {
+            self.fps_direct_move
+        } else {
+            self.step_fps_autopilot_move(id, old_rx, old_ry, cur_xy, rules)
+                .or(self.fps_direct_move)
+        };
+        let Some((vx, vz, aim_facing)) = effective_move else {
             if is_airborne && !is_locked_deployed {
                 let ground_z_lep = crate::sim::movement::ground_pose::ground_surface_z_at(
                     cur_xy,
@@ -6396,6 +6665,22 @@ impl Simulation {
 
     /// As [`Self::spawn_fps_bullet`], with the aimed target id so the stream-A
     /// admission gates and native weapon-slot selection can see it.
+    /// Provide the exact 3D crosshair hit position right before
+    /// `spawn_fps_bullet_with_target` so parabolic missiles, spawners, and
+    /// converging open-topped ports lock onto the player's true reticle target.
+    pub fn set_fps_aim_world_hint(&mut self, world: Option<[f32; 3]>) {
+        self.fps_aim_world_hint = world;
+    }
+
+    /// Take and clear any special fire feedback message queued during
+    /// `spawn_fps_bullet_with_target`.
+    pub fn take_fps_fire_feedback(&mut self) -> Option<String> {
+        self.fps_fire_feedback.take()
+    }
+
+    /// Spawn a physical 3D projectile from the FPS-controlled entity toward `dir_xyz`.
+    /// Callers pass `target_id` (the crosshair-picked entity) so the per-unit
+    /// admission gates and native weapon-slot selection can see it.
     pub fn spawn_fps_bullet_with_target(
         &mut self,
         shooter_id: u64,
@@ -6406,6 +6691,8 @@ impl Simulation {
         color: [f32; 3],
         is_beam: bool,
     ) -> Option<String> {
+        let aim_world_hint = self.fps_aim_world_hint.take();
+        self.fps_fire_feedback = None;
         if self.fps_fire_cooldown_ticks > 0 {
             return None;
         }
@@ -6481,18 +6768,36 @@ impl Simulation {
         // that owns its own projectile (spawn-manager missiles, Boris' MiG
         // strike) never duplicates a phantom ballistic bullet.
         let force_fire = self.fps_force_fire_held;
+        if let Some(tid) = target_id
+            && let Some(tanya_c4) = fps_units_allied::fps_tanya_c4_unit_if_close(
+                self,
+                shooter_id,
+                tid,
+                force_fire,
+                rules,
+                Some(rules.overlay_registry()),
+                FrameEffects::default(),
+            )
+        {
+            self.fps_fire_cooldown_ticks = 24;
+            self.fps_fire_feedback = tanya_c4.message;
+            self.emit_fps_special_feedback(tanya_c4.tracer, Some(tid), rules);
+            return Some(String::new());
+        }
         if raw_type_upper == "ROBO"
             && fps_units_allied::fps_robot_tank_operational(self, shooter_id, rules).is_err()
         {
             return None;
         }
         let resolved_aim = if target_id.is_none() {
-            let mut hit_pt = [
+            let mut hit_pt = aim_world_hint.unwrap_or([
                 origin_xyz[0] + dir[0] * 18.0,
                 origin_xyz[1] + dir[1] * 18.0,
                 origin_xyz[2] + dir[2] * 18.0,
-            ];
-            if let Some(terrain) = self.resolved_terrain.as_ref() {
+            ]);
+            if aim_world_hint.is_none()
+                && let Some(terrain) = self.resolved_terrain.as_ref()
+            {
                 let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
                 let max_x = f32::from(terrain.width().saturating_sub(1)).max(0.0);
                 let max_z = f32::from(terrain.height().saturating_sub(1)).max(0.0);
@@ -6512,6 +6817,12 @@ impl Simulation {
                     }
                 }
             }
+            if let Some(terrain) = self.resolved_terrain.as_ref() {
+                let max_x = f32::from(terrain.width().saturating_sub(1)).max(0.0);
+                let max_z = f32::from(terrain.height().saturating_sub(1)).max(0.0);
+                hit_pt[0] = hit_pt[0].clamp(0.0, max_x);
+                hit_pt[2] = hit_pt[2].clamp(0.0, max_z);
+            }
             (
                 Some((hit_pt[0].max(0.0).floor() as u16, hit_pt[2].max(0.0).floor() as u16)),
                 hit_pt,
@@ -6519,11 +6830,11 @@ impl Simulation {
         } else {
             (
                 None,
-                [
+                aim_world_hint.unwrap_or([
                     origin_xyz[0] + dir[0] * 6.0,
                     origin_xyz[1] + dir[1] * 6.0,
                     origin_xyz[2] + dir[2] * 6.0,
-                ],
+                ]),
             )
         };
         let aim = fps_units_sov_yuri::FpsSovYuriAim {
@@ -6548,15 +6859,44 @@ impl Simulation {
             self.fps_sov_yuri_state = sov_state;
             if let Some(outcome) = boris.filter(|outcome| outcome.consumed) {
                 self.fps_fire_cooldown_ticks = 30;
+                self.fps_fire_feedback = outcome.message;
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
                 return Some(String::new());
             }
         }
         // Carrier / Destroyer run their spawn-manager pool (Hornets / ASW
         // Ospreys) ahead of the deck cannon; a surface Destroyer target falls
-        // through to the ordinary cannon.
+        // through to the ordinary cannon, while Carrier never conjures fake rounds.
         if raw_type_upper == "CARRIER" || raw_type_upper == "DEST" {
-            let aim_underwater = target_id
+            let resolved_underwater_sub = if raw_type_upper == "DEST" && target_id.is_none() {
+                resolved_aim.0.and_then(|(ax, ay)| {
+                    self.substrate.entities.values().find_map(|e| {
+                        let eid = e.stable_id();
+                        if eid == shooter_id
+                            || !e.lifecycle.object_alive()
+                            || e.lifecycle.in_limbo()
+                            || e.health.current() <= 0
+                        {
+                            return None;
+                        }
+                        let obj = self.object_type(e.type_ref(), rules)?;
+                        let tname = self.interner.resolve(e.type_ref());
+                        let is_sub = obj.underwater
+                            || tname.eq_ignore_ascii_case("SUB")
+                            || tname.eq_ignore_ascii_case("BSUB");
+                        if !is_sub {
+                            return None;
+                        }
+                        let dx = f32::from(e.position.rx()) - f32::from(ax);
+                        let dy = f32::from(e.position.ry()) - f32::from(ay);
+                        (dx.hypot(dy) <= 2.5).then_some(eid)
+                    })
+                })
+            } else {
+                None
+            };
+            let eff_target_id = target_id.or(resolved_underwater_sub);
+            let aim_underwater = eff_target_id
                 .and_then(|target| {
                     let entity = self.substrate.entities.get(target)?;
                     let object = self.object_type(entity.type_ref(), rules)?;
@@ -6577,7 +6917,7 @@ impl Simulation {
             if let Some(outcome) = fps_units_allied::fps_carrier_or_dest_sync_spawns(
                 self,
                 shooter_id,
-                target_id,
+                eff_target_id,
                 resolved_aim.0,
                 aim_underwater,
                 force_fire,
@@ -6586,12 +6926,17 @@ impl Simulation {
             ) && outcome.consumed
             {
                 self.fps_fire_cooldown_ticks = 30;
-                self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
+                self.fps_fire_feedback = outcome.message;
+                self.emit_fps_special_feedback(outcome.tracer, eff_target_id, rules);
                 return Some(String::new());
+            }
+            if raw_type_upper == "CARRIER" {
+                return None;
             }
         }
         // V3 / Dreadnought / Boomer cruise mode: launch the real interceptable
-        // spawn-manager rockets when the pool has a ready round.
+        // spawn-manager rockets when the pool has a ready round, and never
+        // conjure an unlinked phantom bullet out of thin air.
         if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
             let sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
             let volley = fps_units_sov_yuri::fps_try_fire_spawner_missiles(
@@ -6606,8 +6951,12 @@ impl Simulation {
             self.fps_sov_yuri_state = sov_state;
             if let Some(outcome) = volley.filter(|outcome| outcome.consumed) {
                 self.fps_fire_cooldown_ticks = 30;
+                self.fps_fire_feedback = outcome.message;
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
                 return Some(String::new());
+            }
+            if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD") {
+                return None;
             }
         }
         // `Ammo=` aircraft (ORCA/BEAG and any Aircraft) spend one round per
@@ -6618,6 +6967,15 @@ impl Simulation {
         .is_err()
         {
             return None;
+        }
+        if self
+            .fps_aircraft_rtb
+            .is_some_and(|rtb| rtb.aircraft_id == shooter_id)
+        {
+            self.fps_aircraft_rtb = None;
+        }
+        if self.fps_air_landed && obj.is_some_and(|o| o.airport_bound) {
+            self.fps_air_landed = false;
         }
         let mut weapon = obj
             .and_then(|o| {
@@ -6693,11 +7051,13 @@ impl Simulation {
             // An unarmed `OpenTopped=` hull (such as retail `[BFRT]`) only
             // fires through its embarked passengers on their independent ROFs;
             // never invent a phantom 28-damage `SA` hull round.
-            self.fps_open_topped_last_aim = Some((shooter_id, bullet_origin_preview, dir));
+            self.fps_open_topped_last_aim =
+                Some((shooter_id, bullet_origin_preview, dir, aim_world_hint));
             let fired = self.spawn_open_topped_ready_passengers(
                 shooter_id,
                 bullet_origin_preview,
                 dir,
+                aim_world_hint,
                 force_fire,
                 rules,
             );
@@ -7052,11 +7412,13 @@ impl Simulation {
         // `OpenTopped=yes` transports with a hull weapon also fire any ready
         // passengers on each passenger's own independent ROF cooldown.
         if obj.is_some_and(|object| object.open_topped) {
-            self.fps_open_topped_last_aim = Some((shooter_id, bullet_origin, dir));
+            self.fps_open_topped_last_aim =
+                Some((shooter_id, bullet_origin, dir, aim_world_hint));
             let _ = self.spawn_open_topped_ready_passengers(
                 shooter_id,
                 bullet_origin,
                 dir,
+                aim_world_hint,
                 force_fire,
                 rules,
             );
@@ -7065,13 +7427,15 @@ impl Simulation {
     }
 
     /// Spawn FPS bullets for all currently off-cooldown passengers riding inside
-    /// an `OpenTopped=yes` transport (`BFRT`), setting each passenger's own
+    /// an `OpenTopped=yes` transport (`BFRT`), converging all passenger lines
+    /// onto `aim_world_hint` (the reticle point) at each passenger's own
     /// independent ROF cooldown scaled by `fps_rof_mult` and veterancy.
     pub(crate) fn spawn_open_topped_ready_passengers(
         &mut self,
         shooter_id: u64,
         origin_xyz: [f32; 3],
         dir: [f32; 3],
+        aim_world_hint: Option<[f32; 3]>,
         force_fire: bool,
         rules: &RuleSet,
     ) -> usize {
@@ -7094,8 +7458,14 @@ impl Simulation {
         if count == 0 {
             return 0;
         }
+        let converge_pt = aim_world_hint.unwrap_or([
+            origin_xyz[0] + dir[0] * 24.0,
+            origin_xyz[1] + dir[1] * 24.0,
+            origin_xyz[2] + dir[2] * 24.0,
+        ]);
         let rof_mult = self.fps_rof_mult();
         let range_mult = self.fps_range_mult();
+        let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
         let right = [-dir[2], 0.0, dir[0]];
         let right_len = right[0].hypot(right[2]).max(1e-4);
         let mut fired = 0_usize;
@@ -7137,7 +7507,16 @@ impl Simulation {
                 origin_xyz[1] + 0.55,
                 origin_xyz[2] + right[2] / right_len * lateral,
             ];
-            let effective_range = (shot.range_cells.max(2.0) * range_mult).clamp(2.0, 160.0);
+            let dx = converge_pt[0] - origin[0];
+            let dy = converge_pt[1] - origin[1];
+            let dz = converge_pt[2] - origin[2];
+            let c_len = (dx * dx + dy * dy + dz * dz).sqrt();
+            let shot_dir = if c_len > 0.25 {
+                [dx / c_len, dy / c_len, dz / c_len]
+            } else {
+                dir
+            };
+            let effective_range = ((shot.range_cells.max(2.0) + range_bonus) * range_mult).clamp(2.0, 160.0);
             let speed = if shot.is_beam || shot.is_electric {
                 effective_range
             } else {
@@ -7153,6 +7532,10 @@ impl Simulation {
                 crate::sim::combat::veterancy::VeterancyRank::Veteran => (shot.damage * 120) / 100,
                 crate::sim::combat::veterancy::VeterancyRank::Rookie => shot.damage,
             };
+            let is_missile_shot = shot.cell_spread > 0.2
+                || pax_dmg >= 65
+                || shot.projectile_name.contains("Seeker")
+                || shot.projectile_name.contains("Missile");
             let warhead_id = self.interner.intern(&shot.warhead_name);
             self.fps_bullets.push(FpsBullet {
                 shooter_id,
@@ -7161,7 +7544,7 @@ impl Simulation {
                 logical_shooter_owner,
                 start_pos: origin,
                 pos: origin,
-                vel: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                vel: [shot_dir[0] * speed, shot_dir[1] * speed, shot_dir[2] * speed],
                 projectile_name: shot.projectile_name,
                 damage: pax_dmg,
                 warhead_name: shot.warhead_name,
@@ -7173,7 +7556,7 @@ impl Simulation {
                 is_dog_bite: false,
                 melee_kind: None,
                 is_repair: false,
-                is_explosive: shot.cell_spread > 0.2 || pax_dmg >= 65,
+                is_explosive: is_missile_shot,
                 force_fire,
                 cell_spread: shot.cell_spread,
                 gravity: 0.0,
@@ -7185,9 +7568,344 @@ impl Simulation {
         fired
     }
 
+    /// Autonomous guard fire for passengers embarked inside an `OpenTopped=yes`
+    /// FPS transport (`BFRT`) when the driver is NOT actively holding fire: each
+    /// ready rider acquires the nearest hostile in range (ground or air) and
+    /// fires from its deck port toward that enemy.
+    fn step_fps_open_topped_auto_fire(&mut self, transport_id: u64, rules: &RuleSet) {
+        let Some(transport) = self.substrate.entities.get(transport_id) else {
+            return;
+        };
+        if !self
+            .object_type(transport.type_ref(), rules)
+            .is_some_and(|o| o.open_topped)
+        {
+            return;
+        }
+        if transport
+            .passenger_role()
+            .cargo()
+            .is_none_or(|c| c.is_empty())
+        {
+            return;
+        }
+        let shooter_owner = transport.owner();
+        let logical_shooter_owner = self.session.current_house().unwrap_or(shooter_owner);
+        let t_loc = crate::sim::movement::ground_pose::object_location(
+            transport,
+            self.resolved_terrain.as_ref(),
+        );
+        let t_world = [
+            t_loc.x as f32 / 256.0,
+            (t_loc.z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                * crate::map::terrain::ELEVATION_TO_WORLD
+                + 0.65,
+            t_loc.y as f32 / 256.0,
+        ];
+        let ground_shots =
+            fps_specials_b::fps_open_topped_passenger_shots(self, transport_id, false, rules);
+        let air_shots =
+            fps_specials_b::fps_open_topped_passenger_shots(self, transport_id, true, rules);
+        let range_mult = self.fps_range_mult();
+        let rof_mult = self.fps_rof_mult();
+        let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
+        let count = ground_shots.len().max(air_shots.len()).max(1);
+
+        let mut queued_bullets = Vec::new();
+        let mut new_cooldowns = Vec::new();
+        for (index, g_shot) in ground_shots.into_iter().enumerate() {
+            let pid = g_shot.passenger_id;
+            if self.fps_passenger_cooldowns.get(&pid).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let a_shot = air_shots.iter().find(|s| s.passenger_id == pid).cloned();
+            let g_range = (g_shot.range_cells.max(2.0) + range_bonus) * range_mult;
+            let a_range = a_shot
+                .as_ref()
+                .map_or(0.0, |s| (s.range_cells.max(2.0) + range_bonus) * range_mult);
+            let max_scan = g_range.max(a_range);
+
+            let mut best: Option<(f32, [f32; 3], bool)> = None;
+            for target in self.substrate.entities.values() {
+                let tid = target.stable_id();
+                if tid == transport_id
+                    || !target.lifecycle.object_alive()
+                    || target.lifecycle.in_limbo()
+                    || target.health.current() <= 0
+                    || target.death.is_dying()
+                {
+                    continue;
+                }
+                if crate::sim::combat::combat_weapon::is_ally_by_object(
+                    Some(&self.house_alliances),
+                    &self.interner,
+                    shooter_owner,
+                    target.owner(),
+                ) {
+                    continue;
+                }
+                if target.cloak.as_deref().is_some_and(|c| c.state() == 2) {
+                    continue;
+                }
+                let tgt_obj = self.object_type(target.type_ref(), rules);
+                if tgt_obj.is_some_and(|o| o.invisible_in_game || o.insignificant) {
+                    continue;
+                }
+                let tgt_loc = crate::sim::movement::ground_pose::object_location(
+                    target,
+                    self.resolved_terrain.as_ref(),
+                );
+                let tx = tgt_loc.x as f32 / 256.0;
+                let ty = (tgt_loc.z as f32
+                    / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                    * crate::map::terrain::ELEVATION_TO_WORLD
+                    + 0.45;
+                let tz = tgt_loc.y as f32 / 256.0;
+                let ground_y = self
+                    .resolved_terrain
+                    .as_ref()
+                    .and_then(|t| t.cell(target.position.rx(), target.position.ry()))
+                    .map_or(0.0, |c| {
+                        f32::from(c.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD
+                    });
+                let is_airborne =
+                    target.category() == EntityCategory::Aircraft || ty > ground_y + 0.55;
+                let dist = (tx - t_world[0]).hypot(tz - t_world[2]);
+                if dist > max_scan {
+                    continue;
+                }
+                let chosen = if is_airborne {
+                    let Some(ref ash) = a_shot else {
+                        continue;
+                    };
+                    if dist > a_range {
+                        continue;
+                    }
+                    ash
+                } else if dist <= g_range {
+                    &g_shot
+                } else {
+                    continue;
+                };
+                if let Some(armor) = tgt_obj.map(|o| o.armor_id())
+                    && let Some(wh) = rules.warhead(&chosen.warhead_name)
+                    && !wh.interaction(armor).can_fire()
+                {
+                    continue;
+                }
+                if best.is_none_or(|(bd, _, _)| dist < bd) {
+                    best = Some((dist, [tx, ty, tz], is_airborne));
+                }
+            }
+            let Some((_, target_pt, is_airborne)) = best else {
+                continue;
+            };
+            let shot = if is_airborne {
+                a_shot.unwrap_or(g_shot)
+            } else {
+                g_shot
+            };
+            let pax_vet = self
+                .substrate
+                .entities
+                .get(pid)
+                .map_or(crate::sim::combat::veterancy::VeterancyRank::Rookie, |p| {
+                    p.veterancy.rank_kind()
+                });
+            let base_cd = ((f32::from(shot.rof_ticks.max(1))) / rof_mult)
+                .round()
+                .clamp(1.0, 240.0);
+            let pax_cd = match pax_vet {
+                crate::sim::combat::veterancy::VeterancyRank::Elite => {
+                    (base_cd * 0.65).round().clamp(1.0, 240.0) as u16
+                }
+                crate::sim::combat::veterancy::VeterancyRank::Veteran => {
+                    (base_cd * 0.80).round().clamp(1.0, 240.0) as u16
+                }
+                crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cd as u16,
+            };
+            new_cooldowns.push((pid, pax_cd.max(1)));
+            let angle = (index as f32 / count as f32) * std::f32::consts::TAU;
+            let origin = [
+                t_world[0] + angle.cos() * 0.28,
+                t_world[1] + 0.15,
+                t_world[2] + angle.sin() * 0.28,
+            ];
+            let dx = target_pt[0] - origin[0];
+            let dy = target_pt[1] - origin[1];
+            let dz = target_pt[2] - origin[2];
+            let dlen = (dx * dx + dy * dy + dz * dz).sqrt().max(0.05);
+            let s_dir = [dx / dlen, dy / dlen, dz / dlen];
+            let effective_range = ((shot.range_cells.max(2.0) + range_bonus) * range_mult).clamp(2.0, 160.0);
+            let speed = if shot.is_beam || shot.is_electric {
+                effective_range
+            } else {
+                3.4_f32
+            };
+            let ticks = if shot.is_beam || shot.is_electric {
+                1_u16
+            } else {
+                (effective_range / speed).ceil().clamp(1.0, 240.0) as u16
+            };
+            let pax_dmg = match pax_vet {
+                crate::sim::combat::veterancy::VeterancyRank::Elite => (shot.damage * 145) / 100,
+                crate::sim::combat::veterancy::VeterancyRank::Veteran => (shot.damage * 120) / 100,
+                crate::sim::combat::veterancy::VeterancyRank::Rookie => shot.damage,
+            };
+            let is_missile_shot = shot.cell_spread > 0.2
+                || pax_dmg >= 65
+                || shot.projectile_name.contains("Seeker")
+                || shot.projectile_name.contains("Missile");
+            let warhead_id = self.interner.intern(&shot.warhead_name);
+            queued_bullets.push(FpsBullet {
+                shooter_id: transport_id,
+                shooter_house: Some(shooter_owner),
+                shooter_owner,
+                logical_shooter_owner,
+                start_pos: origin,
+                pos: origin,
+                vel: [s_dir[0] * speed, s_dir[1] * speed, s_dir[2] * speed],
+                projectile_name: shot.projectile_name,
+                damage: pax_dmg,
+                warhead_name: shot.warhead_name,
+                warhead_id,
+                color: shot.color,
+                is_beam: shot.is_beam,
+                is_electric: shot.is_electric,
+                is_prism: false,
+                is_dog_bite: false,
+                melee_kind: None,
+                is_repair: false,
+                is_explosive: is_missile_shot,
+                force_fire: false,
+                cell_spread: shot.cell_spread,
+                gravity: 0.0,
+                ticks_left: ticks,
+                max_range_sq: effective_range * effective_range,
+            });
+        }
+        for (pid, cd) in new_cooldowns {
+            self.fps_passenger_cooldowns.insert(pid, cd);
+        }
+        self.fps_bullets.extend(queued_bullets);
+    }
+
     /// Live 3D FPS projectiles currently in flight (read-only for presentation).
     pub fn fps_bullets(&self) -> &[FpsBullet] {
         &self.fps_bullets
+    }
+
+    /// Cell coordinates of live Virus toxic clouds (read-only for HUD/minimap).
+    pub fn fps_virus_cloud_cells(&self) -> Vec<(u16, u16)> {
+        self.fps_sov_yuri_state
+            .virus_clouds
+            .iter()
+            .map(|c| (c.rx, c.ry))
+            .collect()
+    }
+
+    /// Target airfield pad cell for an active FPS aircraft RTB flight (read-only).
+    pub fn fps_aircraft_rtb_target(&self) -> Option<(u16, u16)> {
+        self.fps_aircraft_rtb.map(|rtb| rtb.target_cell)
+    }
+
+    /// Target refinery entity id for an active FPS war-miner auto-return (read-only).
+    pub fn fps_miner_auto_return_bay(&self) -> Option<u64> {
+        self.fps_miner_auto_return.map(|(_, bay)| bay)
+    }
+
+    /// Read-only ammo, reload progress, harvester cargo, and refinery credit
+    /// telemetry for the bottom-left FPS HUD status card.
+    pub fn fps_hud_telemetry(&self, unit_id: u64, rules: &RuleSet) -> FpsHudTelemetry {
+        let Some(ent) = self.substrate.entities.get(unit_id) else {
+            return FpsHudTelemetry::default();
+        };
+        let obj = self.object_type(ent.type_ref(), rules);
+        let owner = ent.owner();
+
+        let (ammo, spawner_regen) = if let Some(sm) = ent.spawn_manager.as_ref() {
+            let total = sm.slots().len() as i32;
+            let ready = sm
+                .slots()
+                .iter()
+                .filter(|s| s.state() == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked)
+                .count() as i32;
+            let frame = self.session.binary_frame() as i32;
+            let regen_progress = if ready < total {
+                sm.slots()
+                    .iter()
+                    .filter(|s| s.state() != crate::sim::spawn_manager::SpawnSlotState::ReadyDocked)
+                    .map(|s| {
+                        let total_ticks = sm.regen_rate().max(1) as f32;
+                        let rem = s.timer().remaining(frame).max(0) as f32;
+                        (1.0 - rem / total_ticks).clamp(0.0, 1.0)
+                    })
+                    .max_by(|a, b| a.total_cmp(b))
+                    .map(|p| (ready, total, p, true))
+            } else {
+                None
+            };
+            ((total > 0).then_some((ready, total, true)), regen_progress)
+        } else if let Some(a) = ent.ammo() {
+            let max = a.max();
+            ((max > 0).then_some((a.current(), max, false)), None)
+        } else {
+            (None, None)
+        };
+
+        let rtb_reload = self
+            .fps_aircraft_rtb
+            .filter(|rtb| rtb.aircraft_id == unit_id)
+            .map(|rtb| {
+                let (cur, max) = ent.ammo().map_or((0, 0), |a| (a.current(), a.max()));
+                let interval = rtb.reload_interval_ticks.max(1) as f32;
+                let rem = rtb.reload_cooldown_ticks.clamp(0, rtb.reload_interval_ticks) as f32;
+                let progress = if self.fps_air_landed {
+                    (1.0 - rem / interval).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (cur, max, progress, self.fps_air_landed)
+            })
+            .or(spawner_regen);
+
+        let miner_cargo = ent.miner.as_ref().map(|miner| {
+            let stored: i32 = miner.cargo().iter().map(|b| i32::from(b.value)).sum();
+            let bales = miner.cargo().len() as i32;
+            let max_bales = obj.map_or(20, |o| o.storage.max(1)).max(bales);
+            (stored, bales, max_bales)
+        });
+
+        let is_refinery = ent.category() == EntityCategory::Structure
+            && obj.is_some_and(|o| o.refinery || o.ore_purifier);
+        let treasury = if miner_cargo.is_some() || is_refinery {
+            let credits = crate::sim::credit_income::available_money(&self.houses, owner);
+            let refinery_count = self
+                .substrate
+                .entities
+                .values()
+                .filter(|b| {
+                    b.category() == EntityCategory::Structure
+                        && b.owner() == owner
+                        && b.lifecycle.object_alive()
+                        && !b.lifecycle.in_limbo()
+                        && b.health.current() > 0
+                        && self
+                            .object_type(b.type_ref(), rules)
+                            .is_some_and(|o| o.refinery)
+                })
+                .count();
+            Some((credits, refinery_count))
+        } else {
+            None
+        };
+
+        FpsHudTelemetry {
+            ammo,
+            rtb_reload,
+            miner_cargo,
+            treasury,
+        }
     }
 
     /// Recent resolved 3D FPS bullet impacts for HUD hitmarkers, VFX bursts, and target hit flash.
@@ -7991,7 +8709,7 @@ impl Simulation {
                 // Units under the hull are crushed outright: a dropped tank
                 // that lands on another tank destroys it directly.
                 for (under_id, under_owner, under_before_hp) in &hit_under_units {
-                    let under_lethal = under_before_hp.max(1).saturating_add(10_000);
+                    let under_lethal = (*under_before_hp).max(1).saturating_add(10_000);
                     self.apply_fps_crash_damage(
                         *under_id,
                         under_lethal,
@@ -8032,7 +8750,7 @@ impl Simulation {
                         hit_enemy: under_is_enemy,
                         killed: under_killed,
                         damage_dealt: if under_killed {
-                            under_dmg.max(under_before_hp.max(1))
+                            under_dmg.max((*under_before_hp).max(1))
                         } else {
                             under_dmg
                         },
@@ -8173,6 +8891,9 @@ impl Simulation {
             );
         }
         self.fps_sov_yuri_state = state;
+        if !self.fps_firing_held {
+            self.step_fps_open_topped_auto_fire(pilot, rules);
+        }
         if matches!(
             type_upper.as_str(),
             "V3" | "DRED" | "DREAD" | "BSUB" | "CARRIER" | "DEST"
@@ -8306,13 +9027,14 @@ impl Simulation {
             *cd > 0
         });
         if self.fps_firing_held
-            && let Some((tid, orig, d)) = self.fps_open_topped_last_aim
+            && let Some((tid, orig, d, aim_hint)) = self.fps_open_topped_last_aim
             && self.fps_controlled_entity == Some(tid)
         {
             let _ = self.spawn_open_topped_ready_passengers(
                 tid,
                 orig,
                 d,
+                aim_hint,
                 self.fps_force_fire_held,
                 rules,
             );
@@ -9327,6 +10049,10 @@ impl Simulation {
             fps_range_percent: 300,
             fps_pending_infantry_fire: None,
             fps_air_landed: false,
+            fps_aircraft_rtb: None,
+            fps_aim_world_hint: None,
+            fps_fire_feedback: None,
+            fps_miner_auto_return: None,
             fps_magnet_beam: None,
             fps_magnet_held: None,
             fps_magnet_falling: Vec::new(),

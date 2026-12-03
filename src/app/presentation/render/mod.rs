@@ -1240,17 +1240,152 @@ fn upload_to_gpu(
         let iso_len = (iso_dx * iso_dx + iso_dy * iso_dy).sqrt().max(1e-4);
         let fx = iso_dx / iso_len;
         let fy = iso_dy / iso_len;
-        // Clean center (crosshair removed); keep subtle facing pip offset forward
-        fps_pip_overlay.push(crate::render::batch::SpriteInstance {
-            position: [pcx + fx * 15.0 - 2.0, pcy + fy * 15.0 - 2.0],
-            size: [4.0, 4.0],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            depth: 0.0,
-            tint: [1.0, 0.92, 0.25],
-            alpha: 0.85,
-            ..Default::default()
-        });
+        let push_pip_dot = |out: &mut Vec<crate::render::batch::SpriteInstance>,
+                            px_pos: [f32; 2],
+                            sz: f32,
+                            tint: [f32; 3],
+                            alpha: f32| {
+            out.push(crate::render::batch::SpriteInstance {
+                position: [px_pos[0] - sz * 0.5, px_pos[1] - sz * 0.5],
+                size: [sz, sz],
+                uv_origin: [0.0, 0.0],
+                uv_size: [1.0, 1.0],
+                depth: 0.0,
+                tint,
+                alpha,
+                ..Default::default()
+            });
+        };
+        let (pip_cam_px, pip_cam_py) =
+            crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32);
+        let crop_ox = pip_cam_px + (rw as f32 - sc_w as f32) * 0.5;
+        let crop_oy = pip_cam_py + (rh as f32 - sc_h as f32) * 0.5;
+        let project_world_to_pip = |wx: f32, wy: f32, wz: f32| -> Option<[f32; 2]> {
+            let lx = (wx * 256.0).round() as i32;
+            let ly = (wz * 256.0).round() as i32;
+            let lz = ((wy / crate::map::terrain::ELEVATION_TO_WORLD)
+                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                .round() as i32;
+            let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(lx, ly, lz);
+            let u = (sx - crop_ox) / sc_w.max(1) as f32;
+            let v = (sy - crop_oy) / sc_h.max(1) as f32;
+            ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
+                .then_some([pip_x + u * rad_w, pip_y + v * rad_h])
+        };
+        // Piloted unit / parasite host center marker + FOV heading cone
+        let riding_parasite = state
+            .match_state
+            .input
+            .camera_3d
+            .fps_unit_id
+            .zip(state.match_state.sim_runtime.presentation())
+            .is_some_and(|(uid, rt)| rt.simulation.fps_parasite_host(uid).is_some());
+        let pilot_col = if riding_parasite {
+            [1.0, 0.35, 0.92]
+        } else {
+            [1.0, 0.92, 0.25]
+        };
+        push_pip_dot(&mut fps_pip_overlay, [pcx, pcy], 5.0, pilot_col, 0.92);
+        push_pip_dot(
+            &mut fps_pip_overlay,
+            [pcx + fx * 15.0, pcy + fy * 15.0],
+            4.0,
+            pilot_col,
+            0.90,
+        );
+        for side in [-1.0_f32, 1.0_f32] {
+            let ang = side * 0.45;
+            let (sa, ca) = ang.sin_cos();
+            let rx = fx * ca - fy * sa;
+            let ry = fx * sa + fy * ca;
+            push_pip_dot(
+                &mut fps_pip_overlay,
+                [pcx + rx * 11.0, pcy + ry * 11.0],
+                2.5,
+                pilot_col,
+                0.55,
+            );
+        }
+        // Linked live markers on the bottom-left minimap: airstrike laser targets,
+        // live FPS missiles/tracers, active virus clouds, and autopilot waypoints.
+        if let (Some(rt), Some(frame)) = (
+            state.match_state.sim_runtime.presentation(),
+            state.match_state.sim_runtime.frame(),
+        ) {
+            let sim = &rt.simulation;
+            let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD
+                / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32;
+            for ent in frame.line_sources() {
+                if let Some(air) = ent.place.airstrike_designation {
+                    let from_w = [
+                        air.coords[0].x as f32 / 256.0,
+                        air.coords[0].z as f32 * elev_scale,
+                        air.coords[0].y as f32 / 256.0,
+                    ];
+                    let to_w = [
+                        air.coords[1].x as f32 / 256.0,
+                        air.coords[1].z as f32 * elev_scale,
+                        air.coords[1].y as f32 / 256.0,
+                    ];
+                    if let Some(p1) = project_world_to_pip(to_w[0], to_w[1], to_w[2]) {
+                        push_pip_dot(&mut fps_pip_overlay, p1, 6.5, [1.0, 0.18, 0.14], 0.95);
+                        if let Some(p0) = project_world_to_pip(from_w[0], from_w[1], from_w[2]) {
+                            for step in 1..=7 {
+                                let t = step as f32 / 8.0;
+                                push_pip_dot(
+                                    &mut fps_pip_overlay,
+                                    [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t],
+                                    2.4,
+                                    [1.0, 0.30, 0.20],
+                                    0.85,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for b in sim.fps_bullets() {
+                if let Some(bp) = project_world_to_pip(b.pos[0], b.pos[1], b.pos[2]) {
+                    let sz = if matches!(
+                        b.projectile_name.as_str(),
+                        "V3ROCKET" | "DMISL" | "CMISL" | "TORP"
+                    ) {
+                        5.0
+                    } else {
+                        3.0
+                    };
+                    push_pip_dot(&mut fps_pip_overlay, bp, sz, b.color, 0.92);
+                }
+            }
+            for (cx, cy) in sim.fps_virus_cloud_cells() {
+                if let Some(cp) = project_world_to_pip(
+                    f32::from(cx) + 0.5,
+                    0.2,
+                    f32::from(cy) + 0.5,
+                ) {
+                    push_pip_dot(&mut fps_pip_overlay, cp, 5.5, [0.35, 1.0, 0.35], 0.72);
+                }
+            }
+            if let Some(target_cell) = sim.fps_aircraft_rtb_target()
+                && let Some(wp) = project_world_to_pip(
+                    f32::from(target_cell.0) + 0.5,
+                    0.2,
+                    f32::from(target_cell.1) + 0.5,
+                )
+            {
+                push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.28, 0.96, 0.65], 0.90);
+            }
+            if let Some(bay_id) = sim.fps_miner_auto_return_bay()
+                && let Some(bay) = sim.entities().get(bay_id)
+                && let Some(wp) = project_world_to_pip(
+                    f32::from(bay.position.rx()) + 0.5,
+                    0.2,
+                    f32::from(bay.position.ry()) + 0.5,
+                )
+            {
+                push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.98, 0.85, 0.25], 0.90);
+            }
+        }
     }
 
     // Recorded ahead of every pass that draws them (`InstanceBufferPool::

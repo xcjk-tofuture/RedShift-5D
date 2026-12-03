@@ -48,6 +48,8 @@ pub(crate) struct FpsPipHudLayout {
     pub(crate) hp_bar_x1: f32,
     pub(crate) hp_bar_y0: f32,
     pub(crate) hp_bar_y1: f32,
+    pub(crate) bar2_y0: f32,
+    pub(crate) bar2_y1: f32,
 }
 
 /// Resolution-independent bottom-left HUD & 2D PiP minimap geometry in frame pixels.
@@ -64,8 +66,8 @@ pub(crate) fn fps_pip_hud_layout(viewport_rect: [u32; 4]) -> FpsPipHudLayout {
     let rad_y1 = vy0 + vp_h - margin;
     let rad_y0 = rad_y1 - rad_h;
     let rad_x1 = rad_x0 + rad_w;
-    let card_gap = (8.0 * s).round().max(5.0);
-    let card_h = (56.0 * s).round().max(38.0);
+    let card_gap = (15.0 * s).round().max(11.0);
+    let card_h = (74.0 * s).round().max(52.0);
     let card_y1 = rad_y0 - card_gap;
     let card_y0 = card_y1 - card_h;
     let cameo_w = (68.0 * s).round().max(42.0);
@@ -78,9 +80,11 @@ pub(crate) fn fps_pip_hud_layout(viewport_rect: [u32; 4]) -> FpsPipHudLayout {
     let cameo_size = [(cameo_w - pad * 2.0).max(20.0), (card_h - pad * 2.0).max(20.0)];
     let hp_bar_x0 = st_x0 + (10.0 * s).round().max(6.0);
     let hp_bar_x1 = (st_x1 - (8.0 * s).round().max(5.0)).max(hp_bar_x0 + 16.0);
-    let hp_bar_h = (8.0 * s).round().max(5.0);
-    let hp_bar_y1 = card_y1 - (7.0 * s).round().max(4.0);
-    let hp_bar_y0 = hp_bar_y1 - hp_bar_h;
+    let bar_h = (7.0 * s).round().max(4.5);
+    let bar2_y1 = card_y1 - (5.0 * s).round().max(3.5);
+    let bar2_y0 = bar2_y1 - (4.0 * s).round().max(3.0);
+    let hp_bar_y1 = bar2_y0 - (12.0 * s).round().max(9.0);
+    let hp_bar_y0 = hp_bar_y1 - bar_h;
     FpsPipHudLayout {
         scale: s,
         rad_x0,
@@ -101,6 +105,8 @@ pub(crate) fn fps_pip_hud_layout(viewport_rect: [u32; 4]) -> FpsPipHudLayout {
         hp_bar_x1,
         hp_bar_y0,
         hp_bar_y1,
+        bar2_y0,
+        bar2_y1,
     }
 }
 
@@ -159,6 +165,7 @@ pub(crate) struct Camera3DState {
     last_fps_look_cursor: Option<[f32; 2]>,
     fps_last_move_emit_secs: f64,
     fps_last_fire_secs: f64,
+    fps_last_harvest_secs: f64,
     pub(crate) fps_was_moving_keys: bool,
     pub(crate) fps_last_shot_secs: f64,
     pub(crate) fps_hitmarker_until_secs: f64,
@@ -181,7 +188,9 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_pip_zoom: f32,
     pub(crate) fps_unit_type_upper: String,
     pub(crate) fps_unit_is_deployed: bool,
+    pub(crate) fps_unit_is_transport: bool,
     pub(crate) fps_unit_air_capable: bool,
+    pub(crate) fps_unit_manual_vtol_capable: bool,
     pub(crate) fps_unit_air_landed: bool,
     pub(crate) fps_smooth_body_yaw: f32,
     pub(crate) fps_smooth_aim_yaw: f32,
@@ -246,6 +255,7 @@ impl Default for Camera3DState {
             last_fps_look_cursor: None,
             fps_last_move_emit_secs: 0.0,
             fps_last_fire_secs: 0.0,
+            fps_last_harvest_secs: 0.0,
             fps_was_moving_keys: false,
             fps_last_shot_secs: -10.0,
             fps_hitmarker_until_secs: -10.0,
@@ -266,7 +276,9 @@ impl Default for Camera3DState {
             fps_pip_zoom: 1.0,
             fps_unit_type_upper: String::new(),
             fps_unit_is_deployed: false,
+            fps_unit_is_transport: false,
             fps_unit_air_capable: false,
+            fps_unit_manual_vtol_capable: false,
             fps_unit_air_landed: false,
             fps_smooth_body_yaw: FRAC_PI_4 + std::f32::consts::PI,
             fps_smooth_aim_yaw: FRAC_PI_4 + std::f32::consts::PI,
@@ -614,8 +626,16 @@ pub(crate) fn toggle_fps_radar_hud(state: &mut AppState) {
 pub(crate) fn pip_2d_camera_top_left(state: &AppState, sw: f32, sh: f32) -> (f32, f32) {
     let cam_3d = &state.match_state.input.camera_3d;
     let (lx, ly, lz) = if let Some(uid) = cam_3d.fps_unit_id
+        && let Some(rt) = state.match_state.sim_runtime.presentation()
         && let Some(frame) = state.match_state.sim_runtime.frame()
-        && let Some(ent) = frame.object(uid)
+        && let Some(raw_ent) = frame.object(uid)
+        && let Some(ent) = if raw_ent.in_limbo() {
+            rt.simulation
+                .fps_parasite_host(uid)
+                .and_then(|hid| frame.object(hid))
+        } else {
+            Some(raw_ent)
+        }
     {
         let pos = &ent.position;
         let wx = pos.rx() as f32 + pos.sub_x().to_num::<f32>() / 256.0;
@@ -1410,6 +1430,15 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
             unit_type_upper.as_str(),
             "SHAD" | "ZEP" | "BEAG" | "ORCA" | "PDPLANE" | "DISK" | "JUMPJET" | "ROCK" | "SCHP"
         );
+    // Strictly helicopters (`SCHP` / `SHAD` / `HIND`) allow manual F takeoff/landing;
+    // Jumpjet infantry, Flying Discs, Kirovs, and airfield jets disallow F VTOL toggle.
+    let manual_vtol_capable = matches!(unit_type_upper.as_str(), "SCHP" | "SHAD" | "HIND");
+    let is_transport_unit = ent.category() == EntityCategory::Unit
+        && rt
+            .resources
+            .rules
+            .object(raw_type_name)
+            .is_some_and(|o| o.passengers > 0 && !o.is_simple_deployer);
     let sim_air_landed = sim.fps_air_landed() || (unit_type_upper == "SCHP" && is_deployed);
     let pos = &ent.position;
     let wx = pos.rx() as f32 + pos.sub_x().to_num::<f32>() / 256.0;
@@ -1469,7 +1498,9 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     cam.fps_unit_owner = Some(owner_name);
     cam.fps_unit_type_upper = unit_type_upper;
     cam.fps_unit_is_deployed = is_deployed;
+    cam.fps_unit_is_transport = is_transport_unit;
     cam.fps_unit_air_capable = air_capable;
+    cam.fps_unit_manual_vtol_capable = manual_vtol_capable;
     cam.fps_unit_air_landed = sim_air_landed;
     sync_2d_camera_to_target(state);
 }
@@ -1722,7 +1753,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                 });
             if let Some(outcome) = outcome {
                 if let Some(message) = outcome.message {
-                    crate::app::input::messages::post_selection_navigation_text(state, message);
+                    crate::app::input::messages::post_selection_navigation_text(state, &message);
                 }
                 if let Some((from, to, color, hostile)) = outcome.tracer {
                     state
@@ -2042,7 +2073,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
     let bsub_torpedo = unit_type_upper == "BSUB" && !boomer_cruise && aim_is_water;
     let is_ballistic_missile =
         !bsub_torpedo && matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "BSUB" | "V3");
-    let right_vec = ray_dir.cross(Vec3::Y).normalize_or(Vec3::X);
+    let _right_vec = ray_dir.cross(Vec3::Y).normalize_or(Vec3::X);
 
     let bullet_dir = if unit_type_upper == "ZEP" {
         // Kirov Airship: drop heavy bombs straight downward directly beneath the airship.
@@ -2092,46 +2123,22 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         .sim_runtime
         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
     {
-        if is_ballistic_missile && matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "BSUB") {
-            rt.simulation.set_fps_force_fire_held(ctrl_held);
-            let mut rep = None;
-            let twin_origins = if !third_person
-                && let Some(alt) = state.match_state.input.camera_3d.fps_vm_muzzle_alt_world
-            {
-                [spawn_origin, alt]
-            } else {
-                [
-                    spawn_origin - right_vec * 0.35,
-                    spawn_origin + right_vec * 0.35,
-                ]
-            };
-            for s_orig in twin_origins {
-                let r = rt.simulation.spawn_fps_bullet_with_target(
-                    unit_id,
-                    aim_target_id,
-                    s_orig.to_array(),
-                    bullet_dir.to_array(),
-                    &rt.resources.rules,
-                    tracer_col,
-                    is_beam,
-                );
-                if rep.is_none() {
-                    rep = r;
-                }
-            }
-            rep
-        } else {
-            rt.simulation.set_fps_force_fire_held(ctrl_held);
-            rt.simulation.spawn_fps_bullet_with_target(
-                unit_id,
-                aim_target_id,
-                spawn_origin.to_array(),
-                bullet_dir.to_array(),
-                &rt.resources.rules,
-                tracer_col,
-                is_beam,
-            )
+        rt.simulation.set_fps_force_fire_held(ctrl_held);
+        rt.simulation
+            .set_fps_aim_world_hint(Some(aim_world_pt.to_array()));
+        let rep = rt.simulation.spawn_fps_bullet_with_target(
+            unit_id,
+            aim_target_id,
+            spawn_origin.to_array(),
+            bullet_dir.to_array(),
+            &rt.resources.rules,
+            tracer_col,
+            is_beam,
+        );
+        if let Some(msg) = rt.simulation.take_fps_fire_feedback() {
+            crate::app::input::messages::post_selection_navigation_text(state, &msg);
         }
+        rep
     } else {
         None
     };
@@ -2189,7 +2196,7 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
     // Classify the G action from rules: ChronoTeleport / InfantryDeploy /
     // UnitDeployFire, plus the stream-A `SMIN` <-> refinery conversion whose
     // successor has a new stable id.
-    let Some((action, successor, chrono_miner, raw_upper)) = state
+    let Some((action, successor, chrono_miner, chrono_jump, raw_upper)) = state
         .match_state
         .sim_runtime
         .presentation()
@@ -2247,10 +2254,10 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             state.platform.window.request_redraw();
             return true;
         }
-        // Chrono Miner: G performs the same unconditional return-home as R
-        // (partial or empty holds included) through the shared special owner.
-        return handle_fps_special_r(state);
+        // Chrono Miner G: manual dump only when beside a friendly refinery
+        // (distinct from R automatic return-home). Falls through to deploy handler.
     }
+    let is_manual_harvester_g = (chrono_miner || raw_upper == "HARV") && successor.is_none();
 
     // Chaos Drone G releases its nerve gas; Yuri/Yuri Prime emit the psi
     // shockwave. Both route through the Soviet/Yuri adapter owners.
@@ -2268,14 +2275,12 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
                 )
             })
             .unwrap_or(0);
-        crate::app::input::messages::post_selection_navigation_text(
-            state,
-            if affected > 0 {
-                format!("混沌无人机释放神经毒气（{affected} 个目标）")
-            } else {
-                "神经毒气未命中新目标".to_string()
-            },
-        );
+        let msg = if affected > 0 {
+            format!("混沌无人机释放神经毒气（{affected} 个目标）")
+        } else {
+            "神经毒气未命中新目标".to_string()
+        };
+        crate::app::input::messages::post_selection_navigation_text(state, &msg);
         state.platform.window.request_redraw();
         return true;
     }
@@ -2297,7 +2302,7 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             .unwrap_or(0);
         crate::app::input::messages::post_selection_navigation_text(
             state,
-            format!("心灵震荡波命中 {struck} 个目标"),
+            &format!("心灵震荡波命中 {struck} 个目标"),
         );
         state.platform.window.request_redraw();
         return true;
@@ -2333,10 +2338,31 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
     sync_fps_camera_pose(state);
     match res {
         Ok(true) => {
-            crate::app::input::messages::post_selection_navigation_text(
-                state,
-                "已切换为部署状态（部署期间锁定移动，再次按 G 解除部署）",
-            );
+            let is_transport_g = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| {
+                    let e = rt.simulation.entities().get(unit_id)?;
+                    let obj = rt
+                        .resources
+                        .rules
+                        .object(rt.simulation.interner().resolve(e.type_ref()))?;
+                    Some(
+                        e.category() == EntityCategory::Unit
+                            && obj.passengers > 0
+                            && !obj.is_simple_deployer,
+                    )
+                })
+                .unwrap_or(false);
+            let msg = if is_manual_harvester_g {
+                "已在矿场附近手动倒矿完成"
+            } else if is_transport_g {
+                "已释放运输舱内所有步兵/乘员"
+            } else {
+                "已切换为部署状态（部署期间锁定移动，再次按 G 解除部署）"
+            };
+            crate::app::input::messages::post_selection_navigation_text(state, msg);
             state.platform.window.request_redraw();
             true
         }
@@ -2365,7 +2391,7 @@ fn apply_fps_interact_result(
         return false;
     }
     if let Some(message) = result.message {
-        crate::app::input::messages::post_selection_navigation_text(state, message);
+        crate::app::input::messages::post_selection_navigation_text(state, &message);
     }
     if let Some((from, to, color, hostile)) = result.tracer {
         state
@@ -2448,7 +2474,15 @@ pub(crate) fn handle_fps_interact(state: &mut AppState) -> bool {
         return apply_fps_interact_result(state, result);
     }
     if state.match_state.input.camera_3d.fps_unit_air_capable {
-        toggle_fps_air_takeoff_land(state);
+        if state.match_state.input.camera_3d.fps_unit_manual_vtol_capable {
+            toggle_fps_air_takeoff_land(state);
+        } else {
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                "该飞行单位禁止手动按 F 起降（请按 R 飞回机场降落补充）",
+            );
+            state.platform.window.request_redraw();
+        }
         return true;
     }
     false
@@ -3188,6 +3222,25 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 state.match_state.input.camera_3d.fps_last_fire_secs = now_secs;
                 handle_fps_fire(state);
             }
+            // Hold-F continuous ore harvesting for miners (`CMIN`/`HARV`/`SMIN`).
+            if state.match_state.input.keys_held.contains(&KeyCode::KeyF)
+                && now_secs - state.match_state.input.camera_3d.fps_last_harvest_secs >= 0.22
+            {
+                let is_harvester = state
+                    .match_state
+                    .sim_runtime
+                    .presentation()
+                    .and_then(|rt| {
+                        rt.simulation
+                            .fps_hud_telemetry(fps_id, &rt.resources.rules)
+                            .miner_cargo
+                    })
+                    .is_some_and(|(_, bales, max_bales)| bales < max_bales);
+                if is_harvester {
+                    state.match_state.input.camera_3d.fps_last_harvest_secs = now_secs;
+                    handle_fps_interact(state);
+                }
+            }
         } else {
             // Ghost Free-Roam flying over the AI/RTS battle
             let sprint = held.contains(&KeyCode::ShiftLeft) || held.contains(&KeyCode::ShiftRight);
@@ -3315,6 +3368,13 @@ pub(crate) fn toggle_fps_air_takeoff_land(state: &mut AppState) {
         crate::app::input::messages::post_selection_navigation_text(
             state,
             "当前地面单位不支持起飞/降落",
+        );
+        return;
+    }
+    if !cam.fps_unit_manual_vtol_capable {
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            "该飞行单位禁止手动按 F 起降（请按 R 飞回机场降落补充）",
         );
         return;
     }

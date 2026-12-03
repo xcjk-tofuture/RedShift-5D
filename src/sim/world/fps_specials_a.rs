@@ -458,7 +458,7 @@ pub fn fps_harvest_ore_step(
 
     // Deterministic scan: own cell first, then the eight neighbours clockwise.
     // The native harvest tick cuts one level at a time, so the first hit wins.
-    const OFFSETS: [(i32, i32); 9] = [
+    const OFFSETS: [(i32, i32); 25] = [
         (0, 0),
         (1, 0),
         (1, 1),
@@ -468,6 +468,22 @@ pub fn fps_harvest_ore_step(
         (-1, -1),
         (0, -1),
         (1, -1),
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (1, 2),
+        (0, 2),
+        (-1, 2),
+        (-2, 2),
+        (-2, 1),
+        (-2, 0),
+        (-2, -1),
+        (-2, -2),
+        (-1, -2),
+        (0, -2),
+        (1, -2),
+        (2, -2),
+        (2, -1),
     ];
     for (dx, dy) in OFFSETS {
         let cx = i32::from(cell.0) + dx;
@@ -1053,7 +1069,7 @@ Parasite=yes
         use crate::rules::tiberium_type::TiberiumTypeId;
         use crate::sim::miner::{CargoBale, ResourceType};
         let (mut sim, rules) = harvest_fixture();
-        let owner = sim.interner.get("Americans");
+        let owner = sim.interner.get("Americans").expect("owner house");
         let cmin = sim
             .spawn_object("CMIN", "Americans", 10, 10, 0, &rules)
             .expect("spawn CMIN");

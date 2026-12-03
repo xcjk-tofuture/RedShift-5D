@@ -79,8 +79,7 @@ impl TechnoAmmo {
         self.max = maximum;
     }
 
-    /// The type's `Ammo=`; only the rearm reads it in production.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The type's `Ammo=`.
     pub(crate) const fn max(&self) -> i32 {
         self.max
     }
