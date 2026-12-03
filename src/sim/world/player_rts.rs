@@ -164,13 +164,14 @@ struct RtsThreat {
     health: i32,
 }
 
-/// A free-hunt candidate. Mobile objects sort before structures, as before.
+/// A free-hunt candidate sorted outer-perimeter threat first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RtsObjective {
     id: u64,
     rx: u16,
     ry: u16,
     mobile: bool,
+    outer_threat: bool,
 }
 
 /// Positions the squad planner covers, derived from the live roster each pass.
@@ -690,7 +691,13 @@ impl Simulation {
             .map(|ty| (-ty.power).max(0))
             .sum();
         let power_headroom = power_out - power_drain - queued_power_drain;
-        let min_headroom = if bld_counts.radars >= 1 { 100 } else { 50 };
+        let min_headroom = if bld_counts.tech_centers >= 1 {
+            150
+        } else if bld_counts.radars >= 1 {
+            100
+        } else {
+            50
+        };
         let power_low_headroom = refineries >= 1 && power_headroom < min_headroom;
         let building_type = house.ai_production().building_choice();
         let building_name = rules
@@ -698,7 +705,24 @@ impl Simulation {
             .map(|ty| ty.id.as_str());
         let choices = production::build_options_for_owner(self, rules, &owner_name);
         let money = production::credits_for_owner(self, &owner_name);
-        let mut spendable = money;
+        let unpaid_queued_cost: i32 = [
+            ProductionCategory::Building,
+            ProductionCategory::Defense,
+            ProductionCategory::Vehicle,
+            ProductionCategory::Infantry,
+            ProductionCategory::Aircraft,
+            ProductionCategory::Ship,
+        ]
+        .into_iter()
+        .filter_map(|cat| {
+            let slot = self.production.factories().view(owner, cat)?;
+            let obj = slot.object.as_ref()?;
+            let ty = rules.object(self.interner.resolve(obj.type_id))?;
+            let rem = ((54_i32 - i32::from(slot.progress).clamp(0, 54)) * ty.cost.max(0)) / 54;
+            Some(rem.max(0))
+        })
+        .sum();
+        let mut spendable = money.saturating_sub(unpaid_queued_cost);
         let can_queue = |sim: &Self, category| {
             sim.production
                 .factories()
@@ -729,6 +753,74 @@ impl Simulation {
             .iter()
             .filter(non_wall_building)
             .find(|option| building_name == Some(self.interner.resolve(option.type_id)));
+        let can_place_any_site = |ty: &ObjectType| {
+            let planned = (ty.resource_destination || is_refinery_building(rules, ty))
+                .then(|| expansion::planned_refinery_site(self, owner))
+                .flatten()
+                .filter(|&(x, y)| {
+                    self.map_cell_in_bounds((x as i16, y as i16))
+                        && production::is_within_build_area(self, rules, &owner_name, ty, x, y)
+                        && crate::sim::build_site::can_place_building_at(
+                            self,
+                            rules,
+                            registry,
+                            ty,
+                            (x as i16, y as i16),
+                            None,
+                            None,
+                            None,
+                        )
+                });
+            if planned.is_some() {
+                return true;
+            }
+            let primary_site =
+                find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary, registry);
+            if primary_site != (0, 0)
+                && self.map_cell_in_bounds(primary_site)
+                && production::is_within_build_area(
+                    self,
+                    rules,
+                    &owner_name,
+                    ty,
+                    primary_site.0 as u16,
+                    primary_site.1 as u16,
+                )
+                && crate::sim::build_site::can_place_building_at(
+                    self,
+                    rules,
+                    registry,
+                    ty,
+                    primary_site,
+                    None,
+                    None,
+                    None,
+                )
+            {
+                return true;
+            }
+            self.find_fallback_building_site(
+                owner,
+                &owner_name,
+                ty,
+                rules,
+                registry,
+                is_defense_turret(rules, ty),
+            )
+            .is_some()
+        };
+        let best_placeable_building = |pred: &dyn Fn(&ObjectType) -> i32| {
+            choices
+                .iter()
+                .filter(non_wall_building)
+                .filter_map(|option| {
+                    let ty = rules.object(self.interner.resolve(option.type_id))?;
+                    let score = pred(ty);
+                    (score > 0 && can_place_any_site(ty)).then_some((score, option))
+                })
+                .max_by_key(|&(score, opt)| (score, -opt.cost, opt.type_id))
+                .map(|(_, opt)| opt)
+        };
         let best_building = |pred: &dyn Fn(&ObjectType) -> i32| {
             choices
                 .iter()
@@ -743,10 +835,14 @@ impl Simulation {
         };
         let power_opt = best_building(&|ty| ty.power);
         let refinery_opt = best_building(&|ty| i32::from(is_refinery_building(rules, ty)));
+        let refinery_placeable_opt =
+            best_placeable_building(&|ty| i32::from(is_refinery_building(rules, ty)));
         let barracks_opt = best_building(&|ty| {
             i32::from(ty.factory_type() == Some(FactoryType::InfantryType))
         });
         let war_factory_opt = best_building(&|ty| i32::from(ty.weapons_factory));
+        let war_factory_placeable_opt =
+            best_placeable_building(&|ty| i32::from(ty.weapons_factory));
         let radar_opt = best_building(&|ty| {
             if ty.radar && ty.factory_type() == Some(FactoryType::AircraftType) {
                 3
@@ -758,11 +854,16 @@ impl Simulation {
                 0
             }
         });
-        let airfield_opt =
-            best_building(&|ty| i32::from(ty.factory_type() == Some(FactoryType::AircraftType)));
+        let airfield_opt = best_placeable_building(&|ty| {
+            i32::from(ty.factory_type() == Some(FactoryType::AircraftType))
+        });
         let tech_opt = best_building(&|ty| i32::from(is_tech_center(rules, ty)));
+        let superweapon_opt =
+            best_placeable_building(&|ty| i32::from(ty.super_weapon.is_some()));
 
-        let base_center = house.base_plan_center();
+        let base_center = Some(house.base_plan_center())
+            .filter(|&c| c != (0, 0))
+            .unwrap_or_else(|| self.rts_defense_anchor(owner, &[]));
         let (enemy_near_base, enemy_air_exists) = {
             let mut near_base = false;
             let mut air_exists = false;
@@ -800,10 +901,10 @@ impl Simulation {
         // and mix 1 AA turret per 3 ground turrets (or when enemy air exists).
         let want_aa_defense = (bld_counts.tech_centers >= 1
             && bld_counts.ground_defenses >= 3
-            && bld_counts.aa_defenses < (bld_counts.ground_defenses / 2).max(2))
+            && bld_counts.aa_defenses == 0)
             || (enemy_air_exists
-                && bld_counts.ground_defenses >= 2
-                && bld_counts.aa_defenses < 2);
+                && bld_counts.ground_defenses >= 1
+                && bld_counts.aa_defenses < (bld_counts.ground_defenses / 2).max(3));
         let defense_opt = choices
             .iter()
             .filter(eligible_defense_option)
@@ -813,12 +914,17 @@ impl Simulation {
                 let ground =
                     ty.anti_armor_value > 0 || ty.anti_infantry_value > 0 || (ty.primary().is_some() && !aa);
                 let base_val = ty.anti_armor_value + ty.anti_air_value + ty.anti_infantry_value + 100;
-                let score = if want_aa_defense && aa {
-                    base_val + 5000
-                } else if !want_aa_defense && ground {
-                    base_val + 4000
+                let tech_heavy_turret = if bld_counts.tech_centers >= 1 && ground && option.cost >= 1000 {
+                    1500
                 } else {
-                    base_val
+                    0
+                };
+                let score = if want_aa_defense && aa {
+                    base_val + 6000
+                } else if !want_aa_defense && ground {
+                    base_val + 4000 + tech_heavy_turret
+                } else {
+                    base_val + tech_heavy_turret
                 };
                 Some((score, option))
             })
@@ -833,18 +939,30 @@ impl Simulation {
                 .find(|option| plan.protects_building(rules, self.interner.resolve(option.type_id)))
         });
 
-        let (infantry_count, vehicle_count, aircraft_count, aa_count, owned_type_counts) =
-            self.delegated_force_snapshot(owner, rules);
+        let (
+            infantry_count,
+            vehicle_count,
+            aircraft_count,
+            aa_count,
+            mobile_aa_count,
+            heavy_armor_count,
+            owned_type_counts,
+        ) = self.delegated_force_snapshot(owner, rules);
         let combat_total = infantry_count + vehicle_count + aircraft_count;
-        // Let expansion reserve guard only critical miner/refinery recovery;
-        // once 2 refineries & 2 miners are running, never let an expansion MCV
-        // reserve block Battle Lab, Power Plants, or Tanks.
-        let effective_econ_reserve =
-            if gatherers == 0 || refineries == 0 || (gatherers < refineries && vehicle_count >= 2) {
-                economy_reserve
-            } else {
-                0
-            };
+        // Guard critical miner/refinery recovery AND allow mid-game MCV
+        // expansion to rich outer ore fields once 6+ combat vehicles stand.
+        let effective_econ_reserve = if gatherers == 0
+            || refineries == 0
+            || (gatherers < refineries && vehicle_count >= 2)
+            || (vehicle_count >= 6
+                && bld_counts.tech_centers >= 1
+                && !enemy_near_base
+                && economy_building_opt.is_none())
+        {
+            economy_reserve
+        } else {
+            0
+        };
 
         let need_tech_power = bld_counts.radars >= 1
             && bld_counts.tech_centers == 0
@@ -858,6 +976,10 @@ impl Simulation {
         // 3) 2nd Power Plant -> 2nd Refinery -> Radar/Airfield -> Power for Tech ->
         //    Battle Lab -> 3rd Refinery -> 2nd War Factory -> Airfield.
         let desired_building = if building_slot_idle {
+            let wf_usize = usize::try_from(war_factories.max(0)).unwrap_or(0);
+            let ref_usize = usize::try_from(refineries.max(0)).unwrap_or(0);
+            let ref_target = war_factories.saturating_add(2).max(3);
+            let wf_target = refineries.saturating_sub(1).max(2);
             if let Some(protected_bldg) = economy_building_opt && effective_econ_reserve > 0 {
                 if power_short
                     && let Some(pwr) = power_opt
@@ -881,16 +1003,44 @@ impl Simulation {
                 refinery_opt
             } else if bld_counts.radars == 0 && radar_opt.is_some() {
                 radar_opt
+            } else if war_factories < 2 && war_factory_placeable_opt.is_some() {
+                war_factory_placeable_opt
             } else if need_tech_power && power_opt.is_some() {
                 power_opt
             } else if bld_counts.tech_centers == 0 && tech_opt.is_some() {
                 tech_opt
-            } else if refineries < 3 && refinery_opt.is_some() {
-                refinery_opt
-            } else if war_factories < 2 && war_factory_opt.is_some() {
-                war_factory_opt
+            } else if refineries < 3 && refinery_placeable_opt.is_some() {
+                refinery_placeable_opt
             } else if bld_counts.airfields == 0 && airfield_opt.is_some() {
                 airfield_opt
+            } else if refineries < ref_target
+                && let Some(ref_opt) = refinery_placeable_opt
+                && spendable >= ref_opt.cost + 800
+            {
+                Some(ref_opt)
+            } else if war_factories < wf_target
+                && let Some(wf_opt) = war_factory_placeable_opt
+                && spendable >= wf_opt.cost + 600
+            {
+                Some(wf_opt)
+            } else if bld_counts.tech_centers >= 1
+                && refineries >= 2
+                && war_factories >= 2
+                && bld_counts.superweapons < 2
+                && let Some(sw_opt) = superweapon_opt
+                && spendable >= sw_opt.cost + 1000
+            {
+                Some(sw_opt)
+            } else if bld_counts.airfields < wf_usize.max(1)
+                && let Some(air_opt) = airfield_opt
+                && spendable >= air_opt.cost + 1000
+            {
+                Some(air_opt)
+            } else if bld_counts.barracks < (wf_usize + 1).max(2)
+                && let Some(bar_opt) = barracks_opt
+                && spendable >= 2400
+            {
+                Some(bar_opt)
             } else if bld_counts.defenses == 0 && defense_opt.is_some_and(|d| d.queue_category == ProductionCategory::Building) {
                 defense_opt
             } else {
@@ -898,10 +1048,17 @@ impl Simulation {
                     let Some(ty) = rules.object(self.interner.resolve(opt.type_id)) else {
                         return false;
                     };
-                    if ty.factory_type() == Some(FactoryType::InfantryType) && bld_counts.barracks >= 2 {
+                    if !can_place_any_site(ty) {
                         return false;
                     }
-                    if is_defense_turret(rules, ty) && bld_counts.defenses >= 6 {
+                    if ty.factory_type() == Some(FactoryType::InfantryType)
+                        && bld_counts.barracks >= (wf_usize + 2).max(3)
+                    {
+                        return false;
+                    }
+                    if is_defense_turret(rules, ty)
+                        && bld_counts.defenses >= (6 + ref_usize * 2).min(16)
+                    {
                         return false;
                     }
                     true
@@ -915,13 +1072,24 @@ impl Simulation {
             && war_factories >= 1
             && tech_opt.is_some()
             && !need_tech_power
-            && (vehicle_count >= 4 || spendable >= 1000);
-        let saving_for_expansion = bld_counts.tech_centers >= 1
-            && ((refineries < 3 && refinery_opt.is_some())
-                || (war_factories < 2 && war_factory_opt.is_some()))
-            && vehicle_count >= 5
             && !enemy_near_base
-            && spendable >= 950;
+            && vehicle_count >= 5
+            && spendable >= 800;
+        let saving_for_expansion = ((bld_counts.radars >= 1
+            && refineries >= 2
+            && war_factories < 2
+            && war_factory_placeable_opt.is_some())
+            || (bld_counts.tech_centers >= 1
+                && ((refineries < 3 && refinery_placeable_opt.is_some())
+                    || (spendable >= 900
+                        && ((war_factories < refineries.saturating_sub(1).max(2)
+                            && war_factory_placeable_opt.is_some())
+                            || (refineries < war_factories.saturating_add(2).max(3)
+                                && refinery_placeable_opt.is_some()))))))
+            && (vehicle_count >= 6 || bld_counts.defenses >= 6)
+            && vehicle_count >= 4
+            && !enemy_near_base
+            && (spendable >= 600 || money >= 1200);
         let reserve_building = (economy_building_opt.is_some() && effective_econ_reserve > 0)
             || power_short
             || bld_counts.power_plants == 0
@@ -951,6 +1119,9 @@ impl Simulation {
         {
             building_reserve = waiting.cost;
         }
+        let defense_placeable = defense_opt
+            .and_then(|def| rules.object(self.interner.resolve(def.type_id)))
+            .is_some_and(&can_place_any_site);
         if eligible_building.is_none() || ready_to_queue.is_some() {
             self.houses
                 .get_mut(&owner)
@@ -959,12 +1130,21 @@ impl Simulation {
                 .clear_building_choice();
         }
 
-        // Parallel Defense Tab (`ProductionCategory::Defense`): keep 2 cheap
-        // perimeter turrets pre-Tech for rush defense, then scale to 5 heavy
-        // turrets (ATESLA/TESLA/NASAM) once Battle Lab & economy stand.
+        // Parallel Defense Tab (`ProductionCategory::Defense`): erect early
+        // turrets against rushes once Barracks & Refinery stand, reinforce to 4+
+        // post-WarFactory, and keep expanding perimeter defenses with base growth.
+        let ref_usize = usize::try_from(refineries.max(0)).unwrap_or(0);
+        let wf_usize = usize::try_from(war_factories.max(0)).unwrap_or(0);
+        let early_rush_defense = has_conyard
+            && !power_short
+            && refineries >= 1
+            && bld_counts.barracks >= 1
+            && (enemy_near_base || spendable >= 2600);
         let defense_cap = if bld_counts.tech_centers >= 1 {
-            5
+            (4 + ref_usize + wf_usize).clamp(6, 14)
         } else if war_factories >= 1 {
+            (2 + ref_usize).max(4)
+        } else if early_rush_defense {
             2
         } else {
             0
@@ -973,9 +1153,13 @@ impl Simulation {
             && !power_short
             && refineries >= 1
             && bld_counts.barracks >= 1
-            && war_factories >= 1;
+            && (war_factories >= 1 || early_rush_defense);
         let mut defense_reserve = 0;
-        if core_ready && bld_counts.defenses < defense_cap && let Some(def) = defense_opt {
+        if core_ready
+            && bld_counts.defenses < defense_cap
+            && defense_placeable
+            && let Some(def) = defense_opt
+        {
             let same_building_slot = def.queue_category == ProductionCategory::Building;
             let slot_free = if same_building_slot {
                 building_slot_idle && !building_queued_this_pass
@@ -986,26 +1170,42 @@ impl Simulation {
                 .object(self.interner.resolve(def.type_id))
                 .map_or(0, |ty| (-ty.power).max(0));
             let pwr_safe = power_headroom >= pwr_drain + 25;
-            let cash_floor = if enemy_near_base || war_factories >= 2 {
+            let urgent_aa_defense = want_aa_defense && enemy_air_exists && bld_counts.aa_defenses < 2;
+            let cash_floor = if enemy_near_base || urgent_aa_defense {
                 0
-            } else if bld_counts.tech_centers >= 1 {
-                1000
+            } else if def.cost >= 1200 && bld_counts.tech_centers >= 1 && bld_counts.defenses < 6 && vehicle_count >= 4 {
+                0
+            } else if def.cost >= 1200 && vehicle_count < 6 {
+                spendable.saturating_add(1)
+            } else if def.cost >= 1000 && bld_counts.defenses >= 2 && vehicle_count < 5 {
+                spendable.saturating_add(1)
+            } else if def.cost >= 1000 {
+                500
+            } else if bld_counts.tech_centers >= 1 && war_factories < 2 {
+                400
             } else {
                 0
             };
-            let defense_floor = effective_econ_reserve.max(building_reserve).max(cash_floor);
+            let defense_floor = if (enemy_near_base && bld_counts.defenses < 2)
+                || urgent_aa_defense
+                || (bld_counts.tech_centers >= 1 && bld_counts.defenses < 6 && vehicle_count >= 4)
+            {
+                effective_econ_reserve
+            } else {
+                effective_econ_reserve.max(building_reserve).max(cash_floor)
+            };
             if slot_free && pwr_safe {
                 if def.cost <= spendable && spendable.saturating_sub(def.cost) >= defense_floor {
                     send(Command::QueueProduction {
                         type_id: def.type_id,
                     });
                     spendable = spendable.saturating_sub(def.cost);
-                } else if def.cost >= 1200
+                } else if def.cost >= 1000
                     && bld_counts.tech_centers >= 1
-                    && war_factories >= 2
-                    && vehicle_count >= 7
+                    && (bld_counts.defenses < 6 || (war_factories >= 2 && vehicle_count >= 7))
+                    && vehicle_count >= 4
                     && !enemy_near_base
-                    && spendable >= defense_floor + 800
+                    && spendable >= defense_floor + 500
                 {
                     defense_reserve = def.cost;
                 }
@@ -1019,13 +1219,12 @@ impl Simulation {
             cost <= budget && (priority || budget.saturating_sub(cost) >= reserve)
         };
 
-        // Keep at most 1 extra harvester once our tank core is established (>= 4),
-        // or replace lost miners immediately if gatherers < refineries.
+        // Scale harvesters continuously with refineries so expanding bases never starve.
         let harvester_wanted = if war_factories > 0 && refineries > 0 {
             if gatherers < refineries {
                 refineries
             } else {
-                (refineries + 1).min(5)
+                refineries.saturating_mul(2).min(refineries.saturating_add(3))
             }
         } else {
             0
@@ -1067,7 +1266,11 @@ impl Simulation {
                             ty,
                             owned_type_counts.get(&option.type_id).copied().unwrap_or(0),
                             aa_count,
+                            mobile_aa_count,
+                            heavy_armor_count,
                             combat_total,
+                            vehicle_count,
+                            enemy_air_exists,
                             bld_counts.tech_centers,
                         ),
                         option.cost,
@@ -1109,10 +1312,11 @@ impl Simulation {
             }
             if category == ProductionCategory::Aircraft
                 && (bld_counts.airfields == 0
-                    || bld_counts.tech_centers == 0
+                    || saving_for_expansion
                     || aircraft_count >= bld_counts.airfields * 4
-                    || vehicle_count < 7
-                    || spendable < base_reserve + 1800)
+                    || vehicle_count < 6
+                    || (war_factories < 2 && spendable < base_reserve + 1800)
+                    || spendable < base_reserve + 1200)
             {
                 continue;
             }
@@ -1183,14 +1387,18 @@ impl Simulation {
                     .filter_map(|option| {
                         let ty = rules.object(self.interner.resolve(option.type_id))?;
                         delegated_combat_unit_eligible(rules, ty).then_some((
-                            strategic_army_score(
-                                rules,
-                                ty,
-                                owned_type_counts.get(&option.type_id).copied().unwrap_or(0),
-                                aa_count,
-                                combat_total,
-                                bld_counts.tech_centers,
-                            ),
+                        strategic_army_score(
+                            rules,
+                            ty,
+                            owned_type_counts.get(&option.type_id).copied().unwrap_or(0),
+                            aa_count,
+                            mobile_aa_count,
+                            heavy_armor_count,
+                            combat_total,
+                            vehicle_count,
+                            enemy_air_exists,
+                            bld_counts.tech_centers,
+                        ),
                             option.cost,
                         ))
                     })
@@ -1202,15 +1410,17 @@ impl Simulation {
             if let Some(target_cost) = desired_vehicle_cost
                 && target_cost > spendable
                 && spendable >= category_reserve + (target_cost * 3 / 5)
-                && (vehicle_count >= 2 || !enemy_near_base)
+                && vehicle_count >= 5
+                && !enemy_near_base
             {
                 continue;
             }
             let wait_for_t3_armor = category == ProductionCategory::Vehicle
                 && bld_counts.tech_centers > 0
-                && spendable >= 500
+                && spendable >= 1000
                 && spendable < 1200
-                && vehicle_count >= 1;
+                && vehicle_count >= 7
+                && !enemy_near_base;
             let choice = choices
                 .iter()
                 .filter(|option| {
@@ -1255,7 +1465,11 @@ impl Simulation {
                             ty,
                             count_owned,
                             aa_count,
+                            mobile_aa_count,
+                            heavy_armor_count,
                             combat_total,
+                            vehicle_count,
+                            enemy_air_exists,
                             bld_counts.tech_centers,
                         );
                         Some((1_i32, -score, -option.cost, option.cost, option.type_id))
@@ -1551,9 +1765,9 @@ impl Simulation {
         let mut deploy_orders = Vec::new();
         self.plan_defense(rts, &non_evac_units, &threats, &mut defend);
         self.plan_guard(rts, &non_evac_units, &threats, &mut guard);
-        self.plan_attack(rts, &non_evac_units, &mut attack_orders);
+        self.plan_attack(rts, rules, &non_evac_units, &mut attack_orders);
         if let Some(reserve_mode) = reserve {
-            self.plan_reserve(rts, &non_evac_units, reserve_mode, &mut reserve_orders);
+            self.plan_reserve(rts, rules, &non_evac_units, reserve_mode, &mut reserve_orders);
         }
         self.plan_gi_deploy(
             rts,
@@ -1724,11 +1938,17 @@ impl Simulation {
         let support = self.rts_economy_support_points(owner, rules);
         // Escort-needing miners come first so the patrol ring prioritises the
         // mining line over a static choke point.
-        for point in support.iter().filter(|point| point.needs_escort) {
+        for point in support
+            .iter()
+            .filter(|point| point.needs_escort && squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 14)
+        {
             push_unique(&mut defensive, (point.rx, point.ry));
             push_unique(&mut patrol, (point.rx, point.ry));
         }
-        for point in &support {
+        for point in support
+            .iter()
+            .filter(|point| squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 14)
+        {
             push_unique(&mut defensive, (point.rx, point.ry));
             push_unique(&mut patrol, (point.rx, point.ry));
         }
@@ -1918,9 +2138,14 @@ impl Simulation {
                         SquadRole::HomeGuard => assignment.post.is_none_or(|post| {
                             squads::cell_distance(post, threat_point) <= DEFEND_RADIUS
                         }),
-                        // Patrols and reserves answer home threats; unlaunched
-                        // attack waves staging near base also help clear raids.
-                        SquadRole::Patrol | SquadRole::Reserve => true,
+                        // Patrols answer home/perimeter threats without chasing raiders across the map; reserves answer freely.
+                        SquadRole::Patrol => {
+                            assignment.post.is_none_or(|post| {
+                                squads::cell_distance(post, threat_point) <= DEFEND_RADIUS + 4
+                            }) || (anchor != (0, 0)
+                                && squads::cell_distance(anchor, threat_point) <= DEFEND_RADIUS + 8)
+                        }
+                        SquadRole::Reserve => true,
                         SquadRole::Attack => {
                             !attack_launched
                                 && anchor != (0, 0)
@@ -2067,6 +2292,7 @@ impl Simulation {
     fn plan_attack(
         &self,
         rts: &mut PlayerRts,
+        rules: &RuleSet,
         units: &[UnitFacts],
         orders: &mut Vec<PlannedOrder>,
     ) {
@@ -2109,7 +2335,12 @@ impl Simulation {
                 }
             }
             AttackMode::Precision(RtsTarget::Cell { rx, ry }) => {
-                let objectives = self.rts_enemy_objectives(rts.owner, &attackers);
+                let objectives = self.rts_enemy_objectives(
+                    rts.owner,
+                    rules,
+                    attackers.iter().any(|u| u.anti_air),
+                    &attackers,
+                );
                 let zone_targets: Vec<&RtsObjective> = objectives
                     .iter()
                     .filter(|obj| {
@@ -2189,13 +2420,16 @@ impl Simulation {
                     .houses
                     .get(&rts.owner)
                     .map_or(0, |h| h.tracking().war_factories());
-                let min_wave = if war_factories > 0 || units.len() >= 10 {
-                    10
+                let min_wave = if war_factories >= 2 || units.len() >= 18 {
+                    attackers.len().clamp(AUTO_STRIKE_MIN, 14)
+                } else if war_factories > 0 || units.len() >= 10 {
+                    attackers.len().clamp(AUTO_STRIKE_MIN, 12)
                 } else {
                     AUTO_STRIKE_MIN
                 };
                 let (next_launched, next_target) = self.plan_staged_attack(
                     rts,
+                    rules,
                     units,
                     &attackers,
                     min_wave,
@@ -2213,6 +2447,7 @@ impl Simulation {
                 let min_wave = attackers.len().min(PLANNED_WAVE_MIN).max(1);
                 let (next_launched, next_target) = self.plan_staged_attack(
                     rts,
+                    rules,
                     units,
                     &attackers,
                     min_wave,
@@ -2235,6 +2470,7 @@ impl Simulation {
     fn plan_staged_attack(
         &self,
         rts: &PlayerRts,
+        rules: &RuleSet,
         units: &[UnitFacts],
         attackers: &[&UnitFacts],
         min_wave: usize,
@@ -2243,11 +2479,18 @@ impl Simulation {
         mut target: Option<u64>,
         orders: &mut Vec<PlannedOrder>,
     ) -> (bool, Option<u64>) {
-        const STAGING_RADIUS: u32 = 8;
+        const STAGING_RADIUS: u32 = 6;
         const NEAR_ENGAGE_RADIUS: u32 = 10;
-        let objectives = self.rts_enemy_objectives(rts.owner, attackers);
+        let group_has_aa = attackers.iter().any(|u| u.anti_air);
+        let objectives = self.rts_enemy_objectives(rts.owner, rules, group_has_aa, attackers);
+        let active_obj = target
+            .and_then(|id| objectives.iter().find(|o| o.id == id))
+            .or_else(|| objectives.first())
+            .copied();
         let anchor = self.rts_defense_anchor(rts.owner, units);
         let stage = self.planned_staging_cell(anchor, attackers, objectives.first());
+        let (pack_center, pack_size, ground_attackers_count) =
+            self.assault_pack_center(attackers, active_obj, stage);
         let is_mech = |id: u64| {
             self.substrate
                 .entities
@@ -2263,15 +2506,6 @@ impl Simulation {
             .iter()
             .filter(|u| is_mech(u.id) && squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
             .count();
-        let in_field = attackers
-            .iter()
-            .filter(|u| squads::cell_distance((u.rx, u.ry), stage) > STAGING_RADIUS + 4)
-            .count();
-        let in_field_armor = attackers
-            .iter()
-            .filter(|u| is_mech(u.id) && squads::cell_distance((u.rx, u.ry), stage) > STAGING_RADIUS + 4)
-            .count();
-        let min_regroup = (min_wave / 2).max(4).min(min_wave);
         let nearest_enemy_dist = objectives
             .first()
             .map_or(u32::MAX, |obj| squads::cell_distance(stage, (obj.rx, obj.ry)));
@@ -2314,9 +2548,9 @@ impl Simulation {
                         .count()
                         >= 4
             });
-            let depleted = attackers.len() < min_regroup
-                || (in_field < min_regroup && staged_count < min_wave)
-                || (has_armor && in_field_armor < 4 && staged_armor < 6);
+            let active_armor = attackers.iter().filter(|u| is_mech(u.id)).count();
+            let depleted = attackers.len() < AUTO_STRIKE_MIN.min(min_wave)
+                || (has_armor && active_armor < 4);
             if depleted
                 || objectives.is_empty()
                 || (base_under_heavy_raid && !front_already_sieging)
@@ -2330,12 +2564,30 @@ impl Simulation {
             }
         }
         let wave_ready = if has_armor {
-            staged_armor >= 9 || (staged_armor >= 7 && staged_count >= min_wave + 1)
+            staged_armor >= 11 || (staged_armor >= 8 && staged_count >= min_wave.max(12))
         } else {
             staged_count >= min_wave
         };
+        let staged_cohesive =
+            staged_count.saturating_mul(4) >= attackers.len().max(1).saturating_mul(3)
+                || staged_count >= min_wave + 2;
+        let active_armor = attackers.iter().filter(|u| is_mech(u.id)).count();
+        if launched {
+            let target_far_from_base = active_obj.is_some_and(|obj| {
+                anchor != (0, 0)
+                    && squads::cell_distance(anchor, (obj.rx, obj.ry)) > DEFEND_RADIUS + 12
+            });
+            // If we only sallied out for a nearby raider (`< min_wave` or `< 7`
+            // armor), stop before crossing the map into fortified bases.
+            if target_far_from_base
+                && (attackers.len() < min_wave || (has_armor && active_armor < 7))
+            {
+                launched = false;
+                target = None;
+            }
+        }
         if !launched
-            && (wave_ready
+            && ((wave_ready && staged_cohesive)
                 || (allow_near_engage
                     && nearest_enemy_dist <= NEAR_ENGAGE_RADIUS
                     && !attackers.is_empty()))
@@ -2343,6 +2595,21 @@ impl Simulation {
         {
             launched = true;
             target = Some(first.id);
+        } else if launched
+            && let Some(first) = objectives.first()
+        {
+            // Keep target locked to the outer perimeter threat layer so the
+            // ball clears outer combat units and defenses inward.
+            let first_dist = squads::cell_distance(pack_center, (first.rx, first.ry));
+            let keep_current = target
+                .and_then(|id| objectives.iter().find(|o| o.id == id))
+                .is_some_and(|cur| {
+                    let cur_dist = squads::cell_distance(pack_center, (cur.rx, cur.ry));
+                    cur.id == first.id || (cur.outer_threat && cur_dist <= first_dist.saturating_add(4))
+                });
+            if !keep_current {
+                target = Some(first.id);
+            }
         }
         if launched {
             let obj = target
@@ -2390,6 +2657,64 @@ impl Simulation {
                         },
                     });
                     continue;
+                }
+                let is_ground_unit = self
+                    .substrate
+                    .entities
+                    .get(unit.id)
+                    .is_some_and(|e| e.category() != EntityCategory::Aircraft);
+                if is_ground_unit && ground_attackers_count >= 3 && pack_size >= 2 {
+                    let unit_pos = (unit.rx, unit.ry);
+                    let obj_pos = (obj.rx, obj.ry);
+                    let unit_dist_obj = squads::cell_distance(unit_pos, obj_pos);
+                    let pack_dist_obj = squads::cell_distance(pack_center, obj_pos);
+                    let unit_dist_pack = squads::cell_distance(unit_pos, pack_center);
+                    if pack_dist_obj > 9 && unit_dist_obj > 9 {
+                        let overextended_vanguard =
+                            unit_dist_pack > 5 && unit_dist_obj.saturating_add(4) < pack_dist_obj;
+                        let trailing_straggler =
+                            unit_dist_pack > 5 && unit_dist_obj >= pack_dist_obj;
+                        if overextended_vanguard || trailing_straggler {
+                            let regroup_cell = self.zone_spread_post(
+                                pack_center,
+                                (unit.id as usize) % 9,
+                                1,
+                            );
+                            if rts.ordered.get(&unit.id).copied()
+                                == Some(IssuedOrder {
+                                    task: IssuedTask::Attack,
+                                    objective: None,
+                                    post: Some(regroup_cell),
+                                })
+                            {
+                                continue;
+                            }
+                            let cmd = if unit.can_attack_move {
+                                Command::AttackMove {
+                                    entity_id: unit.id,
+                                    target: None,
+                                    destination: Some(TargetKind::Cell(
+                                        regroup_cell.0,
+                                        regroup_cell.1,
+                                    )),
+                                }
+                            } else {
+                                Command::Move {
+                                    entity_id: unit.id,
+                                    target_rx: regroup_cell.0,
+                                    target_ry: regroup_cell.1,
+                                }
+                            };
+                            orders.push(PlannedOrder {
+                                unit: unit.id,
+                                task: IssuedTask::Attack,
+                                objective: None,
+                                post: Some(regroup_cell),
+                                command: cmd,
+                            });
+                            continue;
+                        }
+                    }
                 }
                 if rts.ordered.get(&unit.id).copied()
                     == Some(IssuedOrder {
@@ -2502,6 +2827,8 @@ impl Simulation {
     fn rts_enemy_objectives(
         &self,
         owner: InternedId,
+        rules: &RuleSet,
+        group_has_aa: bool,
         attackers: &[&UnitFacts],
     ) -> Vec<RtsObjective> {
         let count = attackers.len() as u64;
@@ -2551,6 +2878,7 @@ impl Simulation {
                     rx: point.0,
                     ry: point.1,
                     mobile: actor.category() != EntityCategory::Structure,
+                    outer_threat: false,
                 },
             ));
         }
@@ -2558,26 +2886,139 @@ impl Simulation {
             .iter()
             .min_by_key(|&(&house, &dist)| (dist, house))
             .map(|(&house, _)| house);
-        raw.sort_by_key(|(enemy_house, harvester, objective)| {
-            let dist = squads::cell_distance(centre, (objective.rx, objective.ry));
-            let local = dist <= 12 && objective.mobile && !harvester;
+        let mut house_front_dist: BTreeMap<InternedId, u32> = BTreeMap::new();
+        let mut classified: Vec<(InternedId, bool, RtsObjective, u8, u32)> = raw
+            .into_iter()
+            .map(|(enemy_house, harvester, objective)| {
+                let dist = squads::cell_distance(centre, (objective.rx, objective.ry));
+                let tier = self.classify_objective_threat(rules, objective.id, group_has_aa);
+                if !harvester && tier <= 4 {
+                    let entry = house_front_dist.entry(enemy_house).or_insert(dist);
+                    *entry = (*entry).min(dist);
+                }
+                (enemy_house, harvester, objective, tier, dist)
+            })
+            .collect();
+        for (enemy_house, harvester, objective, tier, dist) in &mut classified {
+            let front_dist = house_front_dist.get(enemy_house).copied().unwrap_or(*dist);
+            let near_intercept = *tier <= 1 && *dist <= 16;
+            let in_outer_belt =
+                !*harvester && *tier <= 4 && *dist <= front_dist.saturating_add(9);
+            objective.outer_threat = near_intercept || (in_outer_belt && *tier <= 3);
+        }
+        classified.sort_by_key(|(enemy_house, harvester, objective, tier, dist)| {
+            let front_dist = house_front_dist.get(enemy_house).copied().unwrap_or(*dist);
+            let near_intercept = *tier <= 1 && *dist <= 16;
+            let in_outer_belt =
+                !*harvester && *tier <= 4 && *dist <= front_dist.saturating_add(9);
             let not_focus = focus_house.is_some_and(|focus| *enemy_house != focus);
+            let unattackable_air = *tier >= 6;
+            let effective_tier = if *harvester && *dist <= 4 { 2 } else { *tier };
             (
-                !local,
-                if local { false } else { not_focus },
-                *harvester,
-                dist,
+                unattackable_air,
+                !near_intercept,
+                if near_intercept { false } else { not_focus },
+                !in_outer_belt,
+                effective_tier,
+                *dist,
                 !objective.mobile,
                 objective.id,
             )
         });
-        raw.truncate(MAX_ATTACK_OBJECTIVES);
-        raw.into_iter().map(|(_, _, obj)| obj).collect()
+        classified.truncate(MAX_ATTACK_OBJECTIVES);
+        classified.into_iter().map(|(_, _, obj, _, _)| obj).collect()
+    }
+
+    fn classify_objective_threat(
+        &self,
+        rules: &RuleSet,
+        entity_id: u64,
+        group_has_aa: bool,
+    ) -> u8 {
+        let Some(actor) = self.substrate.entities.get(entity_id) else {
+            return 5;
+        };
+        let airborne = actor.category() == EntityCategory::Aircraft;
+        let ty = self.entity_object_type(actor, rules);
+        let is_structure = actor.category() == EntityCategory::Structure;
+        let is_defense = is_structure
+            && ty.is_some_and(|t| is_defense_turret(rules, t) || t.primary().is_some());
+        let is_armed = ty.is_some_and(combat_type) || is_defense;
+        if !actor.is_harvester() && !is_structure && !airborne && is_armed {
+            0
+        } else if is_defense {
+            1
+        } else if airborne && is_armed {
+            if group_has_aa { 2 } else { 6 }
+        } else if is_structure
+            && ty.is_some_and(|t| {
+                t.weapons_factory
+                    || t.factory_type().is_some()
+                    || t.super_weapon.is_some()
+                    || is_tech_center(rules, t)
+            })
+        {
+            3
+        } else if is_structure {
+            4
+        } else if actor.is_harvester() {
+            5
+        } else {
+            3
+        }
+    }
+
+    fn assault_pack_center(
+        &self,
+        attackers: &[&UnitFacts],
+        objective: Option<RtsObjective>,
+        fallback: (u16, u16),
+    ) -> ((u16, u16), usize, usize) {
+        let ground: Vec<&UnitFacts> = attackers
+            .iter()
+            .copied()
+            .filter(|u| {
+                self.substrate
+                    .entities
+                    .get(u.id)
+                    .is_some_and(|e| e.category() != EntityCategory::Aircraft)
+            })
+            .collect();
+        let ground_count = ground.len();
+        if ground_count == 0 {
+            return (fallback, 0, 0);
+        }
+        let obj_pos = objective.map(|o| (o.rx, o.ry));
+        let mut best: Option<((usize, i64, std::cmp::Reverse<u64>), (u16, u16))> = None;
+        for &seed in &ground {
+            let mut sum_x = 0_u32;
+            let mut sum_y = 0_u32;
+            let mut count = 0_usize;
+            for &other in &ground {
+                if squads::cell_distance((seed.rx, seed.ry), (other.rx, other.ry)) <= 5 {
+                    sum_x += u32::from(other.rx);
+                    sum_y += u32::from(other.ry);
+                    count += 1;
+                }
+            }
+            let cx = (sum_x / count as u32) as u16;
+            let cy = (sum_y / count as u32) as u16;
+            let neg_obj_dist = obj_pos.map_or(0_i64, |pos| {
+                -i64::from(squads::cell_distance((cx, cy), pos))
+            });
+            let score = (count, neg_obj_dist, std::cmp::Reverse(seed.id));
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, (cx, cy)));
+            }
+        }
+        let ((pack_size, _, _), center) = best.unwrap();
+        (center, pack_size, ground_count)
     }
 
     fn plan_reserve(
         &self,
         rts: &PlayerRts,
+        rules: &RuleSet,
         units: &[UnitFacts],
         mode: ReserveMode,
         orders: &mut Vec<PlannedOrder>,
@@ -2602,6 +3043,7 @@ impl Simulation {
                 };
                 self.plan_zone_hold(
                     rts,
+                    rules,
                     &reserve_units,
                     (rx, ry),
                     OCCUPY_HOLD_RADIUS,
@@ -2634,7 +3076,12 @@ impl Simulation {
                     }
                     _ => None,
                 };
-                let objectives = self.rts_enemy_objectives(rts.owner, &reserve_units);
+                let objectives = self.rts_enemy_objectives(
+                    rts.owner,
+                    rules,
+                    reserve_units.iter().any(|u| u.anti_air),
+                    &reserve_units,
+                );
                 for unit in reserve_units {
                     if unit.id == leader_id {
                         continue;
@@ -2704,6 +3151,7 @@ impl Simulation {
                 };
                 self.plan_zone_hold(
                     rts,
+                    rules,
                     &reserve_units,
                     (rx, ry),
                     AREA_DEFENSE_HOLD_RADIUS,
@@ -2721,6 +3169,7 @@ impl Simulation {
     fn plan_zone_hold(
         &self,
         rts: &PlayerRts,
+        rules: &RuleSet,
         reserve_units: &[&UnitFacts],
         (rx, ry): (u16, u16),
         hold_radius: u32,
@@ -2730,7 +3179,12 @@ impl Simulation {
         move_task: IssuedTask,
         orders: &mut Vec<PlannedOrder>,
     ) {
-        let objectives = self.rts_enemy_objectives(rts.owner, reserve_units);
+        let objectives = self.rts_enemy_objectives(
+            rts.owner,
+            rules,
+            reserve_units.iter().any(|u| u.anti_air),
+            reserve_units,
+        );
         for (rank, unit) in reserve_units.iter().enumerate() {
             let local_threat = objectives
                 .iter()
@@ -3185,11 +3639,13 @@ impl Simulation {
         &self,
         owner: InternedId,
         rules: &RuleSet,
-    ) -> (usize, usize, usize, usize, BTreeMap<InternedId, usize>) {
+    ) -> (usize, usize, usize, usize, usize, usize, BTreeMap<InternedId, usize>) {
         let mut infantry_count = 0_usize;
         let mut vehicle_count = 0_usize;
         let mut aircraft_count = 0_usize;
         let mut aa_count = 0_usize;
+        let mut mobile_aa_count = 0_usize;
+        let mut heavy_armor_count = 0_usize;
         let mut counts = BTreeMap::new();
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
@@ -3202,6 +3658,7 @@ impl Simulation {
             if !combat_type(ty) {
                 continue;
             }
+            let is_vehicle = actor.category() == EntityCategory::Unit;
             match actor.category() {
                 EntityCategory::Infantry => infantry_count += 1,
                 EntityCategory::Unit => vehicle_count += 1,
@@ -3211,10 +3668,27 @@ impl Simulation {
             let (anti_air, _, _) = weapon_capabilities(rules, ty);
             if anti_air {
                 aa_count += 1;
+                if matches!(
+                    actor.category(),
+                    EntityCategory::Unit | EntityCategory::Aircraft
+                ) {
+                    mobile_aa_count += 1;
+                }
+            }
+            if is_vehicle && ty.strength >= 300 {
+                heavy_armor_count += 1;
             }
             *counts.entry(actor.type_ref()).or_insert(0) += 1;
         }
-        (infantry_count, vehicle_count, aircraft_count, aa_count, counts)
+        (
+            infantry_count,
+            vehicle_count,
+            aircraft_count,
+            aa_count,
+            mobile_aa_count,
+            heavy_armor_count,
+            counts,
+        )
     }
 
     fn delegated_building_snapshot(&self, owner: InternedId, rules: &RuleSet) -> BuildingCounts {
@@ -3248,6 +3722,9 @@ impl Simulation {
             }
             if ty.factory_type() == Some(FactoryType::AircraftType) {
                 counts.airfields += 1;
+            }
+            if ty.super_weapon.is_some() {
+                counts.superweapons += 1;
             }
             if is_defense_turret(rules, ty) {
                 counts.defenses += 1;
@@ -3374,37 +3851,61 @@ impl Simulation {
                 return Some(site);
             }
         }
-        let scan_radii: &[i16] =
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
-        for &radius in scan_radii {
-            for dy in -radius..=radius {
-                for dx in -radius..=radius {
-                    if dx.abs() != radius && dy.abs() != radius {
-                        continue;
-                    }
-                    let sx = cx.saturating_add(dx);
-                    let sy = cy.saturating_add(dy);
-                    if sx < 0 || sy < 0 || !self.map_cell_in_bounds((sx, sy)) {
-                        continue;
-                    }
-                    if production::is_within_build_area(
-                        self,
-                        rules,
-                        owner_name,
-                        ty,
-                        sx as u16,
-                        sy as u16,
-                    ) && crate::sim::build_site::can_place_building_at(
-                        self,
-                        rules,
-                        registry,
-                        ty,
-                        (sx, sy),
-                        None,
-                        None,
-                        None,
-                    ) {
-                        return Some((sx, sy));
+        let scan_radii: &[i16] = &[
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        ];
+        let mut anchors: Vec<(i16, i16)> = vec![(cx, cy)];
+        let mut owned_buildings: Vec<(u64, i16, i16)> = self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+            .filter_map(|actor| {
+                if actor.owner() != owner || !self.order_actor_admits(actor.stable_id()) {
+                    return None;
+                }
+                let rx = i16::try_from(actor.position.rx()).ok()?;
+                let ry = i16::try_from(actor.position.ry()).ok()?;
+                Some((actor.stable_id(), rx, ry))
+            })
+            .collect();
+        owned_buildings.sort_by_key(|&(id, _, _)| id);
+        for (_, rx, ry) in owned_buildings {
+            if !anchors.contains(&(rx, ry)) {
+                anchors.push((rx, ry));
+            }
+        }
+        for (anchor_idx, &(ax, ay)) in anchors.iter().enumerate() {
+            let max_r = if anchor_idx == 0 { 24 } else { 12 };
+            for &radius in scan_radii.iter().filter(|&&r| r <= max_r) {
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if dx.abs() != radius && dy.abs() != radius {
+                            continue;
+                        }
+                        let sx = ax.saturating_add(dx);
+                        let sy = ay.saturating_add(dy);
+                        if sx < 0 || sy < 0 || !self.map_cell_in_bounds((sx, sy)) {
+                            continue;
+                        }
+                        if production::is_within_build_area(
+                            self,
+                            rules,
+                            owner_name,
+                            ty,
+                            sx as u16,
+                            sy as u16,
+                        ) && crate::sim::build_site::can_place_building_at(
+                            self,
+                            rules,
+                            registry,
+                            ty,
+                            (sx, sy),
+                            None,
+                            None,
+                            None,
+                        ) {
+                            return Some((sx, sy));
+                        }
                     }
                 }
             }
@@ -3421,6 +3922,7 @@ struct BuildingCounts {
     radars: usize,
     tech_centers: usize,
     airfields: usize,
+    superweapons: usize,
     defenses: usize,
     aa_defenses: usize,
     ground_defenses: usize,
@@ -3472,6 +3974,7 @@ fn delegated_combat_unit_eligible(rules: &RuleSet, ty: &ObjectType) -> bool {
     if matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle)
         && ty.passengers > 1
         && ty.prevent_attack_move
+        && ty.anti_air_value == 0
     {
         return false;
     }
@@ -3491,48 +3994,70 @@ fn delegated_combat_unit_eligible(rules: &RuleSet, ty: &ObjectType) -> bool {
     !weapon.suicide && weapon.damage > 0 && weapon.range_leptons >= 512
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strategic_army_score(
     rules: &RuleSet,
     ty: &ObjectType,
     count_owned: usize,
     aa_count: usize,
+    mobile_aa_count: usize,
+    heavy_armor_count: usize,
     combat_total: usize,
+    vehicle_count: usize,
+    enemy_air_exists: bool,
     tech_centers: usize,
 ) -> i32 {
     let (anti_air, ground, damage) = weapon_capabilities(rules, ty);
+    let is_vehicle = matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle);
+    let need_mobile_aa = vehicle_count >= 4
+        && (mobile_aa_count == 0
+            || (enemy_air_exists && mobile_aa_count.saturating_mul(5) < vehicle_count.max(5)))
+        && count_owned.saturating_mul(3) < heavy_armor_count.max(3);
     let aa_needed = aa_count.saturating_mul(5) < combat_total.max(5);
-    let aa_bonus = if anti_air && aa_needed {
+    let aa_bonus = if is_vehicle && anti_air && need_mobile_aa {
+        2600
+    } else if anti_air && aa_needed {
         2200
     } else if anti_air && !ground {
         -600
     } else if anti_air {
-        40
+        120
     } else {
         0
     };
     let ground_bonus = if ground { 250 } else { 0 };
-    let is_vehicle = matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle);
-    let armor_backbone = if is_vehicle && ground && ty.strength >= 250 {
-        1200
+    let armor_backbone = if is_vehicle && ground && ty.strength >= 300 {
+        if heavy_armor_count < 4 { 1800 } else { 1300 }
+    } else if is_vehicle && ground && ty.strength >= 250 {
+        950
     } else {
         0
     };
-    // Reward Battle Lab Tier-3 powerhouses (Prism, Mirage, Apoc, Mastermind, Disc)
-    // and long-range siege armor (`SREF`) that outranges Tesla/Gatling towers.
+    // Favor durable faction mainlines (`MTNK`, `HTNK`, `APOC`, `DISK`) while
+    // keeping fragile long-range/support vehicles (`<= 220` HP) behind a 4+
+    // tank frontline rather than relying on glass-cannon artillery alone.
+    let fragile_siege = is_vehicle && ty.strength <= 220;
+    let siege_ready =
+        heavy_armor_count >= 4 && count_owned.saturating_mul(2) <= heavy_armor_count;
     let tech_bonus = if tech_centers > 0 && ty.tech_level >= 6 && ty.cost >= 1000 && ground {
-        2000
+        if fragile_siege && !siege_ready {
+            450
+        } else {
+            2000
+        }
     } else {
         0
     };
     let primary_weapon = ty.weapon_at(0).and_then(|name| rules.weapon(name));
     let range_leptons = primary_weapon.map_or(0, |w| w.range_leptons);
-    let range_bonus = if tech_centers > 0 && combat_total >= 4 && range_leptons >= 2048 {
-        850
-    } else if range_leptons >= 1792 {
-        220
-    } else {
-        0
-    };
+    let range_bonus =
+        if tech_centers > 0 && combat_total >= 4 && range_leptons >= 2048 && (!fragile_siege || siege_ready) {
+            850
+        } else if range_leptons >= 1792 {
+            220
+        } else {
+            0
+        };
     let rof = primary_weapon.map_or(45, |w| w.rof.max(15));
     let firepower = damage.max(0).saturating_mul(60) / rof;
     let hp_score = ty.strength.max(0);
@@ -4483,6 +5008,270 @@ mod tests {
     }
 
     #[test]
+    fn delegated_production_keeps_expanding_economy_past_three_refineries() {
+        let rules_text = concat!(
+            "[AI]\nBuildConst=GACNST\nBuildPower=GAPOWR\nBuildBarracks=GAPILE\nBuildRefinery=GAREFN\nBuildWeapons=GAWEAP\nBuildRadar=GARADR\nBuildTech=GATECH\nBuildDefenses=GAPILL\n",
+            "[General]\nHarvesterUnit=HARV\nHarvestersPerRefinery=1,1,1\n",
+            "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n",
+            "[BuildingTypes]\n0=CABHUT\n1=GACNST\n2=GAPOWR\n3=GAPILE\n4=GAREFN\n5=GAWEAP\n6=GARADR\n7=GATECH\n8=GAAIRC\n9=GAPILL\n",
+            "[VehicleTypes]\n0=HARV\n1=MTNK\n",
+            "[InfantryTypes]\n2=E1\n",
+            "[GACNST]\nCost=2500\nStrength=1000\nConstructionYard=yes\nFactory=BuildingType\nTechLevel=1\nOwner=Americans\n",
+            "[GAPOWR]\nCost=800\nStrength=750\nPower=500\nTechLevel=1\nOwner=Americans\nPrerequisite=GACNST\n",
+            "[GAPILE]\nCost=500\nStrength=600\nPower=-10\nFactory=InfantryType\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPOWR\n",
+            "[GAREFN]\nCost=2000\nStrength=1000\nPower=-50\nRefinery=yes\nResourceDestination=yes\nStorage=1000\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPOWR\n",
+            "[GAWEAP]\nCost=2000\nStrength=1000\nPower=-50\nFactory=UnitType\nWeaponsFactory=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAREFN\n",
+            "[GARADR]\nCost=1000\nStrength=800\nPower=-50\nRadar=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAREFN\n",
+            "[GATECH]\nCost=2000\nStrength=800\nPower=-50\nTechLevel=1\nOwner=Americans\nPrerequisite=GARADR,GAWEAP\n",
+            "[GAAIRC]\nCost=1000\nStrength=800\nPower=-50\nFactory=AircraftType\nTechLevel=1\nOwner=Americans\nPrerequisite=GARADR\n",
+            "[GAPILL]\nCost=500\nStrength=400\nPower=-10\nBuildCat=Combat\nPrimary=Rifle\nAntiInfantryValue=5\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPILE\n",
+            "[HARV]\nCost=1400\nStrength=600\nSpeed=5\nHarvester=yes\nResourceGatherer=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAWEAP\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[MTNK]\nCost=700\nStrength=350\nSpeed=7\nPrimary=Rifle\nTechLevel=1\nOwner=Americans\nPrerequisite=GAWEAP\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[E1]\nCost=100\nStrength=100\nSpeed=4\nPrimary=Rifle\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPILE\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Rifle]\nDamage=20\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[GACNST]\nFoundation=4x4\n[GAPOWR]\nFoundation=2x2\n[GAPILE]\nFoundation=2x2\n[GAREFN]\nFoundation=3x3\n[GAWEAP]\nFoundation=3x4\n[GARADR]\nFoundation=2x2\n[GATECH]\nFoundation=2x2\n[GAAIRC]\nFoundation=2x2\n[GAPILL]\nFoundation=1x1\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let mut house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        house.set_base_center_for_test(Some((16, 16)));
+        sim.houses.register(house);
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 12, 12);
+        spawn(&mut sim, &rules, &registry, "GAPOWR", "Americans", 16, 12);
+        spawn(&mut sim, &rules, &registry, "GAPOWR", "Americans", 16, 10);
+        spawn(&mut sim, &rules, &registry, "GAPILE", "Americans", 16, 15);
+        for (x, y) in [(12, 17), (15, 18), (9, 17)] {
+            spawn(&mut sim, &rules, &registry, "GAREFN", "Americans", x, y);
+        }
+        for (x, y) in [(8, 18), (9, 20), (10, 21)] {
+            spawn(&mut sim, &rules, &registry, "HARV", "Americans", x, y);
+        }
+        spawn(&mut sim, &rules, &registry, "GAWEAP", "Americans", 20, 12);
+        spawn(&mut sim, &rules, &registry, "GAWEAP", "Americans", 20, 16);
+        spawn(&mut sim, &rules, &registry, "GARADR", "Americans", 10, 12);
+        spawn(&mut sim, &rules, &registry, "GATECH", "Americans", 10, 14);
+        spawn(&mut sim, &rules, &registry, "GAAIRC", "Americans", 12, 10);
+        sim.advance_master_frame(
+            &[],
+            &rules,
+            Some(&registry),
+            67,
+            TickLane::Ordinary,
+            false,
+            FrameEffects::default(),
+        )
+        .unwrap();
+        let cur = production::credits_for_owner(&sim, "Americans");
+        crate::sim::credit_income::add_credits(&mut sim.houses, player, 5000 - cur);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let cmds =
+            sim.delegated_production_for_test(player, &rules, Some(&registry), FrameEffects::default());
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::QueueProduction { type_id } if sim.interner.resolve(*type_id) == "GAREFN")),
+            "expected AI to continue expanding past 3 refineries when economy allows: {cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::QueueProduction { type_id } if sim.interner.resolve(*type_id) == "GAPILL")),
+            "expected AI to continue building perimeter defenses on Defense tab: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn delegated_production_builds_early_rush_defense_when_threatened() {
+        let rules_text = concat!(
+            "[AI]\nBuildConst=GACNST\nBuildPower=GAPOWR\nBuildBarracks=GAPILE\nBuildRefinery=GAREFN\nBuildWeapons=GAWEAP\nBuildDefenses=GAPILL\n",
+            "[General]\nHarvesterUnit=HARV\nHarvestersPerRefinery=1,1,1\n",
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[BuildingTypes]\n0=CABHUT\n1=GACNST\n2=GAPOWR\n3=GAPILE\n4=GAREFN\n5=GAWEAP\n6=GAPILL\n",
+            "[VehicleTypes]\n0=HARV\n",
+            "[InfantryTypes]\n2=E1\n",
+            "[GACNST]\nCost=2500\nStrength=1000\nConstructionYard=yes\nFactory=BuildingType\nTechLevel=1\nOwner=Americans\n",
+            "[GAPOWR]\nCost=800\nStrength=750\nPower=300\nTechLevel=1\nOwner=Americans\nPrerequisite=GACNST\n",
+            "[GAPILE]\nCost=500\nStrength=600\nPower=-10\nFactory=InfantryType\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPOWR\n",
+            "[GAREFN]\nCost=2000\nStrength=1000\nPower=-50\nRefinery=yes\nResourceDestination=yes\nStorage=1000\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPOWR\n",
+            "[GAWEAP]\nCost=2000\nStrength=1000\nPower=-50\nFactory=UnitType\nWeaponsFactory=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAREFN\n",
+            "[GAPILL]\nCost=500\nStrength=400\nPower=-10\nBuildCat=Combat\nPrimary=Rifle\nAntiInfantryValue=5\nTechLevel=1\nOwner=Americans\nPrerequisite=GAPILE\n",
+            "[HARV]\nCost=1400\nStrength=600\nSpeed=5\nHarvester=yes\nResourceGatherer=yes\nTechLevel=1\nOwner=Americans\nPrerequisite=GAWEAP\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[E1]\nCost=100\nStrength=100\nSpeed=4\nPrimary=Rifle\nTechLevel=1\nOwner=Americans,Russians\nPrerequisite=GAPILE\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Rifle]\nDamage=20\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[GACNST]\nFoundation=4x4\n[GAPOWR]\nFoundation=2x2\n[GAPILE]\nFoundation=2x2\n[GAREFN]\nFoundation=3x3\n[GAWEAP]\nFoundation=3x4\n[GAPILL]\nFoundation=1x1\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let rival = sim.interner.intern("Russians");
+        let mut house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        house.set_base_center_for_test(Some((15, 15)));
+        sim.houses.register(house);
+        sim.houses
+            .register(HouseState::new(rival, 1, None, false, 0, 10));
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 12, 12);
+        spawn(&mut sim, &rules, &registry, "GAPOWR", "Americans", 16, 12);
+        spawn(&mut sim, &rules, &registry, "GAPILE", "Americans", 16, 15);
+        spawn(&mut sim, &rules, &registry, "GAREFN", "Americans", 12, 17);
+        spawn(&mut sim, &rules, &registry, "HARV", "Americans", 10, 18);
+        // Enemy rush near base before War Factory stands.
+        spawn(&mut sim, &rules, &registry, "E1", "Russians", 22, 16);
+        sim.advance_master_frame(
+            &[],
+            &rules,
+            Some(&registry),
+            67,
+            TickLane::Ordinary,
+            false,
+            FrameEffects::default(),
+        )
+        .unwrap();
+        let cur = production::credits_for_owner(&sim, "Americans");
+        crate::sim::credit_income::add_credits(&mut sim.houses, player, 1500 - cur);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let cmds =
+            sim.delegated_production_for_test(player, &rules, Some(&registry), FrameEffects::default());
+        let opts: Vec<_> = production::build_options_for_owner(&sim, &rules, "Americans")
+            .into_iter()
+            .map(|o| (sim.interner.resolve(o.type_id).to_owned(), o.enabled, format!("{:?}", o.queue_category), o.reason, o.cost))
+            .collect();
+        let bld = sim.delegated_building_snapshot(player, &rules);
+        let pwr = sim.power_states.get(&player).map(|p| (p.total_output(), p.total_drain()));
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::QueueProduction { type_id } if sim.interner.resolve(*type_id) == "GAPILL")),
+            "expected early defense turret (GAPILL) against rush before War Factory: cmds={cmds:?} opts={opts:?} bar={} def={} pwr={pwr:?} defeated={}",
+            bld.barracks, bld.defenses, sim.houses[&rival].is_defeated()
+        );
+    }
+
+    #[test]
+    fn launched_assault_ball_regroups_overextended_vanguard_and_stragglers() {
+        let mut rules_with_amove = String::from(SOLDIER_RULES);
+        rules_with_amove.push_str("[SOLDIER]\nCanPassiveAquire=yes\n");
+        let (mut sim, rules, registry, player, _enemy) = setup(&rules_with_amove);
+        sim.houses
+            .get_mut(&player)
+            .unwrap()
+            .set_base_center_for_test(Some((3, 15)));
+        let _home: Vec<u64> = [(3, 15), (4, 15), (3, 16), (4, 16)]
+            .into_iter()
+            .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
+            .collect();
+        let _pack: Vec<u64> = [(11, 15), (12, 15), (11, 16), (12, 16)]
+            .into_iter()
+            .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
+            .collect();
+        // Distant enemy across the isometric map (> 15 cells from pack).
+        let _enemy_unit = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 28, 15);
+        assert!(sim.set_player_rts_delegated(true));
+        // Pass 1: clustered pack at (11..12, 15..16) is above AUTO_STRIKE_MIN -> launches.
+        let _ = combat_pass(&mut sim, &rules);
+
+        // Now add an overextended solo vanguard ahead AND a trailing straggler behind.
+        let vanguard = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 18, 15);
+        let straggler = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 5, 15);
+        let cmds = combat_pass(&mut sim, &rules);
+        let vanguard_regrouped = cmds.iter().any(|c| matches!(
+            c,
+            Command::AttackMove { entity_id, destination: Some(TargetKind::Cell(rx, ry)), .. }
+            if *entity_id == vanguard && squads::cell_distance((*rx, *ry), (11, 15)) <= 3
+        ));
+        let straggler_rallied = cmds.iter().any(|c| matches!(
+            c,
+            Command::AttackMove { entity_id, destination: Some(TargetKind::Cell(rx, ry)), .. }
+            if *entity_id == straggler && squads::cell_distance((*rx, *ry), (11, 15)) <= 3
+        ));
+        assert!(
+            vanguard_regrouped,
+            "overextended vanguard must regroup back toward pack instead of charging solo: {cmds:?}"
+        );
+        assert!(
+            straggler_rallied,
+            "trailing straggler must rally into the pack centroid: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn assault_prioritizes_outer_combat_and_defenses_over_deep_interior() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[BuildingTypes]\n0=CABHUT\n1=GACNST\n2=GAPILL\n",
+            "[InfantryTypes]\n2=SOLDIER\n",
+            "[GACNST]\nStrength=1500\nConstructionYard=yes\nTechLevel=1\nOwner=Americans,Russians\n",
+            "[GAPILL]\nStrength=400\nBuildCat=Combat\nPrimary=Rifle\nAntiInfantryValue=5\nTechLevel=1\nOwner=Russians\n",
+            "[SOLDIER]\nStrength=100\nSpeed=4\nSpeedType=Foot\nPrimary=Rifle\nCanPassiveAquire=yes\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Rifle]\nDamage=20\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[GACNST]\nFoundation=2x2\n[GAPILL]\nFoundation=1x1\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let rival = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(player, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(rival, 1, None, false, 0, 10));
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        let _my_yard = spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 8, 18);
+        let _home: Vec<u64> = [(8, 20), (9, 20)]
+            .into_iter()
+            .map(|(rx, ry)| spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry))
+            .collect();
+        let attackers: Vec<UnitFacts> = [(10, 18), (11, 18), (10, 19), (11, 19)]
+            .into_iter()
+            .map(|(rx, ry)| {
+                let id = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", rx, ry);
+                UnitFacts {
+                    id,
+                    rx,
+                    ry,
+                    anti_air: false,
+                    ground: true,
+                    can_attack_move: true,
+                    damage: 20,
+                    health: 100,
+                    deployer: false,
+                    deployed: false,
+                    idle_guard: true,
+                }
+            })
+            .collect();
+        let attacker_refs: Vec<&UnitFacts> = attackers.iter().collect();
+        let deep_yard = spawn(&mut sim, &rules, &registry, "GACNST", "Russians", 25, 22);
+        let outer_turret = spawn(&mut sim, &rules, &registry, "GAPILL", "Russians", 18, 20);
+        let outer_trooper = spawn(&mut sim, &rules, &registry, "SOLDIER", "Russians", 16, 20);
+
+        let objectives = sim.rts_enemy_objectives(player, &rules, false, &attacker_refs);
+        assert_eq!(
+            objectives.first().map(|o| o.id),
+            Some(outer_trooper),
+            "frontline combat unit should come before defenses and deep yard: {objectives:?}"
+        );
+        let turret_pos = objectives.iter().position(|o| o.id == outer_turret).unwrap();
+        let yard_pos = objectives.iter().position(|o| o.id == deep_yard).unwrap();
+        assert!(
+            turret_pos < yard_pos,
+            "outer defense turret must be cleared before deep interior Construction Yard"
+        );
+    }
+
+    #[test]
     #[ignore = "requires RA2_DIR: simulates retail Arctic Circle delegated AI vs Hard AI"]
     fn retail_arctic_circle_delegated_ai_simulation() {
         use crate::assets::asset_manager::{AssetManager, MediaArchiveMode};
@@ -4537,7 +5326,7 @@ mod tests {
                     let dmg = w0.map_or(0, |w| w.damage);
                     let rof = w0.map_or(0, |w| w.rof);
                     let rng = w0.map_or(0, |w| w.range_leptons);
-                    let score0 = strategic_army_score(rules, ty, 0, 2, 10, 1);
+                    let score0 = strategic_army_score(rules, ty, 0, 2, 1, 3, 10, 5, false, 1);
                     eprintln!(
                         "  UNIT {id}: cost={} hp={} tech={} cat={:?} dmg={dmg} rof={rof} rng={rng} score0={score0} elig={}",
                         ty.cost, ty.strength, ty.tech_level, ty.category, delegated_combat_unit_eligible(rules, ty)
@@ -4605,6 +5394,20 @@ mod tests {
                 }
             }
         }
+        let sim = scenario.sim();
+        let human_defeated = player_houses
+            .iter()
+            .find(|(_, _, is_h)| *is_h)
+            .is_some_and(|(id, _, _)| sim.houses[id].is_defeated());
+        let enemy_defeated = player_houses
+            .iter()
+            .filter(|(_, _, is_h)| !*is_h)
+            .all(|(id, _, _)| sim.houses[id].is_defeated());
+        assert!(
+            !human_defeated,
+            "delegated Player AI should not be defeated by Hard AI on Arctic Circle"
+        );
+        let _ = enemy_defeated;
     }
 
     #[test]
@@ -4729,5 +5532,19 @@ mod tests {
                 }
             }
         }
+        let sim = scenario.sim();
+        let human_defeated = player_houses
+            .iter()
+            .find(|(_, _, is_h)| *is_h)
+            .is_some_and(|(id, _, _)| sim.houses[id].is_defeated());
+        let enemy_defeated = player_houses
+            .iter()
+            .filter(|(_, _, is_h)| !*is_h)
+            .all(|(id, _, _)| sim.houses[id].is_defeated());
+        assert!(
+            !human_defeated,
+            "delegated Player AI should not be defeated by Hard AI on Arctic Circle"
+        );
+        let _ = enemy_defeated;
     }
 }

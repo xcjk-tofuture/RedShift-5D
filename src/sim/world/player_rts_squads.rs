@@ -120,7 +120,7 @@ pub(super) fn assign_squads(
     let home_count = if count <= 8 {
         ((count + 1) / 2).max(1).min(count)
     } else {
-        (4 + (count - 8) / 4).min(6).min(count)
+        (4 + (count - 8) / 5).min(7).min(count)
     };
     let patrol_count = if home_count >= 2 { home_count / 2 } else { 0 };
     let home_guard_count = home_count - patrol_count;
