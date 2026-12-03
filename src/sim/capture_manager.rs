@@ -1255,6 +1255,17 @@ impl Simulation {
         let ProjectileTarget::Entity(target_id) = current.target else {
             return;
         };
+        // Keep the shared RTS/FPS detonation gate purely rules-driven: a
+        // warhead whose `Verses` refuses the target's armor (such as stock
+        // `[MindControl]` against building armor) cannot capture it, without
+        // imposing hardcoded unit-name checks on RTS, queued orders, or mods.
+        if let Some(warhead) = self.interner.warhead_type(current.payload.warhead, rules)
+            && let Some(target) = self.substrate.entities.get(target_id)
+            && let Some(target_obj) = self.object_type(target.type_ref(), rules)
+            && !warhead.interaction(target_obj.armor_id()).can_fire()
+        {
+            return;
+        }
         // Phobos `BulletClass_Detonate` uses
         // `pWHExt->MindControl_Anim.Get(ControlledAnimationType)`.
         #[cfg(feature = "phobos")]

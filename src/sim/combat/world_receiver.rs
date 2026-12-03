@@ -719,8 +719,38 @@ pub(crate) fn apply_area_damage(
     origin: (u64, Option<InternedId>, InternedId),
     effects: FrameEffects<'_>,
 ) -> AreaDamageApply {
+    apply_area_damage_excluding_allies_of(
+        world,
+        rules,
+        overlay_registry,
+        impact,
+        damage,
+        warhead,
+        affects_tiberium,
+        origin,
+        None,
+        effects,
+    )
+}
+
+/// Shared [`apply_area_damage`] path with an optional allied-entity filter for
+/// FPS shots without Ctrl force-fire: collection, distance attenuation, cell
+/// spread, rocking and death dispatch all stay identical when no ally is hit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_area_damage_excluding_allies_of(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    impact: ProjectileCoord,
+    damage: i32,
+    warhead: &WarheadType,
+    affects_tiberium: bool,
+    origin: (u64, Option<InternedId>, InternedId),
+    exclude_allies_of: Option<InternedId>,
+    effects: FrameEffects<'_>,
+) -> AreaDamageApply {
     let mut run = ReceiverRun::default().with_effects(effects);
-    let (death, pings, crit_active, area_result) = apply_area_damage_in_run(
+    let (death, pings, crit_active, area_result) = apply_area_damage_in_run_filtered(
         world,
         &mut run,
         rules,
@@ -730,6 +760,8 @@ pub(crate) fn apply_area_damage(
         warhead,
         affects_tiberium,
         origin,
+        None,
+        exclude_allies_of,
     );
     let navigation = run.finish();
     let receipt = world.absorb_noncombat_damage_effects(
@@ -806,7 +838,36 @@ pub(crate) fn apply_area_damage_in_run_with_target(
     origin: (u64, Option<InternedId>, InternedId),
     area_target: Option<u64>,
 ) -> (DeathEffects, Vec<UnderAttackEvent>, bool, AreaDamageResult) {
-    let area = collect_area_at(
+    apply_area_damage_in_run_filtered(
+        world,
+        run,
+        rules,
+        overlay_registry,
+        impact,
+        damage,
+        warhead,
+        affects_tiberium,
+        origin,
+        area_target,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_area_damage_in_run_filtered(
+    world: &mut Simulation,
+    run: &mut ReceiverRun,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    impact: ProjectileCoord,
+    damage: i32,
+    warhead: &WarheadType,
+    affects_tiberium: bool,
+    origin: (u64, Option<InternedId>, InternedId),
+    area_target: Option<u64>,
+    exclude_allies_of: Option<InternedId>,
+) -> (DeathEffects, Vec<UnderAttackEvent>, bool, AreaDamageResult) {
+    let mut area = collect_area_at(
         world,
         rules,
         overlay_registry,
@@ -817,6 +878,23 @@ pub(crate) fn apply_area_damage_in_run_with_target(
         origin,
         run.effects(),
     );
+    if let Some(shooter_owner) = exclude_allies_of {
+        area.aoe.receivers.retain(|receiver| match receiver {
+            combat_aoe::AreaDamageReceiver::Entity(event) => !world
+                .substrate
+                .entities
+                .get(event.target_id)
+                .is_some_and(|entity| {
+                    entity.owner() == shooter_owner
+                        || world.house_alliances.is_allied(
+                            &world.interner,
+                            shooter_owner,
+                            entity.owner(),
+                        )
+                }),
+            _ => true,
+        });
+    }
     let mut effects = DeathEffects::default();
     #[cfg(test)]
     append_fixture_tiberium(world, &mut effects.tiberium_reduction_requests);
