@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::map::entities::EntityCategory;
+use crate::rules::overlay_types::OverlayTypeRegistry;
+use crate::rules::terrain_rules::LandType;
 use crate::sim::movement::locomotor::MovementLayer;
+use crate::util::lepton::LEPTONS_PER_CELL_I32;
 
 fn has_occupancy_id(sim: &Simulation, id: u64) -> bool {
     let w = sim
@@ -24,6 +27,159 @@ fn has_occupancy_id(sim: &Simulation, id: u64) -> bool {
         }
     }
     false
+}
+
+const FPS_SHORE_RULES: &str = r#"
+[VehicleTypes]
+0=MTNK
+1=HOVR
+2=FAST
+
+[MTNK]
+Strength=300
+Speed=6
+SpeedType=Track
+MovementZone=Normal
+Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}
+
+[HOVR]
+Strength=300
+Speed=6
+SpeedType=Hover
+MovementZone=Amphibious
+Locomotor={4A582742-9839-11d1-B709-00A024DDAFD1}
+
+[FAST]
+Strength=300
+Speed=100
+SpeedType=Track
+MovementZone=Normal
+Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}
+
+[Beach]
+Foot=0%
+Track=0%
+Wheel=0%
+Hover=75%
+
+[Water]
+Foot=0%
+Track=0%
+Wheel=0%
+Hover=100%
+"#;
+
+fn fps_shore_fixture() -> (Simulation, RuleSet, OverlayTypeRegistry) {
+    let (mut sim, rules, registry) =
+        crate::sim::world::entry_test_fixture::fixture_with_rules(FPS_SHORE_RULES);
+    let owner = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        owner, 0, None, true, 0, 10,
+    ));
+    (sim, rules, registry)
+}
+
+fn set_fps_shore_cell(sim: &mut Simulation, rules: &RuleSet, rx: u16, ry: u16, land: LandType) {
+    let semantics = rules
+        .terrain_rules
+        .semantics_for_land_type(land.as_index())
+        .unwrap();
+    let cell = sim
+        .resolved_terrain
+        .as_mut()
+        .unwrap()
+        .cell_mut_for_test(rx, ry)
+        .unwrap();
+    cell.land_type = land.as_index();
+    cell.base_land_type = land.as_index();
+    cell.speed_costs = semantics.speed_costs;
+    cell.base_speed_costs = semantics.speed_costs;
+}
+
+#[test]
+fn fps_tank_stops_with_its_hull_on_land_and_hovercraft_crosses_the_shore() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    for ry in 14..=18 {
+        set_fps_shore_cell(&mut sim, &rules, 16, ry, LandType::Beach);
+        set_fps_shore_cell(&mut sim, &rules, 17, ry, LandType::Water);
+    }
+    let tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 15, 15, 0, &rules, &registry)
+        .expect("spawn tank");
+    let hover = sim
+        .spawn_object_with_overlay_registry("HOVR", "Americans", 15, 17, 0, &rules, &registry)
+        .expect("spawn hovercraft");
+    for id in [tank, hover] {
+        sim.set_fps_controlled_entity(Some(id));
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        for _ in 0..32 {
+            sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        }
+    }
+    let xy = |id| {
+        crate::sim::movement::ground_pose::position_world_xy(
+            &sim.substrate.entities.get(id).unwrap().position,
+        )
+    };
+    let shore_x = 16 * LEPTONS_PER_CELL_I32;
+    assert!(
+        (shore_x - 128..=shore_x - 64).contains(&xy(tank)[0]),
+        "the tank hull must stop before the first impassable beach cell"
+    );
+    assert!(xy(hover)[0] >= 17 * LEPTONS_PER_CELL_I32);
+}
+
+#[test]
+fn fps_tank_cannot_skip_a_water_cell_between_dry_endpoints() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    set_fps_shore_cell(&mut sim, &rules, 16, 15, LandType::Water);
+    let tank = sim
+        .spawn_object_with_overlay_registry("FAST", "Americans", 15, 15, 0, &rules, &registry)
+        .expect("spawn tank");
+    let start = [
+        16 * LEPTONS_PER_CELL_I32 - 88,
+        15 * LEPTONS_PER_CELL_I32 + 128,
+    ];
+    sim.substrate
+        .entities
+        .get_mut(tank)
+        .unwrap()
+        .position
+        .put_world_xy(start);
+    // Sprint's 1.35 multiplier at INI Speed=100 can cover a whole water
+    // cell in one step, while both the start and endpoint sit on land.
+    sim.set_fps_controlled_entity(Some(tank));
+    sim.set_fps_direct_move(Some((1.35, 0.0, 0)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let position = &sim.substrate.entities.get(tank).unwrap().position;
+    assert_eq!(
+        crate::sim::movement::ground_pose::position_world_xy(position),
+        start,
+    );
+}
+
+#[test]
+fn fps_tank_only_crosses_water_on_a_reachable_bridge_deck() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    // Test open water with a high anchor not reachable from ground level,
+    // a collapsed ordinary bridge, and a standing ordinary bridge.
+    for (ry, overlay, can_cross) in [(14, 24, false), (16, 100, false), (18, 74, true)] {
+        set_fps_shore_cell(&mut sim, &rules, 16, ry, LandType::Water);
+        sim.overlay_grid
+            .as_mut()
+            .unwrap()
+            .place_overlay(16, ry, overlay, 0);
+        let tank = sim
+            .spawn_object_with_overlay_registry("MTNK", "Americans", 15, ry, 0, &rules, &registry)
+            .expect("spawn tank");
+        sim.set_fps_controlled_entity(Some(tank));
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        for _ in 0..32 {
+            sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        }
+        let position = &sim.substrate.entities.get(tank).unwrap().position;
+        assert_eq!(position.rx() > 15, can_cross, "bridge overlay {overlay}");
+    }
 }
 
 #[test]

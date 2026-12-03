@@ -42,6 +42,7 @@ mod frame_effects;
 mod fps_occupancy_tests;
 pub mod fps_specials_a;
 pub mod fps_specials_b;
+mod fps_terrain;
 mod idle_sleep;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod idle_sleep_tests;
@@ -5614,30 +5615,44 @@ impl Simulation {
                 let slope_ramp = terrain.cell(old_rx, old_ry).is_some_and(|c| c.slope_type != 0);
                 let cur_h = if on_bridge { src_h + 4 } else { src_h };
                 let dst_deck_h = dst_h + 4;
-                let enter = !on_bridge
-                    && dst_c.has_structural_bridge()
-                    && ((dst_deck_h - cur_h).abs() <= 1
+                let next_bridge = dst_c.has_structural_bridge()
+                    && dst_c.bridge_walkable
+                    && (on_bridge
+                        || (dst_deck_h - cur_h).abs() <= 1
                         || (slope_ramp && (dst_deck_h - cur_h).abs() <= 2));
-                let exit = !dst_c.has_structural_bridge() && src_c.has_structural_bridge();
-                let next_bridge = if enter {
-                    true
-                } else if exit {
-                    false
-                } else if dst_c.has_structural_bridge() && on_bridge {
-                    true
-                } else {
-                    on_bridge
-                };
                 // Prevent falling off the side of a high bridge straight into a 3+ level canyon/water drop,
                 // while always allowing normal bridgehead bank/ramp exits.
                 let dst_slope = terrain.cell(ux, uy).is_some_and(|c| c.slope_type != 0);
-                let cliff_drop = on_bridge && exit && !dst_slope && (src_h + 4 - dst_h) >= 3;
+                let cliff_drop = on_bridge && !next_bridge && !dst_slope
+                    && (src_h + 4 - dst_h) >= 3;
                 let height_ok = !cliff_drop;
                 return (next_bridge, height_ok);
             }
             (on_bridge, true)
         };
 
+        let is_low_bridge = |rx: u16, ry: u16| {
+            self.overlay_grid.as_ref().is_some_and(|grid| {
+                let overlay = grid.cell(rx, ry);
+                overlay.overlay_id.is_some_and(|id| {
+                    crate::rules::overlay_types::is_bridge_overlay_index(id)
+                        && !crate::rules::overlay_types::is_high_bridge_index(id)
+                }) && crate::sim::bridge_state::cell_render_state(overlay, 0).is_some()
+            })
+        };
+        let shore_is_blocked = |rx: i32, ry: i32| {
+            let (Ok(rx), Ok(ry)) = (u16::try_from(rx), u16::try_from(ry)) else {
+                return false;
+            };
+            self.resolved_terrain
+                .as_ref()
+                .and_then(|terrain| terrain.cell(rx, ry))
+                .is_some_and(|cell| {
+                    fps_terrain::shore_blocks_land_motion(cell, speed_type)
+                        && !is_low_bridge(rx, ry)
+                        && !bridge_state_at(rx, ry).0
+                })
+        };
         let cell_walkable = |rx: i32, ry: i32| -> bool {
             let Some(terrain) = self.resolved_terrain.as_ref() else {
                 return (0..128).contains(&rx) && (0..128).contains(&ry);
@@ -5668,12 +5683,7 @@ impl Simulation {
             if !bridge_height_ok {
                 return false;
             }
-            let is_low_bridge = (ux != old_rx || uy != old_ry)
-                && self.overlay_grid.as_ref().is_some_and(|g| {
-                    g.cell(ux, uy).overlay_id.is_some_and(|oid| {
-                        crate::rules::overlay_types::is_bridge_overlay_index(oid as u8)
-                    })
-                });
+            let on_low_bridge = is_low_bridge(ux, uy);
             let pg_walkable = self
                 .path_grid
                 .as_ref()
@@ -5691,7 +5701,6 @@ impl Simulation {
             let cell_has_wall_overlay = cell_wall_flags.is_some_and(|f| f.wall);
             if let Some(cell) = terrain.cell(ux, uy) {
                 let land = cell.land_type;
-                let is_water = land == crate::rules::terrain_rules::LandType::Water as u8;
                 // Only block pure Rock cliffs here; Wall cells defer to the authentic RA2
                 // overlay crusher check below so CrusherAll/OmniCrusher (e.g. Battle Fortress)
                 // can crush concrete walls and Crushers can crush Crushable fences/sandbags.
@@ -5701,20 +5710,26 @@ impl Simulation {
                     && !pg_walkable
                     && cell.slope_type == 0;
                 match speed_type {
-                    SpeedType::Float => {
-                        // Naval vessels traverse Water tiles freely (allow current cell so edge spawns aren't trapped).
-                        if !is_water && (ux != old_rx || uy != old_ry) {
+                    SpeedType::Float | SpeedType::FloatBeach => {
+                        // Keep edge spawns movable within their current cell.
+                        if (ux != old_rx || uy != old_ry)
+                            && !fps_terrain::shore_admits_naval(cell, speed_type)
+                        {
                             return false;
                         }
                     }
                     SpeedType::Hover | SpeedType::Amphibious => {
                         // Amphibious / Hovercraft traverse both Water and normal land, blocked only by cliffs/walls unless on bridge.
-                        if is_blocked_rock_wall && !cand_on_bridge && !is_low_bridge {
+                        if is_blocked_rock_wall && !cand_on_bridge && !on_low_bridge {
                             return false;
                         }
                     }
                     _ => {
-                        if (is_water || is_blocked_rock_wall) && !cand_on_bridge && !is_low_bridge {
+                        if (fps_terrain::shore_blocks_land_motion(cell, speed_type)
+                            || is_blocked_rock_wall)
+                            && !cand_on_bridge
+                            && !on_low_bridge
+                        {
                             return false;
                         }
                     }
@@ -5823,7 +5838,9 @@ impl Simulation {
                     continue;
                 }
                 let min_sep: i64 = match (cat, ocat) {
-                    (EntityCategory::Unit, EntityCategory::Unit) => 176,
+                    (EntityCategory::Unit, EntityCategory::Unit) => {
+                        2 * i64::from(fps_terrain::VEHICLE_BODY_RADIUS_LEPTONS)
+                    }
                     (EntityCategory::Unit, EntityCategory::Infantry)
                     | (EntityCategory::Infantry, EntityCategory::Unit) => 122,
                     _ => 72,
@@ -5845,32 +5862,29 @@ impl Simulation {
             false
         };
 
+        let move_allowed = |xy: [i32; 2]| {
+            let rx = crate::util::lepton::lepton_to_cell(xy[0]);
+            let ry = crate::util::lepton::lepton_to_cell(xy[1]);
+            cell_walkable(rx, ry)
+                && (effectively_airborne
+                    || cat != EntityCategory::Unit
+                    || matches!(
+                        speed_type,
+                        SpeedType::Float | SpeedType::FloatBeach | SpeedType::Hover | SpeedType::Amphibious
+                    )
+                    || fps_terrain::hull_clears_shore(cur_xy, xy, shore_is_blocked))
+                && !body_blocked_at(xy[0], xy[1])
+        };
         let (mut best_x, mut best_y) = (cur_xy[0], cur_xy[1]);
         if moving {
             let cand_xy = [cur_xy[0].saturating_add(dx_lep), cur_xy[1].saturating_add(dy_lep)];
-            let cand_rx = crate::util::lepton::lepton_to_cell(cand_xy[0]);
-            let cand_ry = crate::util::lepton::lepton_to_cell(cand_xy[1]);
-            if cell_walkable(cand_rx, cand_ry) && !body_blocked_at(cand_xy[0], cand_xy[1]) {
+            if move_allowed(cand_xy) {
                 best_x = cand_xy[0];
                 best_y = cand_xy[1];
-            } else {
-                let slide_x = cur_xy[0].saturating_add(dx_lep);
-                let slide_rx = crate::util::lepton::lepton_to_cell(slide_x);
-                if dx_lep != 0
-                    && cell_walkable(slide_rx, i32::from(old_ry))
-                    && !body_blocked_at(slide_x, cur_xy[1])
-                {
-                    best_x = slide_x;
-                } else {
-                    let slide_y = cur_xy[1].saturating_add(dy_lep);
-                    let slide_ry = crate::util::lepton::lepton_to_cell(slide_y);
-                    if dy_lep != 0
-                        && cell_walkable(i32::from(old_rx), slide_ry)
-                        && !body_blocked_at(cur_xy[0], slide_y)
-                    {
-                        best_y = slide_y;
-                    }
-                }
+            } else if dx_lep != 0 && move_allowed([cand_xy[0], cur_xy[1]]) {
+                best_x = cand_xy[0];
+            } else if dy_lep != 0 && move_allowed([cur_xy[0], cand_xy[1]]) {
+                best_y = cand_xy[1];
             }
         }
 
@@ -5888,12 +5902,7 @@ impl Simulation {
         };
         let terrain_ref = self.resolved_terrain.as_ref();
         let path_ref = self.path_grid.as_deref();
-        let on_low_bridge_dst = !is_airborne
-            && self.overlay_grid.as_ref().is_some_and(|g| {
-                g.cell(new_rx, new_ry).overlay_id.is_some_and(|oid| {
-                    crate::rules::overlay_types::is_bridge_overlay_index(oid as u8)
-                })
-            });
+        let on_low_bridge_dst = !is_airborne && is_low_bridge(new_rx, new_ry);
         let air_ground_z_lep = if is_airborne || on_low_bridge_dst {
             crate::sim::movement::ground_pose::ground_surface_z_at(
                 [best_x, best_y],
