@@ -171,6 +171,51 @@ pub fn fps_unit_has_chrono_jump(sim: &Simulation, id: u64, rules: &RuleSet) -> b
     fps_special_profile(sim, id, rules).is_some_and(|profile| profile.chrono_teleport)
 }
 
+/// Recovery time for one direct WASD chrono-walking step, scaled by the
+/// distance crossed. Short hops stay near a quarter second; a long blink
+/// approaches the 1.8 s ceiling. `distance_cells` is cell-space distance and
+/// non-finite or tiny values fall back to the half-cell floor.
+pub fn fps_chrono_walk_cooldown_secs(distance_cells: f32) -> f64 {
+    (0.22 + f64::from(distance_cells.max(0.5)) * 0.14).clamp(0.25, 1.8)
+}
+
+/// Whether a MindControl warhead may belong to `controller` for `target`.
+///
+/// Enforces the warhead's `Verses` against the target's armour
+/// (`WarheadTypeClass+0xA0`, the `GetFireError` check the FPS path otherwise
+/// skips), and refuses FPS building capture for plain `YURI` even on
+/// simplified fixtures. Custom psychic units/warheads and `YURIPR` use pure
+/// `Verses` admission for structures.
+pub fn fps_mind_control_admits(
+    sim: &Simulation,
+    controller: u64,
+    target: u64,
+    warhead: &WarheadType,
+    rules: &RuleSet,
+) -> bool {
+    let (Some(controller_entity), Some(target_entity)) = (
+        sim.substrate.entities.get(controller),
+        sim.substrate.entities.get(target),
+    ) else {
+        return false;
+    };
+    let Some(target_object) = sim.object_type(target_entity.type_ref(), rules) else {
+        return false;
+    };
+    if !warhead
+        .interaction(target_object.armor_id())
+        .can_fire()
+    {
+        return false;
+    }
+    if target_entity.category() != EntityCategory::Structure {
+        return true;
+    }
+    !sim.interner
+        .resolve(controller_entity.type_ref())
+        .eq_ignore_ascii_case("YURI")
+}
+
 /// Classify a live unit. `None` for a retired id or an unreadable type.
 pub fn fps_special_profile(
     sim: &Simulation,
@@ -181,7 +226,11 @@ pub fn fps_special_profile(
     let object = sim.object_type(entity.type_ref(), rules)?;
     let click = click_special(fps_click_weapon(entity, object, rules), rules);
     let chrono_teleport = fps_unit_can_chrono_teleport(object);
-    let deploy = if chrono_teleport {
+    // Only a `Teleporter=` harvester (`CMIN`) uses `G` for a return warp.
+    // Chrono Legionnaires, Chrono Ivans and the Chrono Commando keep
+    // `chrono_teleport` for the direct WASD teleport-walking path, but `G`
+    // must not point-teleport them to the crosshair.
+    let deploy = if object.teleporter && object.harvester {
         FpsDeployAction::ChronoTeleport
     } else if entity.category() == EntityCategory::Infantry && object.deployer {
         FpsDeployAction::InfantryDeploy
@@ -267,6 +316,128 @@ pub fn fps_click_action(
     profile.click
 }
 
+/// One passenger's co-fired shot out of an `OpenTopped=` transport (`BFRT`):
+/// presentation and the FPS fire path consume this instead of reaching into
+/// the cargo hold themselves.
+#[derive(Debug, Clone)]
+pub struct FpsOpenToppedShot {
+    /// The firing passenger's stable id.
+    pub passenger_id: u64,
+    pub weapon_name: String,
+    pub warhead_name: String,
+    pub projectile_name: String,
+    pub damage: i32,
+    /// Warhead `CellSpread=` in cells.
+    pub cell_spread: f32,
+    /// Weapon `Range=` in cells.
+    pub range_cells: f32,
+    pub rof_ticks: u16,
+    pub color: [f32; 3],
+    pub is_beam: bool,
+    pub is_electric: bool,
+}
+
+/// The shots a `BFRT`-style `OpenTopped=yes` transport's passengers can add
+/// to the driver's shot. Ground fire uses each passenger's primary weapon; AA
+/// fire (`aim_airborne`) uses its secondary. Unarmed passengers (a pure
+/// Engineer) and zero-damage weapons are skipped.
+pub fn fps_open_topped_passenger_shots(
+    sim: &Simulation,
+    transport_id: u64,
+    aim_airborne: bool,
+    rules: &RuleSet,
+) -> Vec<FpsOpenToppedShot> {
+    let Some(transport) = sim.substrate.entities.get(transport_id) else {
+        return Vec::new();
+    };
+    let Some(transport_object) = sim.object_type(transport.type_ref(), rules) else {
+        return Vec::new();
+    };
+    if !transport_object.open_topped {
+        return Vec::new();
+    }
+    let Some(cargo) = transport.passenger_role().cargo() else {
+        return Vec::new();
+    };
+    let mut shots = Vec::new();
+    for &passenger_id in cargo.passengers() {
+        let Some(passenger) = sim.substrate.entities.get(passenger_id) else {
+            continue;
+        };
+        // Boarded transport passengers legitimately reside in Limbo while inside
+        // the cargo hold (`board_passenger` calls `techno_limbo_with_context`),
+        // so only alive & positive-HP status gates passenger co-firing.
+        if !passenger.is_object_alive() || passenger.health.current() <= 0 {
+            continue;
+        }
+        let Some(object) = sim.object_type(passenger.type_ref(), rules) else {
+            continue;
+        };
+        let rank = passenger.veterancy.rank();
+        let weapon_name = if aim_airborne {
+            crate::sim::combat::combat_weapon::secondary_for_tier(object, rank)
+        } else {
+            crate::sim::combat::combat_weapon::primary_for_tier(object, rank)
+        };
+        let Some(weapon) = weapon_name.and_then(|name| rules.weapon(name)) else {
+            continue;
+        };
+        if weapon.damage <= 0 {
+            continue;
+        }
+        let warhead = weapon
+            .warhead
+            .as_deref()
+            .and_then(|name| rules.warhead(name));
+        let (color, is_beam, is_electric) = open_topped_shot_style(weapon, warhead);
+        shots.push(FpsOpenToppedShot {
+            passenger_id,
+            weapon_name: weapon.id.clone(),
+            warhead_name: weapon.warhead.clone().unwrap_or_default(),
+            projectile_name: weapon.projectile.clone().unwrap_or_default(),
+            damage: weapon.damage,
+            cell_spread: warhead.map_or(0.0, |warhead| warhead.cell_spread_f64 as f32),
+            range_cells: weapon.range_leptons as f32 / 256.0,
+            rof_ticks: u16::try_from(weapon.rof.max(0)).unwrap_or(u16::MAX),
+            color,
+            is_beam,
+            is_electric,
+        });
+    }
+    shots
+}
+
+/// FPS tracer style for an open-topped passenger weapon, mirroring the
+/// gunner/beam colours the 3D view already uses.
+fn open_topped_shot_style(
+    weapon: &crate::rules::weapon_type::WeaponType,
+    warhead: Option<&WarheadType>,
+) -> ([f32; 3], bool, bool) {
+    let is_temporal = warhead.is_some_and(|warhead| warhead.temporal);
+    let is_electric = weapon.is_electric_bolt;
+    let is_beam = is_electric
+        || is_temporal
+        || weapon.is_laser
+        || weapon.is_big_laser
+        || weapon.disk_laser
+        || weapon.is_rad_beam
+        || weapon.is_mag_beam
+        || weapon.is_sonic
+        || weapon.is_railgun;
+    let color = if is_electric {
+        [0.45, 0.80, 1.0]
+    } else if is_temporal {
+        [0.25, 0.85, 1.0]
+    } else if weapon.is_rad_beam || weapon.rad_level > 0 {
+        [0.32, 1.0, 0.35]
+    } else if is_beam {
+        [0.35, 0.92, 1.0]
+    } else {
+        [1.0, 0.78, 0.28]
+    };
+    (color, is_beam, is_electric)
+}
+
 /// Build the `BulletClass::DetonateAtCoord` detonation an FPS bullet hit
 /// represents. FPS bullets are not in the projectile store, so
 /// `ProjectileStore::current_detonation` returns this request unchanged.
@@ -293,6 +464,19 @@ fn fps_detonation(
     }
 }
 
+/// `HouseClass::IsAlliedWith @ 0x004F9A50` over two live entities' houses;
+/// a missing entity is not an ally.
+fn fps_entities_allied(sim: &Simulation, first: u64, second: u64) -> bool {
+    let (Some(first), Some(second)) = (
+        sim.substrate.entities.get(first),
+        sim.substrate.entities.get(second),
+    ) else {
+        return false;
+    };
+    let (a, b) = (first.owner(), second.owner());
+    a == b || sim.house_alliances.is_allied(&sim.interner, a, b)
+}
+
 impl Simulation {
     /// Apply the `DetonateAtCoord` special arm a warhead selects to one FPS
     /// bullet hit. Returns true when the arm claimed the impact, so the caller
@@ -300,7 +484,10 @@ impl Simulation {
     /// before `Apply_area_damage` at `0x00469AA4`).
     ///
     /// `weapon` installs the planting weapon for the Ares IvanBomb arm; stock
-    /// ignores it.
+    /// ignores it. `force_fire` is the `Ctrl` override: ally-safe arms
+    /// (`MindControl`, `Temporal`, `Parasite`) refuse an allied target unless
+    /// the player explicitly forced the shot. `IvanBomb` is always allowed to
+    /// attach, allied or not, as Crazy Ivan can bomb friendly targets.
     pub fn fps_apply_special_hit(
         &mut self,
         shooter: u64,
@@ -309,6 +496,7 @@ impl Simulation {
         damage: i32,
         weapon_name: Option<&str>,
         impact_world: [f32; 3],
+        force_fire: bool,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
         effects: FrameEffects<'_>,
@@ -316,6 +504,7 @@ impl Simulation {
         let Some(warhead) = rules.warhead(warhead_name) else {
             return false;
         };
+        let ally = target.is_some_and(|id| fps_entities_allied(self, shooter, id));
         let target_is_unit = target
             .and_then(|id| self.substrate.entities.get(id))
             .is_some_and(|entity| entity.category() == EntityCategory::Unit);
@@ -349,8 +538,16 @@ impl Simulation {
         };
         match action {
             SpecialDetonationAction::MindControl => {
-                if target.is_none() {
+                let Some(target_id) = target else {
                     return true;
+                };
+                // Never mind-control an ally by accident. Force fire (Ctrl)
+                // still goes through CaptureUnit's own owner gate.
+                if ally && !force_fire {
+                    return false;
+                }
+                if !fps_mind_control_admits(self, shooter, target_id, warhead, rules) {
+                    return false;
                 }
                 self.mind_control_detonation(detonation(), rules, registry, effects);
                 true
@@ -364,10 +561,31 @@ impl Simulation {
                 true
             }
             SpecialDetonationAction::Parasite => {
-                self.parasite_attach(shooter, target, rules, effects);
+                let Some(target_id) = target else {
+                    return false;
+                };
+                if ally && !force_fire {
+                    return false;
+                }
+                // Only a non-infantry host admits the drone. Anything else
+                // (an infantryman, an already-infected or non-parasiteable
+                // unit) falls through to the caller's ordinary lethal melee
+                // slice instead of claiming the hit for zero damage.
+                let infantry = self
+                    .substrate
+                    .entities
+                    .get(target_id)
+                    .is_some_and(|entity| entity.category() == EntityCategory::Infantry);
+                if infantry || !self.parasite_can_infect(shooter, Some(target_id), rules) {
+                    return false;
+                }
+                self.parasite_attach(shooter, Some(target_id), rules, effects);
                 true
             }
             SpecialDetonationAction::Temporal => {
+                if ally && !force_fire {
+                    return false;
+                }
                 let target = target.map_or(
                     crate::sim::temporal::TemporalShotTarget::None,
                     crate::sim::temporal::TemporalShotTarget::Object,
@@ -789,10 +1007,16 @@ RadSiteWarhead=RadSite
 6=CIVAN
 7=CCOMAND
 8=TERROR
+9=YURIPR
+10=GGI
+11=ENGINEER
+12=SNIPE
+13=CUSTOMPSY
 [VehicleTypes]
 0=MIND
 1=HTNK
 2=DTRUCK
+3=BFRT
 [BuildingTypes]
 0=LAB
 [Warheads]
@@ -806,8 +1030,15 @@ RadSiteWarhead=RadSite
 7=SA
 8=RadSite
 9=PsiPulse
+10=SuperMindControlWH
+11=SuperPsiPulse
+12=RedEyeWH
+13=ZeroWH
+14=CustomPsyWH
+15=SplashWH
 [Projectiles]
 0=Invisible
+1=AAHeatSeeker
 [YURI]
 Strength=100
 Speed=4
@@ -818,6 +1049,26 @@ DeployFire=yes
 UndeployDelay=150
 Primary=MindControl
 Secondary=PsiWave
+[YURIPR]
+Strength=150
+Speed=4
+Sight=6
+Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
+Deployer=yes
+DeployFire=yes
+UndeployDelay=150
+Primary=SuperMindControl
+Secondary=SuperPsiWave
+[GGI]
+Strength=100
+Speed=4
+Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
+Primary=MP5
+Secondary=RedEye2
+[ENGINEER]
+Strength=75
+Speed=4
+Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
 [IVAN]
 Strength=100
 Speed=4
@@ -862,6 +1113,17 @@ Speed=4
 Locomotor={4A582747-9839-11d1-B709-00A024DDAFD1}
 C4=yes
 Primary=MP5
+Secondary=FakeC4
+[SNIPE]
+Strength=125
+Speed=4
+Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
+Primary=AWP
+[CUSTOMPSY]
+Strength=150
+Speed=4
+Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
+Primary=CustomMind
 [TERROR]
 Strength=75
 Speed=6
@@ -884,6 +1146,13 @@ Speed=4
 Explodes=yes
 Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}
 Primary=TerrorBomb
+[BFRT]
+Strength=300
+Speed=4
+OpenTopped=yes
+Passengers=2
+SizeLimit=2
+Locomotor={4A582741-9839-11D1-B709-00A024DDAFD1}
 [LAB]
 Strength=1000
 Armor=heavy
@@ -903,6 +1172,26 @@ Range=1
 AreaFire=yes
 Projectile=Invisible
 Warhead=PsiPulse
+[SuperMindControl]
+Damage=1
+ROF=200
+Range=7
+Speed=100
+Projectile=Invisible
+Warhead=SuperMindControlWH
+[SuperPsiWave]
+Damage=250
+ROF=50
+Range=1
+AreaFire=yes
+Projectile=Invisible
+Warhead=SuperPsiPulse
+[RedEye2]
+Damage=40
+ROF=20
+Range=8
+Projectile=AAHeatSeeker
+Warhead=RedEyeWH
 [MultipleMindControlTank]
 Damage=3
 ROF=10
@@ -958,8 +1247,30 @@ ROF=20
 Range=6
 Projectile=Invisible
 Warhead=SA
+[FakeC4]
+Damage=200
+ROF=60
+Range=1.5
+Projectile=Invisible
+Warhead=Super
+[AWP]
+Damage=125
+ROF=90
+Range=14
+Projectile=Invisible
+Warhead=SA
+[CustomMind]
+Damage=1
+ROF=200
+Range=7
+Speed=100
+Projectile=Invisible
+Warhead=CustomPsyWH
 [Invisible]
 Inviso=yes
+[AAHeatSeeker]
+AA=yes
+AG=no
 [Controller]
 MindControl=yes
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
@@ -978,6 +1289,20 @@ PercentAtMax=.85
 PsychicDamage=yes
 AffectsAllies=no
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[SuperMindControlWH]
+MindControl=yes
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[SuperPsiPulse]
+CellSpread=3
+PercentAtMax=.85
+PsychicDamage=yes
+AffectsAllies=no
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[RedEyeWH]
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[ZeroWH]
+MindControl=yes
+Verses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%
 [ParasiteWH]
 Parasite=yes
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
@@ -990,13 +1315,21 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 [RadSite]
 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[CustomPsyWH]
+MindControl=yes
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[SplashWH]
+CellSpread=3
+PercentAtMax=.5
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
 ";
 
     fn rules() -> RuleSet {
         let ini = crate::sim::arena_fixture::clear_ground_ini(INI);
         let mut art_text = String::new();
         for name in [
-            "YURI", "IVAN", "CIVAN", "DESO", "DRON", "CLEG", "SEAL", "CCOMAND", "TERROR",
+            "YURI", "YURIPR", "IVAN", "CIVAN", "DESO", "DRON", "CLEG", "SEAL", "CCOMAND",
+            "TERROR", "GGI", "ENGINEER", "SNIPE", "CUSTOMPSY",
         ] {
             art_text.push_str(&format!("[{name}]\nSequence=Seq\n"));
         }
@@ -1037,6 +1370,18 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         warhead: &str,
         weapon: Option<&str>,
     ) -> bool {
+        hit_force(sim, rules, shooter, target, warhead, weapon, false)
+    }
+
+    fn hit_force(
+        sim: &mut Simulation,
+        rules: &RuleSet,
+        shooter: u64,
+        target: u64,
+        warhead: &str,
+        weapon: Option<&str>,
+        force_fire: bool,
+    ) -> bool {
         sim.fps_apply_special_hit(
             shooter,
             Some(target),
@@ -1044,6 +1389,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             1,
             weapon,
             [target as f32, 0.0, 0.0],
+            force_fire,
             rules,
             None,
             FrameEffects::default(),
@@ -1075,16 +1421,18 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         assert_eq!(p(ivan).click, FpsClickAction::IvanBomb);
         assert!(!p(ivan).chrono_teleport);
         assert_eq!(p(civan).click, FpsClickAction::IvanBomb);
-        assert_eq!(p(civan).deploy, FpsDeployAction::ChronoTeleport);
+        assert_eq!(p(civan).deploy, FpsDeployAction::None);
         assert!(p(civan).chrono_teleport);
         assert_eq!(p(deso).click, FpsClickAction::Fire);
         assert_eq!(p(deso).deploy, FpsDeployAction::InfantryDeploy);
         assert_eq!(p(dron).click, FpsClickAction::Parasite);
         assert_eq!(p(cleg).click, FpsClickAction::Temporal);
-        assert_eq!(p(cleg).deploy, FpsDeployAction::ChronoTeleport);
+        assert_eq!(p(cleg).deploy, FpsDeployAction::None);
+        assert!(p(cleg).chrono_teleport);
         assert_eq!(p(seal).click, FpsClickAction::Fire);
         assert!(p(seal).c4);
-        assert_eq!(p(ccomand).deploy, FpsDeployAction::ChronoTeleport);
+        assert_eq!(p(ccomand).deploy, FpsDeployAction::None);
+        assert!(p(ccomand).chrono_teleport);
         assert!(p(ccomand).c4);
         assert_eq!(p(terror).click, FpsClickAction::Suicide);
         assert_eq!(p(terror).deploy, FpsDeployAction::None);
@@ -1314,6 +1662,531 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         assert!(
             after.is_none_or(|e| !e.lifecycle.object_alive() || e.health.current() < before),
             "deployed YURI's PsiWave must strike nearby enemies"
+        );
+    }
+
+    /// Ordinary Yuri's `[Controller]` warhead may not claim a building even
+    /// when its Verses row says 100%. Yuri Prime's SuperMindControl may.
+    #[test]
+    fn ordinary_yuri_cannot_mind_control_a_structure_but_yuri_prime_can() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let yuri = spawn(&mut sim, &rules, "YURI", "Americans", 10, 10);
+        let prime = spawn(&mut sim, &rules, "YURIPR", "Americans", 10, 12);
+        let lab = spawn(&mut sim, &rules, "LAB", "Russians", 12, 10);
+        let now = sim.session.binary_frame();
+        let _ = sim.substrate.mission_assign_exact(
+            lab,
+            MissionId::from_known(MissionType::Guard),
+            now,
+        );
+        let controller = rules.warhead("Controller").expect("Controller");
+        assert!(!fps_mind_control_admits(&sim, yuri, lab, controller, &rules));
+        let super_warhead = rules
+            .warhead("SuperMindControlWH")
+            .expect("SuperMindControlWH");
+        assert!(fps_mind_control_admits(
+            &sim,
+            prime,
+            lab,
+            super_warhead,
+            &rules
+        ));
+        assert!(!hit(
+            &mut sim,
+            &rules,
+            yuri,
+            lab,
+            "Controller",
+            Some("MindControl")
+        ));
+        assert_eq!(
+            sim.interner.resolve(sim.substrate.entities.get(lab).unwrap().owner()),
+            "Russians",
+            "ordinary Yuri leaves the building alone"
+        );
+        assert!(hit(
+            &mut sim,
+            &rules,
+            prime,
+            lab,
+            "SuperMindControlWH",
+            Some("SuperMindControl")
+        ));
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(lab)
+                .unwrap()
+                .mind_control
+                .controller(),
+            Some(prime),
+            "Yuri Prime captures the building"
+        );
+    }
+
+    /// The Verses gate belongs to the FPS hit even when the controller type
+    /// is building-capable.
+    #[test]
+    fn mind_control_requires_positive_verses_against_the_target_armor() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let prime = spawn(&mut sim, &rules, "YURIPR", "Americans", 10, 10);
+        let tank = spawn(&mut sim, &rules, "HTNK", "Russians", 11, 10);
+        let zero = rules.warhead("ZeroWH").expect("ZeroWH");
+        assert!(!fps_mind_control_admits(&sim, prime, tank, zero, &rules));
+        assert!(!hit(
+            &mut sim,
+            &rules,
+            prime,
+            tank,
+            "ZeroWH",
+            Some("SuperMindControl")
+        ));
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(tank)
+                .unwrap()
+                .mind_control
+                .controller(),
+            None
+        );
+    }
+
+    /// Ally-safe arms need Ctrl force-fire; the Ivan bomb explicitly does not.
+    #[test]
+    fn ally_special_arms_require_force_fire_but_ivan_can_bomb_an_ally() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let cleg = spawn(&mut sim, &rules, "CLEG", "Americans", 10, 10);
+        let friend = spawn(&mut sim, &rules, "HTNK", "Americans", 11, 10);
+        assert!(!hit_force(
+            &mut sim,
+            &rules,
+            cleg,
+            friend,
+            "TemporalWH",
+            Some("NeutronRifle"),
+            false
+        ));
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(cleg)
+                .unwrap()
+                .temporal
+                .warp_target(),
+            None,
+            "no accidental temporal attack on an ally"
+        );
+        assert!(hit_force(
+            &mut sim,
+            &rules,
+            cleg,
+            friend,
+            "TemporalWH",
+            Some("NeutronRifle"),
+            true
+        ));
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(cleg)
+                .unwrap()
+                .temporal
+                .warp_target(),
+            Some(friend),
+            "Ctrl force-fire reaches the ally"
+        );
+
+        let yuri = spawn(&mut sim, &rules, "YURI", "Americans", 12, 12);
+        let ally_tank = spawn(&mut sim, &rules, "HTNK", "Americans", 13, 12);
+        assert!(!hit(
+            &mut sim,
+            &rules,
+            yuri,
+            ally_tank,
+            "Controller",
+            Some("MindControl")
+        ));
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(ally_tank)
+                .unwrap()
+                .mind_control
+                .controller(),
+            None
+        );
+
+        let ivan = spawn(&mut sim, &rules, "IVAN", "Americans", 14, 14);
+        let ivan_ally = spawn(&mut sim, &rules, "HTNK", "Americans", 15, 14);
+        assert!(hit(
+            &mut sim,
+            &rules,
+            ivan,
+            ivan_ally,
+            "IvanWH",
+            Some("IvanBombGun")
+        ));
+        assert!(
+            sim.substrate
+                .entities
+                .get(ivan_ally)
+                .unwrap()
+                .bomb
+                .is_some(),
+            "Crazy Ivan may bomb a friendly unit"
+        );
+    }
+
+    /// A parasite hit on infantry falls through to the caller's melee slice
+    /// instead of claiming the impact with zero damage.
+    #[test]
+    fn parasite_against_infantry_falls_through_to_the_melee_slice() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let drone = spawn(&mut sim, &rules, "DRON", "Americans", 10, 10);
+        let seal = spawn(&mut sim, &rules, "SEAL", "Russians", 11, 10);
+        assert!(
+            !hit(
+                &mut sim,
+                &rules,
+                drone,
+                seal,
+                "ParasiteWH",
+                Some("DroneJump")
+            ),
+            "an infantry target is not a parasite host"
+        );
+        assert_eq!(
+            sim.substrate.entities.get(seal).unwrap().parasite.eater(),
+            None
+        );
+    }
+
+    #[test]
+    fn chrono_walk_cooldown_scales_between_its_bounds() {
+        assert!((fps_chrono_walk_cooldown_secs(0.5) - 0.29).abs() < 1e-9);
+        assert!((fps_chrono_walk_cooldown_secs(-3.0) - 0.29).abs() < 1e-9);
+        assert!((fps_chrono_walk_cooldown_secs(1.0) - 0.36).abs() < 1e-9);
+        assert!((fps_chrono_walk_cooldown_secs(100.0) - 1.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_topped_passengers_emit_ground_and_aa_shots() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+        let ggi = spawn(&mut sim, &rules, "GGI", "Americans", 11, 10);
+        let engineer = spawn(&mut sim, &rules, "ENGINEER", "Americans", 12, 10);
+        sim.substrate
+            .entities
+            .get_mut(bfrt)
+            .unwrap()
+            .passenger_role_mut_for_test()
+            .cargo_mut()
+            .unwrap()
+            .set_passengers_for_test(vec![ggi, engineer]);
+
+        let ground = fps_open_topped_passenger_shots(&sim, bfrt, false, &rules);
+        assert_eq!(ground.len(), 1, "the unarmed Engineer adds no shot");
+        assert_eq!(ground[0].passenger_id, ggi);
+        assert_eq!(ground[0].weapon_name, "MP5");
+        assert_eq!(ground[0].damage, 20);
+        assert_eq!(ground[0].projectile_name, "Invisible");
+        assert!(!ground[0].is_beam);
+        assert!(!ground[0].is_electric);
+
+        let air = fps_open_topped_passenger_shots(&sim, bfrt, true, &rules);
+        assert_eq!(air.len(), 1);
+        assert_eq!(air[0].weapon_name, "RedEye2");
+        assert_eq!(air[0].damage, 40);
+        assert_eq!(air[0].projectile_name, "AAHeatSeeker");
+        assert_eq!(air[0].range_cells, 8.0);
+
+        let closed = spawn(&mut sim, &rules, "HTNK", "Americans", 14, 10);
+        assert!(
+            fps_open_topped_passenger_shots(&sim, closed, false, &rules).is_empty(),
+            "a closed transport does not relay passenger fire"
+        );
+    }
+
+    /// Yuri Prime's `DeployFire=` `SuperPsiWave` is `AffectsAllies=no`: it
+    /// must damage the enemy in its splash but never the friend beside it.
+    #[test]
+    fn yuri_primes_super_psi_wave_never_hurts_allies() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let prime = spawn(&mut sim, &rules, "YURIPR", "Americans", 10, 10);
+        let ally = spawn(&mut sim, &rules, "SEAL", "Americans", 11, 10);
+        let foe = spawn(&mut sim, &rules, "SEAL", "Russians", 10, 11);
+        let ally_before = sim.substrate.entities.get(ally).unwrap().health.current();
+        let foe_before = sim.substrate.entities.get(foe).unwrap().health.current();
+        assert!(sim.fps_fire_deploy_area_weapon(
+            prime,
+            &rules,
+            Some(rules.overlay_registry()),
+            FrameEffects::default()
+        ));
+        for _ in 0..10 {
+            sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(ally)
+                .unwrap()
+                .health
+                .current(),
+            ally_before,
+            "AffectsAllies=no leaves the friendly infantry untouched"
+        );
+        let foe_after = sim.substrate.entities.get(foe).unwrap();
+        assert!(
+            foe_after.health.current() < foe_before || !foe_after.is_object_alive(),
+            "the shockwave still strikes the enemy"
+        );
+    }
+
+    /// P1-1: Default no-friendly-fire splash and Ctrl force-fire splash share
+    /// the exact `apply_area_damage` falloff/death pipeline, so enemy-only HP
+    /// and deaths match while allies are skipped only when Ctrl is unheld.
+    #[test]
+    fn splash_path_without_ctrl_matches_ctrl_when_only_enemies_present() {
+        let rules = rules();
+        let splash = rules.warhead("SplashWH").expect("SplashWH");
+
+        let setup_enemy_only = |sim: &mut Simulation| {
+            let shooter = spawn(sim, &rules, "HTNK", "Americans", 5, 5);
+            let foe_center = spawn(sim, &rules, "SEAL", "Russians", 10, 10);
+            let foe_edge = spawn(sim, &rules, "HTNK", "Russians", 11, 10);
+            (shooter, foe_center, foe_edge)
+        };
+
+        let mut sim_ctrl = scene(&rules);
+        let (sc, fc_ctrl, fe_ctrl) = setup_enemy_only(&mut sim_ctrl);
+        let wh_id_ctrl = sim_ctrl.interner.intern("SplashWH");
+        let americans_ctrl = sim_ctrl.interner.intern("Americans");
+        let impact = crate::sim::projectile::ProjectileCoord::new(10 * 256 + 128, 10 * 256 + 128, 0);
+        let _ = crate::sim::combat::world_receiver::apply_area_damage_excluding_allies_of(
+            &mut sim_ctrl,
+            &rules,
+            Some(rules.overlay_registry()),
+            impact,
+            150,
+            splash,
+            true,
+            (sc, Some(americans_ctrl), wh_id_ctrl),
+            None,
+            FrameEffects::default(),
+        );
+
+        let mut sim_safe = scene(&rules);
+        let (ss, fc_safe, fe_safe) = setup_enemy_only(&mut sim_safe);
+        let wh_id_safe = sim_safe.interner.intern("SplashWH");
+        let americans_safe = sim_safe.interner.intern("Americans");
+        let _ = crate::sim::combat::world_receiver::apply_area_damage_excluding_allies_of(
+            &mut sim_safe,
+            &rules,
+            Some(rules.overlay_registry()),
+            impact,
+            150,
+            splash,
+            true,
+            (ss, Some(americans_safe), wh_id_safe),
+            Some(americans_safe),
+            FrameEffects::default(),
+        );
+
+        assert_eq!(
+            sim_ctrl.substrate.entities.get(fc_ctrl).map(|e| (e.is_object_alive(), e.health.current())),
+            sim_safe.substrate.entities.get(fc_safe).map(|e| (e.is_object_alive(), e.health.current())),
+        );
+        assert_eq!(
+            sim_ctrl.substrate.entities.get(fe_ctrl).map(|e| e.health.current()),
+            sim_safe.substrate.entities.get(fe_safe).map(|e| e.health.current()),
+        );
+
+        let mut sim_with_ally = scene(&rules);
+        let (sa, _fc_a, fe_a) = setup_enemy_only(&mut sim_with_ally);
+        let ally = spawn(&mut sim_with_ally, &rules, "SEAL", "Americans", 10, 11);
+        let ally_before = sim_with_ally.substrate.entities.get(ally).unwrap().health.current();
+        let wh_id_a = sim_with_ally.interner.intern("SplashWH");
+        let americans_a = sim_with_ally.interner.intern("Americans");
+        let _ = crate::sim::combat::world_receiver::apply_area_damage_excluding_allies_of(
+            &mut sim_with_ally,
+            &rules,
+            Some(rules.overlay_registry()),
+            impact,
+            150,
+            splash,
+            true,
+            (sa, Some(americans_a), wh_id_a),
+            Some(americans_a),
+            FrameEffects::default(),
+        );
+        assert_eq!(
+            sim_with_ally.substrate.entities.get(ally).unwrap().health.current(),
+            ally_before,
+            "allies in splash are spared when exclude_allies_of is active"
+        );
+        assert_eq!(
+            sim_with_ally.substrate.entities.get(fe_a).map(|e| e.health.current()),
+            sim_ctrl.substrate.entities.get(fe_ctrl).map(|e| e.health.current()),
+            "enemy splash attenuation stays identical even when an ally stands nearby"
+        );
+    }
+
+    /// P1-2: Mixed Sniper + GGI passengers inside an unarmed `OpenTopped=`
+    /// Battle Fortress fire at their own independent ROFs while the trigger
+    /// is held, instead of sharing one hull cadence.
+    #[test]
+    fn bfrt_mixed_passengers_fire_at_independent_rofs() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+        let ggi = spawn(&mut sim, &rules, "GGI", "Americans", 11, 10);
+        let snipe = spawn(&mut sim, &rules, "SNIPE", "Americans", 12, 10);
+        assert!(crate::sim::passenger::board_passenger(
+            &mut sim,
+            bfrt,
+            ggi,
+            crate::sim::passenger::BoardingArm::Unit,
+            &rules,
+            Some(rules.overlay_registry()),
+            FrameEffects::default(),
+        ));
+        assert!(crate::sim::passenger::board_passenger(
+            &mut sim,
+            bfrt,
+            snipe,
+            crate::sim::passenger::BoardingArm::Unit,
+            &rules,
+            Some(rules.overlay_registry()),
+            FrameEffects::default(),
+        ));
+        assert!(
+            sim.substrate.entities.get(ggi).unwrap().in_limbo()
+                && sim.substrate.entities.get(snipe).unwrap().in_limbo(),
+            "boarded passengers reside in limbo inside BFRT"
+        );
+        sim.set_fps_controlled_entity(Some(bfrt));
+        sim.set_fps_firing_held(true);
+
+        assert!(
+            sim.spawn_fps_bullet_with_target(
+                bfrt,
+                None,
+                [10.5, 0.5, 10.5],
+                [1.0, 0.0, 0.0],
+                &rules,
+                [1.0, 0.8, 0.2],
+                false,
+            )
+            .is_some()
+        );
+        let initial_bullets = std::mem::take(&mut sim.fps_bullets);
+        assert_eq!(initial_bullets.len(), 2, "both passengers fire on frame 0 without a fake hull bullet");
+
+        let mut ggi_shots = 1_usize;
+        let mut snipe_shots = 1_usize;
+        for _ in 0..25 {
+            sim.advance_tick(&[], Some(&rules), None, None, 15);
+            for b in std::mem::take(&mut sim.fps_bullets) {
+                if b.damage >= 125 {
+                    snipe_shots += 1;
+                } else if b.damage == 20 {
+                    ggi_shots += 1;
+                }
+            }
+        }
+        assert!(
+            ggi_shots > snipe_shots && snipe_shots == 1,
+            "fast GGI (ROF 20 / 3x FPS) refires while slow Sniper (ROF 90 / 3x = 30 ticks) waits: ggi={ggi_shots}, snipe={snipe_shots}"
+        );
+    }
+
+    /// P1-3: Custom modded psychic units/warheads and RTS mind-control paths use
+    /// pure Verses admission (never blocked by hardcoded YURIPR/SUPERMIND name
+    /// matching), while ordinary FPS `YURI` still cannot claim structures.
+    #[test]
+    fn custom_psychic_warhead_and_rts_capture_buildings_by_verses() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let custom = spawn(&mut sim, &rules, "CUSTOMPSY", "Americans", 10, 10);
+        let yuri = spawn(&mut sim, &rules, "YURI", "Americans", 10, 12);
+        let lab = spawn(&mut sim, &rules, "LAB", "Russians", 13, 10);
+        let now = sim.session.binary_frame();
+        let _ = sim.substrate.mission_assign_exact(
+            lab,
+            MissionId::from_known(MissionType::Guard),
+            now,
+        );
+        let custom_wh = rules.warhead("CustomPsyWH").expect("CustomPsyWH");
+        assert!(fps_mind_control_admits(&sim, custom, lab, custom_wh, &rules));
+        assert!(!fps_mind_control_admits(
+            &sim,
+            yuri,
+            lab,
+            rules.warhead("Controller").expect("Controller"),
+            &rules
+        ));
+        assert!(hit(
+            &mut sim,
+            &rules,
+            custom,
+            lab,
+            "CustomPsyWH",
+            Some("CustomMind")
+        ));
+        assert_eq!(
+            sim.substrate.entities.get(lab).unwrap().mind_control.controller(),
+            Some(custom),
+            "custom psychic warhead with positive Verses captures buildings cleanly"
+        );
+    }
+
+    /// P2: Chrono Commando (`CCOMAND`) walks by teleport (`deploy = None`),
+    /// plants C4 on admissible enemy buildings, and fires `MP5` on infantry.
+    #[test]
+    fn ccomand_attacks_buildings_with_c4_and_walks_by_teleport() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let ccomand = spawn(&mut sim, &rules, "CCOMAND", "Americans", 12, 10);
+        let lab = spawn(&mut sim, &rules, "LAB", "Russians", 12, 10);
+        let foe_inf = spawn(&mut sim, &rules, "SEAL", "Russians", 15, 10);
+
+        let profile = fps_special_profile(&sim, ccomand, &rules).expect("CCOMAND profile");
+        assert!(profile.chrono_teleport);
+        assert_eq!(profile.deploy, FpsDeployAction::None);
+        assert!(profile.c4);
+        assert_eq!(
+            fps_click_action(&sim, ccomand, Some(lab), &rules),
+            FpsClickAction::PlantC4
+        );
+        assert_eq!(
+            fps_click_action(&sim, ccomand, Some(foe_inf), &rules),
+            FpsClickAction::Fire
+        );
+        assert!(sim.fps_plant_c4(
+            ccomand,
+            lab,
+            &rules,
+            Some(rules.overlay_registry()),
+            FrameEffects::default()
+        ));
+        assert!(
+            sim.substrate
+                .entities
+                .get(lab)
+                .unwrap()
+                .building
+                .pending_c4_detonation
+                .pending()
+                .is_some(),
+            "CCOMAND plants a live C4 charge on the target building"
         );
     }
 }

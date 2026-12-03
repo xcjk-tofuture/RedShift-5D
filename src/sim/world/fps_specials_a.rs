@@ -233,6 +233,17 @@ pub fn fps_fire_admission(
             return FpsFireAdmission::NoArmorDamage;
         }
     }
+    // A dog sees through a spy's disguise: the bite is admitted even while
+    // the target still wears the borrowed identity. Detection itself
+    // (clearing the disguise) is [`fps_dog_detect_spies_around`]'s job.
+    if special == FpsSpecial::Dog
+        && target
+            .disguise
+            .as_ref()
+            .is_some_and(|disguise| disguise.is_disguised())
+    {
+        return FpsFireAdmission::Allowed;
+    }
     FpsFireAdmission::Allowed
 }
 
@@ -364,13 +375,15 @@ pub fn fps_chrono_capable(object: &ObjectType, type_name: &str) -> bool {
     object.teleporter || type_name.eq_ignore_ascii_case("CLEG")
 }
 
-/// The staging cell a full Chrono Miner warps to: the nearest owned refinery
+/// The staging cell a Chrono Miner warps to: the nearest owned refinery
 /// from its `Dock=` list (`Find_Docking_Bay @ 0x004DEE50`) and that
 /// refinery's `QueueingCell=`-seeded passable cell (`Mission_Harvest` state 2,
-/// `0x0073EB3A..0x0073EE68`). `None` when the hold is not full, the type is
-/// not a Teleporter, or the house owns no matching refinery.
+/// `0x0073EB3A..0x0073EE68`). `None` when the type is not a Teleporter
+/// harvester or the house owns no matching refinery.
 ///
-/// The caller performs the actual position change through
+/// The hold's fullness is deliberately not a gate: an FPS pilot may bring a
+/// partial (or empty) Chrono Miner home whenever it wants. The caller
+/// performs the actual position change through
 /// `Simulation::fps_chrono_teleport_to`, the single owner of the FPS chrono
 /// jump; this function only resolves the destination.
 pub fn fps_chrono_return_destination(
@@ -378,7 +391,7 @@ pub fn fps_chrono_return_destination(
     id: u64,
     rules: &RuleSet,
 ) -> Option<(u16, u16)> {
-    let (dock_types, full) = {
+    let dock_types = {
         let entity = sim.substrate.entities.get(id)?;
         if !entity.is_object_alive() || entity.in_limbo() || entity.health.current() <= 0 {
             return None;
@@ -387,12 +400,9 @@ pub fn fps_chrono_return_destination(
         if !object.teleporter || !object.harvester {
             return None;
         }
-        (
-            object.dock.clone(),
-            entity.miner.as_ref().is_some_and(|miner| miner.is_full()),
-        )
+        object.dock.clone()
     };
-    if !full || dock_types.is_empty() {
+    if dock_types.is_empty() {
         return None;
     }
     let bay = crate::sim::miner::miner_system::find_docking_bay(
@@ -405,6 +415,261 @@ pub fn fps_chrono_return_destination(
         FrameEffects::default(),
     )?;
     crate::sim::miner::miner_system::refinery_staging_cell(sim, rules, bay)
+}
+
+/// One FPS `F`-key harvest step for a `HARV`/`CMIN`. The pilot stands on (or
+/// next to) a Tiberium cell: scan the miner's own cell and its eight
+/// neighbours in a fixed order, cut one density level through the production
+/// `UnitClass::Harvest_Ore_Tick @ 0x0073D450` kernel ([`extract_bale`]), and
+/// store the bale in the miner's hold.
+///
+/// Returns `Ok((gained, stored))` where `gained` is the credit value of the
+/// bale just cut and `stored` is the hold's total credit value afterwards, or
+/// a Chinese user-facing message when the hold is full or no adjacent cell
+/// carries ore.
+pub fn fps_harvest_ore_step(
+    sim: &mut Simulation,
+    miner_id: u64,
+    rules: &RuleSet,
+    overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+    _effects: FrameEffects<'_>,
+) -> Result<(i32, i32), &'static str> {
+    let cell = {
+        let entity = sim
+            .substrate
+            .entities
+            .get(miner_id)
+            .filter(|entity| {
+                entity.is_object_alive() && !entity.in_limbo() && entity.health.current() > 0
+            })
+            .ok_or("当前单位已失效")?;
+        let object = sim
+            .object_type(entity.type_ref(), rules)
+            .ok_or("当前单位类型不可读")?;
+        if !object.harvester {
+            return Err("当前单位不是采矿车");
+        }
+        let miner = entity.miner.as_ref().ok_or("当前单位不是采矿车")?;
+        if miner.is_full() {
+            return Err("矿石舱已满，请先返回精炼厂卸矿");
+        }
+        (entity.position.rx(), entity.position.ry())
+    };
+
+    // Deterministic scan: own cell first, then the eight neighbours clockwise.
+    // The native harvest tick cuts one level at a time, so the first hit wins.
+    const OFFSETS: [(i32, i32); 9] = [
+        (0, 0),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
+    for (dx, dy) in OFFSETS {
+        let cx = i32::from(cell.0) + dx;
+        let cy = i32::from(cell.1) + dy;
+        if cx < 0 || cy < 0 || cx > i32::from(u16::MAX) || cy > i32::from(u16::MAX) {
+            continue;
+        }
+        let candidate = (cx as u16, cy as u16);
+        if !crate::sim::miner::ore_scan::cell_is_tiberium_land(sim, overlay_registry, candidate) {
+            continue;
+        }
+        let bale = crate::sim::miner::extract_bale(
+            &sim.terrain_objects,
+            &sim.ore_growth_config,
+            &mut sim.ore_growth_state,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &sim.substrate,
+            &mut sim.resolved_terrain,
+            &mut sim.overlay_grid,
+            &mut sim.dirty_cells,
+            rules,
+            overlay_registry,
+            candidate,
+        )
+        .map_err(|_| "矿石图像无效，无法采集")?;
+        let Some(bale) = bale else {
+            continue;
+        };
+        let stored = {
+            let entity = sim
+                .substrate
+                .entities
+                .get_mut(miner_id)
+                .ok_or("当前单位已失效")?;
+            let miner = entity.miner.as_deref_mut().ok_or("当前单位不是采矿车")?;
+            miner.add_bales(bale, 1);
+            miner
+                .cargo()
+                .iter()
+                .map(|bale| i32::from(bale.value))
+                .sum::<i32>()
+        };
+        return Ok((i32::from(bale.value), stored));
+    }
+    Err("附近没有可采集的矿石")
+}
+
+/// FPS docking hand-off: when `miner_id` stands on or beside one of its own
+/// `Dock=` refineries, pay every stored bale to the refinery owner through
+/// [`crate::sim::miner::pay_refinery_owner`] and leave the hold empty.
+/// Returns the base credit value paid, or `None` when the miner is not at a
+/// refinery or is already empty.
+///
+/// The empty replacement keeps the chassis and capacity (the same
+/// `MinerKind`/`Storage=` the constructor would install); only the hold and
+/// its latches reset, which is what a completed unload means for an FPS
+/// pilot that never entered the mission's docking state machine.
+pub fn fps_unload_miner_if_at_refinery(
+    sim: &mut Simulation,
+    miner_id: u64,
+    rules: &RuleSet,
+) -> Option<i32> {
+    let (cell, dock_types, miner_owner, kind, storage) = {
+        let entity = sim.substrate.entities.get(miner_id).filter(|entity| {
+            entity.is_object_alive() && !entity.in_limbo() && entity.health.current() > 0
+        })?;
+        let object = sim.object_type(entity.type_ref(), rules)?;
+        let kind = crate::sim::miner::miner_kind_for_object(object)?;
+        let miner = entity.miner.as_ref()?;
+        if miner.cargo().is_empty() {
+            return None;
+        }
+        (
+            (entity.position.rx(), entity.position.ry()),
+            object.dock.clone(),
+            entity.owner(),
+            kind,
+            object.storage.max(0) as u16,
+        )
+    };
+    if dock_types.is_empty() {
+        return None;
+    }
+    let (mx, my) = (i32::from(cell.0), i32::from(cell.1));
+    // A refinery's foundation is the building's own footprint; a unit cannot
+    // stand on it, so count the ring one cell around the footprint as
+    // "docked" for the FPS hand-off.
+    let mut bay: Option<u64> = None;
+    for building in sim.substrate.entities.values() {
+        if !building.is_object_alive()
+            || building.in_limbo()
+            || building.owner() != miner_owner
+            || building.category() != EntityCategory::Structure
+        {
+            continue;
+        }
+        let Some(building_object) = sim.object_type(building.type_ref(), rules) else {
+            continue;
+        };
+        if !dock_types
+            .iter()
+            .any(|dock| dock.eq_ignore_ascii_case(&building_object.id))
+        {
+            continue;
+        }
+        let (fw, fh) = building_object.foundation.dimensions();
+        let bx = i32::from(building.position.rx());
+        let by = i32::from(building.position.ry());
+        let within = mx >= bx.saturating_sub(1)
+            && my >= by.saturating_sub(1)
+            && mx <= bx.saturating_add(i32::from(fw))
+            && my <= by.saturating_add(i32::from(fh));
+        if within && bay.is_none_or(|current| building.stable_id() < current) {
+            bay = Some(building.stable_id());
+        }
+    }
+    let bay = bay?;
+
+    let mut cargo: Vec<crate::sim::miner::CargoBale> = sim
+        .substrate
+        .entities
+        .get(miner_id)
+        .and_then(|entity| entity.miner.as_ref())
+        .map(|miner| miner.cargo().to_vec())
+        .unwrap_or_default();
+    let mut credits = 0_i32;
+    while let Some((slot, bales)) = crate::sim::miner::drain_first_slot(&mut cargo) {
+        if let Some(tiberium) = rules.tiberium_types.get(slot) {
+            credits = credits.saturating_add(tiberium.value.saturating_mul(bales));
+        }
+        crate::sim::miner::pay_refinery_owner(sim, rules, bay, slot, bales);
+    }
+    if let Some(entity) = sim.substrate.entities.get_mut(miner_id) {
+        entity.miner = Some(Box::new(crate::sim::miner::Miner::new(
+            kind,
+            &crate::sim::miner::MinerConfig::default(),
+            storage,
+        )));
+    }
+    Some(credits)
+}
+
+/// An Attack Dog (`DOG`/`ADOG`/`YDOG`/`YADOG`) sniffs out enemy disguised
+/// infantry around itself. Every enemy `DisguiseRuntime` within
+/// `radius_cells` (cell-space Euclidean distance) is cleared, which is what
+/// lets the FPS bite admit the target. Returns how many disguises dropped.
+///
+/// Only infantry wear a disguise that a dog can detect; a Mirage Tank's
+/// disguise is not touched.
+pub fn fps_dog_detect_spies_around(
+    sim: &mut Simulation,
+    dog_id: u64,
+    radius_cells: f32,
+) -> usize {
+    let Some(dog) = sim.substrate.entities.get(dog_id) else {
+        return 0;
+    };
+    let type_name = sim.interner.resolve(dog.type_ref()).to_ascii_uppercase();
+    if !DOG_TYPE_NAMES.iter().any(|name| type_name == *name) {
+        return 0;
+    }
+    let owner = dog.owner();
+    let (dog_x, dog_y) = (
+        f32::from(dog.position.rx()),
+        f32::from(dog.position.ry()),
+    );
+    let radius = radius_cells.max(0.0);
+    let radius_sq = radius * radius;
+    let mut cleared = Vec::new();
+    for entity in sim.substrate.entities.values() {
+        if entity.stable_id() == dog_id
+            || entity.category() != EntityCategory::Infantry
+            || !entity.is_object_alive()
+            || entity.in_limbo()
+        {
+            continue;
+        }
+        let Some(disguise) = entity.disguise.as_ref() else {
+            continue;
+        };
+        if !disguise.is_disguised() {
+            continue;
+        }
+        let other = entity.owner();
+        if other == owner || sim.house_alliances.is_allied(&sim.interner, owner, other) {
+            continue;
+        }
+        let dx = f32::from(entity.position.rx()) - dog_x;
+        let dy = f32::from(entity.position.ry()) - dog_y;
+        if dx * dx + dy * dy <= radius_sq {
+            cleared.push(entity.stable_id());
+        }
+    }
+    for id in &cleared {
+        if let Some(entity) = sim.substrate.entities.get_mut(*id)
+            && let Some(disguise) = entity.disguise.as_mut()
+        {
+            disguise.clear_unit();
+        }
+    }
+    cleared.len()
 }
 
 #[cfg(all(test, tests_sim_world_c_o))]
@@ -690,7 +955,7 @@ Parasite=yes
     }
 
     #[test]
-    fn a_chrono_miner_returns_only_when_full_and_owned() {
+    fn a_chrono_miner_returns_to_an_owned_refinery_even_when_not_full() {
         let (mut sim, rules) = fixture();
         let cmin = sim
             .spawn_object("CMIN", "Americans", 10, 10, 0, &rules)
@@ -699,7 +964,212 @@ Parasite=yes
             sim.substrate.entities.get(cmin).unwrap().miner.is_some(),
             "stock CMIN carries a Miner component"
         );
-        // Empty hold: the native return arm is not reached yet.
+        // Empty hold: an FPS pilot may still go home.
         assert_eq!(fps_chrono_return_destination(&mut sim, cmin, &rules), None);
+        let _refinery = sim
+            .spawn_object("YAREFN", "Americans", 14, 10, 0, &rules)
+            .expect("spawn YAREFN");
+        assert!(sim.rebuild_dynamic_navigation(&rules));
+        let destination = fps_chrono_return_destination(&mut sim, cmin, &rules);
+        assert!(
+            destination.is_some(),
+            "an empty Chrono Miner still resolves its owned refinery's staging cell"
+        );
+    }
+
+    fn harvest_fixture() -> (Simulation, RuleSet) {
+        let text = format!(
+            "{STREAM_A_RULES}{}",
+            crate::sim::tiberium::test_support::tiberium_rules_text()
+        );
+        let (mut sim, rules, _registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(&text);
+        let owner = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(owner, 0, None, true, 0, 10));
+        let enemy = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(enemy, 0, None, true, 0, 10));
+        sim.session.set_current_house_for_test(Some(owner));
+        (sim, rules)
+    }
+
+    #[test]
+    fn fps_harvest_step_cuts_one_adjacent_tiberium_level_and_reports_full() {
+        use crate::sim::tiberium::test_support::{
+            bales_at, overlay_registry_with_land, place_tiberium_on_map,
+        };
+        let (mut sim, rules) = harvest_fixture();
+        let registry = overlay_registry_with_land();
+        let cmin = sim
+            .spawn_object("CMIN", "Americans", 10, 10, 0, &rules)
+            .expect("spawn CMIN");
+        place_tiberium_on_map(&mut sim, (11, 10), crate::sim::miner::ResourceType::Ore, 4);
+        assert_eq!(bales_at(&sim, 11, 10), 4);
+
+        let (gained, stored) = fps_harvest_ore_step(
+            &mut sim,
+            cmin,
+            &rules,
+            Some(registry),
+            FrameEffects::default(),
+        )
+        .expect("adjacent ore is harvested");
+        assert_eq!(gained, 25, "Riparius Value=25");
+        assert_eq!(stored, 25);
+        assert_eq!(bales_at(&sim, 11, 10), 3, "one density level was cut");
+        // STREAM_A's CMIN has Storage=1, so the hold is now full.
+        let error = fps_harvest_ore_step(
+            &mut sim,
+            cmin,
+            &rules,
+            Some(registry),
+            FrameEffects::default(),
+        )
+        .expect_err("a full hold refuses the next cut");
+        assert!(error.contains("矿石舱已满"), "user-facing error: {error}");
+    }
+
+    #[test]
+    fn fps_harvest_step_reports_when_no_ore_is_nearby() {
+        use crate::sim::tiberium::test_support::overlay_registry_with_land;
+        let (mut sim, rules) = harvest_fixture();
+        let cmin = sim
+            .spawn_object("CMIN", "Americans", 16, 16, 0, &rules)
+            .expect("spawn CMIN");
+        let error = fps_harvest_ore_step(
+            &mut sim,
+            cmin,
+            &rules,
+            Some(overlay_registry_with_land()),
+            FrameEffects::default(),
+        )
+        .expect_err("no ore nearby");
+        assert!(error.contains("附近没有可采集的矿石"), "error: {error}");
+    }
+
+    #[test]
+    fn fps_unload_pays_a_docked_refinery_and_empties_the_hold() {
+        use crate::rules::tiberium_type::TiberiumTypeId;
+        use crate::sim::miner::{CargoBale, ResourceType};
+        let (mut sim, rules) = harvest_fixture();
+        let owner = sim.interner.get("Americans");
+        let cmin = sim
+            .spawn_object("CMIN", "Americans", 10, 10, 0, &rules)
+            .expect("spawn CMIN");
+        let _refinery = sim
+            .spawn_object("YAREFN", "Americans", 11, 10, 0, &rules)
+            .expect("spawn YAREFN");
+        let bale = CargoBale::of_type(TiberiumTypeId(0), ResourceType::Ore, &rules)
+            .expect("Riparius bale");
+        sim.substrate
+            .entities
+            .get_mut(cmin)
+            .unwrap()
+            .miner
+            .as_mut()
+            .unwrap()
+            .set_cargo_for_test(vec![bale, bale]);
+        let before = crate::sim::credit_income::available_money(&sim.houses, owner);
+        let paid = fps_unload_miner_if_at_refinery(&mut sim, cmin, &rules)
+            .expect("a docked miner unloads");
+        assert_eq!(paid, 50, "two Riparius bales at Value=25");
+        assert_eq!(
+            crate::sim::credit_income::available_money(&sim.houses, owner),
+            before + 50
+        );
+        assert!(
+            sim.substrate
+                .entities
+                .get(cmin)
+                .unwrap()
+                .miner
+                .as_ref()
+                .unwrap()
+                .cargo()
+                .is_empty(),
+            "the hold empties"
+        );
+
+        let far = sim
+            .spawn_object("CMIN", "Americans", 17, 16, 0, &rules)
+            .expect("spawn far CMIN");
+        sim.substrate
+            .entities
+            .get_mut(far)
+            .unwrap()
+            .miner
+            .as_mut()
+            .unwrap()
+            .set_cargo_for_test(vec![bale]);
+        assert_eq!(
+            fps_unload_miner_if_at_refinery(&mut sim, far, &rules),
+            None,
+            "a miner away from its refinery does not unload"
+        );
+    }
+
+    #[test]
+    fn dogs_sniff_out_enemy_disguised_infantry_in_range() {
+        let (mut sim, rules) = fixture();
+        let dog = sim
+            .spawn_object("DOG", "Americans", 10, 10, 0, &rules)
+            .expect("spawn DOG");
+        let near = sim
+            .spawn_object("GI", "Russians", 11, 10, 0, &rules)
+            .expect("spawn near GI");
+        let far = sim
+            .spawn_object("GI", "Russians", 17, 16, 0, &rules)
+            .expect("spawn far GI");
+        let friendly = sim
+            .spawn_object("GI", "Americans", 10, 11, 0, &rules)
+            .expect("spawn friendly GI");
+        for id in [near, far, friendly] {
+            let entity = sim.substrate.entities.get_mut(id).unwrap();
+            entity.disguise = Some(crate::sim::cloak_disguise::DisguiseRuntime::new(0));
+            entity.disguise.as_mut().unwrap().acquire(0, None, None);
+        }
+        assert_eq!(
+            fps_fire_admission(&sim, dog, Some(near), &rules),
+            FpsFireAdmission::Allowed,
+            "a dog bite admits a disguised enemy spy"
+        );
+        assert_eq!(
+            fps_dog_detect_spies_around(&mut sim, dog, 3.0),
+            1,
+            "only the enemy infantry inside the radius loses its disguise"
+        );
+        assert!(
+            !sim.substrate
+                .entities
+                .get(near)
+                .unwrap()
+                .disguise
+                .as_ref()
+                .unwrap()
+                .is_disguised()
+        );
+        assert!(
+            sim.substrate
+                .entities
+                .get(far)
+                .unwrap()
+                .disguise
+                .as_ref()
+                .unwrap()
+                .is_disguised(),
+            "out of range stays disguised"
+        );
+        assert!(
+            sim.substrate
+                .entities
+                .get(friendly)
+                .unwrap()
+                .disguise
+                .as_ref()
+                .unwrap()
+                .is_disguised(),
+            "allies are never sniffed"
+        );
     }
 }
