@@ -42,6 +42,8 @@ mod frame_effects;
 mod fps_occupancy_tests;
 pub mod fps_specials_a;
 pub mod fps_specials_b;
+pub mod fps_units_allied;
+pub mod fps_units_sov_yuri;
 mod idle_sleep;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod idle_sleep_tests;
@@ -1441,6 +1443,9 @@ pub struct FpsBullet {
     pub melee_kind: Option<fps_specials_a::FpsMeleeKind>,
     pub is_repair: bool,
     pub is_explosive: bool,
+    /// `Ctrl` force-fire: the shot may damage its own side (friends and their
+    /// structures) and may target an allied entity at all.
+    pub force_fire: bool,
     pub cell_spread: f32,
     pub gravity: f32,
     pub ticks_left: u16,
@@ -1471,6 +1476,22 @@ pub struct FpsDamageTakenEvent {
     pub seq: u64,
     pub attacker_pos: Option<[f32; 3]>,
     pub damage: i32,
+}
+
+/// Unified result of one FPS `F`/`R` interaction key press across the Allied
+/// (`fps_units_allied`) and Soviet/Yuri (`fps_units_sov_yuri`) adapters.
+#[derive(Debug, Clone, Default)]
+pub struct FpsInteractResult {
+    /// The key was handled; the caller must not run its generic fallback.
+    pub consumed: bool,
+    /// Player-facing feedback for the message line.
+    pub message: Option<String>,
+    /// Optional `(start, end, colour, hostile)` world-space tracer.
+    pub tracer: Option<([f32; 3], [f32; 3], [f32; 3], bool)>,
+    /// A replacement entity the camera should attach to (deploy/board/coil).
+    pub new_attached_id: Option<u64>,
+    /// `(victim, damage, lethal)` when the adapter resolved a direct hit.
+    pub target_damage: Option<(u64, i32, bool)>,
 }
 
 /// The game simulation - owns all authoritative game state.
@@ -1515,6 +1536,10 @@ pub struct Simulation {
     /// Whether the FPS player is currently holding the fire trigger (LMB / Space).
     #[serde(skip)]
     pub(crate) fps_firing_held: bool,
+    /// Whether the FPS player is holding `Ctrl`, turning shots into force-fire
+    /// that may damage the player's own side (Infantry/Unit/Structure).
+    #[serde(skip)]
+    pub(crate) fps_force_fire_held: bool,
     /// Active physical 3D projectiles fired by the FPS-controlled entity (unhashed, non-serialized).
     #[serde(skip)]
     pub(crate) fps_bullets: Vec<FpsBullet>,
@@ -1564,6 +1589,20 @@ pub struct Simulation {
     /// anchor `(cx, base_y, cz)` synced from `view_3d.rs` so FPS bullets hit real solid geometry.
     #[serde(skip)]
     pub(crate) fps_entity_local_bounds: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
+    /// Soviet/Yuri per-unit FPS mode state (Boris/Boomer weapon toggles, virus
+    /// clouds, Mastermind overload and Flying Disc hover timers).
+    #[serde(skip)]
+    pub(crate) fps_sov_yuri_state: fps_units_sov_yuri::FpsSovYuriModeState,
+    /// Independent per-passenger fire cooldowns (ticks remaining) inside an
+    /// `OpenTopped=yes` FPS transport (`BFRT`) so slow Snipers and fast GIs
+    /// fire on their own weapon ROFs rather than the hull's cadence.
+    #[serde(skip)]
+    pub(crate) fps_passenger_cooldowns: BTreeMap<u64, u16>,
+    /// Most recent aim `(transport_id, origin_xyz, dir_xyz)` while firing an
+    /// `OpenTopped=yes` transport, allowing `step_fps_bullets` to dispatch
+    /// newly-ready passengers between hull shots while trigger is held.
+    #[serde(skip)]
+    pub(crate) fps_open_topped_last_aim: Option<(u64, [f32; 3], [f32; 3])>,
     /// Factories, the enqueue stamp and the primary-factory flags.
     pub(crate) production: ProductionState,
     /// Live terrain objects and their cell, animation and spawner indexes.
@@ -4818,6 +4857,10 @@ impl Simulation {
         self.fps_controlled_entity = id;
         self.fps_air_landed = false;
         self.fps_firing_held = false;
+        self.fps_force_fire_held = false;
+        self.fps_sov_yuri_state = fps_units_sov_yuri::FpsSovYuriModeState::default();
+        self.fps_passenger_cooldowns.clear();
+        self.fps_open_topped_last_aim = None;
         self.fps_magnet_beam = None;
         if let Some(held) = self.fps_magnet_held.take()
             && !self.fps_magnet_falling.contains(&held)
@@ -5011,6 +5054,125 @@ impl Simulation {
     /// and looping sound match original RA2 `RateUp`/`RateDown` per tick.
     pub fn set_fps_firing_held(&mut self, held: bool) {
         self.fps_firing_held = held;
+    }
+
+    /// Update whether the FPS player holds `Ctrl` (force-fire). Set before the
+    /// magnetron is stepped or a bullet is spawned so both read the same value.
+    pub fn set_fps_force_fire_held(&mut self, held: bool) {
+        self.fps_force_fire_held = held;
+    }
+
+    /// Whether the given piloted Boomer (`BSUB`) is explicitly switched to
+    /// cruise-missile mode (`R`).
+    pub fn fps_boomer_is_cruise_mode(&self, unit_id: u64) -> bool {
+        self.fps_sov_yuri_state
+            .boomer_mode
+            .get(&unit_id)
+            .copied()
+            .unwrap_or_default()
+            == fps_units_sov_yuri::FpsBoomerWeaponMode::CruiseMissile
+    }
+
+    /// `F` interaction for the piloted unit: Allied adapter first, then the
+    /// Soviet/Yuri adapter. Returns a unified result the camera consumes.
+    pub fn fps_handle_interact_f(
+        &mut self,
+        unit_id: u64,
+        target_id: Option<u64>,
+        aim_cell: Option<(u16, u16)>,
+        force_fire: bool,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) -> FpsInteractResult {
+        let allied = fps_units_allied::fps_allied_interact_f(
+            self,
+            unit_id,
+            target_id,
+            aim_cell,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        if allied.consumed {
+            return FpsInteractResult {
+                consumed: true,
+                message: allied.message,
+                tracer: allied.tracer,
+                new_attached_id: allied.new_attached_id,
+                target_damage: allied.target_damage,
+            };
+        }
+        let aim = fps_units_sov_yuri::FpsSovYuriAim {
+            target_id,
+            cell: aim_cell,
+            world: None,
+            force_fire,
+        };
+        let mut sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
+        let soviet = fps_units_sov_yuri::fps_sov_yuri_interact_f(
+            self,
+            &mut sov_state,
+            unit_id,
+            aim,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        self.fps_sov_yuri_state = sov_state;
+        FpsInteractResult {
+            consumed: soviet.consumed,
+            message: soviet.message,
+            tracer: soviet.tracer,
+            new_attached_id: soviet.new_attached_id,
+            target_damage: None,
+        }
+    }
+
+    /// `R` special for the piloted unit: Allied adapter first, then the
+    /// Soviet/Yuri adapter.
+    pub fn fps_handle_special_r(
+        &mut self,
+        unit_id: u64,
+        target_id: Option<u64>,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) -> FpsInteractResult {
+        let allied = fps_units_allied::fps_allied_special_r(
+            self,
+            unit_id,
+            target_id,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        if allied.consumed {
+            return FpsInteractResult {
+                consumed: true,
+                message: allied.message,
+                tracer: allied.tracer,
+                new_attached_id: allied.new_attached_id,
+                target_damage: allied.target_damage,
+            };
+        }
+        let mut sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
+        let soviet = fps_units_sov_yuri::fps_sov_yuri_special_r(
+            self,
+            &mut sov_state,
+            unit_id,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        self.fps_sov_yuri_state = sov_state;
+        FpsInteractResult {
+            consumed: soviet.consumed,
+            message: soviet.message,
+            tracer: soviet.tracer,
+            new_attached_id: soviet.new_attached_id,
+            target_damage: None,
+        }
     }
 
     fn world_dir_to_ra2_facing(dx: f32, dz: f32) -> u16 {
@@ -6276,7 +6438,9 @@ impl Simulation {
                 && (raw_type.eq_ignore_ascii_case("SCHP")
                     || obj.is_some_and(|o| o.is_simple_deployer)));
         let raw_type_upper = raw_type.to_ascii_uppercase();
-        let bsub_torpedo_mode = raw_type_upper == "BSUB" && dir_xyz[1].abs() < 0.18;
+        let boomer_cruise_mode = raw_type_upper == "BSUB" && self.fps_boomer_is_cruise_mode(shooter_id);
+        let bsub_torpedo_mode =
+            raw_type_upper == "BSUB" && !boomer_cruise_mode && dir_xyz[1].abs() < 0.18;
         let is_torpedo = bsub_torpedo_mode || matches!(raw_type_upper.as_str(), "SUB" | "SQD");
         let gunner_slot = ent.current_weapon_number();
         let is_gunner_unit = obj.is_some_and(|o| o.gunner);
@@ -6311,6 +6475,149 @@ impl Simulation {
                 ((rof / self.fps_rof_mult()).round() as u16).clamp(1, 240);
             let _ = self.fps_suicide_shot(shooter_id, rules, None, FrameEffects::default());
             return Some(String::new());
+        }
+        // Per-unit FPS fire gates and special arms. These run before the
+        // ordinary bullet is built so a refused shot spawns nothing and an arm
+        // that owns its own projectile (spawn-manager missiles, Boris' MiG
+        // strike) never duplicates a phantom ballistic bullet.
+        let force_fire = self.fps_force_fire_held;
+        if raw_type_upper == "ROBO"
+            && fps_units_allied::fps_robot_tank_operational(self, shooter_id, rules).is_err()
+        {
+            return None;
+        }
+        let resolved_aim = if target_id.is_none() {
+            let mut hit_pt = [
+                origin_xyz[0] + dir[0] * 18.0,
+                origin_xyz[1] + dir[1] * 18.0,
+                origin_xyz[2] + dir[2] * 18.0,
+            ];
+            if let Some(terrain) = self.resolved_terrain.as_ref() {
+                let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
+                let max_x = f32::from(terrain.width().saturating_sub(1)).max(0.0);
+                let max_z = f32::from(terrain.height().saturating_sub(1)).max(0.0);
+                for step in 2..=64 {
+                    let t = step as f32 * 0.5;
+                    let wx = (origin_xyz[0] + dir[0] * t).clamp(0.0, max_x);
+                    let wy = origin_xyz[1] + dir[1] * t;
+                    let wz = (origin_xyz[2] + dir[2] * t).clamp(0.0, max_z);
+                    let rx = wx.floor() as u16;
+                    let ry = wz.floor() as u16;
+                    let gy = terrain
+                        .cell(rx, ry)
+                        .map_or(0.0, |c| f32::from(c.level as i8) * elev_scale);
+                    hit_pt = [wx, wy, wz];
+                    if wy <= gy + 0.15 {
+                        break;
+                    }
+                }
+            }
+            (
+                Some((hit_pt[0].max(0.0).floor() as u16, hit_pt[2].max(0.0).floor() as u16)),
+                hit_pt,
+            )
+        } else {
+            (
+                None,
+                [
+                    origin_xyz[0] + dir[0] * 6.0,
+                    origin_xyz[1] + dir[1] * 6.0,
+                    origin_xyz[2] + dir[2] * 6.0,
+                ],
+            )
+        };
+        let aim = fps_units_sov_yuri::FpsSovYuriAim {
+            target_id,
+            cell: resolved_aim.0,
+            world: Some(resolved_aim.1),
+            force_fire,
+        };
+        // Boris in `LaserAirstrike` mode: the click designates a building and
+        // summons the real MiGs instead of firing the AKM.
+        if raw_type_upper == "BORIS" {
+            let sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
+            let boris = fps_units_sov_yuri::fps_boris_laser_airstrike(
+                self,
+                &sov_state,
+                shooter_id,
+                aim,
+                rules,
+                Some(rules.overlay_registry()),
+                FrameEffects::default(),
+            );
+            self.fps_sov_yuri_state = sov_state;
+            if let Some(outcome) = boris.filter(|outcome| outcome.consumed) {
+                self.fps_fire_cooldown_ticks = 30;
+                self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
+                return Some(String::new());
+            }
+        }
+        // Carrier / Destroyer run their spawn-manager pool (Hornets / ASW
+        // Ospreys) ahead of the deck cannon; a surface Destroyer target falls
+        // through to the ordinary cannon.
+        if raw_type_upper == "CARRIER" || raw_type_upper == "DEST" {
+            let aim_underwater = target_id
+                .and_then(|target| {
+                    let entity = self.substrate.entities.get(target)?;
+                    let object = self.object_type(entity.type_ref(), rules)?;
+                    Some(
+                        object.underwater
+                            || self
+                                .interner
+                                .resolve(entity.type_ref())
+                                .eq_ignore_ascii_case("SUB")
+                            || self
+                                .interner
+                                .resolve(entity.type_ref())
+                                .eq_ignore_ascii_case("BSUB"),
+                    )
+                })
+                .unwrap_or(false)
+                || dir[1] < -0.12;
+            if let Some(outcome) = fps_units_allied::fps_carrier_or_dest_sync_spawns(
+                self,
+                shooter_id,
+                target_id,
+                resolved_aim.0,
+                aim_underwater,
+                force_fire,
+                rules,
+                FrameEffects::default(),
+            ) && outcome.consumed
+            {
+                self.fps_fire_cooldown_ticks = 30;
+                self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
+                return Some(String::new());
+            }
+        }
+        // V3 / Dreadnought / Boomer cruise mode: launch the real interceptable
+        // spawn-manager rockets when the pool has a ready round.
+        if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
+            let sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
+            let volley = fps_units_sov_yuri::fps_try_fire_spawner_missiles(
+                self,
+                &sov_state,
+                shooter_id,
+                aim,
+                rules,
+                Some(rules.overlay_registry()),
+                FrameEffects::default(),
+            );
+            self.fps_sov_yuri_state = sov_state;
+            if let Some(outcome) = volley.filter(|outcome| outcome.consumed) {
+                self.fps_fire_cooldown_ticks = 30;
+                self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
+                return Some(String::new());
+            }
+        }
+        // `Ammo=` aircraft (ORCA/BEAG and any Aircraft) spend one round per
+        // shot and refuse at zero until the `R` RTB refills them.
+        if fps_units_allied::fps_allied_aircraft_check_and_consume_ammo(
+            self, shooter_id, rules,
+        )
+        .is_err()
+        {
+            return None;
         }
         let mut weapon = obj
             .and_then(|o| {
@@ -6359,6 +6666,10 @@ impl Simulation {
         let melee_kind = obj.and_then(|o| fps_specials_a::fps_melee_kind(o, &raw_type));
         let is_dog_bite = melee_kind == Some(fps_specials_a::FpsMeleeKind::DogBite);
         let is_melee = melee_kind.is_some();
+        if is_dog_bite {
+            // A dog's bark rings the nearby spy detector before it bites.
+            let _ = fps_specials_a::fps_dog_detect_spies_around(self, shooter_id, 3.2);
+        }
         let is_prism = raw_type_upper == "SREF";
         let is_mirage = raw_type_upper == "MGTK";
         let is_sniper = matches!(raw_type_upper.as_str(), "SNIPE" | "VIRUS")
@@ -6375,6 +6686,23 @@ impl Simulation {
                 raw_type_upper.as_str(),
                 "AEGIS" | "DEST" | "DLPH" | "FV" | "HTK"
             );
+
+        let is_open_topped = obj.is_some_and(|object| object.open_topped);
+        let bullet_origin_preview = origin_xyz;
+        if is_open_topped && weapon.is_none() {
+            // An unarmed `OpenTopped=` hull (such as retail `[BFRT]`) only
+            // fires through its embarked passengers on their independent ROFs;
+            // never invent a phantom 28-damage `SA` hull round.
+            self.fps_open_topped_last_aim = Some((shooter_id, bullet_origin_preview, dir));
+            let fired = self.spawn_open_topped_ready_passengers(
+                shooter_id,
+                bullet_origin_preview,
+                dir,
+                force_fire,
+                rules,
+            );
+            return (fired > 0).then(String::new);
+        }
 
         let base_dmg = weapon.map_or(28, |w| {
             if w.damage < 0 {
@@ -6536,7 +6864,10 @@ impl Simulation {
             // `BRUT` both stay in melee; the hit applies the retail dog bite
             // (220 vs infantry, 0 otherwise) in `step_fps_bullets`.
             let kind = melee_kind.expect("is_melee implies a melee kind");
-            let melee_reach = fps_specials_a::fps_melee_reach_cells(kind, range_mult);
+            // Point-blank bites/pounces must not fall short: the shot starts
+            // at the body center and reaches the melee reach plus a body width.
+            let melee_reach =
+                fps_specials_a::fps_melee_reach_cells(kind, range_mult) + 0.80;
             (
                 [dir[0] * melee_reach, dir[1] * melee_reach, dir[2] * melee_reach],
                 0.0_f32,
@@ -6674,13 +7005,31 @@ impl Simulation {
         } else {
             shooter_owner
         };
+        // Melee starts at the shooter's body center, not the muzzle, so a
+        // point-blank target under the crosshair is never overshot.
+        let bullet_origin = if is_melee {
+            self.substrate.entities.get(shooter_id).map_or(origin_xyz, |entity| {
+                let xy =
+                    crate::sim::movement::ground_pose::position_world_xy(&entity.position);
+                let z_lep = entity.position.exact_z_leptons().unwrap_or_else(|| {
+                    i32::from(entity.position.z() as i8)
+                        * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                });
+                let base_y = (z_lep as f32
+                    / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                    * crate::map::terrain::ELEVATION_TO_WORLD;
+                [xy[0] as f32 / 256.0, base_y + 0.45, xy[1] as f32 / 256.0]
+            })
+        } else {
+            origin_xyz
+        };
         self.fps_bullets.push(FpsBullet {
             shooter_id,
             shooter_house: Some(shooter_owner),
             shooter_owner,
             logical_shooter_owner,
-            start_pos: origin_xyz,
-            pos: origin_xyz,
+            start_pos: bullet_origin,
+            pos: bullet_origin,
             vel,
             projectile_name,
             damage: final_dmg,
@@ -6694,12 +7043,146 @@ impl Simulation {
             melee_kind,
             is_repair,
             is_explosive,
+            force_fire,
             cell_spread: final_spread,
             gravity,
             ticks_left,
             max_range_sq,
         });
+        // `OpenTopped=yes` transports with a hull weapon also fire any ready
+        // passengers on each passenger's own independent ROF cooldown.
+        if obj.is_some_and(|object| object.open_topped) {
+            self.fps_open_topped_last_aim = Some((shooter_id, bullet_origin, dir));
+            let _ = self.spawn_open_topped_ready_passengers(
+                shooter_id,
+                bullet_origin,
+                dir,
+                force_fire,
+                rules,
+            );
+        }
         Some(report_sound)
+    }
+
+    /// Spawn FPS bullets for all currently off-cooldown passengers riding inside
+    /// an `OpenTopped=yes` transport (`BFRT`), setting each passenger's own
+    /// independent ROF cooldown scaled by `fps_rof_mult` and veterancy.
+    pub(crate) fn spawn_open_topped_ready_passengers(
+        &mut self,
+        shooter_id: u64,
+        origin_xyz: [f32; 3],
+        dir: [f32; 3],
+        force_fire: bool,
+        rules: &RuleSet,
+    ) -> usize {
+        let Some(transport) = self.substrate.entities.get(shooter_id) else {
+            return 0;
+        };
+        let shooter_owner = transport.owner();
+        let logical_shooter_owner = if self.fps_controlled_entity == Some(shooter_id) {
+            self.session.current_house().unwrap_or(shooter_owner)
+        } else {
+            shooter_owner
+        };
+        let shots = fps_specials_b::fps_open_topped_passenger_shots(
+            self,
+            shooter_id,
+            dir[1] > 0.25,
+            rules,
+        );
+        let count = shots.len();
+        if count == 0 {
+            return 0;
+        }
+        let rof_mult = self.fps_rof_mult();
+        let range_mult = self.fps_range_mult();
+        let right = [-dir[2], 0.0, dir[0]];
+        let right_len = right[0].hypot(right[2]).max(1e-4);
+        let mut fired = 0_usize;
+        for (index, shot) in shots.into_iter().enumerate() {
+            if self
+                .fps_passenger_cooldowns
+                .get(&shot.passenger_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                continue;
+            }
+            let pax_vet = self
+                .substrate
+                .entities
+                .get(shot.passenger_id)
+                .map_or(crate::sim::combat::veterancy::VeterancyRank::Rookie, |p| {
+                    p.veterancy.rank_kind()
+                });
+            let base_cd = ((f32::from(shot.rof_ticks.max(1))) / rof_mult)
+                .round()
+                .clamp(1.0, 240.0);
+            let pax_cd = match pax_vet {
+                crate::sim::combat::veterancy::VeterancyRank::Elite => {
+                    (base_cd * 0.65).round().clamp(1.0, 240.0) as u16
+                }
+                crate::sim::combat::veterancy::VeterancyRank::Veteran => {
+                    (base_cd * 0.80).round().clamp(1.0, 240.0) as u16
+                }
+                crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cd as u16,
+            };
+            self.fps_passenger_cooldowns
+                .insert(shot.passenger_id, pax_cd.max(1));
+
+            let lateral = (index as f32 - (count as f32 - 1.0) * 0.5) * 0.35;
+            let origin = [
+                origin_xyz[0] + right[0] / right_len * lateral,
+                origin_xyz[1] + 0.55,
+                origin_xyz[2] + right[2] / right_len * lateral,
+            ];
+            let effective_range = (shot.range_cells.max(2.0) * range_mult).clamp(2.0, 160.0);
+            let speed = if shot.is_beam || shot.is_electric {
+                effective_range
+            } else {
+                3.4_f32
+            };
+            let ticks = if shot.is_beam || shot.is_electric {
+                1_u16
+            } else {
+                (effective_range / speed).ceil().clamp(1.0, 240.0) as u16
+            };
+            let pax_dmg = match pax_vet {
+                crate::sim::combat::veterancy::VeterancyRank::Elite => (shot.damage * 145) / 100,
+                crate::sim::combat::veterancy::VeterancyRank::Veteran => (shot.damage * 120) / 100,
+                crate::sim::combat::veterancy::VeterancyRank::Rookie => shot.damage,
+            };
+            let warhead_id = self.interner.intern(&shot.warhead_name);
+            self.fps_bullets.push(FpsBullet {
+                shooter_id,
+                shooter_house: Some(shooter_owner),
+                shooter_owner,
+                logical_shooter_owner,
+                start_pos: origin,
+                pos: origin,
+                vel: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                projectile_name: shot.projectile_name,
+                damage: pax_dmg,
+                warhead_name: shot.warhead_name,
+                warhead_id,
+                color: shot.color,
+                is_beam: shot.is_beam,
+                is_electric: shot.is_electric,
+                is_prism: false,
+                is_dog_bite: false,
+                melee_kind: None,
+                is_repair: false,
+                is_explosive: shot.cell_spread > 0.2 || pax_dmg >= 65,
+                force_fire,
+                cell_spread: shot.cell_spread,
+                gravity: 0.0,
+                ticks_left: ticks,
+                max_range_sq: effective_range * effective_range,
+            });
+            fired += 1;
+        }
+        fired
     }
 
     /// Live 3D FPS projectiles currently in flight (read-only for presentation).
@@ -6734,6 +7217,42 @@ impl Simulation {
             EntityCategory::Unit | EntityCategory::Aircraft => 3,
         };
         (cost, kind)
+    }
+
+    /// Record one resolved FPS special action (Boris laser, Carrier launch,
+    /// spawner missile volley) as a presentation impact event so the HUD
+    /// hitmarker/tracer feedback fires even though no `FpsBullet` was spawned.
+    fn emit_fps_special_feedback(
+        &mut self,
+        tracer: Option<([f32; 3], [f32; 3], [f32; 3], bool)>,
+        target_id: Option<u64>,
+        rules: &RuleSet,
+    ) {
+        let Some((start_pos, hit_pos, color, hostile)) = tracer else {
+            return;
+        };
+        let (target_value, target_kind) =
+            target_id.map_or((0, 0), |id| self.fps_target_meta(id, rules));
+        self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+        self.fps_impact_events.push(FpsImpactEvent {
+            seq: self.fps_impact_seq,
+            start_pos,
+            hit_pos,
+            target_id,
+            target_value,
+            target_kind,
+            hit_enemy: hostile,
+            killed: false,
+            damage_dealt: 0,
+            color,
+            is_beam: true,
+            is_electric: false,
+            is_explosive: false,
+        });
+        if self.fps_impact_events.len() > 256 {
+            let excess = self.fps_impact_events.len() - 256;
+            self.fps_impact_events.drain(0..excess);
+        }
     }
 
     /// Recent directional damage hits suffered by the FPS-piloted unit.
@@ -6962,6 +7481,32 @@ impl Simulation {
         if !t_alive {
             if self.fps_magnet_held == Some(tid) {
                 self.fps_magnet_held = None;
+            }
+            return;
+        }
+        // Default: the magnet beam never targets the caster's own side unless
+        // Ctrl force-fires. An already-held ally is released instead.
+        let effective_caster_owner = if self.fps_controlled_entity == Some(caster_id) {
+            self.session.current_house().unwrap_or(caster_owner)
+        } else {
+            caster_owner
+        };
+        let target_owner = self
+            .substrate
+            .entities
+            .get(tid)
+            .map(|entity| entity.owner())
+            .unwrap_or_default();
+        let target_is_ally = target_owner == effective_caster_owner
+            || self
+                .house_alliances
+                .is_allied(&self.interner, effective_caster_owner, target_owner);
+        if target_is_ally && !self.fps_force_fire_held {
+            if self.fps_magnet_held == Some(tid) {
+                self.fps_magnet_held = None;
+                if !self.fps_magnet_falling.contains(&tid) {
+                    self.fps_magnet_falling.push(tid);
+                }
             }
             return;
         }
@@ -7239,6 +7784,35 @@ impl Simulation {
                         None
                     }
                 });
+            // Any live ground unit/infantry directly under the falling hull is
+            // crushed on touchdown, even over flat, clear terrain.
+            let hit_under_units: Vec<(u64, InternedId, i32)> = self
+                .substrate
+                .entities
+                .values()
+                .filter(|entity| {
+                    entity.stable_id() != fid
+                        && matches!(
+                            entity.category(),
+                            EntityCategory::Unit | EntityCategory::Infantry
+                        )
+                        && entity.lifecycle.object_alive()
+                        && !entity.lifecycle.in_limbo()
+                        && entity.health.current() > 0
+                })
+                .filter_map(|entity| {
+                    let xy = crate::sim::movement::ground_pose::position_world_xy(
+                        &entity.position,
+                    );
+                    let dx = xy[0] as f32 / 256.0 - fx;
+                    let dz = xy[1] as f32 / 256.0 - fz;
+                    (dx * dx + dz * dz <= 0.90 * 0.90).then_some((
+                        entity.stable_id(),
+                        entity.owner(),
+                        entity.health.current(),
+                    ))
+                })
+                .collect();
             let near_cliff_or_rock = self.resolved_terrain.as_ref().is_some_and(|t| {
                 let c_lvl = t.cell(rx, ry).map_or(0, |c| c.level as i8);
                 (-1_i16..=1).any(|dy| {
@@ -7300,7 +7874,11 @@ impl Simulation {
                     );
                 let fatal_terrain_crash =
                     is_rock_or_wall || near_cliff_or_rock || has_wall_overlay || has_terrain_prop;
-                let crash_dmg = if hit_struct.is_some() || drown || fatal_terrain_crash {
+                let crash_dmg = if hit_struct.is_some()
+                    || !hit_under_units.is_empty()
+                    || drown
+                    || fatal_terrain_crash
+                {
                     before_hp.max(1).saturating_add(10_000)
                 } else {
                     55
@@ -7410,6 +7988,61 @@ impl Simulation {
                     is_explosive: true,
                 });
 
+                // Units under the hull are crushed outright: a dropped tank
+                // that lands on another tank destroys it directly.
+                for (under_id, under_owner, under_before_hp) in &hit_under_units {
+                    let under_lethal = under_before_hp.max(1).saturating_add(10_000);
+                    self.apply_fps_crash_damage(
+                        *under_id,
+                        under_lethal,
+                        caster_id,
+                        shooter_house,
+                        crush_wh_id,
+                        rules,
+                        overlay_registry,
+                        effects,
+                    );
+                    let (under_after_hp, under_alive) = self
+                        .substrate
+                        .entities
+                        .get(*under_id)
+                        .map_or((0, false), |e| {
+                            (
+                                e.health.current(),
+                                e.lifecycle.object_alive() && e.health.current() > 0,
+                            )
+                        });
+                    let under_dmg = (*under_before_hp - under_after_hp).max(0);
+                    let under_killed = *under_before_hp > 0 && !under_alive;
+                    let under_is_enemy = *under_owner != effective_caster_owner
+                        && !self.house_alliances.is_allied(
+                            &self.interner,
+                            effective_caster_owner,
+                            *under_owner,
+                        );
+                    let (under_val, under_kind) = self.fps_target_meta(*under_id, rules);
+                    self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                    self.fps_impact_events.push(FpsImpactEvent {
+                        seq: self.fps_impact_seq,
+                        start_pos: [fx, wy + 1.5, fz],
+                        hit_pos: [fx, wy + 0.2, fz],
+                        target_id: Some(*under_id),
+                        target_value: under_val,
+                        target_kind: under_kind,
+                        hit_enemy: under_is_enemy,
+                        killed: under_killed,
+                        damage_dealt: if under_killed {
+                            under_dmg.max(under_before_hp.max(1))
+                        } else {
+                            under_dmg
+                        },
+                        color: [1.0, 0.5, 0.2],
+                        is_beam: false,
+                        is_electric: false,
+                        is_explosive: true,
+                    });
+                }
+
                 // Dropping a tank onto a building deals original Crush/Super damage equal to falling tank strength * FallingDamageMultiplier (100% vs all building armors).
                 if let Some((bld_id, bld_owner, bld_before_hp, _)) = hit_struct {
                     let bld_crash_dmg = fall_dmg.max(1);
@@ -7458,6 +8091,105 @@ impl Simulation {
             }
         }
         self.fps_magnet_falling = still_falling;
+    }
+
+    /// Per-tick FPS steps that belong to individual Allied/Soviet/Yuri units:
+    /// Mirage camouflage, driven-vehicle crush, virus clouds, Mastermind
+    /// overload and Flying Disc hover. All are no-ops for other pilots.
+    fn step_fps_special_unit_steps(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: FrameEffects<'_>,
+    ) {
+        // Virus clouds persist in the world even while the player is not
+        // piloting, so step them before the pilot guard.
+        let mut state = std::mem::take(&mut self.fps_sov_yuri_state);
+        let _ = fps_units_sov_yuri::fps_step_virus_clouds(
+            self,
+            &mut state,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        self.fps_sov_yuri_state = state;
+        let Some(pilot) = self.fps_controlled_entity else {
+            return;
+        };
+        let Some((type_upper, category)) =
+            self.substrate.entities.get(pilot).map(|entity| {
+                (
+                    self.interner.resolve(entity.type_ref()).to_ascii_uppercase(),
+                    entity.category(),
+                )
+            })
+        else {
+            return;
+        };
+        let moving = self
+            .fps_direct_move
+            .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6);
+        let firing = self.fps_firing_held;
+        if type_upper == "MGTK" {
+            fps_units_allied::fps_step_mirage_disguise(
+                self, pilot, moving, firing, rules,
+            );
+        }
+        if category == EntityCategory::Unit && moving {
+            let _ = fps_units_allied::fps_step_vehicle_crush(
+                self,
+                pilot,
+                rules,
+                overlay_registry,
+                effects,
+            );
+        }
+        // Gattling decay only when the trigger is released and no shot is
+        // pending; the existing spin-up stays in the fire path.
+        if type_upper == "GATT" && !firing && self.fps_fire_cooldown_ticks == 0 {
+            let _ = fps_units_sov_yuri::fps_gattling_spin_down(self, pilot, rules, effects);
+        }
+        let force_fire = self.fps_force_fire_held;
+        // Take the mode state out so the borrow checker sees the world and its
+        // Soviet/Yuri FPS state as disjoint owners.
+        let mut state = std::mem::take(&mut self.fps_sov_yuri_state);
+        let _ = fps_units_sov_yuri::fps_step_mastermind_overload(
+            self,
+            &mut state,
+            pilot,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        if type_upper == "DISK" {
+            let _ = fps_units_sov_yuri::fps_step_floating_disc_hover(
+                self,
+                &mut state,
+                pilot,
+                force_fire,
+                rules,
+                overlay_registry,
+                effects,
+            );
+        }
+        self.fps_sov_yuri_state = state;
+        if matches!(
+            type_upper.as_str(),
+            "V3" | "DRED" | "DREAD" | "BSUB" | "CARRIER" | "DEST"
+        ) && self
+            .substrate
+            .entities
+            .get(pilot)
+            .is_some_and(|e| e.spawn_manager.is_some())
+        {
+            crate::sim::spawn_manager::spawn_manager_ai(
+                self,
+                rules,
+                pilot,
+                overlay_registry,
+                effects,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7569,10 +8301,27 @@ impl Simulation {
             }
         }
         self.fps_fire_cooldown_ticks = self.fps_fire_cooldown_ticks.saturating_sub(1);
+        self.fps_passenger_cooldowns.retain(|_, cd| {
+            *cd = cd.saturating_sub(1);
+            *cd > 0
+        });
+        if self.fps_firing_held
+            && let Some((tid, orig, d)) = self.fps_open_topped_last_aim
+            && self.fps_controlled_entity == Some(tid)
+        {
+            let _ = self.spawn_open_topped_ready_passengers(
+                tid,
+                orig,
+                d,
+                self.fps_force_fire_held,
+                rules,
+            );
+        }
         self.fps_magnet_cooldown = self.fps_magnet_cooldown.saturating_sub(1);
         self.step_fps_deployed_infantry(rules, overlay_registry, effects);
         self.step_fps_magnetron(rules, overlay_registry, effects);
         self.step_fps_magnet_falling(rules, overlay_registry, effects);
+        self.step_fps_special_unit_steps(rules, overlay_registry, effects);
         if self.fps_bullets.is_empty() {
             return;
         }
@@ -7720,7 +8469,13 @@ impl Simulation {
                             hit_wall_cell = None;
                             break;
                         }
-                        if dist >= 0.35 && py <= ground_y + 0.04 {
+                        // Melee bites/pounces start at the body and must reach a
+                        // soldier/dog under the crosshair, so the terrain floor
+                        // never intercepts them first.
+                        if b.melee_kind.is_none()
+                            && dist >= 0.35
+                            && py <= ground_y + 0.04
+                        {
                             best_t = t;
                             hit_terrain = true;
                             hit_wall_cell = None;
@@ -7752,8 +8507,9 @@ impl Simulation {
                     if !is_ally {
                         continue;
                     }
-                } else if is_ally && cat != EntityCategory::Structure {
-                    // Let bullets pass safely past teammates near the muzzle, while buildings still block.
+                } else if is_ally && !b.force_fire {
+                    // Default: no friendly damage. A bullet passes safely past
+                    // teammates and their structures unless Ctrl force-fires.
                     continue;
                 }
                 let raw_name = self.interner.resolve(ent.type_ref());
@@ -7885,7 +8641,7 @@ impl Simulation {
                             .get(tid)
                             .map_or(before_hp, |e| e.health.current());
                         damage_dealt = (after_hp - before_hp).max(0);
-                    } else if hit_enemy || is_ivan_bomb {
+                    } else if hit_enemy || b.force_fire || is_ivan_bomb {
                         // Stream B: MindControl / IvanBomb / Parasite / Temporal
                         // warheads are inert on the ordinary damage arm. The
                         // shared detonation adapter claims those impacts; the
@@ -7917,6 +8673,7 @@ impl Simulation {
                                 b.damage,
                                 None,
                                 hit_pos,
+                                b.force_fire,
                                 rules,
                                 overlay_registry,
                                 effects,
@@ -7928,7 +8685,7 @@ impl Simulation {
                                 .entities
                                 .get(tid)
                                 .is_none_or(|e| !e.lifecycle.object_alive());
-                        } else if hit_enemy {
+                        } else if hit_enemy || b.force_fire {
                             // Stream A melee shapes: a dog's retail bite is
                             // lethal only to infantry (0 otherwise), replacing
                             // the old unconditional 4; the Brute and Terror
@@ -7984,6 +8741,23 @@ impl Simulation {
                             };
                         }
                     }
+                    // A VIRUS kill leaves a timed poison cloud at the corpse.
+                    if killed
+                        && target_cat == EntityCategory::Infantry
+                        && b.shooter_id != 0
+                    {
+                        let mut sov_state =
+                            std::mem::take(&mut self.fps_sov_yuri_state);
+                        let _ = fps_units_sov_yuri::fps_virus_on_kill_spawn_cloud(
+                            self,
+                            &mut sov_state,
+                            b.shooter_id,
+                            tid,
+                            b.force_fire,
+                            rules,
+                        );
+                        self.fps_sov_yuri_state = sov_state;
+                    }
                 }
 
                 // Trigger authentic area/splash damage for explosive shells, rockets, or ground hits
@@ -8019,7 +8793,7 @@ impl Simulation {
                             }
                             let is_ally = e.owner() == effective_shooter_owner
                                 || self.house_alliances.is_allied(&self.interner, effective_shooter_owner, e.owner());
-                            if is_ally {
+                            if is_ally && !b.force_fire {
                                 return None;
                             }
                             let (ex, ez) = if e.category() == EntityCategory::Structure {
@@ -8060,7 +8834,8 @@ impl Simulation {
                         (hit_pos[2] * 256.0).round() as i32,
                         z_lep,
                     );
-                    let _ = crate::sim::combat::world_receiver::apply_area_damage(
+                    let exclude_owner = (!b.force_fire).then_some(effective_shooter_owner);
+                    let _ = crate::sim::combat::world_receiver::apply_area_damage_excluding_allies_of(
                         self,
                         rules,
                         overlay_registry,
@@ -8069,6 +8844,7 @@ impl Simulation {
                         warhead,
                         true,
                         (b.shooter_id, b.shooter_house, b.warhead_id),
+                        exclude_owner,
                         effects,
                     );
                     for (eid, before_hp, epos) in pre_splash {
@@ -8540,6 +9316,7 @@ impl Simulation {
             fps_viewer_house: None,
             fps_direct_move: None,
             fps_firing_held: false,
+            fps_force_fire_held: false,
             fps_bullets: Vec::new(),
             fps_impact_events: Vec::new(),
             fps_impact_seq: 0,
@@ -8556,6 +9333,9 @@ impl Simulation {
             fps_magnet_casters: BTreeMap::new(),
             fps_magnet_cooldown: 0,
             fps_entity_local_bounds: std::collections::HashMap::new(),
+            fps_sov_yuri_state: fps_units_sov_yuri::FpsSovYuriModeState::default(),
+            fps_passenger_cooldowns: BTreeMap::new(),
+            fps_open_topped_last_aim: None,
             production: ProductionState::default(),
             terrain_objects: Default::default(),
             ore_growth_config: crate::sim::ore_growth::OreGrowthConfig::disabled(),
