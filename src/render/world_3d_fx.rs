@@ -445,9 +445,10 @@ impl Vfx3dState {
                 (color[2] * 0.65 + 0.22).min(1.0),
             ]
         };
+        let jitter_y = self.next_rand() * 0.07;
         self.smoke.push(SmokePuff {
             pos: spawn,
-            vel: back * 0.20 + Vec3::Y * (0.10 + self.next_rand() * 0.07),
+            vel: back * 0.20 + Vec3::Y * (0.10 + jitter_y),
             radius: if heavy { 0.105 } else { 0.055 },
             color: tint,
             alpha: if heavy { 0.50 } else { 0.40 },
@@ -1105,9 +1106,12 @@ pub fn push_missile_dart_3d(
     let f = dir.normalize_or(Vec3::Y);
     let scale = scale.max(0.25);
     let cam_forward = cam_right.cross(cam_up).normalize_or(Vec3::NEG_Z);
-    let side = f
-        .cross(cam_forward)
-        .normalize_or_else(|| f.cross(Vec3::Y).normalize_or(Vec3::X));
+    let cross_fwd = f.cross(cam_forward);
+    let side = if cross_fwd.length_squared() > 1e-6 {
+        cross_fwd.normalize()
+    } else {
+        f.cross(Vec3::Y).normalize_or(Vec3::X)
+    };
     let up = side.cross(f).normalize_or(cam_up);
     let len = 1.02 * scale;
     let r = 0.060 * scale;
@@ -1202,9 +1206,12 @@ pub fn push_falling_bomb_3d(
 ) {
     let f = dir.normalize_or(Vec3::NEG_Y);
     let scale = scale.max(0.25);
-    let side = f
-        .cross(Vec3::Y)
-        .normalize_or_else(|| f.cross(cam_up).normalize_or(Vec3::X));
+    let cross_up = f.cross(Vec3::Y);
+    let side = if cross_up.length_squared() > 1e-6 {
+        cross_up.normalize()
+    } else {
+        f.cross(cam_up).normalize_or(Vec3::X)
+    };
     let up = side.cross(f).normalize_or(cam_up);
     let len = 0.74 * scale;
     let r = 0.085 * scale;

@@ -128,7 +128,7 @@ fn push_projectile_voxel_model(
         let Some(model) = unit_atlas.model(name) else {
             continue;
         };
-        let Some(body) = model.body().as_ref() else {
+        let Some(body) = model.body() else {
             continue;
         };
         let vxl_dir = basis.inverse().transform_vector3(dir).normalize_or(Vec3::X);
@@ -894,6 +894,8 @@ pub(super) fn render_3d_tactical_pass(
                     foot_min_xz: [cx - 0.5, cz - 0.5],
                     foot_max_xz: [cx + 0.5, cz + 0.5],
                     max_top_y: ey + 0.5,
+                    entity_id: Some(entity.stable_id()),
+                    airborne_jumpjet: false,
                 });
                 let raw_t = interner.resolve(entity.type_ref());
                 let upper = raw_t.to_ascii_uppercase();
@@ -2765,9 +2767,9 @@ pub(super) fn render_3d_tactical_pass(
                             {
                                 (
                                     "DMISL",
-                                    entity
-                                        .spawn_manager
-                                        .as_ref()
+                                    sim.entities()
+                                        .get(entity.stable_id())
+                                        .and_then(|e| e.spawn_manager.as_ref())
                                         .map(|m| {
                                             m.slots()
                                                 .iter()
