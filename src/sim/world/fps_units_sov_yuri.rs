@@ -36,9 +36,7 @@ use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::rules::weapon_type::WeaponType;
 use crate::sim::combat::combat_weapon;
-use crate::sim::combat::{
-    EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TargetKind,
-};
+use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags, TargetKind};
 use crate::sim::components::NavTargetRef;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
@@ -207,14 +205,8 @@ fn cell_distance_cells(a: (u16, u16), b: (u16, u16)) -> f32 {
 fn entity_distance_cells(sim: &Simulation, a: u64, b: u64) -> Option<f32> {
     let a = sim.substrate.entities.get(a)?;
     let b = sim.substrate.entities.get(b)?;
-    let ca = crate::sim::movement::ground_pose::object_get_coords(
-        a,
-        sim.resolved_terrain.as_ref(),
-    );
-    let cb = crate::sim::movement::ground_pose::object_get_coords(
-        b,
-        sim.resolved_terrain.as_ref(),
-    );
+    let ca = crate::sim::movement::ground_pose::object_get_coords(a, sim.resolved_terrain.as_ref());
+    let cb = crate::sim::movement::ground_pose::object_get_coords(b, sim.resolved_terrain.as_ref());
     let dx = f64::from(ca.x) - f64::from(cb.x);
     let dy = f64::from(ca.y) - f64::from(cb.y);
     Some(((dx * dx + dy * dy).sqrt() / 256.0) as f32)
@@ -244,8 +236,19 @@ fn aim_world(sim: &Simulation, aim: &FpsSovYuriAim) -> [f32; 3] {
         .unwrap_or([0.0, 0.0, 0.0])
 }
 
-fn tracer(sim: &Simulation, from: u64, to: u64, color: [f32; 3], hostile: bool) -> Option<([f32; 3], [f32; 3], [f32; 3], bool)> {
-    Some((entity_world(sim, from)?, entity_world(sim, to)?, color, hostile))
+fn tracer(
+    sim: &Simulation,
+    from: u64,
+    to: u64,
+    color: [f32; 3],
+    hostile: bool,
+) -> Option<([f32; 3], [f32; 3], [f32; 3], bool)> {
+    Some((
+        entity_world(sim, from)?,
+        entity_world(sim, to)?,
+        color,
+        hostile,
+    ))
 }
 
 /// The target cell or entity an aim names, for the spawn-manager's
@@ -296,16 +299,16 @@ fn nearest_live_in_range(
     best.map(|(_, id)| id)
 }
 
-fn aimed_live(sim: &Simulation, aim: &FpsSovYuriAim, predicate: impl Fn(&GameEntity) -> bool) -> Option<u64> {
+fn aimed_live(
+    sim: &Simulation,
+    aim: &FpsSovYuriAim,
+    predicate: impl Fn(&GameEntity) -> bool,
+) -> Option<u64> {
     aim.target_id
         .filter(|&id| is_live(sim, id) && sim.substrate.entities.get(id).is_some_and(predicate))
 }
 
-fn cell_in_foundation(
-    cell: (u16, u16),
-    building_cell: (u16, u16),
-    dimensions: (u16, u16),
-) -> bool {
+fn cell_in_foundation(cell: (u16, u16), building_cell: (u16, u16), dimensions: (u16, u16)) -> bool {
     cell.0 >= building_cell.0
         && cell.1 >= building_cell.1
         && cell.0 < building_cell.0.saturating_add(dimensions.0.max(1))
@@ -375,9 +378,7 @@ pub fn fps_sov_yuri_interact_f(
         }
         "INIT" => interact_initiate(sim, id, rules, overlay_registry, effects),
         "ENGI" => interact_engineer(sim, id, &aim, rules, overlay_registry, effects),
-        "TERROR" | "DTRUCK" => {
-            interact_suicide(sim, id, &upper, rules, overlay_registry, effects)
-        }
+        "TERROR" | "DTRUCK" => interact_suicide(sim, id, &upper, rules, overlay_registry, effects),
         _ => FpsSovYuriOutcome::default(),
     }
 }
@@ -396,16 +397,16 @@ fn interact_tesla_trooper(
     // repeated F press refreshes the ring instead of doing nothing.
     let _ = sim.assign_target_represented(id, None, rules, None, effects);
     if !sim.acquire_adjacent_tesla_coil(id, rules, overlay_registry, effects) {
-        return FpsSovYuriOutcome::consumed("附近没有可充能的特斯拉线圈");
+        return FpsSovYuriOutcome::silent();
     }
-    let Some(coil) = sim
-        .substrate
-        .entities
-        .get(id)
-        .and_then(|entity| match entity.attack_target.target() {
-            Some(TargetKind::Entity(target)) => Some(target),
-            _ => None,
-        })
+    let Some(coil) =
+        sim.substrate
+            .entities
+            .get(id)
+            .and_then(|entity| match entity.attack_target.target() {
+                Some(TargetKind::Entity(target)) => Some(target),
+                _ => None,
+            })
     else {
         return FpsSovYuriOutcome::consumed("特斯拉线圈已失效");
     };
@@ -413,7 +414,8 @@ fn interact_tesla_trooper(
     // charger list, then Building4400F9 samples the overpower latch.
     sim.substrate
         .electric_assault_detonation(id, Some(coil), rules.ares_form());
-    let (interner, substrate, power_states) = (&sim.interner, &mut sim.substrate, &sim.power_states);
+    let (interner, substrate, power_states) =
+        (&sim.interner, &mut sim.substrate, &sim.power_states);
     Simulation::update_tesla_charge(interner, substrate, power_states, coil, rules);
     let overpowered = sim
         .substrate
@@ -455,7 +457,7 @@ fn interact_ivan(
         })
     });
     let Some(target) = target else {
-        return FpsSovYuriOutcome::consumed("附近没有可放置炸弹的目标");
+        return FpsSovYuriOutcome::silent();
     };
     if sim
         .substrate
@@ -510,7 +512,7 @@ fn interact_war_miner(
         .and_then(|entity| entity.miner.as_ref())
         .is_some_and(|miner| miner.is_full())
     {
-        return FpsSovYuriOutcome::consumed("矿舱已满，请返回精炼厂");
+        return FpsSovYuriOutcome::consumed("矿舱已满");
     }
     match crate::sim::world::fps_specials_a::fps_harvest_ore_step(
         sim,
@@ -541,7 +543,10 @@ fn interact_transport(
             return FpsSovYuriOutcome::consumed("运输单位已失效");
         };
         (
-            carrier.passenger_role().cargo().map_or(0, |cargo| cargo.count()),
+            carrier
+                .passenger_role()
+                .cargo()
+                .map_or(0, |cargo| cargo.count()),
             carrier.owner(),
         )
     };
@@ -552,19 +557,11 @@ fn interact_transport(
         ) && is_ally(sim, carrier_owner, entity.owner())
     };
     let aimed = aimed_live(sim, aim, |entity| {
-        eligible(entity)
-            && entity
-                .passenger_role()
-                .inside_transport_id()
-                .is_none()
+        eligible(entity) && entity.passenger_role().inside_transport_id().is_none()
     });
     let target = aimed.or_else(|| {
         nearest_live_in_range(sim, rules, id, TRANSPORT_INTERACT_RANGE_CELLS, |entity| {
-            eligible(entity)
-                && entity
-                    .passenger_role()
-                    .inside_transport_id()
-                    .is_none()
+            eligible(entity) && entity.passenger_role().inside_transport_id().is_none()
         })
     });
     if let Some(passenger) = target {
@@ -593,10 +590,10 @@ fn interact_transport(
             outcome.new_attached_id = Some(passenger);
             return outcome;
         }
-        return FpsSovYuriOutcome::consumed("乘客无法登车（舱位不足或状态不符）");
+        return FpsSovYuriOutcome::consumed("乘客无法登车");
     }
     if cargo_count == 0 {
-        return FpsSovYuriOutcome::consumed("附近没有可搭载的友军，货舱为空");
+        return FpsSovYuriOutcome::silent();
     }
     fps_transport_unload(sim, id, rules, overlay_registry, effects);
     FpsSovYuriOutcome::consumed(format!("正在卸下 {cargo_count} 名乘客"))
@@ -648,14 +645,18 @@ fn interact_initiate(
         .get(id)
         .is_some_and(|entity| entity.lifecycle.in_limbo())
     {
-        let host = sim.substrate.entities.iter_sorted().find_map(|(building_id, building)| {
-            building
-                .passenger_role()
-                .occupants()
-                .ids()
-                .contains(&id)
-                .then_some(building_id)
-        });
+        let host = sim
+            .substrate
+            .entities
+            .iter_sorted()
+            .find_map(|(building_id, building)| {
+                building
+                    .passenger_role()
+                    .occupants()
+                    .ids()
+                    .contains(&id)
+                    .then_some(building_id)
+            });
         let Some(host) = host else {
             return FpsSovYuriOutcome::consumed("当前不在可撤离的建筑内");
         };
@@ -676,7 +677,7 @@ fn interact_initiate(
     if sim.foot_enter_nearest_occupiable(id, rules, overlay_registry, effects) {
         FpsSovYuriOutcome::consumed("正在进入可驻守建筑")
     } else {
-        FpsSovYuriOutcome::consumed("附近没有可驻守建筑")
+        FpsSovYuriOutcome::silent()
     }
 }
 
@@ -699,7 +700,7 @@ fn interact_engineer(
         })
     });
     let Some(target) = target else {
-        return FpsSovYuriOutcome::consumed("附近没有可作业的建筑");
+        return FpsSovYuriOutcome::silent();
     };
     let Some(action) = sim.engineer_building_action(id, target, rules) else {
         return FpsSovYuriOutcome::consumed("无法对该建筑执行工程作业");
@@ -733,11 +734,7 @@ fn interact_engineer(
     let on_foundation = entity_cell(sim, id).is_some_and(|engineer_cell| {
         entity_cell(sim, target).is_some_and(|building_cell| {
             object_of(sim, target, rules).is_some_and(|object| {
-                cell_in_foundation(
-                    engineer_cell,
-                    building_cell,
-                    object.foundation.dimensions(),
-                )
+                cell_in_foundation(engineer_cell, building_cell, object.foundation.dimensions())
             })
         })
     });
@@ -902,9 +899,9 @@ fn war_miner_return_to_refinery(
     ) else {
         return FpsSovYuriOutcome::consumed("没有可用的精炼厂");
     };
-    if let Some(credits) = crate::sim::world::fps_specials_a::fps_unload_miner_if_at_refinery(
-        sim, id, rules,
-    ) {
+    if let Some(credits) =
+        crate::sim::world::fps_specials_a::fps_unload_miner_if_at_refinery(sim, id, rules)
+    {
         let mut outcome =
             FpsSovYuriOutcome::consumed(format!("已自动返回精炼厂倒矿（+{credits} 资金）"));
         outcome.new_attached_id = Some(bay);
@@ -954,35 +951,24 @@ pub fn fps_boris_laser_airstrike(
     if upper != "BORIS" {
         return None;
     }
-    if state
-        .boris_mode
-        .get(&id)
-        .copied()
-        .unwrap_or_default()
-        != FpsBorisWeaponMode::LaserAirstrike
+    if state.boris_mode.get(&id).copied().unwrap_or_default() != FpsBorisWeaponMode::LaserAirstrike
     {
         return None;
     }
     let Some(target) = aim.target_id else {
-        sim.airstrike_clear_target(id, rules, effects);
-        return Some(FpsSovYuriOutcome::consumed(
-            "激光空袭模式：请瞄准可打击建筑（按 R 切回步枪）",
-        ));
+        // A missed pick must not drop a live designation: the beam and tint
+        // stay until `airstrike_clear_target` (R) or the target dies. Consume
+        // the click silently; a repeated tutorial line is pure HUD noise.
+        return Some(FpsSovYuriOutcome::silent());
     };
     let Some(target_entity) = sim.substrate.entities.get(target) else {
-        sim.airstrike_clear_target(id, rules, effects);
-        return Some(FpsSovYuriOutcome::consumed(
-            "激光空袭模式：请瞄准可打击建筑（按 R 切回步枪）",
-        ));
+        return Some(FpsSovYuriOutcome::silent());
     };
     if target_entity.category() != EntityCategory::Structure
         || !target_entity.lifecycle.object_alive()
         || target_entity.health.current() <= 0
     {
-        sim.airstrike_clear_target(id, rules, effects);
-        return Some(FpsSovYuriOutcome::consumed(
-            "激光空袭模式：只能对建筑使用空袭指示（按 R 切回步枪）",
-        ));
+        return Some(FpsSovYuriOutcome::consumed("空袭指示仅限敌方建筑"));
     }
     let Some((owner, max_laser_range)) = sim.substrate.entities.get(id).map(|entity| {
         let tier = entity.veterancy.rank();
@@ -1003,38 +989,27 @@ pub fn fps_boris_laser_airstrike(
         return Some(FpsSovYuriOutcome::consumed("空袭单位已失效"));
     };
     if !aim.force_fire && is_ally(sim, owner, target_entity.owner()) {
-        sim.airstrike_clear_target(id, rules, effects);
         return Some(FpsSovYuriOutcome::consumed("不能对友军建筑呼叫空袭"));
     }
     if let Some(dist_cells) = entity_to_target_cells(sim, rules, id, target)
         && dist_cells > max_laser_range
     {
-        sim.airstrike_clear_target(id, rules, effects);
         return Some(FpsSovYuriOutcome::consumed(format!(
-            "超出激光指示距离（目标 {dist_cells:.1} 格，最大 {max_laser_range:.1} 格）"
+            "超出激光指示距离（{dist_cells:.1} 格）"
         )));
     }
-    let linked = sim
-        .substrate
-        .entities
-        .get(id)
-        .is_some_and(|entity| entity.airstrike_link().is_some() || entity.has_airstrike_marker());
+    let linked =
+        sim.substrate.entities.get(id).is_some_and(|entity| {
+            entity.airstrike_link().is_some() || entity.has_airstrike_marker()
+        });
     if !linked {
-        return Some(FpsSovYuriOutcome::consumed("没有可用的空袭支援"));
+        return Some(FpsSovYuriOutcome::consumed("当前无法呼叫空袭"));
     }
     sim.airstrike_detonation(id, Some(target), rules, effects);
-    let mut outcome = FpsSovYuriOutcome::consumed("激光指示已锁定，米格即将空袭");
-    outcome.tracer = Some((
-        entity_world(sim, id).unwrap_or([0.0; 3]),
-        entity_world(sim, target).unwrap_or_else(|| {
-            aim.cell
-                .map(cell_world)
-                .unwrap_or([0.0; 3])
-        }),
-        [1.0, 0.15, 0.1],
-        true,
-    ));
-    Some(outcome)
+    // The continuous beam and target tint are drawn from `airstrike`, not
+    // from a one-frame FPS tracer: keep the fake straight-line flash out of
+    // the world so the real designation reads cleanly.
+    Some(FpsSovYuriOutcome::consumed("激光已锁定，米格即将空袭"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,11 +1041,7 @@ pub fn fps_try_fire_spawner_missiles(
         "V3" => "V3ROCKET",
         "DRED" | "DREAD" => "DMISL",
         "BSUB" => {
-            let cruise_mode = state
-                .boomer_mode
-                .get(&id)
-                .copied()
-                .unwrap_or_default()
+            let cruise_mode = state.boomer_mode.get(&id).copied().unwrap_or_default()
                 == FpsBoomerWeaponMode::CruiseMissile;
             let non_water_aim = aim
                 .target_id
@@ -1081,17 +1052,20 @@ pub fn fps_try_fire_spawner_missiles(
                             .object_type(ent.type_ref(), rules)
                             .is_some_and(|o| o.naval || o.underwater)
                 })
-                || aim.cell.or_else(|| {
-                    aim.world.map(|[wx, _, wz]| {
-                        (wx.max(0.0).floor() as u16, wz.max(0.0).floor() as u16)
-                    })
-                }).is_some_and(|(rx, ry)| {
-                    sim.resolved_terrain.as_ref().is_some_and(|t| {
-                        t.cell(rx, ry).is_some_and(|c| {
-                            c.land_type != crate::rules::terrain_rules::LandType::Water as u8
+                || aim
+                    .cell
+                    .or_else(|| {
+                        aim.world.map(|[wx, _, wz]| {
+                            (wx.max(0.0).floor() as u16, wz.max(0.0).floor() as u16)
                         })
                     })
-                });
+                    .is_some_and(|(rx, ry)| {
+                        sim.resolved_terrain.as_ref().is_some_and(|t| {
+                            t.cell(rx, ry).is_some_and(|c| {
+                                c.land_type != crate::rules::terrain_rules::LandType::Water as u8
+                            })
+                        })
+                    });
             if !cruise_mode && !non_water_aim {
                 return None;
             }
@@ -1099,13 +1073,20 @@ pub fn fps_try_fire_spawner_missiles(
         }
         _ => return None,
     };
-    let target = aim_target_kind(&aim)?;
+    let Some(target) = aim_target_kind(&aim) else {
+        // Nothing aimed: consume the trigger silently rather than firing the
+        // hull gun and printing another "no target" nag line.
+        return Some(FpsSovYuriOutcome::silent());
+    };
     crate::sim::spawn_manager::commit_spawn_manager_pool(sim, id, rules, effects);
     let frame = sim.session.binary_frame() as i32;
     let (slots_len, ready, timer_left, pool_name, mode) = {
         let entity = sim.substrate.entities.get(id)?;
         let manager = entity.spawn_manager.as_ref()?;
-        let pool_name = sim.interner.resolve(manager.spawn_type()).to_ascii_uppercase();
+        let pool_name = sim
+            .interner
+            .resolve(manager.spawn_type())
+            .to_ascii_uppercase();
         (
             manager.slots().len(),
             manager
@@ -1122,14 +1103,11 @@ pub fn fps_try_fire_spawner_missiles(
         return None;
     }
     if ready == 0 || mode == SpawnManagerMode::Returning {
-        return Some(FpsSovYuriOutcome::consumed(format!(
-            "导弹舱装填中（0/{slots_len}）"
-        )));
+        // Reloading: keep the HUD quiet instead of narrating the dock timer.
+        return Some(FpsSovYuriOutcome::silent());
     }
     if timer_left > 0 {
-        return Some(FpsSovYuriOutcome::consumed(format!(
-            "导弹发射器冷却中（{timer_left} 帧）"
-        )));
+        return Some(FpsSovYuriOutcome::silent());
     }
     let prev_mode = mode;
     if let Some(manager) = sim
@@ -1161,22 +1139,14 @@ pub fn fps_try_fire_spawner_missiles(
         .map_or(ready, |manager| manager.count_docked_spawns());
     let launched = ready.saturating_sub(after);
     let msg = if launched > 0 {
-        format!("已发射导弹（发射 {launched}，剩余待发 {after}/{slots_len}）")
+        format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）")
     } else {
-        format!("导弹已锁定目标：{ready}/{slots_len} 枚待发（停稳后立即发射）")
+        format!("待发 {ready}/{slots_len}")
     };
-    let mut outcome = FpsSovYuriOutcome::consumed(msg);
-    outcome.tracer = Some((
-        entity_world(sim, id).unwrap_or([0.0; 3]),
-        match target {
-            TargetKind::Entity(target) => entity_world(sim, target),
-            TargetKind::Cell(rx, ry) => Some(cell_world((rx, ry))),
-        }
-        .unwrap_or([0.0; 3]),
-        [0.85, 0.9, 1.0],
-        true,
-    ));
-    Some(outcome)
+    // The launched `V3ROCKET`/`DMISL`/`CMISL` entities are the visible
+    // projectiles; a straight line from the launcher to the target would
+    // draw over the real flight.
+    Some(FpsSovYuriOutcome::consumed(msg))
 }
 
 // ---------------------------------------------------------------------------
@@ -1486,8 +1456,7 @@ pub fn fps_step_floating_disc_hover(
         return FpsSovYuriOutcome::silent();
     }
     let (is_power_plant, is_refinery) = (object.power > 0, object.refinery);
-    let is_defense =
-        !is_power_plant && !is_refinery && has_primary_weapon(sim, building_id, rules);
+    let is_defense = !is_power_plant && !is_refinery && has_primary_weapon(sim, building_id, rules);
     let frame = sim.session.binary_frame();
     let mut outcome = FpsSovYuriOutcome::silent();
     if is_power_plant {
@@ -1553,17 +1522,15 @@ pub fn fps_magnetron_dual_attack(
         return Some(FpsSovYuriOutcome::consumed("不能对友军使用磁暴光束"));
     }
     match target_category {
-        EntityCategory::Structure => {
-            fps_magnetron_building_beam(
-                sim,
-                id,
-                target_id,
-                force_fire,
-                rules,
-                overlay_registry,
-                effects,
-            )
-        }
+        EntityCategory::Structure => fps_magnetron_building_beam(
+            sim,
+            id,
+            target_id,
+            force_fire,
+            rules,
+            overlay_registry,
+            effects,
+        ),
         EntityCategory::Unit => {
             if fps_magnetron_vehicle_beam(sim, id, target_id, aim_world) {
                 let mut outcome = FpsSovYuriOutcome::consumed("磁暴光束已举起载具");
@@ -1795,10 +1762,7 @@ pub fn fps_yuri_psi_shockwave(
                 return None;
             }
             let object = sim.object_type(entity.type_ref(), rules)?;
-            if object.immune
-                || object.immune_to_psionic_weapons
-                || object.immune_to_psionics
-            {
+            if object.immune || object.immune_to_psionic_weapons || object.immune_to_psionics {
                 return None;
             }
             let cell = (entity.position.rx(), entity.position.ry());
@@ -1898,11 +1862,7 @@ pub fn fps_desolator_radiation_aura_step(
 
 /// `SCHP` Siege Chopper: grounded deploy-fire is available when the type has a
 /// deploy weapon and the aircraft is on the ground.
-pub fn fps_siege_chopper_can_ground_attack(
-    sim: &Simulation,
-    id: u64,
-    rules: &RuleSet,
-) -> bool {
+pub fn fps_siege_chopper_can_ground_attack(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
     if type_name(sim, id).as_deref() != Some("SCHP") {
         return false;
     }
@@ -1992,9 +1952,7 @@ pub fn fps_slave_liberation_check(
         return false;
     }
     let dead = sim.substrate.entities.get(master_id).is_none_or(|master| {
-        !master.lifecycle.object_alive()
-            || master.health.current() <= 0
-            || master.death.is_dying()
+        !master.lifecycle.object_alive() || master.health.current() <= 0 || master.death.is_dying()
     });
     if !dead {
         return false;
@@ -2106,7 +2064,11 @@ pub fn fps_terror_drone_eject_check(
 
 /// The weapon the FPS path should install for a `VIRUS` cloud: the killer's
 /// primary warhead handle, or the stock C4 warhead when none resolves.
-pub fn fps_virus_cloud_warhead(sim: &mut Simulation, id: u64, rules: &RuleSet) -> Option<InternedId> {
+pub fn fps_virus_cloud_warhead(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+) -> Option<InternedId> {
     let entity = sim.substrate.entities.get(id)?;
     let object = sim.object_type(entity.type_ref(), rules)?;
     Some(
@@ -2596,7 +2558,14 @@ Inviso=yes\n\
         (sim, rules)
     }
 
-    fn spawn(sim: &mut Simulation, rules: &RuleSet, kind: &str, owner: &str, rx: u16, ry: u16) -> u64 {
+    fn spawn(
+        sim: &mut Simulation,
+        rules: &RuleSet,
+        kind: &str,
+        owner: &str,
+        rx: u16,
+        ry: u16,
+    ) -> u64 {
         sim.spawn_object(kind, owner, rx, ry, 0, rules)
             .unwrap_or_else(|| panic!("spawn {kind}"))
     }
@@ -2615,14 +2584,34 @@ Inviso=yes\n\
         let boomer = spawn(&mut sim, &rules, "BSUB", "Russians", 12, 10);
         let mut state = FpsSovYuriModeState::default();
 
-        let out = fps_sov_yuri_special_r(&mut sim, &mut state, boris, &rules, None, FrameEffects::default());
+        let out = fps_sov_yuri_special_r(
+            &mut sim,
+            &mut state,
+            boris,
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
         assert!(out.consumed);
-        assert_eq!(state.boris_mode.get(&boris), Some(&FpsBorisWeaponMode::LaserAirstrike));
+        assert_eq!(
+            state.boris_mode.get(&boris),
+            Some(&FpsBorisWeaponMode::LaserAirstrike)
+        );
         assert!(out.message.as_deref().unwrap().contains("激光"));
 
-        let out = fps_sov_yuri_special_r(&mut sim, &mut state, boomer, &rules, None, FrameEffects::default());
+        let out = fps_sov_yuri_special_r(
+            &mut sim,
+            &mut state,
+            boomer,
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
         assert!(out.consumed);
-        assert_eq!(state.boomer_mode.get(&boomer), Some(&FpsBoomerWeaponMode::CruiseMissile));
+        assert_eq!(
+            state.boomer_mode.get(&boomer),
+            Some(&FpsBoomerWeaponMode::CruiseMissile)
+        );
     }
 
     #[test]
@@ -2785,7 +2774,12 @@ Inviso=yes\n\
         let virus = spawn(&mut sim, &rules, "VIRUS", "Americans", 10, 10);
         let victim = spawn(&mut sim, &rules, "GI", "Russians", 10, 11);
         let walker = spawn(&mut sim, &rules, "GI", "Russians", 11, 11);
-        sim.substrate.entities.get_mut(victim).unwrap().health.set(0);
+        sim.substrate
+            .entities
+            .get_mut(victim)
+            .unwrap()
+            .health
+            .set(0);
         let mut state = FpsSovYuriModeState::default();
         assert!(fps_virus_on_kill_spawn_cloud(
             &mut sim, &mut state, virus, victim, false, &rules
@@ -2806,14 +2800,8 @@ Inviso=yes\n\
         let foe = spawn(&mut sim, &rules, "GI", "Russians", 10, 11);
         let ally_before = sim.substrate.entities.get(ally).unwrap().health.current();
         let foe_before = sim.substrate.entities.get(foe).unwrap().health.current();
-        let struck = fps_yuri_psi_shockwave(
-            &mut sim,
-            prime,
-            true,
-            &rules,
-            None,
-            FrameEffects::default(),
-        );
+        let struck =
+            fps_yuri_psi_shockwave(&mut sim, prime, true, &rules, None, FrameEffects::default());
         assert!(struck >= 1);
         assert_eq!(
             sim.substrate.entities.get(ally).unwrap().health.current(),
@@ -2897,7 +2885,10 @@ Inviso=yes\n\
         .expect("LaserAirstrike mode owns the click");
         assert!(out.consumed);
         assert_eq!(out.new_attached_id, None);
-        assert!(out.tracer.is_some());
+        assert!(
+            out.tracer.is_none(),
+            "the real designation beam/tint draws the laser; no fake FPS tracer"
+        );
     }
 
     #[test]
@@ -2952,7 +2943,10 @@ Inviso=yes\n\
             FrameEffects::default(),
         );
         assert!(r1.consumed);
-        assert_eq!(state.boris_mode.get(&boris), Some(&FpsBorisWeaponMode::LaserAirstrike));
+        assert_eq!(
+            state.boris_mode.get(&boris),
+            Some(&FpsBorisWeaponMode::LaserAirstrike)
+        );
 
         // Clicking a tank or blank ground in LaserAirstrike mode NEVER falls through to gun.
         let click_unit = fps_boris_laser_airstrike(
@@ -2989,7 +2983,10 @@ Inviso=yes\n\
             )
             .is_some_and(|o| o.consumed)
         );
-        assert_eq!(sim.substrate.entities.get(b1).unwrap().airstrike_link(), Some(boris));
+        assert_eq!(
+            sim.substrate.entities.get(b1).unwrap().airstrike_link(),
+            Some(boris)
+        );
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
@@ -3002,8 +2999,14 @@ Inviso=yes\n\
             )
             .is_some_and(|o| o.consumed)
         );
-        assert_eq!(sim.substrate.entities.get(b1).unwrap().airstrike_link(), None);
-        assert_eq!(sim.substrate.entities.get(b2).unwrap().airstrike_link(), Some(boris));
+        assert_eq!(
+            sim.substrate.entities.get(b1).unwrap().airstrike_link(),
+            None
+        );
+        assert_eq!(
+            sim.substrate.entities.get(b2).unwrap().airstrike_link(),
+            Some(boris)
+        );
 
         // R back to Rifle clears active airstrike designation immediately.
         let r2 = fps_sov_yuri_special_r(
@@ -3015,8 +3018,14 @@ Inviso=yes\n\
             FrameEffects::default(),
         );
         assert!(r2.consumed);
-        assert_eq!(state.boris_mode.get(&boris), Some(&FpsBorisWeaponMode::Rifle));
-        assert_eq!(sim.substrate.entities.get(b2).unwrap().airstrike_link(), None);
+        assert_eq!(
+            state.boris_mode.get(&boris),
+            Some(&FpsBorisWeaponMode::Rifle)
+        );
+        assert_eq!(
+            sim.substrate.entities.get(b2).unwrap().airstrike_link(),
+            None
+        );
     }
 
     #[test]
@@ -3068,6 +3077,274 @@ Inviso=yes\n\
         assert_eq!(docked_after, 0, "docked V3ROCKET left its launcher bay");
     }
 
+    /// The first launched slot of a spawner parent and its docked child.
+    fn first_launched_child(sim: &Simulation, parent: u64) -> (usize, u64) {
+        sim.substrate
+            .entities
+            .get(parent)
+            .and_then(|entity| entity.spawn_manager.as_ref())
+            .and_then(|manager| {
+                manager
+                    .slots()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, slot)| {
+                        matches!(
+                            slot.state(),
+                            SpawnSlotState::InFlight | SpawnSlotState::KamikazeWait
+                        )
+                        .then(|| slot.spawn().map(|child| (index, child)))
+                        .flatten()
+                    })
+            })
+            .expect("the manager launched a rail missile")
+    }
+
+    fn rocket_of(
+        sim: &Simulation,
+        id: u64,
+    ) -> &crate::sim::movement::rocket_movement::RocketRuntime {
+        sim.substrate
+            .entities
+            .get(id)
+            .and_then(|entity| entity.locomotor.as_ref())
+            .and_then(|locomotor| locomotor.rocket_runtime())
+            .expect("the missile flies on a Rocket locomotor")
+    }
+
+    /// Moving before liftoff cancels the pending V3/Dreadnought/Boomer volley:
+    /// the rail missile goes back to `ReadyDocked` with a fresh rocket so the
+    /// next click launches it again, instead of spending `SpawnRegenRate`.
+    #[test]
+    fn fps_spawner_move_before_liftoff_returns_the_rail_missile() {
+        for kind in ["V3", "DRED", "BSUB"] {
+            let (mut sim, rules) = fixture();
+            let parent = spawn(&mut sim, &rules, kind, "Russians", 10, 10);
+            let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 14, 10);
+            let state = FpsSovYuriModeState::default();
+            let outcome = fps_try_fire_spawner_missiles(
+                &mut sim,
+                &state,
+                parent,
+                aim_at(target),
+                &rules,
+                None,
+                FrameEffects::default(),
+            )
+            .unwrap_or_else(|| panic!("{kind} owns a missile volley"));
+            assert!(outcome.consumed, "{kind}");
+            let (slot_index, child) = first_launched_child(&sim, parent);
+            assert!(
+                !sim.substrate
+                    .entities
+                    .get(child)
+                    .unwrap()
+                    .lifecycle
+                    .in_limbo(),
+                "{kind}: the rocket left the dock"
+            );
+            assert!(
+                rocket_of(&sim, child).is_prelaunch(),
+                "{kind}: the launch starts in pause/tilt/raise"
+            );
+
+            assert!(
+                sim.fps_spawner_abort_prelaunch(parent, &rules, FrameEffects::default()),
+                "{kind}: moving before liftoff cancels the volley"
+            );
+            assert!(
+                sim.substrate
+                    .entities
+                    .get(child)
+                    .unwrap()
+                    .lifecycle
+                    .in_limbo(),
+                "{kind}: the rail missile is docked again"
+            );
+            let manager = sim
+                .substrate
+                .entities
+                .get(parent)
+                .unwrap()
+                .spawn_manager
+                .as_ref()
+                .unwrap();
+            let slot = &manager.slots()[slot_index];
+            assert_eq!(slot.state(), SpawnSlotState::ReadyDocked, "{kind}");
+            assert_eq!(slot.spawn(), Some(child), "{kind}");
+            assert_eq!(manager.mode(), SpawnManagerMode::Idle, "{kind}");
+            assert!(
+                manager.current_target().is_none() && manager.queued_target().is_none(),
+                "{kind}: the target is dropped"
+            );
+            assert!(
+                rocket_of(&sim, child).is_prelaunch(),
+                "{kind}: rocket reset"
+            );
+
+            // The reset destination lets the same child launch on the next
+            // click rather than waiting for regeneration.
+            let again = fps_try_fire_spawner_missiles(
+                &mut sim,
+                &state,
+                parent,
+                aim_at(target),
+                &rules,
+                None,
+                FrameEffects::default(),
+            )
+            .expect("the cancelled volley fires again");
+            assert!(again.consumed, "{kind}");
+            let (_, relaunched) = first_launched_child(&sim, parent);
+            assert_eq!(relaunched, child, "{kind}: the same rocket relaunches");
+            assert!(
+                !sim.substrate
+                    .entities
+                    .get(child)
+                    .unwrap()
+                    .lifecycle
+                    .in_limbo(),
+                "{kind}: the fresh Move_To launched it"
+            );
+        }
+    }
+
+    /// Moving after liftoff never recalls the missile: once the rocket is in
+    /// `Climb`/`Cruise`/`Dive` the helper leaves the volley untouched.
+    #[test]
+    fn fps_spawner_move_after_liftoff_keeps_the_missile_flying() {
+        let (mut sim, rules) = fixture();
+        let v3 = spawn(&mut sim, &rules, "V3", "Russians", 10, 10);
+        let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 14, 10);
+        let state = FpsSovYuriModeState::default();
+        fps_try_fire_spawner_missiles(
+            &mut sim,
+            &state,
+            v3,
+            aim_at(target),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("V3 owns a missile volley");
+        let (_, child) = first_launched_child(&sim, v3);
+        let destination = rocket_of(&sim, child).destination();
+        sim.substrate
+            .entities
+            .get_mut(child)
+            .and_then(|entity| entity.locomotor.as_mut())
+            .and_then(|locomotor| locomotor.rocket_runtime_mut())
+            .unwrap()
+            .set_mission_state_for_test(3);
+
+        assert!(
+            !sim.fps_spawner_abort_prelaunch(v3, &rules, FrameEffects::default()),
+            "a lifted-off missile is never recalled"
+        );
+        let entity = sim.substrate.entities.get(child).unwrap();
+        assert!(
+            !entity.lifecycle.in_limbo(),
+            "the missile stays in the world"
+        );
+        let rocket = rocket_of(&sim, child);
+        assert_eq!(rocket.mission_state_for_test(), 3, "Climb is left alone");
+        assert_eq!(rocket.destination(), destination, "the target is kept");
+    }
+
+    /// Boris' designation and target tint persist from the click through the
+    /// sortie: a missed/unqualified re-click no longer clears them, a same
+    /// target re-click does not summon another wing, and R (the explicit
+    /// `airstrike_clear_target`) ends the beam.
+    #[test]
+    fn boris_designation_and_tint_persist_until_cancel() {
+        let (mut sim, rules) = fixture();
+        let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
+        let building = spawn(&mut sim, &rules, "NAPULS", "Russians", 12, 10);
+        let tank = spawn(&mut sim, &rules, "MTNK", "Russians", 11, 11);
+        let mut state = FpsSovYuriModeState::default();
+        state
+            .boris_mode
+            .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
+
+        let out = fps_boris_laser_airstrike(
+            &mut sim,
+            &state,
+            boris,
+            aim_at(building),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("Laser mode claims the click");
+        assert!(out.consumed);
+        assert!(out.tracer.is_none(), "no one-frame fake laser tracer");
+        assert!(
+            sim.airstrike_designation_coordinates(boris, &rules)
+                .is_some(),
+            "the real beam is drawn from the designation"
+        );
+        assert!(sim.airstrike_tint_active(building), "the target glows");
+        let aircraft = sim.airstrike_aircraft(boris);
+        assert_eq!(aircraft.len(), 2, "one MiG wing");
+
+        // A same-target re-click is a no-op for the live wing.
+        fps_boris_laser_airstrike(
+            &mut sim,
+            &state,
+            boris,
+            aim_at(building),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("re-click is consumed");
+        let still_live = sim.airstrike_aircraft(boris);
+        assert_eq!(still_live, aircraft, "the same target never resets MiGs");
+        assert!(
+            sim.airstrike_designation_coordinates(boris, &rules)
+                .is_some()
+        );
+        assert!(sim.airstrike_tint_active(building));
+
+        // A missed pick and an unqualified unit pick leave the designation.
+        for aim in [FpsSovYuriAim::default(), aim_at(tank)] {
+            let out = fps_boris_laser_airstrike(
+                &mut sim,
+                &state,
+                boris,
+                aim,
+                &rules,
+                None,
+                FrameEffects::default(),
+            )
+            .expect("Laser mode owns every click");
+            assert!(out.consumed);
+            assert!(
+                sim.airstrike_designation_coordinates(boris, &rules)
+                    .is_some(),
+                "the beam survives a missed/ignored pick"
+            );
+            assert!(sim.airstrike_tint_active(building));
+        }
+
+        // R is the explicit cancel: `airstrike_clear_target` stops both.
+        let cancel = fps_sov_yuri_special_r(
+            &mut sim,
+            &mut state,
+            boris,
+            &rules,
+            None,
+            FrameEffects::default(),
+        );
+        assert!(cancel.consumed);
+        assert!(
+            sim.airstrike_designation_coordinates(boris, &rules)
+                .is_none(),
+            "cancel ends the beam"
+        );
+        assert!(!sim.airstrike_tint_active(building), "cancel ends the glow");
+    }
+
     #[test]
     fn boris_laser_enforces_weapon_range_and_updates_feedback() {
         let range_ini = "\
@@ -3095,7 +3372,9 @@ Inviso=yes\n\
         let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 12, 15);
         let far_bldg = spawn(&mut sim, &rules, "BARRACKS", "Russians", 22, 15);
         let mut state = FpsSovYuriModeState::default();
-        state.boris_mode.insert(boris, FpsBorisWeaponMode::LaserAirstrike);
+        state
+            .boris_mode
+            .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
             &state,
@@ -3261,8 +3540,14 @@ Inviso=yes\n\
             fly_h <= 16,
             "G deploy must descend Siege Chopper to ground instead of freezing midair: fly_h={fly_h}"
         );
-        assert!(!ent.landing_for_deploy(), "landing_for_deploy clears at touchdown");
-        assert!(ent.is_fully_deployed(), "Siege Chopper enters deployed cannon stance");
+        assert!(
+            !ent.landing_for_deploy(),
+            "landing_for_deploy clears at touchdown"
+        );
+        assert!(
+            ent.is_fully_deployed(),
+            "Siege Chopper enters deployed cannon stance"
+        );
         assert!(
             fps_siege_chopper_can_ground_attack(&sim, schp, &rules),
             "deployed & grounded SCHP enables siege ground attack"

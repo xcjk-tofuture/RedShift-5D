@@ -398,11 +398,7 @@ impl Simulation {
                     .then_some(id)
                 })
                 .next_back();
-            let target_mut = self
-                .substrate
-                .entities
-                .get_mut(target)
-                .unwrap();
+            let target_mut = self.substrate.entities.get_mut(target).unwrap();
             target_mut.airstrike.link = replacement;
             if replacement.is_none() {
                 target_mut
@@ -622,6 +618,29 @@ impl Simulation {
 
     pub fn airstrike_tint_active(&self, target: u64) -> bool {
         self.substrate.airstrike_tint_active(target)
+    }
+
+    /// The building `owner`'s strike manager is currently designating, if
+    /// any. The beam and tint live exactly as long as this is `Some`.
+    pub fn airstrike_target(&self, owner: u64) -> Option<u64> {
+        self.substrate
+            .entities
+            .get(owner)?
+            .airstrike
+            .manager
+            .as_ref()?
+            .target
+    }
+
+    /// The ordered aircraft ids of `owner`'s current strike (empty when the
+    /// owner has no manager).
+    pub fn airstrike_aircraft(&self, owner: u64) -> Vec<u64> {
+        self.substrate
+            .entities
+            .get(owner)
+            .and_then(|entity| entity.airstrike.manager.as_ref())
+            .map(|manager| manager.aircraft.clone())
+            .unwrap_or_default()
     }
 
     /// Phobos `TechnoExt::GetTintColor`'s airstrike arm

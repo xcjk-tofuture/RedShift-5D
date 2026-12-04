@@ -1155,6 +1155,153 @@ pub(crate) fn kill_all_spawns_with_context(
     }
 }
 
+/// How far above its parent a launched FPS missile may still sit and count
+/// as waiting on its rail. The pause and tilt states hold it at the launch
+/// coordinate and the CMisl raise adds one lepton a frame, so a rocket above
+/// this has lifted off.
+const PRELAUNCH_CLEARANCE_LEPTONS: i32 = 0x100;
+
+impl Simulation {
+    /// FPS move-cancels-launch for a V3, Dreadnought or Boomer.
+    ///
+    /// While the piloted parent is still parked, a click hands the target to
+    /// its spawn manager and the manager launches the real child rockets.
+    /// Driving away in that startup window should cancel the volley instead
+    /// of leaving a rail missile behind. This drops the live and queued
+    /// target, returns the manager to `Idle`, clears its spawn timer and
+    /// limboes every child still in launch startup back into its
+    /// `ReadyDocked` slot with a fresh [`RocketRuntime`], so it does not spend
+    /// `SpawnRegenRate` frames rebuilding.
+    ///
+    /// A child already in `Climb`/`Cruise`/`Dive`, or well clear of the
+    /// parent, has lifted off: the helper leaves the whole volley alone and
+    /// answers `false` so moving never recalls live missiles.
+    ///
+    /// [`RocketRuntime`]: crate::sim::movement::rocket_movement::RocketRuntime
+    pub fn fps_spawner_abort_prelaunch(
+        &mut self,
+        parent_id: u64,
+        rules: &RuleSet,
+        effects: FrameEffects<'_>,
+    ) -> bool {
+        let Some(parent) = self.substrate.entities.get(parent_id) else {
+            return false;
+        };
+        let parent_type = self
+            .interner
+            .resolve(parent.type_ref())
+            .to_ascii_uppercase();
+        if !matches!(parent_type.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
+            return false;
+        }
+        let Some(manager) = parent.spawn_manager.as_ref() else {
+            return false;
+        };
+        let frame = self.session.binary_frame() as i32;
+        let terrain = self.resolved_terrain.as_ref();
+        let parent_z = crate::sim::movement::ground_pose::object_world_z_leptons(parent, terrain);
+        let mut waiting = Vec::new();
+        for (index, slot) in manager.slots().iter().enumerate() {
+            if !matches!(
+                slot.state(),
+                SpawnSlotState::InFlight | SpawnSlotState::KamikazeWait
+            ) {
+                continue;
+            }
+            let Some(child_id) = slot.spawn() else {
+                continue;
+            };
+            let Some(child) = self.substrate.entities.get(child_id) else {
+                continue;
+            };
+            let Some(rocket) = child
+                .locomotor
+                .as_ref()
+                .and_then(|locomotor| locomotor.rocket_runtime())
+            else {
+                // Another pool's type: leave the native manager alone.
+                return false;
+            };
+            let height = crate::sim::movement::ground_pose::object_world_z_leptons(child, terrain);
+            if !rocket.is_prelaunch()
+                || height.wrapping_sub(parent_z) >= PRELAUNCH_CLEARANCE_LEPTONS
+            {
+                return false;
+            }
+            waiting.push((index, child_id));
+        }
+        let target_pending = manager.current_target.is_some() || manager.queued_target.is_some();
+        if waiting.is_empty() && !target_pending {
+            return false;
+        }
+        let context = UninitContext::with_rules(rules).with_effects(effects);
+        for (index, child_id) in waiting {
+            // Detach the slot before Limbo: the child's expiry broadcast
+            // reaches this manager, and a missile slot would otherwise free
+            // itself to `Regenerating`.
+            if let Some(slot) = self
+                .substrate
+                .entities
+                .get_mut(parent_id)
+                .and_then(|parent| parent.spawn_manager.as_mut())
+                .map(|manager| &mut manager.slots[index])
+            {
+                slot.spawn = None;
+                slot.state = SpawnSlotState::ReadyDocked;
+                slot.timer = CdTimer::started(frame, 0);
+            }
+            self.kamikaze.remove(child_id);
+            let _ = self.assign_target_represented(
+                child_id,
+                None,
+                rules,
+                None,
+                FrameEffects::default(),
+            );
+            let _ = self.assign_destination_represented(
+                child_id,
+                None,
+                rules,
+                None,
+                FrameEffects::default(),
+            );
+            self.techno_limbo_with_context(child_id, context);
+            if let Some(rocket) = self
+                .substrate
+                .entities
+                .get_mut(child_id)
+                .and_then(|child| child.locomotor.as_mut())
+                .and_then(|locomotor| locomotor.rocket_runtime_mut())
+            {
+                rocket.reset_docked_launch(self.session.binary_frame());
+            }
+            if let Some(slot) = self
+                .substrate
+                .entities
+                .get_mut(parent_id)
+                .and_then(|parent| parent.spawn_manager.as_mut())
+                .map(|manager| &mut manager.slots[index])
+            {
+                slot.spawn = Some(child_id);
+                slot.state = SpawnSlotState::ReadyDocked;
+                slot.timer = CdTimer::started(frame, 0);
+            }
+        }
+        if let Some(manager) = self
+            .substrate
+            .entities
+            .get_mut(parent_id)
+            .and_then(|parent| parent.spawn_manager.as_mut())
+        {
+            manager.current_target = None;
+            manager.queued_target = None;
+            manager.mode = SpawnManagerMode::Idle;
+            manager.spawn_timer = CdTimer::started(frame, 0);
+        }
+        true
+    }
+}
+
 /// The world behind [`SpawnHost`]: the owner's manager and its children.
 struct WorldSpawn<'a, 'c> {
     sim: &'a mut Simulation,

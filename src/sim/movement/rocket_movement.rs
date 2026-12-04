@@ -131,6 +131,21 @@ impl RocketRuntime {
         (STATE_CLIMB..=STATE_DIVE).contains(&self.mission_state)
     }
 
+    /// Whether the missile is still in its launch startup: idle, paused,
+    /// tilting or in the Boomer's vertical raise, and therefore still on its
+    /// rail or deck. A move-cancelled FPS volley may return it to the dock.
+    pub(crate) fn is_prelaunch(&self) -> bool {
+        !self.is_moving_now()
+    }
+
+    /// Clear a launch that has not left its rail yet: the FPS move-cancel
+    /// restores [`Self::constructed`] so the next [`move_to`] starts a fresh
+    /// flight instead of being refused by the retained destination. This is
+    /// not a native entry point; the native state machine has no cancel.
+    pub(crate) fn reset_docked_launch(&mut self, binary_frame: u32) {
+        *self = Self::constructed(binary_frame);
+    }
+
     /// The MissionTimer "done" test every arm makes: `(rate - remaining) /
     /// rate == 1.0`, skipped as done when the rate is zero. Two int32s divide
     /// to exactly one only when equal, so it is "no time left".
