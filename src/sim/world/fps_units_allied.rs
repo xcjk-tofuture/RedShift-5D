@@ -4161,7 +4161,7 @@ Warhead=SquidWH
 
         // Shooting at empty air well above head (rock_world_y + 0.65) must miss,
         // while shooting through the body center (rock_world_y) must connect.
-        sim.fps_bullets.push(FpsBullet {
+        sim.fps_bullets.push(crate::sim::world::FpsBullet {
             shooter_id: shooter,
             shooter_house: Some(americans),
             shooter_owner: americans,
@@ -4177,8 +4177,8 @@ Warhead=SquidWH
             is_beam: false,
             is_electric: false,
             is_prism: false,
-            is_sonic: false,
-            is_sniper: false,
+            is_dog_bite: false,
+            melee_kind: None,
             is_repair: false,
             is_explosive: false,
             force_fire: false,
@@ -4203,7 +4203,7 @@ Warhead=SquidWH
             "air above flying trooper head must not register a hit"
         );
 
-        sim.fps_bullets.push(FpsBullet {
+        sim.fps_bullets.push(crate::sim::world::FpsBullet {
             shooter_id: shooter,
             shooter_house: Some(americans),
             shooter_owner: americans,
@@ -4219,8 +4219,8 @@ Warhead=SquidWH
             is_beam: false,
             is_electric: false,
             is_prism: false,
-            is_sonic: false,
-            is_sniper: false,
+            is_dog_bite: false,
+            melee_kind: None,
             is_repair: false,
             is_explosive: false,
             force_fire: false,

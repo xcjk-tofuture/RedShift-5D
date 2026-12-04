@@ -9730,7 +9730,7 @@ impl Simulation {
                 let base_y = ((z_lep as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
                     * elev_scale)
                     .max(ground_y);
-                let (mut bmin, mut bmax) = if let Some(&(off_min, off_max)) =
+                let (bmin, bmax) = if let Some(&(off_min, off_max)) =
                     self.fps_entity_local_bounds.get(&eid)
                 {
                     (
