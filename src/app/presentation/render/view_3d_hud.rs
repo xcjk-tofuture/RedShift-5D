@@ -1611,6 +1611,71 @@ pub(super) fn append_3d_tactical_aids(
             push_2d_rank(badges, ent, true, rx, ry);
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 6. AI tactical directive markers (active + pending hover preview)
+    // -------------------------------------------------------------------------
+    append_ai_order_markers(
+        state,
+        frame,
+        live_terrain,
+        fps_unit_id,
+        time_f,
+        cam_forward,
+        cam_right,
+        cam_up,
+        fx_solid_verts,
+        fx_add_verts,
+    );
+}
+
+/// Draw the active delegated directive and the pending `Alt+4..6` hover
+/// preview as terrain-hugging rings, lock frames and thin vertical beams.
+#[allow(clippy::too_many_arguments)]
+fn append_ai_order_markers(
+    state: &AppState,
+    frame: &crate::app::presentation::frame::PresentationFrame,
+    terrain: Option<&ResolvedTerrainGrid>,
+    fps_unit_id: Option<u64>,
+    time_f: f32,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    fx_solid_verts: &mut Vec<FxVertex3D>,
+    fx_add_verts: &mut Vec<FxVertex3D>,
+) {
+    use super::ai_order_markers::{self, MarkerKind, OrderMarker};
+    let fps_1p = state.match_state.input.camera_3d.fps_active
+        && !state.match_state.input.camera_3d.fps_third_person;
+    let draw = |marker: &OrderMarker,
+                    fx_solid: &mut Vec<FxVertex3D>,
+                    fx_add: &mut Vec<FxVertex3D>| {
+        let Some(center) = ai_order_markers::marker_world_center(marker, Some(frame), terrain) else {
+            return;
+        };
+        // Never put a rally pole in the possessor's own first-person view.
+        let self_1p = fps_1p
+            && marker.kind == MarkerKind::Rally
+            && marker.entity.is_some_and(|id| Some(id) == fps_unit_id);
+        ai_order_markers::push_marker_3d(
+            marker,
+            center,
+            terrain,
+            cam_forward,
+            cam_right,
+            cam_up,
+            self_1p,
+            time_f,
+            fx_solid,
+            fx_add,
+        );
+    };
+    if let Some(marker) = ai_order_markers::active_marker(state) {
+        draw(&marker, fx_solid_verts, fx_add_verts);
+    }
+    if let Some(marker) = ai_order_markers::pending_preview(state) {
+        draw(&marker, fx_solid_verts, fx_add_verts);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

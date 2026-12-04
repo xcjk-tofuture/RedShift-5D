@@ -1205,9 +1205,19 @@ pub(super) fn build_ui_instances(
             tactical_line_calls.push(TacticalLineCall::Designation { id, coords, style });
         }
     };
-    let ground_strokes = ferry_lines::build_rings(state, view);
+    let mut ground_strokes = ferry_lines::build_rings(state, view);
+    // Active AI directive area circles and the pending pick's hover preview,
+    // on the same finished-ground pass as the ferry's rings.
+    ground_strokes.extend(super::ai_order_markers::build_ground_strokes(
+        state, view, wall_ms,
+    ));
     let (mut target_line, planning_highlights) = planning_lines::build(state, view, wall_ms);
     target_line.extend(ferry_lines::build_paths(state, view, wall_ms));
+    // Unit lock frames and area centre crosses draw after the ground/objects,
+    // so a moving target stays readable above its sprite.
+    target_line.extend(super::ai_order_markers::build_target_lines(
+        state, view, wall_ms,
+    ));
     let action_lines = crate::app::presentation::target_lines::build_target_line_strokes(
         &state.match_state.match_presentation.target_lines,
         state.match_state.input.planning.active(),
@@ -1478,7 +1488,7 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
     // Only show minimap when radar is online (or no radar_anim = legacy fallback).
     let minimap_visible = crate::app::presentation::sidebar_render::minimap_shown(state);
 
-    let (minimap, viewport_rect, content_boundary) = if minimap_visible {
+    let (minimap, mut viewport_rect, content_boundary) = if minimap_visible {
         match &mut state.match_state.match_presentation.minimap {
             Some(mm) => {
                 let minimap = vec![mm.build_minimap_instance_in_rect(
@@ -1524,6 +1534,30 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
+
+    // Active AI directive over the sidebar radar. The dots go through the
+    // generated-primary projection, so they land on the same pixels the
+    // radar picture does and clip at its letterbox margins.
+    if minimap_visible
+        && let Some(minimap_renderer) = state.match_state.match_presentation.minimap.as_ref()
+    {
+        viewport_rect.extend(
+            super::ai_order_markers::build_minimap_marker_instances(
+                state,
+                minimap_renderer,
+                [
+                    minimap_rect.x,
+                    minimap_rect.y,
+                    minimap_rect.w,
+                    minimap_rect.h,
+                ],
+                [
+                    state.match_state.input.camera_x,
+                    state.match_state.input.camera_y,
+                ],
+            ),
+        );
+    }
 
     let mut chrome = view
         .as_ref()

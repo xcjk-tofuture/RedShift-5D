@@ -50,6 +50,7 @@ mod target_laser_gpu_tests;
 mod view_3d;
 mod view_3d_hud;
 mod ai_order_hud;
+mod ai_order_markers;
 #[cfg(test)]
 pub(crate) use draw_passes::{draw_bridge_shadows, draw_pooled_cell_bodies};
 pub(crate) use draw_passes::{draw_software_cursor, draw_world_window_copy};
@@ -1497,6 +1498,116 @@ fn upload_to_gpu(
                 )
             {
                 push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.98, 0.85, 0.25], 0.90);
+            }
+            // Active AI directive on the bottom-left PiP: area directives show
+            // their real radius outline, unit directives a pulsing cross lock.
+            if let Some(marker) = ai_order_markers::active_marker(state)
+                && let Some((cx, cz, _ground_y)) = ai_order_markers::marker_world_center(
+                    &marker,
+                    Some(frame),
+                    sim.resolved_terrain(),
+                )
+            {
+                let rgb = marker.rgb();
+                let tint = [
+                    f32::from(rgb[0]) / 255.0,
+                    f32::from(rgb[1]) / 255.0,
+                    f32::from(rgb[2]) / 255.0,
+                ];
+                let elev = |x: f32, z: f32| -> f32 {
+                    sim.resolved_terrain()
+                        .and_then(|terrain| {
+                            terrain.cell(
+                                x.floor().max(0.0) as u16,
+                                z.floor().max(0.0) as u16,
+                            )
+                        })
+                        .map_or(0.0, |cell| {
+                            f32::from(cell.level) * crate::map::terrain::ELEVATION_TO_WORLD
+                        })
+                };
+                let pulse = 0.55
+                    + 0.45
+                        * ((crate::app::match_runtime::frame_pacer::wall_clock_ms() as f32 * 0.009)
+                            .sin()
+                            .abs());
+                let area = !marker.unit_target
+                    && marker.kind != ai_order_markers::MarkerKind::Rally;
+                if area {
+                    let (rings, count): ([(f32, bool); 2], usize) = match marker.kind {
+                        ai_order_markers::MarkerKind::Strike => (
+                            [
+                                (marker.inner.max(0.8), false),
+                                (marker.outer.max(2.0), true),
+                            ],
+                            2,
+                        ),
+                        ai_order_markers::MarkerKind::Occupy => (
+                            [
+                                (marker.inner.max(2.0), false),
+                                (marker.outer.max(marker.inner + 1.0), true),
+                            ],
+                            2,
+                        ),
+                        ai_order_markers::MarkerKind::Rally => ([(0.0, false); 2], 0),
+                    };
+                    for &(radius, dashed) in &rings[..count] {
+                        let steps = 32usize;
+                        for index in 0..steps {
+                            if dashed && index % 2 != 0 {
+                                continue;
+                            }
+                            let angle =
+                                index as f32 / steps as f32 * std::f32::consts::TAU;
+                            let x = cx + angle.cos() * radius;
+                            let z = cz + angle.sin() * radius;
+                            if let Some(point) =
+                                project_world_to_pip(x, elev(x, z), z)
+                            {
+                                push_pip_dot(
+                                    &mut fps_pip_overlay,
+                                    point,
+                                    if dashed { 2.0 } else { 2.6 },
+                                    tint,
+                                    if dashed { 0.82 } else { 0.95 },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(center) = project_world_to_pip(cx, elev(cx, cz), cz) {
+                        push_pip_dot(
+                            &mut fps_pip_overlay,
+                            center,
+                            3.2 + 2.2 * pulse,
+                            tint,
+                            1.0,
+                        );
+                    }
+                } else if let Some(center) = project_world_to_pip(cx, elev(cx, cz), cz) {
+                    for (dx, dy) in [(0.0, -6.0), (0.0, 6.0), (-6.0, 0.0), (6.0, 0.0)] {
+                        push_pip_dot(
+                            &mut fps_pip_overlay,
+                            [center[0] + dx, center[1] + dy],
+                            2.4,
+                            tint,
+                            0.92,
+                        );
+                    }
+                    push_pip_dot(
+                        &mut fps_pip_overlay,
+                        center,
+                        3.4 + 2.6 * pulse,
+                        tint,
+                        1.0,
+                    );
+                    push_pip_dot(
+                        &mut fps_pip_overlay,
+                        center,
+                        1.8,
+                        [1.0, 1.0, 1.0],
+                        0.9,
+                    );
+                }
             }
         }
     }

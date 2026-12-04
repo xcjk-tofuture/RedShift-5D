@@ -117,7 +117,7 @@ mod master_frame;
 mod player_rts;
 #[cfg(all(test, tests_sim_world_p_s))]
 mod player_rts_diagnostics;
-pub use player_rts::{RtsDirective, RtsTarget};
+pub use player_rts::{RtsDirective, RtsTarget, player_rts_zone_radii};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use master_frame::FrameStep;
 mod load_object_lifecycle;
@@ -354,6 +354,10 @@ use crate::util::fixed_math::SimFixed;
 /// `ScenarioDescriptor`, and only test builds can construct with this value.
 #[cfg(any(test, feature = "test-support"))]
 const DEFAULT_SIM_SEED: u64 = 0x5EED_CAFE_D15E_A5E5;
+
+/// How long a fired-at FPS target stays "recent" for rally fire coordination.
+/// Local-only state (`fps_recent_target`), never serialized or hashed.
+pub(crate) const FPS_RECENT_TARGET_TICKS: u64 = 90;
 
 /// Result of one deterministic simulation tick.
 #[derive(Debug, Clone, Copy)]
@@ -1616,6 +1620,11 @@ pub struct Simulation {
     /// Entity currently piloted directly by the standalone 3D FPS mode (unhashed, non-serialized).
     #[serde(skip)]
     pub(crate) fps_controlled_entity: Option<u64>,
+    /// Most recent `(target_id, expire_tick)` the FPS player fired at, so
+    /// `RallyForce` escorts can focus the same target. Local-only: never
+    /// serialized or hashed, cleared when possession changes.
+    #[serde(skip)]
+    pub(crate) fps_recent_target: Option<(u64, u64)>,
     /// Local viewer house receiving automatic shroud/fog reveal around the FPS unit (unhashed).
     #[serde(skip)]
     pub(crate) fps_viewer_house: Option<InternedId>,
@@ -4960,6 +4969,7 @@ impl Simulation {
             self.clear_fps_magnet_wave_for(prev_id);
         }
         self.fps_controlled_entity = id;
+        self.fps_recent_target = None;
         self.fps_air_landed = false;
         self.fps_aircraft_rtb = None;
         self.fps_aim_world_hint = None;
@@ -6917,6 +6927,18 @@ impl Simulation {
                 | fps_specials_a::FpsFireAdmission::NotSpecial
         ) {
             return None;
+        }
+        // Remember the live aim/fire target so rally escorts can assist the
+        // player's first-person focus (expires after ~90 ticks).
+        if let Some(tid) = target_id
+            && self
+                .substrate
+                .entities
+                .get(tid)
+                .is_some_and(|target| target.lifecycle.object_alive() && target.health.current() > 0)
+        {
+            self.fps_recent_target =
+                Some((tid, self.session.tick().saturating_add(FPS_RECENT_TARGET_TICKS)));
         }
         // Terrorist / Demolition Truck: `TechnoClass::FireAt`'s Suicide arm
         // damages its owner for Strength and launches no bullet.
@@ -10542,6 +10564,7 @@ impl Simulation {
             rule_handles: None,
             player_rts: None,
             fps_controlled_entity: None,
+            fps_recent_target: None,
             fps_viewer_house: None,
             fps_direct_move: None,
             fps_firing_held: false,

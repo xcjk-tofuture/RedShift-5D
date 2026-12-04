@@ -29,34 +29,36 @@ impl PlayMode {
     }
 }
 
+/// The six AI directives, in Alt+1..6 order. `RallyForce` is a cooperative
+/// order only: Observer mode hides it and refuses its shortcut.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AiOrder {
-    Autonomous,
-    PrecisionStrike,
+    Normal,
+    ActiveDefense,
     PlannedAttack,
+    PrecisionStrike,
     Occupy,
-    Escort,
-    AreaDefense,
+    RallyForce,
 }
 
 impl AiOrder {
     pub(crate) const ALL: [Self; 6] = [
-        Self::Autonomous,
-        Self::PrecisionStrike,
+        Self::Normal,
+        Self::ActiveDefense,
         Self::PlannedAttack,
+        Self::PrecisionStrike,
         Self::Occupy,
-        Self::Escort,
-        Self::AreaDefense,
+        Self::RallyForce,
     ];
 
     pub(crate) const fn shortcut_label(self) -> &'static str {
         match self {
-            Self::Autonomous => "ALT+1",
-            Self::PrecisionStrike => "ALT+2",
+            Self::Normal => "ALT+1",
+            Self::ActiveDefense => "ALT+2",
             Self::PlannedAttack => "ALT+3",
-            Self::Occupy => "ALT+4",
-            Self::Escort => "ALT+5",
-            Self::AreaDefense => "ALT+6",
+            Self::PrecisionStrike => "ALT+4",
+            Self::Occupy => "ALT+5",
+            Self::RallyForce => "ALT+6",
         }
     }
 }
@@ -73,14 +75,20 @@ pub(super) fn ai_order_shortcut(
         return None;
     }
     match key {
-        KeyCode::Digit1 => Some(AiOrder::Autonomous),
-        KeyCode::Digit2 => Some(AiOrder::PrecisionStrike),
+        KeyCode::Digit1 => Some(AiOrder::Normal),
+        KeyCode::Digit2 => Some(AiOrder::ActiveDefense),
         KeyCode::Digit3 => Some(AiOrder::PlannedAttack),
-        KeyCode::Digit4 => Some(AiOrder::Occupy),
-        KeyCode::Digit5 => Some(AiOrder::Escort),
-        KeyCode::Digit6 => Some(AiOrder::AreaDefense),
+        KeyCode::Digit4 => Some(AiOrder::PrecisionStrike),
+        KeyCode::Digit5 => Some(AiOrder::Occupy),
+        KeyCode::Digit6 => Some(AiOrder::RallyForce),
         _ => None,
     }
+}
+
+/// Whether an order exists in the current play mode. Observer commands no
+/// unit and therefore has no "rally the troops" option.
+fn order_allowed_in_mode(order: AiOrder, controls_unit: bool) -> bool {
+    controls_unit || order != AiOrder::RallyForce
 }
 
 pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool {
@@ -96,8 +104,10 @@ pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool 
     if !rts_delegated(state) || state.match_state.paused() {
         return false;
     }
-    issue_ai_order(state, order);
-    true
+    if !order_allowed_in_mode(order, play_mode(state).controls_unit()) {
+        return false;
+    }
+    issue_ai_order(state, order)
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +199,31 @@ pub(crate) fn rts_delegated(state: &AppState) -> bool {
         .is_some_and(|runtime| runtime.simulation.player_rts_delegated())
 }
 
+/// Orders drawn and clickable in the current play mode: all six while a unit
+/// is controlled, the first five in Observer (no `RallyForce`).
+fn visible_orders_for(controls_unit: bool) -> &'static [AiOrder] {
+    if controls_unit {
+        &AiOrder::ALL
+    } else {
+        &AiOrder::ALL[..5]
+    }
+}
+
+pub(crate) fn visible_orders(state: &AppState) -> &'static [AiOrder] {
+    visible_orders_for(play_mode(state).controls_unit())
+}
+
+fn order_for_directive(directive: RtsDirective) -> AiOrder {
+    match directive {
+        RtsDirective::Normal => AiOrder::Normal,
+        RtsDirective::ActiveDefense => AiOrder::ActiveDefense,
+        RtsDirective::PlannedAttack => AiOrder::PlannedAttack,
+        RtsDirective::PrecisionStrike(_) => AiOrder::PrecisionStrike,
+        RtsDirective::Occupy(_) => AiOrder::Occupy,
+        RtsDirective::RallyForce(_) => AiOrder::RallyForce,
+    }
+}
+
 pub(crate) fn active_ai_order(state: &AppState) -> Option<AiOrder> {
     let directive = state
         .match_state
@@ -196,14 +231,7 @@ pub(crate) fn active_ai_order(state: &AppState) -> Option<AiOrder> {
         .presentation()?
         .simulation
         .active_player_rts_directive()?;
-    Some(match directive {
-        RtsDirective::Autonomous => AiOrder::Autonomous,
-        RtsDirective::PrecisionStrike(_) => AiOrder::PrecisionStrike,
-        RtsDirective::PlannedAttack => AiOrder::PlannedAttack,
-        RtsDirective::Occupy(_) => AiOrder::Occupy,
-        RtsDirective::Escort(_) => AiOrder::Escort,
-        RtsDirective::AreaDefense(_) => AiOrder::AreaDefense,
-    })
+    Some(order_for_directive(directive))
 }
 
 pub(crate) fn pending_ai_order(state: &AppState) -> Option<AiOrder> {
@@ -215,62 +243,96 @@ pub(crate) fn pending_ai_order(state: &AppState) -> Option<AiOrder> {
         .map(|order| order.order)
 }
 
-pub(crate) fn fps_order_buttons(radar: camera_3d::FpsPipHudLayout) -> [(AiOrder, [f32; 4]); 6] {
+/// FPS PiP buttons: two columns, at most three rows, filled with exactly the
+/// orders visible in the current mode (five in Observer, so no sixth button is
+/// drawn there).
+pub(crate) fn fps_order_buttons(
+    radar: camera_3d::FpsPipHudLayout,
+    orders: &[AiOrder],
+) -> Vec<(AiOrder, [f32; 4])> {
     let gap = (4.0 * radar.scale).round().max(2.0);
     let height = ((radar.rad_h - 2.0 * gap) / 3.0).floor();
     let width = (76.0 * radar.scale).round();
     let base_x = radar.rad_x1 + gap * 2.0;
-    std::array::from_fn(|index| {
-        let row = (index / 2) as f32;
-        let col = (index % 2) as f32;
-        let x0 = base_x + col * (width + gap);
-        let y0 = radar.rad_y0 + row * (height + gap);
-        (AiOrder::ALL[index], [x0, y0, x0 + width, y0 + height])
-    })
+    orders
+        .iter()
+        .enumerate()
+        .map(|(index, &order)| {
+            let row = (index / 2) as f32;
+            let col = (index % 2) as f32;
+            let x0 = base_x + col * (width + gap);
+            let y0 = radar.rad_y0 + row * (height + gap);
+            (order, [x0, y0, x0 + width, y0 + height])
+        })
+        .collect()
 }
 
-pub(crate) fn order_buttons(state: &AppState) -> Option<[(AiOrder, [f32; 4]); 6]> {
-    if state.match_state.match_presentation.in_game_menu.is_open() || !rts_delegated(state) {
+/// Shared layout for the 2D/3D bottom strip and the FPS PiP grid, with the
+/// number of cells following the orders actually visible.
+fn order_button_layout(
+    orders: &[AiOrder],
+    viewport: (u32, u32, u32, u32),
+    fps_active: bool,
+) -> Option<Vec<(AiOrder, [f32; 4])>> {
+    if orders.is_empty() {
         return None;
     }
-    let (x, y, w, h) = camera::tactical_viewport_px(state);
-    let radar = camera_3d::fps_pip_hud_layout([x, y, w, h]);
-    let cam = &state.match_state.input.camera_3d;
-    if cam.enabled && cam.fps_active {
-        let buttons = fps_order_buttons(radar);
-        let fits = buttons[5].1[2] <= (x + w) as f32
-            && buttons[0].1[1] >= y as f32
-            && buttons[5].1[3] <= (y + h) as f32;
+    let (x, y, w, h) = viewport;
+    if fps_active {
+        let radar = camera_3d::fps_pip_hud_layout([x, y, w, h]);
+        let buttons = fps_order_buttons(radar, orders);
+        let fits = buttons.iter().all(|(_, [_x0, y0, x1, y1])| {
+            *x1 <= (x + w) as f32 && *y0 >= y as f32 && *y1 <= (y + h) as f32
+        });
         return fits.then_some(buttons);
     }
+    let count = orders.len() as f32;
     let gap = 4.0;
     let left = x as f32 + 8.0;
     let bottom = (y + h) as f32 - 8.0;
-    let width = ((w as f32 - 16.0 - 5.0 * gap) / 6.0).min(64.0);
+    let width = ((w as f32 - 16.0 - (count - 1.0) * gap) / count).min(64.0);
     if width < 30.0 || h < 60 {
         return None;
     }
-    Some(std::array::from_fn(|i| {
-        let x = left + i as f32 * (width + gap);
-        (AiOrder::ALL[i], [x, bottom - 46.0, x + width, bottom])
-    }))
+    Some(
+        orders
+            .iter()
+            .enumerate()
+            .map(|(i, &order)| {
+                let x = left + i as f32 * (width + gap);
+                (order, [x, bottom - 46.0, x + width, bottom])
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn order_buttons(state: &AppState) -> Option<Vec<(AiOrder, [f32; 4])>> {
+    if state.match_state.match_presentation.in_game_menu.is_open() || !rts_delegated(state) {
+        return None;
+    }
+    let camera = &state.match_state.input.camera_3d;
+    order_button_layout(
+        visible_orders(state),
+        camera::tactical_viewport_px(state),
+        camera.enabled && camera.fps_active,
+    )
 }
 
 fn contains([x0, y0, x1, y1]: [f32; 4], (x, y): (f32, f32)) -> bool {
     x >= x0 && y >= y0 && x < x1 && y < y1
 }
 
-fn order_button_at(buttons: [(AiOrder, [f32; 4]); 6], point: (f32, f32)) -> Option<AiOrder> {
+fn order_button_at(buttons: &[(AiOrder, [f32; 4])], point: (f32, f32)) -> Option<AiOrder> {
     buttons
-        .into_iter()
-        .find_map(|(order, bounds)| contains(bounds, point).then_some(order))
+        .iter()
+        .find_map(|&(order, bounds)| contains(bounds, point).then_some(order))
 }
 
 pub(crate) fn pointed_order(state: &AppState) -> Option<AiOrder> {
     if state.match_state.input.camera_3d.fps_pointer_captured() {
         return None;
     }
-    order_button_at(order_buttons(state)?, state.cursor_position())
+    order_button_at(&order_buttons(state)?, state.cursor_position())
 }
 
 /// Whether the pointer is over an FPS PiP HUD element that owns its clicks:
@@ -382,6 +444,24 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
         return false;
     }
     state.match_state.input.control_mode.mode = mode;
+    if !mode.controls_unit() {
+        // Observer has no RallyForce button or shortcut. `set_rts_delegated`
+        // already clears the directive, but also drop a stale rally pick and
+        // any surviving rally directive so it cannot resume invisibly.
+        if pending_ai_order(state) == Some(AiOrder::RallyForce) {
+            cancel_pending_order(state);
+        }
+        if active_ai_order(state) == Some(AiOrder::RallyForce)
+            && let Some(runtime) = state
+                .match_state
+                .sim_runtime
+                .write_sim(SimWrite::Command)
+        {
+            runtime
+                .simulation
+                .set_player_rts_directive(RtsDirective::Normal);
+        }
+    }
     camera_3d::apply_play_mode(state, previous);
     true
 }
@@ -470,33 +550,47 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
     if !modes_available(state) || !rts_delegated(state) {
         return false;
     }
+    if !order_allowed_in_mode(order, play_mode(state).controls_unit()) {
+        return false;
+    }
     cancel_pending_order(state);
     match order {
-        AiOrder::Autonomous => {
-            apply_directive_with_msg(state, RtsDirective::Autonomous, "已切换：自主作战。")
-        }
-        AiOrder::PlannedAttack => {
-            apply_directive_with_msg(state, RtsDirective::PlannedAttack, "已切换：计划进攻（正在集结兵力）。")
-        }
-        AiOrder::Escort => {
-            if directive_admitted(state, RtsDirective::Escort(None)) {
+        AiOrder::Normal => apply_directive_with_msg(
+            state,
+            RtsDirective::Normal,
+            "已切换：正常（自主作战）。",
+        ),
+        AiOrder::ActiveDefense => apply_directive_with_msg(
+            state,
+            RtsDirective::ActiveDefense,
+            "已切换：积极防御（扩大周边防线与主动迎击）。",
+        ),
+        AiOrder::PlannedAttack => apply_directive_with_msg(
+            state,
+            RtsDirective::PlannedAttack,
+            "已切换：计划攻击（集结战力后推进）。",
+        ),
+        AiOrder::RallyForce => {
+            // Cooperative FPS possessor first, then the selected friendly
+            // unit, then a pointer pick; a ghost-roaming FPS player has neither.
+            if directive_admitted(state, RtsDirective::RallyForce(None)) {
                 return apply_directive_with_msg(
                     state,
-                    RtsDirective::Escort(None),
-                    "已切换：跟随支援（跟随玩家协同作战）。",
+                    RtsDirective::RallyForce(None),
+                    "已切换：集结部队（抽调就近小队协同）。",
                 );
             }
-            if let Some(unit_id) = selected_escort_unit(state) {
+            if let Some(unit_id) = selected_rally_unit(state) {
                 return apply_directive_with_msg(
                     state,
-                    RtsDirective::Escort(Some(unit_id)),
-                    "已切换：跟随支援（跟随所选单位协同作战）。",
+                    RtsDirective::RallyForce(Some(unit_id)),
+                    "已切换：集结部队（抽调就近小队协同）。",
                 );
             }
             if is_cooperative_fps(state) {
                 messages::post_selection_navigation_text(
                     state,
-                    "当前未附身己方单位，无法启用跟随支援。",
+                    "当前未附身或选中己方单位，无法集结部队。",
                 );
                 return false;
             }
@@ -504,9 +598,7 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
         }
         // Targeted modes: Cooperative FPS aims along the crosshair without
         // unlocking mouselook; 2D, 3D tactical, and Observer use cursor picking.
-        AiOrder::PrecisionStrike | AiOrder::Occupy | AiOrder::AreaDefense
-            if is_cooperative_fps(state) =>
-        {
+        AiOrder::PrecisionStrike | AiOrder::Occupy if is_cooperative_fps(state) => {
             let (entity, cell) = camera_3d::pick_fps_crosshair_target(state);
             let Some(directive) = resolve_pointed_directive(state, order, entity, cell) else {
                 messages::post_selection_navigation_text(state, "准星未指向有效目标或区域。");
@@ -514,9 +606,7 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
             };
             apply_directive(state, directive)
         }
-        AiOrder::PrecisionStrike | AiOrder::Occupy | AiOrder::AreaDefense => {
-            begin_pending_order(state, order)
-        }
+        AiOrder::PrecisionStrike | AiOrder::Occupy => begin_pending_order(state, order),
     }
 }
 
@@ -530,10 +620,9 @@ fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
     control.pending = Some(pending);
     control.pressed_hud = false;
     let prompt = match order {
-        AiOrder::PrecisionStrike => "左键点选敌方单位或打击位置，右键取消。",
-        AiOrder::Occupy => "左键点选需要占领并驻守的区域，右键取消。",
-        AiOrder::Escort => "左键点选要跟随支援的己方单位，右键取消。",
-        AiOrder::AreaDefense => "左键点选需要组织防御的区域，右键取消。",
+        AiOrder::PrecisionStrike => "左键点选敌方单位或区域发起指定攻击，右键取消。",
+        AiOrder::Occupy => "左键点选需要占领并固守防线的区域或要地，右键取消。",
+        AiOrder::RallyForce => "左键点选集结跟随的己方单位，右键取消。",
         _ => "左键点选目标位置，右键取消。",
     };
     messages::post_selection_navigation_text(state, prompt);
@@ -556,12 +645,12 @@ fn apply_directive_with_msg(state: &mut AppState, directive: RtsDirective, text:
 
 fn apply_directive(state: &mut AppState, directive: RtsDirective) -> bool {
     let text = match directive {
-        RtsDirective::Autonomous => "已切换：自主作战。",
+        RtsDirective::Normal => "已切换：正常（自主作战）。",
+        RtsDirective::ActiveDefense => "已切换：积极防御（扩大周边防线与主动迎击）。",
+        RtsDirective::PlannedAttack => "已切换：计划攻击（集结战力后推进）。",
         RtsDirective::PrecisionStrike(_) => "已下达：指定攻击。",
-        RtsDirective::PlannedAttack => "已切换：计划进攻。",
         RtsDirective::Occupy(_) => "已下达：区域驻守。",
-        RtsDirective::Escort(_) => "已切换：跟随支援。",
-        RtsDirective::AreaDefense(_) => "已下达：区域防御。",
+        RtsDirective::RallyForce(_) => "已切换：集结部队（抽调就近小队协同）。",
     };
     apply_directive_with_msg(state, directive, text)
 }
@@ -610,14 +699,18 @@ fn resolve_hud_button_click(pending: Option<AiOrder>, clicked: AiOrder) -> HudCl
     }
 }
 
-fn selected_escort_unit(state: &AppState) -> Option<u64> {
+fn selected_rally_unit(state: &AppState) -> Option<u64> {
     let runtime = state.match_state.sim_runtime.presentation()?;
     let frame = state.match_state.sim_runtime.frame()?;
     frame
         .objects()
         .filter(|actor| actor.selection.is_selected())
         .map(|actor| actor.stable_id())
-        .filter(|&id| runtime.simulation.player_rts_directive_admits(RtsDirective::Escort(Some(id))))
+        .filter(|&id| {
+            runtime
+                .simulation
+                .player_rts_directive_admits(RtsDirective::RallyForce(Some(id)))
+        })
         .min()
 }
 
@@ -655,20 +748,11 @@ fn resolve_pointed_directive(
                 directive_admitted(state, directive).then_some(directive)
             })
         }
-        AiOrder::Escort => entity.and_then(|id| {
-            let directive = RtsDirective::Escort(Some(id));
+        AiOrder::RallyForce => entity.and_then(|id| {
+            let directive = RtsDirective::RallyForce(Some(id));
             directive_admitted(state, directive).then_some(directive)
         }),
-        AiOrder::AreaDefense => {
-            if let Some((rx, ry)) = cell.and_then(|c| terrain_cell(state, c)) {
-                return Some(RtsDirective::AreaDefense(RtsTarget::Cell { rx, ry }));
-            }
-            entity.and_then(|id| {
-                let directive = RtsDirective::AreaDefense(RtsTarget::Entity(id));
-                directive_admitted(state, directive).then_some(directive)
-            })
-        }
-        AiOrder::Autonomous | AiOrder::PlannedAttack => None,
+        AiOrder::Normal | AiOrder::ActiveDefense | AiOrder::PlannedAttack => None,
     }
 }
 
@@ -727,10 +811,13 @@ mod tests {
 
     #[test]
     fn order_buttons_fit_to_the_right_of_a_small_minimap() {
-        let viewport = [12, 32, 480, 420];
+        let viewport = [12u32, 32, 480, 420];
         let radar = camera_3d::fps_pip_hud_layout(viewport);
-        let buttons = fps_order_buttons(radar);
-        assert_eq!(buttons.map(|(order, _)| order), AiOrder::ALL);
+        let buttons = fps_order_buttons(radar, &AiOrder::ALL);
+        assert_eq!(
+            buttons.iter().map(|(order, _)| *order).collect::<Vec<_>>(),
+            AiOrder::ALL.to_vec()
+        );
         for (i, (_, [x0, y0, x1, y1])) in buttons.iter().enumerate() {
             assert!(*x0 > radar.rad_x1 && *x1 < (viewport[0] + viewport[2]) as f32);
             assert!(*y0 >= radar.rad_y0 && *y1 <= radar.rad_y1);
@@ -743,18 +830,49 @@ mod tests {
         }
     }
 
+    /// Observer draws only the first five orders; the sixth cell (rally) is
+    /// absent from both the FPS grid and the 2D strip, so it cannot be clicked.
+    #[test]
+    fn observer_layout_has_no_rally_button() {
+        let orders = visible_orders_for(false);
+        assert_eq!(orders.len(), 5);
+        assert_eq!(orders, &AiOrder::ALL[..5]);
+        assert!(!orders.contains(&AiOrder::RallyForce));
+
+        let viewport = (0u32, 0, 1024, 768);
+        let strip = order_button_layout(orders, viewport, false).expect("2D strip fits");
+        assert_eq!(strip.len(), 5);
+        assert!(strip.iter().all(|(order, _)| *order != AiOrder::RallyForce));
+        for (i, (_, [x0, _, x1, _])) in strip.iter().enumerate() {
+            for (j, (_, [ox0, _, ox1, _])) in strip.iter().enumerate() {
+                if i != j {
+                    assert!(*x1 <= *ox0 || *ox1 <= *x0, "button {i} overlaps {j}");
+                }
+            }
+        }
+
+        let radar = camera_3d::fps_pip_hud_layout([12, 32, 480, 420]);
+        let pip = fps_order_buttons(radar, orders);
+        assert_eq!(pip.len(), 5);
+        assert!(pip.iter().all(|(order, _)| *order != AiOrder::RallyForce));
+
+        let full = order_button_layout(visible_orders_for(true), viewport, false).expect("fits");
+        assert_eq!(full.len(), 6);
+        assert!(full.iter().any(|(order, _)| *order == AiOrder::RallyForce));
+    }
+
     /// A delegated match takes Alt+1..6 before the retail table, while a bare
     /// digit (control groups) and any Ctrl/Shift chord stay with the stock
     /// hotkeys.
     #[test]
     fn alt_digits_order_without_stealing_control_groups() {
         for (key, order) in [
-            (KeyCode::Digit1, AiOrder::Autonomous),
-            (KeyCode::Digit2, AiOrder::PrecisionStrike),
+            (KeyCode::Digit1, AiOrder::Normal),
+            (KeyCode::Digit2, AiOrder::ActiveDefense),
             (KeyCode::Digit3, AiOrder::PlannedAttack),
-            (KeyCode::Digit4, AiOrder::Occupy),
-            (KeyCode::Digit5, AiOrder::Escort),
-            (KeyCode::Digit6, AiOrder::AreaDefense),
+            (KeyCode::Digit4, AiOrder::PrecisionStrike),
+            (KeyCode::Digit5, AiOrder::Occupy),
+            (KeyCode::Digit6, AiOrder::RallyForce),
         ] {
             assert_eq!(ai_order_shortcut(key, true, false, false), Some(order));
             assert_eq!(ai_order_shortcut(key, false, false, false), None);
@@ -763,6 +881,52 @@ mod tests {
         }
         assert_eq!(ai_order_shortcut(KeyCode::Digit7, true, false, false), None);
         assert_eq!(ai_order_shortcut(KeyCode::KeyQ, true, false, false), None);
+    }
+
+    /// Alt+6 resolves to RallyForce everywhere, but the shortcut is refused
+    /// when the mode controls no unit (Observer). The ghost-roaming FPS path
+    /// also reports no unit to rally instead of opening a pick.
+    #[test]
+    fn observer_refuses_the_rally_shortcut() {
+        let rally = ai_order_shortcut(KeyCode::Digit6, true, false, false);
+        assert_eq!(rally, Some(AiOrder::RallyForce));
+        assert!(!order_allowed_in_mode(AiOrder::RallyForce, false));
+        assert!(order_allowed_in_mode(AiOrder::RallyForce, true));
+        for order in AiOrder::ALL {
+            assert!(order_allowed_in_mode(order, true));
+        }
+        for order in visible_orders_for(false) {
+            assert!(order_allowed_in_mode(*order, false));
+        }
+    }
+
+    /// Every directive maps to exactly its own button.
+    #[test]
+    fn directives_map_to_their_button() {
+        assert_eq!(order_for_directive(RtsDirective::Normal), AiOrder::Normal);
+        assert_eq!(
+            order_for_directive(RtsDirective::ActiveDefense),
+            AiOrder::ActiveDefense
+        );
+        assert_eq!(
+            order_for_directive(RtsDirective::PlannedAttack),
+            AiOrder::PlannedAttack
+        );
+        assert_eq!(
+            order_for_directive(RtsDirective::PrecisionStrike(RtsTarget::Cell {
+                rx: 1,
+                ry: 2
+            })),
+            AiOrder::PrecisionStrike
+        );
+        assert_eq!(
+            order_for_directive(RtsDirective::Occupy(RtsTarget::Entity(7))),
+            AiOrder::Occupy
+        );
+        assert_eq!(
+            order_for_directive(RtsDirective::RallyForce(Some(9))),
+            AiOrder::RallyForce
+        );
     }
 
     /// A beacon click needs every condition; the minimap, sidebar and FPS PiP
@@ -792,39 +956,43 @@ mod tests {
     /// strip (sidebar, minimap) picks no order.
     #[test]
     fn only_the_drawn_button_rectangles_take_the_click() {
-        let buttons = std::array::from_fn(|i| {
-            let x = 10.0 + i as f32 * 70.0;
-            (AiOrder::ALL[i], [x, 100.0, x + 64.0, 146.0])
-        });
+        let buttons: Vec<_> = AiOrder::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &order)| {
+                let x = 10.0 + i as f32 * 70.0;
+                (order, [x, 100.0, x + 64.0, 146.0])
+            })
+            .collect();
         assert_eq!(
-            order_button_at(buttons, (10.0, 100.0)),
-            Some(AiOrder::Autonomous)
+            order_button_at(&buttons, (10.0, 100.0)),
+            Some(AiOrder::Normal)
         );
         assert_eq!(
-            order_button_at(buttons, (73.9, 145.9)),
-            Some(AiOrder::Autonomous)
+            order_button_at(&buttons, (73.9, 145.9)),
+            Some(AiOrder::Normal)
         );
         assert_eq!(
-            order_button_at(buttons, (80.0, 120.0)),
-            Some(AiOrder::PrecisionStrike)
+            order_button_at(&buttons, (80.0, 120.0)),
+            Some(AiOrder::ActiveDefense)
         );
         assert_eq!(
-            order_button_at(buttons, (150.0, 120.0)),
+            order_button_at(&buttons, (150.0, 120.0)),
             Some(AiOrder::PlannedAttack)
         );
         assert_eq!(
-            order_button_at(buttons, (360.0, 120.0)),
-            Some(AiOrder::AreaDefense)
+            order_button_at(&buttons, (360.0, 120.0)),
+            Some(AiOrder::RallyForce)
         );
-        assert_eq!(order_button_at(buttons, (74.0, 120.0)), None);
-        assert_eq!(order_button_at(buttons, (500.0, 200.0)), None);
+        assert_eq!(order_button_at(&buttons, (74.0, 120.0)), None);
+        assert_eq!(order_button_at(&buttons, (500.0, 200.0)), None);
     }
 
     /// Pending is the pick waiting for its click; active is the directive the
     /// AI is already running. The pick must read first, then the directive.
     #[test]
     fn pending_outranks_active_which_outranks_hover() {
-        use AiOrder::{Autonomous, PrecisionStrike};
+        use AiOrder::{Normal, PrecisionStrike};
         assert_eq!(
             order_visual(
                 PrecisionStrike,
@@ -843,11 +1011,15 @@ mod tests {
             AiOrderVisual::Hovered
         );
         assert_eq!(
+            order_visual(Normal, Some(Normal), Some(Normal), Some(Normal)),
+            AiOrderVisual::Pending
+        );
+        assert_eq!(
             order_visual(
                 PrecisionStrike,
-                Some(Autonomous),
-                Some(Autonomous),
-                Some(Autonomous)
+                Some(Normal),
+                Some(Normal),
+                Some(Normal)
             ),
             AiOrderVisual::Idle
         );
@@ -863,7 +1035,7 @@ mod tests {
             cam.fps_active = true;
             cam.rts_view_locked = true;
             cam.fps_free_cursor_look = captured;
-            let pending = PendingOrder::capture(AiOrder::AreaDefense, &mut cam);
+            let pending = PendingOrder::capture(AiOrder::Occupy, &mut cam);
             assert!(!cam.fps_free_cursor_look, "picking frees the pointer");
             assert!(cam.rts_view_locked, "camera lock is not a pointer lock");
             pending.restore_pointer(&mut cam);
@@ -885,16 +1057,16 @@ mod tests {
     #[test]
     fn reclicking_pending_order_button_cancels_instead_of_relocking() {
         assert_eq!(
-            resolve_hud_button_click(Some(AiOrder::Escort), AiOrder::Escort),
+            resolve_hud_button_click(Some(AiOrder::RallyForce), AiOrder::RallyForce),
             HudClickAction::CancelPending
         );
         assert_eq!(
-            resolve_hud_button_click(Some(AiOrder::Escort), AiOrder::AreaDefense),
-            HudClickAction::IssueOrder(AiOrder::AreaDefense)
+            resolve_hud_button_click(Some(AiOrder::RallyForce), AiOrder::Occupy),
+            HudClickAction::IssueOrder(AiOrder::Occupy)
         );
         assert_eq!(
-            resolve_hud_button_click(None, AiOrder::Escort),
-            HudClickAction::IssueOrder(AiOrder::Escort)
+            resolve_hud_button_click(None, AiOrder::RallyForce),
+            HudClickAction::IssueOrder(AiOrder::RallyForce)
         );
     }
 }

@@ -23,10 +23,16 @@
 //!
 //! `home_count = ceil(n / 2)` keeps at least one unit at home for every army
 //! of two or more, and a lone unit always guards. The mobile half is split
-//! between attack and rally only when both tasks are active; otherwise it
-//! follows the active one.
+//! between attack and rally only when both tasks are active; in split mode
+//! only the units nearest the rally focus detach, at most
+//! [`RALLY_SQUAD_MAX`], and every other mobile unit keeps attacking.
+//! Otherwise the mobile half follows the single active task.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Hard cap on how many mobile units a `RallyForce` detaches to follow the
+/// player. The rest of the mobile half keeps attacking.
+pub(super) const RALLY_SQUAD_MAX: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SquadRole {
@@ -40,8 +46,8 @@ pub(super) enum SquadRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MobileMode {
     AttackOnly,
+    Split { reserve_cap: usize },
     ReserveOnly,
-    Split,
     Idle,
 }
 
@@ -102,12 +108,18 @@ fn post_for(
 /// `defensive` holds the base/refinery positions that home guards cover;
 /// `patrol` holds the base choke points and mining-line positions. Both are
 /// expected to be non-empty (callers pass the anchor as a fallback).
+///
+/// In [`MobileMode::Split`] only `reserve_cap` mobile units detach as
+/// [`SquadRole::Reserve`], picked nearest `rally_focus` first (stable id
+/// tie-break); every other mobile unit stays [`SquadRole::Attack`] so a rally
+/// never freezes the whole army.
 pub(super) fn assign_squads(
     units: &[UnitFacts],
     anchor: (u16, u16),
     defensive: &[(u16, u16)],
     patrol: &[(u16, u16)],
     mobile: MobileMode,
+    rally_focus: Option<(u16, u16)>,
 ) -> BTreeMap<u64, SquadAssignment> {
     let mut assignments = BTreeMap::new();
     if units.is_empty() {
@@ -151,18 +163,50 @@ pub(super) fn assign_squads(
 
     let mut mobile_units: Vec<&UnitFacts> = nearest_asset[home_count..].to_vec();
     mobile_units.sort_by_key(|unit| unit.id);
-    let attack_count = match mobile {
-        MobileMode::AttackOnly => mobile_units.len(),
-        MobileMode::Split => mobile_units.len().div_ceil(2),
-        MobileMode::ReserveOnly | MobileMode::Idle => 0,
-    };
-    for (rank, unit) in mobile_units.iter().enumerate() {
-        let role = if rank < attack_count {
-            SquadRole::Attack
-        } else {
-            SquadRole::Reserve
-        };
-        assignments.insert(unit.id, SquadAssignment { role, post: None });
+    match mobile {
+        MobileMode::AttackOnly => {
+            for unit in &mobile_units {
+                assignments.insert(
+                    unit.id,
+                    SquadAssignment {
+                        role: SquadRole::Attack,
+                        post: None,
+                    },
+                );
+            }
+        }
+        MobileMode::ReserveOnly | MobileMode::Idle => {
+            for unit in &mobile_units {
+                assignments.insert(
+                    unit.id,
+                    SquadAssignment {
+                        role: SquadRole::Reserve,
+                        post: None,
+                    },
+                );
+            }
+        }
+        MobileMode::Split { reserve_cap } => {
+            // Detach only the units nearest the rally focus, up to the cap;
+            // the rest keep attacking normally.
+            let mut reserve_order = mobile_units.clone();
+            if let Some(focus) = rally_focus {
+                reserve_order.sort_by_key(|unit| {
+                    (cell_distance((unit.rx, unit.ry), focus), unit.id)
+                });
+            }
+            let cap = reserve_cap.min(reserve_order.len());
+            let reserve_ids: BTreeSet<u64> =
+                reserve_order[..cap].iter().map(|unit| unit.id).collect();
+            for unit in &mobile_units {
+                let role = if reserve_ids.contains(&unit.id) {
+                    SquadRole::Reserve
+                } else {
+                    SquadRole::Attack
+                };
+                assignments.insert(unit.id, SquadAssignment { role, post: None });
+            }
+        }
     }
     assignments
 }
@@ -196,6 +240,7 @@ mod tests {
             &[(15, 15)],
             &[(15, 15)],
             MobileMode::AttackOnly,
+            None,
         );
         assert_eq!(squads[&7].role, SquadRole::HomeGuard);
         assert_eq!(squads[&7].post, Some((15, 15)));
@@ -219,6 +264,7 @@ mod tests {
             &[(15, 15)],
             &[(15, 15), (25, 25)],
             MobileMode::AttackOnly,
+            None,
         );
         let home = squads
             .values()
@@ -245,33 +291,71 @@ mod tests {
     }
 
     #[test]
-    fn split_mobile_keeps_half_for_rally() {
+    fn split_mobile_detaches_nearest_cap_and_keeps_the_rest_attacking() {
         let units = [
             unit(1, 15, 15),
             unit(2, 16, 15),
-            unit(3, 20, 20),
-            unit(4, 21, 20),
+            unit(3, 14, 15),
+            unit(4, 15, 14),
+            unit(5, 30, 30),
+            unit(6, 28, 28),
+            unit(7, 26, 26),
+            unit(8, 24, 24),
+            unit(9, 22, 22),
+            unit(10, 20, 20),
         ];
         let squads = assign_squads(
             &units,
             (15, 15),
             &[(15, 15)],
             &[(15, 15)],
-            MobileMode::Split,
+            MobileMode::Split { reserve_cap: 2 },
+            Some((20, 20)),
         );
-        assert_eq!(
-            squads
-                .values()
-                .filter(|s| s.role == SquadRole::Attack)
-                .count(),
-            1
+        let reserve: BTreeSet<u64> = squads
+            .iter()
+            .filter(|(_, s)| s.role == SquadRole::Reserve)
+            .map(|(&id, _)| id)
+            .collect();
+        let attack: BTreeSet<u64> = squads
+            .iter()
+            .filter(|(_, s)| s.role == SquadRole::Attack)
+            .map(|(&id, _)| id)
+            .collect();
+        assert_eq!(reserve, BTreeSet::from([9, 10]));
+        assert_eq!(attack, BTreeSet::from([5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn split_mobile_respects_the_rally_squad_cap() {
+        let mut units = vec![
+            unit(1, 15, 15),
+            unit(2, 16, 15),
+            unit(3, 14, 15),
+            unit(4, 15, 14),
+        ];
+        for id in 5..=20 {
+            units.push(unit(id, 30, 30));
+        }
+        let squads = assign_squads(
+            &units,
+            (15, 15),
+            &[(15, 15)],
+            &[(15, 15)],
+            MobileMode::Split {
+                reserve_cap: RALLY_SQUAD_MAX,
+            },
+            Some((30, 30)),
         );
-        assert_eq!(
-            squads
-                .values()
-                .filter(|s| s.role == SquadRole::Reserve)
-                .count(),
-            1
-        );
+        let reserve = squads
+            .values()
+            .filter(|s| s.role == SquadRole::Reserve)
+            .count();
+        let attack = squads
+            .values()
+            .filter(|s| s.role == SquadRole::Attack)
+            .count();
+        assert_eq!(reserve, RALLY_SQUAD_MAX);
+        assert!(attack > 0, "the rest of the mobile half keeps attacking");
     }
 }
