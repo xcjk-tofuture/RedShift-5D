@@ -2078,7 +2078,7 @@ fn handle_hotkey_pressed_inner(
     resolution: HotkeyResolution,
     physical_code: winit::keyboard::KeyCode,
 ) {
-    if matches!(physical_code, KeyCode::Escape | KeyCode::Tab | KeyCode::Backquote)
+    if matches!(physical_code, KeyCode::Escape | KeyCode::Backquote)
         && super::control_modes::cancel_pending_order(state)
     {
         return;
@@ -2117,19 +2117,8 @@ fn handle_hotkey_pressed_inner(
     }
     if state.match_state.input.camera_3d.fps_active {
         match physical_code {
-            KeyCode::Tab | KeyCode::Backquote => {
-                let ai_delegated = super::control_modes::rts_delegated(state);
-                let cam = &mut state.match_state.input.camera_3d;
-                cam.fps_free_cursor_look = !cam.fps_free_cursor_look;
-                cam.clear_drag();
-                let msg = if cam.fps_free_cursor_look {
-                    "FPS 自由瞄准：已锁定（左键连射 | 右键开镜 | E 接管 | Tab/~ 解锁指针）"
-                } else if ai_delegated {
-                    "FPS 指针已解锁（点左下角下达 AI 指令 | Tab/~ 重新锁定指针）"
-                } else {
-                    "FPS 指针已解锁（左键操作侧边栏与建筑放置，右键拖拽转向 | Tab/~ 恢复自由射击）"
-                };
-                crate::app::input::messages::post_selection_navigation_text(state, msg);
+            KeyCode::Backquote => {
+                crate::app::input::camera_3d::toggle_fps_cursor_unlock(state, true);
                 return;
             }
             KeyCode::KeyE => {

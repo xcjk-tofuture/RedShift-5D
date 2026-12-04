@@ -2787,7 +2787,10 @@ pub(crate) fn build_software_cursor_instances(
     state: &AppState,
     targets: &CursorTargets,
 ) -> (Vec<SpriteInstance>, Option<SoftwareCursorDraw>) {
-    if !state.use_software_cursor() || !state.match_state.input.cursor_visibility.is_visible() {
+    if !state.use_software_cursor()
+        || !state.match_state.input.cursor_visibility.is_visible()
+        || crate::app::input::camera_3d::is_fps_input_captured(state)
+    {
         return (Vec::new(), None);
     }
     let Some((id, sequence)) = active_cursor_sequence(state, targets) else {

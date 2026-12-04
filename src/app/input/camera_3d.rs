@@ -381,7 +381,7 @@ impl Camera3DState {
         self.last_sent_firing_held = None;
     }
 
-    /// Whether FPS mouselook owns the pointer. `Tab`/`~` releases it to the
+    /// Whether FPS mouselook owns the pointer. `~` releases it to the
     /// interface and the tactical viewport, so a left click then selects,
     /// operates cameos and places a ready building instead of firing.
     pub(crate) fn fps_pointer_captured(&self) -> bool {
@@ -583,6 +583,20 @@ pub(crate) fn toggle_3d_mode(state: &mut AppState) {
 /// True when standalone 3D FPS mode owns mouse buttons, scroll, and raw mouselook.
 pub(crate) fn is_fps_input_captured(state: &AppState) -> bool {
     state.match_state.input.camera_3d.fps_pointer_captured() && !state.match_state.paused()
+}
+
+/// Toggle FPS pointer capture vs free UI cursor (`~` key in FPS mode).
+pub(crate) fn toggle_fps_cursor_unlock(state: &mut AppState, post_message: bool) {
+    let cam = &mut state.match_state.input.camera_3d;
+    cam.fps_free_cursor_look = !cam.fps_free_cursor_look;
+    let locked = cam.fps_free_cursor_look;
+    cam.clear_drag();
+    crate::app::input::cursor::reassert_cursor_confinement(state);
+    if post_message {
+        let msg = if locked { "指针锁定 (~ 解锁)" } else { "指针解锁 (~ 锁定)" };
+        crate::app::input::messages::post_selection_navigation_text(state, msg);
+    }
+    state.platform.window.request_redraw();
 }
 
 fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
@@ -1057,6 +1071,7 @@ pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
         cam.fps_ghost_y_offset = 0.0;
         cam.clear_drag();
     }
+    crate::app::input::cursor::reassert_cursor_confinement(state);
 
     // 1. Unit directly under cursor (ANY house)
     let cx = state.match_state.input.cursor_x;
@@ -1211,6 +1226,7 @@ pub(crate) fn exit_fps_roleplay(state: &mut AppState, stop_moving: bool) {
     state.match_state.input.camera_3d.clear_drag();
     sync_sim_fps_direct_move(state, None);
     sync_sim_fps_control(state, None);
+    crate::app::input::cursor::reassert_cursor_confinement(state);
     if was_active {
         let fwd_x = state.match_state.input.camera_3d.fps_yaw.cos();
         let fwd_z = state.match_state.input.camera_3d.fps_yaw.sin();
@@ -3941,13 +3957,13 @@ mod tests {
         cam.fps_unit_id = Some(42);
         assert!(cam.fps_pointer_captured(), "entering FPS locks the pointer");
 
-        // `Tab`/`~` releases the pointer: the same left click must reach the
+        // `~` releases the pointer: the same left click must reach the
         // sidebar and the tactical viewport instead of firing.
         cam.fps_free_cursor_look = false;
         assert!(!cam.fps_pointer_captured());
 
         cam.fps_free_cursor_look = true;
-        assert!(cam.fps_pointer_captured(), "Tab/~ locks it again");
+        assert!(cam.fps_pointer_captured(), "~ locks it again");
     }
 
     #[test]

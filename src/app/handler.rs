@@ -815,12 +815,12 @@ impl ApplicationHandler for App {
                                     crate::app::input::camera_3d::eject_to_fps_ghost(state);
                                     return;
                                 }
-                                KeyCode::Tab | KeyCode::Backquote
+                                KeyCode::Backquote
                                     if state.match_state.input.camera_3d.fps_active =>
                                 {
-                                    let cam = &mut state.match_state.input.camera_3d;
-                                    cam.fps_free_cursor_look = !cam.fps_free_cursor_look;
-                                    cam.clear_drag();
+                                    crate::app::input::camera_3d::toggle_fps_cursor_unlock(
+                                        state, false,
+                                    );
                                     return;
                                 }
                                 KeyCode::Space if state.match_state.input.camera_3d.fps_active => {
