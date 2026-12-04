@@ -538,10 +538,7 @@ pub(crate) fn toggle_3d_mode(state: &mut AppState) {
         cam.last_step_secs = None;
         clamp_target_to_map(state);
         sync_2d_camera_to_target(state);
-        crate::app::input::messages::post_selection_navigation_text(
-            state,
-            "3D 视角已开启（F4 切换黑雾 | F7 切换渲染风格 | 选中单位按 V 进入第一人称 | F3 返回 2D）",
-        );
+        crate::app::input::messages::post_selection_navigation_text(state, "3D 视角");
         log::info!(
             "3D free-camera enabled at cell ({:.2}, {:.2}), dist={:.1}; right-drag=orbit, right-click=orders, wheel=zoom, WASD/Arrows=pan, Q/E=rotate, Home=reset, F4=fog, F3=2D",
             state.match_state.input.camera_3d.target_cell[0],
@@ -612,11 +609,7 @@ pub(crate) fn toggle_fps_radar_hud(state: &mut AppState) {
     let cam = &mut state.match_state.input.camera_3d;
     cam.fps_hud_radar_visible = !cam.fps_hud_radar_visible;
     let visible = cam.fps_hud_radar_visible;
-    let msg = if visible {
-        "左下角单位与 2D 雷达：已显示（按 M 隐藏）"
-    } else {
-        "左下角单位与 2D 雷达：已隐藏（按 M 呼出）"
-    };
+    let msg = if visible { "雷达 显示" } else { "雷达 隐藏" };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
 }
@@ -676,11 +669,7 @@ pub(crate) fn toggle_3d_fog(state: &mut AppState) {
     let cam = &mut state.match_state.input.camera_3d;
     cam.fog_enabled = !cam.fog_enabled;
     let enabled = cam.fog_enabled;
-    let msg = if enabled {
-        "3D 黑雾（战争迷雾）：已开启（按 F4 关闭）"
-    } else {
-        "3D 黑雾（战争迷雾）：已关闭（按 F4 重新开启）"
-    };
+    let msg = if enabled { "黑雾 开" } else { "黑雾 关" };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
 }
@@ -693,11 +682,7 @@ pub(crate) fn toggle_damage_popups(state: &mut AppState) {
     if !enabled {
         cam.fps_damage_popups.clear();
     }
-    let msg = if enabled {
-        "伤害数字显示：已开启（按 F6 关闭）"
-    } else {
-        "伤害数字显示：已关闭（按 F6 重新开启）"
-    };
+    let msg = if enabled { "伤害数字 开" } else { "伤害数字 关" };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
 }
@@ -708,7 +693,7 @@ pub(crate) fn cycle_render_style_3d(state: &mut AppState) {
     state.persistence.options_profile.render_style_3d = next;
     crate::app::persistence::options::persist_options_profile(state);
     let label = next.label();
-    let msg = format!("3D 渲染风格：{label}（已自动保存，按 F7 切换或到 选项 → 显示 中选择）");
+    let msg = format!("渲染风格 {label}");
     crate::app::input::messages::post_selection_navigation_text(state, &msg);
     state.platform.window.request_redraw();
 }
@@ -1012,9 +997,9 @@ pub(crate) fn possess_fps_unit(
     );
     if announce {
         let msg = if has_control {
-            format!("FPS 已接管 [{type_name}] | WASD 移动 | 左键连射 | 右键开镜 | E 接管 | C 脱离 | V 退出")
+            format!("已接管 [{type_name}]")
         } else {
-            format!("正在跟随 [{type_name}] | E 切换单位 | C 脱离 | V 退出")
+            format!("跟随 [{type_name}]")
         };
         crate::app::input::messages::post_selection_navigation_text(state, &msg);
     }
@@ -1103,10 +1088,7 @@ pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
         possess_fps_unit(state, unit_id, true, true);
     } else {
         sync_sim_fps_control(state, None);
-        crate::app::input::messages::post_selection_navigation_text(
-            state,
-            "已进入 3D 自由漫游 FPS：WASD 飞行 | 空格上升 | C 下降 | 准星对准单位按 E 接管 | V 退出",
-        );
+        crate::app::input::messages::post_selection_navigation_text(state, "自由漫游");
         state.platform.window.request_redraw();
     }
 }
@@ -1167,10 +1149,7 @@ pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
             .or_else(|| find_nearest_fps_unit(state, ref_xz, current_id, f32::INFINITY))
     });
     let Some(next_id) = target_id else {
-        crate::app::input::messages::post_selection_navigation_text(
-            state,
-            "战场暂无可接管的存活移动单位",
-        );
+        crate::app::input::messages::post_selection_navigation_text(state, "无可接管单位");
         return false;
     };
     // Preserve reticle direction when snapping into an aimed unit in front of you;
@@ -1202,10 +1181,7 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
     cam.fps_ghost_y_offset = cam.fps_ghost_y_offset.max(0.8);
     sync_sim_fps_direct_move(state, None);
     sync_sim_fps_control(state, None);
-    crate::app::input::messages::post_selection_navigation_text(
-        state,
-        "已脱离单位进入自由漫游视角（对准任意单位按 E 接管 | V 退出 FPS）",
-    );
+    crate::app::input::messages::post_selection_navigation_text(state, "已脱离");
     state.platform.window.request_redraw();
     true
 }
@@ -1242,10 +1218,7 @@ pub(crate) fn exit_fps_roleplay(state: &mut AppState, stop_moving: bool) {
         state.match_state.input.camera_3d.pitch = DEFAULT_PITCH;
         state.match_state.input.camera_3d.distance =
             state.match_state.input.camera_3d.distance.clamp(MIN_DISTANCE, 16.0);
-        crate::app::input::messages::post_selection_navigation_text(
-            state,
-            "已退出第一人称模式（返回 3D 战术视角，按 F3 可切回 2D）",
-        );
+        crate::app::input::messages::post_selection_navigation_text(state, "退出第一人称");
         state.platform.window.request_redraw();
     }
 }
@@ -1400,9 +1373,9 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         cam.fps_ghost_y_offset = 1.0;
         sync_sim_fps_control(state, None);
         let msg = if exists && alive && in_limbo {
-            "座驾已进入建筑或载具！已保持 FPS 自由视角（对准单位按 E，V 退出）"
+            "座驾载入"
         } else {
-            "座驾已被摧毁！已保持 FPS 自由视角（对准单位按 E，V 退出）"
+            "座驾损失"
         };
         crate::app::input::messages::post_selection_navigation_text(state, msg);
         return;
@@ -1573,6 +1546,18 @@ pub(crate) fn handle_fps_mouse_button(
     }
 }
 
+/// True when the piloted unit has a genuine combat weapon or a special
+/// left-click attack. Delegates directly to `Simulation::fps_entity_has_combat_weapon`
+/// so non-combat support units (MCVs, engineers, spies, chrono miners, empty
+/// `BFRT`, deployed structures) are rejected consistently while armed `FV` stays active.
+pub(crate) fn fps_unit_has_combat_capability(state: &AppState, unit_id: u64) -> bool {
+    let Some(rt) = state.match_state.sim_runtime.presentation() else {
+        return false;
+    };
+    rt.simulation
+        .fps_entity_has_combat_weapon(unit_id, &rt.resources.rules)
+}
+
 fn fps_tracer_style_for_type(type_upper: &str) -> ([f32; 3], bool) {
     match type_upper {
         "SREF" | "ATESLA" => ([0.35, 0.92, 1.0], true),
@@ -1593,6 +1578,11 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return false;
     };
+    // Non-combat units (MCV/engineer/spy/unarmed miner, deployed structure)
+    // never emit a shot, sound, recoil kick, or tracer.
+    if !fps_unit_has_combat_capability(state, unit_id) {
+        return false;
+    }
     let ctrl_held = state
         .match_state
         .input
@@ -1752,9 +1742,6 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                     )
                 });
             if let Some(outcome) = outcome {
-                if let Some(message) = outcome.message {
-                    crate::app::input::messages::post_selection_navigation_text(state, &message);
-                }
                 if let Some((from, to, color, hostile)) = outcome.tracer {
                     state
                         .match_state
@@ -1803,7 +1790,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
             });
         if planted == Some(true) {
             state.match_state.input.camera_3d.fps_c4_order_target = Some(target_id);
-            crate::app::input::messages::post_selection_navigation_text(state, "已安放 C4 炸弹");
+            crate::app::input::messages::post_selection_navigation_text(state, "C4 就位");
             state.platform.window.request_redraw();
             return true;
         }
@@ -1818,10 +1805,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                         target_building_id: target_id,
                     },
                 );
-                crate::app::input::messages::post_selection_navigation_text(
-                    state,
-                    "正在接近目标安放 C4",
-                );
+                crate::app::input::messages::post_selection_navigation_text(state, "C4 接近");
             }
         }
         return true;
@@ -1843,16 +1827,16 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         });
     let denial = match admission {
         Some(crate::sim::world::fps_specials_a::FpsFireAdmission::NoWeapon) => {
-            Some("该单位没有可用的武器")
+            Some("无武器")
         }
         Some(crate::sim::world::fps_specials_a::FpsFireAdmission::UnnaturalTarget) => {
-            Some("目标无法被该单位攻击")
+            Some("目标无效")
         }
         Some(crate::sim::world::fps_specials_a::FpsFireAdmission::NonInfantryTarget) => {
-            Some("攻击犬只能咬步兵")
+            Some("仅限步兵")
         }
         Some(crate::sim::world::fps_specials_a::FpsFireAdmission::NoArmorDamage) => {
-            Some("当前武器无法伤害该装甲")
+            Some("无法破甲")
         }
         _ => None,
     };
@@ -2135,9 +2119,9 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
             tracer_col,
             is_beam,
         );
-        if let Some(msg) = rt.simulation.take_fps_fire_feedback() {
-            crate::app::input::messages::post_selection_navigation_text(state, &msg);
-        }
+        // Sim-provided fire feedback is intentionally not surfaced; the crosshair
+        // and shot effects already communicate the result.
+        let _ = rt.simulation.take_fps_fire_feedback();
         rep
     } else {
         None
@@ -2146,7 +2130,10 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         let cam = &mut state.match_state.input.camera_3d;
         cam.fps_last_shot_secs = now_secs;
         cam.fps_shot_count = cam.fps_shot_count.wrapping_add(1);
-        let kick = if is_sniper && ads_held {
+        // Ballistic ships fire heavy missiles; the hull must not jolt/wobble.
+        let kick = if matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "V3" | "BSUB") {
+            0.0
+        } else if is_sniper && ads_held {
             0.0005
         } else if let Some(st) = gat_stage_opt {
             match st {
@@ -2247,11 +2234,6 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
         if !chrono_miner {
             // Chrono Legionnaire / Commando / Ivan move with WASD/arrow
             // chrono-walks; G must not fling them to the crosshair.
-            crate::app::input::messages::post_selection_navigation_text(
-                state,
-                "超时空军团兵请直接使用 WASD/方向键 传送移动",
-            );
-            state.platform.window.request_redraw();
             return true;
         }
         // Chrono Miner G: manual dump only when beside a friendly refinery
@@ -2276,9 +2258,9 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             })
             .unwrap_or(0);
         let msg = if affected > 0 {
-            format!("混沌无人机释放神经毒气（{affected} 个目标）")
+            format!("毒气 {affected}")
         } else {
-            "神经毒气未命中新目标".to_string()
+            "毒气 空".to_string()
         };
         crate::app::input::messages::post_selection_navigation_text(state, &msg);
         state.platform.window.request_redraw();
@@ -2302,7 +2284,7 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             .unwrap_or(0);
         crate::app::input::messages::post_selection_navigation_text(
             state,
-            &format!("心灵震荡波命中 {struck} 个目标"),
+            &format!("震荡 {struck}"),
         );
         state.platform.window.request_redraw();
         return true;
@@ -2356,28 +2338,22 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
                 })
                 .unwrap_or(false);
             let msg = if is_manual_harvester_g {
-                "已在矿场附近手动倒矿完成"
+                "倒矿完成"
             } else if is_transport_g {
-                "已释放运输舱内所有步兵/乘员"
+                "卸客完成"
             } else {
-                "已切换为部署状态（部署期间锁定移动，再次按 G 解除部署）"
+                "已部署"
             };
             crate::app::input::messages::post_selection_navigation_text(state, msg);
             state.platform.window.request_redraw();
             true
         }
         Ok(false) => {
-            crate::app::input::messages::post_selection_navigation_text(
-                state,
-                "已解除部署状态，可正常移动",
-            );
+            crate::app::input::messages::post_selection_navigation_text(state, "已解除部署");
             state.platform.window.request_redraw();
             true
         }
-        Err(msg) => {
-            crate::app::input::messages::post_selection_navigation_text(state, msg);
-            false
-        }
+        Err(_) => false,
     }
 }
 
@@ -2390,9 +2366,9 @@ fn apply_fps_interact_result(
     if !result.consumed {
         return false;
     }
-    if let Some(message) = result.message {
-        crate::app::input::messages::post_selection_navigation_text(state, &message);
-    }
+    // Action feedback is carried by the tracer/effects; the sim's verbose
+    // tutorial strings are intentionally not surfaced in the HUD.
+    let _ = result.message;
     if let Some((from, to, color, hostile)) = result.tracer {
         state
             .match_state
@@ -2479,7 +2455,7 @@ pub(crate) fn handle_fps_interact(state: &mut AppState) -> bool {
         } else {
             crate::app::input::messages::post_selection_navigation_text(
                 state,
-                "该飞行单位禁止手动按 F 起降（请按 R 飞回机场降落补充）",
+                "不可手动起降",
             );
             state.platform.window.request_redraw();
         }
@@ -2568,14 +2544,11 @@ fn fps_chrono_deploy_to_aim(state: &mut AppState, unit_id: u64) -> bool {
                 .fps_pending_tracers
                 .push((eye - Vec3::Y * 0.2, Vec3::from_array(dest), [0.25, 0.92, 1.0], true));
             sync_fps_camera_pose(state);
-            crate::app::input::messages::post_selection_navigation_text(state, "超时空传送成功！");
+            crate::app::input::messages::post_selection_navigation_text(state, "传送完成");
             state.platform.window.request_redraw();
             true
         }
-        Some(Err(msg)) => {
-            crate::app::input::messages::post_selection_navigation_text(state, msg);
-            false
-        }
+        Some(Err(_)) => false,
         None => false,
     }
 }
@@ -2612,11 +2585,7 @@ pub(crate) fn toggle_rts_view_lock(state: &mut AppState) {
         crate::app::input::camera::center_camera_on_lepton_point(state_ref, lx, ly, lz);
         sync_locked_target_from_2d_camera(state_ref);
     }
-    let msg = if locked {
-        "3D RTS 视角已锁定（镜头角度固定，支持 2D 方式平移与快捷键 | 按 Tab 切回自由视角）"
-    } else {
-        "3D RTS 自由视角已恢复（WASD/QE/右键拖动旋转视角 | 按 Tab 锁定视野）"
-    };
+    let msg = if locked { "视角锁定" } else { "视角自由" };
     crate::app::input::messages::post_selection_navigation_text(state_ref, msg);
     state_ref.platform.window.request_redraw();
 }
@@ -2955,25 +2924,13 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 state.match_state.input.camera_3d.fps_yaw
             };
             let aim_facing = world_yaw_to_ra2_facing(aim_yaw_rad);
-            let (is_aircraft, has_turret, unit_category) = state
+            let (is_aircraft, unit_category) = state
                 .match_state
                 .sim_runtime
                 .frame()
                 .and_then(|f| f.object(fps_id))
-                .map_or((false, false, EntityCategory::Unit), |ent| {
-                    let cat = ent.category();
-                    let raw = state
-                        .match_state
-                        .sim_runtime
-                        .presentation()
-                        .map_or("", |rt| rt.simulation.interner().resolve(ent.type_ref()));
-                    let obj_turret = state
-                        .match_state
-                        .sim_runtime
-                        .presentation()
-                        .and_then(|rt| rt.resources.rules.object(raw))
-                        .is_some_and(|o| o.has_turret);
-                    (cat == EntityCategory::Aircraft, obj_turret, cat)
+                .map_or((false, EntityCategory::Unit), |ent| {
+                    (ent.category() == EntityCategory::Aircraft, ent.category())
                 });
             let cam = &state.match_state.input.camera_3d;
             let dir =
@@ -3016,24 +2973,42 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             } else {
                 (0.0, 0.0)
             };
-            let target_body_yaw = if is_aircraft {
-                // Aircraft have no independent turret: keep body heading locked to look/flight yaw
-                // so WASD strafe/reverse never whips the nose 90/180 deg and triggers Z-axis spin.
-                aim_yaw_rad
-            } else if chrono_jump {
-                aim_yaw_rad
-            } else if moving {
-                dir.z.atan2(dir.x).rem_euclid(TAU)
-            } else if !has_turret {
+            // Ground hulls follow the sim's real body heading (its own `ROT`
+            // turn limits), never the crosshair. Ballistic ships especially
+            // keep the hull locked to the actual ship facing.
+            let (sim_body_yaw, sim_body_rot) = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| {
+                    let frame = state.match_state.sim_runtime.frame()?;
+                    let ent = frame.object(fps_id)?;
+                    let raw = rt.simulation.interner().resolve(ent.type_ref());
+                    let rot = rt.resources.rules.object(raw).map_or(0, |o| o.turret_rot);
+                    let yaw = unit_facing_to_world_yaw(
+                        ent.body_facing_current(rt.simulation.session().binary_frame()),
+                    );
+                    Some((yaw, rot))
+                })
+                .unwrap_or((aim_yaw_rad, 0));
+            let target_body_yaw = if is_aircraft || chrono_jump {
+                // Aircraft / chrono infantry have no independent hull turn.
                 aim_yaw_rad
             } else {
-                state.match_state.input.camera_3d.fps_smooth_body_yaw
+                sim_body_yaw
             };
             let cam = &mut state.match_state.input.camera_3d;
             cam.fps_was_moving_keys = moving && !chrono_jump;
             let turn_err = shortest_angle_diff(cam.fps_smooth_body_yaw, target_body_yaw);
             let aim_err = shortest_angle_diff(cam.fps_smooth_aim_yaw, aim_yaw_rad);
-            let body_rate = if is_aircraft { 10.5 } else { 10.5 };
+            // The sim already turns the hull at `ROT` deg/15-fps tick, so track
+            // that heading quickly (only smoothing inter-tick steps) rather than
+            // integrating a second, slower turn on top of it.
+            let body_rate = if is_aircraft {
+                10.5
+            } else {
+                20.0 + sim_body_rot.max(0) as f32
+            };
             cam.fps_smooth_body_yaw =
                 lerp_angle_rad(cam.fps_smooth_body_yaw, target_body_yaw, (dt * body_rate).min(1.0));
             cam.fps_smooth_aim_yaw =
@@ -3120,9 +3095,12 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             }
             sync_sim_fps_direct_move(state, Some((vx, vz, aim_facing)));
 
-            // Continuous weapon fire & Magnetron (`TELE`) hold-to-levitate / release-to-drop beam
-            let fire_held = state.match_state.input.camera_3d.fps_firing_held
-                || state.match_state.input.keys_held.contains(&KeyCode::Space);
+            // Continuous weapon fire & Magnetron (`TELE`) hold-to-levitate / release-to-drop beam.
+            // Support units with no combat weapon never fire at all.
+            let combat_capable = fps_unit_has_combat_capability(state, fps_id);
+            let fire_held = combat_capable
+                && (state.match_state.input.camera_3d.fps_firing_held
+                    || state.match_state.input.keys_held.contains(&KeyCode::Space));
             let ctrl_held = state
                 .match_state
                 .input
@@ -3350,9 +3328,9 @@ pub(crate) fn toggle_fps_third_person(state: &mut AppState) {
     }
     cam.fps_third_person = !cam.fps_third_person;
     let msg = if cam.fps_third_person {
-        "已切换为第三人称越肩视角（按 F5 切回第一人称）"
+        "第三人称"
     } else {
-        "已切换为第一人称视角（按 F5 切到第三人称）"
+        "第一人称"
     };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
@@ -3367,14 +3345,14 @@ pub(crate) fn toggle_fps_air_takeoff_land(state: &mut AppState) {
     if !cam.fps_unit_air_capable {
         crate::app::input::messages::post_selection_navigation_text(
             state,
-            "当前地面单位不支持起飞/降落",
+            "不可起降",
         );
         return;
     }
     if !cam.fps_unit_manual_vtol_capable {
         crate::app::input::messages::post_selection_navigation_text(
             state,
-            "该飞行单位禁止手动按 F 起降（请按 R 飞回机场降落补充）",
+            "不可手动起降",
         );
         return;
     }
@@ -3387,11 +3365,7 @@ pub(crate) fn toggle_fps_air_takeoff_land(state: &mut AppState) {
         rt.simulation.set_fps_air_landed(next_landed);
     }
     state.match_state.input.camera_3d.fps_unit_air_landed = next_landed;
-    let msg = if next_landed {
-        "正在降落着陆（按 F 起飞升空）"
-    } else {
-        "已指令起飞升空（按 F 降落着陆）"
-    };
+    let msg = if next_landed { "降落" } else { "起飞" };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     state.platform.window.request_redraw();
 }
@@ -3721,6 +3695,34 @@ fn entity_3d_bounds_for_pos(
     (Vec3::new(cx, world_y, cz), Vec3::new(hx, h, hz))
 }
 
+/// Airborne Jumpjet infantry (`ROCK`/`JJET`/`JUMPJET`) hover at `base.y`;
+/// their fallback AABB must centre on that body height, not the ground below.
+fn is_airborne_jumpjet_infantry(
+    state: &AppState,
+    cat: EntityCategory,
+    type_ref: crate::sim::intern::InternedId,
+    base: Vec3,
+) -> bool {
+    if cat != EntityCategory::Infantry {
+        return false;
+    }
+    let Some(rt) = state.match_state.sim_runtime.presentation() else {
+        return false;
+    };
+    let raw = rt.simulation.interner().resolve(type_ref);
+    let upper = raw.to_ascii_uppercase();
+    let jumpjet = matches!(upper.as_str(), "ROCK" | "JJET" | "JUMPJET")
+        || rt.resources.rules.object(raw).is_some_and(|object| {
+            object.jumpjet
+                || object.locomotor == crate::rules::locomotor_type::LocomotorKind::Jumpjet
+        });
+    if !jumpjet {
+        return false;
+    }
+    let ground_y = sample_terrain_world_y(rt.simulation.resolved_terrain(), base.x, base.z);
+    base.y > ground_y + 0.08
+}
+
 /// Tight world-space AABB `(bmin, bmax)` bound directly to the entity's actual rendered 3D model
 /// geometry when cached by `view_3d.rs`, falling back to `entity_3d_bounds_for_pos`.
 pub(crate) fn entity_world_aabb_for_id(
@@ -3734,9 +3736,16 @@ pub(crate) fn entity_world_aabb_for_id(
         return (Vec3::from_array(mn), Vec3::from_array(mx));
     }
     let (base, ext) = entity_3d_bounds_for_pos(state, cat, pos, type_ref);
+    // A flying trooper's body sits at `base.y`; a ground-centred box would make
+    // the reticle pick and shots land on empty air above their head.
+    let (lo_y, hi_y) = if is_airborne_jumpjet_infantry(state, cat, type_ref, base) {
+        (base.y - 0.42, base.y + 0.46)
+    } else {
+        (base.y - 0.05, base.y + ext.y)
+    };
     (
-        Vec3::new(base.x - ext.x, base.y - 0.05, base.z - ext.z),
-        Vec3::new(base.x + ext.x, base.y + ext.y, base.z + ext.z),
+        Vec3::new(base.x - ext.x, lo_y, base.z - ext.z),
+        Vec3::new(base.x + ext.x, hi_y, base.z + ext.z),
     )
 }
 
