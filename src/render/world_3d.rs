@@ -206,7 +206,9 @@ struct GlbHierarchyMesh {
     meshes: Vec<Vec<GpuViewmodelPrimitive>>,
     animations: HashMap<String, GlbAnimation>,
     muzzle_nodes: Vec<(String, usize)>,
-    payload_nodes: Vec<usize>,
+    /// Payload node indices with optional per-slot bay index (`Some(0)` left/first,
+    /// `Some(1)` right/second, or `None` when shared across all bays).
+    payload_nodes: Vec<(usize, Option<u8>)>,
 }
 
 pub struct ViewmodelRenderInput<'a> {
@@ -222,6 +224,8 @@ pub struct ViewmodelRenderInput<'a> {
     pub rotor_speed: f32,
     pub sway_offset: [f32; 2],
     pub sun_dir_view: Vec3,
+    /// Live bitmask of `ReadyDocked` spawner bays for V3 / DRED / BSUB (`None` on non-spawner units).
+    pub payload_ready_mask: Option<u8>,
 }
 
 pub struct BillboardBatch<'a> {
@@ -1940,7 +1944,10 @@ impl World3DRenderer {
         } else {
             self.vm_last_rotor_secs = None;
         }
-        if inp.firing_age_secs >= 0.0 {
+        let is_missile_spawner = matches!(key.as_str(), "V3" | "DRED" | "BSUB");
+        // Ballistic missile decks (`V3`/`DRED`/`BSUB`) stay rock-steady instead of
+        // playing a pre-launch fire/kick animation clip on click.
+        if inp.firing_age_secs >= 0.0 && !is_missile_spawner {
             let fire_clip = if vm.animations.contains_key("Fire_L") && vm.animations.contains_key("Fire_R") {
                 if inp.shot_parity {
                     vm.animations.get("Fire_R")
@@ -1994,11 +2001,22 @@ impl World3DRenderer {
             eval_tree(r, root_parent, &vm.nodes, &trans, &rots, &scales, &mut world_mats);
         }
 
-        let reloading_rocket_vm = (0.0..1.35).contains(&inp.firing_age_secs)
-            && matches!(key.as_str(), "V3" | "DRED" | "BSUB");
+        let reloading_rocket_vm = (0.0..1.35).contains(&inp.firing_age_secs) && is_missile_spawner;
         for (node_idx, node) in vm.nodes.iter().enumerate() {
-            if reloading_rocket_vm && vm.payload_nodes.contains(&node_idx) {
-                continue;
+            if is_missile_spawner
+                && let Some(&(_, slot_opt)) = vm.payload_nodes.iter().find(|&&(idx, _)| idx == node_idx)
+            {
+                let hidden = if let Some(ready_mask) = inp.payload_ready_mask {
+                    match slot_opt {
+                        Some(slot) => (ready_mask & (1 << slot)) == 0,
+                        None => ready_mask == 0,
+                    }
+                } else {
+                    reloading_rocket_vm
+                };
+                if hidden {
+                    continue;
+                }
             }
             let Some(m_idx) = node.mesh else {
                 continue;
@@ -4088,7 +4106,27 @@ fn load_viewmodel_glb_from_disk(
         if (name_lc.contains("rocket") || name_lc.contains("misl"))
             && (name_lc.contains("payload") || name_lc.contains("stabilizer"))
         {
-            payload_nodes.push(n_idx);
+            let slot_opt = if name_lc.ends_with("_l")
+                || name_lc.contains("_l_")
+                || name_lc.contains("left")
+                || name_lc.contains("port")
+                || name_lc.contains("slot0")
+                || name_lc.ends_with("_0")
+                || name_lc.ends_with("_1")
+            {
+                Some(0)
+            } else if name_lc.ends_with("_r")
+                || name_lc.contains("_r_")
+                || name_lc.contains("right")
+                || name_lc.contains("starboard")
+                || name_lc.contains("slot1")
+                || name_lc.ends_with("_2")
+            {
+                Some(1)
+            } else {
+                None
+            };
+            payload_nodes.push((n_idx, slot_opt));
         }
         if name_lc.contains("muzzle")
             || name_lc.contains("emitter")

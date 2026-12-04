@@ -416,6 +416,47 @@ impl Vfx3dState {
         self.seen_anims.retain(|id| active_anim_ids.contains(id));
     }
 
+    /// Emit one lingering smoke/vapor puff behind a live missile, bomb or shell.
+    /// Called each frame (or on the smoke tick) by `view_3d` so the projectile
+    /// leaves a continuous trail along its real curved flight path.
+    pub fn spawn_projectile_trail(
+        &mut self,
+        pos: Vec3,
+        vel: Vec3,
+        color: [f32; 3],
+        heavy: bool,
+    ) {
+        if self.smoke.len() >= 380 {
+            return;
+        }
+        let back = -vel.normalize_or(Vec3::Y);
+        let jitter = Vec3::new(
+            (self.next_rand() - 0.5) * 0.10,
+            (self.next_rand() - 0.35) * 0.06,
+            (self.next_rand() - 0.5) * 0.10,
+        );
+        let spawn = pos + back * if heavy { 0.24 } else { 0.12 } + jitter;
+        let tint = if heavy {
+            [0.60, 0.62, 0.66]
+        } else {
+            [
+                (color[0] * 0.65 + 0.22).min(1.0),
+                (color[1] * 0.65 + 0.22).min(1.0),
+                (color[2] * 0.65 + 0.22).min(1.0),
+            ]
+        };
+        self.smoke.push(SmokePuff {
+            pos: spawn,
+            vel: back * 0.20 + Vec3::Y * (0.10 + self.next_rand() * 0.07),
+            radius: if heavy { 0.105 } else { 0.055 },
+            color: tint,
+            alpha: if heavy { 0.50 } else { 0.40 },
+            age: 0.0,
+            duration: if heavy { 1.35 } else { 0.72 },
+            is_ember: false,
+        });
+    }
+
     pub fn register_explosion_if_new(
         &mut self,
         anim_id: u64,
@@ -1015,6 +1056,198 @@ pub fn push_shockwave_ring(
     let v2 = FxVertex3D { pos: p2.to_array(), normal: n, color, uv: [1.0, -4.0] };
     let v3 = FxVertex3D { pos: p3.to_array(), normal: n, color, uv: [-1.0, -4.0] };
     out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// Flat-shaded additive triangle. `uv.y = -10` selects the shader's plain-color
+/// branch, so a constructed 3D hull keeps its authored colour instead of the
+/// transverse beam / glow-disc falloff used by the other emitters.
+fn push_fx_tri(
+    out: &mut Vec<FxVertex3D>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    color: [f32; 4],
+) {
+    let n = (b - a).cross(c - a).normalize_or_zero().to_array();
+    out.extend_from_slice(&[
+        FxVertex3D { pos: a.to_array(), normal: n, color, uv: [0.0, -10.0] },
+        FxVertex3D { pos: b.to_array(), normal: n, color, uv: [0.0, -10.0] },
+        FxVertex3D { pos: c.to_array(), normal: n, color, uv: [0.0, -10.0] },
+    ]);
+}
+
+fn push_fx_quad(
+    out: &mut Vec<FxVertex3D>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+    color: [f32; 4],
+) {
+    push_fx_tri(out, a, b, c, color);
+    push_fx_tri(out, a, c, d, color);
+}
+
+/// Emit a genuine 3D rocket/missile dart aligned to its true flight vector:
+/// tapered nose cone, four-sided body, tail fins and a flickering thruster
+/// plume. Used for `AAHeatSeeker`-family projectiles (IFV / Aegis / GGI),
+/// Orca and Hornet missiles that have no voxel of their own.
+pub fn push_missile_dart_3d(
+    add_out: &mut Vec<FxVertex3D>,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    pos: Vec3,
+    dir: Vec3,
+    time_secs: f32,
+    scale: f32,
+    accent: [f32; 3],
+) {
+    let f = dir.normalize_or(Vec3::Y);
+    let scale = scale.max(0.25);
+    let cam_forward = cam_right.cross(cam_up).normalize_or(Vec3::NEG_Z);
+    let side = f
+        .cross(cam_forward)
+        .normalize_or_else(|| f.cross(Vec3::Y).normalize_or(Vec3::X));
+    let up = side.cross(f).normalize_or(cam_up);
+    let len = 1.02 * scale;
+    let r = 0.060 * scale;
+
+    let nose = pos + f * (len * 0.55);
+    let shoulder_c = pos + f * (len * 0.26);
+    let tail = pos - f * (len * 0.52);
+    let ring = |c: Vec3, radius: f32| -> [Vec3; 4] {
+        [
+            c + side * radius,
+            c + up * radius,
+            c - side * radius,
+            c - up * radius,
+        ]
+    };
+    let shoulder = ring(shoulder_c, r);
+    let tail_ring = ring(tail, r * 0.82);
+    let body_col = [0.58, 0.60, 0.66, 0.94];
+    let dark_col = [0.26, 0.27, 0.31, 0.92];
+    let nose_col = [
+        (accent[0] * 0.55 + 0.45).min(1.0),
+        (accent[1] * 0.55 + 0.35).min(1.0),
+        (accent[2] * 0.55 + 0.30).min(1.0),
+        0.96,
+    ];
+    for i in 0..4 {
+        let a = shoulder[i];
+        let b = shoulder[(i + 1) & 3];
+        push_fx_tri(add_out, nose, a, b, nose_col);
+        let a1 = tail_ring[i];
+        let b1 = tail_ring[(i + 1) & 3];
+        push_fx_quad(add_out, a, b, b1, a1, body_col);
+    }
+    // Tail cap so the body stays solid when seen from behind.
+    push_fx_quad(
+        add_out,
+        tail_ring[0],
+        tail_ring[1],
+        tail_ring[2],
+        tail_ring[3],
+        dark_col,
+    );
+    // Four stabiliser fins sweeping back from the tail ring.
+    let fin_out = [side, up, -side, -up];
+    for i in 0..4 {
+        let a = tail_ring[i];
+        let b = tail_ring[(i + 1) & 3];
+        let tip = tail - f * (len * 0.16) + fin_out[i] * (r * 2.7);
+        push_fx_tri(add_out, a, b, tip, dark_col);
+    }
+    // Thruster plume: hot core + orange halo + exhaust glow.
+    let flicker = 0.82 + 0.18 * (time_secs * 37.0).sin();
+    let flame0 = tail - f * (r * 0.65);
+    let flame1 = tail - f * (len * 0.78 * flicker);
+    push_beam_segment(
+        add_out,
+        flame0,
+        flame1,
+        cam_forward,
+        r * 1.15,
+        [1.0, 0.84, 0.44, 0.92],
+    );
+    push_beam_segment(
+        add_out,
+        flame0,
+        flame1 - f * (len * 0.24 * flicker),
+        cam_forward,
+        r * 2.15,
+        [1.0, 0.42, 0.10, 0.58],
+    );
+    push_glow_disc(
+        add_out,
+        flame0,
+        r * 2.4 * flicker,
+        cam_right,
+        cam_up,
+        [1.0, 0.74, 0.28, 0.86],
+    );
+}
+
+/// Emit a falling gravity bomb aligned nose-down along its velocity: short
+/// fattened body, four tail fins and a blinking impact fuse. Used for Kirov
+/// and Black Eagle bomb drops instead of a flat traced line.
+pub fn push_falling_bomb_3d(
+    add_out: &mut Vec<FxVertex3D>,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    pos: Vec3,
+    dir: Vec3,
+    time_secs: f32,
+    scale: f32,
+) {
+    let f = dir.normalize_or(Vec3::NEG_Y);
+    let scale = scale.max(0.25);
+    let side = f
+        .cross(Vec3::Y)
+        .normalize_or_else(|| f.cross(cam_up).normalize_or(Vec3::X));
+    let up = side.cross(f).normalize_or(cam_up);
+    let len = 0.74 * scale;
+    let r = 0.085 * scale;
+    let nose = pos + f * (len * 0.50);
+    let shoulder_c = pos + f * (len * 0.18);
+    let tail = pos - f * (len * 0.50);
+    let ring = |c: Vec3, radius: f32| -> [Vec3; 4] {
+        [
+            c + side * radius,
+            c + up * radius,
+            c - side * radius,
+            c - up * radius,
+        ]
+    };
+    let shoulder = ring(shoulder_c, r);
+    let tail_ring = ring(tail, r * 0.72);
+    let body_col = [0.25, 0.26, 0.29, 0.96];
+    let nose_col = [0.55, 0.28, 0.12, 0.96];
+    for i in 0..4 {
+        let a = shoulder[i];
+        let b = shoulder[(i + 1) & 3];
+        push_fx_tri(add_out, nose, a, b, nose_col);
+        let a1 = tail_ring[i];
+        let b1 = tail_ring[(i + 1) & 3];
+        push_fx_quad(add_out, a, b, b1, a1, body_col);
+    }
+    let fin_out = [side, up, -side, -up];
+    for i in 0..4 {
+        let a = tail_ring[i];
+        let b = tail_ring[(i + 1) & 3];
+        let tip = tail - f * (len * 0.20) + fin_out[i] * (r * 2.3);
+        push_fx_tri(add_out, a, b, tip, [0.20, 0.21, 0.24, 0.94]);
+    }
+    // Blinking red impact fuse on the nose.
+    let blink = 0.55 + 0.45 * (time_secs * 9.0).sin().abs();
+    push_glow_disc(
+        add_out,
+        nose + f * (r * 0.4),
+        r * 1.35 * blink,
+        cam_right,
+        cam_up,
+        [1.0, 0.22, 0.10, 0.72 * blink],
+    );
 }
 
 /// Emit a swirling dark 3D thunderstorm cloud cluster aloft with flickering internal lightning arcs.

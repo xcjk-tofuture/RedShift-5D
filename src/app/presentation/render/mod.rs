@@ -1234,12 +1234,6 @@ fn upload_to_gpu(
         });
         let pcx = pip_x + rad_w * 0.5;
         let pcy = pip_y + rad_h * 0.5;
-        let fwd = state.match_state.input.camera_3d.flat_forward();
-        let iso_dx = fwd.x - fwd.z;
-        let iso_dy = (fwd.x + fwd.z) * 0.5;
-        let iso_len = (iso_dx * iso_dx + iso_dy * iso_dy).sqrt().max(1e-4);
-        let fx = iso_dx / iso_len;
-        let fy = iso_dy / iso_len;
         let push_pip_dot = |out: &mut Vec<crate::render::batch::SpriteInstance>,
                             px_pos: [f32; 2],
                             sz: f32,
@@ -1272,7 +1266,10 @@ fn upload_to_gpu(
             ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
                 .then_some([pip_x + u * rad_w, pip_y + v * rad_h])
         };
-        // Piloted unit / parasite host center marker + FOV heading cone
+        // Piloted unit / parasite host marker. The old yellow heading blocks
+        // were direction-identification squares that obscured the bottom-left
+        // 2D map, so they are gone; only a tiny subtle non-yellow pip remains
+        // while riding a parasite host.
         let riding_parasite = state
             .match_state
             .input
@@ -1280,29 +1277,12 @@ fn upload_to_gpu(
             .fps_unit_id
             .zip(state.match_state.sim_runtime.presentation())
             .is_some_and(|(uid, rt)| rt.simulation.fps_parasite_host(uid).is_some());
-        let pilot_col = if riding_parasite {
-            [1.0, 0.35, 0.92]
-        } else {
-            [1.0, 0.92, 0.25]
-        };
-        push_pip_dot(&mut fps_pip_overlay, [pcx, pcy], 5.0, pilot_col, 0.92);
-        push_pip_dot(
-            &mut fps_pip_overlay,
-            [pcx + fx * 15.0, pcy + fy * 15.0],
-            4.0,
-            pilot_col,
-            0.90,
-        );
-        for side in [-1.0_f32, 1.0_f32] {
-            let ang = side * 0.45;
-            let (sa, ca) = ang.sin_cos();
-            let rx = fx * ca - fy * sa;
-            let ry = fx * sa + fy * ca;
+        if riding_parasite {
             push_pip_dot(
                 &mut fps_pip_overlay,
-                [pcx + rx * 11.0, pcy + ry * 11.0],
+                [pcx, pcy],
                 2.5,
-                pilot_col,
+                [0.55, 0.92, 1.0],
                 0.55,
             );
         }
@@ -1344,17 +1324,150 @@ fn upload_to_gpu(
                     }
                 }
             }
+            // Real trajectory pips are colour-coded by weapon kind: red/orange for
+            // ballistic spawner missiles, cyan-white for AA, amber for Orca/BEAG
+            // ordnance, lime/cyan for torpedoes.
+            let pip_style = |proj_name: &str,
+                             source_name: &str,
+                             fallback: [f32; 3]|
+             -> ([f32; 3], f32) {
+                let n = proj_name.to_ascii_uppercase();
+                let s = source_name.to_ascii_uppercase();
+                if n.contains("TORP") {
+                    ([0.35, 1.0, 0.62], 4.5)
+                } else if n.contains("V3ROCKET")
+                    || n.contains("DMISL")
+                    || n.contains("CMISL")
+                {
+                    ([1.0, 0.30, 0.14], 5.5)
+                } else if s == "ORCA" || s == "BEAG" {
+                    ([1.0, 0.78, 0.20], 4.8)
+                } else if matches!(s.as_str(), "FV" | "HTK" | "GGI" | "AEGIS" | "DEST")
+                    || n.contains("MISSILE")
+                    || n.contains("SAM")
+                {
+                    ([0.76, 0.96, 1.0], 4.3)
+                } else if n.contains("HORNET") || n.contains("ASW") {
+                    ([1.0, 0.78, 0.20], 5.0)
+                } else {
+                    (fallback, 3.4)
+                }
+            };
+            let push_pip_trail = |out: &mut Vec<crate::render::batch::SpriteInstance>,
+                                  pos: [f32; 3],
+                                  dir: [f32; 3],
+                                  tint: [f32; 3]| {
+                let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                if len_sq <= 1e-8 {
+                    return;
+                }
+                for (i, dist) in [0.42_f32, 0.84_f32].into_iter().enumerate() {
+                    let tail = [
+                        pos[0] - dir[0] * dist,
+                        pos[1] - dir[1] * dist,
+                        pos[2] - dir[2] * dist,
+                    ];
+                    if let Some(tp) = project_world_to_pip(tail[0], tail[1], tail[2]) {
+                        push_pip_dot(
+                            out,
+                            tp,
+                            2.4 - i as f32 * 0.7,
+                            tint,
+                            0.60 - i as f32 * 0.20,
+                        );
+                    }
+                }
+            };
+            let shooter_type = |id: u64| -> String {
+                sim.entities()
+                    .get(id)
+                    .map(|e| sim.interner().resolve(e.type_ref()).to_ascii_uppercase())
+                    .unwrap_or_default()
+            };
+            // FPS stand-alone bullets / rockets already carry their own world
+            // position and velocity.
             for b in sim.fps_bullets() {
+                let (col, sz) = pip_style(&b.projectile_name, &shooter_type(b.shooter_id), b.color);
                 if let Some(bp) = project_world_to_pip(b.pos[0], b.pos[1], b.pos[2]) {
-                    let sz = if matches!(
-                        b.projectile_name.as_str(),
-                        "V3ROCKET" | "DMISL" | "CMISL" | "TORP"
-                    ) {
-                        5.0
-                    } else {
-                        3.0
-                    };
-                    push_pip_dot(&mut fps_pip_overlay, bp, sz, b.color, 0.92);
+                    push_pip_dot(&mut fps_pip_overlay, bp, sz, col, 0.94);
+                }
+                let vl = (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]).sqrt();
+                if vl > 1e-4 {
+                    push_pip_trail(
+                        &mut fps_pip_overlay,
+                        b.pos,
+                        [b.vel[0] / vl, b.vel[1] / vl, b.vel[2] / vl],
+                        col,
+                    );
+                }
+            }
+            // Real simulation projectiles: lepton positions/velocities mapped to
+            // world cells, then projected onto the 2D PiP crop.
+            for (_, projectile) in sim.projectiles().iter() {
+                let coord = projectile.position();
+                let world = [
+                    coord.x as f32 / 256.0,
+                    coord.z as f32 * elev_scale,
+                    coord.y as f32 / 256.0,
+                ];
+                let pname = projectile
+                    .payload()
+                    .projectile_type()
+                    .map(|id| sim.interner().resolve(id).to_ascii_uppercase())
+                    .unwrap_or_default();
+                let (col, sz) =
+                    pip_style(&pname, &shooter_type(projectile.source_id()), [1.0, 0.55, 0.25]);
+                if let Some(pp) = project_world_to_pip(world[0], world[1], world[2]) {
+                    push_pip_dot(&mut fps_pip_overlay, pp, sz * 0.85, col, 0.90);
+                }
+                let vel = projectile.velocity();
+                let vworld = [
+                    (f64::from_bits(vel.x.bits()) as f32) / 256.0,
+                    (f64::from_bits(vel.z.bits()) as f32) * elev_scale,
+                    (f64::from_bits(vel.y.bits()) as f32) / 256.0,
+                ];
+                let vl = (vworld[0] * vworld[0]
+                    + vworld[1] * vworld[1]
+                    + vworld[2] * vworld[2])
+                    .sqrt();
+                if vl > 1e-4 {
+                    push_pip_trail(
+                        &mut fps_pip_overlay,
+                        world,
+                        [vworld[0] / vl, vworld[1] / vl, vworld[2] / vl],
+                        col,
+                    );
+                }
+            }
+            // Airborne spawner children that live as real entities
+            // (`V3ROCKET`/`DMISL`/`CMISL`/`HORNET`/`ASW`).
+            for ent in frame.objects() {
+                if !ent.is_object_alive() || ent.in_limbo() {
+                    continue;
+                }
+                if !matches!(
+                    ent.category(),
+                    crate::map::entities::EntityCategory::Aircraft
+                        | crate::map::entities::EntityCategory::Unit
+                ) {
+                    continue;
+                }
+                let raw = sim.interner().resolve(ent.type_ref()).to_ascii_uppercase();
+                let (col, sz) = match raw.as_str() {
+                    "V3ROCKET" | "DMISL" | "CMISL" => ([1.0, 0.30, 0.14], 5.5),
+                    "HORNET" => ([1.0, 0.78, 0.20], 5.0),
+                    "ASW" => ([0.45, 0.95, 1.0], 5.0),
+                    _ => continue,
+                };
+                let pos = ent.position;
+                let wx = f32::from(pos.rx()) + pos.sub_x().to_num::<f32>() / 256.0;
+                let wz = f32::from(pos.ry()) + pos.sub_y().to_num::<f32>() / 256.0;
+                let z_lep = pos.exact_z_leptons().unwrap_or_else(|| {
+                    i32::from(pos.z() as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                });
+                let wy = z_lep as f32 * elev_scale;
+                if let Some(pp) = project_world_to_pip(wx, wy, wz) {
+                    push_pip_dot(&mut fps_pip_overlay, pp, sz, col, 0.95);
                 }
             }
             for (cx, cy) in sim.fps_virus_cloud_cells() {

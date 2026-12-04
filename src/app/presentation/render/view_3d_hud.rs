@@ -1009,19 +1009,88 @@ pub(super) fn append_3d_tactical_aids(
 
         // F. Boris Airstrike Designation Laser + Reticle
         if let Some(air) = entity.place.airstrike_designation {
-            let from = drive_coord_to_world(air.coords[0], live_terrain, 0.28);
-            let to = drive_coord_to_world(air.coords[1], live_terrain, 0.25);
+            let target = drive_coord_to_world(air.coords[1], live_terrain, 0.25);
+            let first_person = fps_unit_id == Some(entity.stable_id())
+                && !state.match_state.input.camera_3d.fps_third_person;
+            // `cam_forward` points from the scene toward the camera, so the
+            // view direction is its negation. In 1P the continuous laser starts
+            // at an ergonomic hand/barrel emitter just ahead of the eye and runs
+            // straight onto the designated building center; in 3P it still
+            // starts at the unit's designation origin.
+            let view_fwd = -cam_forward;
+            let from = if first_person {
+                state
+                    .match_state
+                    .input
+                    .camera_3d
+                    .fps_vm_muzzle_world
+                    .or_else(|| {
+                        camera_3d::active_camera_state_and_vp(state).map(|(eye, _, _)| {
+                            eye + view_fwd * 0.55 + cam_right * 0.14 - cam_up * 0.12
+                        })
+                    })
+                    .unwrap_or_else(|| drive_coord_to_world(air.coords[0], live_terrain, 0.28))
+            } else {
+                drive_coord_to_world(air.coords[0], live_terrain, 0.28)
+            };
             #[cfg(feature = "phobos")]
-            let acol = [
-                f32::from(air.color[0]) / 255.0,
-                f32::from(air.color[1]) / 255.0,
-                f32::from(air.color[2]) / 255.0,
-                0.95,
-            ];
+            let resolved_color = air.color;
             #[cfg(not(feature = "phobos"))]
-            let acol = [1.0_f32, 0.28, 0.16, 0.95];
-            push_beam_segment(fx_add_verts, from, to, cam_forward, 0.06, acol);
-            push_target_reticle_3d(fx_add_verts, to, 0.48, acol, time_f * 1.4);
+            let resolved_color = [255_u8, 36, 26];
+            // Resolved airstrike tint, falling back to the classic Boris red
+            // when the rules leave the line color unset.
+            let acol = if resolved_color == [0, 0, 0] {
+                [1.0_f32, 0.14, 0.10, 0.95]
+            } else {
+                [
+                    f32::from(resolved_color[0]) / 255.0,
+                    f32::from(resolved_color[1]) / 255.0,
+                    f32::from(resolved_color[2]) / 255.0,
+                    0.95,
+                ]
+            };
+            // The naive billboard axis collapses when the beam points straight
+            // down the view ray (exactly the 1P case), so use the camera's up
+            // axis there to keep the ribbon visible.
+            let beam_axis = if first_person { cam_up } else { cam_forward };
+            push_beam_segment(fx_add_verts, from, target, beam_axis, 0.06, acol);
+            push_beam_segment(
+                fx_add_verts,
+                from,
+                target,
+                beam_axis,
+                0.022,
+                [1.0, 0.52, 0.40, 0.92],
+            );
+            if first_person {
+                push_glow_disc(
+                    fx_add_verts,
+                    from,
+                    0.09,
+                    cam_right,
+                    cam_up,
+                    [1.0, 0.36, 0.22, 0.82],
+                );
+            }
+            // Pulsing red designation ring/glow on the target, in 1P and 3P.
+            let pulse = 0.5 + 0.5 * (time_f * 6.0).sin();
+            push_target_reticle_3d(
+                fx_add_verts,
+                target,
+                0.42 + 0.10 * pulse,
+                [1.0, 0.18 + 0.14 * pulse, 0.12, 0.78 + 0.20 * pulse],
+                time_f * 1.4,
+            );
+            push_terrain_ring(
+                fx_add_verts,
+                live_terrain,
+                [target.x, target.z],
+                0.52 + 0.16 * pulse,
+                20,
+                0.035,
+                [1.0, 0.16, 0.12, 0.45 + 0.30 * pulse],
+                0.09,
+            );
         }
 
         // G. Yuri Mind-Control / Capture Arc Links
@@ -1694,10 +1763,10 @@ fn append_fps_crosshair(
                             y0 + 1.0,
                             x0 + px + 1.0,
                             y0 + px + 1.0,
-                            0.030,
+                            0.022,
                             shadow_col,
                         );
-                        push_hud_rect(verts, x0, y0, x0 + px, y0 + px, 0.012, col);
+                        push_hud_rect(verts, x0, y0, x0 + px, y0 + px, 0.016, col);
                     }
                 }
             }
@@ -1731,6 +1800,36 @@ fn append_fps_crosshair(
         verts.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     };
 
+    // Steady status bar: a thin matte frame, an opaque track, and a solid fill.
+    // Every layer gets its own NDC depth so nothing shares a plane with the
+    // additive rank borders or the text pass; that plane sharing is what made
+    // the ammo bar shimmer while missiles were in flight. Additive blending is
+    // never used here, so the fill cannot strobe with the scene behind it.
+    let push_status_bar = |verts: &mut Vec<FxVertex3D>,
+                           x0: f32,
+                           y0: f32,
+                           x1: f32,
+                           y1: f32,
+                           ratio: f32,
+                           fill_col: [f32; 4]| {
+        // Dark frame sits just behind the opaque track, so only its 1px
+        // outline shows around the bar.
+        push_hud_rect(
+            verts,
+            x0 - 1.0,
+            y0 - 1.0,
+            x1 + 1.0,
+            y1 + 1.0,
+            0.040,
+            [0.01, 0.015, 0.02, 0.96],
+        );
+        push_hud_rect(verts, x0, y0, x1, y1, 0.036, [0.10, 0.12, 0.14, 0.94]);
+        let fill_w = (x1 - x0) * ratio.clamp(0.0, 1.0);
+        if fill_w > 0.05 {
+            push_hud_rect(verts, x0, y0, x0 + fill_w, y1, 0.026, fill_col);
+        }
+    };
+
     let is_air_craft_viewmodel = cockpit_cat == Some(EntityCategory::Aircraft)
         || matches!(
             cockpit_label.unwrap_or("").trim(),
@@ -1746,7 +1845,22 @@ fn append_fps_crosshair(
         .world_3d_renderer
         .as_ref()
         .is_some_and(|w| w.has_active_viewmodel());
+    // Live docked spawner stock (`ORD cur/max`) for the piloted unit. The 1P
+    // deck/rail viewmodel reads this instead of the shot timer, so a missile
+    // disappears exactly when its slot empties and returns when it reloads.
+    let spawner_ammo = cam_3d.fps_unit_id.and_then(|uid| {
+        let rt = state.match_state.sim_runtime.presentation()?;
+        rt.simulation
+            .fps_hud_telemetry(uid, &rt.resources.rules)
+            .ammo
+    });
+    // Non-combat units (MCV/engineer/spy/unarmed miner, deployed structure)
+    // keep a clean 1P view: no weapon/tool/arm viewmodel at all.
+    let combat_capable = cam_3d
+        .fps_unit_id
+        .is_none_or(|uid| camera_3d::fps_unit_has_combat_capability(state, uid));
     if let Some(cat) = viewmodel_cat
+        && combat_capable
         && !cam_3d.fps_third_person
         && !has_3d_viewmodel
         && !(ads_held && cam_3d.is_sniper_unit())
@@ -1950,11 +2064,16 @@ fn append_fps_crosshair(
                             [0.35, 0.88, 1.0, arc_a],
                         );
                     }
-                    // V3 Rocket Launcher: massive crimson-tipped V3 rocket rail on right side (hides while reloading)
+                    // V3 Rocket Launcher: massive crimson-tipped V3 rocket rail on right side.
+                    // The live rocket is shown while the docked spawner still has a
+                    // round ready (not merely for a short post-shot timer), and the
+                    // empty rail is drawn during reload so the viewmodel tracks stock.
                     "V3" => {
-                        if !(0.0..1.35).contains(&shot_age) {
-                            let rx = mid_x + 68.0 + bob_x * 0.4 + recoil_x;
-                            let ry = mid_y + vp_h * 0.04 + bob_y * 0.4 + recoil_y;
+                        let rounds_ready = spawner_ammo
+                            .map_or(!(0.0..1.35).contains(&shot_age), |(cur, _max, _)| cur > 0);
+                        let rx = mid_x + 68.0 + bob_x * 0.4;
+                        let ry = mid_y + vp_h * 0.04 + bob_y * 0.4;
+                        if rounds_ready {
                             push_hud_quad(
                                 fx_solid_verts,
                                 rx, ry - 26.0, 0.17,
@@ -1963,9 +2082,25 @@ fn append_fps_crosshair(
                                 rx - 14.0, bot_y + bob_y, 0.085,
                                 [0.74, 0.18, 0.14, 1.0],
                             );
+                            push_hud_quad(
+                                fx_solid_verts,
+                                rx + 2.0, ry - 30.0, 0.17,
+                                rx + 12.0, ry - 2.0, 0.165,
+                                rx + 14.0, ry + 10.0, 0.16,
+                                rx - 2.0, ry + 6.0, 0.16,
+                                [1.0, 0.42, 0.24, 1.0],
+                            );
+                        } else {
+                            // Empty launch rail / reloading cradle.
+                            push_hud_quad(
+                                fx_solid_verts,
+                                rx, ry - 20.0, 0.17,
+                                rx + 12.0, ry + 4.0, 0.16,
+                                rx + 46.0, bot_y + bob_y, 0.085,
+                                rx - 8.0, bot_y + bob_y, 0.085,
+                                [0.20, 0.16, 0.17, 1.0],
+                            );
                         }
-                        let rx = mid_x + 68.0 + bob_x * 0.4 + recoil_x;
-                        let ry = mid_y + vp_h * 0.04 + bob_y * 0.4 + recoil_y;
                         push_hud_quad(
                             fx_solid_verts,
                             rx + 14.0, ry + 12.0, 0.15,
@@ -1974,6 +2109,62 @@ fn append_fps_crosshair(
                             rx + 28.0, bot_y + bob_y, 0.082,
                             steel_mid,
                         );
+                    }
+                    // Dreadnought / Boomer missile deck: each tube tracks its live
+                    // docked spawner slot (`ReadyDocked`) without camera recoil kick.
+                    "DREAD" | "DRED" | "BSUB" => {
+                        let (cur, max) = spawner_ammo.map_or((0, 0), |(c, m, _)| {
+                            (c.max(0), m.max(0))
+                        });
+                        let slot_ready_mask: Option<Vec<bool>> = cam_3d.fps_unit_id.and_then(|uid| {
+                            let rt = state.match_state.sim_runtime.presentation()?;
+                            let ent = rt.simulation.entities().get(uid)?;
+                            let sm = ent.spawn_manager.as_ref()?;
+                            Some(
+                                sm.slots()
+                                    .iter()
+                                    .map(|s| s.state() == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked)
+                                    .collect(),
+                            )
+                        });
+                        let tubes = slot_ready_mask
+                            .as_ref()
+                            .map(|m| m.len() as i32)
+                            .unwrap_or(max)
+                            .clamp(2, 8);
+                        let ready = cur.min(tubes);
+                        let deck_y = mid_y + vp_h * 0.16 + bob_y * 0.35;
+                        let x_step = 26.0;
+                        let x_start = mid_x - (tubes as f32 - 1.0) * x_step * 0.5;
+                        for tube in 0..tubes {
+                            let px = x_start + tube as f32 * x_step + bob_x * 0.3;
+                            let is_ready = slot_ready_mask
+                                .as_ref()
+                                .and_then(|m| m.get(tube as usize).copied())
+                                .unwrap_or(tube < ready);
+                            let tube_col = if is_ready {
+                                [0.82, 0.24, 0.18, 1.0]
+                            } else {
+                                [0.15, 0.17, 0.21, 1.0]
+                            };
+                            push_hud_quad(
+                                fx_solid_verts,
+                                px - 5.0, deck_y - 34.0, 0.17,
+                                px + 5.0, deck_y - 34.0, 0.17,
+                                px + 7.0, deck_y + 10.0, 0.10,
+                                px - 7.0, deck_y + 10.0, 0.10,
+                                tube_col,
+                            );
+                            if is_ready {
+                                push_hud_rect(
+                                    fx_add_verts,
+                                    px - 5.0, deck_y - 40.0,
+                                    px + 5.0, deck_y - 34.0,
+                                    0.090,
+                                    [1.0, 0.45, 0.22, 0.80],
+                                );
+                            }
+                        }
                     }
                     // IFV / Flak Track / Mirage: agile twin autocannon or slender masked barrel
                     "FV" | "HTK" => {
@@ -2926,13 +3117,13 @@ fn append_fps_crosshair(
                     crate::sim::combat::veterancy::VeterancyRank::Veteran => [1.0, 0.86, 0.22, 0.96],
                     crate::sim::combat::veterancy::VeterancyRank::Rookie => accent,
                 };
-                push_hud_rect(fx_solid_verts, ic_x0, card_y0, ic_x1, card_y1, 0.055, [0.03, 0.05, 0.07, 0.94]);
+                push_hud_rect(fx_solid_verts, ic_x0, card_y0, ic_x1, card_y1, 0.060, [0.03, 0.05, 0.07, 0.94]);
                 push_hud_rect(fx_add_verts, ic_x0, card_y0, ic_x1, card_y0 + 2.0, 0.012, rank_col);
                 push_hud_rect(fx_add_verts, ic_x0, card_y1 - 2.0, ic_x1, card_y1, 0.012, rank_col);
                 push_hud_rect(fx_add_verts, ic_x0, card_y0, ic_x0 + 2.0, card_y1, 0.012, rank_col);
                 push_hud_rect(fx_add_verts, ic_x1 - 2.0, card_y0, ic_x1, card_y1, 0.012, rank_col);
 
-                push_hud_rect(fx_solid_verts, st_x0, card_y0, st_x1, card_y1, 0.055, [0.04, 0.05, 0.07, 0.90]);
+                push_hud_rect(fx_solid_verts, st_x0, card_y0, st_x1, card_y1, 0.060, [0.04, 0.05, 0.07, 0.90]);
                 if promo_rem > 0.0 {
                     let pulse = (0.5 + 0.5 * (now_secs as f32 * 10.0).sin())
                         * (promo_rem / 3.2).clamp(0.0, 1.0);
@@ -2942,7 +3133,7 @@ fn append_fps_crosshair(
                         card_y0,
                         st_x1,
                         card_y1,
-                        0.025,
+                        0.048,
                         [rank_col[0], rank_col[1], rank_col[2], 0.32 * pulse],
                     );
                 }
@@ -3063,9 +3254,6 @@ fn append_fps_crosshair(
                     );
                 }
                 if let Some((hp_ratio, _)) = cockpit_hp {
-                    let bar_x0 = lay.hp_bar_x0;
-                    let bar_x1 = lay.hp_bar_x1;
-                    let fill_x1 = bar_x0 + (bar_x1 - bar_x0) * hp_ratio;
                     let hp_col = if hp_ratio < 0.28 {
                         [0.98, 0.22, 0.18, 0.96]
                     } else if hp_ratio < 0.55 {
@@ -3073,8 +3261,15 @@ fn append_fps_crosshair(
                     } else {
                         [0.24, 0.94, 0.36, 0.96]
                     };
-                    push_hud_rect(fx_solid_verts, bar_x0, lay.hp_bar_y0, bar_x1, lay.hp_bar_y1, 0.030, [0.10, 0.12, 0.14, 0.92]);
-                    push_hud_rect(fx_add_verts, bar_x0, lay.hp_bar_y0, fill_x1, lay.hp_bar_y1, 0.012, hp_col);
+                    push_status_bar(
+                        fx_solid_verts,
+                        lay.hp_bar_x0,
+                        lay.hp_bar_y0,
+                        lay.hp_bar_x1,
+                        lay.hp_bar_y1,
+                        hp_ratio,
+                        hp_col,
+                    );
                 }
                 if let Some(uid) = cam_3d.fps_unit_id
                     && let Some(sim_pres) = state.match_state.sim_runtime.presentation()
@@ -3086,100 +3281,135 @@ fn append_fps_crosshair(
                     let bx1 = lay.hp_bar_x1;
                     let by0 = lay.bar2_y0;
                     let by1 = lay.bar2_y1;
+                    let lbl_x = bx0 + (bx1 - bx0) * 0.5;
+                    let lbl_sz = (1.25 * s).max(0.95);
+                    let mut drew_bar = false;
                     if let Some((cur_a, max_a, progress, docked)) = telem.rtb_reload {
-                        let ratio = if docked {
-                            progress
-                        } else if max_a > 0 {
-                            (cur_a as f32 / max_a as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let col = if docked {
-                            [0.25, 0.92, 1.0, 0.96]
-                        } else {
-                            [1.0, 0.72, 0.20, 0.94]
-                        };
-                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
-                        push_hud_rect(fx_add_verts, bx0, by0, bx0 + (bx1 - bx0) * ratio, by1, 0.012, col);
-                        let lbl = if docked {
-                            format!("RELOAD {cur_a}/{max_a} {:>3}%", (progress * 100.0).round() as i32)
-                        } else {
-                            format!("RTB {cur_a}/{max_a}")
-                        };
-                        push_hud_text(
-                            fx_solid_verts,
-                            fx_add_verts,
-                            &lbl,
-                            bx0 + (bx1 - bx0) * 0.5,
-                            by0 - 5.0 * s,
-                            (1.25 * s).max(0.95),
-                            col,
-                        );
-                    } else if let Some((cur_a, max_a, is_spawner)) = telem.ammo {
-                        let ratio = if max_a > 0 {
-                            (cur_a as f32 / max_a as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let col = if cur_a == 0 {
-                            [0.98, 0.26, 0.20, 0.96]
-                        } else {
-                            [1.0, 0.78, 0.22, 0.96]
-                        };
-                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
-                        push_hud_rect(fx_add_verts, bx0, by0, bx0 + (bx1 - bx0) * ratio, by1, 0.012, col);
-                        let lbl = if is_spawner {
-                            format!("ORD {cur_a}/{max_a}")
-                        } else {
-                            format!("AMMO {cur_a}/{max_a}")
-                        };
-                        push_hud_text(
-                            fx_solid_verts,
-                            fx_add_verts,
-                            &lbl,
-                            bx0 + (bx1 - bx0) * 0.5,
-                            by0 - 5.0 * s,
-                            (1.25 * s).max(0.95),
-                            [0.98, 0.90, 0.62, 0.95],
-                        );
-                    } else if let Some((stored, bales, max_bales)) = telem.miner_cargo {
-                        let ratio = (bales as f32 / max_bales.max(1) as f32).clamp(0.0, 1.0);
-                        let col = if bales >= max_bales {
-                            [0.36, 0.98, 0.45, 0.96]
-                        } else {
-                            [1.0, 0.80, 0.18, 0.96]
-                        };
-                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
-                        push_hud_rect(fx_add_verts, bx0, by0, bx0 + (bx1 - bx0) * ratio, by1, 0.012, col);
-                        let funds = telem.treasury.map_or(0, |(c, _)| c);
-                        let lbl = format!("ORE ${stored} ({bales}/{max_bales}) BANK ${funds}");
-                        push_hud_text(
-                            fx_solid_verts,
-                            fx_add_verts,
-                            &lbl,
-                            bx0 + (bx1 - bx0) * 0.5,
-                            by0 - 5.0 * s,
-                            (1.2 * s).max(0.9),
-                            [1.0, 0.92, 0.52, 0.96],
-                        );
-                    } else if let Some((credits, ref_cnt)) = telem.treasury {
-                        push_hud_rect(fx_solid_verts, bx0, by0, bx1, by1, 0.030, [0.10, 0.12, 0.14, 0.92]);
-                        push_hud_rect(fx_add_verts, bx0, by0, bx1, by1, 0.012, [1.0, 0.82, 0.22, 0.92]);
-                        let lbl = format!("REF ${credits} (x{ref_cnt})");
-                        push_hud_text(
-                            fx_solid_verts,
-                            fx_add_verts,
-                            &lbl,
-                            bx0 + (bx1 - bx0) * 0.5,
-                            by0 - 5.0 * s,
-                            (1.25 * s).max(0.95),
-                            [1.0, 0.92, 0.52, 0.96],
-                        );
+                        // Only a bay that is actually charging gets the
+                        // RELOAD bar. A full/idle bay falls through to the
+                        // steady ORDNANCE readout, so a completed volley
+                        // cannot flip back and forth between two labels.
+                        if docked && (progress > 0.0 || cur_a < max_a) {
+                            // Rounds ready plus the most-advanced charging
+                            // slot. Across a slot completing this only moves
+                            // forward (ready +1, its charge leaves), so the
+                            // fill never strobes backwards.
+                            let ratio = if max_a > 0 {
+                                ((cur_a as f32 + progress.clamp(0.0, 1.0))
+                                    / max_a as f32)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let col = [0.25, 0.92, 1.0, 0.96];
+                            push_status_bar(fx_solid_verts, bx0, by0, bx1, by1, ratio, col);
+                            let pct = (ratio * 100.0).round().clamp(0.0, 100.0) as i32;
+                            let lbl = format!("RELOAD {cur_a}/{max_a} {pct:>3}%");
+                            push_hud_text(
+                                fx_solid_verts,
+                                fx_add_verts,
+                                &lbl,
+                                lbl_x,
+                                by0 - 5.0 * s,
+                                lbl_sz,
+                                col,
+                            );
+                            drew_bar = true;
+                        } else if !docked {
+                            // Inbound to an airfield/bay: steady RTB readout
+                            // (no percentage until the pad actually charges).
+                            let ratio = if max_a > 0 {
+                                (cur_a as f32 / max_a as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let col = [1.0, 0.72, 0.20, 0.94];
+                            push_status_bar(fx_solid_verts, bx0, by0, bx1, by1, ratio, col);
+                            let lbl = format!("RTB {cur_a}/{max_a}");
+                            push_hud_text(
+                                fx_solid_verts,
+                                fx_add_verts,
+                                &lbl,
+                                lbl_x,
+                                by0 - 5.0 * s,
+                                lbl_sz,
+                                col,
+                            );
+                            drew_bar = true;
+                        }
+                    }
+                    if !drew_bar {
+                        if let Some((cur_a, max_a, is_spawner)) = telem.ammo {
+                            let ratio = if max_a > 0 {
+                                (cur_a as f32 / max_a as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let col = if cur_a == 0 {
+                                [0.98, 0.26, 0.20, 0.96]
+                            } else {
+                                [1.0, 0.78, 0.22, 0.96]
+                            };
+                            push_status_bar(fx_solid_verts, bx0, by0, bx1, by1, ratio, col);
+                            let lbl = if is_spawner {
+                                format!("ORD {cur_a}/{max_a}")
+                            } else {
+                                format!("AMMO {cur_a}/{max_a}")
+                            };
+                            push_hud_text(
+                                fx_solid_verts,
+                                fx_add_verts,
+                                &lbl,
+                                lbl_x,
+                                by0 - 5.0 * s,
+                                lbl_sz,
+                                [0.98, 0.90, 0.62, 0.95],
+                            );
+                        } else if let Some((stored, bales, max_bales)) = telem.miner_cargo {
+                            let ratio = (bales as f32 / max_bales.max(1) as f32).clamp(0.0, 1.0);
+                            let col = if bales >= max_bales {
+                                [0.36, 0.98, 0.45, 0.96]
+                            } else {
+                                [1.0, 0.80, 0.18, 0.96]
+                            };
+                            push_status_bar(fx_solid_verts, bx0, by0, bx1, by1, ratio, col);
+                            let funds = telem.treasury.map_or(0, |(c, _)| c);
+                            let lbl = format!("ORE ${stored} ({bales}/{max_bales}) BANK ${funds}");
+                            push_hud_text(
+                                fx_solid_verts,
+                                fx_add_verts,
+                                &lbl,
+                                lbl_x,
+                                by0 - 5.0 * s,
+                                (1.2 * s).max(0.9),
+                                [1.0, 0.92, 0.52, 0.96],
+                            );
+                        } else if let Some((credits, ref_cnt)) = telem.treasury {
+                            push_status_bar(
+                                fx_solid_verts,
+                                bx0,
+                                by0,
+                                bx1,
+                                by1,
+                                1.0,
+                                [1.0, 0.82, 0.22, 0.92],
+                            );
+                            let lbl = format!("REF ${credits} (x{ref_cnt})");
+                            push_hud_text(
+                                fx_solid_verts,
+                                fx_add_verts,
+                                &lbl,
+                                lbl_x,
+                                by0 - 5.0 * s,
+                                lbl_sz,
+                                [1.0, 0.92, 0.52, 0.96],
+                            );
+                        }
                     }
                 }
             } else {
                 // Ghost Free-Roam banner above radar
-                push_hud_rect(fx_solid_verts, rad_x0, card_y1 - 30.0 * s, rad_x0 + 116.0 * s, card_y1, 0.055, [0.04, 0.05, 0.07, 0.90]);
+                push_hud_rect(fx_solid_verts, rad_x0, card_y1 - 30.0 * s, rad_x0 + 116.0 * s, card_y1, 0.060, [0.04, 0.05, 0.07, 0.90]);
                 push_hud_text(
                     fx_solid_verts,
                     fx_add_verts,
@@ -3195,7 +3425,7 @@ fn append_fps_crosshair(
             let pip_zoom_tag = format!("2D {:.1}X", state.match_state.input.camera_3d.fps_pip_zoom);
             let zoom_w = (74.0 * s).round().max(52.0);
             let zoom_h = (13.0 * s).round().max(10.0);
-            push_hud_rect(fx_solid_verts, rad_x1 - zoom_w, rad_y0 - zoom_h, rad_x1, rad_y0, 0.055, [0.03, 0.05, 0.07, 0.92]);
+            push_hud_rect(fx_solid_verts, rad_x1 - zoom_w, rad_y0 - zoom_h, rad_x1, rad_y0, 0.060, [0.03, 0.05, 0.07, 0.92]);
             push_hud_text(
                 fx_solid_verts,
                 fx_add_verts,
@@ -3205,7 +3435,7 @@ fn append_fps_crosshair(
                 (1.5 * s).max(1.1),
                 accent,
             );
-            push_hud_rect(fx_solid_verts, rad_x0, rad_y0, rad_x1, rad_y1, 0.055, [0.02, 0.04, 0.06, 0.92]);
+            push_hud_rect(fx_solid_verts, rad_x0, rad_y0, rad_x1, rad_y1, 0.060, [0.02, 0.04, 0.06, 0.92]);
             push_hud_rect(fx_add_verts, rad_x0, rad_y0, rad_x1, rad_y0 + 2.0, 0.012, accent);
             push_hud_rect(fx_add_verts, rad_x0, rad_y1 - 2.0, rad_x1, rad_y1, 0.012, accent);
             push_hud_rect(fx_add_verts, rad_x0, rad_y0, rad_x0 + 2.0, rad_y1, 0.012, accent);
