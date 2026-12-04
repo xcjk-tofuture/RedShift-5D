@@ -5946,7 +5946,7 @@ impl Simulation {
                 .or(self.fps_direct_move)
         };
         let Some((vx, vz, aim_facing)) = effective_move else {
-            if is_airborne && !is_locked_deployed {
+            if is_airborne && (self.fps_air_landed || !is_locked_deployed) {
                 let ground_z_lep = crate::sim::movement::ground_pose::ground_surface_z_at(
                     cur_xy,
                     false,
@@ -6401,7 +6401,7 @@ impl Simulation {
                     }
                 }
             }
-            if is_airborne && !is_locked_deployed {
+            if is_airborne && (self.fps_air_landed || !is_locked_deployed) {
                 let cur_z = ent.position.exact_z_leptons().unwrap_or(air_ground_z_lep);
                 let target_z = if self.fps_air_landed {
                     air_ground_z_lep
@@ -6876,6 +6876,17 @@ impl Simulation {
                             || !e.lifecycle.object_alive()
                             || e.lifecycle.in_limbo()
                             || e.health.current() <= 0
+                            || e.death.is_dying()
+                        {
+                            return None;
+                        }
+                        if !force_fire
+                            && crate::sim::combat::combat_weapon::is_ally_by_object(
+                                Some(&self.house_alliances),
+                                &self.interner,
+                                shooter_owner,
+                                e.owner(),
+                            )
                         {
                             return None;
                         }
@@ -6883,7 +6894,8 @@ impl Simulation {
                         let tname = self.interner.resolve(e.type_ref());
                         let is_sub = obj.underwater
                             || tname.eq_ignore_ascii_case("SUB")
-                            || tname.eq_ignore_ascii_case("BSUB");
+                            || tname.eq_ignore_ascii_case("BSUB")
+                            || tname.eq_ignore_ascii_case("SQD");
                         if !is_sub {
                             return None;
                         }
@@ -6900,16 +6912,12 @@ impl Simulation {
                 .and_then(|target| {
                     let entity = self.substrate.entities.get(target)?;
                     let object = self.object_type(entity.type_ref(), rules)?;
+                    let tname = self.interner.resolve(entity.type_ref());
                     Some(
                         object.underwater
-                            || self
-                                .interner
-                                .resolve(entity.type_ref())
-                                .eq_ignore_ascii_case("SUB")
-                            || self
-                                .interner
-                                .resolve(entity.type_ref())
-                                .eq_ignore_ascii_case("BSUB"),
+                            || tname.eq_ignore_ascii_case("SUB")
+                            || tname.eq_ignore_ascii_case("BSUB")
+                            || tname.eq_ignore_ascii_case("SQD"),
                     )
                 })
                 .unwrap_or(false)
@@ -7648,7 +7656,7 @@ impl Simulation {
                     continue;
                 }
                 let tgt_obj = self.object_type(target.type_ref(), rules);
-                if tgt_obj.is_some_and(|o| o.invisible_in_game || o.insignificant) {
+                if tgt_obj.is_some_and(|o| o.invisible_in_game || o.insignificant || o.underwater) {
                     continue;
                 }
                 let tgt_loc = crate::sim::movement::ground_pose::object_location(
@@ -8893,6 +8901,33 @@ impl Simulation {
         self.fps_sov_yuri_state = state;
         if !self.fps_firing_held {
             self.step_fps_open_topped_auto_fire(pilot, rules);
+        }
+        if category == EntityCategory::Unit
+            && let Some((is_landing, is_deploying, is_deployed, fly_h)) = self
+                .substrate
+                .entities
+                .get(pilot)
+                .filter(|e| e.landing_for_deploy() || e.unit_deploying())
+                .map(|e| {
+                    (
+                        e.landing_for_deploy(),
+                        e.unit_deploying(),
+                        e.is_fully_deployed(),
+                        crate::sim::movement::air_movement::current_fly_height(
+                            e,
+                            self.resolved_terrain.as_ref(),
+                        ),
+                    )
+                })
+        {
+            if is_landing && fly_h <= 16 {
+                if let Some(e) = self.substrate.entities.get_mut(pilot) {
+                    e.clear_landing_for_deploy();
+                }
+                let _ = self.update_unit_simple_deploy(pilot, true, rules, effects);
+            } else if is_deploying {
+                let _ = self.update_unit_simple_deploy(pilot, !is_deployed, rules, effects);
+            }
         }
         if matches!(
             type_upper.as_str(),

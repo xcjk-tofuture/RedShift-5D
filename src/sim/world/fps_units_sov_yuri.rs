@@ -1909,6 +1909,9 @@ pub fn fps_siege_chopper_can_ground_attack(
     let Some(entity) = sim.substrate.entities.get(id) else {
         return false;
     };
+    if !entity.is_fully_deployed() {
+        return false;
+    }
     let Some(object) = sim.object_type(entity.type_ref(), rules) else {
         return false;
     };
@@ -3211,6 +3214,75 @@ Inviso=yes\n\
                 .map_or(0, |c| c.count()),
             0,
             "pressing G on BFRT must unload all embarked passengers"
+        );
+    }
+
+    #[test]
+    fn siege_chopper_g_deploys_to_ground_and_undeploys_back_into_flight() {
+        let schp_ini = "\
+            [General]\n\
+            [VehicleTypes]\n0=SCHP\n\
+            [BuildingTypes]\n\
+            [Projectiles]\n0=Invisible\n\
+            [Invisible]\nInviso=yes\n\
+            [Warheads]\n0=SA\n1=HE\n\
+            [SA]\nVerses=100%,50%,25%,100%,100%,100%,50%,50%,50%,100%,100%\n\
+            [HE]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [M60]\nDamage=15\nROF=20\nRange=5\nWarhead=SA\nProjectile=Invisible\n\
+            [155mm]\nDamage=120\nROF=80\nRange=10\nWarhead=HE\nProjectile=Invisible\n\
+            [SCHP]\nStrength=300\nArmor=light\nSpeed=8\nJumpJet=yes\nIsSimpleDeployer=yes\nDeployToLand=yes\nPrimary=M60\nSecondary=155mm\nLocomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\n\
+        ";
+        let (mut sim, rules, _) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(schp_ini);
+        let russians = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(russians, 0, None, true, 10_000, 10));
+        let schp = spawn(&mut sim, &rules, "SCHP", "Russians", 12, 12);
+        if let Some(ent) = sim.substrate.entities.get_mut(schp) {
+            ent.position.put_z(620);
+        }
+        sim.set_fps_controlled_entity(Some(schp));
+
+        assert!(!fps_siege_chopper_can_ground_attack(&sim, schp, &rules));
+
+        // Pressing G initiates landing-for-deploy and sets fps_air_landed.
+        assert_eq!(sim.toggle_fps_deploy(&rules, None), Ok(true));
+        assert!(sim.fps_air_landed());
+
+        for _ in 0..45 {
+            let _ = sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+        let ent = sim.substrate.entities.get(schp).unwrap();
+        let fly_h = crate::sim::movement::air_movement::current_fly_height(
+            ent,
+            sim.resolved_terrain.as_ref(),
+        );
+        assert!(
+            fly_h <= 16,
+            "G deploy must descend Siege Chopper to ground instead of freezing midair: fly_h={fly_h}"
+        );
+        assert!(!ent.landing_for_deploy(), "landing_for_deploy clears at touchdown");
+        assert!(ent.is_fully_deployed(), "Siege Chopper enters deployed cannon stance");
+        assert!(
+            fps_siege_chopper_can_ground_attack(&sim, schp, &rules),
+            "deployed & grounded SCHP enables siege ground attack"
+        );
+
+        // Pressing G again undeploys and climbs back into flight.
+        assert_eq!(sim.toggle_fps_deploy(&rules, None), Ok(false));
+        assert!(!sim.fps_air_landed());
+        for _ in 0..45 {
+            let _ = sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+        let ent_after = sim.substrate.entities.get(schp).unwrap();
+        let climb_h = crate::sim::movement::air_movement::current_fly_height(
+            ent_after,
+            sim.resolved_terrain.as_ref(),
+        );
+        assert!(!ent_after.is_fully_deployed());
+        assert!(
+            climb_h >= 400,
+            "undeploying SCHP lifts it back into flight: climb_h={climb_h}"
         );
     }
 }

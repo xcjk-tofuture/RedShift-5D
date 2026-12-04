@@ -1099,10 +1099,11 @@ fn transport_interact(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
-    // NightHawk: land first, then load/unload on the next press.
+    // NightHawk: land first, then load nearby infantry or take back off on F
+    // (R / G remain available to unload passengers without grounding the craft forever).
     if type_name == "SHAD" && !sim.fps_air_landed() {
         sim.set_fps_air_landed(true);
-        return FpsUnitActionOutcome::done("夜鹰已降落，再按 F 装卸");
+        return FpsUnitActionOutcome::done("夜鹰已降落，按 F 装载附近步兵或再次起飞（R/G 卸载）");
     }
     let allows_vehicles = type_name == "LCRF";
     let cargo_count = sim
@@ -1164,6 +1165,11 @@ fn transport_interact(
             message: Some("装载乘客失败".to_string()),
             ..FpsUnitActionOutcome::default()
         };
+    }
+
+    if type_name == "SHAD" {
+        sim.set_fps_air_landed(false);
+        return FpsUnitActionOutcome::done("夜鹰已指令起飞升空（按 F 降落，R/G 卸载乘客）");
     }
 
     if cargo_count > 0 {
@@ -2192,16 +2198,12 @@ pub fn fps_carrier_or_dest_sync_spawns(
             .and_then(|target| sim.substrate.entities.get(target))
             .and_then(|target| {
                 let object = sim.object_type(target.type_ref(), rules)?;
+                let tname = sim.interner.resolve(target.type_ref());
                 Some(
                     object.underwater
-                        || sim
-                            .interner
-                            .resolve(target.type_ref())
-                            .eq_ignore_ascii_case("SUB")
-                        || sim
-                            .interner
-                            .resolve(target.type_ref())
-                            .eq_ignore_ascii_case("BSUB"),
+                        || tname.eq_ignore_ascii_case("SUB")
+                        || tname.eq_ignore_ascii_case("BSUB")
+                        || tname.eq_ignore_ascii_case("SQD"),
                 )
             })
             .unwrap_or(false);
@@ -3863,5 +3865,190 @@ Warhead=SquidWH
         assert!(rtb_out.consumed);
         let rtb = sim.fps_aircraft_rtb.expect("RTB state");
         assert_eq!(rtb.target_xy, [center.x + 256, center.y - 128]);
+    }
+
+    #[test]
+    fn nighthawk_f_lands_boards_and_takes_off_while_carrying_passengers() {
+        let shad_ini = "\
+            [General]\n\
+            [InfantryTypes]\n0=GI\n\
+            [AircraftTypes]\n0=SHAD\n\
+            [BuildingTypes]\n\
+            [Projectiles]\n0=Invisible\n\
+            [Invisible]\nInviso=yes\n\
+            [Warheads]\n0=SA\n\
+            [SA]\nVerses=100%,50%,25%,100%,100%,100%,50%,50%,50%,100%,100%\n\
+            [M60]\nDamage=15\nROF=20\nRange=4\nWarhead=SA\nProjectile=Invisible\n\
+            [GI]\nStrength=125\nArmor=none\nSpeed=4\nPrimary=M60\nSize=1\nLocomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\n\
+            [SHAD]\nStrength=250\nArmor=light\nSpeed=10\nPassengers=5\nSizeLimit=1\nPrimary=M60\nLocomotor={4A582746-9839-11d1-B709-00A024DDAFD1}\n\
+        ";
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(shad_ini);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+        let shad = spawn(&mut sim, &rules, "SHAD", "Americans", 10, 10);
+        let gi = spawn(&mut sim, &rules, "GI", "Americans", 10, 11);
+        sim.set_fps_controlled_entity(Some(shad));
+        assert!(!sim.fps_air_landed());
+
+        // First F while airborne lands NightHawk.
+        let land_out = fps_allied_interact_f(
+            &mut sim,
+            shad,
+            None,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(land_out.consumed);
+        assert!(sim.fps_air_landed(), "first F must land an airborne NightHawk");
+
+        // Second F while landed near friendly infantry boards it without taking off.
+        let board_out = fps_allied_interact_f(
+            &mut sim,
+            shad,
+            None,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(board_out.consumed);
+        assert!(sim.fps_air_landed(), "NightHawk remains landed while boarding");
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(shad)
+                .and_then(|e| e.passenger_role().cargo())
+                .map_or(0, |c| c.count()),
+            1
+        );
+        assert!(is_consumed(&sim, gi));
+
+        // Third F with passengers onboard and no remaining nearby candidate takes off cleanly
+        // instead of prematurely ejecting passengers or trapping the aircraft grounded.
+        let takeoff_out = fps_allied_interact_f(
+            &mut sim,
+            shad,
+            None,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(takeoff_out.consumed);
+        assert!(
+            !sim.fps_air_landed(),
+            "F must lift NightHawk off the ground while keeping loaded passengers"
+        );
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(shad)
+                .and_then(|e| e.passenger_role().cargo())
+                .map_or(0, |c| c.count()),
+            1
+        );
+
+        // Land again, verify R unloads all passengers, and F lifts empty NightHawk back off.
+        let _ = fps_allied_interact_f(
+            &mut sim,
+            shad,
+            None,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(sim.fps_air_landed());
+        let unload_out = fps_allied_special_r(
+            &mut sim,
+            shad,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(unload_out.consumed);
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(shad)
+                .and_then(|e| e.passenger_role().cargo())
+                .map_or(0, |c| c.count()),
+            0
+        );
+        let empty_takeoff = fps_allied_interact_f(
+            &mut sim,
+            shad,
+            None,
+            None,
+            &rules,
+            Some(&registry),
+            FrameEffects::default(),
+        );
+        assert!(empty_takeoff.consumed);
+        assert!(
+            !sim.fps_air_landed(),
+            "F must also take off when NightHawk cargo hold is empty"
+        );
+    }
+
+    #[test]
+    fn destroyer_treats_squid_and_ignores_allied_sub_on_asw() {
+        let (mut sim, rules, _registry) = scene();
+        let destroyer = spawn(&mut sim, &rules, "DEST", "Americans", 10, 10);
+        let squid = spawn(&mut sim, &rules, "SQD", "Russians", 12, 10);
+        let allied_sub = spawn(&mut sim, &rules, "SUB", "Americans", 10, 12);
+        for _ in 0..30 {
+            let _ = sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+
+        // Giant Squid is recognized as an underwater target for ASW Osprey dispatch even if rules
+        // omit explicit `Underwater=yes`.
+        let out = fps_carrier_or_dest_sync_spawns(
+            &mut sim,
+            destroyer,
+            Some(squid),
+            None,
+            true,
+            false,
+            &rules,
+            FrameEffects::default(),
+        );
+        assert!(out.is_some_and(|o| o.consumed), "DEST must launch ASW against SQD");
+
+        // Aiming near a friendly submerged SUB without force-fire (`Ctrl`) must not resolve the
+        // allied submarine as an underwater ASW target.
+        let docked_before = sim
+            .substrate
+            .entities
+            .get(destroyer)
+            .and_then(|e| e.spawn_manager.as_ref())
+            .map_or(0, |m| m.count_docked_spawns());
+        sim.set_fps_force_fire_held(false);
+        sim.set_fps_aim_world_hint(Some([10.5, 0.0, 12.5]));
+        let _ = sim.spawn_fps_bullet_with_target(
+            destroyer,
+            None,
+            [10.5, 0.45, 10.5],
+            [0.0, -0.25, 1.0],
+            &rules,
+            [1.0, 0.8, 0.2],
+            false,
+        );
+        let docked_after = sim
+            .substrate
+            .entities
+            .get(destroyer)
+            .and_then(|e| e.spawn_manager.as_ref())
+            .map_or(0, |m| m.count_docked_spawns());
+        assert_eq!(
+            docked_after, docked_before,
+            "aiming near friendly sub without Ctrl must not dispatch Osprey"
+        );
+        let _ = allied_sub;
     }
 }
