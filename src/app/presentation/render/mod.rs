@@ -48,6 +48,7 @@ mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
 mod view_3d;
+mod view_3d_bridges;
 mod view_3d_hud;
 mod ai_order_hud;
 mod ai_order_markers;
