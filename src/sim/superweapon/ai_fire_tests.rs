@@ -1345,3 +1345,44 @@ fn the_psychic_dominator_target_matches_native() {
         assert_eq!(psychic_dominator_target(&sim, &rules, computer), expected);
     }
 }
+
+#[test]
+fn skirmish_tactical_ai_paradrop_prefers_undefended_refinery_over_fortified_yard() {
+    let Some((rules, mut sim, americans, russians)) = retail_skirmish() else {
+        return;
+    };
+    sim.houses
+        .get_mut(&russians)
+        .unwrap()
+        .set_base_center_for_test(Some((45, 45)));
+    // Heavily defended Construction Yard at (45, 45).
+    sim.spawn_object("NACNST", "Russians", 45, 45, 0, &rules)
+        .unwrap();
+    for (x, y) in [(43, 45), (47, 45), (45, 43), (45, 47)] {
+        sim.spawn_object("NASAM", "Russians", x, y, 0, &rules);
+        sim.spawn_object("NABNKR", "Russians", x, y + 1, 0, &rules);
+        sim.spawn_object("TESLA", "Russians", x + 1, y, 0, &rules);
+    }
+    // Undefended exposed Ore Refinery far away at (16, 16).
+    sim.spawn_object("NAREFN", "Russians", 16, 16, 0, &rules)
+        .unwrap();
+    crate::sim::ai_base_building::expansion::set_tactical_ai(&mut sim, americans, true);
+
+    let cell = skirmish_paradrop_target(&sim, &rules, americans)
+        .expect("tactical paradrop selects an undefended target");
+    let dist_to_refinery =
+        (i32::from(cell.0) - 16).abs().max((i32::from(cell.1) - 16).abs());
+    let dist_to_yard =
+        (i32::from(cell.0) - 45).abs().max((i32::from(cell.1) - 45).abs());
+    assert!(
+        dist_to_refinery <= 6 && dist_to_refinery < dist_to_yard,
+        "expected landing near undefended refinery (16,16), got {cell:?}"
+    );
+    assert!(
+        sim.substrate
+            .occupancy
+            .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground)
+            .is_none(),
+        "landing cell {cell:?} must not be occupied by a building"
+    );
+}

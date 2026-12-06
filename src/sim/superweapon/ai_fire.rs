@@ -244,12 +244,34 @@ pub(crate) fn try_fire(
             AiFireArm::LightningStorm if !super::lightning_storm::raging(sim) => {
                 rally_target(sim, rules, owner, registry)
             }
-            AiFireArm::GroundRallyPoint => ground_rally_point(sim, rules, owner, registry),
+            AiFireArm::GroundRallyPoint => {
+                if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) {
+                    match sw.kind {
+                        SuperWeaponKind::ParaDrop | SuperWeaponKind::AmerParaDrop => {
+                            skirmish_paradrop_target(sim, rules, owner)
+                                .or_else(|| ground_rally_point(sim, rules, owner, registry))
+                        }
+                        SuperWeaponKind::SpyPlane | SuperWeaponKind::PsychicReveal => {
+                            ground_rally_point(sim, rules, owner, registry)
+                                .or_else(|| skirmish_recon_target(sim, rules, owner))
+                        }
+                        _ => ground_rally_point(sim, rules, owner, registry),
+                    }
+                } else {
+                    ground_rally_point(sim, rules, owner, registry)
+                }
+            }
             AiFireArm::PsychicDominator => psychic_dominator_target(sim, rules, owner),
             AiFireArm::GeneticMutator => genetic_mutator_target(sim, rules, owner),
             AiFireArm::ForceShield => sim.houses.get(&owner).and_then(|house| {
                 force_shield_target(house, rules, sim.session.binary_frame() as i32)
             }),
+            AiFireArm::None
+                if sw.kind == SuperWeaponKind::IronCurtain
+                    && crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) =>
+            {
+                skirmish_iron_curtain_target(sim, rules, owner)
+            }
             AiFireArm::LightningStorm | AiFireArm::None => None,
         };
         if let Some(cell) = cell {
@@ -410,7 +432,12 @@ fn extension_target(
             }
         }
         M::ParaDrop => {
-            let cell = ground_rally_point(sim, rules, owner, registry)?;
+            let cell = if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) {
+                skirmish_paradrop_target(sim, rules, owner)
+                    .or_else(|| ground_rally_point(sim, rules, owner, registry))?
+            } else {
+                ground_rally_point(sim, rules, owner, registry)?
+            };
             super::targeting::check_with_data(sim, rules, owner, sw, cell, true, &data)
                 .is_ok()
                 .then_some(cell)
@@ -971,6 +998,261 @@ fn ground_rally_seed(houses: &crate::sim::houses::Houses, owner: InternedId) -> 
 fn ground_rally_cell((x, y): (u16, u16)) -> Option<(u16, u16)> {
     let cell = (x.wrapping_add(2), y.wrapping_add(2));
     (cell != (0, 0)).then_some(cell)
+}
+
+fn is_active_hostile_entity(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    entity: &GameEntity,
+) -> bool {
+    if entity.lifecycle.in_limbo()
+        || !entity.is_alive()
+        || entity.death.is_dying()
+        || entity.owner() == owner
+    {
+        return false;
+    }
+    if crate::sim::combat::combat_weapon::is_ally_by_object(
+        Some(&sim.house_alliances),
+        &sim.interner,
+        owner,
+        entity.owner(),
+    ) {
+        return false;
+    }
+    let Some(house) = sim.houses.get(&entity.owner()) else {
+        return false;
+    };
+    if house.multiplay_passive() {
+        return false;
+    }
+    sim.interner
+        .object_type(entity.type_ref(), rules)
+        .is_some_and(|ty| !ty.invisible_in_game)
+}
+
+/// Skirmish tactical paradrop target selector: favors vulnerable high-value
+/// enemy economy/production/tech targets away from static ground defenses, and
+/// selects a nearby unobstructed walkable ground cell.
+fn skirmish_paradrop_target(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> Option<(u16, u16)> {
+    let house = sim.houses.get(&owner)?;
+    if house.preferred_super_weapon_target() != (0, 0) {
+        return Some(house.preferred_super_weapon_target());
+    }
+    let preferred_enemy = house.enemy_house();
+    let mut defenses: Vec<(i32, i32)> = Vec::new();
+    let mut anchors: Vec<(i32, u64, (u16, u16))> = Vec::new();
+
+    for entity in sim.substrate.entities.values() {
+        if !is_active_hostile_entity(sim, rules, owner, entity) {
+            continue;
+        }
+        let Some(ty) = sim.interner.object_type(entity.type_ref(), rules) else {
+            continue;
+        };
+        if entity.category() == EntityCategory::Aircraft {
+            continue;
+        }
+        let (cx, cy) = (entity.position.rx(), entity.position.ry());
+        let is_ground_defense = entity.category() == EntityCategory::Structure
+            && !ty.wall
+            && ty.primary().is_some_and(|w_id| {
+                rules.weapon(w_id).is_some_and(|weapon| {
+                    weapon
+                        .projectile
+                        .as_deref()
+                        .and_then(|p_id| rules.projectile(p_id))
+                        .is_none_or(|proj| proj.ag || !proj.aa)
+                })
+            });
+        if is_ground_defense {
+            defenses.push((i32::from(cx), i32::from(cy)));
+        }
+        let base_score = if ty.refinery || ty.resource_gatherer || ty.harvester {
+            140
+        } else if ty.super_weapon.is_some() || ty.radar || rules.is_build_tech(&ty.id) {
+            120
+        } else if ty.power > 0 {
+            110
+        } else if ty.construction_yard || ty.weapons_factory || ty.factory_type().is_some() {
+            95
+        } else if entity.category() == EntityCategory::Structure {
+            if is_ground_defense { 30 } else { 70 }
+        } else {
+            50
+        };
+        let enemy_bonus = if preferred_enemy == Some(entity.owner()) {
+            25
+        } else {
+            0
+        };
+        anchors.push((base_score + enemy_bonus, entity.stable_id(), (cx, cy)));
+    }
+    if anchors.is_empty() {
+        return None;
+    }
+
+    let mut scored: Vec<(i32, u64, (u16, u16))> = anchors
+        .into_iter()
+        .map(|(base, sid, cell)| {
+            let near_defenses = defenses
+                .iter()
+                .filter(|&&(dx, dy)| {
+                    (dx - i32::from(cell.0))
+                        .abs()
+                        .max((dy - i32::from(cell.1)).abs())
+                        <= 7
+                })
+                .count() as i32;
+            ((base - near_defenses * 65).max(5), sid, cell)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut drop_args = NearbyArgs::plain(
+        PassabilityArgs {
+            speed_type: SpeedType::Foot,
+            required_zone_id: None,
+            movement_zone: MovementZone::Normal,
+            bridge_aware_zone: false,
+        },
+        NearbyFootprint::new(3, 3),
+    );
+    drop_args.allow_bridge_cells = false;
+    drop_args.check_occupancy = true;
+
+    for (_, _, (ax, ay)) in scored.into_iter().take(6) {
+        // Step away from nearby static defenses by picking a flank seed 3 cells out.
+        let (mut ox, mut oy) = (i32::from(ax), i32::from(ay));
+        if let Some(&(dx, dy)) = defenses.iter().min_by_key(|&&(dx, dy)| {
+            let rx = dx - i32::from(ax);
+            let ry = dy - i32::from(ay);
+            rx * rx + ry * ry
+        }) {
+            let away_x = (i32::from(ax) - dx).signum() * 3;
+            let away_y = (i32::from(ay) - dy).signum() * 3;
+            if away_x != 0 || away_y != 0 {
+                ox += away_x;
+                oy += away_y;
+            } else {
+                ox += 3;
+            }
+        } else {
+            ox += 2;
+            oy += 2;
+        }
+        if let Some(cell) = sim.nearby_passable_cell((ox, oy), drop_args)
+            && sim
+                .substrate
+                .occupancy
+                .first_building_on_layer(cell.0, cell.1, MovementLayer::Ground)
+                .is_none()
+            && crate::sim::cell_rect::cell_is_in_playfield_height_aware_in_query(
+                (i32::from(cell.0), i32::from(cell.1)),
+                sim.playfield_bounds(),
+                sim.resolved_terrain.as_ref(),
+                None,
+            )
+        {
+            return Some(cell);
+        }
+        if let Some(cell) = sim.nearby_passable_cell((i32::from(ax), i32::from(ay)), drop_args)
+            && crate::sim::cell_rect::cell_is_in_playfield_height_aware_in_query(
+                (i32::from(cell.0), i32::from(cell.1)),
+                sim.playfield_bounds(),
+                sim.resolved_terrain.as_ref(),
+                None,
+            )
+        {
+            return Some(cell);
+        }
+    }
+    None
+}
+
+/// Fallback reconnaissance target when `ground_rally_point` finds no base origin.
+fn skirmish_recon_target(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> Option<(u16, u16)> {
+    sim.substrate
+        .entities
+        .values()
+        .filter(|entity| is_active_hostile_entity(sim, rules, owner, entity))
+        .max_by_key(|entity| {
+            (
+                entity.category() == EntityCategory::Structure,
+                entity.stable_id(),
+            )
+        })
+        .map(|entity| (entity.position.rx(), entity.position.ry()))
+}
+
+/// Skirmish AI Iron Curtain trigger: shield a pushing cluster of own combat
+/// vehicles actively engaging enemies within 9 cells.
+fn skirmish_iron_curtain_target(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> Option<(u16, u16)> {
+    let mut friendlies: Vec<(u64, i32, i32, i32, bool)> = Vec::new();
+    let mut hostiles: Vec<(i32, i32)> = Vec::new();
+
+    for entity in sim.substrate.entities.values() {
+        if entity.lifecycle.in_limbo() || !entity.is_alive() || entity.death.is_dying() {
+            continue;
+        }
+        if entity.owner() == owner && entity.category() == EntityCategory::Unit {
+            if let Some(ty) = sim.interner.object_type(entity.type_ref(), rules)
+                && !ty.harvester
+                && !ty.weeder
+                && !ty.construction_yard
+                && (ty.primary().is_some() || ty.crusher)
+            {
+                friendlies.push((
+                    entity.stable_id(),
+                    i32::from(entity.position.rx()),
+                    i32::from(entity.position.ry()),
+                    ty.cost,
+                    entity.attack_target.target().is_some(),
+                ));
+            }
+        } else if is_active_hostile_entity(sim, rules, owner, entity) {
+            hostiles.push((i32::from(entity.position.rx()), i32::from(entity.position.ry())));
+        }
+    }
+    if friendlies.is_empty() || hostiles.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(i32, u64, (u16, u16))> = None;
+    for &(sid, fx, fy, cost, has_target) in &friendlies {
+        let near_enemy = has_target
+            || hostiles
+                .iter()
+                .any(|&(hx, hy)| (hx - fx).abs().max((hy - fy).abs()) <= 9);
+        if !near_enemy {
+            continue;
+        }
+        let cluster_count = friendlies
+            .iter()
+            .filter(|&&(_, ox, oy, _, _)| (ox - fx).abs().max((oy - fy).abs()) <= 1)
+            .count() as i32;
+        if cluster_count < 2 && cost < 1000 {
+            continue;
+        }
+        let score = cluster_count * 100 + cost / 20;
+        if best.is_none_or(|(b_score, b_sid, _)| (score, b_sid) > (b_score, sid)) {
+            best = Some((score, sid, (fx as u16, fy as u16)));
+        }
+    }
+    best.map(|(_, _, cell)| cell)
 }
 
 /// `HouseClass::AI_Fire_GenMutator @ 0x00509F60` with an

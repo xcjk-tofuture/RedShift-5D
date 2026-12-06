@@ -1472,7 +1472,20 @@ fn evaluate_foot_hunt(
     // mission-rate jitter, so every owner in a non-campaign match idles. Only
     // a campaign computer house reaches the march on the player.
     if no_target_arm {
-        if sim.session.game_mode_nonzero()
+        let tactical_skirmish = sim
+            .substrate
+            .entities
+            .get(id)
+            .is_some_and(|entity| {
+                !sim.owner_is_human(entity.owner())
+                    && crate::sim::ai_base_building::expansion::tactical_ai_enabled(
+                        sim,
+                        entity.owner(),
+                    )
+            });
+        if tactical_skirmish {
+            skirmish_hunt_march(sim, id, rules, ctx);
+        } else if sim.session.game_mode_nonzero()
             || sim
                 .substrate
                 .entities
@@ -1491,6 +1504,110 @@ fn evaluate_foot_hunt(
         id,
         MissionType::Hunt,
     ))
+}
+
+/// In skirmish tactical-AI mode, hunters without an immediate scan target
+/// advance toward the nearest live hostile unit or building (or enemy base)
+/// instead of standing idle after paradrop or scatter.
+fn skirmish_hunt_march(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    ctx: &mut super::ObjectAiCtx<'_>,
+) {
+    let Some(actor) = sim.substrate.entities.get(id) else {
+        return;
+    };
+    if actor.navigation.nav_com().is_some() {
+        return;
+    }
+    let owner = actor.owner();
+    let (ax, ay) = (i32::from(actor.position.rx()), i32::from(actor.position.ry()));
+    let mut candidates: Vec<(i32, u64, (u16, u16))> = sim
+        .substrate
+        .entities
+        .values()
+        .filter_map(|candidate| {
+            if candidate.lifecycle.in_limbo()
+                || !candidate.is_alive()
+                || candidate.death.is_dying()
+                || candidate.owner() == owner
+            {
+                return None;
+            }
+            if crate::sim::combat::combat_weapon::is_ally_by_object(
+                Some(&sim.house_alliances),
+                &sim.interner,
+                owner,
+                candidate.owner(),
+            ) {
+                return None;
+            }
+            if sim
+                .houses
+                .get(&candidate.owner())
+                .is_none_or(|house| house.multiplay_passive())
+            {
+                return None;
+            }
+            let dx = i32::from(candidate.position.rx()) - ax;
+            let dy = i32::from(candidate.position.ry()) - ay;
+            let dist2 = dx * dx + dy * dy;
+            Some((
+                dist2,
+                candidate.stable_id(),
+                (candidate.position.rx(), candidate.position.ry()),
+            ))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|&(dist2, sid, _)| (dist2, sid));
+    let same_zone_ready = sim.zone_grid.is_some();
+    let best_cell = candidates
+        .into_iter()
+        .find(|&(_, sid, _)| {
+            !same_zone_ready
+                || sim
+                    .foot_is_in_same_zone_as(id, crate::sim::combat::TargetKind::Entity(sid), rules)
+                    .unwrap_or(true)
+        })
+        .map(|(_, _, cell)| cell);
+    let target_cell = best_cell.or_else(|| {
+        let base_cell = sim
+            .houses
+            .get(&owner)
+            .and_then(|house| house.enemy_house())
+            .and_then(|enemy| sim.houses.get(&enemy))
+            .map(|enemy| enemy.base_origin())
+            .filter(|cell| *cell != (0, 0))?;
+        if same_zone_ready {
+            let dest = crate::sim::components::DriveCoord::cell(base_cell.0, base_cell.1, 0);
+            if !sim.foot_path_zone_precheck(id, dest, rules).unwrap_or(true) {
+                return None;
+            }
+        }
+        Some(base_cell)
+    });
+    let Some(cell) = target_cell else {
+        return;
+    };
+    let (rx, ry) = sim.resolved_terrain.as_ref().map_or(cell, |terrain| {
+        let identity = terrain.native_cell_identity((cell.0 as i16, cell.1 as i16));
+        let (x, y) = terrain.native_cell_coord(identity);
+        (x as u16, y as u16)
+    });
+    let _ = sim.assign_destination_represented(
+        id,
+        Some(crate::sim::components::NavTargetRef::cell(rx, ry)),
+        rules,
+        &mut ctx.effects,
+    );
+    let _ = sim.mission_queue_exact(
+        id,
+        MissionId::from_known(MissionType::Move),
+        1,
+        sim.session.binary_frame(),
+        &crate::sim::mission::authority::LiveReadyInputProvider { rules },
+    );
 }
 
 /// Foot4D5506..5576: a campaign hunter with no target heads for the current

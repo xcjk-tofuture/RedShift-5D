@@ -176,3 +176,71 @@ fn campaign_hunt_marches_to_the_current_players_primary_or_alternate_base() {
         );
     }
 }
+
+#[test]
+fn skirmish_hunt_march_prefers_same_zone_target_over_closer_cross_zone_target() {
+    use crate::sim::components::NavTargetRef;
+
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
+    else {
+        return;
+    };
+    let rules = retail.rules;
+    let mut sim = Simulation::with_seed(42);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    let ai = sim.intern("Americans");
+    let enemy = sim.intern("Russians");
+    sim.houses.register(HouseState::new(ai, 0, None, false, 0, 10));
+    sim.houses
+        .register(HouseState::new(enemy, 1, None, false, 0, 10));
+    crate::sim::ai_base_building::expansion::set_tactical_ai(&mut sim, ai, true);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+
+    let hunter = sim
+        .spawn_object("MTNK", "Americans", 10, 15, 0, &rules)
+        .unwrap();
+    // Put a wall across x=15 splitting the map into left (x<15) and right (x>15) zones.
+    if let Some(mut grid) = sim.path_grid.as_deref().cloned() {
+        for y in 0..grid.height() {
+            grid.set_blocked(15, y, true);
+        }
+        sim.rebuild_zone_grid(&grid);
+        sim.path_grid = Some(std::sync::Arc::new(grid));
+    }
+
+    // Closer hostile across the barrier at (18, 15), farther reachable hostile on same side at (2, 15).
+    let _cross_zone = sim
+        .spawn_object("E1", "Russians", 18, 15, 0, &rules)
+        .unwrap();
+    let _same_zone = sim
+        .spawn_object("E1", "Russians", 2, 15, 0, &rules)
+        .unwrap();
+
+    let now = sim.session.binary_frame();
+    sim.substrate
+        .entities
+        .get_mut(hunter)
+        .unwrap()
+        .mission
+        .apply_test_fixture(MissionTestFixture {
+            current: MissionId::from_known(MissionType::Hunt),
+            queued: MissionId::NONE,
+            suspended: MissionId::NONE,
+            movement_bypass_latch: 0,
+            handler_state: 0,
+            mission_start_frame: now,
+            ai_counter: 0,
+            dispatch_timer: MissionDispatchTimer::at_frame(now),
+        });
+
+    super::skirmish_hunt_march(&mut sim, hunter, &rules, &mut ObjectAiCtx::default());
+    let actor = sim.entities().get(hunter).unwrap();
+    assert_eq!(
+        actor.navigation.nav_com(),
+        Some(NavTargetRef::cell(2, 15)),
+        "skirmish_hunt_march must pick reachable same-zone enemy instead of closer unreachable cross-zone enemy"
+    );
+}
