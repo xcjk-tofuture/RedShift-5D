@@ -103,7 +103,27 @@ impl DeckSpan {
 
         let midpoint = |(min, max)| (f32::from(min) + f32::from(max) + 1.0) * 0.5;
         let extent = |(min, max)| f32::from(max - min) + 1.0;
-        let (xs, zs) = self.cell_bounds();
+        // Concrete deck GLB (`BRIDGE_CONCRETE_INTACT.glb`) places its inner asphalt
+        // lanes inside ~95.3% of total Z width, with concrete railings outside that.
+        // Scaling across width to 3.16 aligns the 3.0-cell asphalt surface directly
+        // with the shore ramp road (`land=1`) while seating the railings along curbs.
+        let target_across = if self.deck.wood { 2.0 } else { 3.16 };
+        let across_width = extent(self.across).min(target_across);
+        // High bridges stamp 4 structural across slots `[anchor-2 ..= anchor+1]`
+        // around a 3-lane shore ramp road `[anchor-1, anchor, anchor+1]` whose true
+        // centerline is `anchor + 0.5`. The 4-cell midpoint is `anchor`, shifted 0.5
+        // cells toward `Forward2`; restore exact `+0.5` road alignment.
+        let across_center = if self.deck.raised && self.across.1.saturating_sub(self.across.0) == 3
+        {
+            midpoint(self.across) + 0.5
+        } else {
+            midpoint(self.across)
+        };
+        let (cx, cz) = if self.deck.along_x {
+            (midpoint(self.along), across_center)
+        } else {
+            (across_center, midpoint(self.along))
+        };
         let yaw = if self.deck.along_x {
             0.0
         } else {
@@ -114,12 +134,12 @@ impl DeckSpan {
         let y = f32::from(self.deck.level) * ELEVATION_TO_WORLD + 0.04;
         let authored_center = Vec3::new((min[0] + max[0]) * 0.5, 0.0, (min[2] + max[2]) * 0.5);
         Some(
-            Mat4::from_translation(Vec3::new(midpoint(xs), y, midpoint(zs)))
+            Mat4::from_translation(Vec3::new(cx, y, cz))
                 * Mat4::from_rotation_y(yaw)
                 * Mat4::from_scale(Vec3::new(
                     extent(self.along) / size_x,
                     1.0,
-                    extent(self.across) / size_z,
+                    across_width / size_z,
                 ))
                 * Mat4::from_translation(-authored_center),
         )
@@ -324,7 +344,30 @@ mod tests {
         let model = span.model(([2.0, -3.0, 3.0], [10.0, 1.0, 6.0])).unwrap();
         let corner = model.transform_point3(Vec3::new(2.0, 0.0, 3.0));
         let opposite = model.transform_point3(Vec3::new(10.0, 0.0, 6.0));
-        assert!(corner.abs_diff_eq(Vec3::new(30.0, 0.04, 18.0), 0.0001));
-        assert!(opposite.abs_diff_eq(Vec3::new(33.0, 0.04, 10.0), 0.0001));
+        // Across spans 30..=32 (center 31.5), narrowed to wooden deck width 2.0 -> [30.5, 32.5].
+        assert!(corner.abs_diff_eq(Vec3::new(30.5, 0.04, 18.0), 0.0001));
+        assert!(opposite.abs_diff_eq(Vec3::new(32.5, 0.04, 10.0), 0.0001));
+    }
+
+    #[test]
+    fn concrete_bridge_model_matches_road_width_inside_four_structural_cells() {
+        let span = DeckSpan {
+            deck: Deck {
+                raised: true,
+                wood: false,
+                along_x: true,
+                level: 4,
+            },
+            along: (20, 27),
+            across: (40, 43),
+            damaged: false,
+        };
+        let model = span.model(([-6.0, -1.0, -2.5], [6.0, 1.0, 2.5])).unwrap();
+        let min_edge = model.transform_point3(Vec3::new(-6.0, 0.0, -2.5));
+        let max_edge = model.transform_point3(Vec3::new(6.0, 0.0, 2.5));
+        // 4 structural cells (40..=43 -> anchor 42 -> road center 42.5),
+        // concrete width 3.16 -> [40.92, 44.08] matching the [41.0, 44.0] ramp road.
+        assert!(min_edge.abs_diff_eq(Vec3::new(20.0, 4.0 * ELEVATION_TO_WORLD + 0.04, 40.92), 0.001));
+        assert!(max_edge.abs_diff_eq(Vec3::new(28.0, 4.0 * ELEVATION_TO_WORLD + 0.04, 44.08), 0.001));
     }
 }
