@@ -826,6 +826,36 @@ fn c4_interact(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
+    let saboteur_owner = sim
+        .substrate
+        .entities
+        .get(unit_id)
+        .map(GameEntity::owner);
+    let target_id = target_id.or_else(|| {
+        let sab_owner = saboteur_owner?;
+        let is_tanya = matches!(type_name, "TANY" | "E7");
+        crate::sim::world::fps_units_sov_yuri::nearest_live_in_range(
+            sim,
+            rules,
+            unit_id,
+            2.5,
+            |ent| {
+                let tid = ent.stable_id();
+                if is_tanya && ent.category() == EntityCategory::Unit {
+                    return !crate::sim::combat::combat_weapon::is_ally_by_object(
+                        Some(&sim.house_alliances),
+                        &sim.interner,
+                        sab_owner,
+                        ent.owner(),
+                    );
+                }
+                ent.category() == EntityCategory::Structure
+                    && crate::sim::world::fps_specials_b::fps_c4_target_admits(
+                        sim, unit_id, tid, rules,
+                    )
+            },
+        )
+    });
     let Some(target_id) = target_id else {
         return FpsUnitActionOutcome {
             consumed: true,
@@ -2370,6 +2400,7 @@ fn within_reach(sim: &Simulation, rules: &RuleSet, a: u64, b: u64, reach_sq: i64
 
 /// If `attacker` is `TANY` or `E7` aiming at a non-allied live `Unit` within
 /// close C4 reach (`<= 2.5` cells), detonate it with C4 immediately.
+#[allow(dead_code)]
 pub(crate) fn fps_tanya_c4_unit_if_close(
     sim: &mut Simulation,
     attacker_id: u64,
@@ -3544,7 +3575,7 @@ Warhead=SA
     }
 
     #[test]
-    fn tanya_c4_destroys_enemy_tank_on_f_and_close_click() {
+    fn tanya_c4_destroys_enemy_tank_on_f_only_never_on_lmb() {
         let (mut sim, rules, registry) = scene();
         let tany = spawn(&mut sim, &rules, "TANY", "Americans", 10, 10);
         let tank1 = spawn(&mut sim, &rules, "MTNK", "Russians", 11, 10);
@@ -3572,22 +3603,22 @@ Warhead=SA
                 .is_none_or(|e| !e.lifecycle.object_alive() || e.health.current() <= 0)
         );
 
-        let lmb_out = fps_tanya_c4_unit_if_close(
-            &mut sim,
+        // Left click must fire Tanya's guns rather than C4-blowing up nearby tanks.
+        sim.set_fps_controlled_entity(Some(tany));
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
             tany,
-            tank2,
-            false,
+            Some(tank2),
+            [10.5, 0.6, 10.5],
+            [0.0, 0.0, 1.0],
             &rules,
-            Some(&registry),
-            &mut FrameEffects::default(),
-        )
-        .expect("Tanya close LMB C4 destroys enemy vehicle");
-        assert!(lmb_out.consumed);
+            [1.0, 0.85, 0.3],
+            false,
+        );
+        let tank2_hp = sim.substrate.entities.get(tank2).unwrap().health.current();
         assert!(
-            sim.substrate
-                .entities
-                .get(tank2)
-                .is_none_or(|e| !e.lifecycle.object_alive() || e.health.current() <= 0)
+            tank2_hp > 0,
+            "Tanya LMB must shoot rather than instant-C4 destroy vehicles (hp={tank2_hp})"
         );
     }
 
@@ -3615,7 +3646,7 @@ Warhead=SA
             .find_map(|s| s.spawn())
             .expect("docked hornet");
         // Kill the first hornet -> enters Regenerating with non-zero SpawnRegenRate timer.
-        let ctx = crate::sim::world::UninitContext::with_rules(&rules);
+        let ctx = crate::sim::world::UninitContext::new(&rules);
         sim.uninit_with_context(first_hornet, ctx);
         let before = sim
             .substrate
@@ -4268,29 +4299,31 @@ Warhead=SA
 
     #[test]
     fn destroyer_and_flak_track_shoot_along_aim_without_homing_arc() {
-        let mut extra = ALLIED_FPS_RULES.to_string();
-        extra.push_str(
-            "\n15=HTK\n\
-             [FlakTrackWeapon]\nDamage=25\nROF=20\nRange=8\nWarhead=AP\nProjectile=FlakProj\n\
-             [FlakProj]\nAA=yes\nAG=yes\n\
-             [HTK]\nStrength=180\nArmor=light\nSpeed=8\nPrimary=FlakTrackWeapon\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
-        );
-        let rules = RuleSet::from_ini_str(&extra).unwrap();
-        let registry = rules.overlay_registry().clone();
-        let mut sim = Simulation::new();
-        let terrain = crate::map::resolved_terrain::ResolvedTerrainGrid::flat_for_test(40, 40, 0);
-        *sim.resolved_terrain_mut_for_test() = Some(terrain);
+        let ini = "\
+            [VehicleTypes]\n0=DEST\n1=HTK\n\
+            [Projectiles]\n0=Invisible\n1=FlakProj\n\
+            [Warheads]\n0=SA\n1=AP\n\
+            [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [Invisible]\nInviso=yes\n\
+            [155mm]\nDamage=60\nROF=50\nRange=8\nProjectile=Invisible\nWarhead=SA\n\
+            [DEST]\nStrength=600\nArmor=heavy\nSpeed=4\nNaval=yes\nPrimary=155mm\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+            [FlakTrackWeapon]\nDamage=25\nROF=20\nRange=8\nWarhead=AP\nProjectile=FlakProj\n\
+            [FlakProj]\nAA=yes\nAG=yes\n\
+            [HTK]\nStrength=180\nArmor=light\nSpeed=8\nPrimary=FlakTrackWeapon\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n";
+        let (mut sim, rules, _registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(ini);
         let americans = sim.interner.intern("Americans");
         sim.houses
             .register(HouseState::new(americans, 0, None, true, 10_000, 10));
 
-        let dest = spawn(&mut sim, &rules, "DEST", "Americans", 10, 10);
+        let dest = spawn(&mut sim, &rules, "DEST", "Americans", 15, 15);
         sim.set_fps_controlled_entity(Some(dest));
         sim.fps_fire_cooldown_ticks = 0;
         let _ = sim.spawn_fps_bullet_with_target(
             dest,
             None,
-            [10.5, 0.6, 10.5],
+            [15.5, 0.6, 15.5],
             [1.0, 0.0, 0.0],
             &rules,
             [1.0, 0.8, 0.2],
@@ -4300,13 +4333,13 @@ Warhead=SA
         assert_eq!(dest_b.homing_turn_rad, 0.0, "DEST 155mm must not home");
         assert!(dest_b.vel[1].abs() < 1e-4, "DEST 155mm must fire straight along aim dir: {:?}", dest_b.vel);
 
-        let htk = spawn(&mut sim, &rules, "HTK", "Americans", 15, 15);
+        let htk = spawn(&mut sim, &rules, "HTK", "Americans", 16, 15);
         sim.set_fps_controlled_entity(Some(htk));
         sim.fps_fire_cooldown_ticks = 0;
         let _ = sim.spawn_fps_bullet_with_target(
             htk,
             None,
-            [15.5, 0.6, 15.5],
+            [16.5, 0.6, 15.5],
             [0.0, 0.0, 1.0],
             &rules,
             [1.0, 0.6, 0.2],
@@ -4315,28 +4348,29 @@ Warhead=SA
         let htk_b = sim.fps_bullets().last().expect("HTK flak shell");
         assert_eq!(htk_b.homing_turn_rad, 0.0, "HTK flak must fire straight without curving");
         assert!(htk_b.vel[1].abs() < 1e-4, "HTK flak must not flare upward: {:?}", htk_b.vel);
-
-        let _ = registry;
     }
 
     #[test]
     fn garrisoned_infantry_keeps_embarked_host_and_fires_weapon() {
-        let mut extra = ALLIED_FPS_RULES.to_string();
-        extra.push_str(
-            "\n[BuildingTypes]\n0=CACIV\n\
-             [CACIV]\nStrength=600\nArmor=concrete\nTechLevel=-1\nCanBeOccupied=yes\nMaxNumberOccupants=4\nFoundation=2x2\n",
-        );
-        let rules = RuleSet::from_ini_str(&extra).unwrap();
-        let registry = rules.overlay_registry().clone();
-        let mut sim = Simulation::new();
-        let terrain = crate::map::resolved_terrain::ResolvedTerrainGrid::flat_for_test(40, 40, 0);
-        *sim.resolved_terrain_mut_for_test() = Some(terrain);
+        let ini = "\
+            [InfantryTypes]\n0=GI\n\
+            [BuildingTypes]\n0=CACIV\n\
+            [Projectiles]\n0=Invisible\n[Invisible]\nInviso=yes\n\
+            [Warheads]\n0=SA\n[SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [M60]\nDamage=15\nROF=20\nRange=5\nProjectile=Invisible\nWarhead=SA\n\
+            [GI]\nStrength=125\nArmor=none\nSpeed=4\nPrimary=M60\nOccupier=yes\nSize=1\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+            [CACIV]\nStrength=600\nArmor=concrete\nTechLevel=-1\nCanBeOccupied=yes\nMaxNumberOccupants=4\nFoundation=2x2\n";
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(ini);
         let americans = sim.interner.intern("Americans");
+        let neutral = sim.interner.intern("Neutral");
         sim.houses
             .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+        sim.houses
+            .register(HouseState::new(neutral, 1, None, false, 0, 10));
 
-        let building = spawn_building(&mut sim, &rules, "CACIV", "Neutral", 12, 12);
-        let gi = spawn_inf(&mut sim, &rules, "GI", "Americans", 12, 12);
+        let building = spawn(&mut sim, &rules, "CACIV", "Neutral", 15, 15);
+        let gi = spawn(&mut sim, &rules, "GI", "Americans", 14, 15);
         let entered = add_garrison_occupant(
             &mut sim,
             &rules,
@@ -4358,7 +4392,7 @@ Warhead=SA
         let shot = sim.spawn_fps_bullet_with_target(
             gi,
             None,
-            [13.0, 1.4, 13.0],
+            [16.0, 1.4, 16.0],
             [1.0, 0.0, 0.0],
             &rules,
             [1.0, 0.9, 0.4],
@@ -4370,6 +4404,235 @@ Warhead=SA
             sim.substrate.entities.get(building).unwrap().health.current(),
             600,
             "shot fired from garrison must not strike own host building"
+        );
+    }
+
+    #[test]
+    fn free_aimed_homing_missiles_launch_obliquely_and_hit_crosshair_target() {
+        let ini = "\
+            [VehicleTypes]\n0=FV\n\
+            [Projectiles]\n0=MissileProj\n[MissileProj]\nAA=yes\nAG=yes\n\
+            [Warheads]\n0=AP\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [HoverMissile]\nDamage=40\nROF=25\nRange=16\nWarhead=AP\nProjectile=MissileProj\n\
+            [FV]\nStrength=200\nArmor=light\nSpeed=10\nPrimary=HoverMissile\nTurret=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n";
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(ini);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+
+        let fv = spawn(&mut sim, &rules, "FV", "Americans", 15, 15);
+        sim.set_fps_controlled_entity(Some(fv));
+        sim.fps_fire_cooldown_ticks = 0;
+        let aim_pt = [25.5_f32, 0.0_f32, 15.5_f32];
+        sim.fps_aim_world_hint = Some(aim_pt);
+        let _ = sim.spawn_fps_bullet_with_target(
+            fv,
+            None,
+            [15.5, 0.65, 15.5],
+            [1.0, 0.0, 0.0],
+            &rules,
+            [1.0, 0.7, 0.2],
+            false,
+        );
+        let b = sim.fps_bullets().last().expect("FV missile spawned");
+        assert!(
+            b.vel[1] > 0.15,
+            "free-aimed IFV missile must keep oblique climbing trajectory: {:?}",
+            b.vel
+        );
+        assert!(
+            b.homing_turn_rad > 0.0 && b.climb_ticks > 0,
+            "free-aimed IFV missile must keep climb + homing steering"
+        );
+        let prev_seq = sim.fps_impact_seq;
+        for _ in 0..24 {
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+            if sim.fps_impact_seq > prev_seq {
+                break;
+            }
+        }
+        let imp = sim
+            .fps_impact_events
+            .last()
+            .expect("free-aimed missile must detonate on crosshair target");
+        let err_xz = (imp.hit_pos[0] - aim_pt[0]).hypot(imp.hit_pos[2] - aim_pt[2]);
+        assert!(
+            err_xz < 1.25,
+            "oblique missile must converge onto aimed crosshair point {:?}, got {:?}",
+            aim_pt,
+            imp.hit_pos
+        );
+    }
+
+    #[test]
+    fn fps_direct_control_triggers_cell_tag_and_picks_up_crate() {
+        let mut extra = ALLIED_FPS_RULES.to_string();
+        extra.push_str(
+            "\n[Countries]\n0=Americans\n[Americans]\n\
+             [OverlayTypes]\n239=WOOD\n[WOOD]\nCrate=yes\nImage=CRATE\nLand=Clear\n\
+             [CrateRules]\nCrateRadius=256\n[Powerups]\nMoney=100,<none>,yes,2000\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(&extra);
+        let map_text = concat!(
+            "[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n",
+            "[IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n",
+            "[Basic]\nNewINIFormat=4\n",
+            "[Triggers]\nENT=Americans,<none>,EnterTrig,0,1,1,1,0\n",
+            "[Events]\nENT=1,1,0,-1\n",
+            "[Actions]\nENT=1,56,0,7,0,0,0,0,A\n",
+            "[Tags]\nENT_TAG=0,EnterTrig,ENT\n",
+            "[CellTags]\n15016=ENT_TAG\n",
+        );
+        let map = crate::map::map_file::MapFile::from_bytes(map_text.as_bytes()).unwrap();
+        sim.initialize_trigger_definitions(
+            &map,
+            &crate::rules::team_ai_ini::TeamAiIniRegistry::default(),
+            None,
+            None,
+            None,
+        );
+        sim.install_authored_cell_trigger_tags(&map);
+        sim.classify_map_triggers(&rules);
+
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 1000, 10));
+        sim.session.set_current_house_for_test(Some(americans));
+        let wood_id = registry.id_for_name("WOOD").expect("WOOD crate overlay");
+        sim.overlay_grid
+            .as_mut()
+            .unwrap()
+            .place_overlay(17, 15, wood_id, 0);
+
+        let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 15, 15);
+        sim.take_fps_unit_control(tank, &rules);
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+
+        for _ in 0..45 {
+            sim.step_fps_direct_control_with_effects(
+                Some(&rules),
+                Some(&registry),
+                &mut FrameEffects::default(),
+            );
+        }
+        assert!(
+            sim.trigger_local_is_set_for_test(7),
+            "FPS direct move across CellTag cell (16,15) must fire PlayerEnters trigger"
+        );
+        assert!(
+            sim.overlay_grid.as_ref().unwrap().cell(17, 15).overlay_id.is_none(),
+            "FPS direct move onto crate cell (17,15) must consume crate"
+        );
+        let credits = sim.houses.get(&americans).unwrap().economy().credits();
+        assert!(credits > 1000, "Money crate must credit house (got {credits})");
+    }
+
+    #[test]
+    fn fps_controlled_turret_never_reverts_to_hull_during_fire_visit() {
+        let turn_ini = "\
+            [General]\n\
+            [Countries]\n0=Americans\n[Americans]\n\
+            [VehicleTypes]\n0=MTNK\n\
+            [Projectiles]\n0=Invisible\n\
+            [Invisible]\nInviso=yes\n\
+            [Warheads]\n0=AP\n\
+            [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [105mm]\nDamage=65\nROF=50\nRange=6\nWarhead=AP\nProjectile=Invisible\n\
+            [MTNK]\nStrength=400\nArmor=heavy\nSpeed=6\nROT=8\nTurret=yes\nPrimary=105mm\n";
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(turn_ini);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+        let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 20, 20);
+        sim.take_fps_unit_control(tank, &rules);
+        // Aim turret sharply away from hull facing (east = 0x4000 vs north = 0).
+        let bf = sim.session.binary_frame();
+        {
+            let e = sim.substrate.entities.get_mut(tank).unwrap();
+            e.body_facing = crate::sim::movement::FacingClass::new(0, 8);
+            e.barrel_facing = Some(crate::sim::movement::FacingClass::new(0x4000, 8));
+        }
+        let mut effects = FrameEffects::default();
+        sim.commit_fire_visit(
+            crate::sim::combat::world_fire::FireVisit::UnitTarget(tank),
+            &rules,
+            Some(&registry),
+            &mut effects,
+        );
+        let after = sim.substrate.entities.get(tank).unwrap();
+        assert_eq!(
+            after.barrel_facing.as_ref().unwrap().current(bf),
+            0x4000,
+            "combat fire visit must not reset FPS-controlled turret facing toward hull"
+        );
+    }
+
+    #[test]
+    fn fps_amphibious_infantry_switches_between_walk_swim_and_tread_across_water() {
+        let ini = "\
+            [General]\n\
+            [Countries]\n0=Americans\n[Americans]\n\
+            [InfantryTypes]\n0=TANY\n\
+            [TANY]\nStrength=200\nArmor=none\nSpeed=6\nMovementZone=AmphibiousDestroyer\nSpeedType=Foot\n\
+            [Water]\nAmphibious=100%\nFoot=0%\n";
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[TANY]\nSequence=TanyaSeq\n[TanyaSeq]\nReady=0,1,1\nWalk=8,6,6\nTread=256,6,6\nSwim=272,6,6\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(ini, &art);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 1000, 10));
+        let semantics = rules
+            .terrain_rules
+            .semantics_for_land_type(crate::rules::terrain_rules::LandType::Water.as_index())
+            .unwrap();
+        for ry in 13..=17_u16 {
+            for rx in 16..=20_u16 {
+                if let Some(c) = sim
+                    .resolved_terrain
+                    .as_mut()
+                    .unwrap()
+                    .cell_mut_for_test(rx, ry)
+                {
+                    c.land_type = crate::rules::terrain_rules::LandType::Water as u8;
+                    c.base_land_type = crate::rules::terrain_rules::LandType::Water as u8;
+                    c.speed_costs = semantics.speed_costs;
+                    c.base_speed_costs = semantics.speed_costs;
+                }
+            }
+        }
+
+        let tanya = spawn(&mut sim, &rules, "TANY", "Americans", 14, 15);
+        sim.take_fps_unit_control(tanya, &rules);
+        // Move east from land (14,15) into water (16+,15).
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0x4000)));
+        for _ in 0..60 {
+            let mut eff = FrameEffects::default();
+            sim.step_fps_direct_control_with_effects(Some(&rules), Some(&registry), &mut eff);
+            sim.step_fps_bullets(&rules, Some(&registry), &mut eff);
+        }
+        let ent = sim.substrate.entities.get(tanya).unwrap();
+        assert!(ent.position.rx() >= 16, "expected Tanya in water, got rx={}", ent.position.rx());
+        assert_eq!(
+            ent.infantry_sprite_pose().map(|(d, _)| d),
+            Some(crate::sim::movement::infantry_action::DO_SWIM),
+            "moving in water under FPS must enter DO_SWIM (17)"
+        );
+
+        // Stop moving in water -> must enter DO_TREAD (16), not get stuck in DO_SWIM or DO_WALK.
+        sim.set_fps_direct_move(None);
+        let mut eff = FrameEffects::default();
+        sim.step_fps_direct_control_with_effects(Some(&rules), Some(&registry), &mut eff);
+        sim.step_fps_bullets(&rules, Some(&registry), &mut eff);
+        let after_stop = sim.substrate.entities.get(tanya).unwrap();
+        assert_eq!(
+            after_stop.infantry_sprite_pose().map(|(d, _)| d),
+            Some(crate::sim::movement::infantry_action::DO_TREAD),
+            "stopping in water under FPS must enter DO_TREAD (16)"
         );
     }
 }

@@ -274,7 +274,7 @@ fn entity_to_target_cells(sim: &Simulation, rules: &RuleSet, a: u64, b: u64) -> 
 }
 
 /// The nearest live entity within `radius` cells, in stable-id order.
-fn nearest_live_in_range(
+pub(super) fn nearest_live_in_range(
     sim: &Simulation,
     rules: &RuleSet,
     source: u64,
@@ -1020,7 +1020,15 @@ pub fn fps_boris_laser_airstrike(
     {
         return None;
     }
-    let Some(target) = aim.target_id else {
+    let resolved_target = aim.target_id.or_else(|| {
+        let (rx, ry) = aim.cell?;
+        sim.substrate.occupancy.first_building_on_layer(
+            rx,
+            ry,
+            crate::sim::movement::locomotor::MovementLayer::Ground,
+        )
+    });
+    let Some(target) = resolved_target else {
         // A missed pick must not drop a live designation: the beam and tint
         // stay until `airstrike_clear_target` (R) or the target dies. Consume
         // the click silently; a repeated tutorial line is pure HUD noise.
@@ -1143,7 +1151,9 @@ pub fn fps_try_fire_spawner_missiles(
         let obj = sim.object_type(entity.type_ref(), rules);
         let max_range_cells = obj
             .and_then(|o| primary_weapon(entity, o, rules))
-            .map_or(f32::INFINITY, |w| (w.range_leptons as f32 / 256.0) + 0.5);
+            .map_or(f32::INFINITY, |w| {
+                ((w.range_leptons as f32 / 256.0) + 0.5) * sim.fps_range_mult()
+            });
         let target_xy = match target {
             crate::sim::combat::TargetKind::Entity(tid) => sim.substrate.entities.get(tid).map(|e| {
                 (
@@ -3769,6 +3779,74 @@ Inviso=yes\n\
         assert!(
             climb_h >= 400,
             "undeploying SCHP lifts it back into flight: climb_h={climb_h}"
+        );
+    }
+
+    #[test]
+    fn boris_airstrike_cell_fallback_and_v3_range_mult() {
+        let (mut sim, rules) = fixture();
+        let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
+        let bld = spawn(&mut sim, &rules, "NAPULS", "Russians", 14, 14);
+        let mut state = FpsSovYuriModeState::default();
+        state
+            .boris_mode
+            .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
+        let aim = FpsSovYuriAim {
+            target_id: None,
+            cell: Some((14, 14)),
+            world: None,
+            force_fire: false,
+        };
+        let boris_out = fps_boris_laser_airstrike(
+            &mut sim,
+            &state,
+            boris,
+            aim,
+            &rules,
+            None,
+            &mut FrameEffects::default(),
+        );
+        assert!(
+            boris_out.is_some_and(|o| o.consumed)
+                && sim.airstrike_designation_coordinates(boris, &rules).is_some()
+                && sim.airstrike_tint_active(bld),
+            "Boris airstrike must resolve structure on aim.cell when target_id is None"
+        );
+
+        let v3 = spawn(&mut sim, &rules, "V3", "Russians", 3, 3);
+        let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 26, 20);
+        // V3Launcher has vanilla Range=25; target at (3,3)->(26,20) is ~28.6 cells (>25, <=37.5 at 150%).
+        sim.set_fps_combat_scales(100, 100);
+        let out_unscaled = fps_try_fire_spawner_missiles(
+            &mut sim,
+            &state,
+            v3,
+            aim_at(target),
+            &rules,
+            None,
+            &mut FrameEffects::default(),
+        )
+        .expect("V3 claim at 100% range");
+        assert!(
+            !out_unscaled.consumed,
+            "at 100% scale V3 should reject 28.6-cell target (Range=25): {out_unscaled:?}"
+        );
+
+        sim.set_fps_combat_scales(100, 150);
+        let out_scaled = fps_try_fire_spawner_missiles(
+            &mut sim,
+            &state,
+            v3,
+            aim_at(target),
+            &rules,
+            None,
+            &mut FrameEffects::default(),
+        )
+        .expect("V3 claim at 150% range");
+        assert!(
+            out_scaled.consumed
+                && out_scaled.message.as_deref().is_some_and(|m| m.starts_with("待发")),
+            "at 150% fps_range_mult() V3 must fire at 28.6-cell target: {out_scaled:?}"
         );
     }
 }

@@ -217,7 +217,7 @@ fn airborne_fps_flight_and_destruction_leaves_zero_stale_occupancy() {
         .is_ok());
 
     sim.uninit_with_rules(orca, &rules);
-    sim.finalize_and_remove_common(orca, UninitContext::with_rules(&rules), 1);
+    sim.finalize_and_remove_common(orca, UninitContext::new(&rules), 1);
 
     assert!(sim.substrate.entities.get(orca).is_none());
     assert!(
@@ -264,7 +264,7 @@ fn retiring_entity_with_desynced_occupancy_clears_blocker() {
     }
 
     sim.uninit_with_rules(tank, &rules);
-    sim.finalize_and_remove_common(tank, UninitContext::with_rules(&rules), 1);
+    sim.finalize_and_remove_common(tank, UninitContext::new(&rules), 1);
 
     assert!(sim.substrate.entities.get(tank).is_none());
     assert!(!has_occupancy_id(&sim, tank));
@@ -421,7 +421,7 @@ fn fps_tank_destroys_tree_and_emits_splash_damage_popup_event() {
     assert!(rep.is_some());
     for _ in 0..8 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     let tree_gone = sim
         .terrain_objects
@@ -442,7 +442,7 @@ fn fps_tank_destroys_tree_and_emits_splash_damage_popup_event() {
     );
     for _ in 0..4 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     assert!(
         sim.fps_impact_events
@@ -494,7 +494,7 @@ fn fps_tank_rof_is_tactical_and_possessed_foreign_unit_emits_enemy_damage_and_ki
 
     for _ in 0..8 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     assert!(
         sim.fps_impact_events.iter().any(|ev| {
@@ -537,7 +537,7 @@ fn mind_controlled_unit_kills_logical_enemy_and_gains_xp() {
         .expect("spawn controlled tank");
     // Mind-control link active even before/independent of house ownership vs original Russians ally.
     if let Some(ent) = sim.substrate.entities.get_mut(controlled_tank) {
-        ent.mind_control =
+        ent.seldom.mind_control =
             crate::sim::capture_manager::MindControlLink::controlled_by_for_test(yuri_ctrl);
     }
     let russian_victim = sim
@@ -552,14 +552,17 @@ fn mind_controlled_unit_kills_logical_enemy_and_gains_xp() {
         Some(russians),
         wh_id,
     );
+    let mut effects = FrameEffects::default();
     let mut run = crate::sim::combat::world_receiver::ReceiverRun::default()
-        .with_effects(FrameEffects::default());
+        .with_effects(&mut effects);
+    let mut pings = Vec::new();
     let _ = crate::sim::combat::world_receiver::commit_receiver(
         &mut sim,
         &mut run,
         crate::sim::combat::combat_aoe::AreaDamageReceiver::Entity(event),
         &rules,
         Some(&registry),
+        &mut pings,
     );
     let _ = run.finish();
     let tank_after = sim.substrate.entities.get(controlled_tank).unwrap();
@@ -776,7 +779,7 @@ fn fps_bullet_uses_synced_model_local_bounds() {
     );
     assert!(fired.is_some());
     for _ in 0..8 {
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     let after_hp = sim
         .substrate
@@ -894,7 +897,7 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
             .spawn_fps_bullet(shooter, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 1.0, 1.0], true)
             .is_some());
         for _ in 0..8 {
-            sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
         }
         let hp = sim.terrain_objects.get(tree_id).map_or(0, |t| t.health());
         assert_eq!(hp, 100, "{unit_type} (Wood=no) must NOT damage trees");
@@ -910,7 +913,7 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
         .spawn_fps_bullet(ggi, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.3], false)
         .is_some());
     for _ in 0..8 {
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     assert_eq!(
         sim.terrain_objects.get(tree_id).map_or(0, |t| t.health()),
@@ -930,7 +933,7 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
         .spawn_fps_bullet(ggi, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.6, 0.2], false)
         .is_some());
     for _ in 0..8 {
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     let hp_after_ggi = sim.terrain_objects.get(tree_id).map_or(0, |t| t.health());
     assert!(
@@ -1021,7 +1024,7 @@ fn fps_rof_and_range_multipliers_scale_from_vanilla_weapon_stats() {
         .is_some());
     assert_eq!(sim.fps_fire_cooldown_ticks, 60);
     for _ in 0..10 {
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     assert_eq!(
         sim.substrate.entities.get(tower).unwrap().health.current(),
@@ -1037,7 +1040,7 @@ fn fps_rof_and_range_multipliers_scale_from_vanilla_weapon_stats() {
         .is_some());
     assert_eq!(sim.fps_fire_cooldown_ticks, 20);
     for _ in 0..10 {
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     assert!(
         sim.substrate.entities.get(tower).unwrap().health.current() < 400,

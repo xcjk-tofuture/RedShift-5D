@@ -1651,11 +1651,11 @@ impl Simulation {
         owner: InternedId,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        mut effects: FrameEffects<'_>,
     ) -> Vec<Command> {
         let mut generated = Vec::new();
         let mut stalls = [0_u8; 2];
-        self.delegated_production(owner, rules, registry, effects, &mut stalls, |command| {
+        self.delegated_production(owner, rules, registry, &mut effects, &mut stalls, |command| {
             generated.push(command)
         });
         generated

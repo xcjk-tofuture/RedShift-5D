@@ -2770,6 +2770,7 @@ impl Simulation {
             is_locked_deployed,
             crusher_cap,
             crusher_all_walls,
+            is_amphibious_mover,
         ) = {
             let Some(ent) = self.substrate.entities.get(id) else {
                 return;
@@ -2827,6 +2828,14 @@ impl Simulation {
                 || obj.is_some_and(|o| {
                     o.movement_zone == crate::rules::locomotor_type::MovementZone::CrusherAll
                 });
+            let is_amphibious_mover = matches!(speed_type, SpeedType::Hover | SpeedType::Amphibious)
+                || obj.is_some_and(|o| {
+                    matches!(
+                        o.movement_zone,
+                        crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
+                            | crate::rules::locomotor_type::MovementZone::Amphibious
+                    )
+                });
             (
                 ent.position.rx(),
                 ent.position.ry(),
@@ -2844,6 +2853,7 @@ impl Simulation {
                 is_locked_deployed,
                 crusher_cap,
                 crusher_all_walls,
+                is_amphibious_mover,
             )
         };
         let layer_before = rules.and_then(|r| self.entity_display_layer(id, r));
@@ -3074,28 +3084,29 @@ impl Simulation {
                         && !cell_has_wall_overlay))
                     && !pg_walkable
                     && cell.slope_type == 0;
-                match speed_type {
-                    SpeedType::Float | SpeedType::FloatBeach => {
-                        // Keep edge spawns movable within their current cell.
-                        if (ux != old_rx || uy != old_ry)
-                            && !fps_terrain::shore_admits_naval(cell, speed_type)
-                        {
-                            return false;
-                        }
+                if is_amphibious_mover {
+                    // Amphibious / Hovercraft traverse both Water and normal land, blocked only by cliffs/walls unless on bridge.
+                    if is_blocked_rock_wall && !cand_on_bridge && !on_low_bridge {
+                        return false;
                     }
-                    SpeedType::Hover | SpeedType::Amphibious => {
-                        // Amphibious / Hovercraft traverse both Water and normal land, blocked only by cliffs/walls unless on bridge.
-                        if is_blocked_rock_wall && !cand_on_bridge && !on_low_bridge {
-                            return false;
+                } else {
+                    match speed_type {
+                        SpeedType::Float | SpeedType::FloatBeach => {
+                            // Keep edge spawns movable within their current cell.
+                            if (ux != old_rx || uy != old_ry)
+                                && !fps_terrain::shore_admits_naval(cell, speed_type)
+                            {
+                                return false;
+                            }
                         }
-                    }
-                    _ => {
-                        if (fps_terrain::shore_blocks_land_motion(cell, speed_type)
-                            || is_blocked_rock_wall)
-                            && !cand_on_bridge
-                            && !on_low_bridge
-                        {
-                            return false;
+                        _ => {
+                            if (fps_terrain::shore_blocks_land_motion(cell, speed_type)
+                                || is_blocked_rock_wall)
+                                && !cand_on_bridge
+                                && !on_low_bridge
+                            {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -3576,6 +3587,39 @@ impl Simulation {
                 }
             }
         }
+        if let Some(r) = rules {
+            let cell_changed = new_rx != old_rx || new_ry != old_ry;
+            if !effectively_airborne && (moving || cell_changed) {
+                let _ = self.pickup_crate_at(
+                    id,
+                    (new_rx as i16, new_ry as i16),
+                    r,
+                    overlay_registry,
+                    effects,
+                );
+            }
+            if !effectively_airborne && cell_changed {
+                self.foot_per_cell_process(
+                    id,
+                    crate::sim::movement::PerCellReason::Arrival,
+                    r,
+                    overlay_registry,
+                    effects,
+                );
+            } else if effectively_airborne {
+                self.dispatch_airborne_cell_tag_event(
+                    id,
+                    UninitContext::new(r).with_effects(effects),
+                );
+                if cell_changed {
+                    self.discover_on_open_ground_after_cell_entry(
+                        id,
+                        (new_rx, new_ry),
+                        UninitContext::new(r).with_effects(effects),
+                    );
+                }
+            }
+        }
         if moving && (new_rx != old_rx || new_ry != old_ry) {
             self.reveal_fps_surroundings_with_rules(rules);
         }
@@ -3857,25 +3901,9 @@ impl Simulation {
         // Per-unit FPS fire gates and special arms. These run before the
         // ordinary bullet is built so a refused shot spawns nothing and an arm
         // that owns its own projectile (spawn-manager missiles, Boris' MiG
-        // strike) never duplicates a phantom ballistic bullet.
+        // strike) never duplicates a phantom ballistic bullet. Note Tanya / E7
+        // plant C4 strictly via `F` — left click always fires her guns.
         let force_fire = self.fps_force_fire_held;
-        if let Some(tid) = target_id
-            && let Some(tanya_c4) = fps_units_allied::fps_tanya_c4_unit_if_close(
-                self,
-                shooter_id,
-                tid,
-                force_fire,
-                rules,
-                Some(rules.overlay_registry()),
-                &mut FrameEffects::default(),
-            )
-        {
-            self.fps_fire_cooldown_ticks = 24;
-            // The C4 arm's own VFX/tracer is the feedback; no robotic message.
-            self.fps_fire_feedback = None;
-            self.emit_fps_special_feedback(tanya_c4.tracer, Some(tid), rules);
-            return Some(String::new());
-        }
         if raw_type_upper == "ROBO"
             && fps_units_allied::fps_robot_tank_operational(self, shooter_id, rules).is_err()
         {
@@ -4416,8 +4444,12 @@ impl Simulation {
         } else if is_missile_ship {
             let speed = 2.45_f32;
             let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
-            // Rise off the launch pod only when locked onto a target; free-aimed shots fly direct.
-            let flare = if target_id.is_some() { 0.55 } else { 0.0 };
+            let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
+                .hypot(resolved_aim.1[2] - origin_xyz[2])
+                .hypot(resolved_aim.1[1] - origin_xyz[1]);
+            // Oblique climbing launch off the rail for both locked and free-aimed
+            // missile shots, scaled with distance so close shots still converge on crosshair.
+            let flare = 0.55 * ((aim_dist - 2.5) / 8.0).clamp(0.0, 1.0);
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
                 0.0_f32,
@@ -4427,16 +4459,18 @@ impl Simulation {
                 cell_spread.max(0.75),
             )
         } else if homing_shot {
-            // Orca / IFV missile / deployed GGI `RedEye2`: pod flare when locked, then a
-            // curving homing arc. The Orca drops slightly forward first.
+            // Orca / IFV missile / deployed GGI `RedEye2`: oblique pod flare +
+            // curving homing arc for both locked and free-aimed shots.
             let speed = if raw_type_upper == "ORCA" { 3.2 } else { 3.1 };
             let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
-            let flare = if target_id.is_none() || cat == EntityCategory::Infantry {
-                0.0
-            } else if raw_type_upper == "ORCA" {
-                -0.10
+            let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
+                .hypot(resolved_aim.1[2] - origin_xyz[2])
+                .hypot(resolved_aim.1[1] - origin_xyz[1]);
+            let dist_scale = ((aim_dist - 2.5) / 8.0).clamp(0.0, 1.0);
+            let flare = if raw_type_upper == "ORCA" {
+                -0.10 * dist_scale
             } else {
-                0.60
+                0.58 * dist_scale
             };
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
@@ -4537,14 +4571,22 @@ impl Simulation {
                     .max(0.5),
                 proximity_fuse: 1.35,
             })
-        } else if homing_shot && target_id.is_some() {
+        } else if homing_shot {
+            let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
+                .hypot(resolved_aim.1[2] - origin_xyz[2])
+                .hypot(resolved_aim.1[1] - origin_xyz[1]);
+            let climb_ticks = if raw_type_upper == "ORCA" {
+                1
+            } else if aim_dist > 9.5 {
+                3
+            } else if aim_dist > 5.5 {
+                2
+            } else {
+                1
+            };
             Some(FpsHomingSpec {
-                turn_rad: 0.28,
-                climb_ticks: if raw_type_upper == "ORCA" || cat == EntityCategory::Infantry {
-                    0
-                } else {
-                    3
-                },
+                turn_rad: if aim_dist > 9.0 { 0.36 } else { 0.52 },
+                climb_ticks,
                 cruise_speed: (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
                     .sqrt()
                     .max(0.5),
@@ -6353,15 +6395,34 @@ impl Simulation {
                 let moving = self
                     .fps_direct_move
                     .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6);
+                let amph_in_water = rules
+                    .object(self.interner.resolve(ent.type_ref()))
+                    .is_some_and(|o| {
+                        matches!(
+                            o.movement_zone,
+                            crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
+                                | crate::rules::locomotor_type::MovementZone::Amphibious
+                        )
+                    })
+                    && self.resolved_terrain.as_ref().is_some_and(|rt| {
+                        rt.cell(ent.position.rx(), ent.position.ry()).is_some_and(|c| {
+                            matches!(c.land_type, 2 | 6) && !c.bridge_facts.has_structural_bridge()
+                        })
+                    });
                 if is_jumpjet && !self.fps_air_landed {
                     if moving && cur_doing != 24 && cur_doing != fire_fly {
                         let _ = self.infantry_do_action(fps_id, 24, false, rules, effects);
                     } else if !moving && cur_doing != 23 && cur_doing != fire_fly {
                         let _ = self.infantry_do_action(fps_id, 23, false, rules, effects);
                     }
-                } else if moving && cur_doing != 3 && cur_doing != 4 {
-                    let _ = self.infantry_do_action(fps_id, 3, false, rules, effects);
-                } else if !moving && cur_doing == 3 {
+                } else if moving {
+                    let want_move = if amph_in_water { 17 } else { 3 };
+                    if cur_doing != want_move && !matches!(cur_doing, 4 | 22) {
+                        let _ = self.infantry_do_action(fps_id, 3, false, rules, effects);
+                    }
+                } else if (amph_in_water && !matches!(cur_doing, 16 | 22))
+                    || (!amph_in_water && matches!(cur_doing, 3 | 16 | 17))
+                {
                     let _ = self.infantry_do_action(fps_id, 0, false, rules, effects);
                 }
             }
@@ -6515,7 +6576,8 @@ impl Simulation {
                         target[2] - b.pos[2],
                     ];
                     let ahead = to_t[0] * b.vel[0] + to_t[1] * b.vel[1] + to_t[2] * b.vel[2];
-                    if b.target_id.is_some() || ahead > 0.0 {
+                    let dist = (to_t[0] * to_t[0] + to_t[1] * to_t[1] + to_t[2] * to_t[2]).sqrt();
+                    if b.target_id.is_some() || ahead > 0.0 || dist <= b.cruise_speed * 2.5 {
                         let speed = if b.cruise_speed > 0.0 {
                             b.cruise_speed
                         } else {
@@ -6525,7 +6587,12 @@ impl Simulation {
                             .sqrt()
                             .max(0.5)
                         };
-                        steer_toward(&mut b.vel, b.pos, target, b.homing_turn_rad, speed);
+                        let eff_turn = if dist < speed * 3.0 {
+                            b.homing_turn_rad.max(1.35)
+                        } else {
+                            b.homing_turn_rad
+                        };
+                        steer_toward(&mut b.vel, b.pos, target, eff_turn, speed);
                         b.cruise_speed = speed;
                     }
                 }

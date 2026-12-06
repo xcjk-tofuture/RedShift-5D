@@ -1481,7 +1481,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             Some("MindControl")
         ));
         let victim = sim.substrate.entities.get(tank).unwrap();
-        assert_eq!(victim.mind_control.controller(), Some(yuri));
+        assert_eq!(victim.seldom.mind_control.controller(), Some(yuri));
         assert_eq!(
             sim.interner.resolve(victim.owner()),
             "Americans",
@@ -1744,6 +1744,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
                 .entities
                 .get(lab)
                 .unwrap()
+                .seldom
                 .mind_control
                 .controller(),
             Some(prime),
@@ -1774,6 +1775,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
                 .entities
                 .get(tank)
                 .unwrap()
+                .seldom
                 .mind_control
                 .controller(),
             None
@@ -1841,6 +1843,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
                 .entities
                 .get(ally_tank)
                 .unwrap()
+                .seldom
                 .mind_control
                 .controller(),
             None
@@ -2172,7 +2175,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             Some("CustomMind")
         ));
         assert_eq!(
-            sim.substrate.entities.get(lab).unwrap().mind_control.controller(),
+            sim.substrate.entities.get(lab).unwrap().seldom.mind_control.controller(),
             Some(custom),
             "custom psychic warhead with positive Verses captures buildings cleanly"
         );
