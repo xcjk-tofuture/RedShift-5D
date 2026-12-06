@@ -188,6 +188,10 @@ pub(crate) enum ExpansionPhase {
 pub(crate) struct EconomyMemory {
     /// Explicit opt-in for the stock computer AI (`computer_economy_tick`).
     pub(crate) enhanced: bool,
+    /// Explicit opt-in for VERA's skirmish computer tactical AI improvements
+    /// (Navy SEAL cap, active paradrop targeting, and active tank crushing).
+    #[serde(default)]
+    pub(crate) tactical_ai: bool,
     /// Automatic-wall policy while managed.
     pub(crate) wall_protection: WallProtection,
     phase: ExpansionPhase,
@@ -204,6 +208,7 @@ impl Default for EconomyMemory {
     fn default() -> Self {
         Self {
             enhanced: false,
+            tactical_ai: false,
             wall_protection: WallProtection::Skip,
             phase: ExpansionPhase::Idle,
             last_eval_frame: 0,
@@ -1647,6 +1652,28 @@ pub(crate) fn planned_refinery_site(sim: &Simulation, owner: InternedId) -> Opti
         | ExpansionPhase::AwaitIncome { site, .. } => Some(site),
         _ => None,
     }
+}
+
+/// Enable or disable VERA's tactical AI improvements for a computer house.
+#[allow(dead_code)]
+pub(crate) fn set_tactical_ai(sim: &mut Simulation, owner: InternedId, enabled: bool) {
+    if let Some(house) = sim.houses.get_mut(&owner) {
+        house
+            .ai_production_mut()
+            .economy_expansion_mut()
+            .tactical_ai = enabled;
+    }
+}
+
+/// Whether VERA's skirmish tactical AI enhancements are enabled for `owner`.
+/// Defaults to `false` so retail campaign/oracle parity fixtures stay exact.
+pub(crate) fn tactical_ai_enabled(sim: &Simulation, owner: InternedId) -> bool {
+    let policy = sim.session.rule_policy();
+    sim.houses.get(&owner).is_some_and(|house| {
+        !house.is_controlled_by_human(policy)
+            && !house.multiplay_passive()
+            && house.ai_production().economy_expansion().tactical_ai
+    })
 }
 
 /// Whether a VERA director (the opt-in computer pass or local RTS delegation)

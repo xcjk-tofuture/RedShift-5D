@@ -1096,6 +1096,36 @@ impl FactoryRegistry {
             })
     }
 
+    /// Count all `type_id` entries currently in construction or queued across
+    /// every factory owned by `owner` in `category` (including AI
+    /// `FactoryHolder::Building` factories, not just the human house slot).
+    /// Excludes factory `object` slots whose `entity_id` already resolves to
+    /// an alive non-dying entity so callers that separately count live/limbo
+    /// entities do not double-count finished units waiting to exit.
+    pub(crate) fn count_owner_committed(
+        &self,
+        owner: InternedId,
+        category: ProductionCategory,
+        type_id: InternedId,
+        entities: &crate::sim::entity_store::EntityStore,
+    ) -> i32 {
+        self.holders_insertion_ordered()
+            .filter(|(_, f)| f.owner == owner && f.category == category)
+            .map(|(_, f)| {
+                let object = f.object.as_ref().is_some_and(|o| {
+                    o.type_id == type_id
+                        && o.entity_id.is_none_or(|eid| {
+                            !entities
+                                .get(eid)
+                                .is_some_and(|e| e.is_alive() && !e.death.is_dying())
+                        })
+                });
+                let queued = f.queue.iter().filter(|e| e.type_id == type_id).count();
+                i32::from(object).wrapping_add(queued as i32)
+            })
+            .sum()
+    }
+
     /// Number of registered factories (test helper).
     #[cfg(test)]
     pub fn len(&self) -> usize {

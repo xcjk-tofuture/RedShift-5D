@@ -857,6 +857,13 @@ fn kick_out_ares_clones(
         if !admitted {
             continue;
         }
+        if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner)
+            && crate::sim::ai_unit_choice::is_navy_seal_type(&clone_type.id)
+            && crate::sim::ai_unit_choice::ai_navy_seal_committed_count(sim, owner)
+                >= crate::sim::ai_unit_choice::AI_NAVY_SEAL_CAP
+        {
+            continue;
+        }
         let Some(clone_id) = sim.construct_resolved_object_limbo_at_height(
             clone_type, owner, 0, 0, 0, 0, rules, effects,
         ) else {
@@ -930,6 +937,13 @@ fn exit_cloning_vat_copies(
             continue;
         };
         if !is_cloning_vat {
+            continue;
+        }
+        if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, vat_owner)
+            && crate::sim::ai_unit_choice::is_navy_seal_type(&product_type.id)
+            && crate::sim::ai_unit_choice::ai_navy_seal_committed_count(sim, vat_owner)
+                >= crate::sim::ai_unit_choice::AI_NAVY_SEAL_CAP
+        {
             continue;
         }
         // Create_Object takes only the vat's House (`0x00444A24..0x00444A2B`);

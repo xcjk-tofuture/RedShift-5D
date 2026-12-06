@@ -150,6 +150,9 @@ pub(crate) fn update_team_creation(
     for team_type in team_types {
         sim.create_team(team_type, Some(owner), rules);
     }
+    if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) {
+        dispatch_basic_infantry_swarm_wave(sim, rules, owner);
+    }
     if let Some(house) = sim.houses.get_mut(&owner) {
         let delay = house.difficulty_value(&rules.general.team_delays);
         // A commander's `TeamDelayPercent=` re-paces every round after the
@@ -163,6 +166,61 @@ pub(crate) fn update_team_creation(
                 crate::rules::personality::scale_team_delay(delay, definition.team_delay_percent)
             });
         house.team_creation_mut().restart(frame, delay);
+    }
+}
+
+/// Minimum idle frontline infantry before tactical AI launches an attack wave.
+const AI_BASIC_INFANTRY_SWARM_WAVE_MIN: usize = 8;
+/// Maximum idle frontline infantry swept into a single Hunt swarm wave.
+const AI_BASIC_INFANTRY_SWARM_WAVE_MAX: usize = 16;
+
+/// Rally surplus idle un-teamed basic combat infantry (`E1`/`E2`/`INIT`) on
+/// skirmish tactical-AI houses into a Hunt attack wave so barracks mass
+/// production turns into active map pressure instead of camping in base.
+fn dispatch_basic_infantry_swarm_wave(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) {
+    let frame = sim.session.binary_frame();
+    let idle_swarm: Vec<u64> = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .copied()
+        .filter(|&id| {
+            let Some(entity) = sim.substrate.entities.get(id) else {
+                return false;
+            };
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && !entity.lifecycle.in_limbo()
+                && sim.team_script_vm.team_for_member(id).is_none()
+                && matches!(
+                    entity.mission.current().known(),
+                    Some(
+                        crate::sim::mission::MissionType::Guard
+                            | crate::sim::mission::MissionType::AreaGuard
+                    )
+                )
+                && crate::sim::ai_unit_choice::is_basic_combat_infantry_type(
+                    sim.interner.resolve(entity.type_ref()),
+                )
+        })
+        .collect();
+    if idle_swarm.len() < AI_BASIC_INFANTRY_SWARM_WAVE_MIN {
+        return;
+    }
+    let provider = crate::sim::mission::authority::LiveReadyInputProvider { rules };
+    for id in idle_swarm.into_iter().take(AI_BASIC_INFANTRY_SWARM_WAVE_MAX) {
+        let _ = sim.mission_queue_exact(
+            id,
+            crate::sim::mission::MissionId::from_known(crate::sim::mission::MissionType::Hunt),
+            0,
+            frame,
+            &provider,
+        );
     }
 }
 
@@ -496,6 +554,23 @@ fn is_eligible(
     }
     if !condition_holds(sim, rules, trigger, owner, enemy) {
         return false;
+    }
+    if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner)
+        && crate::sim::ai_unit_choice::ai_navy_seal_committed_count(sim, owner)
+            >= crate::sim::ai_unit_choice::AI_NAVY_SEAL_CAP
+    {
+        let requests_seal = std::iter::once(primary).chain(secondary).any(|tt| {
+            vm.task_force_entries_of(tt.task_force_id)
+                .iter()
+                .any(|entry| {
+                    crate::sim::ai_unit_choice::is_navy_seal_type(
+                        sim.interner.resolve(entry.member_type.id),
+                    )
+                })
+        });
+        if requests_seal {
+            return false;
+        }
     }
     // AITriggerTypeClass::Is_Eligible (41EA71/41EAA4) checks the
     // creating House even in a campaign.

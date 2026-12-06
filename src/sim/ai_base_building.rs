@@ -431,9 +431,31 @@ pub(crate) fn update_production_choices(
     if (sim.session.binary_frame() as i32) % 8 != 0 {
         return;
     }
+    if expansion::tactical_ai_enabled(sim, owner)
+        && ai_unit_choice::ai_navy_seal_committed_count(sim, owner)
+            >= ai_unit_choice::AI_NAVY_SEAL_CAP
+    {
+        let held = sim
+            .houses
+            .get(&owner)
+            .map_or(-1, |house| house.ai_unit_choices().get(UnitChoiceKind::Infantry));
+        if rules
+            .type_array_at(ObjectCategory::Infantry, held)
+            .is_some_and(|ty| ai_unit_choice::is_navy_seal_type(&ty.id))
+            && let Some(house) = sim.houses.get_mut(&owner)
+        {
+            house.ai_unit_choices_mut().clear(UnitChoiceKind::Infantry);
+        }
+    }
+    let Some(house) = sim.houses.get(&owner) else {
+        return;
+    };
     let choose_units = |sim: &mut Simulation, kinds: &[UnitChoiceKind]| {
         for &kind in kinds {
             ai_unit_choice::choose(sim, rules, owner, kind);
+            if kind == UnitChoiceKind::Infantry {
+                ai_unit_choice::choose_basic_infantry_swarm_fallback(sim, rules, owner);
+            }
             // NPSE 2.0 House::Update's C33AB0 wrapper (4F90F2/4F9252)
             // always asks land, then naval. Mode-2 admission below still
             // reads the original three choices only.

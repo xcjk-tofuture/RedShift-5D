@@ -335,6 +335,138 @@ struct Candidate {
     earliest: i32,
 }
 
+/// Maximum Navy SEALs (`GHOST`/`SEAL`) a skirmish tactical-AI house commits to
+/// simultaneously (alive on the field, inside transports/buildings, or
+/// building/queued across any of its barracks).
+pub(crate) const AI_NAVY_SEAL_CAP: i32 = 2;
+
+/// Whether `id` names the Navy SEAL infantry type (`GHOST` or modded `SEAL`).
+pub(crate) fn is_navy_seal_type(id: &str) -> bool {
+    id.eq_ignore_ascii_case("GHOST") || id.eq_ignore_ascii_case("SEAL")
+}
+
+/// Whether `id` names a core frontline basic infantry type (`E1` GI, `E2`
+/// Conscript, `INIT` Initiate).
+pub(crate) fn is_basic_combat_infantry_type(id: &str) -> bool {
+    id.eq_ignore_ascii_case("E1")
+        || id.eq_ignore_ascii_case("E2")
+        || id.eq_ignore_ascii_case("INIT")
+}
+
+/// All existing Navy SEALs belonging to `owner` (whether deployed, in limbo inside
+/// transports/garrisons/factories, or alive and non-dying) plus any unspawned or
+/// queued `GHOST`/`SEAL` across every infantry factory owned by `owner`.
+pub(crate) fn ai_navy_seal_committed_count(sim: &Simulation, owner: InternedId) -> i32 {
+    let active = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .filter_map(|&id| sim.substrate.entities.get(id))
+        .filter(|entity| {
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && is_navy_seal_type(sim.interner.resolve(entity.type_ref()))
+        })
+        .count() as i32;
+    let queued: i32 = ["GHOST", "SEAL"]
+        .into_iter()
+        .filter_map(|name| sim.interner.get(name))
+        .map(|type_id| {
+            sim.production.factories().count_owner_committed(
+                owner,
+                crate::sim::production::ProductionCategory::Infantry,
+                type_id,
+                &sim.substrate.entities,
+            )
+        })
+        .sum();
+    active.saturating_add(queued)
+}
+
+/// Target cap of active basic combat infantry (`E1`/`E2`/`INIT`) for a skirmish
+/// tactical-AI house to maintain when surplus cash and a Barracks are ready.
+const AI_BASIC_INFANTRY_SWARM_CAP: i32 = 24;
+
+/// If tactical AI left `UnitChoiceKind::Infantry` empty (`-1`), pick an affordable
+/// basic frontline infantry type (`E1`/`E2`/`INIT`) while surplus funds permit
+/// and active basic infantry is below [`AI_BASIC_INFANTRY_SWARM_CAP`].
+pub(crate) fn choose_basic_infantry_swarm_fallback(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) {
+    if !crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) {
+        return;
+    }
+    let Some(house) = sim.houses.get(&owner) else {
+        return;
+    };
+    if house.ai_unit_choices().get(UnitChoiceKind::Infantry) != -1 {
+        return;
+    }
+    let active_basic = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .filter_map(|&id| sim.substrate.entities.get(id))
+        .filter(|entity| {
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && is_basic_combat_infantry_type(sim.interner.resolve(entity.type_ref()))
+        })
+        .count() as i32;
+    let in_production_basic: i32 = ["E1", "E2", "INIT"]
+        .into_iter()
+        .filter_map(|name| sim.interner.get(name))
+        .map(|type_id| {
+            sim.production.factories().count_owner_committed(
+                owner,
+                crate::sim::production::ProductionCategory::Infantry,
+                type_id,
+                &sim.substrate.entities,
+            )
+        })
+        .sum();
+    if active_basic.saturating_add(in_production_basic) >= AI_BASIC_INFANTRY_SWARM_CAP {
+        return;
+    }
+    let money = crate::sim::credit_income::available_money(&sim.houses, owner);
+    let picked = replacement_basic_infantry_index(sim, rules, owner).and_then(|slot| {
+        let idx = slot as i32;
+        let ty = rules.type_array_at(ObjectCategory::Infantry, idx)?;
+        let cost = sim.cost_of(owner, ty, rules);
+        // Keep enough reserve so mass infantry never starves harvester/refinery priority.
+        (money >= cost + 350).then_some(idx)
+    });
+    if let (Some(idx), Some(house)) = (picked, sim.houses.get_mut(&owner)) {
+        *house.ai_unit_choices_mut().slot_mut(UnitChoiceKind::Infantry) = idx;
+    }
+}
+
+fn replacement_basic_infantry_index(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> Option<usize> {
+    for candidate_id in ["E1", "E2", "INIT"] {
+        let Some(index) = rules.type_array_index(ObjectCategory::Infantry, candidate_id) else {
+            continue;
+        };
+        let Ok(slot) = usize::try_from(index) else {
+            continue;
+        };
+        if rules
+            .type_array_at(ObjectCategory::Infantry, index)
+            .is_some_and(|obj| can_build(sim, rules, owner, obj, false, false) != CanBuild::No)
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
+
 /// The house's candidates of `kind`'s class ([`tally`] over its teams and
 /// objects).
 fn candidates(
@@ -345,6 +477,12 @@ fn candidates(
 ) -> Vec<Candidate> {
     let category = kind.category();
     let type_count = rules.type_array_ids(category).len();
+    let cap_seals = kind == UnitChoiceKind::Infantry
+        && crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner)
+        && ai_navy_seal_committed_count(sim, owner) >= AI_NAVY_SEAL_CAP;
+    let basic_inf_fallback = cap_seals
+        .then(|| replacement_basic_infantry_index(sim, rules, owner))
+        .flatten();
     let type_index = |id: InternedId| {
         sim.interner
             .type_array_index(id, category, rules)
@@ -379,7 +517,18 @@ fn candidates(
                 })
                 .into_iter()
                 .filter(|member_type| member_type.category == category)
-                .filter_map(|member_type| type_index(member_type.id))
+                .filter_map(|member_type| {
+                    let index = type_index(member_type.id)?;
+                    if cap_seals
+                        && rules
+                            .type_array_at(ObjectCategory::Infantry, index as i32)
+                            .is_some_and(|ty| is_navy_seal_type(&ty.id))
+                    {
+                        basic_inf_fallback
+                    } else {
+                        Some(index)
+                    }
+                })
                 .collect();
             (team.created_frame(), needed)
         })

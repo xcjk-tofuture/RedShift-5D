@@ -162,6 +162,15 @@ impl Simulation {
                 descriptor.session(),
                 input.rules,
             );
+            let policy = self.session.rule_policy();
+            for house in self.houses.values_mut() {
+                if !house.is_controlled_by_human(policy) && !house.multiplay_passive() {
+                    house
+                        .ai_production_mut()
+                        .economy_expansion_mut()
+                        .tactical_ai = true;
+                }
+            }
         } else {
             // A map House's Allies= is read only in GameMode0 (0x006877B9).
             if self.session.campaign_mission_counter().is_none() && !uses_launch_houses {

@@ -428,6 +428,209 @@ fn a_saved_state_without_the_naval_slot_loads_as_none() {
     );
 }
 
+#[test]
+fn skirmish_tactical_ai_caps_navy_seals_and_builds_basic_gi_instead() {
+    use crate::rules::team_ai_ini::TeamAiDefinitionSource;
+    use crate::sim::team_script_vm::{
+        TeamMemberTypeIdentity, TeamScriptDefinition, TeamTaskForceDefinition,
+        TeamTaskForceEntry, TeamTypeDefinition,
+    };
+
+    let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n\
+         [BuildingTypes]\n0=GAPILE\n[GAPILE]\nOwner=Americans\nTechLevel=1\n\
+         [InfantryTypes]\n0=E1\n1=GHOST\n\
+         [E1]\nOwner=Americans\nCost=200\nTechLevel=1\nPrerequisite=GAPILE\nStrength=125\n\
+         [GHOST]\nOwner=Americans\nCost=1000\nTechLevel=1\nPrerequisite=GAPILE\nStrength=125\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::with_seed(77);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner = sim.interner.intern("Americans");
+    sim.houses
+        .register(HouseState::new(owner, 0, Some(owner), false, 5_000, 10));
+    sim.spawn_object("GAPILE", "Americans", 12, 12, 0, &rules)
+        .unwrap();
+
+    let script = sim.interner.intern("SCRIPT_SEAL");
+    let task_force = sim.interner.intern("TF_SEAL");
+    let team_type = sim.interner.intern("TT_SEAL");
+    let ghost = sim.interner.intern("GHOST");
+    sim.team_script_vm.register_script(TeamScriptDefinition {
+        id: script,
+        actions: Vec::new(),
+        source: TeamAiDefinitionSource::FixedAimd,
+    });
+    sim.team_script_vm
+        .register_task_force(TeamTaskForceDefinition {
+            id: task_force,
+            group: -1,
+            entries: vec![TeamTaskForceEntry {
+                member_type: TeamMemberTypeIdentity {
+                    category: ObjectCategory::Infantry,
+                    id: ghost,
+                },
+                count: 2,
+            }],
+            source: TeamAiDefinitionSource::FixedAimd,
+        });
+    sim.team_script_vm.register_team_type(TeamTypeDefinition {
+        id: team_type,
+        script_id: script,
+        task_force_id: task_force,
+        priority: 0,
+        is_base_defense: false,
+        suicide: false,
+        aggressive: false,
+        combined_movement_zone: crate::rules::locomotor_type::MovementZone::Normal,
+        base_zone_relation_enforced: false,
+        transport_crossing_required: false,
+    });
+    sim.create_team(team_type, Some(owner), &rules).unwrap();
+
+    // Without tactical_ai, a forming GHOST team picks GHOST (index 1).
+    choose(&mut sim, &rules, owner, UnitChoiceKind::Infantry);
+    assert_eq!(
+        sim.houses[&owner]
+            .ai_unit_choices()
+            .get(UnitChoiceKind::Infantry),
+        1
+    );
+
+    // Enable tactical_ai and place 1 live SEAL: cap is 2, so 1 SEAL still allows the 2nd.
+    sim.houses_mut_for_test()
+        .get_mut(&owner)
+        .unwrap()
+        .ai_unit_choices_mut()
+        .clear(UnitChoiceKind::Infantry);
+    crate::sim::ai_base_building::expansion::set_tactical_ai(&mut sim, owner, true);
+    let seal1 = sim
+        .spawn_object("GHOST", "Americans", 8, 8, 0, &rules)
+        .unwrap();
+    assert_eq!(ai_navy_seal_committed_count(&sim, owner), 1);
+    choose(&mut sim, &rules, owner, UnitChoiceKind::Infantry);
+    assert_eq!(
+        sim.houses[&owner]
+            .ai_unit_choices()
+            .get(UnitChoiceKind::Infantry),
+        1,
+        "cap=2 still permits a 2nd Navy SEAL"
+    );
+
+    // Place a 2nd SEAL in limbo (e.g. inside factory/transport/garrison): limbo SEALs
+    // must still count against the cap of 2 and redirect further demand to E1 (index 0).
+    let mut limbo_effects = crate::sim::world::FrameEffects::default();
+    let _seal2 = sim
+        .construct_resolved_object_limbo_at_height(
+            rules.object("GHOST").unwrap(),
+            owner,
+            0,
+            0,
+            0,
+            0,
+            &rules,
+            &mut limbo_effects,
+        )
+        .unwrap();
+    let _ = seal1;
+    assert_eq!(ai_navy_seal_committed_count(&sim, owner), 2);
+    sim.houses_mut_for_test()
+        .get_mut(&owner)
+        .unwrap()
+        .ai_unit_choices_mut()
+        .clear(UnitChoiceKind::Infantry);
+    choose(&mut sim, &rules, owner, UnitChoiceKind::Infantry);
+    assert_eq!(
+        sim.houses[&owner]
+            .ai_unit_choices()
+            .get(UnitChoiceKind::Infantry),
+        0,
+        "capped Navy SEAL demand (live + limbo == 2) redirects to affordable E1 GI"
+    );
+}
+
+#[test]
+fn skirmish_tactical_ai_mass_produces_and_attacks_with_basic_infantry() {
+    use crate::sim::mission::state::MissionTestFixture;
+    use crate::sim::mission::{MissionDispatchTimer, MissionId, MissionType};
+
+    let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n\
+         [BuildingTypes]\n0=GAPILE\n[GAPILE]\nOwner=Americans\nTechLevel=1\n\
+         [InfantryTypes]\n0=E1\n1=GHOST\n\
+         [E1]\nOwner=Americans\nCost=200\nTechLevel=1\nPrerequisite=GAPILE\nStrength=125\n\
+         [GHOST]\nOwner=Americans\nCost=1000\nTechLevel=1\nPrerequisite=GAPILE\nStrength=125\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::with_seed(91);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    sim.session.set_binary_frame_for_test(100);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner = sim.interner.intern("Americans");
+    let mut house = HouseState::new(owner, 0, Some(owner), false, 3_000, 10);
+    house.team_creation_mut().restart(0, 1);
+    sim.houses.register(house);
+    sim.spawn_object("GAPILE", "Americans", 12, 12, 0, &rules)
+        .unwrap();
+    crate::sim::ai_base_building::expansion::set_tactical_ai(&mut sim, owner, true);
+
+    // Even with zero forming team requests, surplus cash selects E1 (index 0) for barracks.
+    choose(&mut sim, &rules, owner, UnitChoiceKind::Infantry);
+    choose_basic_infantry_swarm_fallback(&mut sim, &rules, owner);
+    assert_eq!(
+        sim.houses[&owner]
+            .ai_unit_choices()
+            .get(UnitChoiceKind::Infantry),
+        0
+    );
+
+    // Spawn 8 idle E1 GIs in Guard; team update rallies them into a Hunt attack wave.
+    let mut gi_ids = Vec::new();
+    for i in 0..8u16 {
+        let id = sim
+            .spawn_object("E1", "Americans", 10 + (i % 4), 10 + (i / 4), 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .unwrap()
+            .mission
+            .apply_test_fixture(MissionTestFixture {
+                current: MissionId::from_known(MissionType::Guard),
+                queued: MissionId::NONE,
+                suspended: MissionId::NONE,
+                movement_bypass_latch: 0,
+                handler_state: 0,
+                mission_start_frame: 0,
+                ai_counter: 0,
+                dispatch_timer: MissionDispatchTimer::at_frame(0),
+            });
+        gi_ids.push(id);
+    }
+    let mut effects = crate::sim::world::FrameEffects::default();
+    crate::sim::ai_team_creation::update_team_creation(&mut sim, &rules, owner, &mut effects);
+    assert!(
+        gi_ids.iter().all(|&id| {
+            sim.substrate
+                .entities
+                .get(id)
+                .unwrap()
+                .mission
+                .queued()
+                .known()
+                == Some(MissionType::Hunt)
+        }),
+        "idle basic infantry swarm queues Hunt attack wave"
+    );
+}
+
 /// NPSE 2.0 House Update C33AB0 asks both channels without a shipyard
 /// gate; both calls share the harvester return at C339D0..C33A34.
 #[cfg(feature = "npatch")]

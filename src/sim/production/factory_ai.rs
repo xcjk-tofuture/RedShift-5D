@@ -277,6 +277,14 @@ fn start_factory(
     else {
         return;
     };
+    if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner)
+        && crate::sim::ai_unit_choice::is_navy_seal_type(&object.id)
+        && crate::sim::ai_unit_choice::ai_navy_seal_committed_count(sim, owner)
+            >= crate::sim::ai_unit_choice::AI_NAVY_SEAL_CAP
+    {
+        clear_aibuild_limit_choice(sim, owner, object);
+        return;
+    }
     // Both NP generations gate at the fetched type before naval admission:
     // #359 C335A0 reads AIBuildLimit; legacy ext173 C2D15A/C2CF67 uses
     // BuildLimit when EnableAIBuildLimitation is set. Both constraints apply
