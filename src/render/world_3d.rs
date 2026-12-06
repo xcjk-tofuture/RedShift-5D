@@ -110,6 +110,7 @@ pub struct MeshVertex {
 pub struct MeshInstanceGpu {
     pub model: [[f32; 4]; 4],
     pub tint_alpha: [f32; 4],
+    pub house_rgb: [f32; 4],
 }
 
 #[repr(C)]
@@ -148,12 +149,69 @@ impl VoxelMeshKey {
     }
 }
 
+struct GpuVoxelBuffers {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+}
+
 struct GpuVoxelMesh {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
+    lod1: Option<GpuVoxelBuffers>,
     twin_rail_tips: Option<[Vec3; 2]>,
     local_bounds: ([f32; 3], [f32; 3]),
+}
+
+/// Six unnormalized clip-space frustum planes (`-w<=x<=w, -w<=y<=w, 0<=z<=w`).
+struct Frustum3D {
+    planes: [glam::Vec4; 6],
+}
+
+impl Frustum3D {
+    fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        Self {
+            planes: [
+                r3 + r0, // Left
+                r3 - r0, // Right
+                r3 + r1, // Bottom
+                r3 - r1, // Top
+                r2,      // Near (wgpu [0, 1] NDC Z)
+                r3 - r2, // Far
+            ],
+        }
+    }
+
+    fn intersects_local_aabb(&self, model: &[[f32; 4]; 4], (lmin, lmax): ([f32; 3], [f32; 3])) -> bool {
+        let m = Mat4::from_cols_array_2d(model);
+        let lc = Vec3::new(
+            (lmin[0] + lmax[0]) * 0.5,
+            (lmin[1] + lmax[1]) * 0.5,
+            (lmin[2] + lmax[2]) * 0.5,
+        );
+        let he = Vec3::new(
+            (lmax[0] - lmin[0]).max(0.0) * 0.5 + 0.35,
+            (lmax[1] - lmin[1]).max(0.0) * 0.5 + 0.35,
+            (lmax[2] - lmin[2]).max(0.0) * 0.5 + 0.35,
+        );
+        let center = m.transform_point3(lc);
+        let ax = m.x_axis.truncate() * he.x;
+        let ay = m.y_axis.truncate() * he.y;
+        let az = m.z_axis.truncate() * he.z;
+        for &p in &self.planes {
+            let n = p.truncate();
+            let r = n.dot(ax).abs() + n.dot(ay).abs() + n.dot(az).abs();
+            if n.dot(center) + p.w < -r {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct GpuMeshPrimitive {
@@ -653,6 +711,7 @@ impl World3DRenderer {
             5 => Float32x4,
             6 => Float32x4,
             7 => Float32x4,
+            8 => Float32x4,
         ];
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_mesh_pipeline"),
@@ -1049,6 +1108,9 @@ impl World3DRenderer {
                         );
                     }
                 }
+                if let Some(assets_3d_root) = path.parent().and_then(|p| p.parent()) {
+                    demote_prone_action_clips(&mut map, assets_3d_root);
+                }
                 log::info!(
                     "Loaded {} infantry keypose sequences from {}",
                     map.len(),
@@ -1059,12 +1121,17 @@ impl World3DRenderer {
         }
         let seqs = self.infantry_pose_sequences.as_ref()?;
         let unit = upper_type_id.to_ascii_uppercase();
+        let unit_alias = if unit == "SEAL" && !seqs.contains_key(&("SEAL".to_string(), "IDLE".to_string())) {
+            "GHOST"
+        } else {
+            unit.as_str()
+        };
         let st = state.to_ascii_uppercase();
         let (prefix, count) = seqs
-            .get(&(unit.clone(), st.clone()))
+            .get(&(unit_alias.to_string(), st.clone()))
             .or_else(|| {
                 if st != "IDLE" {
-                    seqs.get(&(unit, "IDLE".to_string()))
+                    seqs.get(&(unit_alias.to_string(), "IDLE".to_string()))
                 } else {
                     None
                 }
@@ -1493,36 +1560,69 @@ impl World3DRenderer {
         }
         queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(camera));
 
-        // Sort/group voxel instances by mesh key for compact instanced draws while preserving mesh lookup
-        let mut sorted_voxels: Vec<(VoxelMeshKey, VoxelInstanceGpu)> = voxel_draws.to_vec();
-        sorted_voxels.sort_by_key(|(k, _)| (k.type_id_hash, k.part_tag, k.turret_index, k.limb_idx));
+        let frustum = Frustum3D::from_view_proj(Mat4::from_cols_array_2d(&camera.view_proj));
+
+        // Sort/group voxel instances by mesh key and distance LOD, culling off-screen OBBs.
+        let mut sorted_voxels: Vec<(VoxelMeshKey, bool, VoxelInstanceGpu)> = voxel_draws
+            .iter()
+            .filter_map(|(k, inst)| {
+                let mesh = self.voxel_meshes.get(k).and_then(|m| m.as_ref())?;
+                if !frustum.intersects_local_aabb(&inst.model, mesh.local_bounds) {
+                    return None;
+                }
+                let use_lod1 = if mesh.lod1.is_some() {
+                    let lc = Vec3::new(
+                        (mesh.local_bounds.0[0] + mesh.local_bounds.1[0]) * 0.5,
+                        (mesh.local_bounds.0[1] + mesh.local_bounds.1[1]) * 0.5,
+                        (mesh.local_bounds.0[2] + mesh.local_bounds.1[2]) * 0.5,
+                    );
+                    let world_c = Mat4::from_cols_array_2d(&inst.model).transform_point3(lc);
+                    let clip = Mat4::from_cols_array_2d(&camera.view_proj) * world_c.extend(1.0);
+                    clip.w > 15.0
+                } else {
+                    false
+                };
+                Some((*k, use_lod1, *inst))
+            })
+            .collect();
+        sorted_voxels.sort_by_key(|(k, use_lod1, _)| {
+            (
+                k.type_id_hash,
+                k.part_tag,
+                k.turret_index,
+                k.limb_idx,
+                *use_lod1,
+            )
+        });
         let mut voxel_raw: Vec<VoxelInstanceGpu> = Vec::with_capacity(sorted_voxels.len());
-        let mut voxel_runs: Vec<(VoxelMeshKey, u32, u32)> = Vec::new();
-        for (key, inst) in sorted_voxels {
-            if self.voxel_meshes.get(&key).and_then(|m| m.as_ref()).is_none() {
-                continue;
-            }
+        let mut voxel_runs: Vec<(VoxelMeshKey, bool, u32, u32)> = Vec::new();
+        for (key, use_lod1, inst) in sorted_voxels {
             let idx = voxel_raw.len() as u32;
             voxel_raw.push(inst);
-            if let Some(last) = voxel_runs.last_mut().filter(|r| r.0 == key) {
-                last.2 += 1;
+            if let Some(last) = voxel_runs
+                .last_mut()
+                .filter(|r| r.0 == key && r.1 == use_lod1)
+            {
+                last.3 += 1;
             } else {
-                voxel_runs.push((key, idx, 1));
+                voxel_runs.push((key, use_lod1, idx, 1));
             }
         }
 
-        // Group textured GLB mesh instances by type_id key
+        // Group textured GLB mesh instances by type_id key, culling off-screen OBBs.
         let mut sorted_meshes: Vec<(&str, MeshInstanceGpu)> = mesh_draws
             .iter()
-            .map(|(k, inst)| (k.as_str(), *inst))
+            .filter_map(|(k, inst)| {
+                let mesh = self.custom_glbs.get(k.as_str()).and_then(|m| m.as_ref())?;
+                frustum
+                    .intersects_local_aabb(&inst.model, mesh.local_bounds)
+                    .then_some((k.as_str(), *inst))
+            })
             .collect();
         sorted_meshes.sort_by(|a, b| a.0.cmp(b.0));
         let mut mesh_raw: Vec<MeshInstanceGpu> = Vec::with_capacity(sorted_meshes.len());
         let mut mesh_runs: Vec<(&str, u32, u32)> = Vec::new();
         for (key, inst) in sorted_meshes {
-            if self.custom_glbs.get(key).and_then(|m| m.as_ref()).is_none() {
-                continue;
-            }
             let idx = mesh_raw.len() as u32;
             mesh_raw.push(inst);
             if let Some(last) = mesh_runs.last_mut().filter(|r| r.0 == key) {
@@ -1663,12 +1763,16 @@ impl World3DRenderer {
                 pass.set_pipeline(&self.voxel_pipeline);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &pal.bind_group, &[]);
-                for (key, start, count) in voxel_runs {
+                for (key, use_lod1, start, count) in voxel_runs {
                     if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
-                        pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                        let (vbuf, ibuf, index_count) = match (use_lod1, &mesh.lod1) {
+                            (true, Some(lod)) => (&lod.vbuf, &lod.ibuf, lod.index_count),
+                            _ => (&mesh.vbuf, &mesh.ibuf, mesh.index_count),
+                        };
+                        pass.set_vertex_buffer(0, vbuf.slice(..));
                         pass.set_vertex_buffer(1, inst_buf.slice(..));
-                        pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..mesh.index_count, 0, start..(start + count));
+                        pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..index_count, 0, start..(start + count));
                     }
                 }
             }
@@ -2076,6 +2180,7 @@ impl World3DRenderer {
                 let inst = MeshInstanceGpu {
                     model: model_arr,
                     tint_alpha,
+                    house_rgb: [0.0; 4],
                 };
                 if prim.is_blend {
                     self.vm_blend_draws.push((m_idx, p_idx, inst));
@@ -2239,14 +2344,35 @@ fn cliff_profile(top: Vec3, lower_y: f32, outward: Vec3) -> CliffProfile {
 }
 
 /// Project a cell's `[NW, NE, SE, SW]` corners into its RA2 isometric `TileUV` region.
+fn clear_tile_diamond_uvs(u: &crate::render::tile_atlas::TileUV) -> ([[f32; 2]; 4], [f32; 2]) {
+    let pw = u.pixel_size[0].max(TILE_WIDTH);
+    let ph = u.pixel_size[1].max(TILE_HEIGHT);
+    let px_to_atlas = |dx: f32, dy: f32| -> [f32; 2] {
+        let uu = ((dx - u.draw_offset[0]) / pw).clamp(0.02, 0.98);
+        let vv = ((dy - u.draw_offset[1]) / ph).clamp(0.02, 0.98);
+        [u.uv_origin[0] + uu * u.uv_size[0], u.uv_origin[1] + vv * u.uv_size[1]]
+    };
+    let cx = TILE_WIDTH * 0.5;
+    let cy = TILE_HEIGHT * 0.5;
+    let keep = 0.74_f32;
+    let raw = [
+        [TILE_WIDTH * 0.5, 0.0],
+        [TILE_WIDTH, TILE_HEIGHT * 0.5],
+        [TILE_WIDTH * 0.5, TILE_HEIGHT],
+        [0.0, TILE_HEIGHT * 0.5],
+    ];
+    let corners = raw.map(|[dx, dy]| px_to_atlas(cx + (dx - cx) * keep, cy + (dy - cy) * keep));
+    (corners, px_to_atlas(cx, cy))
+}
+
 /// Sloped TMP tiles shift corners vertically by `-RAMP_LEVEL_OFFSETS[slope] * HEIGHT_STEP`,
 /// so sampling along the flat `[0..TILE_WIDTH, 0..TILE_HEIGHT]` diamond clips half the slope
 /// or hits transparent / key-blue pixels (`fs_terrain` fallback).
 fn terrain_cell_uv_coords(
     uv: &crate::render::tile_atlas::TileUV,
     slope_type: u8,
-    clear_fallback_uv: [f32; 2],
-) -> ([[f32; 2]; 4], [f32; 2], [f32; 2]) {
+    clear_fallback_uvs: [[f32; 2]; 4],
+) -> ([[f32; 2]; 4], [f32; 2], [[f32; 2]; 4]) {
     let pw = uv.pixel_size[0].max(TILE_WIDTH);
     let ph = uv.pixel_size[1].max(TILE_HEIGHT);
     let px_to_atlas = |dx: f32, dy: f32| -> [f32; 2] {
@@ -2284,11 +2410,14 @@ fn terrain_cell_uv_coords(
     let is_extra_tile = uv.draw_offset[1].abs() > 0.5 || ph > 32.0;
     let tile_fits_ramp = min_y >= uv.draw_offset[1] - 2.0 && max_y <= uv.draw_offset[1] + ph + 2.0;
     if has_ramp && (span_y < 3.0 || !tile_fits_ramp) {
-        return ([clear_fallback_uv; 4], clear_fallback_uv, clear_fallback_uv);
+        // Flat artwork reused on a sloped cell is already packed as a diamond.
+        // Map that diamond onto the geometry without projecting it a second time.
+        let (own_uvs, own_mid) = clear_tile_diamond_uvs(uv);
+        return (own_uvs, own_mid, clear_fallback_uvs);
     }
 
     let keep = if has_ramp {
-        if span_y <= 16.0 { 0.76 } else { 0.84 }
+        if span_y <= 16.0 { 0.90 } else { 0.97 }
     } else if is_extra_tile {
         0.72
     } else {
@@ -2300,16 +2429,15 @@ fn terrain_cell_uv_coords(
         px_to_atlas(sx, sy)
     });
     let mid_uv = px_to_atlas(cx, cy);
-    let fallback_uv = if has_ramp || is_extra_tile {
-        if has_ramp {
-            mid_uv
-        } else {
-            clear_fallback_uv
-        }
+    // Always use per-vertex textured ground fallback UVs (`clear_fallback_uvs`) on
+    // sloped / extra-cutout tiles so transparent TMP corners never turn into flat
+    // single-texel monotone triangles.
+    let fallback_uvs = if has_ramp || is_extra_tile {
+        clear_fallback_uvs
     } else {
-        mid_uv
+        [mid_uv; 4]
     };
-    (corner_uvs, mid_uv, fallback_uv)
+    (corner_uvs, mid_uv, fallback_uvs)
 }
 
 fn build_terrain_mesh_buffers(
@@ -2322,18 +2450,13 @@ fn build_terrain_mesh_buffers(
     let mut vertices: Vec<TerrainVertex> = Vec::with_capacity(grid.cells.len() * 6);
     let mut indices: Vec<u32> = Vec::with_capacity(grid.cells.len() * 10);
 
-    let clear_fallback_uv = tile_atlas
+    let (clear_fallback_uvs, clear_fallback_mid) = tile_atlas
         .get_uv(TileKey {
             tile_id: 0,
             sub_tile: 0,
             variant: 0,
         })
-        .map_or([0.0, 0.0], |u| {
-            [
-                u.uv_origin[0] + 0.5 * u.uv_size[0],
-                u.uv_origin[1] + 0.5 * u.uv_size[1],
-            ]
-        });
+        .map_or(([[0.0, 0.0]; 4], [0.0, 0.0]), |u| clear_tile_diamond_uvs(&u));
 
     for cell in &grid.cells {
         let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
@@ -2425,15 +2548,77 @@ fn build_terrain_mesh_buffers(
         let n_arr = [n.x, n.y, n.z];
 
         let is_sloped_or_extra = slope_type != 0 || uv.draw_offset[1] != 0.0 || ph > 32.0;
-        let ([uv_nw, uv_ne, uv_se, uv_sw], cell_mid_uv, fallback_uv) =
-            terrain_cell_uv_coords(&uv, slope_type, clear_fallback_uv);
+        let (mut cell_clear_uvs, mut cell_clear_mid) = tile_atlas
+            .get_uv(TileKey {
+                tile_id: 0,
+                sub_tile: 0,
+                variant,
+            })
+            .map_or((clear_fallback_uvs, clear_fallback_mid), |cu| {
+                clear_tile_diamond_uvs(&cu)
+            });
+        use crate::rules::terrain_rules::LandType;
+        if slope_type != 0
+            && live.is_some_and(|c| c.land_type == LandType::Road as u8)
+            && let Some(terrain) = live_terrain
+        {
+            // A transparent shoulder must fall back to connected road art, not
+            // a grass diamond. Prefer the axis of the ramp and a flat neighbor.
+            let [nw, ne, se, sw] = corners;
+            let along_x = (ne + se - nw - sw).abs() >= (sw + se - nw - ne).abs();
+            let (dx, dz) = if along_x { (1_i32, 0_i32) } else { (0, 1) };
+            let offsets = [
+                (dx, dz),
+                (-dx, -dz),
+                (2 * dx, 2 * dz),
+                (-2 * dx, -2 * dz),
+                (3 * dx, 3 * dz),
+                (-3 * dx, -3 * dz),
+                (dz, dx),
+                (-dz, -dx),
+            ];
+            for (dx, dz) in offsets {
+                let x = u16::try_from(i32::from(cell.rx) + dx).ok();
+                let z = u16::try_from(i32::from(cell.ry) + dz).ok();
+                let Some(road) = x
+                    .zip(z)
+                    .and_then(|(x, z)| terrain.cell(x, z))
+                    .filter(|c| c.slope_type == 0 && c.land_type == LandType::Road as u8)
+                else {
+                    continue;
+                };
+                let (tile_id, sub_tile) = terrain.presentation_tile(road);
+                let variant = terrain
+                    .tactical_draw_variant(road.rx, road.ry)
+                    .unwrap_or(road.variant);
+                if let Some(road_uv) = tile_atlas
+                    .get_uv(TileKey {
+                        tile_id,
+                        sub_tile,
+                        variant,
+                    })
+                    .or_else(|| {
+                        tile_atlas.get_uv(TileKey {
+                            tile_id,
+                            sub_tile,
+                            variant: 0,
+                        })
+                    })
+                {
+                    (cell_clear_uvs, cell_clear_mid) = clear_tile_diamond_uvs(&road_uv);
+                    break;
+                }
+            }
+        }
+        let ([uv_nw, uv_ne, uv_se, uv_sw], cell_mid_uv, [fb_nw, fb_ne, fb_se, fb_sw]) =
+            terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
         let base_idx = vertices.len() as u32;
         vertices.extend_from_slice(&[
-            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv },
-            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv },
-            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv },
-            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv },
+            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw },
+            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne },
+            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se },
+            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw },
         ]);
         indices.extend_from_slice(&[
             base_idx, base_idx + 1, base_idx + 2,
@@ -2480,7 +2665,7 @@ fn build_terrain_mesh_buffers(
         let cliff_fb = if is_sloped_or_extra {
             cell_mid_uv
         } else {
-            clear_fallback_uv
+            cell_clear_mid
         };
         let ledge_uv = |top: [f32; 2], bottom: [f32; 2]| {
             [top[0], top[1] + (bottom[1] - top[1]) * CLIFF_LEDGE_FRACTION]
@@ -2715,60 +2900,12 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
     let scale_y = (limb.bounds[4] - limb.bounds[1]) / sy as f32;
     let scale_z = (limb.bounds[5] - limb.bounds[2]) / sz as f32;
 
-    let mut vertices: Vec<VoxelVertex> = Vec::with_capacity(limb.voxels.len() * 8);
-    let mut indices: Vec<u32> = Vec::with_capacity(limb.voxels.len() * 12);
-
-    let occupied = |x: isize, y: isize, z: isize| -> bool {
-        if x < 0 || y < 0 || z < 0 || x >= sx as isize || y >= sy as isize || z >= sz as isize {
-            return false;
-        }
-        grid[x as usize * sy * sz + y as usize * sz + z as usize] != 0
-    };
-
-    const FACES: [([isize; 3], [f32; 3], [[f32; 3]; 4]); 6] = [
-        ([1, 0, 0], [1.0, 0.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
-        ([-1, 0, 0], [-1.0, 0.0, 0.0], [[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
-        ([0, 1, 0], [0.0, 1.0, 0.0], [[0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]]),
-        ([0, -1, 0], [0.0, -1.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]),
-        ([0, 0, 1], [0.0, 0.0, 1.0], [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
-        ([0, 0, -1], [0.0, 0.0, -1.0], [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
-    ];
-
-    for v in &limb.voxels {
-        if v.color_index == 0 {
-            continue;
-        }
-        let vx = isize::from(v.x);
-        let vy = isize::from(v.y);
-        let vz = isize::from(v.z);
-        let vxl_n = vxl_normals::get_normal(limb.normals_mode, v.normal_index);
-        let has_vxl_n = vxl_n.length_squared() > 0.001;
-        let color_index = u32::from(v.color_index);
-
-        for (dir, fallback_n, corners) in &FACES {
-            if occupied(vx + dir[0], vy + dir[1], vz + dir[2]) {
-                continue;
-            }
-            let normal = if has_vxl_n {
-                [vxl_n.x, vxl_n.y, vxl_n.z]
-            } else {
-                *fallback_n
-            };
-            let base = vertices.len() as u32;
-            for c in corners {
-                vertices.push(VoxelVertex {
-                    pos: [
-                        (vx as f32 + c[0]) * scale_x,
-                        (vy as f32 + c[1]) * scale_y,
-                        (vz as f32 + c[2]) * scale_z,
-                    ],
-                    normal,
-                    color_index,
-                });
-            }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-    }
+    let (vertices, indices) = build_greedy_voxel_geometry(
+        &grid,
+        [sx, sy, sz],
+        [scale_x, scale_y, scale_z],
+        limb.normals_mode,
+    );
 
     if indices.is_empty() {
         return None;
@@ -2877,8 +3014,225 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
         vbuf,
         ibuf,
         index_count: indices.len() as u32,
+        lod1: build_voxel_lod1_buffers(device, limb, &grid, sx, sy, sz, scale_x, scale_y, scale_z),
         twin_rail_tips,
         local_bounds,
+    })
+}
+
+/// Greedy coplanar face merging across all 6 axis directions: adjacent exposed
+/// faces on the same slice with identical `(color_index, normal_index)` merge
+/// into a single quad, keeping flat-shaded color & normal output bit-identical
+/// while dramatically cutting triangle counts on large buildings & shipyards.
+fn build_greedy_voxel_geometry(
+    grid: &[u16],
+    dims: [usize; 3],
+    scales: [f32; 3],
+    normals_mode: u8,
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let [sx, sy, sz] = dims;
+    let mut vertices: Vec<VoxelVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let cell_at = |x: usize, y: usize, z: usize| -> u16 { grid[x * sy * sz + y * sz + z] };
+    let max_uv = (sy * sz).max(sx * sz).max(sx * sy);
+    let mut mask = vec![0u16; max_uv];
+
+    for (d, u, v, positive, fallback_n) in [
+        (0usize, 1usize, 2usize, true, [1.0f32, 0.0, 0.0]),
+        (0, 1, 2, false, [-1.0, 0.0, 0.0]),
+        (1, 0, 2, true, [0.0, 1.0, 0.0]),
+        (1, 0, 2, false, [0.0, -1.0, 0.0]),
+        (2, 0, 1, true, [0.0, 0.0, 1.0]),
+        (2, 0, 1, false, [0.0, 0.0, -1.0]),
+    ] {
+        let nu = dims[u];
+        let nv = dims[v];
+        let nd = dims[d];
+        let plane_offset = if positive { 1.0f32 } else { 0.0f32 };
+        let flip_winding = (!positive && d != 1) || (positive && d == 1);
+
+        for slice_d in 0..nd {
+            mask[..nu * nv].fill(0);
+            let has_neighbor_slice = if positive { slice_d + 1 < nd } else { slice_d > 0 };
+            let neighbor_d = if positive {
+                slice_d + 1
+            } else {
+                slice_d.saturating_sub(1)
+            };
+
+            let mut any_exposed = false;
+            for iv in 0..nv {
+                for iu in 0..nu {
+                    let mut c = [0usize; 3];
+                    c[d] = slice_d;
+                    c[u] = iu;
+                    c[v] = iv;
+                    let key = cell_at(c[0], c[1], c[2]);
+                    if key == 0 {
+                        continue;
+                    }
+                    if has_neighbor_slice {
+                        let mut nc = c;
+                        nc[d] = neighbor_d;
+                        if cell_at(nc[0], nc[1], nc[2]) != 0 {
+                            continue;
+                        }
+                    }
+                    mask[iv * nu + iu] = key;
+                    any_exposed = true;
+                }
+            }
+            if !any_exposed {
+                continue;
+            }
+
+            let d_pos = (slice_d as f32 + plane_offset) * scales[d];
+            for iv in 0..nv {
+                let mut iu = 0usize;
+                while iu < nu {
+                    let key = mask[iv * nu + iu];
+                    if key == 0 {
+                        iu += 1;
+                        continue;
+                    }
+                    let mut w = 1usize;
+                    while iu + w < nu && mask[iv * nu + iu + w] == key {
+                        w += 1;
+                    }
+                    let mut h = 1usize;
+                    'grow_h: while iv + h < nv {
+                        let row = (iv + h) * nu + iu;
+                        for k in 0..w {
+                            if mask[row + k] != key {
+                                break 'grow_h;
+                            }
+                        }
+                        h += 1;
+                    }
+                    for dy in 0..h {
+                        let row = (iv + dy) * nu + iu;
+                        mask[row..row + w].fill(0);
+                    }
+
+                    let color_index = u32::from(key >> 8);
+                    let normal_index = (key & 0xFF) as u8;
+                    let vxl_n = vxl_normals::get_normal(normals_mode, normal_index);
+                    let normal = if vxl_n.length_squared() > 0.001 {
+                        [vxl_n.x, vxl_n.y, vxl_n.z]
+                    } else {
+                        fallback_n
+                    };
+
+                    let u0 = iu as f32 * scales[u];
+                    let u1 = (iu + w) as f32 * scales[u];
+                    let v0 = iv as f32 * scales[v];
+                    let v1 = (iv + h) as f32 * scales[v];
+                    let uv_corners = if flip_winding {
+                        [(u0, v1), (u1, v1), (u1, v0), (u0, v0)]
+                    } else {
+                        [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
+                    };
+                    let base = vertices.len() as u32;
+                    for (cu, cv) in uv_corners {
+                        let mut pos = [0.0f32; 3];
+                        pos[d] = d_pos;
+                        pos[u] = cu;
+                        pos[v] = cv;
+                        vertices.push(VoxelVertex {
+                            pos,
+                            normal,
+                            color_index,
+                        });
+                    }
+                    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+
+                    iu += w;
+                }
+            }
+        }
+    }
+
+    (vertices, indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_voxel_lod1_buffers(
+    device: &wgpu::Device,
+    limb: &VxlLimb,
+    src_grid: &[u16],
+    sx: usize,
+    sy: usize,
+    sz: usize,
+    scale_x: f32,
+    scale_y: f32,
+    scale_z: f32,
+) -> Option<GpuVoxelBuffers> {
+    // Only dense high-res architectural/naval meshes (> 75k voxels) get a 2x2x2 LOD1;
+    // normal vehicles and units already render cheaply with LOD0 greedy merging.
+    if limb.voxels.len() <= 75_000 {
+        return None;
+    }
+    let lx = sx.div_ceil(2);
+    let ly = sy.div_ceil(2);
+    let lz = sz.div_ceil(2);
+    if lx == 0 || ly == 0 || lz == 0 {
+        return None;
+    }
+    let mut lod_grid = vec![0u16; lx * ly * lz];
+    for x in 0..lx {
+        for y in 0..ly {
+            for z in 0..lz {
+                let mut picked = 0u16;
+                'cell: for dx in 0..2 {
+                    let gx = x * 2 + dx;
+                    if gx >= sx {
+                        continue;
+                    }
+                    for dy in 0..2 {
+                        let gy = y * 2 + dy;
+                        if gy >= sy {
+                            continue;
+                        }
+                        for dz in 0..2 {
+                            let gz = z * 2 + dz;
+                            if gz >= sz {
+                                continue;
+                            }
+                            let v = src_grid[gx * sy * sz + gy * sz + gz];
+                            if v != 0 {
+                                picked = v;
+                                break 'cell;
+                            }
+                        }
+                    }
+                }
+                lod_grid[x * ly * lz + y * lz + z] = picked;
+            }
+        }
+    }
+    let (verts, idx) = build_greedy_voxel_geometry(
+        &lod_grid,
+        [lx, ly, lz],
+        [scale_x * 2.0, scale_y * 2.0, scale_z * 2.0],
+        limb.normals_mode,
+    );
+    if idx.is_empty() {
+        return None;
+    }
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_voxel_lod1_vbuf"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_voxel_lod1_ibuf"),
+        contents: bytemuck::cast_slice(&idx),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(GpuVoxelBuffers {
+        vbuf,
+        ibuf,
+        index_count: idx.len() as u32,
     })
 }
 
@@ -3022,6 +3376,60 @@ fn read_vxl_and_hva(vxl_path: &std::path::Path) -> Option<VxlAndHva> {
         Err(_) => None,
     };
     Some((vxl, hva))
+}
+
+fn read_vxl_frame0_height(vxl_path: &std::path::Path) -> Option<f32> {
+    let bytes = std::fs::read(vxl_path).ok()?;
+    let vxl = VxlFile::from_bytes(&bytes).ok()?;
+    vxl.limbs
+        .iter()
+        .map(|l| (l.bounds[5] - l.bounds[2]).max(0.0))
+        .reduce(f32::max)
+}
+
+fn demote_prone_action_clips_with_heights(
+    map: &mut HashMap<(String, String), (String, u32)>,
+    height_of: impl Fn(&str) -> Option<f32>,
+) {
+    let candidates: Vec<(String, String, String)> = map
+        .iter()
+        .filter_map(|((unit, state), (action_pref, _))| {
+            if state != "ACTION" {
+                return None;
+            }
+            let (idle_pref, _) = map.get(&(unit.clone(), "IDLE".to_string()))?;
+            Some((unit.clone(), action_pref.clone(), idle_pref.clone()))
+        })
+        .collect();
+    for (unit, action_pref, idle_pref) in candidates {
+        let (Some(action_h), Some(idle_h)) = (height_of(&action_pref), height_of(&idle_pref)) else {
+            continue;
+        };
+        // Only upright bipeds (IDLE >= 20 voxels) whose ACTION height drops into a lying/prone pose.
+        if idle_h >= 20.0
+            && action_h < idle_h * 0.65
+            && let Some(clip) = map.remove(&(unit.clone(), "ACTION".to_string()))
+        {
+            map.entry((unit, "PRONE".to_string())).or_insert(clip);
+        }
+    }
+}
+
+fn demote_prone_action_clips(
+    map: &mut HashMap<(String, String), (String, u32)>,
+    assets_3d_root: &std::path::Path,
+) {
+    demote_prone_action_clips_with_heights(map, |prefix| {
+        let p = assets_3d_root.join(prefix).join("000.vxl");
+        let p = if p.is_file() {
+            p
+        } else if let Some(rel) = prefix.strip_prefix("INFANTRY_POSES/") {
+            assets_3d_root.join("INFANTRY_POSES").join(rel).join("000.vxl")
+        } else {
+            return None;
+        };
+        read_vxl_frame0_height(&p)
+    });
 }
 
 fn resolve_custom_3d_path(
@@ -4544,7 +4952,7 @@ mod tests {
 
     #[test]
     fn sloped_terrain_uvs_follow_projected_iso_ramp_corners() {
-        let fb = [0.9, 0.9];
+        let fb = [[0.2, 0.1], [0.8, 0.1], [0.8, 0.9], [0.2, 0.9]];
         // South/West raised ramp (slope 2 = [0, 0, 1, 1]): ramp sits entirely in y = 0..15 of 60x30 buffer
         let flat_buf_uv = crate::render::tile_atlas::TileUV {
             uv_origin: [0.0, 0.0],
@@ -4557,8 +4965,8 @@ mod tests {
             c2.iter().all(|c| c[1] > 0.0 && c[1] < 0.49),
             "slope 2 must stay inside upper half y=0..15 and never sample key-blue y>15: {c2:?}"
         );
-        assert!((mid2[1] - 0.125).abs() < 1e-4);
-        assert_eq!(fb2, mid2);
+        assert!((mid2[1] - 0.25).abs() < 1e-4, "slope 2 mid2={mid2:?}");
+        assert_eq!(fb2, fb, "sloped tile fallback must interpolate textured ground corners");
 
         // North/West raised ramp (slope 4 = [1, 1, 0, 0]): extra_data reaches y = -15 (ph = 45)
         let extra_uv = crate::render::tile_atlas::TileUV {
@@ -4567,15 +4975,77 @@ mod tests {
             pixel_size: [60.0, 45.0],
             draw_offset: [0.0, -15.0],
         };
-        let (c4, mid4, _) = terrain_cell_uv_coords(&extra_uv, 4, fb);
+        let (c4, mid4, fb4) = terrain_cell_uv_coords(&extra_uv, 4, fb);
         assert!(c4[0][1] < 0.15, "raised NW corner must sample top extra_data region: {:?}", c4[0]);
         assert!(c4[2][1] > 0.75, "lower SE corner must sample bottom region: {:?}", c4[2]);
         assert!((mid4[1] - 0.5).abs() < 1e-4);
+        assert_eq!(fb4, fb);
 
-        // Edge-on slope 13 ([0, 1, 2, 1]) has near-zero Y span and falls back cleanly
+        // Preserve the tile's own art when the projected diamond collapses.
         let (c13, _, fb13) = terrain_cell_uv_coords(&flat_buf_uv, 13, fb);
-        assert_eq!(c13, [fb; 4]);
+        assert_eq!(c13, clear_tile_diamond_uvs(&flat_buf_uv).0);
         assert_eq!(fb13, fb);
+    }
+
+    #[test]
+    fn demote_prone_action_clips_rehomes_lying_action_to_prone() {
+        let mut map = HashMap::new();
+        map.insert(("GHOST".into(), "IDLE".into()), ("ghost_idle".into(), 10));
+        map.insert(("GHOST".into(), "ACTION".into()), ("ghost_ata".into(), 10));
+        map.insert(("E1".into(), "IDLE".into()), ("e1_idle".into(), 10));
+        map.insert(("E1".into(), "ACTION".into()), ("e1_ata".into(), 6));
+        map.insert(("DOG".into(), "IDLE".into()), ("dog_idle".into(), 10));
+        map.insert(("DOG".into(), "ACTION".into()), ("dog_pre".into(), 10));
+
+        demote_prone_action_clips_with_heights(&mut map, |pref| match pref {
+            "ghost_idle" => Some(25.5),
+            "ghost_ata" => Some(12.3),
+            "e1_idle" => Some(25.5),
+            "e1_ata" => Some(23.8),
+            "dog_idle" => Some(14.4),
+            "dog_pre" => Some(15.4),
+            _ => None,
+        });
+
+        assert!(
+            !map.contains_key(&("GHOST".into(), "ACTION".into())),
+            "lying-flat GHOST ACTION must not stay mapped as standing ACTION"
+        );
+        assert_eq!(
+            map.get(&("GHOST".into(), "PRONE".into())),
+            Some(&("ghost_ata".into(), 10))
+        );
+        assert_eq!(
+            map.get(&("E1".into(), "ACTION".into())),
+            Some(&("e1_ata".into(), 6))
+        );
+        assert_eq!(
+            map.get(&("DOG".into(), "ACTION".into())),
+            Some(&("dog_pre".into(), 10))
+        );
+    }
+
+    #[test]
+    fn greedy_voxel_geometry_merges_uniform_cube_faces_to_six_quads() {
+        let grid = vec![(12u16 << 8) | 5u16; 4 * 4 * 4];
+        let (verts, idx) = build_greedy_voxel_geometry(&grid, [4, 4, 4], [0.25, 0.25, 0.25], 2);
+        // 6 faces * 1 merged quad per face = 24 vertices, 36 indices (vs 96 unmerged quads = 576 indices).
+        assert_eq!(verts.len(), 24);
+        assert_eq!(idx.len(), 36);
+        assert!(verts.iter().all(|v| v.color_index == 12));
+    }
+
+    #[test]
+    fn frustum_culling_accepts_visible_obb_and_rejects_offscreen_obb() {
+        let proj = Mat4::perspective_rh(60.0_f32.to_radians(), 1.5, 0.5, 100.0);
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 20.0, 20.0), Vec3::ZERO, Vec3::Y);
+        let frustum = Frustum3D::from_view_proj(proj * view);
+        let box_bounds = ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+        assert!(frustum.intersects_local_aabb(&Mat4::IDENTITY.to_cols_array_2d(), box_bounds));
+        let far_right = Mat4::from_translation(Vec3::new(120.0, 0.0, 0.0)).to_cols_array_2d();
+        assert!(!frustum.intersects_local_aabb(&far_right, box_bounds));
+        let behind = Mat4::from_translation(Vec3::new(0.0, 40.0, 40.0)).to_cols_array_2d();
+        assert!(!frustum.intersects_local_aabb(&behind, box_bounds));
     }
 }
 

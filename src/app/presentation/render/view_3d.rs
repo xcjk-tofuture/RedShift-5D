@@ -36,6 +36,71 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+// Upper bits of VoxelInstanceGpu::remap_and_pal[1], consumed by world_3d.wgsl.
+const VXL_AUTO_PAINT: u32 = 0x100;
+const VXL_NEUTRAL_BUILDING: u32 = 0x200;
+const VXL_GARRISON_PAINT: u32 = 0x400;
+const VXL_WEATHERED_MASONRY: u32 = 0x800;
+
+const NATIONAL_FLAG_POLE: &str = "CAFRFGL";
+
+fn national_flag_mesh(building: &str) -> Option<&'static str> {
+    match building {
+        "CACUFGL" => Some("NATIONAL_FLAG_CU"),
+        "CAFRFGL" => Some("NATIONAL_FLAG_FR"),
+        "CAGEFGL" => Some("NATIONAL_FLAG_DE"),
+        "CAIRFGL" => Some("NATIONAL_FLAG_IQ"),
+        "CALBFGL" => Some("NATIONAL_FLAG_LY"),
+        "CAPOFGL" => Some("NATIONAL_FLAG_PL"),
+        "CARUFGL" => Some("NATIONAL_FLAG_RU"),
+        "CASKFGL" => Some("NATIONAL_FLAG_KR"),
+        "CAUKFGL" => Some("NATIONAL_FLAG_GB"),
+        "CAUSFGL" => Some("NATIONAL_FLAG_US"),
+        _ => None,
+    }
+}
+
+fn structure_3d_color(
+    owner: house_colors::HouseColorIndex,
+    neutral: bool,
+    occupant: Option<house_colors::HouseColorIndex>,
+) -> house_colors::HouseColorIndex {
+    occupant.unwrap_or(if neutral { house_colors::NO_REMAP } else { owner })
+}
+
+fn wall_model_prefix(overlay: &str) -> Option<&'static str> {
+    match overlay.to_ascii_uppercase().as_str() {
+        "GAWALL" => Some("WALL_GA"),
+        "NAWALL" | "NTWALL" => Some("WALL_NA"),
+        "GAFWLL" | "YAWALL" | "YGWALL" => Some("WALL_YA"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldWall {
+    Sandbags,
+    BlackPickets,
+    WhitePickets,
+    Wire,
+    BarbedWire,
+    PrisonWire,
+    Kremlin,
+}
+
+fn field_wall(overlay: &str) -> Option<FieldWall> {
+    match overlay.to_ascii_uppercase().as_str() {
+        "GASAND" => Some(FieldWall::Sandbags),
+        "CAFNCB" => Some(FieldWall::BlackPickets),
+        "CAFNCW" => Some(FieldWall::WhitePickets),
+        "CYCL" => Some(FieldWall::Wire),
+        "BARB" => Some(FieldWall::BarbedWire),
+        "CAFNCP" => Some(FieldWall::PrisonWire),
+        "CAKRMW" => Some(FieldWall::Kremlin),
+        _ => None,
+    }
+}
+
 fn projectile_coord_to_world(coord: crate::sim::projectile::ProjectileCoord) -> Vec3 {
     Vec3::new(
         coord.x as f32 / 256.0,
@@ -301,6 +366,373 @@ fn push_box_prism_3d(verts: &mut Vec<FxVertex3D>, min: Vec3, max: Vec3, color: [
     }
 }
 
+/// A filled fabric bag has a broader bottom, a crown that tapers in both
+/// directions, and softened seams at the corners.
+fn push_sandbag_3d(
+    out: &mut Vec<FxVertex3D>,
+    base: Vec3,
+    along: Vec3,
+    half_length: f32,
+    half_depth: f32,
+    height: f32,
+    color: [f32; 4],
+) {
+    let across = along.cross(Vec3::Y);
+    let outline = [
+        (-0.69, -1.0),
+        (0.69, -1.0),
+        (1.0, -0.65),
+        (1.0, 0.65),
+        (0.69, 1.0),
+        (-0.69, 1.0),
+        (-1.0, 0.65),
+        (-1.0, -0.65),
+    ];
+    let rings = [(0.0, 0.90), (0.23, 1.0), (0.72, 0.89), (1.0, 0.67)].map(|(y, width)| {
+        outline.map(|(x, z)| {
+            base + Vec3::Y * (height * y)
+                + along * (x * half_length * width)
+                + across * (z * half_depth * width)
+        })
+    });
+    let vert = |pos: Vec3, normal: Vec3| FxVertex3D {
+        pos: pos.to_array(),
+        normal: normal.to_array(),
+        color,
+        uv: [0.0; 2],
+    };
+    for pair in rings.windows(2) {
+        for i in 0..outline.len() {
+            let next = (i + 1) % outline.len();
+            let a = pair[0][i];
+            let b = pair[0][next];
+            let c = pair[1][next];
+            let d = pair[1][i];
+            let normal = (d - a).cross(b - a).normalize_or_zero();
+            out.extend_from_slice(&[
+                vert(a, normal),
+                vert(b, normal),
+                vert(c, normal),
+                vert(a, normal),
+                vert(c, normal),
+                vert(d, normal),
+            ]);
+        }
+    }
+    let top = rings[3];
+    for i in 1..top.len() - 1 {
+        out.extend_from_slice(&[
+            vert(top[0], Vec3::Y),
+            vert(top[i], Vec3::Y),
+            vert(top[i + 1], Vec3::Y),
+        ]);
+    }
+}
+
+/// Build a section from the live overlay's N/E/S/W mask. Two half-sections
+/// meet on the cell boundary and share the same orientation at a corner.
+fn push_field_wall_geometry(
+    out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    connections: u8,
+    damaged: bool,
+    style: FieldWall,
+    tint: [f32; 4],
+    has_kremlin_post: bool,
+) {
+    let tint_color = |rgb: [f32; 3]| {
+        [
+            rgb[0] * tint[0],
+            rgb[1] * tint[1],
+            rgb[2] * tint[2],
+            tint[3],
+        ]
+    };
+    let box_at = |out: &mut Vec<FxVertex3D>, point: Vec3, half: Vec3, color| {
+        push_box_prism_3d(out, point - half, point + half, tint_color(color));
+    };
+    let height = match style {
+        FieldWall::Sandbags => 0.24,
+        FieldWall::BlackPickets | FieldWall::WhitePickets => 0.52,
+        FieldWall::Wire => 0.58,
+        FieldWall::BarbedWire => 0.46,
+        FieldWall::PrisonWire => 0.82,
+        FieldWall::Kremlin => 0.58,
+    };
+    let rail_color = match style {
+        FieldWall::BlackPickets => [0.21, 0.22, 0.24],
+        FieldWall::WhitePickets => [0.78, 0.77, 0.68],
+        FieldWall::Kremlin => [0.38, 0.29, 0.25],
+        FieldWall::Sandbags => [0.31, 0.29, 0.23],
+        _ => [0.53, 0.57, 0.60],
+    };
+    let post = |out: &mut Vec<FxVertex3D>, point: Vec3| match style {
+        FieldWall::Sandbags => {
+            push_sandbag_3d(
+                out,
+                point,
+                Vec3::X,
+                0.128,
+                0.117,
+                0.104,
+                tint_color([0.25, 0.24, 0.20]),
+            );
+            if !damaged {
+                push_sandbag_3d(
+                    out,
+                    point + Vec3::Y * 0.082,
+                    Vec3::X,
+                    0.104,
+                    0.092,
+                    0.096,
+                    tint_color(rail_color),
+                );
+            }
+        }
+        FieldWall::Kremlin => {
+            box_at(
+                out,
+                point + Vec3::Y * 0.39,
+                Vec3::new(0.115, 0.39, 0.115),
+                rail_color,
+            );
+            box_at(
+                out,
+                point + Vec3::Y * 0.80,
+                Vec3::new(0.132, 0.032, 0.132),
+                [0.47, 0.45, 0.40],
+            );
+        }
+        _ => {
+            let radius = if style == FieldWall::PrisonWire {
+                0.037
+            } else {
+                0.027
+            };
+            let mid = (height + 0.04) * 0.5;
+            box_at(
+                out,
+                point + Vec3::Y * mid,
+                Vec3::new(radius, mid, radius),
+                rail_color,
+            );
+        }
+    };
+    if !has_kremlin_post {
+        post(out, center);
+    }
+    let alone = connections == 0;
+    let arms = if alone { 0b1010 } else { connections };
+    for (bit, along) in [Vec3::NEG_Z, Vec3::X, Vec3::Z, Vec3::NEG_X]
+        .into_iter()
+        .enumerate()
+    {
+        if arms & (1 << bit) == 0 {
+            continue;
+        }
+        let length = if alone { 0.41 } else { 0.50 };
+        let end = center + along * length;
+        if alone && style != FieldWall::Sandbags && style != FieldWall::Kremlin {
+            post(out, end);
+        }
+        let normal = along.cross(Vec3::Y);
+        let half_extent =
+            |width, tall, deep| along.abs() * width + Vec3::Y * tall + normal.abs() * deep;
+        let midpoint = center + along * (length * 0.5);
+        match style {
+            FieldWall::Sandbags => {
+                for course in 0..if damaged { 1 } else { 2 } {
+                    let (half_length, half_depth, height, y) = if course == 0 {
+                        (length * 0.27, 0.117, 0.104, 0.0)
+                    } else {
+                        (length * 0.22, 0.092, 0.096, 0.082)
+                    };
+                    for (i, t) in [0.25, 0.75].into_iter().enumerate() {
+                        let offset = if course == 0 { 0.0 } else { -0.022 };
+                        let point = center + along * (length * t + offset) + Vec3::Y * y;
+                        let color = if (i + course) % 2 == 0 {
+                            rail_color
+                        } else {
+                            [0.26, 0.25, 0.21]
+                        };
+                        push_sandbag_3d(
+                            out,
+                            point,
+                            along,
+                            half_length,
+                            half_depth,
+                            height,
+                            tint_color(color),
+                        );
+                    }
+                }
+            }
+            FieldWall::BlackPickets | FieldWall::WhitePickets => {
+                let remain = if damaged { height * 0.65 } else { height };
+                for y in [0.19, remain * 0.76] {
+                    box_at(
+                        out,
+                        midpoint + Vec3::Y * y,
+                        half_extent(length * 0.5, 0.025, 0.019),
+                        rail_color,
+                    );
+                }
+                for (i, t) in [0.19, 0.46, 0.73, 0.97].into_iter().enumerate() {
+                    if damaged && i == 1 {
+                        continue;
+                    }
+                    let high = remain - 0.022 * (i % 2) as f32;
+                    let p = center + along * (length * t) + Vec3::Y * (high * 0.5 + 0.04);
+                    box_at(out, p, half_extent(0.021, high * 0.5, 0.026), rail_color);
+                }
+            }
+            FieldWall::Kremlin => {
+                let top = if damaged { 0.38 } else { 0.49 };
+                box_at(
+                    out,
+                    midpoint + Vec3::Y * (top * 0.50),
+                    half_extent(length * 0.5, top * 0.5, 0.081),
+                    [0.29, 0.26, 0.23],
+                );
+                box_at(
+                    out,
+                    midpoint + Vec3::Y * 0.050,
+                    half_extent(length * 0.5, 0.050, 0.121),
+                    [0.36, 0.34, 0.29],
+                );
+                let brick_colors = [
+                    rail_color,
+                    [0.34, 0.27, 0.24],
+                    [0.43, 0.34, 0.29],
+                    [0.37, 0.33, 0.27],
+                ];
+                let start =
+                    (center.x.floor() as i32 ^ center.z.floor() as i32 ^ bit as i32) as usize;
+                for course in 0..if damaged { 3 } else { 4 } {
+                    let split = if course % 2 == 0 { 0.39 } else { 0.62 };
+                    for (joint, (left, right)) in
+                        [(0.0, split), (split, 1.0)].into_iter().enumerate()
+                    {
+                        let xi = length * (left + right) * 0.5;
+                        let y = 0.145 + 0.096 * course as f32;
+                        let color = brick_colors
+                            [start.wrapping_add(course + joint * 2) % brick_colors.len()];
+                        box_at(
+                            out,
+                            center + along * xi + Vec3::Y * y,
+                            half_extent(length * (right - left) * 0.5 - 0.006, 0.043, 0.103),
+                            color,
+                        );
+                    }
+                }
+                for (i, t) in [0.23, 0.75].into_iter().enumerate() {
+                    if damaged && i == 0 {
+                        continue;
+                    }
+                    let missing_corner = (start ^ i) & 1 == 0;
+                    let rise = if missing_corner { 0.030 } else { 0.060 };
+                    box_at(
+                        out,
+                        center + along * (length * t) + Vec3::Y * (top + rise * 0.6),
+                        half_extent(length * 0.145, rise, 0.108),
+                        brick_colors[(i + 1) % brick_colors.len()],
+                    );
+                }
+            }
+            FieldWall::Wire | FieldWall::BarbedWire | FieldWall::PrisonWire => {
+                let steel = tint_color(rail_color);
+                let low = 0.12;
+                let top = if damaged { height * 0.72 } else { height };
+                let mid = (low + top) * 0.5;
+                for y in [low, mid, top] {
+                    push_beam_segment(
+                        out,
+                        center + Vec3::Y * y,
+                        end + Vec3::Y * y,
+                        normal,
+                        0.011,
+                        steel,
+                    );
+                }
+                let half = (end - center) * 0.5;
+                for y in [low, mid] {
+                    let a = center + Vec3::Y * y;
+                    let b = a + Vec3::Y * (mid - low);
+                    push_beam_segment(out, a, b + half, normal, 0.008, steel);
+                    push_beam_segment(out, b, a + half, normal, 0.008, steel);
+                    push_beam_segment(out, a + half, b + half * 2.0, normal, 0.008, steel);
+                    push_beam_segment(out, b + half, a + half * 2.0, normal, 0.008, steel);
+                }
+                if matches!(style, FieldWall::BarbedWire | FieldWall::PrisonWire) {
+                    let rail = center + Vec3::Y * (top + 0.11);
+                    push_beam_segment(out, rail, rail + along * length, normal, 0.007, steel);
+                    push_beam_segment(out, center + Vec3::Y * top, rail, normal, 0.012, steel);
+                    if alone {
+                        push_beam_segment(
+                            out,
+                            end + Vec3::Y * top,
+                            rail + along * length,
+                            normal,
+                            0.012,
+                            steel,
+                        );
+                    }
+                    for t in [0.23, 0.63, 0.95] {
+                        let point = rail + along * (length * t);
+                        let barb = along * 0.037 + Vec3::Y * 0.043;
+                        push_beam_segment(out, point - barb, point + barb, normal, 0.010, steel);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_kremlin_post_3d(
+    world: &mut World3DRenderer,
+    device: &wgpu::Device,
+    out: &mut Vec<(VoxelMeshKey, VoxelInstanceGpu)>,
+    center: Vec3,
+    tint_alpha: [f32; 4],
+) -> bool {
+    let Some((limbs, _, _)) = world.custom_vxl_limbs_at_frame(device, "CAKRMW", 0) else {
+        return false;
+    };
+    let anchor = Mat4::from_translation(center) * vxl_to_world_basis();
+    out.extend(limbs.into_iter().enumerate().map(|(index, local)| (
+        VoxelMeshKey::new("CAKRMW", 0, 0, index),
+        VoxelInstanceGpu {
+            model: (anchor * local).to_cols_array_2d(),
+            tint_alpha,
+            remap_and_pal: [0, VXL_WEATHERED_MASONRY],
+            slice_params: [1.0, 0.0, 1.0, 0.0],
+        },
+    )));
+    true
+}
+
+/// Half-submerged lurking state for amphibious/stealth sea units (`SUB`, `BSUB`, `SQD`)
+/// while cloaked or transitioning in water; surfaces completely once detected or uncloaked.
+fn naval_stealth_submerge_frac(
+    cloak_state: i32,
+    cloak_depth: i32,
+    cloaking_stages: i32,
+    is_allied: bool,
+    detects_cloak: bool,
+) -> (f32, bool) {
+    if !is_allied && detects_cloak {
+        return (0.0, false);
+    }
+    match cloak_state {
+        2 => (0.48, true),
+        1 | 3 => {
+            let frac = (cloak_depth as f32 / (cloaking_stages.max(1) as f32)).clamp(0.0, 1.0);
+            (0.48 * frac, frac > 0.05)
+        }
+        _ => (0.0, false),
+    }
+}
+
 /// Represent active building garrisoning or transport cargo directly on 3D models:
 /// fortified sandbags, illuminated firing ports, rooftop house-color pennant, and cargo pips.
 #[allow(clippy::too_many_arguments)]
@@ -390,16 +822,76 @@ fn push_garrison_model_visual_3d(
         );
     }
 
-    // 2. Fortified gun-port shutters + glowing embrasure slits on mid-walls
-    let port_y = base_y + ((top_y - base_y) * 0.46).clamp(0.28, 1.35);
+    // 2. Timber nailed across the wall openings, above the sandbag cover.
+    let wall_height = top_y - base_y;
+    let port_y = base_y + (wall_height * 0.48).clamp(0.25, 1.6);
+    let plank_colors = [
+        [0.57, 0.39, 0.22, 1.0],
+        [0.49, 0.33, 0.19, 1.0],
+        [0.61, 0.43, 0.25, 1.0],
+        [0.44, 0.29, 0.17, 1.0],
+    ];
+    for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+        let along = Vec3::Y.cross(side);
+        let across_x = side.x != 0.0;
+        let depth = if across_x { hx } else { hz };
+        let width = if across_x { hz } else { hx };
+        let bay_offsets: &[f32] = if width >= 0.85 { &[-0.38, 0.38] } else { &[0.0] };
+        let half_plank = if bay_offsets.len() > 1 {
+            (width * 0.33).clamp(0.18, 0.44)
+        } else {
+            (width * 0.64).clamp(0.21, 0.66)
+        };
+        let plank_size = along.abs() * half_plank + side.abs() * 0.025 + Vec3::Y * 0.044;
+        for (bay_idx, bay_frac) in bay_offsets.iter().enumerate() {
+            let face = Vec3::new(cx, port_y, cz)
+                + side * (depth + 0.022)
+                + along * (bay_frac * width);
+            // Vertical backing cleats behind the boarded planks
+            for cleat_side in [-0.72_f32, 0.72] {
+                let cleat_ctr = face + along * (cleat_side * half_plank) - side * 0.01 + Vec3::Y * 0.07;
+                let cleat_ext = along.abs() * 0.032 + side.abs() * 0.018 + Vec3::Y * 0.22;
+                push_box_prism_3d(solid_verts, cleat_ctr - cleat_ext, cleat_ctr + cleat_ext, [0.39, 0.26, 0.15, 1.0]);
+            }
+            for (row, color) in plank_colors.iter().enumerate() {
+                let stagger = if (row + bay_idx) % 2 == 0 { 0.035 } else { -0.035 };
+                let center = face
+                    + Vec3::Y * (-0.095 + 0.112 * row as f32)
+                    + along * stagger;
+                push_box_prism_3d(solid_verts, center - plank_size, center + plank_size, *color);
+                for end in [-1.0_f32, 1.0] {
+                    let nail = center + along * (end * (half_plank - 0.055)) + side * 0.026;
+                    push_box_prism_3d(
+                        solid_verts,
+                        nail - Vec3::splat(0.014),
+                        nail + Vec3::splat(0.014),
+                        [0.17, 0.19, 0.20, 1.0],
+                    );
+                }
+            }
+        }
+    }
+
+    // Keep the garrison trim low and just outside the sandbags so it remains
+    // readable from above without adding a colored frame to the roof.
+    let stripe_color = [house_rgb[0], house_rgb[1], house_rgb[2], 1.0];
+    let stripe_y = ground_y + 0.028;
+    let stripe_offset = bag_pad + 0.035;
+    for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+        let across_x = side.x != 0.0;
+        let depth = if across_x { hx } else { hz };
+        let width = if across_x { hz } else { hx };
+        let center = Vec3::new(cx, stripe_y, cz) + side * (depth + stripe_offset);
+        let extent = side.abs() * 0.035
+            + Vec3::Y * 0.023
+            + Vec3::Y.cross(side).abs() * (width + stripe_offset + 0.035);
+        push_box_prism_3d(solid_verts, center - extent, center + extent, stripe_color);
+    }
+
+    // Fortified gun-port shutters and house-colored embrasure slits.
     let ports_per_side = usize::from(occ_cur.min(6).div_ceil(2)).clamp(1, 3);
     let glow_pulse = 0.72 + 0.28 * (now_secs * 3.8 + cx * 0.7).sin();
-    let slit_col = [
-        (house_rgb[0] * 0.55 + 0.45).clamp(0.0, 1.0),
-        (house_rgb[1] * 0.55 + 0.35).clamp(0.0, 1.0),
-        (house_rgb[2] * 0.35 + 0.12).clamp(0.0, 1.0),
-        0.92 * glow_pulse,
-    ];
+    let slit_col = [house_rgb[0], house_rgb[1], house_rgb[2], 0.92 * glow_pulse];
     for p in 0..ports_per_side {
         let frac = if ports_per_side == 1 {
             0.0
@@ -438,10 +930,10 @@ fn push_garrison_model_visual_3d(
         }
     }
 
-    // 3. Rooftop house-colored garrison mast, animated banner & 3D capacity pips
+    // Rooftop banner and 3D capacity pips.
     let mast_x = cx;
     let mast_z = cz;
-    let mast_top = top_y + 0.55;
+    let mast_top = top_y + 0.85;
     push_box_prism_3d(
         solid_verts,
         Vec3::new(mast_x - 0.025, top_y - 0.05, mast_z - 0.025),
@@ -451,8 +943,8 @@ fn push_garrison_model_visual_3d(
     let flutter = (now_secs * 5.2 + cx * 0.4 + cz * 0.3).sin() * 0.05;
     push_box_prism_3d(
         solid_verts,
-        Vec3::new(mast_x + 0.02, mast_top - 0.22, mast_z - 0.02 + flutter * 0.4),
-        Vec3::new(mast_x + 0.36, mast_top - 0.02, mast_z + 0.02 + flutter),
+        Vec3::new(mast_x + 0.02, mast_top - 0.32, mast_z - 0.035 + flutter * 0.4),
+        Vec3::new(mast_x + 0.57, mast_top - 0.02, mast_z + 0.035 + flutter),
         [house_rgb[0], house_rgb[1], house_rgb[2], 0.98],
     );
     let pip_cap = occ_max.max(occ_cur).min(10) as usize;
@@ -469,7 +961,7 @@ fn push_garrison_model_visual_3d(
                 add_verts,
                 pmin,
                 pmax,
-                [house_rgb[0].max(0.28), house_rgb[1].max(0.82), house_rgb[2].max(0.45), 0.92],
+                [house_rgb[0], house_rgb[1], house_rgb[2], 0.92],
             );
         } else {
             push_box_prism_3d(solid_verts, pmin, pmax, [0.14, 0.17, 0.21, 0.85]);
@@ -1165,26 +1657,47 @@ pub(super) fn render_3d_tactical_pass(
                     .unwrap_or(entity);
                 let raw_t = interner.resolve(pilot_entity.type_ref());
                 let upper = raw_t.to_ascii_uppercase();
+                let swimming = pilot_entity.stable_id() == entity.stable_id()
+                    && pilot_entity.category() == EntityCategory::Infantry
+                    && !pilot_entity.on_bridge()
+                    && rules.and_then(|r| r.object(raw_t)).is_some_and(|object| {
+                        matches!(
+                            object.movement_zone,
+                            crate::rules::locomotor_type::MovementZone::Amphibious
+                                | crate::rules::locomotor_type::MovementZone::AmphibiousCrusher
+                                | crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
+                        )
+                    })
+                    && live_terrain
+                        .and_then(|terrain| terrain.cell(pos.rx(), pos.ry()))
+                        .is_some_and(|cell| {
+                            cell.land_type == crate::rules::terrain_rules::LandType::Water as u8
+                                && !cell.bridge_facts.has_structural_bridge()
+                        });
                 let inf_dep = pilot_entity.category() == EntityCategory::Infantry
                     && (pilot_entity.is_fully_deployed()
                         || pilot_entity
                             .infantry_sprite_pose()
                             .is_some_and(|(d, _)| matches!(d, 28 | 29)));
-                let vm_key = match upper.as_str() {
-                    "BORIS" if sim.fps_boris_is_airstrike_mode(pilot_entity.stable_id()) => {
-                        "BORIS_AIRSTRIKE".to_string()
+                let vm_key = if swimming {
+                    "INFANTRY_SWIM".to_owned()
+                } else {
+                    match upper.as_str() {
+                        "BORIS" if sim.fps_boris_is_airstrike_mode(pilot_entity.stable_id()) => {
+                            "BORIS_AIRSTRIKE".to_string()
+                        }
+                        "E1" if inf_dep => "E1_DEPLOYED".to_string(),
+                        "GGI" if inf_dep => "GGI_DEPLOYED".to_string(),
+                        "SCHP" if pilot_entity.is_fully_deployed() || cam_state.fps_unit_air_landed => {
+                            "SCHP_DEPLOYED".to_string()
+                        }
+                        "SEAL" => "GHOST".to_string(),
+                        "CMIN" => "HARV".to_string(),
+                        "ROCK" | "JJET" => "JUMPJET".to_string(),
+                        "BRUT" => "BRUTE".to_string(),
+                        "DREAD" => "DRED".to_string(),
+                        _ => upper,
                     }
-                    "E1" if inf_dep => "E1_DEPLOYED".to_string(),
-                    "GGI" if inf_dep => "GGI_DEPLOYED".to_string(),
-                    "SCHP" if pilot_entity.is_fully_deployed() || cam_state.fps_unit_air_landed => {
-                        "SCHP_DEPLOYED".to_string()
-                    }
-                    "SEAL" => "GHOST".to_string(),
-                    "CMIN" => "HARV".to_string(),
-                    "ROCK" | "JJET" => "JUMPJET".to_string(),
-                    "BRUT" => "BRUTE".to_string(),
-                    "DREAD" => "DRED".to_string(),
-                    _ => upper,
                 };
                 let owner_n = interner.resolve(pilot_entity.owner());
                 let hc_vm = house_color_map.get(owner_n).copied().unwrap_or_default();
@@ -1212,7 +1725,7 @@ pub(super) fn render_3d_tactical_pass(
                         lt[2].clamp(0.68, 1.12),
                     ],
                 };
-                if pilot_entity.fps_has_combat_weapon() {
+                if swimming || pilot_entity.fps_has_combat_weapon() {
                     vm_owned = Some((vm_key, team_rgb, vm_light));
                 }
                 continue;
@@ -1232,11 +1745,14 @@ pub(super) fn render_3d_tactical_pass(
                 entity.pose.angles
             };
             let owner_name = interner.resolve(entity.owner());
-            let hc = house_color_map.get(owner_name).copied().unwrap_or_default();
-            let remap_row = if hc == house_colors::NO_REMAP {
-                0
+            let owner_color = house_color_map.get(owner_name).copied().unwrap_or(house_colors::NO_REMAP);
+            let owner_house_rgb = if owner_color == house_colors::NO_REMAP {
+                [0.0; 4]
+            } else if let Some(rules_ref) = rules {
+                let [r, g, b] = house_colors::house_text_rgb(&rules_ref.color_schemes, owner_color);
+                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 3.0]
             } else {
-                u32::from(hc.0) + 1
+                [0.0; 4]
             };
 
             let pos = &entity.position;
@@ -1334,6 +1850,44 @@ pub(super) fn render_3d_tactical_pass(
                         fog_of_war,
                     )
                 });
+            // The first admitted infantry determines a civilian garrison's color.
+            // Limbo records still carry the occupants' houses in the frame.
+            let occupant_color = if cat == EntityCategory::Structure && fog_visible {
+                entity.passenger_role.first_occupant()
+                    .and_then(|id| frame.object(id))
+                    .and_then(|occupant| house_color_map.get(interner.resolve(occupant.owner())))
+                    .copied()
+                    .filter(|&color| color != house_colors::NO_REMAP)
+            } else {
+                None
+            };
+            let civilian_garrison = object_type.is_some_and(|object| {
+                cat == EntityCategory::Structure
+                    && object.can_be_occupied
+                    && sim.object_tech_level(object) == -1
+            });
+            let neutral = is_passive || (civilian_garrison
+                && (!fog_visible || entity.passenger_role.occupants_count() == 0));
+            let hc = structure_3d_color(owner_color, neutral, occupant_color);
+            let remap_row = if hc == house_colors::NO_REMAP { 0 } else { u32::from(hc.0) + 1 };
+            let neutral_building = cat == EntityCategory::Structure && hc == house_colors::NO_REMAP;
+            let house_rgb = if hc == house_colors::NO_REMAP {
+                [0.72, 0.76, 0.80]
+            } else if let Some(rules_ref) = rules {
+                let [r, g, b] = house_colors::house_text_rgb(&rules_ref.color_schemes, hc);
+                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0]
+            } else {
+                [0.72, 0.76, 0.80]
+            };
+            let entity_house_remap = if neutral_building {
+                [0.0, 0.0, 0.0, 1.0]
+            } else if occupant_color.is_some() {
+                [house_rgb[0], house_rgb[1], house_rgb[2], 2.0]
+            } else if hc != house_colors::NO_REMAP {
+                [house_rgb[0], house_rgb[1], house_rgb[2], 3.0]
+            } else {
+                owner_house_rgb
+            };
             let is_revealed = !fog_enabled
                 || is_allied
                 || viewer_id.is_none_or(|viewer| {
@@ -1391,7 +1945,10 @@ pub(super) fn render_3d_tactical_pass(
                 !is_revealed
             } else {
                 !fog_visible
-            };
+            } || (fog_enabled
+                && !is_allied
+                && entity.seen.visual_character == 5
+                && Some(entity.stable_id()) != fps_unit_id);
             if concealed {
                 replaced_entity_ids.insert(entity.stable_id());
                 let levels_y = entity_world_y / ELEVATION_TO_WORLD;
@@ -1426,6 +1983,35 @@ pub(super) fn render_3d_tactical_pass(
                 continue;
             }
 
+            let raw_upper_kind = raw_type.to_ascii_uppercase();
+            let is_dog_inf = cat == EntityCategory::Infantry
+                && matches!(raw_upper_kind.as_str(), "DOG" | "ADOG" | "YDOG" | "YADOG");
+            let unit_on_water = live_terrain
+                .and_then(|t| t.cell(pos.rx(), pos.ry()))
+                .is_some_and(|c| {
+                    c.land_type == crate::rules::terrain_rules::LandType::Water as u8
+                        && !c.bridge_facts.has_structural_bridge()
+                });
+            let is_sea_stealth = cat == EntityCategory::Unit
+                && unit_on_water
+                && entity_world_y <= ground_y_center + 0.15
+                && (object_type.is_some_and(|o| o.cloakable)
+                    || matches!(raw_upper_kind.as_str(), "SUB" | "BSUB" | "SQD"));
+            let (sea_lurk_submerge_frac, sea_lurk_clip) = if is_sea_stealth {
+                let (cs, cd) = entity
+                    .cloak
+                    .as_ref()
+                    .map_or((0, 0), |c| (c.state(), c.depth() as i32));
+                naval_stealth_submerge_frac(
+                    cs,
+                    cd,
+                    entity.seen.observer.cloaking_stages,
+                    is_allied,
+                    entity.seen.observer.detects_cloak,
+                )
+            } else {
+                (0.0, false)
+            };
             let _ = health_bar_mode;
             let wants_health_bar = fog_visible
                 && matches!(
@@ -1509,6 +2095,16 @@ pub(super) fn render_3d_tactical_pass(
                         base
                     }
                 };
+                let national_flag = if cat == EntityCategory::Structure {
+                    national_flag_mesh(&upper_id).filter(|_| {
+                        world_3d.custom_vxl_limbs_at_frame(device, NATIONAL_FLAG_POLE, 0).is_some()
+                    })
+                } else {
+                    None
+                };
+                if national_flag.is_some() {
+                    upper_id = NATIONAL_FLAG_POLE.to_owned();
+                }
                 let hp_cat = object_type.map(|obj| {
                     crate::sim::combat::health_category(
                         entity.health.current(),
@@ -1548,17 +2144,18 @@ pub(super) fn render_3d_tactical_pass(
                         if selling { -1.0 } else { 1.0 },
                     ];
                 }
-                let (inf_moving, inf_firing, inf_prone) = if cat == EntityCategory::Infantry {
-                    match entity.infantry_sprite_pose() {
-                        Some((doing, _stage)) => (
-                            matches!(doing, 3 | 6 | 24 | 37),
-                            matches!(doing, 4 | 8 | 26),
-                            matches!(doing, 2 | 6 | 8),
-                        ),
-                        None => (false, false, false),
-                    }
+                let inf_doing = if cat == EntityCategory::Infantry {
+                    entity.infantry_sprite_pose().map(|(d, _)| d)
                 } else {
-                    (false, false, false)
+                    None
+                };
+                let (inf_moving, inf_firing, inf_prone) = match inf_doing {
+                    Some(doing) => (
+                        matches!(doing, 3 | 6 | 17 | 24 | 37),
+                        matches!(doing, 4 | 8 | 22 | 26),
+                        matches!(doing, 2 | 6 | 8),
+                    ),
+                    None => (false, false, false),
                 };
                 let is_jumpjet_inf = cat == EntityCategory::Infantry
                     && (object_type.is_some_and(|o| {
@@ -1575,6 +2172,47 @@ pub(super) fn render_3d_tactical_pass(
                     && (inf_moving
                         || (Some(entity.stable_id()) == fps_unit_id
                             && cam_state.fps_was_moving_keys));
+                let inf_cell = if cat == EntityCategory::Infantry {
+                    live_terrain.and_then(|t| t.cell(pos.rx(), pos.ry()))
+                } else {
+                    None
+                };
+                let inf_off_bridge =
+                    inf_cell.is_none_or(|c| !c.bridge_facts.has_structural_bridge());
+                let inf_land = inf_cell.map(|c| c.land_type);
+                let is_water_cell = inf_land
+                    == Some(crate::rules::terrain_rules::LandType::Water as u8)
+                    && inf_off_bridge;
+                let is_beach_cell = inf_land
+                    == Some(crate::rules::terrain_rules::LandType::Beach as u8)
+                    && inf_off_bridge;
+                let can_swim = cat == EntityCategory::Infantry
+                    && object_type.is_some_and(|o| {
+                        matches!(
+                            o.movement_zone,
+                            crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
+                                | crate::rules::locomotor_type::MovementZone::Amphibious
+                        ) || matches!(
+                            o.speed_type,
+                            crate::rules::locomotor_type::SpeedType::Amphibious
+                        )
+                    });
+                let doing_swim = inf_doing.is_some_and(|d| matches!(d, 16..=22));
+                let inf_in_water = cat == EntityCategory::Infantry
+                    && !is_parachuted_air
+                    && !is_jumpjet_air
+                    && entity_world_y <= ground_y_center + 0.08
+                    && (doing_swim || (can_swim && is_water_cell));
+                let inf_prone = inf_prone && !inf_in_water;
+                let inf_water_submerge_frac: f32 = if inf_in_water {
+                    if is_beach_cell && !is_water_cell {
+                        0.30
+                    } else {
+                        0.46
+                    }
+                } else {
+                    0.0
+                };
                 let house_has_power = house_power_ok.get(&entity.owner()).copied().unwrap_or(true);
                 let building_powered_active = cat == EntityCategory::Structure
                     && entity.is_object_alive()
@@ -1605,6 +2243,8 @@ pub(super) fn render_3d_tactical_pass(
                 if cat == EntityCategory::Infantry && !inf_deployed_pose {
                     let lookup_id = if is_jumpjet_inf {
                         "JUMPJET"
+                    } else if upper_id == "SEAL" {
+                        "GHOST"
                     } else {
                         upper_id.as_str()
                     };
@@ -1614,6 +2254,14 @@ pub(super) fn render_3d_tactical_pass(
                         if inf_firing {
                             ("ACTION", anim_frame)
                         } else if is_jumpjet_moving {
+                            ("MOVE", anim_frame)
+                        } else {
+                            ("IDLE", anim_frame)
+                        }
+                    } else if inf_in_water {
+                        if inf_firing {
+                            ("ACTION", anim_frame)
+                        } else if inf_moving {
                             ("MOVE", anim_frame)
                         } else {
                             ("IDLE", anim_frame)
@@ -1673,6 +2321,24 @@ pub(super) fn render_3d_tactical_pass(
                         (
                             hover_bob,
                             Mat4::from_rotation_x(pitch_lean) * Mat4::from_rotation_z(roll_sway),
+                        )
+                    } else if inf_in_water {
+                        let swim_bob = (anim_phase * 0.95).sin() * 0.022;
+                        let swim_pitch = if inf_firing {
+                            -(anim_phase.sin().abs() * 0.05)
+                        } else if inf_moving {
+                            -0.28
+                        } else {
+                            0.0
+                        };
+                        let swim_roll = if inf_moving {
+                            (anim_phase * 1.1).sin() * 0.12
+                        } else {
+                            (anim_phase * 0.65).cos() * 0.03
+                        };
+                        (
+                            swim_bob,
+                            Mat4::from_rotation_x(swim_pitch) * Mat4::from_rotation_z(swim_roll),
                         )
                     } else if inf_deployed_pose || using_inf_keypose {
                         let kick_pitch = if inf_firing {
@@ -1757,13 +2423,14 @@ pub(super) fn render_3d_tactical_pass(
                             MeshInstanceGpu {
                                 model: model.to_cols_array_2d(),
                                 tint_alpha: vxl_tint_alpha,
+                                house_rgb: entity_house_remap,
                             },
                         ));
                     }
                     entity_max_y = entity_max_y.max(entity_world_y + glb_max_y);
                     base_model_h = glb_max_y;
                     replaced = true;
-                } else if !using_inf_keypose
+                } else if national_flag.is_none() && !using_inf_keypose
                     && let Some(glb_max_y) =
                         world_3d.custom_glb_max_y(device, queue, batch_renderer, &upper_id)
                 {
@@ -1776,9 +2443,10 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         Mat4::IDENTITY
                     };
+                    let draw_y = entity_world_y + pose_lift_y - glb_max_y * inf_water_submerge_frac;
                     let model = Mat4::from_translation(Vec3::new(
                         entity_cx,
-                        entity_world_y + pose_lift_y,
+                        draw_y,
                         entity_cz,
                     )) * rot_y * pose_extra_rot;
                     mesh_draws.push((
@@ -1786,15 +2454,16 @@ pub(super) fn render_3d_tactical_pass(
                         MeshInstanceGpu {
                             model: model.to_cols_array_2d(),
                             tint_alpha: vxl_tint_alpha,
+                            house_rgb: entity_house_remap,
                         },
                     ));
                     if let Some((lmin, lmax)) = world_3d.custom_glb_local_bounds(&upper_id) {
                         expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, model, lmin, lmax);
                     }
-                    entity_max_y = entity_max_y.max(entity_world_y + glb_max_y);
+                    entity_max_y = entity_max_y.max(draw_y + glb_max_y);
                     base_model_h = glb_max_y;
                     replaced = true;
-                } else if cat == EntityCategory::Structure
+                } else if national_flag.is_none() && cat == EntityCategory::Structure
                     && let Some((split_parts, model_h)) =
                         world_3d.custom_split_building_parts(device, &upper_id, anim_frame)
                 {
@@ -1805,12 +2474,15 @@ pub(super) fn render_3d_tactical_pass(
                         entity_world_y + pose_lift_y,
                         entity_cz,
                     )) * basis;
-                    let auto_paint_flag = if !is_passive
-                        && remap_row > 0
+                    let auto_paint_flag = if neutral_building {
+                        VXL_NEUTRAL_BUILDING
+                    } else if occupant_color.is_some() {
+                        VXL_GARRISON_PAINT
+                    } else if remap_row > 0
                         && !world_3d.custom_vxl_has_native_remap(&upper_id)
                         && cat != EntityCategory::Infantry
                     {
-                        0x100_u32
+                        VXL_AUTO_PAINT
                     } else {
                         0_u32
                     };
@@ -1996,6 +2668,12 @@ pub(super) fn render_3d_tactical_pass(
                         upper_id.as_str(),
                         "NALASR" | "NASAM" | "YAGGUN"
                     );
+                    let keep_upright = cat == EntityCategory::Infantry
+                        || cat == EntityCategory::Aircraft
+                        || is_jumpjet_air
+                        || is_parachuted_air
+                        || entity_world_y > ground_y_center + 0.08;
+                    let effective_slope = if keep_upright { 0 } else { slope_type };
                     let body_rot = if cat == EntityCategory::Structure {
                         if has_integrated_turret_custom {
                             let tstep =
@@ -2008,13 +2686,25 @@ pub(super) fn render_3d_tactical_pass(
                         } else {
                             Mat4::IDENTITY
                         }
+                    } else if cat == EntityCategory::Aircraft && is_fps_self_3p {
+                        Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
+                            * Mat4::from_rotation_y(cam_state.fps_smooth_pitch_lean)
+                            * Mat4::from_rotation_x(cam_state.fps_smooth_turn_bank)
+                    } else if cat == EntityCategory::Aircraft {
+                        let body_step =
+                            (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
+                        normal_fly_locomotor_matrix(
+                            body_step,
+                            entity.pose.angles[1],
+                            entity.pose.angles[0],
+                        )
                     } else if is_fps_self_3p {
-                        compute_slope_rotation(slope_type)
+                        compute_slope_rotation(effective_slope)
                             * Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                     } else {
                         let body_step =
                             (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
-                        compute_slope_rotation(slope_type) * voxel_body_facing(body_step)
+                        compute_slope_rotation(effective_slope) * voxel_body_facing(body_step)
                     };
                     // Morph animation for Slave Miner (`YAREFN`) deploy/undeploy construction transition
                     let deploy_morph_mat = if upper_id == "YAREFN" && entity.in_construction_bstate() {
@@ -2059,16 +2749,60 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         Mat4::IDENTITY
                     };
-                    let anchor =
-                        Mat4::from_translation(Vec3::new(entity_cx, entity_world_y + pose_lift_y, entity_cz))
-                            * deploy_morph_mat
-                            * basis;
-                    let auto_paint_flag = if !is_passive
-                        && remap_row > 0
-                        && !world_3d.custom_vxl_has_native_remap(&upper_id)
-                        && cat != EntityCategory::Infantry
+                    let effective_submerge_frac = inf_water_submerge_frac.max(sea_lurk_submerge_frac);
+                    let effective_water_clip = inf_in_water || sea_lurk_clip;
+                    let draw_world_y =
+                        entity_world_y + pose_lift_y - model_h * effective_submerge_frac;
+                    let draw_vxl_tint_alpha = if sea_lurk_clip {
+                        [
+                            vxl_tint_alpha[0] * 0.78,
+                            vxl_tint_alpha[1] * 0.90,
+                            vxl_tint_alpha[2] * 1.05,
+                            0.86,
+                        ]
+                    } else {
+                        vxl_tint_alpha
+                    };
+                    if effective_water_clip
+                        && !(cat == EntityCategory::Structure && entity.in_construction_bstate())
                     {
-                        0x100_u32
+                        slice_params = [0.0, ground_y_center - 0.01, 0.0, 2.0];
+                        if fog_visible {
+                            let ripple_t =
+                                (now_secs as f32 * 0.9 + entity.stable_id() as f32 * 0.37) % 1.0;
+                            let ripple_r = if sea_lurk_clip {
+                                0.30 + ripple_t * 0.36
+                            } else if inf_moving {
+                                0.22 + ripple_t * 0.42
+                            } else {
+                                0.20 + ripple_t * 0.24
+                            };
+                            let ripple_a =
+                                (1.0 - ripple_t) * if inf_moving { 0.50 } else { 0.34 };
+                            super::view_3d_hud::push_terrain_ring(
+                                &mut fx_add_verts,
+                                live_terrain,
+                                [entity_cx, entity_cz],
+                                ripple_r,
+                                16,
+                                0.03,
+                                [0.62, 0.90, 1.0, ripple_a],
+                                0.025,
+                            );
+                        }
+                    }
+                    let anchor = Mat4::from_translation(Vec3::new(entity_cx, draw_world_y, entity_cz))
+                        * deploy_morph_mat
+                        * basis;
+                    let auto_paint_flag = if neutral_building {
+                        VXL_NEUTRAL_BUILDING
+                    } else if occupant_color.is_some() {
+                        VXL_GARRISON_PAINT
+                    } else if remap_row > 0
+                        && !world_3d.custom_vxl_has_native_remap(&upper_id)
+                        && (cat != EntityCategory::Infantry || is_dog_inf)
+                    {
+                        VXL_AUTO_PAINT
                     } else {
                         0_u32
                     };
@@ -2410,7 +3144,24 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::IDENTITY
                         };
                         let key = VoxelMeshKey::new(&upper_id, 0, 0, limb_idx);
-                        let part_mat = anchor * body_rot * pose_extra_rot * missile_lift_xf * local;
+                        let vxl_pose_rot = if inf_in_water {
+                            let p = if inf_firing {
+                                -(anim_phase.sin().abs() * 0.05)
+                            } else if inf_moving {
+                                0.26
+                            } else {
+                                0.0
+                            };
+                            let r = if inf_moving {
+                                (anim_phase * 1.1).sin() * 0.12
+                            } else {
+                                (anim_phase * 0.65).cos() * 0.03
+                            };
+                            Mat4::from_rotation_y(p) * Mat4::from_rotation_x(r)
+                        } else {
+                            pose_extra_rot
+                        };
+                        let part_mat = anchor * body_rot * vxl_pose_rot * missile_lift_xf * local;
                         if let Some((lmin, lmax)) = world_3d.voxel_limb_local_bounds(&key) {
                             expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, part_mat, lmin, lmax);
                         }
@@ -2418,13 +3169,30 @@ pub(super) fn render_3d_tactical_pass(
                             key,
                             VoxelInstanceGpu {
                                 model: part_mat.to_cols_array_2d(),
-                                tint_alpha: vxl_tint_alpha,
+                                tint_alpha: draw_vxl_tint_alpha,
                                 remap_and_pal: [remap_row, auto_paint_flag],
                                 slice_params,
                             },
                         ));
                     }
-                    entity_max_y = entity_max_y.max(entity_world_y + model_h);
+                    if let Some(flag_mesh) = national_flag
+                        && world_3d.custom_glb_max_y(device, queue, batch_renderer, flag_mesh).is_some()
+                    {
+                        // Shared pole coordinates in the authored French VXL, below its finial.
+                        let top = (anchor * body_rot * pose_extra_rot)
+                            .transform_point3(Vec3::new(0.88, 6.75, 136.0));
+                        let model = Mat4::from_translation(top)
+                            * Mat4::from_rotation_y(-0.48);
+                        mesh_draws.push((
+                            flag_mesh.to_owned(),
+                            MeshInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha: draw_vxl_tint_alpha,
+                                house_rgb: [0.0, 0.0, 0.0, -1.0],
+                            },
+                        ));
+                    }
+                    entity_max_y = entity_max_y.max(draw_world_y + model_h);
                     replaced = true;
                 }
 
@@ -2567,6 +3335,7 @@ pub(super) fn render_3d_tactical_pass(
                                     tint_alpha[2],
                                     tree_alpha,
                                 ],
+                                house_rgb: [0.0; 4],
                             },
                         ));
                     }
@@ -2687,6 +3456,14 @@ pub(super) fn render_3d_tactical_pass(
                             crate::rules::voxel_asset_catalog::voxel_tilt_half_sizes(b.vxl())
                         })
                         .unwrap_or([0.0, 0.0]);
+                    let vxl_slope = if cat == EntityCategory::Infantry
+                        || cat == EntityCategory::Aircraft
+                        || entity_world_y > ground_y_center + 0.15
+                    {
+                        0
+                    } else {
+                        slope_type
+                    };
                     let base_body_rot = if cat == EntityCategory::Aircraft {
                         if is_fps_self_3p {
                             Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
@@ -2704,10 +3481,10 @@ pub(super) fn render_3d_tactical_pass(
                     } else if cat == EntityCategory::Structure {
                         Mat4::IDENTITY
                     } else if is_fps_self_3p {
-                        compute_slope_rotation(slope_type)
+                        compute_slope_rotation(vxl_slope)
                             * Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                     } else {
-                        compute_slope_rotation(slope_type) * voxel_body_facing(body_step)
+                        compute_slope_rotation(vxl_slope) * voxel_body_facing(body_step)
                     };
                     let body_rot = if cat == EntityCategory::Aircraft || cat == EntityCategory::Structure {
                         base_body_rot
@@ -2723,7 +3500,7 @@ pub(super) fn render_3d_tactical_pass(
                         }
                     } else {
                         ground_locomotor_matrix(
-                            slope_type,
+                            vxl_slope,
                             None,
                             body_step,
                             pose_angles,
@@ -2748,9 +3525,50 @@ pub(super) fn render_3d_tactical_pass(
                         );
                     }
 
+                    let std_model_h = model.body().map_or(0.8_f32, |b| {
+                        let mut hz = 0.5_f32;
+                        for l in &b.vxl().limbs {
+                            hz = hz.max(l.bounds[5] - l.bounds[2]);
+                        }
+                        (hz * VXL_TO_WORLD_SCALE).max(0.5)
+                    });
+                    let std_draw_y = if cat != EntityCategory::Structure {
+                        entity_world_y - std_model_h * sea_lurk_submerge_frac
+                    } else {
+                        entity_world_y
+                    };
+                    let sea_slice_params = if sea_lurk_clip && cat != EntityCategory::Structure {
+                        [0.0, ground_y_center - 0.01, 0.0, 2.0]
+                    } else {
+                        [1.0, 0.0, 1.0, 0.0]
+                    };
+                    let sea_tint_alpha = if sea_lurk_clip && cat != EntityCategory::Structure {
+                        [
+                            tint_alpha[0] * 0.78,
+                            tint_alpha[1] * 0.90,
+                            tint_alpha[2] * 1.05,
+                            0.86,
+                        ]
+                    } else {
+                        tint_alpha
+                    };
+                    if sea_lurk_clip && cat != EntityCategory::Structure && fog_visible {
+                        let ripple_t =
+                            (now_secs as f32 * 0.8 + entity.stable_id() as f32 * 0.37) % 1.0;
+                        super::view_3d_hud::push_terrain_ring(
+                            &mut fx_add_verts,
+                            live_terrain,
+                            [entity_cx, entity_cz],
+                            0.32 + ripple_t * 0.42,
+                            18,
+                            0.032,
+                            [0.60, 0.90, 1.0, (1.0 - ripple_t) * 0.38],
+                            0.025,
+                        );
+                    }
                     let body_anchor = Mat4::from_translation(Vec3::new(
                         entity_cx,
-                        entity_world_y,
+                        std_draw_y,
                         entity_cz,
                     )) * basis;
                     let turret_anchor = if cat == EntityCategory::Structure {
@@ -2867,9 +3685,9 @@ pub(super) fn render_3d_tactical_pass(
                                 key,
                                 VoxelInstanceGpu {
                                     model: final_mat.to_cols_array_2d(),
-                                    tint_alpha,
+                                    tint_alpha: sea_tint_alpha,
                                     remap_and_pal: [remap_row, 0],
-                                    slice_params: [1.0, 0.0, 1.0, 0.0],
+                                    slice_params: sea_slice_params,
                                 },
                             ));
                         }
@@ -2937,11 +3755,11 @@ pub(super) fn render_3d_tactical_pass(
                                 )
                         } else if is_fps_self_3p {
                             chassis_rock
-                                * compute_slope_rotation(slope_type)
+                                * compute_slope_rotation(vxl_slope)
                                 * Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
                         } else {
                             chassis_rock
-                                * compute_slope_rotation(slope_type)
+                                * compute_slope_rotation(vxl_slope)
                                 * voxel_body_facing(turret_step)
                         };
                         let disp_rot = if cat == EntityCategory::Structure {
@@ -3385,6 +4203,7 @@ pub(super) fn render_3d_tactical_pass(
                     MeshInstanceGpu {
                         model: para_model.to_cols_array_2d(),
                         tint_alpha,
+                        house_rgb: entity_house_remap,
                     },
                 ));
                 entity_max_y = entity_max_y.max(harness_attach_y + para_h * para_scale);
@@ -3439,14 +4258,6 @@ pub(super) fn render_3d_tactical_pass(
                 }
             }
 
-            let house_rgb = if hc == house_colors::NO_REMAP {
-                [0.72, 0.76, 0.80]
-            } else if let Some(rules_ref) = rules {
-                let [r, g, b] = house_colors::house_text_rgb(&rules_ref.color_schemes, hc);
-                [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0]
-            } else {
-                [0.72, 0.76, 0.80]
-            };
             if matches!(
                 cat,
                 EntityCategory::Structure
@@ -3641,13 +4452,113 @@ pub(super) fn render_3d_tactical_pass(
 
         world_3d.vfx.prune_enemy_hp(&cur_live_enemies);
 
-        // 3D trees: prefer updated VXL tree pack (assets_3d/TREE01..36.vxl) with optional GLB fallback
+        // Broadleaf replacements use separate 3D branches and foliage. Retain
+        // the authored winter and sparse tree models, and fall back if a pack
+        // doesn't have the new canopy assets.
+        let view_planes = [
+            view_proj.row(3) + view_proj.row(0),
+            view_proj.row(3) - view_proj.row(0),
+            view_proj.row(3) + view_proj.row(1),
+            view_proj.row(3) - view_proj.row(1),
+            view_proj.row(2),
+            view_proj.row(3) - view_proj.row(2),
+        ];
+        let tree_in_frustum = |rx: u16, ry: u16| -> bool {
+            let cx = f32::from(rx) + 0.5;
+            let cz = f32::from(ry) + 0.5;
+            let cy = live_terrain
+                .and_then(|t| t.cell(rx, ry))
+                .map_or(0.0, |c| f32::from(c.level as i8) * ELEVATION_TO_WORLD)
+                + 1.5;
+            let radius = 4.5_f32;
+            for p in &view_planes {
+                let n = p.truncate();
+                let dist = n.dot(Vec3::new(cx, cy, cz)) + p.w;
+                if dist < -radius * n.length() {
+                    return false;
+                }
+            }
+            true
+        };
         for obj in sim.terrain_objects().objects().values() {
             if !obj.is_live() {
                 continue;
             }
             let (rx, ry) = obj.cell();
+            if !tree_in_frustum(rx, ry) {
+                continue;
+            }
             let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
+            let tree_number = upper_id.strip_prefix("TREE").and_then(|id| id.parse::<u8>().ok());
+            let broadleaf = tree_number.is_some_and(|id| matches!(id, 2..=8 | 10..=19 | 33));
+            if broadleaf && !is_snow_theater {
+                let variation =
+                    u32::from(rx).wrapping_mul(73856093) ^ u32::from(ry).wrapping_mul(19349663);
+                let models = [
+                    "BROADLEAF_SPARSE_A",
+                    "BROADLEAF_SPARSE_B",
+                    "BROADLEAF_SPARSE_C",
+                    "BROADLEAF_SPARSE_D",
+                ];
+                let key = models[(variation & 3) as usize];
+                if let Some(height) = world_3d.custom_glb_max_y(device, queue, batch_renderer, key)
+                {
+                    let old_height = world_3d
+                        .custom_vxl_limbs_at_frame(device, &upper_id, 0)
+                        .map_or(1.5, |(_, height, _)| height);
+                    let yaw = ((variation >> 12) & 255) as f32 * std::f32::consts::TAU / 256.0;
+                    let scale = (old_height / height.max(0.1)).clamp(0.65, 3.0);
+                    let x = f32::from(rx) + 0.5;
+                    let z = f32::from(ry) + 0.5;
+                    let y = sample_terrain_world_y(live_terrain, x, z);
+                    let tint = lighting_grid.techno_tint_at((rx, ry));
+                    mesh_draws.push((
+                        key.to_owned(),
+                        MeshInstanceGpu {
+                            model: Mat4::from_scale_rotation_translation(
+                                Vec3::splat(scale),
+                                glam::Quat::from_rotation_y(yaw),
+                                Vec3::new(x, y, z),
+                            )
+                            .to_cols_array_2d(),
+                            tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                            house_rgb: [0.0; 4],
+                        },
+                    ));
+                    replaced_terrain_ids.insert(obj.stable_id());
+                    continue;
+                }
+                let canopy_id = format!("{upper_id}_CANOPY");
+                if world_3d
+                    .custom_glb_max_y(device, queue, batch_renderer, &canopy_id)
+                    .is_some()
+                {
+                    let tree_x = f32::from(rx) + 0.5;
+                    let tree_z = f32::from(ry) + 0.5;
+                    let tree_y = sample_terrain_world_y(live_terrain, tree_x, tree_z);
+                    let variation = u32::from(rx)
+                        .wrapping_mul(0x45d9_f3b)
+                        .wrapping_add(u32::from(ry).wrapping_mul(0x119d_e1f3));
+                    let turn = (variation >> 16) as f32 * (std::f32::consts::TAU / 65_536.0);
+                    let size = 0.91 + (variation & 0xff) as f32 * (0.18 / 255.0);
+                    let model = Mat4::from_scale_rotation_translation(
+                        Vec3::splat(size),
+                        glam::Quat::from_rotation_y(turn),
+                        Vec3::new(tree_x, tree_y, tree_z),
+                    );
+                    let tint = lighting_grid.techno_tint_at((rx, ry));
+                    mesh_draws.push((
+                        canopy_id,
+                        MeshInstanceGpu {
+                            model: model.to_cols_array_2d(),
+                            tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                            house_rgb: [0.0; 4],
+                        },
+                    ));
+                    replaced_terrain_ids.insert(obj.stable_id());
+                    continue;
+                }
+            }
             let frame_idx = (now_secs * 10.0) as u32;
             let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
             let resolved_vxl_id = [snow_upper.as_deref(), Some(upper_id.as_str())]
@@ -3695,6 +4606,7 @@ pub(super) fn render_3d_tactical_pass(
                         model: Mat4::from_translation(Vec3::new(tree_x, tree_y, tree_z))
                             .to_cols_array_2d(),
                         tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                        house_rgb: [0.0; 4],
                     },
                 ));
                 replaced_terrain_ids.insert(obj.stable_id());
@@ -4892,6 +5804,7 @@ pub(super) fn render_3d_tactical_pass(
                 MeshInstanceGpu {
                     model: model.to_cols_array_2d(),
                     tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                    house_rgb: [0.0; 4],
                 },
             ));
             modeled.extend(
@@ -4985,45 +5898,47 @@ pub(super) fn render_3d_tactical_pass(
         match draw.atlas {
             CellBodyAtlas::Bridge => {}
             CellBodyAtlas::Overlay => {
-                let overlay_id = live_overlay_grid.and_then(|g| g.cell(rx, ry).overlay_id);
+                let overlay = live_overlay_grid.map(|grid| grid.cell(rx, ry));
+                let overlay_id = overlay.and_then(|cell| cell.overlay_id);
                 let flags = overlay_id.and_then(|id| overlay_registry.and_then(|reg| reg.flags(id)));
                 let is_wall = flags.is_some_and(|f| f.wall);
                 let is_tiberium = flags.is_some_and(|f| f.tiberium);
                 let is_crate = flags.is_some_and(|f| f.crate_type);
-                let overlay_name = overlay_id.and_then(|id| presentation.overlay_names.get(&id));
-                if overlay_id.is_some_and(|id| is_bridge_overlay(id, overlay_name.map(String::as_str))) {
+                let overlay_name = overlay_id.and_then(|id| {
+                    overlay_registry
+                        .and_then(|registry| registry.name(id))
+                        .or_else(|| presentation.overlay_names.get(&id).map(String::as_str))
+                });
+                if overlay_id.is_some_and(|id| is_bridge_overlay(id, overlay_name)) {
                     continue;
                 }
                 let ground_y =
                     sample_terrain_world_y(live_terrain, rx as f32 + 0.5, ry as f32 + 0.5);
 
+                let wall_frame = overlay.map_or(0, |cell| cell.overlay_data);
+                let connections = wall_frame & 0x0f;
+                if let Some(style) = overlay_name.and_then(field_wall) {
+                    let center = Vec3::new(rx as f32 + 0.5, ground_y, ry as f32 + 0.5);
+                    let has_kremlin_post = style == FieldWall::Kremlin
+                        && push_kremlin_post_3d(world_3d, device, &mut voxel_draws, center, tint_alpha);
+                    push_field_wall_geometry(
+                        &mut fx_solid_verts,
+                        center,
+                        connections,
+                        wall_frame >> 4 != 0,
+                        style,
+                        tint_alpha,
+                        has_kremlin_post,
+                    );
+                    continue;
+                }
                 if is_wall {
-                    let prefix = overlay_name.map_or("WALL_GA", |name| {
-                        let upper = name.to_ascii_uppercase();
-                        if upper.contains("NAWALL") || upper.contains("NTWALL") {
-                            "WALL_NA"
-                        } else if upper.contains("YAWALL")
-                            || upper.contains("YGWALL")
-                            || upper.contains("GAFWLL")
-                        {
-                            "WALL_YA"
-                        } else {
-                            "WALL_GA"
-                        }
-                    });
-                    let is_wall_cell = |cx: u16, cy: u16| -> bool {
-                        let Some(oid) =
-                            live_overlay_grid.and_then(|g| g.cell(cx, cy).overlay_id)
-                        else {
-                            return false;
-                        };
-                        overlay_registry.is_some_and(|reg| reg.flags(oid).is_some_and(|f| f.wall))
-                    };
-                    let ep = is_wall_cell(rx.saturating_add(1), ry);
-                    let en = rx.checked_sub(1).is_some_and(|nx| is_wall_cell(nx, ry));
-                    let sp = is_wall_cell(rx, ry.saturating_add(1));
-                    let sn = ry.checked_sub(1).is_some_and(|ny| is_wall_cell(rx, ny));
-                    let gawall_vxl_drawn = if prefix == "WALL_GA"
+                    let prefix = overlay_name.and_then(wall_model_prefix);
+                    let sn = connections & 0x01 != 0;
+                    let ep = connections & 0x02 != 0;
+                    let sp = connections & 0x04 != 0;
+                    let en = connections & 0x08 != 0;
+                    let gawall_vxl_drawn = if prefix == Some("WALL_GA")
                         && let Some((limbs, _model_h, _)) =
                             world_3d.custom_vxl_limbs_at_frame(device, "GAWALL", 0)
                         && limbs.len() >= 3
@@ -5077,7 +5992,24 @@ pub(super) fn render_3d_tactical_pass(
                             ry as f32 + 0.5,
                         ));
                         let wall_tint = tint_alpha;
+                        if prefix.is_none()
+                            && let Some(name) = overlay_name
+                        {
+                            let key = name.to_ascii_uppercase();
+                            if world_3d.custom_glb_max_y(device, queue, batch_renderer, &key).is_some() {
+                                mesh_draws.push((
+                                    key,
+                                    MeshInstanceGpu {
+                                        model: wall_model.to_cols_array_2d(),
+                                        tint_alpha: wall_tint,
+                                        house_rgb: [0.0; 4],
+                                    },
+                                ));
+                                continue;
+                            }
+                        }
                         let mut try_wall_part = |part: &str| -> bool {
+                            let Some(prefix) = prefix else { return false };
                             let key = format!("{prefix}_{part}");
                             if world_3d
                                 .custom_glb_max_y(device, queue, batch_renderer, &key)
@@ -5088,6 +6020,7 @@ pub(super) fn render_3d_tactical_pass(
                                     MeshInstanceGpu {
                                         model: wall_model.to_cols_array_2d(),
                                         tint_alpha: wall_tint,
+                                        house_rgb: [0.0; 4],
                                     },
                                 ));
                                 true
@@ -5172,6 +6105,7 @@ pub(super) fn render_3d_tactical_pass(
                                 MeshInstanceGpu {
                                     model: model.to_cols_array_2d(),
                                     tint_alpha,
+                                    house_rgb: [0.0; 4],
                                 },
                             ));
                             rendered_3d_resource = true;
@@ -5206,6 +6140,7 @@ pub(super) fn render_3d_tactical_pass(
                                 MeshInstanceGpu {
                                     model: model.to_cols_array_2d(),
                                     tint_alpha,
+                                    house_rgb: [0.0; 4],
                                 },
                             ));
                             rendered_3d_resource = true;
@@ -5746,20 +6681,14 @@ pub(super) fn render_3d_tactical_pass(
             let ghost_y = sample_terrain_world_y(live_terrain, ghost_cx, ghost_cz);
             let ghost_anchor = Mat4::from_translation(Vec3::new(ghost_cx, ghost_y, ghost_cz))
                 * vxl_to_world_basis();
-            let ghost_wall_key = if upper_armed.contains("NAWALL") || upper_armed.contains("NTWALL")
-            {
-                Some("WALL_NA_POST")
-            } else if upper_armed.contains("YAWALL")
-                || upper_armed.contains("YGWALL")
-                || upper_armed.contains("GAFWLL")
-            {
-                Some("WALL_YA_POST")
-            } else if upper_armed.contains("GAWALL") {
-                Some("WALL_GA_POST")
-            } else {
-                None
-            };
-            if upper_armed.contains("GAWALL")
+            let wall_prefix = wall_model_prefix(&upper_armed);
+            let ghost_wall_key = wall_prefix.map(|prefix| format!("{prefix}_POST"));
+            if let Some(style) = field_wall(&upper_armed) {
+                let center = Vec3::new(ghost_cx, ghost_y, ghost_cz);
+                let has_kremlin_post = style == FieldWall::Kremlin
+                    && push_kremlin_post_3d(world_3d, device, &mut voxel_draws, center, ghost_tint);
+                push_field_wall_geometry(&mut fx_solid_verts, center, 0, false, style, ghost_tint, has_kremlin_post);
+            } else if wall_prefix == Some("WALL_GA")
                 && let Some((limbs, _model_h, _)) =
                     world_3d.custom_vxl_limbs_at_frame(device, "GAWALL", 0)
                 && !limbs.is_empty()
@@ -5775,15 +6704,16 @@ pub(super) fn render_3d_tactical_pass(
                 ));
             } else if let Some(wkey) = ghost_wall_key
                 && world_3d
-                    .custom_glb_max_y(device, queue, batch_renderer, wkey)
+                    .custom_glb_max_y(device, queue, batch_renderer, &wkey)
                     .is_some()
             {
                 mesh_draws.push((
-                    wkey.to_string(),
+                    wkey,
                     MeshInstanceGpu {
                         model: Mat4::from_translation(Vec3::new(ghost_cx, ghost_y, ghost_cz))
                             .to_cols_array_2d(),
                         tint_alpha: ghost_tint,
+                        house_rgb: [0.0; 4],
                     },
                 ));
             } else if world_3d
@@ -5796,6 +6726,7 @@ pub(super) fn render_3d_tactical_pass(
                         model: Mat4::from_translation(Vec3::new(ghost_cx, ghost_y, ghost_cz))
                             .to_cols_array_2d(),
                         tint_alpha: ghost_tint,
+                        house_rgb: [0.0; 4],
                     },
                 ));
             } else if let Some((limbs, _model_h, _)) =
@@ -6183,6 +7114,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn civilian_building_uses_the_garrison_color_until_the_last_occupant_leaves() {
+        let red = house_colors::HouseColorIndex(0);
+        let blue = house_colors::HouseColorIndex(5);
+        let neutral = house_colors::NO_REMAP;
+        assert_eq!(structure_3d_color(red, true, None), neutral);
+        assert_eq!(structure_3d_color(red, true, Some(blue)), blue);
+        assert_eq!(structure_3d_color(blue, true, None), neutral);
+        assert_eq!(structure_3d_color(red, false, None), red);
+    }
+
+    #[test]
+    fn wall_models_use_overlay_identity_without_an_allied_default() {
+        assert_eq!(wall_model_prefix("GAWALL"), Some("WALL_GA"));
+        assert_eq!(wall_model_prefix("nawall"), Some("WALL_NA"));
+        assert_eq!(wall_model_prefix("GAFWLL"), Some("WALL_YA"));
+        for (id, expected) in [
+            ("GASAND", FieldWall::Sandbags),
+            ("CAFNCB", FieldWall::BlackPickets),
+            ("CAFNCW", FieldWall::WhitePickets),
+            ("CYCL", FieldWall::Wire),
+            ("BARB", FieldWall::BarbedWire),
+            ("CAFNCP", FieldWall::PrisonWire),
+            ("CAKRMW", FieldWall::Kremlin),
+        ] {
+            assert_eq!(wall_model_prefix(id), None);
+            assert_eq!(field_wall(id), Some(expected));
+
+            let mut corner = Vec::new();
+            push_field_wall_geometry(&mut corner, Vec3::ZERO, 0b0011, false, expected, [1.0; 4], false);
+            assert!(corner.iter().any(|vertex| vertex.pos[0] > 0.45), "{id}: east arm");
+            assert!(corner.iter().any(|vertex| vertex.pos[2] < -0.45), "{id}: north arm");
+            assert!(corner.iter().all(|vertex| vertex.pos[0] > -0.16 && vertex.pos[2] < 0.16), "{id}: no south or west arm");
+        }
+        assert_eq!(field_wall("MYMODWALL"), None);
+    }
+
+    #[test]
+    fn sandbag_base_is_wider_than_its_rounded_crown() {
+        let mut mesh = Vec::new();
+        let dark_fabric = [0.31, 0.29, 0.23, 1.0];
+        push_sandbag_3d(&mut mesh, Vec3::ZERO, Vec3::X, 0.15, 0.11, 0.10, dark_fabric);
+        let radius = |height: f32, axis: usize| mesh.iter()
+            .filter(|v| (v.pos[1] - height).abs() < 0.0001)
+            .map(|v| v.pos[axis].abs()).fold(0.0_f32, f32::max);
+        assert!(radius(0.0, 0) > radius(0.10, 0));
+        assert!(radius(0.0, 2) > radius(0.10, 2));
+        assert!(mesh.iter().any(|v| v.normal[0].abs() > 0.1 && v.normal[2].abs() > 0.1));
+        assert!(mesh.iter().all(|v| v.color == dark_fabric));
+    }
+
+    #[test]
     fn siege_chopper_flight_parts_match_retail_rotor_axes_and_hubs() {
         let Some((_, assets)) = crate::rules::retail_ini_fixture::retail_assets() else {
             return;
@@ -6241,5 +7223,44 @@ mod tests {
         let at_piv = rotate_around_vxl_pivot(Vec3::new(3.15, 1.75, 0.0), 0.5)
             .transform_point3(Vec3::new(3.15, 1.75, 0.0));
         assert!((at_piv - Vec3::new(3.15, 1.75, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn garrison_boarded_planks_cover_multiple_bays_and_tiers() {
+        let mut solid = Vec::new();
+        let mut add = Vec::new();
+        push_garrison_model_visual_3d(
+            &mut solid,
+            &mut add,
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(12.0, 1.6, 12.0),
+            0.0,
+            [0.2, 0.5, 1.0],
+            4,
+            10,
+            true,
+            1.0,
+        );
+        // 4 faces * 2 bays * (4 planks + 8 nails + 2 cleats) = 112 boxes * 36 verts = 4032 plank verts alone
+        // plus sandbags, trim, shutters, and flagpole.
+        assert!(
+            solid.len() > 3600,
+            "dense multi-bay timber planks should emit rich garrison geometry, got {} verts",
+            solid.len()
+        );
+    }
+
+    #[test]
+    fn naval_stealth_submerge_frac_submerges_while_lurking_and_surfaces_when_detected() {
+        // Allied lurking sub stays half-submerged (0.48, clipped).
+        let (frac, clip) = naval_stealth_submerge_frac(2, 10, 10, true, false);
+        assert!((frac - 0.48).abs() < 1e-4 && clip);
+        // Uncloaked sub is fully surfaced.
+        assert_eq!(naval_stealth_submerge_frac(0, 0, 10, true, false), (0.0, false));
+        // Enemy sub detected by observer sensors emerges fully out of water.
+        assert_eq!(naval_stealth_submerge_frac(2, 10, 10, false, true), (0.0, false));
+        // Transitioning dive interpolates smoothly.
+        let (mid_frac, mid_clip) = naval_stealth_submerge_frac(1, 5, 10, true, false);
+        assert!((mid_frac - 0.24).abs() < 1e-4 && mid_clip);
     }
 }

@@ -338,10 +338,10 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_terrain, s_terrain, in.uv);
     let is_key_blue = tex.r < 0.14 && tex.g < 0.16 && tex.b > 0.25 && tex.b > (tex.g * 2.1 + 0.12);
     var rgb = tex.rgb;
-    if tex.a < 0.85 || is_key_blue {
+    if tex.a < 0.96 || is_key_blue {
         let fb = textureSample(t_terrain, s_terrain, in.fallback_uv);
         let fb_blue = fb.r < 0.14 && fb.g < 0.16 && fb.b > 0.25 && fb.b > (fb.g * 2.1 + 0.12);
-        if fb.a >= 0.85 && !fb_blue {
+        if fb.a >= 0.96 && !fb_blue {
             rgb = fb.rgb;
         } else {
             rgb = vec3<f32>(0.52, 0.56, 0.60);
@@ -405,12 +405,25 @@ fn vs_voxel(vert: VoxelVertexIn, inst: VoxelInstanceIn) -> VoxelVertexOut {
     return out;
 }
 
+// Imported buildings may have red or magenta remap paint baked into their
+// palette or texture. Select only that paint, preserving masonry and foliage.
+fn building_paint_mask(rgb: vec3<f32>) -> f32 {
+    let lesser = max(rgb.g, rgb.b);
+    let red = smoothstep(0.09, 0.24, rgb.r - lesser)
+        * (1.0 - smoothstep(0.46, 0.60, lesser / max(rgb.r, 0.001)));
+    let magenta = smoothstep(0.10, 0.24, min(rgb.r, rgb.b) - rgb.g);
+    return max(red, magenta);
+}
+
 @fragment
 fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
     let auto_paint = (in.source_palette & 0x100u) != 0u;
+    let neutral_building = (in.source_palette & 0x200u) != 0u;
+    let garrison_paint = (in.source_palette & 0x400u) != 0u;
     let pal_row = in.source_palette & 0xFFu;
+    let native_remap = pal_row == 0u && in.color_index >= 16u && in.color_index < 32u;
     var encoded: vec3<f32>;
-    if pal_row == 0u && in.color_index >= 16u && in.color_index < 32u {
+    if native_remap {
         encoded = textureLoad(
             t_vox_house_ramp,
             vec2<i32>(i32(in.color_index - 16u), i32(in.remap_row)),
@@ -422,7 +435,7 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             vec2<i32>(i32(in.color_index), i32(pal_row)),
             0,
         ).rgb;
-        if auto_paint && in.remap_row > 0u {
+        if (auto_paint || garrison_paint) && in.remap_row > 0u {
             let house_col = textureLoad(
                 t_vox_house_ramp,
                 vec2<i32>(3, i32(in.remap_row)),
@@ -433,8 +446,8 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             // Recolor ONLY explicit faction marker hues (magenta, pure red e.g. ATESLA, or vivid cobalt blue)
             // on models without native 16..31 remap indices, leaving neutral concrete/metal untouched.
             let mag_excess = min(encoded.r, encoded.b) - encoded.g;
-            let mag_mask = smoothstep(0.10, 0.24, mag_excess)
-                * smoothstep(0.22, 0.38, max(encoded.r, encoded.b));
+            let mag_mask = smoothstep(0.07, 0.18, mag_excess)
+                * smoothstep(0.18, 0.34, max(encoded.r, encoded.b));
             let red_excess = encoded.r - max(encoded.g, encoded.b);
             let red_pure = 1.0 - smoothstep(0.20, 0.34, max(encoded.g, encoded.b) / max(encoded.r, 0.001));
             let red_mask = smoothstep(0.24, 0.40, red_excess)
@@ -442,22 +455,42 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
                 * red_pure;
             let blue_excess = encoded.b - max(encoded.r, encoded.g);
             let blue_pure = 1.0 - smoothstep(0.54, 0.68, max(encoded.r, encoded.g) / max(encoded.b, 0.001));
-            let blue_mask = smoothstep(0.14, 0.24, blue_excess)
-                * smoothstep(0.26, 0.36, encoded.b)
+            let blue_mask = smoothstep(0.12, 0.22, blue_excess)
+                * smoothstep(0.18, 0.32, encoded.b)
                 * blue_pure;
-            let paint_mask = max(mag_mask, max(red_mask, blue_mask));
+            let original_mask = max(mag_mask, max(red_mask, blue_mask));
+            let paint_mask = select(original_mask, building_paint_mask(encoded), garrison_paint);
             let brightness = select(lum, max_c, red_mask > max(mag_mask, blue_mask));
             let painted = house_col * clamp(brightness * 1.32 + 0.16, 0.28, 1.16);
             encoded = mix(encoded, painted, paint_mask);
         }
+    }
+    if neutral_building {
+        let gray = dot(encoded, vec3<f32>(0.299, 0.587, 0.114));
+        encoded = mix(encoded, vec3<f32>(gray), select(building_paint_mask(encoded), 1.0, native_remap));
+    }
+    if (in.source_palette & 0x800u) != 0u {
+        let luma = dot(encoded, vec3<f32>(0.299, 0.587, 0.114));
+        encoded = mix(encoded, luma * vec3<f32>(1.0, 0.96, 0.91), 0.64) * 0.79;
     }
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     var lit = shade_surface_style(encoded * in.tint_alpha.rgb, n, cam.params.z, cam.params.w, false);
     var alpha = in.tint_alpha.a;
 
-    // Holographic / welding scanline construction & selling slice
-    if abs(in.slice_params.w) > 0.5 {
+    // Waterline clip for swimming / wading units (slice_params.w ~= 2.0) and
+    // holographic / welding scanline construction & selling slice (w ~= +/-1.0)
+    if abs(in.slice_params.w - 2.0) < 0.25 {
+        let water_y = in.slice_params.y;
+        let dy = in.world_pos.y - water_y;
+        if dy < 0.0 {
+            discard;
+        }
+        if dy < 0.05 {
+            let ripple = (1.0 - dy / 0.05) * 0.36;
+            lit = mix(lit, vec3<f32>(0.58, 0.84, 0.98), ripple);
+        }
+    } else if abs(in.slice_params.w) > 0.5 {
         let cut_y = mix(in.slice_params.y, in.slice_params.z, clamp(in.slice_params.x, 0.0, 1.0));
         let dy = in.world_pos.y - cut_y;
         let is_sell = in.slice_params.w < 0.0;
@@ -597,6 +630,7 @@ struct MeshInstanceIn {
     @location(5) model_2: vec4<f32>,
     @location(6) model_3: vec4<f32>,
     @location(7) tint_alpha: vec4<f32>,
+    @location(8) house_rgb: vec4<f32>,
 };
 
 struct MeshVertexOut {
@@ -605,19 +639,33 @@ struct MeshVertexOut {
     @location(1) uv: vec2<f32>,
     @location(2) tint_alpha: vec4<f32>,
     @location(3) world_xz: vec2<f32>,
+    @location(4) @interpolate(flat) house_rgb: vec4<f32>,
 };
 
 @vertex
 fn vs_mesh(vert: MeshVertexIn, inst: MeshInstanceIn) -> MeshVertexOut {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
-    let world_pos = model * vec4<f32>(vert.pos, 1.0);
-    let world_norm = (model * vec4<f32>(vert.normal, 0.0)).xyz;
+    var local_pos = vert.pos;
+    var local_normal = vert.normal;
+    if inst.house_rgb.w < -0.5 {
+        let u = vert.uv.x;
+        let radians = cam.sky_params.x * 5.0 - u * 7.5 + model[3].x * 0.38;
+        let swing = sin(radians);
+        local_pos.z += 0.17 * u * u * swing;
+        local_pos.y += u * u * (0.045 * sin(radians + vert.uv.y) - 0.11);
+        local_normal = normalize(vec3<f32>(
+            -0.17 * (2.0 * u * swing - 7.5 * u * u * cos(radians)), 0.0, 1.0,
+        ));
+    }
+    let world_pos = model * vec4<f32>(local_pos, 1.0);
+    let world_norm = (model * vec4<f32>(local_normal, 0.0)).xyz;
     var out: MeshVertexOut;
     out.clip_pos = cam.view_proj * world_pos;
     out.world_normal = world_norm;
     out.uv = vert.uv;
     out.tint_alpha = inst.tint_alpha;
     out.world_xz = world_pos.xz;
+    out.house_rgb = inst.house_rgb;
     return out;
 }
 
@@ -629,13 +677,39 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
     }
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
-    let styled = shade_surface_style(
-        tex.rgb * in.tint_alpha.rgb,
-        n,
-        mix(1.0, cam.params.z, 0.45),
-        cam.params.w * 0.45,
-        false,
-    );
+    var base_rgb = tex.rgb;
+    if in.house_rgb.w > 2.5 {
+        let lum = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let mag_excess = min(base_rgb.r, base_rgb.b) - base_rgb.g;
+        let mag_mask = smoothstep(0.10, 0.24, mag_excess)
+            * smoothstep(0.22, 0.38, max(base_rgb.r, base_rgb.b));
+        let blue_excess = base_rgb.b - max(base_rgb.r, base_rgb.g);
+        let blue_pure = 1.0 - smoothstep(0.66, 0.80, max(base_rgb.r, base_rgb.g) / max(base_rgb.b, 0.001));
+        let blue_mask = smoothstep(0.14, 0.24, blue_excess)
+            * smoothstep(0.26, 0.36, base_rgb.b)
+            * blue_pure;
+        let paint_mask = max(mag_mask, blue_mask);
+        let painted = in.house_rgb.rgb * clamp(lum * 1.45 + 0.22, 0.30, 1.15);
+        base_rgb = mix(base_rgb, painted, paint_mask);
+    } else if in.house_rgb.w > 0.5 {
+        let gray = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let peak = max(base_rgb.r, max(base_rgb.g, base_rgb.b));
+        let paint = select(vec3<f32>(gray), in.house_rgb.rgb * (0.32 + 0.68 * peak), in.house_rgb.w > 1.5);
+        base_rgb = mix(base_rgb, paint, building_paint_mask(base_rgb));
+    }
+    var styled: vec3<f32>;
+    if in.house_rgb.w < -0.5 {
+        let cloth_light = 0.81 + 0.19 * abs(dot(n, normalize(cam.sun_dir.xyz)));
+        styled = base_rgb * in.tint_alpha.rgb * cloth_light;
+    } else {
+        styled = shade_surface_style(
+            base_rgb * in.tint_alpha.rgb,
+            n,
+            mix(1.0, cam.params.z, 0.45),
+            cam.params.w * 0.45,
+            false,
+        );
+    }
     let fog = sample_fog_factor(in.world_xz);
     let lit = clamp(styled * fog, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(srgb_decode(lit), tex.a * in.tint_alpha.a);

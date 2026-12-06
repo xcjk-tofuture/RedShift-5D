@@ -1400,6 +1400,58 @@ fn upload_to_gpu(
                 0.55,
             );
         }
+        if let Some((aim_w, locked, in_range)) =
+            crate::app::input::camera_3d::fps_pip_aim_target(state)
+        {
+            let col = if locked {
+                if in_range {
+                    [1.0, 0.28, 0.16]
+                } else {
+                    [0.72, 0.42, 0.42]
+                }
+            } else if in_range {
+                [0.35, 1.0, 0.62]
+            } else {
+                [0.98, 0.72, 0.22]
+            };
+            let lx = (aim_w[0] * 256.0).round() as i32;
+            let ly = (aim_w[2] * 256.0).round() as i32;
+            let lz = ((aim_w[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                .round() as i32;
+            let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(lx, ly, lz);
+            let u = (sx - crop_ox) / sc_w.max(1) as f32;
+            let v = (sy - crop_oy) / sc_h.max(1) as f32;
+            let in_pip = (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+            let tp = if in_pip {
+                [pip_x + u * rad_w, pip_y + v * rad_h]
+            } else {
+                let du = u - 0.5;
+                let dv = v - 0.5;
+                let max_c = du.abs().max(dv.abs()).max(1e-4);
+                let s = 0.46 / max_c;
+                [pip_x + (0.5 + du * s) * rad_w, pip_y + (0.5 + dv * s) * rad_h]
+            };
+            // Subtle dotted sightline from the piloted center to the aimed point.
+            for step in 1..=5 {
+                let t = step as f32 / 6.0;
+                push_pip_dot(
+                    &mut fps_pip_overlay,
+                    [pcx + (tp[0] - pcx) * t, pcy + (tp[1] - pcy) * t],
+                    2.0,
+                    col,
+                    if in_range { 0.48 } else { 0.28 },
+                );
+            }
+            let dot_sz = if locked { 5.8 } else { 4.6 };
+            push_pip_dot(&mut fps_pip_overlay, tp, dot_sz, col, 0.96);
+            if locked || in_pip {
+                let arm = if locked { 5.0 } else { 3.5 };
+                for (ox, oy) in [(-arm, 0.0), (arm, 0.0), (0.0, -arm), (0.0, arm)] {
+                    push_pip_dot(&mut fps_pip_overlay, [tp[0] + ox, tp[1] + oy], 2.2, col, 0.88);
+                }
+            }
+        }
         // Linked live markers on the bottom-left minimap: airstrike laser targets,
         // live FPS missiles/tracers, active virus clouds, and autopilot waypoints.
         if let (Some(rt), Some(frame)) = (

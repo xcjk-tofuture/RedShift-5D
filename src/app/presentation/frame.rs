@@ -1154,6 +1154,7 @@ impl Tether {
 pub(crate) struct PassengerRole {
     inside_transport: bool,
     occupants_count: u16,
+    first_occupant: Option<u64>,
     cargo_count: u16,
     bunker_occupied: bool,
     #[cfg(feature = "phobos")]
@@ -1165,6 +1166,7 @@ impl PassengerRole {
         Self {
             inside_transport: role.is_inside_transport(),
             occupants_count: role.occupants().count().clamp(0, i32::from(u16::MAX)) as u16,
+            first_occupant: role.occupants().ids().first().copied(),
             cargo_count: role
                 .cargo()
                 .map_or(0, |c| c.count().min(u32::from(u16::MAX)) as u16),
@@ -1183,6 +1185,10 @@ impl PassengerRole {
 
     pub(crate) fn occupants_count(&self) -> u16 {
         self.occupants_count
+    }
+
+    pub(crate) fn first_occupant(&self) -> Option<u64> {
+        self.first_occupant
     }
 
     pub(crate) fn cargo_count(&self) -> u16 {

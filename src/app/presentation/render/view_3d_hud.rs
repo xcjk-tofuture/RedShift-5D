@@ -599,6 +599,7 @@ pub(super) fn append_3d_tactical_aids(
                 // Show own units' health bars (including full HP) and nearby visible entities in current view
                 let mut bar_right_opt = None;
                 let mut bar_left_top = None;
+                let mut garrison_row_y = stack_y;
                 if let Some((hp_ratio, hp_col)) = anchor.hp_bar {
                     let near_fov_r = if fps_active { 20.0 } else { 16.0 };
                     let has_occupied_garrison = anchor.garrison.is_some_and(|(cur, _)| cur > 0);
@@ -659,59 +660,7 @@ pub(super) fn append_3d_tactical_aids(
                             0.232,
                             [hp_col[0], hp_col[1], hp_col[2], alpha],
                         );
-                        if let Some((occ_cur, occ_max)) = anchor.garrison
-                            && occ_max > 0
-                            && (occ_cur > 0 || focused)
-                        {
-                            let slots = usize::from(occ_max.max(occ_cur).min(10)).max(1);
-                            let filled = ((usize::from(occ_cur) * slots + usize::from(occ_max).saturating_sub(1))
-                                / usize::from(occ_max.max(1)))
-                            .clamp(usize::from(occ_cur > 0), slots);
-                            let slot_y0 = y1 + 2.0;
-                            let slot_y1 = slot_y0 + 3.5;
-                            screen_hud.rect(
-                                hud_solid_verts,
-                                x0 - 1.0,
-                                slot_y0 - 1.0,
-                                x1 + 1.0,
-                                slot_y1 + 1.0,
-                                0.245,
-                                [0.03, 0.04, 0.06, bg_alpha],
-                            );
-                            let gap = if slots >= 8 { 1.0 } else { 1.5 };
-                            let inner_w = (x1 - x0 - gap * (slots.saturating_sub(1) as f32)).max(slots as f32);
-                            let sw = inner_w / slots as f32;
-                            let occ_fill = [
-                                anchor.house_rgb[0].max(0.28),
-                                anchor.house_rgb[1].max(0.88),
-                                anchor.house_rgb[2].max(0.55),
-                                alpha.max(0.88),
-                            ];
-                            for i in 0..slots {
-                                let sx0 = x0 + (i as f32) * (sw + gap);
-                                let sx1 = (sx0 + sw).min(x1);
-                                let scol = if i < filled {
-                                    occ_fill
-                                } else {
-                                    [0.14, 0.17, 0.22, bg_alpha]
-                                };
-                                screen_hud.rect(hud_solid_verts, sx0, slot_y0, sx1, slot_y1, 0.230, scol);
-                            }
-                            if occ_cur > 0 {
-                                let cnt_txt = format!("{occ_cur}/{occ_max}");
-                                screen_hud.text(
-                                    hud_solid_verts,
-                                    hud_add_verts,
-                                    &cnt_txt,
-                                    sx,
-                                    slot_y1 + 5.5,
-                                    1.2,
-                                    0.226,
-                                    0.220,
-                                    [0.92, 0.98, 1.0, 0.96],
-                                );
-                            }
-                        }
+                        garrison_row_y = y1 + 2.0;
                         bar_right_opt = Some((x1 + 9.0, (y0 + y1) * 0.5));
                         bar_left_top = Some((x0, y0));
                         stack_y -= 12.0;
@@ -719,6 +668,50 @@ pub(super) fn append_3d_tactical_aids(
                 }
                 // Authentic 2D Veterancy Insignia (`PIPS.SHP` 14/15/19 or custom mod SHP)
                 let focused = anchor.selected || anchor.attacked_recently || is_aimed;
+                if !is_fps_1p_self && in_screen
+                    && let Some((occ_cur, occ_max)) = anchor.garrison
+                    && occ_max > 0
+                    && (occ_cur > 0 || focused)
+                {
+                    let slots = usize::from(occ_max.max(occ_cur).min(10)).max(1);
+                    let filled = (usize::from(occ_cur) * slots)
+                        .div_ceil(usize::from(occ_max))
+                        .min(slots);
+                    let width = (f32::from(anchor.fw.max(anchor.fh)) * 11.0).clamp(32.0, 56.0);
+                    let x0 = (sx - width * 0.5).round();
+                    let x1 = x0 + width;
+                    let y0 = garrison_row_y;
+                    let y1 = y0 + 4.0;
+                    screen_hud.rect(
+                        hud_solid_verts,
+                        x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, 0.245,
+                        [0.03, 0.04, 0.06, 0.94],
+                    );
+                    let gap = if slots >= 8 { 1.0 } else { 1.5 };
+                    let sw = (width - gap * slots.saturating_sub(1) as f32) / slots as f32;
+                    let [r, g, b] = anchor.house_rgb;
+                    for i in 0..slots {
+                        let left = x0 + i as f32 * (sw + gap);
+                        let color = if i < filled { [r, g, b, 0.96] } else { [0.14, 0.17, 0.22, 0.9] };
+                        screen_hud.rect(hud_solid_verts, left, y0, left + sw, y1, 0.230, color);
+                    }
+                    if occ_cur > 0 {
+                        screen_hud.text(
+                            hud_solid_verts,
+                            hud_add_verts,
+                            &format!("{occ_cur}/{occ_max}"),
+                            sx,
+                            y1 + 5.5,
+                            1.2,
+                            0.226,
+                            0.220,
+                            [r, g, b, 0.96],
+                        );
+                    }
+                    if bar_left_top.is_none() {
+                        stack_y -= 12.0;
+                    }
+                }
                 if anchor.is_friendly || focused {
                     if let Some((vx, vy)) = bar_right_opt {
                         push_2d_rank(badges, entity, focused, vx, vy);

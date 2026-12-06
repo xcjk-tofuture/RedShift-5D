@@ -442,7 +442,12 @@ impl Camera3DState {
                     );
                     let dist = if self.fps_ads_held { 1.45 } else { 2.75 };
                     let mut p = shoulder_anchor + right * 0.32 - look_dir * dist;
-                    p.y = p.y.max(base_y + 0.35);
+                    let min_y = if look_dir.y > 0.0 {
+                        base_y + self.fps_eye_offset_y + 0.25
+                    } else {
+                        base_y + 0.55
+                    };
+                    p.y = p.y.max(min_y);
                     p
                 } else {
                     let fwd_xz =
@@ -1370,6 +1375,7 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         } else if let Some((host_id, kind)) = frame
             .fps_embarked_host(unit_id)
             .or_else(|| sim.fps_embarked_host(unit_id))
+            && kind != crate::sim::world::FpsEmbarkedKind::Garrison
             && let Some(h) = frame
                 .object(host_id)
                 .filter(|h| h.is_object_alive() && !h.in_limbo() && h.health.current() > 0)
@@ -1377,6 +1383,12 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
             embarked_info = Some((host_id, kind, h));
         }
     }
+    let garrisoned_in_building = alive_ent.is_none()
+        && raw_ent.is_some_and(|e| e.is_object_alive() && e.in_limbo())
+        && frame
+            .fps_embarked_host(unit_id)
+            .or_else(|| sim.fps_embarked_host(unit_id))
+            .is_some_and(|(_, kind)| kind == crate::sim::world::FpsEmbarkedKind::Garrison);
     let Some(ent) = alive_ent.or(parasite_host).or(embarked_info.map(|(_, _, h)| h)) else {
         let (exists, alive, in_limbo, hp, mission) = raw_ent.map_or(
             (false, false, false, 0, None),
@@ -1407,9 +1419,11 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         cam.fps_embarked_kind = None;
         cam.fps_base_world_y = None;
         cam.fps_was_moving_keys = false;
-        cam.fps_ghost_y_offset = 1.0;
+        cam.fps_ghost_y_offset = if garrisoned_in_building { 1.35 } else { 1.0 };
         sync_sim_fps_control(state, None);
-        let msg = if exists && alive && in_limbo {
+        let msg = if garrisoned_in_building {
+            "已驻扎建筑"
+        } else if exists && alive && in_limbo {
             "座驾载入"
         } else {
             "座驾损失"
@@ -1843,21 +1857,25 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         return true;
     }
 
-    // Stream B left-click dispatch: a C4 infantryman aiming at an admissible
-    // `CanC4=` building plants the charge instead of firing. Standing off the
-    // foundation falls back to the ordinary `Command::PlantC4` walk-in.
-    let click_action = state
-        .match_state
-        .sim_runtime
-        .presentation()
-        .map(|rt| {
-            crate::sim::world::fps_specials_b::fps_click_action(
-                &rt.simulation,
-                unit_id,
-                aim_target_id,
-                &rt.resources.rules,
-            )
-        });
+    // Stream B left-click dispatch: C4 units (other than Tanya / E7, who plant
+    // C4 strictly via `F`) aiming at an admissible `CanC4=` building plant
+    // the charge instead of firing. Tanya's left-click always fires her guns.
+    let click_action = if matches!(unit_type_upper.as_str(), "TANY" | "E7") {
+        None
+    } else {
+        state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .map(|rt| {
+                crate::sim::world::fps_specials_b::fps_click_action(
+                    &rt.simulation,
+                    unit_id,
+                    aim_target_id,
+                    &rt.resources.rules,
+                )
+            })
+    };
     if click_action == Some(crate::sim::world::fps_specials_b::FpsClickAction::PlantC4) {
         let Some(target_id) = aim_target_id else {
             return false;
@@ -1938,15 +1956,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
     // Find true forward convergence along the crosshair ray.
     // In 3rd-person, advance the terrain ray origin past the player's own unit so foreground/rear
     // hills behind or under the unit never cause projectiles to fire back into yourself.
-    let third_person_flag = state.match_state.input.camera_3d.fps_third_person;
-    let forward_clearance_t = if third_person_flag {
-        let cam_ref = &state.match_state.input.camera_3d;
-        let base_y = cam_ref.fps_base_world_y.unwrap_or(0.0);
-        let unit_p = Vec3::new(cam_ref.target_cell[0], base_y + 0.55, cam_ref.target_cell[1]);
-        (unit_p - ray_orig).dot(ray_dir).max(2.75) + 1.35
-    } else {
-        0.0
-    };
+    let forward_clearance_t = fps_forward_clearance_t(&state.match_state.input.camera_3d, ray_orig, ray_dir);
     let fwd_ray_orig = ray_orig + ray_dir * forward_clearance_t;
     let aim_world_pt = if let Some(target_id) = aim_target_id
         && let Some(pt) = state
@@ -1962,7 +1972,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
     {
         let dist = (pt - ray_orig).length().max(forward_clearance_t + 1.5);
         ray_orig + ray_dir * dist
-    } else if let Some((_wx, _wz, _gy, hit_t)) = ray_intersect_terrain_forward(
+    } else if let Some((wx, wz, gy, hit_t)) = ray_intersect_terrain_or_cliff_plateau(
         state
             .match_state
             .sim_runtime
@@ -1971,9 +1981,22 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         fwd_ray_orig,
         ray_dir,
     ) {
-        fwd_ray_orig + ray_dir * hit_t.max(1.5)
+        if hit_t < 1.5 {
+            fwd_ray_orig + ray_dir * 1.5
+        } else {
+            Vec3::new(wx, gy, wz)
+        }
+    } else if matches!(unit_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
+        let terrain = state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .and_then(|v| v.simulation.resolved_terrain());
+        let p = fwd_ray_orig + ray_dir * 20.0;
+        let gy = sample_terrain_world_y(terrain, p.x, p.z);
+        Vec3::new(p.x, gy, p.z)
     } else {
-        ray_orig + ray_dir * 45.0
+        fwd_ray_orig + ray_dir * 45.0
     };
 
     let (muzzle_world, turret_dir_opt, snap_turret_yaw) = {
@@ -1995,7 +2018,6 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                 cam.fps_yaw
             };
             let to_aim_horiz = Vec3::new(aim_yaw_shot.cos(), 0.0, aim_yaw_shot.sin());
-            let mut snap_yaw: Option<f32> = None;
             let mut p = if cam.fps_garrison_host_id.is_some() {
                 Vec3::new(
                     cam.target_cell[0],
@@ -2049,8 +2071,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                         )) * basis;
                         let body_rot = Mat4::from_rotation_z(-cam.fps_smooth_body_yaw);
                         let (aim_rot, fwd_for_proj) = if has_turret && unit_cat != EntityCategory::Aircraft {
-                            snap_yaw = Some(aim_yaw_shot);
-                            (Mat4::from_rotation_z(-aim_yaw_shot), to_aim_horiz)
+                            (Mat4::from_rotation_z(-cam.fps_smooth_aim_yaw), to_aim_horiz)
                         } else {
                             let body_fwd = Vec3::new(
                                 cam.fps_smooth_body_yaw.cos(),
@@ -2111,7 +2132,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
             };
             let gy = sample_terrain_world_y(terrain, p.x, p.z);
             p.y = p.y.max(gy + 0.22);
-            (p, Some(to_aim_horiz), snap_yaw)
+            (p, Some(to_aim_horiz), None)
         } else {
             let _ = unit_turret_facing;
             let mut p = cam
@@ -2993,26 +3014,29 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                             .sim_runtime
                             .presentation()
                             .and_then(|v| v.simulation.resolved_terrain());
-                        let aim_exclude = state
-                            .match_state
-                            .input
-                            .camera_3d
-                            .fps_garrison_host_id
-                            .or(Some(fps_id));
+                        let cam_ref = &state.match_state.input.camera_3d;
+                        let fwd_clearance = fps_forward_clearance_t(cam_ref, ray_orig, ray_dir);
+                        let fwd_orig = ray_orig + ray_dir * fwd_clearance;
+                        let aim_exclude = cam_ref.fps_garrison_host_id.or(Some(fps_id));
                         let aim_pt = if let Some(tid) = pick_entity_id_under_ray(state, ax, ay, aim_exclude)
                             && let Some(ent) = state.match_state.sim_runtime.frame().and_then(|f| f.object(tid))
                         {
                             let (b, e) = entity_3d_bounds_for_pos(state, ent.category(), &ent.position, ent.type_ref());
                             Vec3::new(b.x, b.y + e.y * 0.55, b.z)
-                        } else if let Some((_, _, _, hit_t)) = ray_intersect_terrain_forward(terrain, ray_orig, ray_dir) {
-                            ray_orig + ray_dir * hit_t.max(3.0)
+                        } else if let Some((wx, wz, gy, hit_t)) = ray_intersect_terrain_or_cliff_plateau(terrain, fwd_orig, ray_dir) {
+                            if hit_t < 1.5 {
+                                fwd_orig + ray_dir * 1.5
+                            } else {
+                                Vec3::new(wx, gy, wz)
+                            }
                         } else {
-                            ray_orig + ray_dir * 45.0
+                            fwd_orig + ray_dir * 45.0
                         };
                         let cam = &state.match_state.input.camera_3d;
                         let dx = aim_pt.x - cam.target_cell[0];
                         let dz = aim_pt.z - cam.target_cell[1];
-                        if dx * dx + dz * dz > 0.04 {
+                        let fwd = cam.flat_forward();
+                        if dx * dx + dz * dz > 0.04 && (dx * fwd.x + dz * fwd.z) > 0.1 {
                             dz.atan2(dx).rem_euclid(TAU)
                         } else {
                             cam.fps_yaw
@@ -3099,7 +3123,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             // Ground hulls follow the sim's real body heading (its own `ROT`
             // turn limits), never the crosshair. Ballistic ships especially
             // keep the hull locked to the actual ship facing.
-            let (sim_body_yaw, sim_body_rot) = state
+            let (sim_body_yaw, sim_turret_yaw, sim_body_rot, sim_has_turret) = state
                 .match_state
                 .sim_runtime
                 .presentation()
@@ -3107,23 +3131,34 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                     let frame = state.match_state.sim_runtime.frame()?;
                     let ent = frame.object(fps_id)?;
                     let raw = rt.simulation.interner().resolve(ent.type_ref());
-                    let rot = rt.resources.rules.object(raw).map_or(0, |o| o.turret_rot);
+                    let obj = rt.resources.rules.object(raw);
+                    let rot = obj.map_or(0, |o| o.turret_rot);
+                    let has_turret = ent.category() == EntityCategory::Unit
+                        && obj.is_some_and(|o| o.has_turret);
                     let yaw = unit_facing_to_world_yaw(
                         ent.body_facing_current(rt.simulation.session().binary_frame()),
                     );
-                    Some((yaw, rot))
+                    let tyaw = unit_facing_to_world_yaw(ent.pose.turret);
+                    Some((yaw, tyaw, rot, has_turret))
                 })
-                .unwrap_or((aim_yaw_rad, 0));
+                .unwrap_or((aim_yaw_rad, aim_yaw_rad, 0, false));
             let target_body_yaw = if is_aircraft || chrono_jump {
                 // Aircraft / chrono infantry have no independent hull turn.
                 aim_yaw_rad
             } else {
                 sim_body_yaw
             };
+            let target_aim_yaw = if sim_has_turret && !is_aircraft && !chrono_jump {
+                // Track the sim's ROT-limited `barrel_facing` so the 3P turret
+                // matches the 2D minimap sprite instead of spinning ahead or flipping.
+                sim_turret_yaw
+            } else {
+                aim_yaw_rad
+            };
             let cam = &mut state.match_state.input.camera_3d;
             cam.fps_was_moving_keys = moving && !chrono_jump;
             let turn_err = shortest_angle_diff(cam.fps_smooth_body_yaw, target_body_yaw);
-            let aim_err = shortest_angle_diff(cam.fps_smooth_aim_yaw, aim_yaw_rad);
+            let aim_err = shortest_angle_diff(cam.fps_smooth_aim_yaw, target_aim_yaw);
             // The sim already turns the hull at `ROT` deg/15-fps tick, so track
             // that heading quickly (only smoothing inter-tick steps) rather than
             // integrating a second, slower turn on top of it.
@@ -3132,10 +3167,15 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             } else {
                 20.0 + sim_body_rot.max(0) as f32
             };
+            let aim_rate = if sim_has_turret && !is_aircraft {
+                20.0 + (sim_body_rot.max(0) as f32) * 2.0
+            } else {
+                22.0
+            };
             cam.fps_smooth_body_yaw =
                 lerp_angle_rad(cam.fps_smooth_body_yaw, target_body_yaw, (dt * body_rate).min(1.0));
             cam.fps_smooth_aim_yaw =
-                lerp_angle_rad(cam.fps_smooth_aim_yaw, aim_yaw_rad, (dt * 22.0).min(1.0));
+                lerp_angle_rad(cam.fps_smooth_aim_yaw, target_aim_yaw, (dt * aim_rate).min(1.0));
             let target_bank = if is_aircraft {
                 (turn_err * 0.35 + move_right * 0.20).clamp(-0.26, 0.26)
             } else {
@@ -3589,38 +3629,104 @@ fn screen_ray_from_vp(
     }
 }
 
+fn bisect_terrain_hit(
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    ray_orig: Vec3,
+    ray_dir: Vec3,
+    mut lo: f32,
+    mut hi: f32,
+) -> (f32, f32, f32, f32) {
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let mp = ray_orig + ray_dir * mid;
+        let mgy = sample_terrain_world_y(terrain, mp.x, mp.z);
+        if mp.y <= mgy {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let hit = ray_orig + ray_dir * hi;
+    let gy_final = sample_terrain_world_y(terrain, hit.x, hit.z);
+    (hit.x, hit.z, gy_final, hi)
+}
+
 fn ray_intersect_terrain_forward(
     terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     ray_orig: Vec3,
     ray_dir: Vec3,
 ) -> Option<(f32, f32, f32, f32)> {
-    let mut prev_t = 0.5_f32;
-    let mut t = 0.5_f32;
-    let step = 0.75_f32;
+    let mut prev_t = 0.1_f32;
+    let mut t = 0.1_f32;
+    let step = 0.20_f32;
     while t <= 260.0 {
         let p = ray_orig + ray_dir * t;
         let gy = sample_terrain_world_y(terrain, p.x, p.z);
         if p.y <= gy {
-            let mut lo = prev_t;
-            let mut hi = t;
-            for _ in 0..12 {
-                let mid = 0.5 * (lo + hi);
-                let mp = ray_orig + ray_dir * mid;
-                let mgy = sample_terrain_world_y(terrain, mp.x, mp.z);
-                if mp.y <= mgy {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let hit = ray_orig + ray_dir * hi;
-            let gy_final = sample_terrain_world_y(terrain, hit.x, hit.z);
-            return Some((hit.x, hit.z, gy_final, hi));
+            return Some(bisect_terrain_hit(terrain, ray_orig, ray_dir, prev_t, t));
         }
         prev_t = t;
         t += step;
     }
     None
+}
+
+/// Intersect `ray_dir` from `ray_orig` with terrain, continuing smoothly onto a
+/// near plateau behind a raised cliff rim when aiming slightly above the cliff
+/// horizon so low-to-high aiming glides across the plateau instead of jumping.
+pub(crate) fn ray_intersect_terrain_or_cliff_plateau(
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    ray_orig: Vec3,
+    ray_dir: Vec3,
+) -> Option<(f32, f32, f32, f32)> {
+    let geom_hit = ray_intersect_terrain_forward(terrain, ray_orig, ray_dir);
+    let dir_xz_len = ray_dir.x.hypot(ray_dir.z);
+    if dir_xz_len < 1e-4 {
+        return geom_hit;
+    }
+    let ray_pitch = ray_dir.y.atan2(dir_xz_len);
+    if ray_pitch <= 0.0 {
+        return geom_hit;
+    }
+    let dir_xz = Vec3::new(ray_dir.x / dir_xz_len, 0.0, ray_dir.z / dir_xz_len);
+    let geom_d = geom_hit.map(|(gx, gz, _, _)| (gx - ray_orig.x).hypot(gz - ray_orig.z));
+    let max_scan = geom_d.map_or(52.0, |d| d.min(52.0));
+    let mut best: Option<(f32, f32, f32)> = None;
+    let mut d = 0.5_f32;
+    while d <= max_scan {
+        let px = ray_orig.x + dir_xz.x * d;
+        let pz = ray_orig.z + dir_xz.z * d;
+        let gy = sample_terrain_world_y(terrain, px, pz);
+        if gy > ray_orig.y + 0.12 {
+            let pitch = (gy - ray_orig.y).atan2(d);
+            if pitch <= ray_pitch && best.is_none_or(|(_, _, bp)| pitch > bp) {
+                best = Some((d, gy, pitch));
+            }
+        }
+        d += 0.25;
+    }
+    if let Some((rim_d, rim_y, rim_pitch)) = best {
+        let over = ray_pitch - rim_pitch;
+        if over > 0.0 && over <= 0.26 {
+            let extra_d = (over / 0.24).clamp(0.0, 1.35).powf(1.25) * 28.0;
+            let target_d = rim_d + extra_d;
+            if geom_d.is_none_or(|gd| target_d < gd) {
+                let rx = ray_orig.x + dir_xz.x * target_d;
+                let rz = ray_orig.z + dir_xz.z * target_d;
+                let in_bounds = rx >= 0.0
+                    && rz >= 0.0
+                    && terrain.is_none_or(|t| t.cell(rx.floor() as u16, rz.floor() as u16).is_some());
+                if in_bounds {
+                    let gy = sample_terrain_world_y(terrain, rx, rz);
+                    if gy >= rim_y - 0.35 {
+                        let t_out = (Vec3::new(rx, gy, rz) - ray_orig).length();
+                        return Some((rx, rz, gy, t_out));
+                    }
+                }
+            }
+        }
+    }
+    geom_hit
 }
 
 pub(super) fn pick_ground_cell(state: &AppState, x: f32, y: f32) -> Option<(u16, u16)> {
@@ -3634,6 +3740,16 @@ pub(super) fn pick_ground_cell(state: &AppState, x: f32, y: f32) -> Option<(u16,
     }
     let cell = (rx.floor() as u16, ry.floor() as u16);
     terrain.cell(cell.0, cell.1).map(|_| cell)
+}
+
+fn fps_forward_clearance_t(cam: &Camera3DState, origin: Vec3, direction: Vec3) -> f32 {
+    if cam.fps_active && cam.fps_third_person {
+        let base_y = cam.fps_base_world_y.unwrap_or(0.0);
+        let unit_p = Vec3::new(cam.target_cell[0], base_y + 0.55, cam.target_cell[1]);
+        (unit_p - origin).dot(direction).max(0.0) + 0.85
+    } else {
+        0.0
+    }
 }
 
 /// Raycasts from the FPS crosshair center (screen viewport center), advancing
@@ -3651,16 +3767,10 @@ pub(super) fn pick_fps_crosshair_target(state: &AppState) -> (Option<u64>, Optio
         let (origin, direction) = screen_ray_from_vp(eye, view_proj, viewport, cx, cy)?;
         let runtime = state.match_state.sim_runtime.presentation()?;
         let terrain = runtime.simulation.resolved_terrain()?;
-        let forward_clearance_t = if cam.fps_third_person {
-            let base_y = cam.fps_base_world_y.unwrap_or(0.0);
-            let unit_p = Vec3::new(cam.target_cell[0], base_y + 0.55, cam.target_cell[1]);
-            (unit_p - origin).dot(direction).max(2.75) + 1.35
-        } else {
-            0.0
-        };
+        let forward_clearance_t = fps_forward_clearance_t(cam, origin, direction);
         let fwd_orig = origin + direction * forward_clearance_t;
         let (rx, ry) = if let Some((rx, ry, _, _)) =
-            ray_intersect_terrain_forward(Some(terrain), fwd_orig, direction)
+            ray_intersect_terrain_or_cliff_plateau(Some(terrain), fwd_orig, direction)
         {
             (rx, ry)
         } else if direction.y <= 0.04 {
@@ -3684,28 +3794,14 @@ fn ray_intersect_terrain(
     ray_dir: Vec3,
     fallback_y: f32,
 ) -> (f32, f32, f32, f32) {
-    let mut prev_t = 0.5_f32;
-    let mut t = 0.5_f32;
-    let step = 0.75_f32;
+    let mut prev_t = 0.1_f32;
+    let mut t = 0.1_f32;
+    let step = 0.20_f32;
     while t <= 260.0 {
         let p = ray_orig + ray_dir * t;
         let gy = sample_terrain_world_y(terrain, p.x, p.z);
         if p.y <= gy {
-            let mut lo = prev_t;
-            let mut hi = t;
-            for _ in 0..12 {
-                let mid = 0.5 * (lo + hi);
-                let mp = ray_orig + ray_dir * mid;
-                let mgy = sample_terrain_world_y(terrain, mp.x, mp.z);
-                if mp.y <= mgy {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let hit = ray_orig + ray_dir * hi;
-            let gy_final = sample_terrain_world_y(terrain, hit.x, hit.z);
-            return (hit.x, hit.z, gy_final, hi);
+            return bisect_terrain_hit(terrain, ray_orig, ray_dir, prev_t, t);
         }
         prev_t = t;
         t += step;
@@ -3715,7 +3811,12 @@ fn ray_intersect_terrain(
     } else {
         -1.0
     };
-    let plane_t = ((fallback_y - ray_orig.y) / denom).clamp(1.0, 220.0);
+    let raw_t = (fallback_y - ray_orig.y) / denom;
+    let plane_t = if raw_t <= 0.0 {
+        220.0
+    } else {
+        raw_t.clamp(1.0, 220.0)
+    };
     let hit = ray_orig + ray_dir * plane_t;
     let gy_final = sample_terrain_world_y(terrain, hit.x, hit.z);
     (hit.x, hit.z, gy_final, plane_t)
@@ -3734,8 +3835,13 @@ pub(crate) fn screen_to_ray_world_cell(
         .sim_runtime
         .presentation()
         .and_then(|v| v.simulation.resolved_terrain());
-    let cam_target = state.match_state.input.camera_3d.target_cell;
-    let fallback_y = sample_terrain_world_y(terrain, cam_target[0], cam_target[1]);
+    let cam = &state.match_state.input.camera_3d;
+    if cam.fps_active {
+        let fwd_orig = orig + dir * fps_forward_clearance_t(cam, orig, dir);
+        let (rx, ry, gy, _) = ray_intersect_terrain_or_cliff_plateau(terrain, fwd_orig, dir)?;
+        return Some((rx, ry, gy / ELEVATION_TO_WORLD));
+    }
+    let fallback_y = sample_terrain_world_y(terrain, cam.target_cell[0], cam.target_cell[1]);
     let (rx, ry, gy, _t) = ray_intersect_terrain(terrain, orig, dir, fallback_y);
     Some((rx, ry, gy / ELEVATION_TO_WORLD))
 }
@@ -3913,9 +4019,11 @@ fn pick_entity_ray_hit(
     let frame = state.match_state.sim_runtime.frame()?;
     let sim = &rt.simulation;
     let terrain = sim.resolved_terrain();
-    let cam_target = state.match_state.input.camera_3d.target_cell;
-    let fallback_y = sample_terrain_world_y(terrain, cam_target[0], cam_target[1]);
-    let (_, _, _, terrain_t) = ray_intersect_terrain(terrain, orig, dir, fallback_y);
+    let cam = &state.match_state.input.camera_3d;
+    let fwd_clearance = fps_forward_clearance_t(cam, orig, dir);
+    let terrain_t = ray_intersect_terrain_forward(terrain, orig + dir * fwd_clearance, dir)
+        .map_or(f32::INFINITY, |(_, _, _, ht)| fwd_clearance + ht);
+    let min_pick_t = fwd_clearance * 0.85;
 
     let viewer = crate::app::input::commands::preferred_local_owner_name(state)
         .and_then(|name| sim.interner().get(&name))
@@ -3925,8 +4033,12 @@ fn pick_entity_ray_hit(
         || !state.match_state.input.camera_3d.fog_enabled
         || viewer.is_none();
 
-    let mut best_t = terrain_t + 0.45;
+    let mut best_t = f32::INFINITY;
     let mut best_hit: Option<(u64, f32, f32)> = None;
+    let mut best_soft: Option<(bool, f32, f32, u64, f32, f32)> = None;
+    let shooter_owner = cam
+        .fps_unit_id
+        .and_then(|uid| frame.object(uid).map(|e| e.owner()));
     for entity in frame.objects() {
         if !entity.is_object_alive() || entity.in_limbo() {
             continue;
@@ -3954,17 +4066,136 @@ fn pick_entity_ray_hit(
             &entity.position,
             entity.type_ref(),
         );
+        let terrain_margin = if entity.category() == EntityCategory::Structure {
+            1.35
+        } else {
+            0.65
+        };
+        let max_t = best_t.min(terrain_t + terrain_margin);
         if let Some(t) = ray_aabb_t(orig, dir, bmin, bmax)
-            && t <= best_t
+            && t >= min_pick_t
+            && t <= max_t
         {
             best_t = t;
             let [cx, cy] = entity.place.center_xy;
             let (wx, wy) =
                 crate::util::lepton::absolute_leptons_to_screen(cx, cy, entity.place.world_z_leptons);
             best_hit = Some((entity.stable_id(), wx, wy));
+        } else if best_hit.is_none() && cam.fps_active {
+            // Soft-lock fallback for elevated cliff / ridge targets: if the
+            // center ray skims just over a cliff rim or grazes slightly above
+            // a partially occluded unit/building, lock onto the nearest target
+            // within a narrow crosshair cone.
+            let center = (bmin + bmax) * 0.5;
+            let proj = (center - orig).dot(dir);
+            let soft_terrain_margin = if center.y > orig.y + 0.18 {
+                3.0
+            } else {
+                1.35
+            };
+            if proj >= min_pick_t.max(1.2) && proj <= terrain_t + soft_terrain_margin {
+                let ray_pt = orig + dir * proj;
+                let closest = ray_pt.clamp(bmin, bmax);
+                let miss = (closest - ray_pt).length();
+                let max_pad = (0.38 + 0.018 * proj).clamp(0.38, 1.20);
+                let ang_miss = miss / proj.max(1.0);
+                if miss <= max_pad && ang_miss <= 0.045 {
+                    let is_enemy = shooter_owner.is_some_and(|so| {
+                        !crate::sim::combat::combat_weapon::is_ally_by_object(
+                            Some(sim.house_alliances()),
+                            sim.interner(),
+                            so,
+                            entity.owner(),
+                        )
+                    });
+                    let better = match best_soft {
+                        None => true,
+                        Some((prev_enemy, prev_ang, prev_proj, _, _, _)) => {
+                            (is_enemy && !prev_enemy)
+                                || (is_enemy == prev_enemy
+                                    && (ang_miss < prev_ang - 0.004
+                                        || ((ang_miss - prev_ang).abs() <= 0.004
+                                            && proj < prev_proj)))
+                        }
+                    };
+                    if better {
+                        let [cx, cy] = entity.place.center_xy;
+                        let (wx, wy) = crate::util::lepton::absolute_leptons_to_screen(
+                            cx,
+                            cy,
+                            entity.place.world_z_leptons,
+                        );
+                        best_soft = Some((is_enemy, ang_miss, proj, entity.stable_id(), wx, wy));
+                    }
+                }
+            }
         }
     }
-    best_hit
+    best_hit.or_else(|| best_soft.map(|(_, _, _, id, wx, wy)| (id, wx, wy)))
+}
+
+/// Returns `(target_world_xyz, locked_on_entity, within_weapon_range)` for the
+/// bottom-left 2D PiP minimap aim/lock indicator in FPS mode.
+pub(crate) fn fps_pip_aim_target(state: &AppState) -> Option<([f32; 3], bool, bool)> {
+    let cam = &state.match_state.input.camera_3d;
+    if !cam.enabled || !cam.fps_active {
+        return None;
+    }
+    let unit_id = cam.fps_unit_id?;
+    let (eye, vp_mat, vp) = active_camera_state_and_vp(state)?;
+    let (ax, ay) = fps_aim_screen_point(state);
+    let (ray_orig, ray_dir) = screen_ray_from_vp(eye, vp_mat, vp, ax, ay)?;
+    let rt = state.match_state.sim_runtime.presentation()?;
+    let frame = state.match_state.sim_runtime.frame()?;
+    let unit_ent = frame.object(unit_id)?;
+    let sim = &rt.simulation;
+    let terrain = sim.resolved_terrain();
+    let exclude = cam.fps_garrison_host_id.or(Some(unit_id));
+
+    let (target_pt, is_locked) = if let Some(tid) = pick_entity_id_under_ray(state, ax, ay, exclude)
+        && let Some(ent) = frame.object(tid)
+    {
+        let (b, e) = entity_3d_bounds_for_pos(state, ent.category(), &ent.position, ent.type_ref());
+        ([b.x, b.y + e.y * 0.55, b.z], true)
+    } else {
+        let fwd_orig = ray_orig + ray_dir * fps_forward_clearance_t(cam, ray_orig, ray_dir);
+        let (wx, wz, gy) =
+            if let Some((wx, wz, gy, _)) = ray_intersect_terrain_or_cliff_plateau(terrain, fwd_orig, ray_dir) {
+                (wx, wz, gy)
+            } else if ray_dir.y <= 0.10 {
+                let p = fwd_orig + ray_dir * 24.0;
+                (p.x, p.z, sample_terrain_world_y(terrain, p.x, p.z))
+            } else {
+                return None;
+            };
+        ([wx, gy, wz], false)
+    };
+
+    let raw_type = sim.interner().resolve(unit_ent.type_ref());
+    let upper = raw_type.to_ascii_uppercase();
+    let max_range = rt
+        .resources
+        .rules
+        .object(raw_type)
+        .and_then(|obj| {
+            let tier = unit_ent.veterancy.rank();
+            let wname = if upper == "BORIS" {
+                crate::sim::combat::combat_weapon::secondary_for_tier(obj, tier)
+                    .or_else(|| obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY))
+                    .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(obj, tier))
+            } else {
+                crate::sim::combat::combat_weapon::primary_for_tier(obj, tier)
+                    .or_else(|| obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
+            }?;
+            rt.resources.rules.weapon(wname)
+        })
+        .map_or(f32::INFINITY, |w| {
+            ((w.range_leptons as f32 / 256.0) + 0.5) * sim.fps_range_mult()
+        });
+    let dx = target_pt[0] - cam.target_cell[0];
+    let dz = target_pt[2] - cam.target_cell[1];
+    let in_range = (dx * dx + dz * dz).sqrt() <= max_range;
+    Some((target_pt, is_locked, in_range))
 }
 
 /// Project a 3D world point onto tactical window pixel coordinates `(sx, sy)`.
@@ -4096,5 +4327,48 @@ mod tests {
         assert_eq!(cam.pitch, orig_pitch);
         assert_eq!(cam.distance, orig_dist);
         assert_eq!(cam.target_cell, [36.5, 42.25]);
+    }
+
+    #[test]
+    fn low_to_high_cliff_aiming_glides_across_near_plateau() {
+        let map_text = "[Map]\nTheater=TEMPERATE\nSize=0,0,40,40\nLocalSize=0,0,40,40\n[IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n";
+        let mut map = crate::map::map_file::MapFile::from_bytes(map_text.as_bytes()).unwrap();
+        for rx in 24_u16..38 {
+            for ry in 10_u16..30 {
+                map.cells.push(crate::map::map_file::MapCell {
+                    rx,
+                    ry,
+                    tile_index: 0,
+                    sub_tile: 0,
+                    z: 4,
+                    legacy_ice_byte: 0,
+                });
+            }
+        }
+        let grid = crate::map::resolved_terrain::ResolvedTerrainGrid::build_generated_materialized_for_test(&map);
+        // Eye on low ground (z = 0) at cell x = 16.5 looking east (+X) toward cliff edge x = 24 (z = 4).
+        let eye = Vec3::new(16.5, 0.72, 20.5);
+        let rim_y = sample_terrain_world_y(Some(&grid), 24.1, 20.5);
+        let rim_pitch = (rim_y - eye.y).atan2(24.1 - eye.x);
+        let mut prev_x = 0.0_f32;
+        for step in 0..=8 {
+            let pitch = rim_pitch + (step as f32) * 0.015;
+            let dir = Vec3::new(pitch.cos(), pitch.sin(), 0.0).normalize();
+            let (hx, _hz, gy, _) = ray_intersect_terrain_or_cliff_plateau(Some(&grid), eye, dir)
+                .expect("aim above cliff rim must continue onto near plateau");
+            assert!(
+                gy >= rim_y - 0.35,
+                "step={step} must land on plateau height (~{rim_y}), got {gy}"
+            );
+            assert!(
+                hx >= prev_x && hx < 36.0,
+                "step={step} must advance continuously across near plateau without sky jump (prev={prev_x}, hx={hx})"
+            );
+            prev_x = hx;
+        }
+        assert!(
+            prev_x > 26.0 && prev_x < 36.5,
+            "increasing pitch over cliff rim must traverse near plateau cleanly, ended at x={prev_x}"
+        );
     }
 }
