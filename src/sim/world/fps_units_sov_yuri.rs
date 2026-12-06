@@ -934,6 +934,76 @@ fn war_miner_return_to_refinery(
 // Boris laser airstrike
 // ---------------------------------------------------------------------------
 
+fn boris_owner_and_laser_range(
+    sim: &Simulation,
+    id: u64,
+    rules: &RuleSet,
+) -> Option<(InternedId, f32)> {
+    sim.substrate.entities.get(id).map(|entity| {
+        let tier = entity.veterancy.rank();
+        let laser_range = sim
+            .object_type(entity.type_ref(), rules)
+            .and_then(|obj| {
+                combat_weapon::secondary_for_tier(obj, tier)
+                    .or_else(|| obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY))
+                    .or_else(|| combat_weapon::primary_for_tier(obj, tier))
+            })
+            .and_then(|wname| rules.weapon(wname))
+            .map(|w| w.range_leptons as f32 / 256.0)
+            .filter(|&r| r > 0.5)
+            .unwrap_or(10.0)
+            * sim.fps_range_mult();
+        (entity.owner(), laser_range)
+    })
+}
+
+/// Auto-cancel Boris's active building airstrike designation if Boris leaves
+/// laser designation range (or the building is destroyed), clearing the laser,
+/// airstrike manager target, and crimson targeting tint on the building.
+pub(crate) fn fps_step_boris_airstrike_range(
+    sim: &mut Simulation,
+    id: u64,
+    rules: &RuleSet,
+    effects: FrameEffects<'_>,
+) -> bool {
+    let Some(target) = sim.substrate.airstrike_target(id) else {
+        return false;
+    };
+    let max_laser_range = boris_owner_and_laser_range(sim, id, rules)
+        .map_or(0.0, |(_, r)| r);
+    let target_alive = sim.substrate.entities.get(target).is_some_and(|t| {
+        t.category() == EntityCategory::Structure
+            && t.lifecycle.object_alive()
+            && t.health.current() > 0
+    });
+    let out_of_range = !target_alive
+        || entity_to_target_cells(sim, rules, id, target)
+            .is_none_or(|dist| dist > max_laser_range);
+    if out_of_range {
+        sim.airstrike_clear_target(id, rules, effects);
+        return true;
+    }
+    false
+}
+
+/// Enforce range-bound cleanup for every active Boris laser designation,
+/// even if the player switches control away from Boris after locking on.
+pub(crate) fn fps_step_all_boris_airstrike_ranges(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    effects: FrameEffects<'_>,
+) {
+    let active_owners: Vec<u64> = sim
+        .substrate
+        .active_airstrike_target_owners()
+        .into_iter()
+        .filter(|&id| type_name(sim, id).as_deref() == Some("BORIS"))
+        .collect();
+    for id in active_owners {
+        let _ = fps_step_boris_airstrike_range(sim, id, rules, effects);
+    }
+}
+
 /// Boris' Left Click in `LaserAirstrike` mode: lock the aimed enemy building
 /// (or a friendly one under Ctrl force-fire) for `AirstrikeClass::StartStrike`,
 /// summoning the real MiGs through `create_airstrike_aircraft`. In `Rifle`
@@ -970,22 +1040,7 @@ pub fn fps_boris_laser_airstrike(
     {
         return Some(FpsSovYuriOutcome::consumed("空袭指示仅限敌方建筑"));
     }
-    let Some((owner, max_laser_range)) = sim.substrate.entities.get(id).map(|entity| {
-        let tier = entity.veterancy.rank();
-        let laser_range = sim
-            .object_type(entity.type_ref(), rules)
-            .and_then(|obj| {
-                combat_weapon::secondary_for_tier(obj, tier)
-                    .or_else(|| obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY))
-                    .or_else(|| combat_weapon::primary_for_tier(obj, tier))
-            })
-            .and_then(|wname| rules.weapon(wname))
-            .map(|w| w.range_leptons as f32 / 256.0)
-            .filter(|&r| r > 0.5)
-            .unwrap_or(10.0)
-            * sim.fps_range_mult();
-        (entity.owner(), laser_range)
-    }) else {
+    let Some((owner, max_laser_range)) = boris_owner_and_laser_range(sim, id, rules) else {
         return Some(FpsSovYuriOutcome::consumed("空袭单位已失效"));
     };
     if !aim.force_fire && is_ally(sim, owner, target_entity.owner()) {
@@ -1078,8 +1133,50 @@ pub fn fps_try_fire_spawner_missiles(
         // hull gun and printing another "no target" nag line.
         return Some(FpsSovYuriOutcome::silent());
     };
+    let binary_frame = sim.session.binary_frame();
+    let frame = binary_frame as i32;
+    let owner_busy_or_out_of_range = {
+        let Some(entity) = sim.substrate.entities.get(id) else {
+            return None;
+        };
+        let is_moving = crate::sim::movement::motion_query::is_moving(entity) == Some(true)
+            || crate::sim::movement::motion_query::is_moving_now(
+                entity,
+                crate::sim::movement::SpeedRules::new(rules, &sim.interner, &sim.houses),
+                binary_frame,
+            );
+        let obj = sim.object_type(entity.type_ref(), rules);
+        let max_range_cells = obj
+            .and_then(|o| primary_weapon(entity, o, rules))
+            .map_or(f32::INFINITY, |w| (w.range_leptons as f32 / 256.0) + 0.5);
+        let target_xy = match target {
+            crate::sim::combat::TargetKind::Entity(tid) => sim.substrate.entities.get(tid).map(|e| {
+                (
+                    e.position.rx() as f32 + e.position.sub_x().to_num::<f32>() / 256.0,
+                    e.position.ry() as f32 + e.position.sub_y().to_num::<f32>() / 256.0,
+                )
+            }),
+            crate::sim::combat::TargetKind::Cell(rx, ry) => {
+                Some((rx as f32 + 0.5, ry as f32 + 0.5))
+            }
+        };
+        let owner_xy = (
+            entity.position.rx() as f32 + entity.position.sub_x().to_num::<f32>() / 256.0,
+            entity.position.ry() as f32 + entity.position.sub_y().to_num::<f32>() / 256.0,
+        );
+        let out_of_range = target_xy.is_some_and(|(tx, ty)| {
+            (tx - owner_xy.0).hypot(ty - owner_xy.1) > max_range_cells
+        });
+        is_moving || out_of_range
+    };
+    if owner_busy_or_out_of_range {
+        // Never latch `spawn_manager.set_target` while the launcher hull is still
+        // moving or the aimed point is out of weapon range, otherwise missiles
+        // raise or launch unexpectedly once the hull settles. Return `consumed: false`
+        // so callers do not trigger fire cooldown/animation/sound either.
+        return Some(FpsSovYuriOutcome::default());
+    }
     crate::sim::spawn_manager::commit_spawn_manager_pool(sim, id, rules, effects);
-    let frame = sim.session.binary_frame() as i32;
     let (slots_len, ready, timer_left, pool_name, mode) = {
         let entity = sim.substrate.entities.get(id)?;
         let manager = entity.spawn_manager.as_ref()?;
@@ -1120,7 +1217,13 @@ pub fn fps_try_fire_spawner_missiles(
         manager.trigger_ai_now(frame);
     }
     crate::sim::spawn_manager::spawn_manager_ai(sim, rules, id, overlay_registry, effects);
-    if prev_mode == SpawnManagerMode::Idle {
+    let launched_first = sim
+        .substrate
+        .entities
+        .get(id)
+        .and_then(|entity| entity.spawn_manager.as_ref())
+        .is_some_and(|manager| manager.count_docked_spawns() < ready);
+    if prev_mode == SpawnManagerMode::Idle && !launched_first {
         if let Some(manager) = sim
             .substrate
             .entities
@@ -2498,6 +2601,14 @@ RadLevel=500\n\
 Suicide=yes\n\
 Projectile=Invisible\n\
 Warhead=Super\n\
+[TerrorBomb]\n\
+Damage=100\n\
+ROF=100\n\
+Range=1\n\
+Speed=100\n\
+Suicide=yes\n\
+Projectile=Invisible\n\
+Warhead=SA\n\
 [DiskLaser]\n\
 Damage=50\n\
 ROF=60\n\
@@ -2578,6 +2689,19 @@ Inviso=yes\n\
     }
 
     #[test]
+    fn boris_airstrike_viewmodel_mode_follows_r_dispatch() {
+        let (mut sim, rules) = fixture();
+        let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
+        assert!(!sim.fps_boris_is_airstrike_mode(boris));
+        let result = sim.fps_handle_special_r(boris, None, &rules, None, FrameEffects::default());
+        assert!(result.consumed);
+        assert!(sim.fps_boris_is_airstrike_mode(boris));
+        let result = sim.fps_handle_special_r(boris, None, &rules, None, FrameEffects::default());
+        assert!(result.consumed);
+        assert!(!sim.fps_boris_is_airstrike_mode(boris));
+    }
+
+    #[test]
     fn boris_and_boomer_r_toggle_their_weapon_modes() {
         let (mut sim, rules) = fixture();
         let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
@@ -2639,8 +2763,10 @@ Inviso=yes\n\
     #[test]
     fn tesla_trooper_charges_an_adjacent_owned_coil() {
         let (mut sim, rules) = fixture();
+        let _power = spawn(&mut sim, &rules, "NAPULS", "Americans", 14, 10);
         let shocked = spawn(&mut sim, &rules, "SHK", "Americans", 10, 10);
         let coil = spawn(&mut sim, &rules, "TESLA", "Americans", 11, 10);
+        let _ = sim.advance_tick(&[], Some(&rules), None, None, 15);
         let mut state = FpsSovYuriModeState::default();
 
         let out = fps_sov_yuri_interact_f(
@@ -2888,6 +3014,87 @@ Inviso=yes\n\
         assert!(
             out.tracer.is_none(),
             "the real designation beam/tint draws the laser; no fake FPS tracer"
+        );
+    }
+
+    #[test]
+    fn boris_airstrike_clears_designation_when_leaving_range() {
+        let (mut sim, rules) = fixture();
+        let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
+        let target = spawn(&mut sim, &rules, "BARRACKS", "Russians", 12, 10);
+        let mut state = FpsSovYuriModeState::default();
+        state
+            .boris_mode
+            .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
+        let out = fps_boris_laser_airstrike(
+            &mut sim,
+            &state,
+            boris,
+            aim_at(target),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("LaserAirstrike locks in range");
+        assert!(out.consumed);
+        assert_eq!(sim.substrate.airstrike_target(boris), Some(target));
+        assert_eq!(
+            sim.substrate.entities.get(target).unwrap().airstrike_link(),
+            Some(boris)
+        );
+        assert!(sim.substrate.airstrike_tint_active(target));
+
+        // Walk Boris far beyond laser designation range and step range check.
+        if let Some(ent) = sim.substrate.entities.get_mut(boris) {
+            ent.position.set_rx_for_test(60);
+            ent.position.set_ry_for_test(60);
+        }
+        assert!(fps_step_boris_airstrike_range(
+            &mut sim,
+            boris,
+            &rules,
+            FrameEffects::default(),
+        ));
+        assert_eq!(sim.substrate.airstrike_target(boris), None);
+        assert_eq!(
+            sim.substrate.entities.get(target).unwrap().airstrike_link(),
+            None
+        );
+        assert!(!sim.substrate.airstrike_tint_active(target));
+    }
+
+    #[test]
+    fn spawner_click_while_moving_or_out_of_range_does_not_queue_launch() {
+        let (mut sim, rules) = fixture();
+        let dread = spawn(&mut sim, &rules, "DRED", "Americans", 10, 10);
+        let target = spawn(&mut sim, &rules, "MTNK", "Russians", 12, 10);
+        let state = FpsSovYuriModeState::default();
+        // Move far outside Dreadnought's range so clicking target refuses silently.
+        if let Some(ent) = sim.substrate.entities.get_mut(target) {
+            ent.position.set_rx_for_test(90);
+            ent.position.set_ry_for_test(90);
+        }
+        let out = fps_try_fire_spawner_missiles(
+            &mut sim,
+            &state,
+            dread,
+            aim_at(target),
+            &rules,
+            None,
+            FrameEffects::default(),
+        )
+        .expect("consumed silently when out of range");
+        assert!(!out.consumed);
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(dread)
+                .unwrap()
+                .spawn_manager
+                .as_ref()
+                .unwrap()
+                .current_target(),
+            None
         );
     }
 

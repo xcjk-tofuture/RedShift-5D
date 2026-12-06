@@ -191,6 +191,7 @@ pub(crate) fn still_frame(
         ScreenPage::Battlefield => {
             let detail = presentation.detail.borrow();
             let moving = state.match_state.paused()
+                || input.camera_3d.fps_active
                 || !crate::app::input::camera::zoom_settled(state)
                 || presentation
                     .radar_anim

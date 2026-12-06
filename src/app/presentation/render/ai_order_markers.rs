@@ -275,11 +275,11 @@ fn ground_z(terrain: Option<&ResolvedTerrainGrid>, x: f32, y: f32) -> i32 {
 // 2D battlefield surface stores
 // ---------------------------------------------------------------------------
 
-/// Dashed ring pattern, one lit run per half period (native `patterned`).
-const DASH: [u8; 16] = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// Dashed ring pattern: crisp uniform 50% duty cycle (4px on, 4px off, steady phase).
+const DASH: [u8; 16] = [1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0];
 
-fn projection_phase(wall_ms: u32) -> i32 {
-    ((wall_ms as i32).wrapping_neg() >> 4) & 15
+fn projection_phase(_wall_ms: u32) -> i32 {
+    0
 }
 
 /// Ground area circles for the 2D battlefield pass (`ground_strokes`).
@@ -603,7 +603,7 @@ fn emit_polygon(
             rgb,
             width,
             dashed,
-            phase.wrapping_add(index as i32 * 2),
+            phase,
             terrain,
             view,
         );
@@ -835,9 +835,21 @@ pub(super) fn push_marker_3d(
     fx_add: &mut Vec<FxVertex3D>,
 ) {
     let (cx, cz, ground_y) = center;
-    let col = marker.rgba();
+    let base_col = marker.rgba();
+    // Smooth 1.0 Hz cosine pulse (no discrete step-snapping) so dashed rings stay regular.
+    let pulse = if marker.preview {
+        0.66 + 0.34 * (time * std::f32::consts::TAU).cos()
+    } else {
+        0.82 + 0.18 * (time * std::f32::consts::TAU).cos()
+    };
+    let col = [
+        base_col[0],
+        base_col[1],
+        base_col[2],
+        (base_col[3] * pulse).clamp(0.15, 1.0),
+    ];
     let dark = [col[0] * 0.25, col[1] * 0.25, col[2] * 0.25, col[3] * 0.55];
-    let phase = (time * 6.0).floor() as i32;
+    let phase = 0;
 
     match marker.kind {
         MarkerKind::Strike if marker.unit_target => {
@@ -1217,5 +1229,13 @@ mod tests {
         assert_eq!(segments.len(), 8);
         assert_eq!(segments[0].0, [1.0, 1.0]);
         assert_eq!(segments[1].0, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn dashed_marker_phase_is_steady_without_irregular_stepping() {
+        assert_eq!(projection_phase(0), 0);
+        assert_eq!(projection_phase(16), 0);
+        assert_eq!(projection_phase(1037), 0);
+        assert_eq!(DASH.iter().filter(|&&b| b == 1).count(), 8);
     }
 }

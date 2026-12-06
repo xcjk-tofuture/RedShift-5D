@@ -1185,6 +1185,7 @@ Strength=1000
 Armor=heavy
 Foundation=2x2
 CanC4=yes
+ImmuneToPsionics=no
 [MindControl]
 Damage=1
 ROF=200
@@ -1970,9 +1971,13 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             ally_before,
             "AffectsAllies=no leaves the friendly infantry untouched"
         );
-        let foe_after = sim.substrate.entities.get(foe).unwrap();
         assert!(
-            foe_after.health.current() < foe_before || !foe_after.is_object_alive(),
+            sim.substrate
+                .entities
+                .get(foe)
+                .is_none_or(|foe_after| {
+                    foe_after.health.current() < foe_before || !foe_after.is_object_alive()
+                }),
             "the shockwave still strikes the enemy"
         );
     }
@@ -2181,7 +2186,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
     fn ccomand_attacks_buildings_with_c4_and_walks_by_teleport() {
         let rules = rules();
         let mut sim = scene(&rules);
-        let ccomand = spawn(&mut sim, &rules, "CCOMAND", "Americans", 12, 10);
+        let ccomand = spawn(&mut sim, &rules, "CCOMAND", "Americans", 11, 10);
         let lab = spawn(&mut sim, &rules, "LAB", "Russians", 12, 10);
         let foe_inf = spawn(&mut sim, &rules, "SEAL", "Russians", 15, 10);
 

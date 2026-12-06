@@ -80,7 +80,7 @@ impl TechnoAmmo {
     }
 
     /// The type's `Ammo=`.
-    pub(crate) const fn max(&self) -> i32 {
+    pub const fn max(&self) -> i32 {
         self.max
     }
 

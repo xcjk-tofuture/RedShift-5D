@@ -1277,8 +1277,8 @@ fn upload_to_gpu(
             .input
             .camera_3d
             .fps_unit_id
-            .zip(state.match_state.sim_runtime.presentation())
-            .is_some_and(|(uid, rt)| rt.simulation.fps_parasite_host(uid).is_some());
+            .zip(state.match_state.sim_runtime.frame())
+            .is_some_and(|(uid, frame)| frame.fps_parasite_host(uid).is_some());
         if riding_parasite {
             push_pip_dot(
                 &mut fps_pip_overlay,
@@ -1527,11 +1527,12 @@ fn upload_to_gpu(
                             f32::from(cell.level) * crate::map::terrain::ELEVATION_TO_WORLD
                         })
                 };
-                let pulse = 0.55
-                    + 0.45
-                        * ((crate::app::match_runtime::frame_pacer::wall_clock_ms() as f32 * 0.009)
-                            .sin()
-                            .abs());
+                let pulse = 0.68
+                    + 0.32
+                        * (crate::app::match_runtime::frame_pacer::wall_clock_ms() as f32
+                            * 0.001
+                            * std::f32::consts::TAU)
+                            .cos();
                 let area = !marker.unit_target
                     && marker.kind != ai_order_markers::MarkerKind::Rally;
                 if area {

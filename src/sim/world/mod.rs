@@ -1475,6 +1475,14 @@ pub struct FpsBullet {
     pub proximity_fuse: f32,
 }
 
+/// Host container kind when a piloted entity enters Limbo inside a structure or transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpsEmbarkedKind {
+    Garrison,
+    Bunker,
+    Transport,
+}
+
 /// Per-shot guidance parameters for a curving/climbing `FpsBullet`.
 #[derive(Debug, Clone, Copy)]
 struct FpsHomingSpec {
@@ -1511,7 +1519,6 @@ fn fps_is_homing_projectile(projectile: &str, weapon_id: &str) -> bool {
         "seeker",
         "medusa",
         "redeye",
-        "flak",
         "asmissile",
     ]
     .iter()
@@ -5182,6 +5189,12 @@ impl Simulation {
         self.fps_force_fire_held = held;
     }
 
+    /// Whether the FPS player selected Boris's airstrike designator with R.
+    pub fn fps_boris_is_airstrike_mode(&self, unit_id: u64) -> bool {
+        self.fps_sov_yuri_state.boris_mode.get(&unit_id)
+            == Some(&fps_units_sov_yuri::FpsBorisWeaponMode::LaserAirstrike)
+    }
+
     /// Whether the given piloted Boomer (`BSUB`) is explicitly switched to
     /// cruise-missile mode (`R`).
     pub fn fps_boomer_is_cruise_mode(&self, unit_id: u64) -> bool {
@@ -5492,6 +5505,37 @@ impl Simulation {
         let Some(id) = self.fps_controlled_entity else {
             return Err("当前未接管单位");
         };
+        let effects = FrameEffects::default();
+        if let Some((host_id, embarked)) = self.fps_embarked_host(id) {
+            self.fps_direct_move = None;
+            return match embarked {
+                FpsEmbarkedKind::Garrison => {
+                    let ejected = crate::sim::passenger::garrison_eject::sell_building_occupants(
+                        self,
+                        rules,
+                        overlay_registry,
+                        host_id,
+                        crate::sim::passenger::garrison_eject::GarrisonEjectMode::Release,
+                        effects,
+                    );
+                    if ejected > 0 {
+                        Ok(false)
+                    } else {
+                        Err("驻军无法撤离")
+                    }
+                }
+                FpsEmbarkedKind::Transport => {
+                    let unloaded =
+                        fps_units_allied::transport_unload_all(self, host_id, rules, overlay_registry, effects);
+                    if unloaded > 0 {
+                        Ok(false)
+                    } else {
+                        Err("当前载具无法卸客")
+                    }
+                }
+                FpsEmbarkedKind::Bunker => Err("碉堡内请使用 F 撤离"),
+            };
+        }
         let Some((cat, raw_type, doing, is_deployed, is_deploying, is_landing)) = self
             .substrate
             .entities
@@ -6774,11 +6818,49 @@ impl Simulation {
     /// in an IFV, and the War Miner's `M60`), as do spawner pools, open-topped
     /// transports with armed passengers, and units whose special click arm
     /// (`C4`, `Suicide`, Temporal/MindControl warheads, Boris) does the work.
+    /// Host container `(host_id, kind)` when `unit_id` is currently embarked inside
+    /// a garrisoned structure, bunker, or passenger transport (`in_limbo`).
+    pub fn fps_embarked_host(&self, unit_id: u64) -> Option<(u64, FpsEmbarkedKind)> {
+        self.substrate.entities.values().find_map(|host| {
+            let hid = host.stable_id();
+            if hid == unit_id
+                || !host.lifecycle.object_alive()
+                || host.lifecycle.in_limbo()
+                || host.health.current() <= 0
+            {
+                return None;
+            }
+            if host.category() == EntityCategory::Structure
+                && host.passenger_role().occupants().ids().contains(&unit_id)
+            {
+                return Some((hid, FpsEmbarkedKind::Garrison));
+            }
+            if host.bunker.occupant() == Some(unit_id) {
+                return Some((hid, FpsEmbarkedKind::Bunker));
+            }
+            if host
+                .passenger_role()
+                .cargo()
+                .is_some_and(|cargo| cargo.passengers().contains(&unit_id))
+            {
+                return Some((hid, FpsEmbarkedKind::Transport));
+            }
+            None
+        })
+    }
+
     pub fn fps_entity_has_combat_weapon(&self, id: u64, rules: &RuleSet) -> bool {
         let Some(ent) = self.substrate.entities.get(id) else {
             return false;
         };
-        if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0 {
+        let in_garrison = ent.lifecycle.in_limbo()
+            && self
+                .fps_embarked_host(id)
+                .is_some_and(|(_, kind)| kind == FpsEmbarkedKind::Garrison);
+        if !ent.lifecycle.object_alive()
+            || (ent.lifecycle.in_limbo() && !in_garrison)
+            || ent.health.current() <= 0
+        {
             return false;
         }
         if ent.category() == EntityCategory::Structure {
@@ -6894,7 +6976,14 @@ impl Simulation {
         let Some(ent) = self.substrate.entities.get(shooter_id) else {
             return None;
         };
-        if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0 {
+        let in_garrison = ent.lifecycle.in_limbo()
+            && self
+                .fps_embarked_host(shooter_id)
+                .is_some_and(|(_, kind)| kind == FpsEmbarkedKind::Garrison);
+        if !ent.lifecycle.object_alive()
+            || (ent.lifecycle.in_limbo() && !in_garrison)
+            || ent.health.current() <= 0
+        {
             return None;
         }
         let shooter_owner = ent.owner();
@@ -7251,10 +7340,7 @@ impl Simulation {
         let is_missile_ship = !is_torpedo
             && !is_repair
             && !(is_gunner_unit && gunner_slot > 0)
-            && matches!(
-                raw_type_upper.as_str(),
-                "AEGIS" | "DEST" | "DLPH" | "FV" | "HTK"
-            );
+            && matches!(raw_type_upper.as_str(), "AEGIS" | "FV");
 
         let is_open_topped = obj.is_some_and(|object| object.open_topped);
         let bullet_origin_preview = origin_xyz;
@@ -7514,11 +7600,11 @@ impl Simulation {
                 cell_spread.max(1.65),
             )
         } else if is_flak {
-            // Flak Track: fast AA shell that bursts near the aircraft.
+            // Flak Track: high-velocity unguided AA/ground flak shell flying strictly along aim ray.
             let speed = 4.4_f32;
             let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
             (
-                [dir[0] * speed, dir[1] * speed + 0.20, dir[2] * speed],
+                [dir[0] * speed, dir[1] * speed, dir[2] * speed],
                 0.0_f32,
                 ticks,
                 effective_range_cells * effective_range_cells,
@@ -7528,9 +7614,10 @@ impl Simulation {
         } else if is_missile_ship {
             let speed = 2.45_f32;
             let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
-            // Rise off the launch pod before the seeker curves in.
+            // Rise off the launch pod only when locked onto a target; free-aimed shots fly direct.
+            let flare = if target_id.is_some() { 0.55 } else { 0.0 };
             (
-                [dir[0] * speed, dir[1] * speed + 0.55, dir[2] * speed],
+                [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
                 0.0_f32,
                 ticks,
                 effective_range_cells * effective_range_cells,
@@ -7538,11 +7625,17 @@ impl Simulation {
                 cell_spread.max(0.75),
             )
         } else if homing_shot {
-            // Orca / IFV missile / deployed GGI `RedEye2`: pod flare, then a
+            // Orca / IFV missile / deployed GGI `RedEye2`: pod flare when locked, then a
             // curving homing arc. The Orca drops slightly forward first.
             let speed = if raw_type_upper == "ORCA" { 3.2 } else { 3.1 };
             let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
-            let flare = if raw_type_upper == "ORCA" { -0.10 } else { 0.60 };
+            let flare = if target_id.is_none() || cat == EntityCategory::Infantry {
+                0.0
+            } else if raw_type_upper == "ORCA" {
+                -0.10
+            } else {
+                0.60
+            };
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
                 0.0_f32,
@@ -7631,21 +7724,25 @@ impl Simulation {
                 cell_spread,
             )
         };
-        // Guidance profile: the flak shell bursts near its target; the
-        // missile family climbs for a few ticks then curves onto it.
+        // Guidance profile: unguided flak keeps an airburst fuse when aimed at a live target;
+        // homing missiles climb off the rail then curve onto their locked target.
         let homing_spec = if is_flak {
-            Some(FpsHomingSpec {
-                turn_rad: 0.55,
+            (target_id.is_some()).then(|| FpsHomingSpec {
+                turn_rad: 0.0,
                 climb_ticks: 0,
                 cruise_speed: (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
                     .sqrt()
                     .max(0.5),
                 proximity_fuse: 1.35,
             })
-        } else if homing_shot {
+        } else if homing_shot && target_id.is_some() {
             Some(FpsHomingSpec {
                 turn_rad: 0.28,
-                climb_ticks: if raw_type_upper == "ORCA" { 0 } else { 3 },
+                climb_ticks: if raw_type_upper == "ORCA" || cat == EntityCategory::Infantry {
+                    0
+                } else {
+                    3
+                },
                 cruise_speed: (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
                     .sqrt()
                     .max(0.5),
@@ -8167,6 +8264,111 @@ impl Simulation {
         self.fps_miner_auto_return.map(|(_, bay)| bay)
     }
 
+    /// Extract docked count, total slots, slot bitmask (slots `0..8`), and max
+    /// active `Reloading`/`Regenerating` progress from a spawn manager.
+    pub fn spawner_telemetry_parts(
+        sm: &crate::sim::spawn_manager::SpawnManagerState,
+        frame: i32,
+    ) -> (i32, i32, u8, Option<f32>) {
+        let total = sm.slots().len() as i32;
+        let mut ready = 0_i32;
+        let mut ready_mask = 0_u8;
+        for (idx, s) in sm.slots().iter().enumerate() {
+            if s.state() == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked {
+                ready += 1;
+                if idx < 8 {
+                    ready_mask |= 1_u8 << idx;
+                }
+            }
+        }
+        let regen_progress = if ready < total {
+            // Only slots that are actually rebuilding show a RELOAD bar;
+            // `InFlight`/`KamikazeWait`/`Attacking` slots have no timer
+            // left (`remaining == 0`) and made the bar flicker at 100%.
+            sm.slots()
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.state(),
+                        crate::sim::spawn_manager::SpawnSlotState::Reloading
+                            | crate::sim::spawn_manager::SpawnSlotState::Regenerating
+                    )
+                })
+                .map(|s| {
+                    let total_ticks = sm.regen_rate().max(1) as f32;
+                    let rem = s.timer().remaining(frame).max(0) as f32;
+                    (1.0 - rem / total_ticks).clamp(0.0, 1.0)
+                })
+                .max_by(|a, b| a.total_cmp(b))
+        } else {
+            None
+        };
+        (ready, total, ready_mask, regen_progress)
+    }
+
+    /// Build [`FpsHudTelemetry`] from pre-captured entity state so both live
+    /// queries and detached presentation frames share identical HUD readouts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fps_hud_telemetry_from_parts(
+        &self,
+        unit_id: u64,
+        owner: InternedId,
+        category: EntityCategory,
+        type_ref: InternedId,
+        rules: &RuleSet,
+        spawner: Option<(i32, i32, Option<f32>)>,
+        entity_ammo: Option<(i32, i32)>,
+        miner_cargo: Option<(i32, i32, i32)>,
+        refinery_count: usize,
+    ) -> FpsHudTelemetry {
+        let obj = self.object_type(type_ref, rules);
+        let (ammo, spawner_regen) = if let Some((ready, total, regen_progress)) = spawner {
+            (
+                (total > 0).then_some((ready, total, true)),
+                regen_progress.map(|p| (ready, total, p, true)),
+            )
+        } else if let Some((cur, max)) = entity_ammo {
+            ((max > 0).then_some((cur, max, false)), None)
+        } else {
+            (None, None)
+        };
+
+        let rtb_reload = self
+            .fps_aircraft_rtb
+            .filter(|rtb| rtb.aircraft_id == unit_id)
+            .and_then(|rtb| {
+                let (cur, max) = entity_ammo.unwrap_or((0, 0));
+                if max > 0 && cur >= max {
+                    return None;
+                }
+                let interval = rtb.reload_interval_ticks.max(1) as f32;
+                let rem = rtb.reload_cooldown_ticks.clamp(0, rtb.reload_interval_ticks) as f32;
+                let progress = if self.fps_air_landed {
+                    (1.0 - rem / interval).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                Some((cur, max, progress, self.fps_air_landed))
+            })
+            .or(spawner_regen);
+
+        let is_refinery =
+            category == EntityCategory::Structure && obj.is_some_and(|o| o.refinery || o.ore_purifier);
+        let treasury = if miner_cargo.is_some() || is_refinery {
+            let credits = crate::sim::credit_income::available_money(&self.houses, owner);
+            Some((credits, refinery_count))
+        } else {
+            None
+        };
+
+        FpsHudTelemetry {
+            ammo,
+            rtb_reload,
+            miner_cargo,
+            treasury,
+        }
+    }
+
     /// Read-only ammo, reload progress, harvester cargo, and refinery credit
     /// telemetry for the bottom-left FPS HUD status card.
     pub fn fps_hud_telemetry(&self, unit_id: u64, rules: &RuleSet) -> FpsHudTelemetry {
@@ -8175,75 +8377,22 @@ impl Simulation {
         };
         let obj = self.object_type(ent.type_ref(), rules);
         let owner = ent.owner();
-
-        let (ammo, spawner_regen) = if let Some(sm) = ent.spawn_manager.as_ref() {
-            let total = sm.slots().len() as i32;
-            let ready = sm
-                .slots()
-                .iter()
-                .filter(|s| s.state() == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked)
-                .count() as i32;
-            let frame = self.session.binary_frame() as i32;
-            let regen_progress = if ready < total {
-                // Only slots that are actually rebuilding show a RELOAD bar;
-                // `InFlight`/`KamikazeWait`/`Attacking` slots have no timer
-                // left (`remaining == 0`) and made the bar flicker at 100%.
-                sm.slots()
-                    .iter()
-                    .filter(|s| {
-                        matches!(
-                            s.state(),
-                            crate::sim::spawn_manager::SpawnSlotState::Reloading
-                                | crate::sim::spawn_manager::SpawnSlotState::Regenerating
-                        )
-                    })
-                    .map(|s| {
-                        let total_ticks = sm.regen_rate().max(1) as f32;
-                        let rem = s.timer().remaining(frame).max(0) as f32;
-                        (1.0 - rem / total_ticks).clamp(0.0, 1.0)
-                    })
-                    .max_by(|a, b| a.total_cmp(b))
-                    .map(|p| (ready, total, p, true))
-            } else {
-                None
-            };
-            ((total > 0).then_some((ready, total, true)), regen_progress)
-        } else if let Some(a) = ent.ammo() {
-            let max = a.max();
-            ((max > 0).then_some((a.current(), max, false)), None)
-        } else {
-            (None, None)
-        };
-
-        let rtb_reload = self
-            .fps_aircraft_rtb
-            .filter(|rtb| rtb.aircraft_id == unit_id)
-            .map(|rtb| {
-                let (cur, max) = ent.ammo().map_or((0, 0), |a| (a.current(), a.max()));
-                let interval = rtb.reload_interval_ticks.max(1) as f32;
-                let rem = rtb.reload_cooldown_ticks.clamp(0, rtb.reload_interval_ticks) as f32;
-                let progress = if self.fps_air_landed {
-                    (1.0 - rem / interval).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (cur, max, progress, self.fps_air_landed)
-            })
-            .or(spawner_regen);
-
+        let frame = self.session.binary_frame() as i32;
+        let spawner = ent.spawn_manager.as_ref().map(|sm| {
+            let (ready, total, _, regen) = Self::spawner_telemetry_parts(sm, frame);
+            (ready, total, regen)
+        });
+        let entity_ammo = ent.ammo().map(|a| (a.current(), a.max()));
         let miner_cargo = ent.miner.as_ref().map(|miner| {
             let stored: i32 = miner.cargo().iter().map(|b| i32::from(b.value)).sum();
             let bales = miner.cargo().len() as i32;
             let max_bales = obj.map_or(20, |o| o.storage.max(1)).max(bales);
             (stored, bales, max_bales)
         });
-
         let is_refinery = ent.category() == EntityCategory::Structure
             && obj.is_some_and(|o| o.refinery || o.ore_purifier);
-        let treasury = if miner_cargo.is_some() || is_refinery {
-            let credits = crate::sim::credit_income::available_money(&self.houses, owner);
-            let refinery_count = self
-                .substrate
+        let refinery_count = if miner_cargo.is_some() || is_refinery {
+            self.substrate
                 .entities
                 .values()
                 .filter(|b| {
@@ -8256,18 +8405,21 @@ impl Simulation {
                             .object_type(b.type_ref(), rules)
                             .is_some_and(|o| o.refinery)
                 })
-                .count();
-            Some((credits, refinery_count))
+                .count()
         } else {
-            None
+            0
         };
-
-        FpsHudTelemetry {
-            ammo,
-            rtb_reload,
+        self.fps_hud_telemetry_from_parts(
+            unit_id,
+            owner,
+            ent.category(),
+            ent.type_ref(),
+            rules,
+            spawner,
+            entity_ammo,
             miner_cargo,
-            treasury,
-        }
+            refinery_count,
+        )
     }
 
     /// Recent resolved 3D FPS bullet impacts for HUD hitmarkers, VFX bursts, and target hit flash.
@@ -9193,6 +9345,7 @@ impl Simulation {
             effects,
         );
         self.fps_sov_yuri_state = state;
+        fps_units_sov_yuri::fps_step_all_boris_airstrike_ranges(self, rules, effects);
         let Some(pilot) = self.fps_controlled_entity else {
             return;
         };
@@ -9521,7 +9674,7 @@ impl Simulation {
             b.age_ticks = b.age_ticks.saturating_add(1);
             let mut tracked_target: Option<[f32; 3]> = None;
             let mut airburst = false;
-            if b.homing_turn_rad > 0.0 {
+            if b.homing_turn_rad > 0.0 || b.proximity_fuse > 0.0 {
                 let live_target = b.target_id.and_then(|tid| {
                     self.substrate.entities.get(tid).and_then(|ent| {
                         if !ent.lifecycle.object_alive()
@@ -9549,8 +9702,17 @@ impl Simulation {
                     b.target_id = None;
                 }
                 tracked_target = live_target.or(b.target_pos);
-                if let Some(target) = tracked_target {
-                    if b.age_ticks > b.climb_ticks {
+                if b.homing_turn_rad > 0.0
+                    && let Some(target) = tracked_target
+                    && b.age_ticks > b.climb_ticks
+                {
+                    let to_t = [
+                        target[0] - b.pos[0],
+                        target[1] - b.pos[1],
+                        target[2] - b.pos[2],
+                    ];
+                    let ahead = to_t[0] * b.vel[0] + to_t[1] * b.vel[1] + to_t[2] * b.vel[2];
+                    if b.target_id.is_some() || ahead > 0.0 {
                         let speed = if b.cruise_speed > 0.0 {
                             b.cruise_speed
                         } else {
@@ -9712,9 +9874,10 @@ impl Simulation {
             // 2. Earliest entity intersection (structures of any house, or non-friendly mobile entities)
             let mut hit_entity_id: Option<u64> = None;
             let terrain_ref = self.resolved_terrain.as_ref();
+            let shooter_host_id = self.fps_embarked_host(b.shooter_id).map(|(h, _)| h);
             for ent in self.substrate.entities.values() {
                 let eid = ent.stable_id();
-                if eid == b.shooter_id {
+                if eid == b.shooter_id || shooter_host_id == Some(eid) {
                     continue;
                 }
                 if !ent.lifecycle.object_alive() || ent.lifecycle.in_limbo() || ent.health.current() <= 0 {

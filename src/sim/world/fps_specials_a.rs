@@ -768,6 +768,7 @@ SlavesNumber=1
 Strength=2000
 Armor=wood
 Foundation=1x1
+DockUnload=yes
 UndeploysInto=SMIN
 Enslaves=SLAV
 SlavesNumber=1

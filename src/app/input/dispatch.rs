@@ -2154,10 +2154,16 @@ fn handle_hotkey_pressed_inner(
                 return;
             }
             KeyCode::Equal | KeyCode::NumpadAdd => {
+                if mods.control_key() && adjust_campaign_game_speed(state, true) {
+                    return;
+                }
                 crate::app::input::camera_3d::adjust_fps_pip_zoom(state, 0.25);
                 return;
             }
             KeyCode::Minus | KeyCode::NumpadSubtract => {
+                if mods.control_key() && adjust_campaign_game_speed(state, false) {
+                    return;
+                }
                 crate::app::input::camera_3d::adjust_fps_pip_zoom(state, -0.25);
                 return;
             }
@@ -2234,10 +2240,22 @@ fn handle_hotkey_pressed_inner(
                 handle_dev_hotkey_pressed(state, physical_code);
             } else if is_offline_skirmish_observer(state) {
                 handle_observer_shortcut(state, physical_code);
+            } else if matches!(
+                physical_code,
+                KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::Minus | KeyCode::NumpadSubtract
+            ) {
+                let faster = matches!(physical_code, KeyCode::Equal | KeyCode::NumpadAdd);
+                let _ = adjust_campaign_game_speed(state, faster);
             }
             #[cfg(not(feature = "dev-overlays"))]
             if is_offline_skirmish_observer(state) {
                 handle_observer_shortcut(state, physical_code);
+            } else if matches!(
+                physical_code,
+                KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::Minus | KeyCode::NumpadSubtract
+            ) {
+                let faster = matches!(physical_code, KeyCode::Equal | KeyCode::NumpadAdd);
+                let _ = adjust_campaign_game_speed(state, faster);
             }
         }
     }
@@ -2871,6 +2889,50 @@ fn handle_dev_hotkey_pressed(state: &mut AppState, code: winit::keyboard::KeyCod
         }
         _ => {}
     }
+}
+
+fn adjust_campaign_game_speed(state: &mut AppState, faster: bool) -> bool {
+    if state.match_state.session_mode() != crate::app::match_runtime::session::SessionMode::Campaign
+        || state.match_state.live_network.is_some()
+        || state.match_state.paused()
+    {
+        return false;
+    }
+    let live_speed = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .map_or_else(
+            || state.match_state.match_presentation.in_game_options.game_speed as i32,
+            |rt| rt.simulation.session().game_options().game_speed,
+        );
+    let ctx = crate::ui::shell::game_speed::SpeedContext::Offline;
+    let cur_pos = ctx.visual_position(live_speed).max(0);
+    let next_pos = if faster {
+        (cur_pos + 1).min(crate::ui::shell::game_speed::MAX_POSITION)
+    } else {
+        (cur_pos - 1).max(0)
+    };
+    let stored = ctx.stored_speed(next_pos);
+    let options = &mut state.match_state.match_presentation.in_game_options;
+    options.speed_context = ctx;
+    options.game_speed = u32::try_from(stored).unwrap_or(2);
+    state.persistence.options_profile.game_speed = stored;
+    crate::app::persistence::options::apply_in_game_speed(state);
+    crate::app::persistence::options::persist_options_profile(state);
+    let csf = state.process_assets.csf.as_ref();
+    let label = crate::i18n::label(csf, ctx.label_key(stored), "");
+    let shown = if label.is_empty() {
+        ctx.value_text(stored)
+    } else {
+        label
+    };
+    crate::app::input::messages::post_selection_navigation_text(
+        state,
+        &format!("战役速度: {shown}"),
+    );
+    state.platform.window.request_redraw();
+    true
 }
 
 fn is_offline_skirmish_observer(state: &AppState) -> bool {

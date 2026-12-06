@@ -155,6 +155,14 @@ struct Answers {
     #[cfg(feature = "phobos")]
     is_power_plant_enhancer_active: bool,
     emp_remaining: i32,
+    fps_has_combat_weapon: bool,
+    fps_has_chrono_jump: bool,
+    fps_robot_operational: bool,
+    ammo: Option<(i32, i32)>,
+    gattling_stage: u8,
+    gattling_value: i32,
+    miner_cargo: Option<(i32, i32, i32)>,
+    parasite_eater: Option<u64>,
     #[cfg(feature = "phobos")]
     shield: Option<crate::sim::shield::ShieldState>,
     #[cfg(feature = "phobos")]
@@ -162,7 +170,24 @@ struct Answers {
 }
 
 impl Answers {
-    fn of(entity: &GameEntity) -> Self {
+    fn of(entity: &GameEntity, at: &Capture<'_>) -> Self {
+        let id = entity.stable_id();
+        let rules = at.rules();
+        let obj = at.object_type(entity);
+        let miner_cargo = entity.miner.as_ref().map(|miner| {
+            let stored: i32 = miner.cargo().iter().map(|b| i32::from(b.value)).sum();
+            let bales = miner.cargo().len() as i32;
+            let max_bales = obj.map_or(20, |o| o.storage.max(1)).max(bales);
+            (stored, bales, max_bales)
+        });
+        let fps_robot_operational = if entity.category() == EntityCategory::Unit
+            && at.sim.interner().resolve(entity.type_ref()).eq_ignore_ascii_case("ROBO")
+        {
+            crate::sim::world::fps_units_allied::fps_robot_tank_operational(at.sim, id, rules)
+                .is_ok()
+        } else {
+            true
+        };
         Self {
             is_fully_deployed: entity.is_fully_deployed(),
             unit_deploying: entity.unit_deploying(),
@@ -184,6 +209,16 @@ impl Answers {
             #[cfg(feature = "phobos")]
             is_power_plant_enhancer_active: entity.is_power_plant_enhancer_active(),
             emp_remaining: entity.emp_remaining(),
+            fps_has_combat_weapon: at.sim.fps_entity_has_combat_weapon(id, rules),
+            fps_has_chrono_jump: crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
+                at.sim, id, rules,
+            ),
+            fps_robot_operational,
+            ammo: entity.ammo().map(|a| (a.current(), a.max())),
+            gattling_stage: entity.gattling.stage().clamp(0, 2) as u8,
+            gattling_value: entity.gattling.value(),
+            miner_cargo,
+            parasite_eater: entity.parasite.eater(),
             #[cfg(feature = "phobos")]
             shield: entity.shield().cloned(),
             #[cfg(feature = "phobos")]
@@ -577,7 +612,7 @@ impl Seen {
 impl ObjectRecord {
     fn capture(entity: &GameEntity, at: &Capture<'_>) -> Self {
         let pose = RenderPose::read(entity, at.binary_frame);
-        let answers = Answers::of(entity);
+        let answers = Answers::of(entity, at);
         // `object_location` on the live map, which placing, the HUD and the
         // radar all read.
         let location =
@@ -635,8 +670,15 @@ impl ObjectRecord {
                 depth: cloak.depth(),
             }),
             capture_manager: entity.capture_manager.as_ref().map(|_| ()),
-            spawn_manager: entity.spawn_manager.as_deref().map(|manager| SpawnManager {
-                docked: manager.count_docked_spawns(),
+            spawn_manager: entity.spawn_manager.as_deref().map(|manager| {
+                let (ready, total, ready_mask, regen_progress) =
+                    Simulation::spawner_telemetry_parts(manager, at.binary_frame as i32);
+                SpawnManager {
+                    docked: ready.max(0) as usize,
+                    total: total.max(0) as usize,
+                    ready_mask,
+                    regen_progress,
+                }
             }),
             invulnerability: entity.invulnerability.clone(),
             airstrike_tint: entity.airstrike_tint.clone(),
@@ -652,7 +694,10 @@ impl ObjectRecord {
             sinking: Sinking {
                 active: entity.sinking.is_active(),
             },
-            passenger_role: PassengerRole::of(entity.passenger_role()),
+            passenger_role: PassengerRole::of(
+                entity.passenger_role(),
+                entity.bunker.occupant().is_some(),
+            ),
             rocking: entity.rocking.as_ref().map(|_| ()),
             mission: Mission::of(&entity.mission),
             tether: Tether {
@@ -797,6 +842,38 @@ impl ObjectRecord {
 
     pub(crate) fn emp_remaining(&self) -> i32 {
         self.answers.emp_remaining
+    }
+
+    pub(crate) fn fps_has_combat_weapon(&self) -> bool {
+        self.answers.fps_has_combat_weapon
+    }
+
+    pub(crate) fn fps_has_chrono_jump(&self) -> bool {
+        self.answers.fps_has_chrono_jump
+    }
+
+    pub(crate) fn fps_robot_operational(&self) -> bool {
+        self.answers.fps_robot_operational
+    }
+
+    pub(crate) fn ammo_counts(&self) -> Option<(i32, i32)> {
+        self.answers.ammo
+    }
+
+    pub(crate) fn gattling_stage(&self) -> u8 {
+        self.answers.gattling_stage
+    }
+
+    pub(crate) fn gattling_value(&self) -> i32 {
+        self.answers.gattling_value
+    }
+
+    pub(crate) fn miner_cargo_telemetry(&self) -> Option<(i32, i32, i32)> {
+        self.answers.miner_cargo
+    }
+
+    pub(crate) fn parasite_eater(&self) -> Option<u64> {
+        self.answers.parasite_eater
     }
 
     /// `GameEntity::voxel_recoil`, which the pose holds.
@@ -977,12 +1054,27 @@ impl Cloak {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpawnManager {
     docked: usize,
+    total: usize,
+    ready_mask: u8,
+    regen_progress: Option<f32>,
 }
 
 impl SpawnManager {
     /// `SpawnManagerClass::CountDockedSpawns` (`0x006B7D50`).
     pub(crate) fn count_docked_spawns(&self) -> usize {
         self.docked
+    }
+
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    pub(crate) fn ready_mask(&self) -> u8 {
+        self.ready_mask
+    }
+
+    pub(crate) fn regen_progress(&self) -> Option<f32> {
+        self.regen_progress
     }
 }
 
@@ -1016,14 +1108,22 @@ impl Tether {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PassengerRole {
     inside_transport: bool,
+    occupants_count: u16,
+    cargo_count: u16,
+    bunker_occupied: bool,
     #[cfg(feature = "phobos")]
     cargo: Option<Cargo>,
 }
 
 impl PassengerRole {
-    fn of(role: &crate::sim::passenger::PassengerRole) -> Self {
+    fn of(role: &crate::sim::passenger::PassengerRole, bunker_occupied: bool) -> Self {
         Self {
             inside_transport: role.is_inside_transport(),
+            occupants_count: role.occupants().count().clamp(0, i32::from(u16::MAX)) as u16,
+            cargo_count: role
+                .cargo()
+                .map_or(0, |c| c.count().min(u32::from(u16::MAX)) as u16),
+            bunker_occupied,
             #[cfg(feature = "phobos")]
             cargo: role.cargo().map(|cargo| Cargo {
                 count: cargo.count(),
@@ -1034,6 +1134,18 @@ impl PassengerRole {
 
     pub(crate) fn is_inside_transport(&self) -> bool {
         self.inside_transport
+    }
+
+    pub(crate) fn occupants_count(&self) -> u16 {
+        self.occupants_count
+    }
+
+    pub(crate) fn cargo_count(&self) -> u16 {
+        self.cargo_count
+    }
+
+    pub(crate) fn bunker_occupied(&self) -> bool {
+        self.bunker_occupied
     }
 
     #[cfg(feature = "phobos")]
@@ -1184,6 +1296,8 @@ pub(crate) struct PresentationFrame {
     /// Object+88's held canopy identities, copied from GameEntity at capture.
     /// The frame rebuilds this sparse lookup each time; ordinary objects add no entry.
     parachute_animations: crate::util::lookup_hash::LookupMap<u64, u64>,
+    /// Embarked `(passenger_id, host_id, kind)` entries captured for garrisoned buildings, bunkers, and transports.
+    embarked_hosts: Vec<(u64, u64, crate::sim::world::FpsEmbarkedKind)>,
     /// What the scene's other drawers read of the world's objects
     /// (`frame_scene`).
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
@@ -1262,6 +1376,29 @@ impl PresentationFrame {
                     .map(|animation| (entity.stable_id(), animation))
             })
             .collect();
+        let mut embarked_hosts = Vec::new();
+        for entity in sim.entities().values() {
+            if !entity.lifecycle.object_alive()
+                || entity.lifecycle.in_limbo()
+                || entity.health.current() <= 0
+            {
+                continue;
+            }
+            let hid = entity.stable_id();
+            if entity.category() == EntityCategory::Structure {
+                for &oid in entity.passenger_role().occupants().ids() {
+                    embarked_hosts.push((oid, hid, crate::sim::world::FpsEmbarkedKind::Garrison));
+                }
+            }
+            if let Some(bid) = entity.bunker.occupant() {
+                embarked_hosts.push((bid, hid, crate::sim::world::FpsEmbarkedKind::Bunker));
+            }
+            if let Some(cargo) = entity.passenger_role().cargo() {
+                for &pid in cargo.passengers() {
+                    embarked_hosts.push((pid, hid, crate::sim::world::FpsEmbarkedKind::Transport));
+                }
+            }
+        }
         let psychic_detection = at.psychic.is_some();
         let mut ids = Vec::with_capacity(objects.len());
         let mut spans = Vec::with_capacity(objects.len());
@@ -1290,6 +1427,7 @@ impl PresentationFrame {
             resources: CapturedRules(Some(runtime.resources.clone())),
             anim_coords,
             parachute_animations,
+            embarked_hosts,
             scene,
             psychic_detection,
         }
@@ -1349,6 +1487,89 @@ impl PresentationFrame {
     /// `GameEntity::parachute_animation` of object `id` at capture.
     pub(crate) fn parachute_animation(&self, id: u64) -> Option<u64> {
         self.parachute_animations.get(&id).copied()
+    }
+
+    /// Host entity id for a Terror Drone riding inside a vehicle (`Simulation::fps_parasite_host`).
+    pub(crate) fn fps_parasite_host(&self, drone_id: u64) -> Option<u64> {
+        let drone = self.object(drone_id)?;
+        if !drone.is_object_alive() || !drone.in_limbo() {
+            return None;
+        }
+        self.objects.iter().find_map(|victim| {
+            let vid = victim.stable_id();
+            (vid != drone_id
+                && victim.is_object_alive()
+                && !victim.in_limbo()
+                && victim.health.current() > 0
+                && victim.parasite_eater() == Some(drone_id))
+            .then_some(vid)
+        })
+    }
+
+    /// Host `(host_id, kind)` for a piloted infantry/vehicle garrisoned inside a structure or transport.
+    pub(crate) fn fps_embarked_host(
+        &self,
+        unit_id: u64,
+    ) -> Option<(u64, crate::sim::world::FpsEmbarkedKind)> {
+        let unit = self.object(unit_id)?;
+        if !unit.is_object_alive() || !unit.in_limbo() {
+            return None;
+        }
+        self.embarked_hosts
+            .iter()
+            .find(|&&(pid, _, _)| pid == unit_id)
+            .map(|&(_, hid, kind)| (hid, kind))
+    }
+
+    /// FPS HUD telemetry resolved from captured [`ObjectRecord`]s plus live/presentation
+    /// simulation state (works even when the simulation runtime is lent to the worker).
+    pub(crate) fn fps_hud_telemetry(
+        &self,
+        unit_id: u64,
+        sim: &Simulation,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> crate::sim::world::FpsHudTelemetry {
+        let Some(ent) = self.object(unit_id) else {
+            return crate::sim::world::FpsHudTelemetry::default();
+        };
+        let obj = sim.object_type(ent.type_ref(), rules);
+        let owner = ent.owner();
+        let spawner = ent.spawn_manager.map(|sm| {
+            (
+                sm.count_docked_spawns() as i32,
+                sm.total() as i32,
+                sm.regen_progress(),
+            )
+        });
+        let miner_cargo = ent.miner_cargo_telemetry();
+        let is_refinery = ent.category() == EntityCategory::Structure
+            && obj.is_some_and(|o| o.refinery || o.ore_purifier);
+        let refinery_count = if miner_cargo.is_some() || is_refinery {
+            self.structures
+                .iter()
+                .filter_map(|&slot| self.objects.get(slot))
+                .filter(|b| {
+                    b.owner() == owner
+                        && b.is_object_alive()
+                        && !b.in_limbo()
+                        && b.health.current() > 0
+                        && sim.object_type(b.type_ref(), rules).is_some_and(|o| o.refinery)
+                })
+                .count()
+        } else {
+            0
+        };
+        sim.fps_hud_telemetry_from_parts(
+            unit_id,
+            owner,
+            ent.category(),
+            ent.type_ref(),
+            rules,
+            spawner,
+            ent.ammo_counts(),
+            miner_cargo,
+            refinery_count,
+        )
     }
 
     /// Whether `object` stands for its own sound handles

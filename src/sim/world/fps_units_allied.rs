@@ -2744,6 +2744,8 @@ Armor=heavy
 Speed=4
 Naval=yes
 Parasiteable=yes
+Primary=155mm
+Secondary=ASWLauncher
 Spawns=ASW
 SpawnsNumber=1
 [CARRIER]
@@ -2751,6 +2753,7 @@ Strength=800
 Armor=heavy
 Speed=4
 Naval=yes
+Primary=HornetLauncher
 Spawns=HORNET
 SpawnsNumber=2
 [AMCV]
@@ -2777,11 +2780,13 @@ Strength=100
 Armor=light
 Speed=12
 Ammo=2
+Locomotor={4A582746-9839-11d1-B709-00A024DDAFD1}
 [ASW]
 Strength=80
 Armor=light
 Speed=10
 Ammo=1
+Locomotor={4A582746-9839-11d1-B709-00A024DDAFD1}
 [GAPOWR]
 Strength=750
 Armor=wood
@@ -2859,6 +2864,26 @@ ROF=60
 Range=3
 Projectile=Invisible
 Warhead=SquidWH
+[HornetLauncher]
+Damage=1
+ROF=10
+Range=25
+Spawner=yes
+Projectile=Invisible
+Warhead=SA
+[155mm]
+Damage=60
+ROF=50
+Range=8
+Projectile=Invisible
+Warhead=SA
+[ASWLauncher]
+Damage=1
+ROF=10
+Range=25
+Spawner=yes
+Projectile=Invisible
+Warhead=SA
 "#;
 
     fn scene() -> (Simulation, RuleSet, OverlayTypeRegistry) {
@@ -3286,7 +3311,8 @@ Warhead=SquidWH
     fn fps_crushing_kills_plain_infantry_but_not_a_deployed_ggi() {
         let (mut sim, rules, registry) = scene();
         let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 10, 10);
-        let gi = spawn(&mut sim, &rules, "GI", "Russians", 10, 10);
+        let gi = spawn(&mut sim, &rules, "GI", "Russians", 11, 10);
+        move_to_cell(&mut sim, tank, (11, 10));
         assert_eq!(
             fps_step_vehicle_crush(
                 &mut sim,
@@ -3300,12 +3326,13 @@ Warhead=SquidWH
         assert!(is_consumed(&sim, gi));
 
         let shielded_tank = spawn(&mut sim, &rules, "MTNK", "Americans", 12, 12);
-        let ggi = spawn(&mut sim, &rules, "GGI", "Russians", 12, 12);
+        let ggi = spawn(&mut sim, &rules, "GGI", "Russians", 13, 12);
         sim.substrate
             .entities
             .get_mut(ggi)
             .unwrap()
             .set_infantry_deploy_crush_immunity(1);
+        move_to_cell(&mut sim, shielded_tank, (13, 12));
         assert_eq!(
             fps_step_vehicle_crush(
                 &mut sim,
@@ -3893,6 +3920,7 @@ Warhead=SquidWH
                 .map_or(0, |c| c.count()),
             0
         );
+        move_to_cell(&mut sim, gi, (20, 20));
         let empty_takeoff = fps_allied_interact_f(
             &mut sim,
             shad,
@@ -3994,8 +4022,9 @@ Warhead=SquidWH
             .register(HouseState::new(americans, 0, None, true, 10_000, 10));
         let target = spawn(&mut sim, &rules, "GAPOWR", "Americans", 16, 10);
 
-        for kind in ["ENGI", "SPY", "AMCV", "CMIN", "LCRF"] {
-            let unit = spawn(&mut sim, &rules, kind, "Americans", 10, 10);
+        for (idx, kind) in ["ENGI", "SPY", "AMCV", "CMIN", "LCRF"].into_iter().enumerate() {
+            let rx = 10 + idx as u16;
+            let unit = spawn(&mut sim, &rules, kind, "Americans", rx, 10);
             assert!(
                 !sim.fps_entity_has_combat_weapon(unit, &rules),
                 "{kind} must not report a combat weapon"
@@ -4005,7 +4034,7 @@ Warhead=SquidWH
             let shot = sim.spawn_fps_bullet_with_target(
                 unit,
                 Some(target),
-                [10.5, 0.5, 10.5],
+                [f32::from(rx) + 0.5, 0.5, 10.5],
                 [1.0, 0.0, 0.0],
                 &rules,
                 [1.0, 0.8, 0.2],
@@ -4242,6 +4271,113 @@ Warhead=SquidWH
         assert!(
             sim.substrate.entities.get(rock).unwrap().health.current() < 125,
             "shot through flying trooper body center must hit"
+        );
+    }
+
+    #[test]
+    fn destroyer_and_flak_track_shoot_along_aim_without_homing_arc() {
+        let mut extra = ALLIED_FPS_RULES.to_string();
+        extra.push_str(
+            "\n15=HTK\n\
+             [FlakTrackWeapon]\nDamage=25\nROF=20\nRange=8\nWarhead=AP\nProjectile=FlakProj\n\
+             [FlakProj]\nAA=yes\nAG=yes\n\
+             [HTK]\nStrength=180\nArmor=light\nSpeed=8\nPrimary=FlakTrackWeapon\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let rules = RuleSet::from_ini_str(&extra).unwrap();
+        let registry = rules.overlay_registry().clone();
+        let mut sim = Simulation::new();
+        let terrain = crate::map::resolved_terrain::ResolvedTerrainGrid::flat_for_test(40, 40, 0);
+        *sim.resolved_terrain_mut_for_test() = Some(terrain);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+
+        let dest = spawn(&mut sim, &rules, "DEST", "Americans", 10, 10);
+        sim.set_fps_controlled_entity(Some(dest));
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
+            dest,
+            None,
+            [10.5, 0.6, 10.5],
+            [1.0, 0.0, 0.0],
+            &rules,
+            [1.0, 0.8, 0.2],
+            false,
+        );
+        let dest_b = sim.fps_bullets().last().expect("DEST 155mm shell");
+        assert_eq!(dest_b.homing_turn_rad, 0.0, "DEST 155mm must not home");
+        assert!(dest_b.vel[1].abs() < 1e-4, "DEST 155mm must fire straight along aim dir: {:?}", dest_b.vel);
+
+        let htk = spawn(&mut sim, &rules, "HTK", "Americans", 15, 15);
+        sim.set_fps_controlled_entity(Some(htk));
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
+            htk,
+            None,
+            [15.5, 0.6, 15.5],
+            [0.0, 0.0, 1.0],
+            &rules,
+            [1.0, 0.6, 0.2],
+            false,
+        );
+        let htk_b = sim.fps_bullets().last().expect("HTK flak shell");
+        assert_eq!(htk_b.homing_turn_rad, 0.0, "HTK flak must fire straight without curving");
+        assert!(htk_b.vel[1].abs() < 1e-4, "HTK flak must not flare upward: {:?}", htk_b.vel);
+
+        let _ = registry;
+    }
+
+    #[test]
+    fn garrisoned_infantry_keeps_embarked_host_and_fires_weapon() {
+        let mut extra = ALLIED_FPS_RULES.to_string();
+        extra.push_str(
+            "\n[BuildingTypes]\n0=CACIV\n\
+             [CACIV]\nStrength=600\nArmor=concrete\nTechLevel=-1\nCanBeOccupied=yes\nMaxNumberOccupants=4\nFoundation=2x2\n",
+        );
+        let rules = RuleSet::from_ini_str(&extra).unwrap();
+        let registry = rules.overlay_registry().clone();
+        let mut sim = Simulation::new();
+        let terrain = crate::map::resolved_terrain::ResolvedTerrainGrid::flat_for_test(40, 40, 0);
+        *sim.resolved_terrain_mut_for_test() = Some(terrain);
+        let americans = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 10_000, 10));
+
+        let building = spawn_building(&mut sim, &rules, "CACIV", "Neutral", 12, 12);
+        let gi = spawn_inf(&mut sim, &rules, "GI", "Americans", 12, 12);
+        let entered = add_garrison_occupant(
+            &mut sim,
+            &rules,
+            gi,
+            building,
+            Some(&registry),
+            FrameEffects::default(),
+        )
+        .unwrap();
+        assert!(entered);
+        assert_eq!(
+            sim.fps_embarked_host(gi),
+            Some((building, crate::sim::world::FpsEmbarkedKind::Garrison))
+        );
+        assert!(sim.fps_entity_has_combat_weapon(gi, &rules));
+
+        sim.set_fps_controlled_entity(Some(gi));
+        sim.fps_fire_cooldown_ticks = 0;
+        let shot = sim.spawn_fps_bullet_with_target(
+            gi,
+            None,
+            [13.0, 1.4, 13.0],
+            [1.0, 0.0, 0.0],
+            &rules,
+            [1.0, 0.9, 0.4],
+            false,
+        );
+        assert!(shot.is_some(), "garrisoned soldier must fire cleanly from inside building");
+        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        assert_eq!(
+            sim.substrate.entities.get(building).unwrap().health.current(),
+            600,
+            "shot fired from garrison must not strike own host building"
         );
     }
 }

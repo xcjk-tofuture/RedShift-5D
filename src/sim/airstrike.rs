@@ -678,6 +678,19 @@ impl crate::sim::world::ObjectSubstrate {
         self.entities.get(owner)?.airstrike.manager.as_deref()
     }
 
+    /// Current airstrike target locked by `owner`'s manager, if any.
+    pub(crate) fn airstrike_target(&self, owner: u64) -> Option<u64> {
+        self.airstrike_manager(owner).and_then(|m| m.target)
+    }
+
+    /// All owner entity ids currently holding an active airstrike target.
+    pub(crate) fn active_airstrike_target_owners(&self) -> Vec<u64> {
+        self.entities
+            .iter_sorted()
+            .filter_map(|(id, _)| self.airstrike_target(id).map(|_| id))
+            .collect()
+    }
+
     /// Whether `target` is a Structure whose strike owner's manager targets it.
     pub(crate) fn airstrike_tint_active(&self, target: u64) -> bool {
         self.entities

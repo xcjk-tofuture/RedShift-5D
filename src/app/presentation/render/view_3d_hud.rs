@@ -42,15 +42,109 @@ pub(super) struct HudEntityAnchor {
     pub fog_visible: bool,
     pub selected: bool,
     pub hp_bar: Option<(f32, [f32; 3])>,
+    pub garrison: Option<(u16, u16)>,
     pub is_friendly: bool,
     pub attacked_recently: bool,
     pub dist_to_focus: f32,
 }
 
+fn screen_to_ndc(viewport_rect: [u32; 4], px: f32, py: f32, ndc_z: f32) -> Vec3 {
+    let vw = viewport_rect[2].max(1) as f32;
+    let vh = viewport_rect[3].max(1) as f32;
+    let sx = px.round();
+    let sy = py.round();
+    let nx = ((sx - viewport_rect[0] as f32) / vw) * 2.0 - 1.0;
+    let ny = 1.0 - ((sy - viewport_rect[1] as f32) / vh) * 2.0;
+    Vec3::new(nx, ny, ndc_z)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ndc_rect(
+    verts: &mut Vec<FxVertex3D>,
+    viewport_rect: [u32; 4],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    ndc_z: f32,
+    col: [f32; 4],
+) {
+    let p00 = screen_to_ndc(viewport_rect, x0, y0, ndc_z);
+    let p10 = screen_to_ndc(viewport_rect, x1, y0, ndc_z);
+    let p11 = screen_to_ndc(viewport_rect, x1, y1, ndc_z);
+    let p01 = screen_to_ndc(viewport_rect, x0, y1, ndc_z);
+    let norm = [0.0, 1.0, 0.0];
+    let uv = [0.0, -10.0];
+    let v00 = FxVertex3D { pos: p00.to_array(), normal: norm, uv, color: col };
+    let v10 = FxVertex3D { pos: p10.to_array(), normal: norm, uv, color: col };
+    let v11 = FxVertex3D { pos: p11.to_array(), normal: norm, uv, color: col };
+    let v01 = FxVertex3D { pos: p01.to_array(), normal: norm, uv, color: col };
+    verts.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ndc_text(
+    solid_verts: &mut Vec<FxVertex3D>,
+    viewport_rect: [u32; 4],
+    txt: &str,
+    cx: f32,
+    cy: f32,
+    px: f32,
+    z_shadow: f32,
+    z_fg: f32,
+    shadow_col: [f32; 4],
+    col: [f32; 4],
+) {
+    let px = px.round().max(1.0);
+    let chars: Vec<char> = txt.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let total_w = chars.len() as f32 * (4.0 * px) - px;
+    let start_x = (cx - total_w * 0.5).round();
+    let top_y = (cy - 2.5 * px).round();
+    for pass_fg in [false, true] {
+        for (ci, &ch) in chars.iter().enumerate() {
+            let rows = glyph_3x5(ch);
+            let bx = start_x + ci as f32 * 4.0 * px;
+            for (ry, &bits) in rows.iter().enumerate() {
+                for rx in 0..3 {
+                    if (bits & (1 << (2 - rx))) != 0 {
+                        let x0 = bx + rx as f32 * px;
+                        let y0 = top_y + ry as f32 * px;
+                        if !pass_fg {
+                            push_ndc_rect(
+                                solid_verts,
+                                viewport_rect,
+                                x0 + 1.0,
+                                y0 + 1.0,
+                                x0 + px + 1.0,
+                                y0 + px + 1.0,
+                                z_shadow,
+                                shadow_col,
+                            );
+                        } else {
+                            push_ndc_rect(
+                                solid_verts,
+                                viewport_rect,
+                                x0,
+                                y0,
+                                x0 + px,
+                                y0 + px,
+                                z_fg,
+                                col,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ScreenHud {
     viewport_rect: [u32; 4],
     view_proj: Mat4,
-    inv_vp: Mat4,
 }
 
 impl ScreenHud {
@@ -58,7 +152,6 @@ impl ScreenHud {
         Self {
             viewport_rect,
             view_proj,
-            inv_vp: view_proj.inverse(),
         }
     }
 
@@ -81,21 +174,6 @@ impl ScreenHud {
         Some([sx, sy])
     }
 
-    fn unproj_z(&self, px: f32, py: f32, ndc_z: f32) -> Vec3 {
-        let vw = self.viewport_rect[2].max(1) as f32;
-        let vh = self.viewport_rect[3].max(1) as f32;
-        let sx = px.round();
-        let sy = py.round();
-        let nx = ((sx - self.viewport_rect[0] as f32) / vw) * 2.0 - 1.0;
-        let ny = 1.0 - ((sy - self.viewport_rect[1] as f32) / vh) * 2.0;
-        let clip = self.inv_vp * glam::Vec4::new(nx, ny, ndc_z, 1.0);
-        if clip.w.abs() > 1e-5 {
-            Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
-        } else {
-            Vec3::ZERO
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn rect(
         &self,
@@ -107,24 +185,14 @@ impl ScreenHud {
         ndc_z: f32,
         col: [f32; 4],
     ) {
-        let p00 = self.unproj_z(x0, y0, ndc_z);
-        let p10 = self.unproj_z(x1, y0, ndc_z);
-        let p11 = self.unproj_z(x1, y1, ndc_z);
-        let p01 = self.unproj_z(x0, y1, ndc_z);
-        let norm = [0.0, 1.0, 0.0];
-        let uv = [0.0, -10.0];
-        let v00 = FxVertex3D { pos: p00.to_array(), normal: norm, uv, color: col };
-        let v10 = FxVertex3D { pos: p10.to_array(), normal: norm, uv, color: col };
-        let v11 = FxVertex3D { pos: p11.to_array(), normal: norm, uv, color: col };
-        let v01 = FxVertex3D { pos: p01.to_array(), normal: norm, uv, color: col };
-        verts.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+        push_ndc_rect(verts, self.viewport_rect, x0, y0, x1, y1, ndc_z, col);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn text(
         &self,
         shadow_verts: &mut Vec<FxVertex3D>,
-        verts: &mut Vec<FxVertex3D>,
+        _verts: &mut Vec<FxVertex3D>,
         txt: &str,
         cx: f32,
         cy: f32,
@@ -133,25 +201,18 @@ impl ScreenHud {
         z_fg: f32,
         col: [f32; 4],
     ) {
-        let chars: Vec<char> = txt.chars().collect();
-        let total_w = chars.len() as f32 * (4.0 * px) - px;
-        let start_x = (cx - total_w * 0.5).round();
-        let top_y = (cy - 2.5 * px).round();
-        let shadow_col = [0.02, 0.03, 0.04, 0.94];
-        for (ci, &ch) in chars.iter().enumerate() {
-            let rows = glyph_3x5(ch);
-            let bx = start_x + ci as f32 * 4.0 * px;
-            for (ry, &bits) in rows.iter().enumerate() {
-                for rx in 0..3 {
-                    if (bits & (1 << (2 - rx))) != 0 {
-                        let x0 = bx + rx as f32 * px;
-                        let y0 = top_y + ry as f32 * px;
-                        self.rect(shadow_verts, x0 + 1.0, y0 + 1.0, x0 + px + 1.0, y0 + px + 1.0, z_shadow, shadow_col);
-                        self.rect(verts, x0, y0, x0 + px, y0 + px, z_fg, col);
-                    }
-                }
-            }
-        }
+        push_ndc_text(
+            shadow_verts,
+            self.viewport_rect,
+            txt,
+            cx,
+            cy,
+            px,
+            z_shadow,
+            z_fg,
+            [0.02, 0.03, 0.04, 0.94],
+            col,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -293,6 +354,7 @@ pub(super) fn append_3d_tactical_aids(
                 None,
                 crate::sim::combat::veterancy::VeterancyRank::Rookie,
                 now_secs,
+                fx_add_verts,
                 hud_solid_verts,
                 hud_add_verts,
             );
@@ -475,9 +537,14 @@ pub(super) fn append_3d_tactical_aids(
         badges.white_rects.extend(label.rectangles);
         badges.font_glyphs.extend(label.text);
     };
+    let cam_3d_hud = &state.match_state.input.camera_3d;
     for entity in frame.objects() {
         let id = entity.stable_id();
-        if !entity.is_object_alive() || entity.in_limbo() || Some(id) == fps_unit_id {
+        if !entity.is_object_alive()
+            || entity.in_limbo()
+            || Some(id) == fps_unit_id
+            || (!cam_3d_hud.fps_third_person && cam_3d_hud.fps_garrison_host_id == Some(id))
+        {
             continue;
         }
         let Some(anchor) = anchor_by_id.get(&id) else {
@@ -534,18 +601,20 @@ pub(super) fn append_3d_tactical_aids(
                 let mut bar_left_top = None;
                 if let Some((hp_ratio, hp_col)) = anchor.hp_bar {
                     let near_fov_r = if fps_active { 20.0 } else { 16.0 };
+                    let has_occupied_garrison = anchor.garrison.is_some_and(|(cur, _)| cur > 0);
                     let show_hp = !is_fps_1p_self
                         && in_screen
                         && (anchor.selected
                             || anchor.attacked_recently
                             || is_aimed
+                            || has_occupied_garrison
                             || (anchor.is_friendly && anchor.dist_to_focus <= 38.0)
                             || anchor.dist_to_focus <= near_fov_r
                             || (hp_ratio < 0.999 && anchor.dist_to_focus <= 28.0));
                     if show_hp {
                         let focused = anchor.selected || anchor.attacked_recently || is_aimed;
-                        let alpha = if focused { 0.86 } else { 0.48 };
-                        let bg_alpha = if focused { 0.88 } else { 0.50 };
+                        let alpha = if focused || has_occupied_garrison { 0.88 } else { 0.48 };
+                        let bg_alpha = if focused || has_occupied_garrison { 0.90 } else { 0.50 };
                         let bar_w = match cat {
                             EntityCategory::Infantry => 22.0,
                             EntityCategory::Structure => {
@@ -554,7 +623,7 @@ pub(super) fn append_3d_tactical_aids(
                             }
                             _ => 30.0,
                         };
-                        let bar_h = if focused { 4.5 } else { 3.5 };
+                        let bar_h = if focused || has_occupied_garrison { 4.5 } else { 3.5 };
                         let x0 = (sx - bar_w * 0.5).round();
                         let x1 = x0 + bar_w;
                         let y0 = (stack_y - bar_h).round();
@@ -566,11 +635,11 @@ pub(super) fn append_3d_tactical_aids(
                         } else {
                             [0.03, 0.04, 0.06, bg_alpha]
                         };
-                        screen_hud.rect(fx_solid_verts, x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, 0.246, border_col);
-                        screen_hud.rect(fx_solid_verts, x0, y0, x1, y1, 0.242, [0.06, 0.08, 0.11, bg_alpha]);
+                        screen_hud.rect(hud_solid_verts, x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0, 0.246, border_col);
+                        screen_hud.rect(hud_solid_verts, x0, y0, x1, y1, 0.242, [0.06, 0.08, 0.11, bg_alpha]);
                         let swatch_w = 4.0;
                         screen_hud.rect(
-                            fx_solid_verts,
+                            hud_solid_verts,
                             x0,
                             y0,
                             x0 + swatch_w,
@@ -582,7 +651,7 @@ pub(super) fn append_3d_tactical_aids(
                         let track_w = (x1 - track_x0).max(4.0);
                         let fill_w = (track_w * hp_ratio).max(2.0);
                         screen_hud.rect(
-                            fx_solid_verts,
+                            hud_solid_verts,
                             track_x0,
                             y0,
                             track_x0 + fill_w,
@@ -590,6 +659,59 @@ pub(super) fn append_3d_tactical_aids(
                             0.232,
                             [hp_col[0], hp_col[1], hp_col[2], alpha],
                         );
+                        if let Some((occ_cur, occ_max)) = anchor.garrison
+                            && occ_max > 0
+                            && (occ_cur > 0 || focused)
+                        {
+                            let slots = usize::from(occ_max.max(occ_cur).min(10)).max(1);
+                            let filled = ((usize::from(occ_cur) * slots + usize::from(occ_max).saturating_sub(1))
+                                / usize::from(occ_max.max(1)))
+                            .clamp(usize::from(occ_cur > 0), slots);
+                            let slot_y0 = y1 + 2.0;
+                            let slot_y1 = slot_y0 + 3.5;
+                            screen_hud.rect(
+                                hud_solid_verts,
+                                x0 - 1.0,
+                                slot_y0 - 1.0,
+                                x1 + 1.0,
+                                slot_y1 + 1.0,
+                                0.245,
+                                [0.03, 0.04, 0.06, bg_alpha],
+                            );
+                            let gap = if slots >= 8 { 1.0 } else { 1.5 };
+                            let inner_w = (x1 - x0 - gap * (slots.saturating_sub(1) as f32)).max(slots as f32);
+                            let sw = inner_w / slots as f32;
+                            let occ_fill = [
+                                anchor.house_rgb[0].max(0.28),
+                                anchor.house_rgb[1].max(0.88),
+                                anchor.house_rgb[2].max(0.55),
+                                alpha.max(0.88),
+                            ];
+                            for i in 0..slots {
+                                let sx0 = x0 + (i as f32) * (sw + gap);
+                                let sx1 = (sx0 + sw).min(x1);
+                                let scol = if i < filled {
+                                    occ_fill
+                                } else {
+                                    [0.14, 0.17, 0.22, bg_alpha]
+                                };
+                                screen_hud.rect(hud_solid_verts, sx0, slot_y0, sx1, slot_y1, 0.230, scol);
+                            }
+                            if occ_cur > 0 {
+                                let cnt_txt = format!("{occ_cur}/{occ_max}");
+                                screen_hud.text(
+                                    hud_solid_verts,
+                                    hud_add_verts,
+                                    &cnt_txt,
+                                    sx,
+                                    slot_y1 + 5.5,
+                                    1.2,
+                                    0.226,
+                                    0.220,
+                                    [0.92, 0.98, 1.0, 0.96],
+                                );
+                            }
+                        }
                         bar_right_opt = Some((x1 + 9.0, (y0 + y1) * 0.5));
                         bar_left_top = Some((x0, y0));
                         stack_y -= 12.0;
@@ -706,7 +828,7 @@ pub(super) fn append_3d_tactical_aids(
                     let bx0 = wx_right - 13.0;
                     let by0 = wy_top - 3.0;
                     screen_hud.rect(
-                        fx_solid_verts,
+                        hud_solid_verts,
                         bx0 - 1.0,
                         by0 - 1.0,
                         bx0 + 10.0,
@@ -732,7 +854,7 @@ pub(super) fn append_3d_tactical_aids(
                                 let px0 = bx0 + rx as f32;
                                 let py0 = by0 + ry as f32;
                                 screen_hud.rect(
-                                    fx_solid_verts,
+                                    hud_solid_verts,
                                     px0,
                                     py0,
                                     px0 + 1.0,
@@ -1367,70 +1489,25 @@ pub(super) fn append_3d_tactical_aids(
         let vpw_pop = viewport_rect[2].max(1) as f32;
         let vph_pop = viewport_rect[3].max(1) as f32;
         let pop_digit = |px_solid: &mut Vec<FxVertex3D>,
-                         px_add: &mut Vec<FxVertex3D>,
+                         _px_add: &mut Vec<FxVertex3D>,
                          txt: &str,
                          cx: f32,
                          cy: f32,
                          px: f32,
                          col: [f32; 4]| {
-            let chars: Vec<char> = txt.chars().collect();
-            let total_w = chars.len() as f32 * (4.0 * px) - px;
-            let start_x = (cx - total_w * 0.5).round();
-            let top_y = (cy - 2.5 * px).round();
             let shadow_col = [0.02, 0.03, 0.04, 0.92 * col[3]];
-            for (ci, &ch) in chars.iter().enumerate() {
-                let rows = glyph_3x5(ch);
-                let bx = start_x + ci as f32 * 4.0 * px;
-                for (ry, &bits) in rows.iter().enumerate() {
-                    for rx in 0..3 {
-                        if (bits & (1 << (2 - rx))) != 0 {
-                            let x0 = bx + rx as f32 * px;
-                            let y0 = top_y + ry as f32 * px;
-                            let sx1 = (x0 + 1.0).round();
-                            let sy1 = (y0 + 1.0).round();
-                            let nx0 = ((sx1 - vx0_pop) / vpw_pop) * 2.0 - 1.0;
-                            let nx1 = (((sx1 + px) - vx0_pop) / vpw_pop) * 2.0 - 1.0;
-                            let ny0 = 1.0 - ((sy1 - vy0_pop) / vph_pop) * 2.0;
-                            let ny1 = 1.0 - (((sy1 + px) - vy0_pop) / vph_pop) * 2.0;
-                            let inv_vp = view_proj.inverse();
-                            let unproj = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-                                let c = inv_vp * glam::Vec4::new(nx, ny, nz, 1.0);
-                                if c.w.abs() > 1e-5 { [c.x / c.w, c.y / c.w, c.z / c.w] } else { [0.0; 3] }
-                            };
-                            let nrm = [0.0, 1.0, 0.0];
-                            let uv = [0.0, -10.0];
-                            let p00 = unproj(nx0, ny0, 0.018);
-                            let p10 = unproj(nx1, ny0, 0.018);
-                            let p11 = unproj(nx1, ny1, 0.018);
-                            let p01 = unproj(nx0, ny1, 0.018);
-                            px_solid.extend_from_slice(&[
-                                FxVertex3D { pos: p00, normal: nrm, uv, color: shadow_col },
-                                FxVertex3D { pos: p10, normal: nrm, uv, color: shadow_col },
-                                FxVertex3D { pos: p11, normal: nrm, uv, color: shadow_col },
-                                FxVertex3D { pos: p00, normal: nrm, uv, color: shadow_col },
-                                FxVertex3D { pos: p11, normal: nrm, uv, color: shadow_col },
-                                FxVertex3D { pos: p01, normal: nrm, uv, color: shadow_col },
-                            ]);
-                            let ax0 = ((x0.round() - vx0_pop) / vpw_pop) * 2.0 - 1.0;
-                            let ax1 = (((x0.round() + px) - vx0_pop) / vpw_pop) * 2.0 - 1.0;
-                            let ay0 = 1.0 - ((y0.round() - vy0_pop) / vph_pop) * 2.0;
-                            let ay1 = 1.0 - (((y0.round() + px) - vy0_pop) / vph_pop) * 2.0;
-                            let q00 = unproj(ax0, ay0, 0.008);
-                            let q10 = unproj(ax1, ay0, 0.008);
-                            let q11 = unproj(ax1, ay1, 0.008);
-                            let q01 = unproj(ax0, ay1, 0.008);
-                            px_add.extend_from_slice(&[
-                                FxVertex3D { pos: q00, normal: nrm, uv, color: col },
-                                FxVertex3D { pos: q10, normal: nrm, uv, color: col },
-                                FxVertex3D { pos: q11, normal: nrm, uv, color: col },
-                                FxVertex3D { pos: q00, normal: nrm, uv, color: col },
-                                FxVertex3D { pos: q11, normal: nrm, uv, color: col },
-                                FxVertex3D { pos: q01, normal: nrm, uv, color: col },
-                            ]);
-                        }
-                    }
-                }
-            }
+            push_ndc_text(
+                px_solid,
+                viewport_rect,
+                txt,
+                cx,
+                cy,
+                px,
+                0.018,
+                0.008,
+                shadow_col,
+                col,
+            );
         };
         let pop_fog_enabled = cam_3d.fog_enabled && !state.match_state.sandbox_full_visibility;
         let pop_sim = state.match_state.sim_runtime.presentation().map(|rt| &rt.simulation);
@@ -1599,6 +1676,7 @@ pub(super) fn append_3d_tactical_aids(
             cockpit_cat_val,
             cockpit_vet_rank,
             now_secs,
+            fx_add_verts,
             hud_solid_verts,
             hud_add_verts,
         );
@@ -1692,6 +1770,7 @@ fn append_fps_crosshair(
     cockpit_cat: Option<EntityCategory>,
     vet_rank: crate::sim::combat::veterancy::VeterancyRank,
     now_secs: f64,
+    world_fx_add_verts: &mut Vec<FxVertex3D>,
     fx_solid_verts: &mut Vec<FxVertex3D>,
     fx_add_verts: &mut Vec<FxVertex3D>,
 ) {
@@ -1728,7 +1807,7 @@ fn append_fps_crosshair(
         let ty = sample_terrain_world_y(live_terrain, bx, bz) + 0.10;
         let drop_pos = Vec3::new(bx, ty, bz);
         push_terrain_ring(
-            fx_add_verts,
+            world_fx_add_verts,
             live_terrain,
             [bx, bz],
             2.2,
@@ -1737,7 +1816,7 @@ fn append_fps_crosshair(
             [1.0, 0.62, 0.16, 0.85],
             0.08,
         );
-        push_target_reticle_3d(fx_add_verts, drop_pos, 0.50, [1.0, 0.82, 0.24, 0.94], now_secs as f32 * 2.0);
+        push_target_reticle_3d(world_fx_add_verts, drop_pos, 0.50, [1.0, 0.82, 0.24, 0.94], now_secs as f32 * 2.0);
     } else if let Some((tx, tz, _)) = camera_3d::screen_to_ray_world_cell(state, mid_x, mid_y) {
         let in_bounds = live_terrain.map_or(true, |t| {
             tx >= 0.0
@@ -1755,9 +1834,9 @@ fn append_fps_crosshair(
         if in_bounds && dist_sq <= max_range * max_range {
             let ty = sample_terrain_world_y(live_terrain, tx, tz) + 0.10;
             let hit_pos = Vec3::new(tx, ty, tz);
-            push_target_reticle_3d(fx_add_verts, hit_pos, 0.34, ret_col, now_secs as f32 * 1.8);
+            push_target_reticle_3d(world_fx_add_verts, hit_pos, 0.34, ret_col, now_secs as f32 * 1.8);
             push_glow_disc(
-                fx_add_verts,
+                world_fx_add_verts,
                 hit_pos,
                 0.15,
                 cam_right,
@@ -1767,21 +1846,11 @@ fn append_fps_crosshair(
         }
     }
 
-    // Crisp pixel-snapped HUD reticle + cockpit status panel with explicit depth layers (no Z-fighting)
+    // Crisp pixel-snapped HUD reticle + cockpit status panel rendered in pure NDC space
     let vp_w = viewport_rect[2].max(1) as f32;
     let vp_h = viewport_rect[3].max(1) as f32;
-    let inv_vp = view_proj.inverse();
     let unproj_z = |px: f32, py: f32, ndc_z: f32| -> Vec3 {
-        let sx = px.round();
-        let sy = py.round();
-        let nx = ((sx - viewport_rect[0] as f32) / vp_w) * 2.0 - 1.0;
-        let ny = 1.0 - ((sy - viewport_rect[1] as f32) / vp_h) * 2.0;
-        let clip = inv_vp * glam::Vec4::new(nx, ny, ndc_z, 1.0);
-        if clip.w.abs() > 1e-5 {
-            Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
-        } else {
-            Vec3::ZERO
-        }
+        screen_to_ndc(viewport_rect, px, py, ndc_z)
     };
     let push_hud_rect = |verts: &mut Vec<FxVertex3D>,
                          x0: f32,
@@ -1790,52 +1859,27 @@ fn append_fps_crosshair(
                          y1: f32,
                          ndc_z: f32,
                          col: [f32; 4]| {
-        let p00 = unproj_z(x0, y0, ndc_z);
-        let p10 = unproj_z(x1, y0, ndc_z);
-        let p11 = unproj_z(x1, y1, ndc_z);
-        let p01 = unproj_z(x0, y1, ndc_z);
-        let norm = [0.0, 1.0, 0.0];
-        let uv = [0.0, -10.0];
-        let v00 = FxVertex3D { pos: p00.to_array(), normal: norm, uv, color: col };
-        let v10 = FxVertex3D { pos: p10.to_array(), normal: norm, uv, color: col };
-        let v11 = FxVertex3D { pos: p11.to_array(), normal: norm, uv, color: col };
-        let v01 = FxVertex3D { pos: p01.to_array(), normal: norm, uv, color: col };
-        verts.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+        push_ndc_rect(verts, viewport_rect, x0, y0, x1, y1, ndc_z, col);
     };
     let push_hud_text = |shadow_verts: &mut Vec<FxVertex3D>,
-                         verts: &mut Vec<FxVertex3D>,
+                         _verts: &mut Vec<FxVertex3D>,
                          txt: &str,
                          cx: f32,
                          cy: f32,
                          px: f32,
                          col: [f32; 4]| {
-        let chars: Vec<char> = txt.chars().collect();
-        let total_w = chars.len() as f32 * (4.0 * px) - px;
-        let start_x = (cx - total_w * 0.5).round();
-        let top_y = (cy - 2.5 * px).round();
-        let shadow_col = [0.02, 0.03, 0.04, 0.92];
-        for (ci, &ch) in chars.iter().enumerate() {
-            let rows = glyph_3x5(ch);
-            let bx = start_x + ci as f32 * 4.0 * px;
-            for (ry, &bits) in rows.iter().enumerate() {
-                for rx in 0..3 {
-                    if (bits & (1 << (2 - rx))) != 0 {
-                        let x0 = bx + rx as f32 * px;
-                        let y0 = top_y + ry as f32 * px;
-                        push_hud_rect(
-                            shadow_verts,
-                            x0 + 1.0,
-                            y0 + 1.0,
-                            x0 + px + 1.0,
-                            y0 + px + 1.0,
-                            0.022,
-                            shadow_col,
-                        );
-                        push_hud_rect(verts, x0, y0, x0 + px, y0 + px, 0.016, col);
-                    }
-                }
-            }
-        }
+        push_ndc_text(
+            shadow_verts,
+            viewport_rect,
+            txt,
+            cx,
+            cy,
+            px,
+            0.022,
+            0.016,
+            [0.02, 0.03, 0.04, 0.96],
+            col,
+        );
     };
 
     let push_hud_quad = |verts: &mut Vec<FxVertex3D>,
@@ -1866,10 +1910,8 @@ fn append_fps_crosshair(
     };
 
     // Steady status bar: a thin matte frame, an opaque track, and a solid fill.
-    // Every layer gets its own NDC depth so nothing shares a plane with the
-    // additive rank borders or the text pass; that plane sharing is what made
-    // the ammo bar shimmer while missiles were in flight. Additive blending is
-    // never used here, so the fill cannot strobe with the scene behind it.
+    // Rendered strictly in NDC solid pass (`hud_cam_bind_group`, identity VP,
+    // no world unprojection round-trip and no additive blending) so bars never flicker.
     let push_status_bar = |verts: &mut Vec<FxVertex3D>,
                            x0: f32,
                            y0: f32,
@@ -1877,21 +1919,23 @@ fn append_fps_crosshair(
                            y1: f32,
                            ratio: f32,
                            fill_col: [f32; 4]| {
-        // Dark frame sits just behind the opaque track, so only its 1px
-        // outline shows around the bar.
+        let bx0 = x0.round();
+        let by0 = y0.round();
+        let bx1 = x1.round();
+        let by1 = y1.round();
         push_hud_rect(
             verts,
-            x0 - 1.0,
-            y0 - 1.0,
-            x1 + 1.0,
-            y1 + 1.0,
+            bx0 - 1.0,
+            by0 - 1.0,
+            bx1 + 1.0,
+            by1 + 1.0,
             0.040,
-            [0.01, 0.015, 0.02, 0.96],
+            [0.01, 0.015, 0.02, 0.98],
         );
-        push_hud_rect(verts, x0, y0, x1, y1, 0.036, [0.10, 0.12, 0.14, 0.94]);
-        let fill_w = (x1 - x0) * ratio.clamp(0.0, 1.0);
-        if fill_w > 0.05 {
-            push_hud_rect(verts, x0, y0, x0 + fill_w, y1, 0.026, fill_col);
+        push_hud_rect(verts, bx0, by0, bx1, by1, 0.036, [0.10, 0.12, 0.14, 0.98]);
+        let fill_w = ((bx1 - bx0) * ratio.clamp(0.0, 1.0)).round();
+        if fill_w >= 1.0 {
+            push_hud_rect(verts, bx0, by0, bx0 + fill_w, by1, 0.026, fill_col);
         }
     };
 
@@ -1915,8 +1959,9 @@ fn append_fps_crosshair(
     // disappears exactly when its slot empties and returns when it reloads.
     let spawner_ammo = cam_3d.fps_unit_id.and_then(|uid| {
         let rt = state.match_state.sim_runtime.presentation()?;
-        rt.simulation
-            .fps_hud_telemetry(uid, &rt.resources.rules)
+        let frame = state.match_state.sim_runtime.frame()?;
+        frame
+            .fps_hud_telemetry(uid, &rt.simulation, &rt.resources.rules)
             .ammo
     });
     // Non-combat units (MCV/engineer/spy/unarmed miner, deployed structure)
@@ -2182,13 +2227,12 @@ fn append_fps_crosshair(
                             (c.max(0), m.max(0))
                         });
                         let slot_ready_mask: Option<Vec<bool>> = cam_3d.fps_unit_id.and_then(|uid| {
-                            let rt = state.match_state.sim_runtime.presentation()?;
-                            let ent = rt.simulation.entities().get(uid)?;
+                            let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
                             let sm = ent.spawn_manager.as_ref()?;
+                            let mask = sm.ready_mask();
                             Some(
-                                sm.slots()
-                                    .iter()
-                                    .map(|s| s.state() == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked)
+                                (0..sm.total().min(8))
+                                    .map(|idx| (mask & (1_u8 << idx)) != 0)
                                     .collect(),
                             )
                         });
@@ -2997,21 +3041,21 @@ fn append_fps_crosshair(
 
     // Gattling Ramp-Up Heat / Firepower Gauge below crosshair in 1st/3rd person FPS
     if let Some((gat_stage, gat_val, s1, s2, cap)) = cam_3d.fps_unit_id.and_then(|uid| {
-        state.match_state.sim_runtime.presentation().and_then(|rt| {
-            let ent = rt.simulation.entities().get(uid)?;
-            let obj = rt
-                .resources
-                .rules
-                .object(rt.simulation.interner().resolve(ent.type_ref()))?;
-            if !obj.is_gattling {
-                return None;
-            }
-            let elite = ent.veterancy.rank_kind() == crate::sim::combat::veterancy::VeterancyRank::Elite;
-            let s1 = obj.gattling_stages.threshold(1, elite).max(60) as f32;
-            let s2 = obj.gattling_stages.threshold(2, elite).max(s1 as i32 + 60) as f32;
-            let cap = obj.gattling_stages.threshold(3, elite).max(s2 as i32 + 60) as f32;
-            Some((ent.gattling.stage().clamp(0, 2), ent.gattling.value() as f32, s1, s2, cap))
-        })
+        let rt = state.match_state.sim_runtime.presentation()?;
+        let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
+        let obj = rt
+            .resources
+            .rules
+            .object(rt.simulation.interner().resolve(ent.type_ref()))?;
+        if !obj.is_gattling {
+            return None;
+        }
+        let elite =
+            ent.veterancy.rank_kind() == crate::sim::combat::veterancy::VeterancyRank::Elite;
+        let s1 = obj.gattling_stages.threshold(1, elite).max(60) as f32;
+        let s2 = obj.gattling_stages.threshold(2, elite).max(s1 as i32 + 60) as f32;
+        let cap = obj.gattling_stages.threshold(3, elite).max(s2 as i32 + 60) as f32;
+        Some((ent.gattling_stage(), ent.gattling_value() as f32, s1, s2, cap))
     }) {
         let bw = 54.0_f32;
         let bh = 5.0_f32;
@@ -3188,7 +3232,7 @@ fn append_fps_crosshair(
                 push_hud_rect(fx_add_verts, ic_x0, card_y0, ic_x0 + 2.0, card_y1, 0.012, rank_col);
                 push_hud_rect(fx_add_verts, ic_x1 - 2.0, card_y0, ic_x1, card_y1, 0.012, rank_col);
 
-                push_hud_rect(fx_solid_verts, st_x0, card_y0, st_x1, card_y1, 0.060, [0.04, 0.05, 0.07, 0.90]);
+                push_hud_rect(fx_solid_verts, st_x0, card_y0, st_x1, card_y1, 0.060, [0.04, 0.05, 0.07, 0.97]);
                 if promo_rem > 0.0 {
                     let pulse = (0.5 + 0.5 * (now_secs as f32 * 10.0).sin())
                         * (promo_rem / 3.2).clamp(0.0, 1.0);
@@ -3237,7 +3281,64 @@ fn append_fps_crosshair(
                     (1.6 * s).max(1.1),
                     [0.72, 0.88, 0.96, 0.88],
                 );
-                if cam_3d.fps_unit_manual_vtol_capable {
+                if let Some(hid) = cam_3d.fps_garrison_host_id
+                    && let Some(host_counts) = state.match_state.sim_runtime.frame().and_then(|f| {
+                        let he = f.object(hid)?;
+                        let rt = state.match_state.sim_runtime.presentation()?;
+                        let hobj = rt.resources.rules.object(rt.simulation.interner().resolve(he.type_ref()));
+                        let (cur, max) = match cam_3d.fps_embarked_kind {
+                            Some(crate::sim::world::FpsEmbarkedKind::Garrison) => (
+                                he.passenger_role.occupants_count(),
+                                hobj.map_or(0, |o| o.max_number_occupants as u16)
+                                    .max(he.passenger_role.occupants_count()),
+                            ),
+                            Some(crate::sim::world::FpsEmbarkedKind::Bunker) => {
+                                (u16::from(he.passenger_role.bunker_occupied()), 1)
+                            }
+                            Some(crate::sim::world::FpsEmbarkedKind::Transport) | None => (
+                                he.passenger_role.cargo_count(),
+                                hobj.map_or(0, |o| o.passengers.max(0) as u16)
+                                    .max(he.passenger_role.cargo_count()),
+                            ),
+                        };
+                        Some((cur, max))
+                    })
+                {
+                    let is_tr = cam_3d.fps_embarked_kind
+                        == Some(crate::sim::world::FpsEmbarkedKind::Transport);
+                    let badge = if is_tr {
+                        format!("CARGO {}/{}", host_counts.0, host_counts.1)
+                    } else {
+                        format!("GARR {}/{}", host_counts.0, host_counts.1)
+                    };
+                    push_hud_text(
+                        fx_solid_verts,
+                        fx_add_verts,
+                        "F EXIT",
+                        st_x1 - 54.0 * s,
+                        card_y0 + 31.0 * s,
+                        (1.45 * s).max(1.05),
+                        [0.36, 0.98, 0.72, 0.96],
+                    );
+                    push_hud_rect(
+                        fx_solid_verts,
+                        st_x0,
+                        card_y0 - 15.0 * s,
+                        st_x0 + 102.0 * s,
+                        card_y0 - 2.0 * s,
+                        0.055,
+                        [0.03, 0.08, 0.09, 0.90],
+                    );
+                    push_hud_text(
+                        fx_solid_verts,
+                        fx_add_verts,
+                        &badge,
+                        st_x0 + 51.0 * s,
+                        card_y0 - 8.5 * s,
+                        (1.45 * s).max(1.05),
+                        [0.38, 1.0, 0.76, 0.98],
+                    );
+                } else if cam_3d.fps_unit_manual_vtol_capable {
                     let air_tag = if cam_3d.fps_unit_air_landed { "F LAND" } else { "F AIR" };
                     let air_col = if cam_3d.fps_unit_air_landed {
                         [1.0, 0.78, 0.28, 0.95]
@@ -3338,10 +3439,13 @@ fn append_fps_crosshair(
                 }
                 if let Some(uid) = cam_3d.fps_unit_id
                     && let Some(sim_pres) = state.match_state.sim_runtime.presentation()
+                    && let Some(frame) = state.match_state.sim_runtime.frame()
                 {
-                    let telem = sim_pres
-                        .simulation
-                        .fps_hud_telemetry(uid, &sim_pres.resources.rules);
+                    let telem = frame.fps_hud_telemetry(
+                        uid,
+                        &sim_pres.simulation,
+                        &sim_pres.resources.rules,
+                    );
                     let bx0 = lay.hp_bar_x0;
                     let bx1 = lay.hp_bar_x1;
                     let by0 = lay.bar2_y0;
@@ -3350,11 +3454,10 @@ fn append_fps_crosshair(
                     let lbl_sz = (1.25 * s).max(0.95);
                     let mut drew_bar = false;
                     if let Some((cur_a, max_a, progress, docked)) = telem.rtb_reload {
-                        // Only a bay that is actually charging gets the
-                        // RELOAD bar. A full/idle bay falls through to the
-                        // steady ORDNANCE readout, so a completed volley
-                        // cannot flip back and forth between two labels.
-                        if docked && (progress > 0.0 || cur_a < max_a) {
+                        // Only a bay that is actually charging with missing rounds
+                        // gets the RELOAD bar. A full bay (`cur_a >= max_a`) falls
+                        // cleanly through to the steady ORDNANCE readout.
+                        if docked && cur_a < max_a {
                             // Rounds ready plus the most-advanced charging
                             // slot. Across a slot completing this only moves
                             // forward (ready +1, its charge leaves), so the

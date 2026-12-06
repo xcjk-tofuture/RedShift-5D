@@ -9,6 +9,8 @@ use crate::app::AppState;
 /// as [`game_speed_hidden`] decides, and under sequenced lockstep, where the
 /// relay owns the pace.
 pub(crate) fn on_open(state: &mut AppState) {
+    let speed_control = state.frontend.campaign_speed_control
+        || state.match_state.session_mode() == crate::app::match_runtime::session::SessionMode::Campaign;
     let game_speed_hidden = state
         .match_state
         .live_network
@@ -21,7 +23,7 @@ pub(crate) fn on_open(state: &mut AppState) {
                 .sim_runtime
                 .runtime()
                 .is_some_and(|runtime| runtime.simulation.local_player_defeated()),
-            state.frontend.campaign_speed_control,
+            speed_control,
         );
     let speed_context = if matches!(
         state.match_state.session_mode(),

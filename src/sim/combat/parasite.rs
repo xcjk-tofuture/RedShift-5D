@@ -213,7 +213,7 @@ impl FootParasite {
     }
 
     /// The owner whose parasite is attached to this victim.
-    pub(crate) fn eater(&self) -> Option<u64> {
+    pub fn eater(&self) -> Option<u64> {
         self.eater
     }
 

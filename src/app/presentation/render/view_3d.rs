@@ -232,6 +232,251 @@ struct ShpParentAnchor {
     airborne_jumpjet: bool,
 }
 
+fn push_box_prism_3d(verts: &mut Vec<FxVertex3D>, min: Vec3, max: Vec3, color: [f32; 4]) {
+    let faces: [([Vec3; 4], [f32; 3]); 6] = [
+        (
+            [
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(min.x, max.y, max.z),
+            ],
+            [0.0, 1.0, 0.0],
+        ),
+        (
+            [
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(min.x, max.y, max.z),
+            ],
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            [
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+            ],
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            [
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(max.x, max.y, max.z),
+            ],
+            [1.0, 0.0, 0.0],
+        ),
+        (
+            [
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(min.x, max.y, max.z),
+                Vec3::new(min.x, max.y, min.z),
+            ],
+            [-1.0, 0.0, 0.0],
+        ),
+        (
+            [
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(min.x, min.y, max.z),
+            ],
+            [0.0, -1.0, 0.0],
+        ),
+    ];
+    let uv = [0.0, -10.0];
+    for (q, norm) in faces {
+        let v = q.map(|p| FxVertex3D {
+            pos: p.to_array(),
+            normal: norm,
+            uv,
+            color,
+        });
+        verts.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+    }
+}
+
+/// Represent active building garrisoning or transport cargo directly on 3D models:
+/// fortified sandbags, illuminated firing ports, rooftop house-color pennant, and cargo pips.
+#[allow(clippy::too_many_arguments)]
+fn push_garrison_model_visual_3d(
+    solid_verts: &mut Vec<FxVertex3D>,
+    add_verts: &mut Vec<FxVertex3D>,
+    wmin: Vec3,
+    wmax: Vec3,
+    ground_y: f32,
+    house_rgb: [f32; 3],
+    occ_cur: u16,
+    occ_max: u16,
+    is_structure: bool,
+    now_secs: f32,
+) {
+    if occ_cur == 0 {
+        return;
+    }
+    let cx = (wmin.x + wmax.x) * 0.5;
+    let cz = (wmin.z + wmax.z) * 0.5;
+    let hx = ((wmax.x - wmin.x) * 0.5).max(0.32);
+    let hz = ((wmax.z - wmin.z) * 0.5).max(0.32);
+    let base_y = wmin.y.min(ground_y).max(ground_y - 0.05);
+    let top_y = wmax.y.max(ground_y + 0.45);
+    let fill = (f32::from(occ_cur) / f32::from(occ_max.max(1))).clamp(0.15, 1.0);
+
+    if !is_structure {
+        // Transport roof cargo rack + glowing house-tinted passenger pips
+        let slots = occ_cur.min(6) as usize;
+        let step = 0.12_f32;
+        let span = (slots as f32 - 1.0) * step;
+        let rack_y = top_y + 0.05;
+        for i in 0..slots {
+            let ox = cx + i as f32 * step - span * 0.5;
+            let pmin = Vec3::new(ox - 0.04, rack_y, cz - 0.05);
+            let pmax = Vec3::new(ox + 0.04, rack_y + 0.07, cz + 0.05);
+            push_box_prism_3d(solid_verts, pmin, pmax, [0.16, 0.20, 0.24, 0.96]);
+            push_box_prism_3d(
+                add_verts,
+                pmin + Vec3::new(0.01, 0.04, 0.01),
+                pmax + Vec3::new(-0.01, 0.02, -0.01),
+                [house_rgb[0].max(0.35), house_rgb[1].max(0.65), house_rgb[2].max(0.45), 0.90],
+            );
+        }
+        return;
+    }
+
+    // 1. Perimeter 3D fortified sandbags & timber stakes around building base
+    let tiers = if fill >= 0.65 { 2 } else { 1 };
+    let bag_h = 0.11_f32;
+    let bag_pad = 0.09_f32;
+    let sandbag_cols = [
+        [0.64, 0.57, 0.39, 0.98],
+        [0.54, 0.48, 0.33, 0.98],
+    ];
+    for t in 0..tiers {
+        let y0 = base_y + (t as f32) * bag_h;
+        let y1 = y0 + bag_h * 0.92;
+        let inset = (t as f32) * 0.025;
+        let sx = (hx + bag_pad - inset).max(0.30);
+        let sz = (hz + bag_pad - inset).max(0.30);
+        let wall_thick = 0.08_f32;
+        let col = sandbag_cols[t % sandbag_cols.len()];
+        push_box_prism_3d(
+            solid_verts,
+            Vec3::new(cx - sx, y0, cz + sz - wall_thick),
+            Vec3::new(cx + sx, y1, cz + sz),
+            col,
+        );
+        push_box_prism_3d(
+            solid_verts,
+            Vec3::new(cx - sx, y0, cz - sz),
+            Vec3::new(cx + sx, y1, cz - sz + wall_thick),
+            col,
+        );
+        push_box_prism_3d(
+            solid_verts,
+            Vec3::new(cx + sx - wall_thick, y0, cz - sz + wall_thick),
+            Vec3::new(cx + sx, y1, cz + sz - wall_thick),
+            col,
+        );
+        push_box_prism_3d(
+            solid_verts,
+            Vec3::new(cx - sx, y0, cz - sz + wall_thick),
+            Vec3::new(cx - sx + wall_thick, y1, cz + sz - wall_thick),
+            col,
+        );
+    }
+
+    // 2. Fortified gun-port shutters + glowing embrasure slits on mid-walls
+    let port_y = base_y + ((top_y - base_y) * 0.46).clamp(0.28, 1.35);
+    let ports_per_side = usize::from(occ_cur.min(6).div_ceil(2)).clamp(1, 3);
+    let glow_pulse = 0.72 + 0.28 * (now_secs * 3.8 + cx * 0.7).sin();
+    let slit_col = [
+        (house_rgb[0] * 0.55 + 0.45).clamp(0.0, 1.0),
+        (house_rgb[1] * 0.55 + 0.35).clamp(0.0, 1.0),
+        (house_rgb[2] * 0.35 + 0.12).clamp(0.0, 1.0),
+        0.92 * glow_pulse,
+    ];
+    for p in 0..ports_per_side {
+        let frac = if ports_per_side == 1 {
+            0.0
+        } else {
+            (p as f32 / (ports_per_side - 1) as f32) * 2.0 - 1.0
+        };
+        let px = cx + frac * (hx * 0.52);
+        let pz = cz + frac * (hz * 0.52);
+        for z_face in [cz + hz + 0.02, cz - hz - 0.02] {
+            push_box_prism_3d(
+                solid_verts,
+                Vec3::new(px - 0.09, port_y - 0.05, z_face - 0.02),
+                Vec3::new(px + 0.09, port_y + 0.05, z_face + 0.02),
+                [0.18, 0.20, 0.22, 0.98],
+            );
+            push_box_prism_3d(
+                add_verts,
+                Vec3::new(px - 0.06, port_y - 0.02, z_face - 0.028),
+                Vec3::new(px + 0.06, port_y + 0.02, z_face + 0.028),
+                slit_col,
+            );
+        }
+        for x_face in [cx + hx + 0.02, cx - hx - 0.02] {
+            push_box_prism_3d(
+                solid_verts,
+                Vec3::new(x_face - 0.02, port_y - 0.05, pz - 0.09),
+                Vec3::new(x_face + 0.02, port_y + 0.05, pz + 0.09),
+                [0.18, 0.20, 0.22, 0.98],
+            );
+            push_box_prism_3d(
+                add_verts,
+                Vec3::new(x_face - 0.028, port_y - 0.02, pz - 0.06),
+                Vec3::new(x_face + 0.028, port_y + 0.02, pz + 0.06),
+                slit_col,
+            );
+        }
+    }
+
+    // 3. Rooftop house-colored garrison mast, animated banner & 3D capacity pips
+    let mast_x = cx;
+    let mast_z = cz;
+    let mast_top = top_y + 0.55;
+    push_box_prism_3d(
+        solid_verts,
+        Vec3::new(mast_x - 0.025, top_y - 0.05, mast_z - 0.025),
+        Vec3::new(mast_x + 0.025, mast_top, mast_z + 0.025),
+        [0.72, 0.76, 0.80, 0.98],
+    );
+    let flutter = (now_secs * 5.2 + cx * 0.4 + cz * 0.3).sin() * 0.05;
+    push_box_prism_3d(
+        solid_verts,
+        Vec3::new(mast_x + 0.02, mast_top - 0.22, mast_z - 0.02 + flutter * 0.4),
+        Vec3::new(mast_x + 0.36, mast_top - 0.02, mast_z + 0.02 + flutter),
+        [house_rgb[0], house_rgb[1], house_rgb[2], 0.98],
+    );
+    let pip_cap = occ_max.max(occ_cur).min(10) as usize;
+    let pip_step = 0.085_f32;
+    let pip_span = (pip_cap as f32 - 1.0) * pip_step;
+    let pip_y = top_y + 0.06;
+    for i in 0..pip_cap {
+        let px = mast_x + i as f32 * pip_step - pip_span * 0.5;
+        let occupied = i < usize::from(occ_cur);
+        let pmin = Vec3::new(px - 0.028, pip_y, mast_z + 0.08);
+        let pmax = Vec3::new(px + 0.028, pip_y + 0.06, mast_z + 0.14);
+        if occupied {
+            push_box_prism_3d(
+                add_verts,
+                pmin,
+                pmax,
+                [house_rgb[0].max(0.28), house_rgb[1].max(0.82), house_rgb[2].max(0.45), 0.92],
+            );
+        } else {
+            push_box_prism_3d(solid_verts, pmin, pmax, [0.14, 0.17, 0.21, 0.85]);
+        }
+    }
+}
+
 fn voxel_limb_local_bounds_max_y(final_mat: Mat4, limb: &crate::assets::vxl_file::VxlLimb) -> f32 {
     let dx = limb.bounds[3] - limb.bounds[0];
     let dy = limb.bounds[4] - limb.bounds[1];
@@ -318,13 +563,13 @@ pub(super) fn render_3d_tactical_pass(
     let drag_rect_opt = state.match_state.input.selection_state.drag_rect();
     let fps_unit_id = state.match_state.input.camera_3d.fps_unit_id;
     let fps_view_unit_id = fps_unit_id.map(|uid| {
-        if let (Some(rt), Some(frame)) = (
-            state.match_state.sim_runtime.presentation(),
-            state.match_state.sim_runtime.frame(),
-        ) && frame.object(uid).is_some_and(|e| e.in_limbo())
-            && let Some(host_id) = rt.simulation.fps_parasite_host(uid)
+        if let Some(frame) = state.match_state.sim_runtime.frame()
+            && frame.object(uid).is_some_and(|e| e.in_limbo())
         {
-            host_id
+            frame
+                .fps_parasite_host(uid)
+                .or_else(|| frame.fps_embarked_host(uid).map(|(hid, _)| hid))
+                .unwrap_or(uid)
         } else {
             uid
         }
@@ -882,41 +1127,58 @@ pub(super) fn render_3d_tactical_pass(
                 let iy = (cx + cz) * 15.0 + 30.0 - (ey / ELEVATION_TO_WORLD) * 15.0;
                 fps_self_hidden_screens.push([ix, iy]);
                 fps_self_world_xz = Some([cx, cz]);
+                let foot_min = if fw > 0 {
+                    [cx - fw as f32 * 0.5, cz - fh.max(1) as f32 * 0.5]
+                } else {
+                    [cx - 0.5, cz - 0.5]
+                };
+                let foot_max = if fw > 0 {
+                    [cx + fw as f32 * 0.5, cz + fh.max(1) as f32 * 0.5]
+                } else {
+                    [cx + 0.5, cz + 0.5]
+                };
                 shp_anchors.push(ShpParentAnchor {
                     iso_screen: [ix, iy],
                     pose_screen: entity.pose.screen,
                     world_anchor: Vec3::new(cx, ey, cz),
-                    half_w_px: 52.0,
-                    half_h_up_px: 145.0,
-                    half_h_down_px: 55.0,
+                    half_w_px: if fw > 0 { fw.max(fh) as f32 * 45.0 } else { 52.0 },
+                    half_h_up_px: if fw > 0 { 220.0 } else { 145.0 },
+                    half_h_down_px: if fw > 0 { 90.0 } else { 55.0 },
                     replaced_by_vxl: true,
                     is_structure: false,
-                    foot_min_xz: [cx - 0.5, cz - 0.5],
-                    foot_max_xz: [cx + 0.5, cz + 0.5],
-                    max_top_y: ey + 0.5,
+                    foot_min_xz: foot_min,
+                    foot_max_xz: foot_max,
+                    max_top_y: ey + if fw > 0 { 2.5 } else { 0.5 },
                     entity_id: Some(entity.stable_id()),
                     airborne_jumpjet: false,
                 });
-                let raw_t = interner.resolve(entity.type_ref());
+                let pilot_entity = fps_unit_id
+                    .and_then(|uid| (uid != entity.stable_id()).then(|| frame.object(uid)).flatten())
+                    .unwrap_or(entity);
+                let raw_t = interner.resolve(pilot_entity.type_ref());
                 let upper = raw_t.to_ascii_uppercase();
-                let inf_dep = entity.category() == EntityCategory::Infantry
-                    && (entity.is_fully_deployed()
-                        || entity
+                let inf_dep = pilot_entity.category() == EntityCategory::Infantry
+                    && (pilot_entity.is_fully_deployed()
+                        || pilot_entity
                             .infantry_sprite_pose()
                             .is_some_and(|(d, _)| matches!(d, 28 | 29)));
                 let vm_key = match upper.as_str() {
+                    "BORIS" if sim.fps_boris_is_airstrike_mode(pilot_entity.stable_id()) => {
+                        "BORIS_AIRSTRIKE".to_string()
+                    }
                     "E1" if inf_dep => "E1_DEPLOYED".to_string(),
                     "GGI" if inf_dep => "GGI_DEPLOYED".to_string(),
-                    "SCHP" if entity.is_fully_deployed() || cam_state.fps_unit_air_landed => {
+                    "SCHP" if pilot_entity.is_fully_deployed() || cam_state.fps_unit_air_landed => {
                         "SCHP_DEPLOYED".to_string()
                     }
                     "SEAL" => "GHOST".to_string(),
                     "CMIN" => "HARV".to_string(),
-                    "ROCK" => "JUMPJET".to_string(),
+                    "ROCK" | "JJET" => "JUMPJET".to_string(),
                     "BRUT" => "BRUTE".to_string(),
+                    "DREAD" => "DRED".to_string(),
                     _ => upper,
                 };
-                let owner_n = interner.resolve(entity.owner());
+                let owner_n = interner.resolve(pilot_entity.owner());
                 let hc_vm = house_color_map.get(owner_n).copied().unwrap_or_default();
                 let team_rgb = if hc_vm == house_colors::NO_REMAP {
                     [0.36, 0.88, 1.0]
@@ -942,7 +1204,7 @@ pub(super) fn render_3d_tactical_pass(
                         lt[2].clamp(0.68, 1.12),
                     ],
                 };
-                if rules.is_none_or(|r| sim.fps_entity_has_combat_weapon(entity.stable_id(), r)) {
+                if pilot_entity.fps_has_combat_weapon() {
                     vm_owned = Some((vm_key, team_rgb, vm_light));
                 }
                 continue;
@@ -1449,6 +1711,28 @@ pub(super) fn render_3d_tactical_pass(
                     (EntityCategory::Structure, "CAWA2B") => Some((entity_cx - 2.0, entity_cz - 2.0)),
                     _ => None,
                 };
+                if pentagon_center.is_none()
+                    && !using_inf_keypose
+                    && let Some(img_raw) = object_type
+                        .map(|o| o.image.trim())
+                        .filter(|s| !s.is_empty())
+                {
+                    let img_upper = img_raw.to_ascii_uppercase();
+                    if img_upper != upper_id
+                        && world_3d
+                            .custom_glb_max_y(device, queue, batch_renderer, &upper_id)
+                            .is_none()
+                        && (cat != EntityCategory::Structure
+                            || world_3d
+                                .custom_split_building_parts(device, &upper_id, anim_frame)
+                                .is_none())
+                        && world_3d
+                            .custom_vxl_limbs_at_frame(device, &upper_id, anim_frame)
+                            .is_none()
+                    {
+                        upper_id = img_upper;
+                    }
+                }
                 if let Some((pent_cx, pent_cz)) = pentagon_center
                     && let Some(glb_max_y) =
                         world_3d.custom_glb_max_y(device, queue, batch_renderer, "CAPENTA")
@@ -2584,10 +2868,10 @@ pub(super) fn render_3d_tactical_pass(
                     };
 
                     let is_gattling_unit = drawn_object_type.is_some_and(|o| o.is_gattling);
-                    let (gat_stage, gat_val) = sim
-                        .entities()
-                        .get(eid_cur)
-                        .map_or((0, 0), |e| (e.gattling.stage().clamp(0, 2), e.gattling.value()));
+                    let (gat_stage, gat_val) = (
+                        usize::from(entity.gattling_stage()),
+                        entity.gattling_value(),
+                    );
                     let gat_recent_fire = (i64::from(binary_frame_i32) - entity.last_fire_frame.frame()) <= 10;
                     let gat_firing = is_gattling_unit
                         && (gat_val > 0
@@ -2609,11 +2893,13 @@ pub(super) fn render_3d_tactical_pass(
                         push_part(body, 0, 0, body_anchor, body_rot, rotor_hva_frame);
                     }
 
-                    if cat == EntityCategory::Structure
-                        || object_draws_turret_parts(
-                            drawn_object_type,
-                            entity.current_turret_index(),
-                        )
+                    if (!replaced
+                        && (cat == EntityCategory::Structure
+                            || object_draws_turret_parts(
+                                drawn_object_type,
+                                entity.current_turret_index(),
+                            )))
+                        || wants_structure_turret_vxl
                     {
                         let turret_index = object_voxel_turret_index(
                             drawn_object_type,
@@ -2767,25 +3053,20 @@ pub(super) fn render_3d_tactical_pass(
                             {
                                 (
                                     "DMISL",
-                                    sim.entities()
-                                        .get(entity.stable_id())
-                                        .and_then(|e| e.spawn_manager.as_ref())
+                                    entity
+                                        .spawn_manager
+                                        .as_ref()
                                         .map(|m| {
-                                            m.slots()
-                                                .iter()
-                                                .enumerate()
-                                                .take(2)
-                                                .filter(|(_, s)| {
-                                                    s.state()
-                                                        == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked
-                                                })
-                                                .map(|(idx, _)| {
+                                            let ready_mask = m.ready_mask();
+                                            (0..m.total().min(2))
+                                                .filter(|&idx| (ready_mask & (1_u8 << idx)) != 0)
+                                                .map(|idx| {
                                                     let side = if idx == 0 { -0.18 } else { 0.18 };
                                                     (
                                                         [
                                                             hb[0] + hdx * 0.45,
                                                             hb[1] + hdy * (0.5 + side),
-                                                            hb[2] + hdz * 0.68,
+                                                            hb[2] + hdz * 0.34,
                                                         ],
                                                         0.0_f32,
                                                     )
@@ -3228,6 +3509,56 @@ pub(super) fn render_3d_tactical_pass(
                         (wmax - anchor_p).to_array(),
                     ));
                 }
+                let garrison: Option<(u16, u16)> = if cat == EntityCategory::Structure {
+                    let occ = entity.passenger_role.occupants_count();
+                    if let Some(max_occ) = object_type
+                        .filter(|o| o.can_be_occupied && o.max_number_occupants > 0)
+                        .map(|o| o.max_number_occupants.min(u32::from(u16::MAX)) as u16)
+                    {
+                        Some((occ, max_occ))
+                    } else if object_type.is_some_and(|o| o.bunker) {
+                        Some((u16::from(entity.passenger_role.bunker_occupied()), 1))
+                    } else if occ > 0 {
+                        Some((occ, occ))
+                    } else {
+                        None
+                    }
+                } else if cat == EntityCategory::Unit
+                    && let Some(max_pass) = object_type
+                        .filter(|o| o.passengers > 0)
+                        .map(|o| o.passengers.max(0).min(i32::from(u16::MAX)) as u16)
+                {
+                    Some((entity.passenger_role.cargo_count(), max_pass))
+                } else {
+                    None
+                };
+                if fog_visible
+                    && let Some((occ_cur, occ_max)) = garrison
+                    && occ_cur > 0
+                {
+                    let (gmin, gmax) = if entity_aabb_min.x.is_finite() && entity_aabb_max.x.is_finite() {
+                        (entity_aabb_min, entity_aabb_max)
+                    } else {
+                        let hw = f32::from(fw.max(1)) * 0.45;
+                        let hh = f32::from(fh.max(1)) * 0.45;
+                        (
+                            Vec3::new(entity_cx - hw, ground_y_center, entity_cz - hh),
+                            Vec3::new(entity_cx + hw, entity_max_y.max(ground_y_center + 0.5), entity_cz + hh),
+                        )
+                    };
+                    push_garrison_model_visual_3d(
+                        &mut fx_solid_verts,
+                        &mut fx_add_verts,
+                        gmin,
+                        gmax,
+                        ground_y_center,
+                        house_rgb,
+                        occ_cur,
+                        occ_max,
+                        cat == EntityCategory::Structure,
+                        now_secs as f32,
+                    );
+                }
                 hud_anchors.push((
                     shp_anchor_idx,
                     super::view_3d_hud::HudEntityAnchor {
@@ -3242,6 +3573,7 @@ pub(super) fn render_3d_tactical_pass(
                         fog_visible,
                         selected,
                         hp_bar,
+                        garrison,
                         is_friendly,
                         attacked_recently,
                         dist_to_focus,
@@ -3784,10 +4116,14 @@ pub(super) fn render_3d_tactical_pass(
             let ptype = proj_type
                 .as_deref()
                 .and_then(|n| rules.and_then(|r| r.projectile(n)));
-            let shooter_upper = sim
-                .entities()
-                .get(projectile.source_id())
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase());
+            let shooter_upper = frame
+                .object(projectile.source_id())
+                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
+                .or_else(|| {
+                    sim.entities()
+                        .get(projectile.source_id())
+                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
+                });
             let vis_kind = classify_projectile_visual(
                 proj_type.as_deref().unwrap_or_default(),
                 ptype,
@@ -3979,10 +4315,14 @@ pub(super) fn render_3d_tactical_pass(
             let vel = Vec3::from_array(b.vel);
             let m_dir = vel.normalize_or(Vec3::Y);
             let ptype = rules.and_then(|r| r.projectile(pname));
-            let shooter_upper = sim
-                .entities()
-                .get(b.shooter_id)
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase());
+            let shooter_upper = frame
+                .object(b.shooter_id)
+                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
+                .or_else(|| {
+                    sim.entities()
+                        .get(b.shooter_id)
+                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
+                });
             let vis_kind =
                 classify_projectile_visual(pname, ptype, shooter_upper.as_deref());
             match vis_kind {
@@ -5061,7 +5401,7 @@ pub(super) fn render_3d_tactical_pass(
         if !matches!(target, ObjectTexture::TerrainShp(_))
             && (fps_self_hidden_screens
                 .iter()
-                .any(|&[ax, ay]| (spr_cx - ax).abs() <= 48.0 && (-75.0..=55.0).contains(&(spr_cy - ay)))
+                .any(|&[ax, ay]| (spr_cx - ax).abs() <= 72.0 && (-105.0..=75.0).contains(&(spr_cy - ay)))
                 || (layer_idx >= 3
                     && inst.draw_state.remap_row > 0
                     && replaced_air_infantry
@@ -5551,39 +5891,38 @@ pub(super) fn render_3d_tactical_pass(
             .normalize_or(Vec3::new(0.35, 0.85, 0.38));
             let gat_rotor_speed = cam_3d
                 .fps_unit_id
-                .and_then(|uid| state.match_state.sim_runtime.presentation().and_then(|rt| {
-                    let ent = rt.simulation.entities().get(uid)?;
-                    let obj = rt.resources.rules.object(rt.simulation.interner().resolve(ent.type_ref()))?;
+                .and_then(|uid| {
+                    let rt = state.match_state.sim_runtime.presentation()?;
+                    let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
+                    let obj = rt
+                        .resources
+                        .rules
+                        .object(rt.simulation.interner().resolve(ent.type_ref()))?;
                     if !obj.is_gattling {
                         return None;
                     }
-                    let st = ent.gattling.stage().clamp(0, 2);
-                    let elite = ent.veterancy.rank_kind() == crate::sim::combat::veterancy::VeterancyRank::Elite;
+                    let st = ent.gattling_stage();
+                    let elite = ent.veterancy.rank_kind()
+                        == crate::sim::combat::veterancy::VeterancyRank::Elite;
                     let cap = obj.gattling_stages.threshold(2, elite).max(1) as f32;
-                    let heat = (ent.gattling.value() as f32 / cap).clamp(0.0, 1.25);
-                    let active_boost = if (0.0..0.32).contains(&fire_age) || cam_3d.fps_firing_held {
-                        1.0 + heat * 4.5 + (st as f32) * 1.1
-                    } else {
-                        0.45 + heat * 2.5
-                    };
+                    let heat = (ent.gattling_value() as f32 / cap).clamp(0.0, 1.25);
+                    let active_boost =
+                        if (0.0..0.32).contains(&fire_age) || cam_3d.fps_firing_held {
+                            1.0 + heat * 4.5 + (f32::from(st)) * 1.1
+                        } else {
+                            0.45 + heat * 2.5
+                        };
                     Some(active_boost)
-                }))
+                })
                 .unwrap_or(1.0);
             let payload_ready_mask = if matches!(
                 vm_key.as_str(),
                 "V3" | "DRED" | "DREAD" | "BSUB"
             ) {
                 cam_3d.fps_unit_id.and_then(|uid| {
-                    let rt = state.match_state.sim_runtime.presentation()?;
-                    let ent = rt.simulation.entities().get(uid)?;
+                    let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
                     let sm = ent.spawn_manager.as_ref()?;
-                    let mut mask = 0u8;
-                    for (idx, slot) in sm.slots().iter().enumerate().take(8) {
-                        if slot.state() == crate::sim::spawn_manager::SpawnSlotState::ReadyDocked {
-                            mask |= 1u8 << idx;
-                        }
-                    }
-                    Some(mask)
+                    Some(sm.ready_mask())
                 })
             } else {
                 None

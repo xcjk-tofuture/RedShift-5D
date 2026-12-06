@@ -274,6 +274,8 @@ pub struct World3DRenderer {
     cam_bind_group: wgpu::BindGroup,
     vm_cam_buffer: wgpu::Buffer,
     vm_cam_bind_group: wgpu::BindGroup,
+    _hud_cam_buffer: wgpu::Buffer,
+    hud_cam_bind_group: wgpu::BindGroup,
     fog_texture: wgpu::Texture,
     fog_view: wgpu::TextureView,
     fog_sampler: wgpu::Sampler,
@@ -382,6 +384,21 @@ impl World3DRenderer {
             contents: bytemuck::bytes_of(&cam_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let hud_cam_uniform = Camera3DUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_right: [1.0, 0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0, 0.0],
+            sun_dir: [0.0, 1.0, 0.0, 0.0],
+            params: [0.76, 0.30, 1.0, 0.0],
+            fog_info: [1.0, 1.0, 0.0, 0.0],
+            sky_params: [0.0; 4],
+        };
+        let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_hud_cam_buf"),
+            contents: bytemuck::bytes_of(&hud_cam_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let fog_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world_3d_fog_map"),
             size: wgpu::Extent3d {
@@ -430,6 +447,24 @@ impl World3DRenderer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: vm_cam_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&fog_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                },
+            ],
+        });
+        let hud_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world_3d_hud_cam_bg"),
+            layout: &cam_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: hud_cam_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -920,6 +955,8 @@ impl World3DRenderer {
             cam_bind_group,
             vm_cam_buffer,
             vm_cam_bind_group,
+            _hud_cam_buffer: hud_cam_buffer,
+            hud_cam_bind_group,
             fog_texture,
             fog_view,
             fog_sampler,
@@ -1822,7 +1859,7 @@ impl World3DRenderer {
                 && let Some((h_sbuf, _)) = &self.hud_solid_vbuf
             {
                 hud_pass.set_pipeline(&self.hud_solid_pipeline);
-                hud_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                hud_pass.set_bind_group(0, &self.hud_cam_bind_group, &[]);
                 hud_pass.set_vertex_buffer(0, h_sbuf.slice(..));
                 hud_pass.draw(0..(hud_solid_verts.len() as u32), 0..1);
             }
@@ -1830,7 +1867,7 @@ impl World3DRenderer {
                 && let Some((h_abuf, _)) = &self.hud_add_vbuf
             {
                 hud_pass.set_pipeline(&self.hud_additive_pipeline);
-                hud_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                hud_pass.set_bind_group(0, &self.hud_cam_bind_group, &[]);
                 hud_pass.set_vertex_buffer(0, h_abuf.slice(..));
                 hud_pass.draw(0..(hud_add_verts.len() as u32), 0..1);
             }
@@ -1944,8 +1981,8 @@ impl World3DRenderer {
         } else {
             self.vm_last_rotor_secs = None;
         }
-        let is_missile_spawner = matches!(key.as_str(), "V3" | "DRED" | "BSUB");
-        // Ballistic missile decks (`V3`/`DRED`/`BSUB`) stay rock-steady instead of
+        let is_missile_spawner = matches!(key.as_str(), "V3" | "DRED" | "DREAD" | "BSUB");
+        // Ballistic missile decks (`V3`/`DRED`/`DREAD`/`BSUB`) stay rock-steady instead of
         // playing a pre-launch fire/kick animation clip on click.
         if inp.firing_age_secs >= 0.0 && !is_missile_spawner {
             let fire_clip = if vm.animations.contains_key("Fire_L") && vm.animations.contains_key("Fire_R") {
@@ -2201,6 +2238,80 @@ fn cliff_profile(top: Vec3, lower_y: f32, outward: Vec3) -> CliffProfile {
     }
 }
 
+/// Project a cell's `[NW, NE, SE, SW]` corners into its RA2 isometric `TileUV` region.
+/// Sloped TMP tiles shift corners vertically by `-RAMP_LEVEL_OFFSETS[slope] * HEIGHT_STEP`,
+/// so sampling along the flat `[0..TILE_WIDTH, 0..TILE_HEIGHT]` diamond clips half the slope
+/// or hits transparent / key-blue pixels (`fs_terrain` fallback).
+fn terrain_cell_uv_coords(
+    uv: &crate::render::tile_atlas::TileUV,
+    slope_type: u8,
+    clear_fallback_uv: [f32; 2],
+) -> ([[f32; 2]; 4], [f32; 2], [f32; 2]) {
+    let pw = uv.pixel_size[0].max(TILE_WIDTH);
+    let ph = uv.pixel_size[1].max(TILE_HEIGHT);
+    let px_to_atlas = |dx: f32, dy: f32| -> [f32; 2] {
+        let u = ((dx - uv.draw_offset[0]) / pw).clamp(0.015, 0.985);
+        let v = ((dy - uv.draw_offset[1]) / ph).clamp(0.015, 0.985);
+        [
+            uv.uv_origin[0] + u * uv.uv_size[0],
+            uv.uv_origin[1] + v * uv.uv_size[1],
+        ]
+    };
+
+    let ramp_idx = if (slope_type as usize) < RAMP_LEVEL_OFFSETS.len() {
+        slope_type as usize
+    } else {
+        0
+    };
+    let [h_nw, h_ne, h_se, h_sw] = RAMP_LEVEL_OFFSETS[ramp_idx];
+    let has_ramp = ramp_idx != 0;
+
+    let raw_corners = [
+        [TILE_WIDTH * 0.5, -h_nw * HEIGHT_STEP],
+        [TILE_WIDTH, TILE_HEIGHT * 0.5 - h_ne * HEIGHT_STEP],
+        [TILE_WIDTH * 0.5, TILE_HEIGHT - h_se * HEIGHT_STEP],
+        [0.0, TILE_HEIGHT * 0.5 - h_sw * HEIGHT_STEP],
+    ];
+    let cx = (raw_corners[0][0] + raw_corners[1][0] + raw_corners[2][0] + raw_corners[3][0]) * 0.25;
+    let cy = (raw_corners[0][1] + raw_corners[1][1] + raw_corners[2][1] + raw_corners[3][1]) * 0.25;
+    let min_y = raw_corners.iter().map(|c| c[1]).fold(f32::INFINITY, f32::min);
+    let max_y = raw_corners
+        .iter()
+        .map(|c| c[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let span_y = max_y - min_y;
+
+    let is_extra_tile = uv.draw_offset[1].abs() > 0.5 || ph > 32.0;
+    let tile_fits_ramp = min_y >= uv.draw_offset[1] - 2.0 && max_y <= uv.draw_offset[1] + ph + 2.0;
+    if has_ramp && (span_y < 3.0 || !tile_fits_ramp) {
+        return ([clear_fallback_uv; 4], clear_fallback_uv, clear_fallback_uv);
+    }
+
+    let keep = if has_ramp {
+        if span_y <= 16.0 { 0.76 } else { 0.84 }
+    } else if is_extra_tile {
+        0.72
+    } else {
+        0.84
+    };
+    let corner_uvs = raw_corners.map(|[dx, dy]| {
+        let sx = cx + (dx - cx) * keep;
+        let sy = cy + (dy - cy) * keep;
+        px_to_atlas(sx, sy)
+    });
+    let mid_uv = px_to_atlas(cx, cy);
+    let fallback_uv = if has_ramp || is_extra_tile {
+        if has_ramp {
+            mid_uv
+        } else {
+            clear_fallback_uv
+        }
+    } else {
+        mid_uv
+    };
+    (corner_uvs, mid_uv, fallback_uv)
+}
+
 fn build_terrain_mesh_buffers(
     device: &wgpu::Device,
     grid: &TerrainGrid,
@@ -2313,29 +2424,9 @@ fn build_terrain_mesh_buffers(
         }
         let n_arr = [n.x, n.y, n.z];
 
-        // On flat normal diamonds, map slightly inset diamond corners; on slopes/cliffs keep interior
-        // UVs and rely on clear_fallback_uv in fs_terrain so no transparent corner becomes a black hole.
         let is_sloped_or_extra = slope_type != 0 || uv.draw_offset[1] != 0.0 || ph > 32.0;
-        let (uv_nw, uv_ne, uv_se, uv_sw) = if is_sloped_or_extra {
-            (
-                uv_map(0.5, 0.25),
-                uv_map(0.75, 0.5),
-                uv_map(0.5, 0.75),
-                uv_map(0.25, 0.5),
-            )
-        } else {
-            (
-                uv_map(0.5, 0.08),
-                uv_map(0.92, 0.5),
-                uv_map(0.5, 0.92),
-                uv_map(0.08, 0.5),
-            )
-        };
-        let fallback_uv = if is_sloped_or_extra {
-            clear_fallback_uv
-        } else {
-            uv_map(0.5, 0.5)
-        };
+        let ([uv_nw, uv_ne, uv_se, uv_sw], cell_mid_uv, fallback_uv) =
+            terrain_cell_uv_coords(&uv, slope_type, clear_fallback_uv);
 
         let base_idx = vertices.len() as u32;
         vertices.extend_from_slice(&[
@@ -2370,7 +2461,6 @@ fn build_terrain_mesh_buffers(
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
         let cell_is_water = live.is_some_and(|cell| is_water_land(cell.land_type));
-        let cell_mid_uv = uv_map(0.5, 0.5);
         let cliff_tex_top = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
             [
                 uv.uv_origin[0] + (u0 + (u1 - u0) * 0.35) * uv.uv_size[0],
@@ -2893,6 +2983,7 @@ fn custom_vxl_asset_alias(upper_type_id: &str) -> Option<&'static str> {
         "TIBTRE" | "TIBTRE01" | "TIBTRE02" | "TIBTRE03" => Some("ORE_EXTRACTOR"),
         // Neutral tech & civilian building mappings from curated W3D pack.
         "CALAB" => Some("B_EINST_LAB"),
+        "CATHOSP" => Some("CAHOSP"),
         "CAPOWR" => Some("TECHPP"),
         "CAGAS01" => Some("G_PETROLST"),
         "CAFARM02" => Some("P_FARM_SILO"),
@@ -4105,6 +4196,8 @@ fn load_viewmodel_glb_from_disk(
                 || name_lc.contains("left")
                 || name_lc.contains("port")
                 || name_lc.contains("slot0")
+                || name_lc.contains("_01_")
+                || name_lc.ends_with("_01")
                 || name_lc.ends_with("_0")
                 || name_lc.ends_with("_1")
             {
@@ -4114,6 +4207,8 @@ fn load_viewmodel_glb_from_disk(
                 || name_lc.contains("right")
                 || name_lc.contains("starboard")
                 || name_lc.contains("slot1")
+                || name_lc.contains("_02_")
+                || name_lc.ends_with("_02")
                 || name_lc.ends_with("_2")
             {
                 Some(1)
@@ -4445,6 +4540,42 @@ mod tests {
             (post_step_y - orig_step_y).abs() < 1e-4,
             "post Y voxel step must match source (got {post_step_y} vs {orig_step_y})"
         );
+    }
+
+    #[test]
+    fn sloped_terrain_uvs_follow_projected_iso_ramp_corners() {
+        let fb = [0.9, 0.9];
+        // South/West raised ramp (slope 2 = [0, 0, 1, 1]): ramp sits entirely in y = 0..15 of 60x30 buffer
+        let flat_buf_uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            pixel_size: [60.0, 30.0],
+            draw_offset: [0.0, 0.0],
+        };
+        let (c2, mid2, fb2) = terrain_cell_uv_coords(&flat_buf_uv, 2, fb);
+        assert!(
+            c2.iter().all(|c| c[1] > 0.0 && c[1] < 0.49),
+            "slope 2 must stay inside upper half y=0..15 and never sample key-blue y>15: {c2:?}"
+        );
+        assert!((mid2[1] - 0.125).abs() < 1e-4);
+        assert_eq!(fb2, mid2);
+
+        // North/West raised ramp (slope 4 = [1, 1, 0, 0]): extra_data reaches y = -15 (ph = 45)
+        let extra_uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            pixel_size: [60.0, 45.0],
+            draw_offset: [0.0, -15.0],
+        };
+        let (c4, mid4, _) = terrain_cell_uv_coords(&extra_uv, 4, fb);
+        assert!(c4[0][1] < 0.15, "raised NW corner must sample top extra_data region: {:?}", c4[0]);
+        assert!(c4[2][1] > 0.75, "lower SE corner must sample bottom region: {:?}", c4[2]);
+        assert!((mid4[1] - 0.5).abs() < 1e-4);
+
+        // Edge-on slope 13 ([0, 1, 2, 1]) has near-zero Y span and falls back cleanly
+        let (c13, _, fb13) = terrain_cell_uv_coords(&flat_buf_uv, 13, fb);
+        assert_eq!(c13, [fb; 4]);
+        assert_eq!(fb13, fb);
     }
 }
 
