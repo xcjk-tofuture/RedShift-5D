@@ -92,6 +92,15 @@ impl Simulation {
             )
         })()
         .unwrap_or(false);
+        if reached
+            && let Some(target_id) = actor
+                .navigation
+                .nav_com()
+                .and_then(crate::sim::components::NavTargetRef::object_id)
+            && self.skirmish_crush_charge_admits(id, target_id, rules)
+        {
+            return false;
+        }
         reached && range_stop_admits(actor)
     }
 }

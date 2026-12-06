@@ -668,7 +668,9 @@ fn unit_fire_tail(
             effects,
         );
     }
-    if let Some(entity) = world.substrate.entities.get(id) {
+    if world.fps_controlled_entity != Some(id)
+        && let Some(entity) = world.substrate.entities.get(id)
+    {
         let binary_frame = world.session.binary_frame();
         let mut facing = UnitFacingUpdate::from_facing_update(
             id,
@@ -2904,6 +2906,13 @@ pub(crate) fn visit_fire(
     emit: &mut CombatEmit,
     pings: &mut Vec<UnderAttackEvent>,
 ) {
+    if matches!(
+        visit,
+        FireVisit::UnitTarget(id) | FireVisit::InfantryTarget(id)
+            if world.fps_controlled_entity == Some(id)
+    ) {
+        return;
+    }
     if let FireVisit::AircraftStrike(id) = visit {
         // Each FireAt of the strike commits its own transaction, so no outer
         // boundary wraps the visit.

@@ -182,16 +182,58 @@ impl Simulation {
     ///
     /// Residual: with the no-move flag set, native returns the Target without
     /// the destination. Every mission passes 0, and no VERA caller passes 1.
+    /// Whether a skirmish tactical-AI combat vehicle may charge from medium
+    /// range (`<= 7` cells) to crush `target_id`.
+    pub(crate) fn skirmish_crush_charge_admits(
+        &self,
+        id: u64,
+        target_id: u64,
+        rules: &RuleSet,
+    ) -> bool {
+        const SKIRMISH_CRUSH_REACH_LEPTONS: i32 = 7 * 256;
+        let Some(actor) = self.substrate.entities.get(id) else {
+            return false;
+        };
+        if actor.category() != EntityCategory::Unit
+            || !crate::sim::ai_base_building::expansion::tactical_ai_enabled(self, actor.owner())
+        {
+            return false;
+        }
+        let Some(object) = self.object_type(actor.type_ref(), rules) else {
+            return false;
+        };
+        if object.harvester || object.weeder {
+            return false;
+        }
+        let crusher =
+            crate::sim::combat::veterancy::is_crusher(actor.veterancy.rank_kind(), object)
+                || object.omni_crusher;
+        if !crusher {
+            return false;
+        }
+        let distance = self
+            .object_distance_to(id, TargetKind::Entity(target_id))
+            .unwrap_or(i32::MAX);
+        distance <= SKIRMISH_CRUSH_REACH_LEPTONS
+            && self.object_crushable_by_unit(id, target_id, rules)
+            && self
+                .foot_is_in_same_zone_as(id, TargetKind::Entity(target_id), rules)
+                .unwrap_or(true)
+    }
+
     pub(crate) fn unit_approach_head(&self, id: u64, rules: &RuleSet) -> Option<NavTargetRef> {
         let crush = self.approach_crush(id, rules);
         if let Some((facts, target)) = crush
-            && facts.computer_arm(
+            && (facts.computer_arm(
                 || {
                     self.object_distance_to(id, TargetKind::Entity(target))
                         .unwrap_or(i32::MAX)
                 },
                 || self.object_crushable_by_unit(id, target, rules),
-            )
+            ) || (!facts.controlled_by_human
+                && !facts.nav_com
+                && facts.techno
+                && self.skirmish_crush_charge_admits(id, target, rules)))
         {
             return Some(NavTargetRef::object(target));
         }

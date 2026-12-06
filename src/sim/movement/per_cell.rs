@@ -1789,7 +1789,7 @@ impl Simulation {
     /// ([`Self::discover_on_open_ground_after_cell_entry`]) and the Cell's
     /// ActivateVeins (`0x00486920`), which acts only on the veins overlay
     /// (index 0x7E) that retail maps never place: dormant, not run.
-    pub(super) fn foot_per_cell_process(
+    pub(crate) fn foot_per_cell_process(
         &mut self,
         id: u64,
         reason: PerCellReason,
@@ -1927,7 +1927,7 @@ impl Simulation {
     /// of its GetCoords) is DiscoveredBy that house (vt+0x198). VERA's
     /// shroud-refresh discovery covers Cells being revealed; this covers an
     /// object walking into ground already open.
-    fn discover_on_open_ground_after_cell_entry(
+    pub(crate) fn discover_on_open_ground_after_cell_entry(
         &mut self,
         id: u64,
         (rx, ry): (u16, u16),

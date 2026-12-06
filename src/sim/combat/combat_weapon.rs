@@ -422,7 +422,7 @@ pub(crate) fn uses_elite_weapon(obj: &ObjectType, veterancy: u16, index: usize) 
 }
 
 /// `GetWeapon(0)` weapon id at the given veterancy.
-pub(crate) fn primary_for_tier(obj: &ObjectType, veterancy: u16) -> Option<&str> {
+pub fn primary_for_tier(obj: &ObjectType, veterancy: u16) -> Option<&str> {
     weapon_for_index(obj, veterancy, 0).and_then(|record| record.weapon_id)
 }
 
@@ -443,7 +443,7 @@ pub(crate) fn has_shared_or_bursting_weapons(obj: &ObjectType, rules: &RuleSet) 
 }
 
 /// `GetWeapon(1)` weapon id at the given veterancy.
-pub(crate) fn secondary_for_tier(obj: &ObjectType, veterancy: u16) -> Option<&str> {
+pub fn secondary_for_tier(obj: &ObjectType, veterancy: u16) -> Option<&str> {
     weapon_for_index(obj, veterancy, 1).and_then(|record| record.weapon_id)
 }
 

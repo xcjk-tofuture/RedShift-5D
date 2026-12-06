@@ -192,8 +192,11 @@ impl Simulation {
             return;
         };
         let owner = unit.owner();
+        let in_team = self.team_script_vm.team_for_member(id).is_some();
+        let tactical_ai =
+            crate::sim::ai_base_building::expansion::tactical_ai_enabled(self, owner);
         if unit.category() != EntityCategory::Unit
-            || self.team_script_vm.team_for_member(id).is_some()
+            || (in_team && !tactical_ai)
             || unit.seldom.tether.partner().is_some()
             || crate::sim::combat::combat_weapon::is_ally_by_object(
                 Some(&self.house_alliances),
@@ -206,7 +209,18 @@ impl Simulation {
             return;
         }
         let now = self.session.binary_frame();
-        if self.unit_should_crush(id, source, rules) {
+        let should_crush = self.unit_should_crush(id, source, rules)
+            || (tactical_ai
+                && self.skirmish_crush_charge_admits(id, source, rules)
+                && self.substrate.entities.get(source).is_some_and(|victim| {
+                    !victim.is_disguised_to(
+                        owner,
+                        Some(&self.fog),
+                        Some(&self.house_alliances),
+                        &self.interner,
+                    )
+                }));
+        if should_crush {
             self.set_unit_destination(id, NavTargetRef::object(source), rules, true, effects);
             let _ = self.mission_queue_exact(
                 id,
@@ -215,6 +229,9 @@ impl Simulation {
                 now,
                 &LiveReadyInputProvider { rules },
             );
+            return;
+        }
+        if in_team {
             return;
         }
         let Some(unit) = self.substrate.entities.get(id) else {
