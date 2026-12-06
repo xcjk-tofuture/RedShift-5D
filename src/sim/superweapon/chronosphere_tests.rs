@@ -173,7 +173,7 @@ pub(crate) fn place(
             0,
             level + deck,
             rules,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         )
         .unwrap_or_else(|| panic!("{kind} constructs at {x},{y}"));
     let frame = sim.session.binary_frame();
@@ -187,7 +187,10 @@ pub(crate) fn place(
     entity.set_on_bridge(bridge);
     if latch {
         let owner = entity.owner();
-        entity.drop_credit.set_warped_by_house_for_test(Some(owner));
+        entity
+            .seldom
+            .drop_credit
+            .set_warped_by_house_for_test(Some(owner));
         entity
             .locomotor
             .as_mut()
@@ -442,8 +445,14 @@ fn retail_skirmish_chrono_warp_sinks_a_landed_harrier_to_terminal_cleanup() {
 
     fn frame(sim: &mut Simulation, rules: &RuleSet) {
         let due = sim.take_due_commands();
-        sim.advance_app_frame(&due, rules, 67, TickLane::Ordinary, FrameEffects::default())
-            .expect("ordinary skirmish frame");
+        sim.advance_app_frame(
+            &due,
+            rules,
+            67,
+            TickLane::Ordinary,
+            &mut FrameEffects::default(),
+        )
+        .expect("ordinary skirmish frame");
     }
 
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_for_map("XMP03T4.MAP")
@@ -577,6 +586,60 @@ fn retail_skirmish_chrono_warp_sinks_a_landed_harrier_to_terminal_cleanup() {
     );
 }
 
+/// A landed Harrier warped onto land gets its Fly back from the warp's END
+/// and flies at its next order: FootClass::AI calls the active locomotor's
+/// Process with no layer test (`0x004DA806..0x004DA877`), so the Fly
+/// Process (`0x004CCB40`) takes it off although the warp left it on the
+/// ground plane.
+#[test]
+fn retail_chrono_warped_harrier_takes_off_at_its_next_order() {
+    use crate::sim::movement::air_movement::current_fly_height;
+    let Some((rules, mut sim, americans)) = retail_world() else {
+        return;
+    };
+    let harrier = spawn(&mut sim, &rules, "ORCA", "Americans", SOURCE);
+    let height = |sim: &Simulation| {
+        let entity = sim.substrate.entities.get(harrier).expect("alive");
+        current_fly_height(entity, sim.resolved_terrain.as_ref())
+    };
+    assert_eq!(height(&sim), 0);
+    charge_chronosphere(&mut sim, americans);
+    click(&mut sim, &rules, americans, "ChronoSphereSpecial", SOURCE);
+    step(&mut sim, &rules);
+    click(&mut sim, &rules, americans, "ChronoWarpSpecial", TARGET);
+    assert_eq!(
+        locomotors(&sim, harrier),
+        (LocomotorKind::Teleport, Some(LocomotorKind::Fly))
+    );
+    for _ in 0..70 {
+        step(&mut sim, &rules);
+    }
+    let entity = sim.substrate.entities.get(harrier).expect("alive");
+    assert!(entity.chrono_warp().is_none());
+    assert_eq!(locomotors(&sim, harrier), (LocomotorKind::Fly, None));
+    assert_eq!((cell(&sim, harrier), height(&sim)), (TARGET, 0));
+
+    let command = Command::Move {
+        entity_id: harrier,
+        target_rx: TARGET.0 + 8,
+        target_ry: TARGET.1,
+    };
+    assert!(sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &command,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default()
+    ));
+    let mut flew = false;
+    for _ in 0..30 {
+        step(&mut sim, &rules);
+        flew |= height(&sim) > 0;
+    }
+    assert!(flew, "the warped Harrier takes off");
+}
+
 /// The locomotor chain from the active object down.
 fn chain(sim: &Simulation, id: u64) -> Vec<LocomotorKind> {
     let mut kinds = Vec::new();
@@ -617,11 +680,12 @@ fn retail_chrono_warp_carries_a_driving_chrono_miner() {
             target_ry: ry,
         };
         assert!(sim.apply_command_with_overlays(
+            None,
             "Americans",
             &command,
             &rules,
             None,
-            crate::sim::world::FrameEffects::default()
+            &mut crate::sim::world::FrameEffects::default()
         ));
     };
     order(&mut sim, (30, 20));
@@ -702,11 +766,12 @@ fn retail_chrono_warp_forces_a_sailing_ships_track_to_its_landing() {
         target_ry: 20,
     };
     assert!(sim.apply_command_with_overlays(
+        None,
         "Americans",
         &command,
         &rules,
         None,
-        crate::sim::world::FrameEffects::default()
+        &mut crate::sim::world::FrameEffects::default()
     ));
     charge_chronosphere(&mut sim, americans);
     click(&mut sim, &rules, americans, "ChronoSphereSpecial", SOURCE);
@@ -938,7 +1003,7 @@ fn retail_destination_while_warping_in_is_refused_by_the_drive() {
         next,
         &rules,
         true,
-        crate::sim::world::FrameEffects::default(),
+        &mut crate::sim::world::FrameEffects::default(),
     );
     assert_eq!(chain(&sim, miner), [Drive, Teleport, Teleport]);
     assert!(warping_in(&sim));
@@ -1345,7 +1410,7 @@ fn retail_chrono_update_position_matches_native_rows() {
             place,
             &rules,
             None,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         );
 
         assert_eq!(u8::from(answer), int(&row["result"]) as u8, "{row}");

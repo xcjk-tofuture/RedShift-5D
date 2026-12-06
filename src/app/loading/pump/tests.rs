@@ -62,8 +62,12 @@ pub(super) fn test_launch_session(country: LaunchCountry) -> SkirmishLaunchSessi
 #[test]
 fn recorded_network_mode_stays_in_shell_until_the_world_is_installed() {
     use crate::app::match_runtime::session::{MatchSession, SessionMode};
+    use crate::sim::scenario_bootstrap::MatchLaunchDescriptor;
     let startup = LoadingStartup::Replay {
-        session: test_launch_session(LaunchCountry::America),
+        launch: Box::new(
+            MatchLaunchDescriptor::from_resolved(test_launch_session(LaunchCountry::America))
+                .unwrap(),
+        ),
         seed: crate::app::match_bootstrap::MatchSeed {
             value: 73,
             source: crate::app::match_bootstrap::MatchSeedSource::SavedScenario,
@@ -78,12 +82,12 @@ fn recorded_network_mode_stays_in_shell_until_the_world_is_installed() {
     ));
     let replay_with_mode = |game_mode| match &startup {
         LoadingStartup::Replay {
-            session,
+            launch,
             seed,
             native_id_prefix,
             ..
         } => LoadingStartup::Replay {
-            session: session.clone(),
+            launch: launch.clone(),
             seed: *seed,
             game_mode,
             native_id_prefix: *native_id_prefix,
@@ -112,6 +116,128 @@ fn recorded_network_mode_stays_in_shell_until_the_world_is_installed() {
     assert!(session.network_setup().is_none());
     session.hand_mode_to_world(SessionMode::Wol);
     assert_eq!(session.shell_mode(), None);
+}
+
+#[test]
+fn replay_install_uses_recorded_rules_and_keeps_skirmish_map_construction() {
+    use crate::rules::rule_policy::{BootstrapRuleProfile, RulePolicy};
+    use crate::sim::scenario_bootstrap::MatchLaunchDescriptor;
+    use crate::sim::scenario_session::{ExecutionTopology, ScenarioDescriptor, ScenarioGameMode};
+    use crate::sim::world::Simulation;
+    use crate::skirmish_modes::MpModeClass;
+
+    let session = test_launch_session(LaunchCountry::America);
+    let skirmish_rules = RulePolicy::stock_multiplayer();
+    let install = |raw_mode, recorded_policy: Option<RulePolicy>, expected_construction| {
+        let game_mode = ScenarioGameMode::from_game_mode(raw_mode);
+        let mut launch = MatchLaunchDescriptor::from_resolved(session.clone()).unwrap();
+        if let Some(policy) = recorded_policy {
+            launch = launch.with_rule_policy(policy);
+        }
+        let startup = LoadingStartup::Replay {
+            launch: Box::new(launch),
+            seed: crate::app::match_bootstrap::MatchSeed {
+                value: 73,
+                source: crate::app::match_bootstrap::MatchSeedSource::SavedScenario,
+                seed_authority_certifying: false,
+            },
+            game_mode,
+            native_id_prefix: 0,
+        };
+        let construction_rules = startup
+            .match_spec_for_construction(BootstrapRuleProfile::Multiplayer)
+            .rules();
+        assert_eq!(construction_rules, expected_construction);
+        let mut sim = Simulation::from_descriptor(&ScenarioDescriptor {
+            rule_policy: construction_rules,
+            ..Default::default()
+        });
+        crate::app::loading::init::install_startup_session_mode(&mut sim, &startup);
+        assert_eq!(sim.session().game_mode(), game_mode);
+        assert_eq!(
+            sim.session().execution_topology(),
+            ExecutionTopology::LocalOffline
+        );
+        assert_eq!(
+            sim.session().multiplayer_mode_class(),
+            Some(MpModeClass::Battle)
+        );
+        sim.session().rule_policy()
+    };
+    assert_eq!(
+        install(0, None, skirmish_rules),
+        RulePolicy::stock_campaign()
+    );
+    assert_eq!(install(5, None, skirmish_rules), skirmish_rules);
+    let custom_construction = skirmish_rules.with_uses_room_options(false);
+    let custom_live = custom_construction.with_bootstrap(BootstrapRuleProfile::Campaign);
+    assert_eq!(
+        install(5, Some(custom_live), custom_construction),
+        custom_live
+    );
+}
+
+#[test]
+fn authored_campaign_replay_uses_campaign_prefix_and_no_stock_seats() {
+    use crate::app::loading::fresh_scenario::{FreshScenarioFamily, FreshStartupProvenance};
+    use crate::app::match_bootstrap::{MatchSeed, MatchSeedSource};
+    use crate::map::campaign_manifest::CampaignManifest;
+    use crate::sim::scenario_bootstrap::AuthoredCampaignStart;
+    use crate::sim::scenario_session::ScenarioGameMode;
+
+    let dir =
+        crate::map::source::test_support::TestDirectory::new("authored-campaign-replay-summary");
+    let manifest_path = dir.path().join("campaign.ini");
+    std::fs::write(
+        &manifest_path,
+        b"[Stage Opening]\nMap=open.map\n[Roles Opening]\nLead=Americans\nWing=Americans\n[Grants Opening]\nWing.Russians=UnitsOnly",
+    ).unwrap();
+    let manifest = CampaignManifest::load(&manifest_path).unwrap();
+    let start =
+        AuthoredCampaignStart::from_stage(&manifest.stages[0], 0, 2, Default::default()).unwrap();
+    let policy = start.rule_policy();
+    let logical_map = "campaigns/test/open.map";
+    let local_map = dir
+        .path()
+        .join("relocated.map")
+        .to_string_lossy()
+        .into_owned();
+    let startup = LoadingStartup::AuthoredCampaignReplay {
+        start: Box::new(start),
+        logical_map: logical_map.into(),
+        local_map: local_map.clone(),
+        map_sha256: crate::util::sha256::sha256_hex(b"campaign scenario fixture"),
+        seed: MatchSeed {
+            value: 31,
+            source: MatchSeedSource::SavedScenario,
+            seed_authority_certifying: false,
+        },
+        native_id_prefix: 15,
+        game_mode: ScenarioGameMode::Wol,
+        game_speed: 4,
+    };
+    let source = crate::map::source::LoadedMapSource::Loose {
+        cache_lease: Default::default(),
+        path: local_map.clone().into(),
+        payload_len: 32,
+        source_sha256: crate::util::sha256::sha256_hex(b"campaign scenario fixture"),
+    };
+    let initial = MapLoadInitial::from_test_map_source(prefix_test_map(&[]), source);
+    let context = FreshScenarioLoadContextDescriptor::admit(
+        &startup,
+        initial.map_data(),
+        initial.map_source(),
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(context.family(), FreshScenarioFamily::Campaign);
+    assert_eq!(context.startup_provenance(), FreshStartupProvenance::Replay);
+    assert_eq!(context.match_seed(), 31);
+    assert!(startup.launch_session().is_none());
+    assert_eq!(startup.match_spec().rules(), policy);
+    assert_eq!(startup.authored_campaign_speed(), Some(4));
+    assert_eq!(startup.selected_map_file(), logical_map);
+    assert_eq!(startup.physical_map_file(), local_map);
 }
 
 #[test]
@@ -162,7 +288,7 @@ fn cold_and_warm_rules_share_world_and_agreement_identity(
         session.set_network_start_seed(73).unwrap();
         session.prepare_network_timing(2, || 0).unwrap();
     }
-    let startup = session.freeze_network_start(73).unwrap();
+    let startup = session.freeze_network_start(73, None).unwrap();
     let LoadingStartup::Network(admitted) = &startup else {
         unreachable!()
     };
@@ -248,6 +374,7 @@ fn cold_and_warm_rules_share_world_and_agreement_identity(
                 45,
                 std::num::NonZeroU32::new(u32::from(send_rate)).unwrap(),
                 sim.state_hash(),
+                0,
                 "",
                 "",
             )
@@ -255,6 +382,16 @@ fn cold_and_warm_rules_share_world_and_agreement_identity(
         );
     }
     assert_eq!(warm.sim().state_hash(), cold.sim().state_hash());
+    // And one reading of the picture and model files, which each start
+    // certifies with its world (`RuleSet::file_inputs_hash`).
+    assert_eq!(
+        warm.runtime.resources.rules.file_inputs_hash(),
+        cold.runtime.resources.rules.file_inputs_hash()
+    );
+    // And the retail install changes none of it: a refused start would name
+    // no file of its folder.
+    let folder_files = cold.runtime.resources.rules.file_input_folder_files();
+    assert!(folder_files.is_empty(), "{folder_files:?}");
     assert_eq!(checkpoint, Some(0));
     assert_eq!(warm.sim().native_identity_prefix_checkpoint(), Some(0));
     assert_eq!(
@@ -281,7 +418,7 @@ fn failed_network_load_retries_its_shell_without_installing_an_offline_fallback(
         .unwrap();
     session.set_network_start_seed(77).unwrap();
     session.prepare_network_timing(2, || 0).unwrap();
-    let startup = session.freeze_network_start(77).unwrap();
+    let startup = session.freeze_network_start(77, None).unwrap();
     let loading = LoadingSession::from_request(LoadingRequest::network(startup));
     assert_eq!(
         loading.failure_policy(),
@@ -343,6 +480,42 @@ pub(super) fn prepared_campaign() -> crate::app::match_bootstrap::PreparedCampai
     .expect("synthetic campaign catalog admits a selected campaign")
 }
 
+/// VERA: a network match that seats no computer loads the original AI INI,
+/// and one that seats a computer the game folder's; its room's rules
+/// agreement asks the same of the same launch.
+#[test]
+fn a_network_load_reads_the_original_ai_ini_only_without_computers() {
+    use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext};
+    use crate::rules::retail_sources::AiFile;
+    let dir = crate::map::source::test_support::TestDirectory::new("load-ai-file");
+    let assets = AssetManager::from_loose_root_for_test(dir.path());
+    let started = |computers: bool| {
+        let mut launch = test_launch_session(LaunchCountry::America);
+        if !computers {
+            launch.opponents.clear();
+            launch.ai_player_count = 0;
+        }
+        let mut guest = launch.humans[0].clone();
+        guest.name = "Guest".into();
+        guest.raw_slot_index = Some(2);
+        guest.slot.color_index = 2;
+        guest.slot.start_position = LaunchStartPosition::Position(2);
+        launch.humans.push(guest);
+        let mut session = MatchSession::default();
+        session.enter_network(NetworkReturnContext::LanLobby);
+        session
+            .accept_network_setup(launch, false, Some(7), false)
+            .unwrap();
+        let room = session.network_seats_computers();
+        session.prepare_network_timing(2, || 0).unwrap();
+        let startup = session.freeze_network_start(0xabc123, None).unwrap();
+        assert_eq!(session.network_seats_computers(), room);
+        (room, startup.ai_file(&assets))
+    };
+    assert_eq!(started(false), (false, AiFile::Original));
+    assert_eq!(started(true), (true, AiFile::GameFolder));
+}
+
 #[test]
 fn admitted_network_start_preserves_canonical_humans_and_host_seed_in_fresh_loading() {
     use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext, SessionMode};
@@ -362,7 +535,7 @@ fn admitted_network_start_preserves_canonical_humans_and_host_seed_in_fresh_load
         .accept_network_setup(launch, false, Some(7), false)
         .unwrap();
     session.prepare_network_timing(2, || 0).unwrap();
-    let startup = session.freeze_network_start(0xabc123).unwrap();
+    let startup = session.freeze_network_start(0xabc123, None).unwrap();
     let request = LoadingRequest::network(startup);
     let initial = crate::app::loading::init::MapLoadInitial::from_test_map_source(
         prefix_test_map(&[(0, 20, 24), (1, 42, 46)]),
@@ -1114,7 +1287,7 @@ fn gsi_04_12_generated_prefix_uses_accepted_staging_once() {
         &launch,
         None,
         [800, 600],
-        ShellScale::RETAIL,
+        crate::ui::shell::geom::RETAIL_SCALE,
         Some(DecodedPreview {
             width: 300,
             height: 100,
@@ -1726,7 +1899,7 @@ fn gsi_04_12_stock_ffa_preview_can_only_supply_loading_fallback_pixels() {
         &launch,
         None,
         [800, 600],
-        ShellScale::RETAIL,
+        crate::ui::shell::geom::RETAIL_SCALE,
         Some(preview),
         &launch_map,
         &active_scenario_waypoints,
@@ -2267,7 +2440,7 @@ fn network_load_with_remote_peer(
         .unwrap();
     session.prepare_network_timing(2, || 0).unwrap();
     let mut result = super::super::transitions::fallback_map_load_result();
-    result.scenario.startup = session.freeze_network_start(1).unwrap();
+    result.scenario.startup = session.freeze_network_start(1, None).unwrap();
     result.scenario.simulation = Some(sim);
     (session, result, local, peer)
 }
@@ -2277,6 +2450,7 @@ fn loading_timeout_retires_only_live_peer_and_flags_existing_house_before_instal
     let (mut session, mut result, local, peer) = network_load_with_remote_peer(
         crate::app::match_runtime::session::NetworkReturnContext::LanLobby,
     );
+    assert!(!session.retire_cooperative_start_on_timeout(&[1]));
     let notices = apply_network_loading_disconnects(&mut session, &mut result, &[1]);
     assert_eq!(
         notices,
@@ -2344,7 +2518,7 @@ fn a_network_start_installs_its_mode_and_timing_into_the_scenario() {
         .unwrap();
     session.set_network_start_seed(77).unwrap();
     session.prepare_network_timing(2, || 0).unwrap();
-    let startup = session.freeze_network_start(77).unwrap();
+    let startup = session.freeze_network_start(77, None).unwrap();
     let crate::app::match_bootstrap::LoadingStartup::Network(accepted) = &startup else {
         panic!("a frozen network start");
     };
@@ -2356,7 +2530,7 @@ fn a_network_start_installs_its_mode_and_timing_into_the_scenario() {
         Some(accepted.max_ahead_frames())
     );
     assert_eq!(
-        sim.session().game_mode().command_queue_route(),
+        sim.session().execution_topology().command_queue_route(),
         crate::sim::world::CommandQueueRoute::Multiplayer
     );
 }
@@ -2535,13 +2709,19 @@ fn a_loaded_network_screen_holds_until_its_install_time() {
 #[test]
 fn map_additions_reach_matches_but_not_missions_or_random_maps() {
     use crate::app::match_runtime::session::SessionMode;
+    use crate::rules::rule_policy::RulePolicy;
+    use crate::sim::scenario_bootstrap::MatchLaunchDescriptor;
     use crate::skirmish_modes::MpModeClass::{Battle, Cooperative};
-    let reach = |class, map: &str, game_mode| {
+    let reach = |class, map: &str, game_mode, rule_override: Option<RulePolicy>| {
         let mut session = test_launch_session(LaunchCountry::America);
         session.mode.class = class;
         session.selected_map_file = Some(map.to_owned());
+        let mut launch = MatchLaunchDescriptor::from_resolved(session).unwrap();
+        if let Some(policy) = rule_override {
+            launch = launch.with_rule_policy(policy);
+        }
         crate::app::mod_additions::reach(&LoadingStartup::Replay {
-            session,
+            launch: Box::new(launch),
             seed: crate::app::match_bootstrap::MatchSeed {
                 value: 73,
                 source: crate::app::match_bootstrap::MatchSeedSource::SavedScenario,
@@ -2551,8 +2731,12 @@ fn map_additions_reach_matches_but_not_missions_or_random_maps() {
             native_id_prefix: 0,
         })
     };
-    assert!(reach(Battle, "mp01t4.map", SessionMode::Lan));
-    assert!(!reach(Cooperative, "mp01t4.map", SessionMode::Lan));
-    assert!(!reach(Battle, "RandMap.Sed", SessionMode::Lan));
-    assert!(!reach(Battle, "mp01t4.map", SessionMode::Campaign));
+    assert!(reach(Battle, "mp01t4.map", SessionMode::Lan, None));
+    assert!(!reach(Cooperative, "mp01t4.map", SessionMode::Lan, None));
+    assert!(!reach(Battle, "RandMap.Sed", SessionMode::Lan, None));
+    assert!(!reach(Battle, "mp01t4.map", SessionMode::Campaign, None));
+    let rules = SessionMode::Lan
+        .stock_rule_policy(Some(Battle))
+        .with_mod_map_additions(false);
+    assert!(!reach(Battle, "mp01t4.map", SessionMode::Lan, Some(rules)));
 }

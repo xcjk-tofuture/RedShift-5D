@@ -4,6 +4,17 @@
 //! This module keeps the first-pass support intentionally narrow: parse the most
 //! useful metadata now and leave the broader scenario semantics for later work.
 
+// Outside data reaches this module: it refuses bad input, never panics.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable
+    )
+)]
+
 use crate::assets::csf_file::CsfFile;
 use crate::rules::ini_parser::IniFile;
 use crate::util::native_string::decode_widened_utf8;
@@ -157,9 +168,6 @@ impl SpecialFlagsSection {
     /// initializes0x8088: Inert/grows false, spreads/destroyable bridges true.
     /// The passed snapshot is a projection of the existing live authorities.
     pub fn resolve_campaign_defaults(&mut self, prior: Option<&Self>) {
-        // Full_Init686BA2 clears this bit before Read_SpecialFlags, even
-        // when the outgoing campaign retained FogOfWar=yes.
-        self.fog_of_war.get_or_insert(false);
         self.inert
             .get_or_insert(prior.and_then(|flags| flags.inert).unwrap_or(false));
         self.tiberium_grows.get_or_insert(

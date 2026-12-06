@@ -238,7 +238,7 @@ pub fn fps_fire_admission(
     // (clearing the disguise) is [`fps_dog_detect_spies_around`]'s job.
     if special == FpsSpecial::Dog
         && target
-            .disguise
+            .seldom.disguise
             .as_ref()
             .is_some_and(|disguise| disguise.is_disguised())
     {
@@ -360,7 +360,7 @@ pub fn fps_is_deployed_miner_building(object: &ObjectType, rules: &RuleSet) -> b
 /// path works once the manager has released them. An enslaved slave stays
 /// bound to its master's harvest cycle and must not be taken over.
 pub fn fps_slave_can_be_possessed(entity: &GameEntity) -> bool {
-    entity.slave.owner().is_none()
+    entity.seldom.slave.owner().is_none()
 }
 
 /// FPS direct movement is for mobile units; a deployed-miner structure is
@@ -412,7 +412,7 @@ pub fn fps_chrono_return_destination(
         &dock_types,
         false,
         false,
-        FrameEffects::default(),
+        &mut FrameEffects::default(),
     )?;
     crate::sim::miner::miner_system::refinery_staging_cell(sim, rules, bay)
 }
@@ -432,7 +432,7 @@ pub fn fps_harvest_ore_step(
     miner_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-    _effects: FrameEffects<'_>,
+    _effects: &mut FrameEffects<'_>,
 ) -> Result<(i32, i32), &'static str> {
     let cell = {
         let entity = sim
@@ -662,7 +662,7 @@ pub fn fps_dog_detect_spies_around(
         {
             continue;
         }
-        let Some(disguise) = entity.disguise.as_ref() else {
+        let Some(disguise) = entity.seldom.disguise.as_ref() else {
             continue;
         };
         if !disguise.is_disguised() {
@@ -680,7 +680,7 @@ pub fn fps_dog_detect_spies_around(
     }
     for id in &cleared {
         if let Some(entity) = sim.substrate.entities.get_mut(*id)
-            && let Some(disguise) = entity.disguise.as_mut()
+            && let Some(disguise) = entity.seldom.disguise.as_mut()
         {
             disguise.clear_unit();
         }
@@ -960,9 +960,9 @@ Parasite=yes
             4,
             EntityCategory::Infantry,
         );
-        slave.slave = crate::sim::slave_manager::SlaveLink::for_test(Some(9), Vec::new());
+        slave.seldom.slave = crate::sim::slave_manager::SlaveLink::for_test(Some(9), Vec::new());
         assert!(!fps_slave_can_be_possessed(&slave));
-        slave.slave = crate::sim::slave_manager::SlaveLink::for_test(None, Vec::new());
+        slave.seldom.slave = crate::sim::slave_manager::SlaveLink::for_test(None, Vec::new());
         assert!(fps_slave_can_be_possessed(&slave));
 
         let cmin = rules.object("CMIN").expect("CMIN");
@@ -1029,7 +1029,7 @@ Parasite=yes
             cmin,
             &rules,
             Some(registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("adjacent ore is harvested");
         assert_eq!(gained, 25, "Riparius Value=25");
@@ -1041,7 +1041,7 @@ Parasite=yes
             cmin,
             &rules,
             Some(registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect_err("a full hold refuses the next cut");
         assert!(error.contains("矿石舱已满"), "user-facing error: {error}");
@@ -1059,7 +1059,7 @@ Parasite=yes
             cmin,
             &rules,
             Some(overlay_registry_with_land()),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect_err("no ore nearby");
         assert!(error.contains("附近没有可采集的矿石"), "error: {error}");
@@ -1143,8 +1143,8 @@ Parasite=yes
             .expect("spawn friendly GI");
         for id in [near, far, friendly] {
             let entity = sim.substrate.entities.get_mut(id).unwrap();
-            entity.disguise = Some(crate::sim::cloak_disguise::DisguiseRuntime::new(0));
-            entity.disguise.as_mut().unwrap().acquire(0, None, None);
+            entity.seldom.disguise = Some(crate::sim::cloak_disguise::DisguiseRuntime::new(0));
+            entity.seldom.disguise.as_mut().unwrap().acquire(0, None, None);
         }
         assert_eq!(
             fps_fire_admission(&sim, dog, Some(near), &rules),
@@ -1161,7 +1161,7 @@ Parasite=yes
                 .entities
                 .get(near)
                 .unwrap()
-                .disguise
+                .seldom.disguise
                 .as_ref()
                 .unwrap()
                 .is_disguised()
@@ -1171,7 +1171,7 @@ Parasite=yes
                 .entities
                 .get(far)
                 .unwrap()
-                .disguise
+                .seldom.disguise
                 .as_ref()
                 .unwrap()
                 .is_disguised(),
@@ -1182,7 +1182,7 @@ Parasite=yes
                 .entities
                 .get(friendly)
                 .unwrap()
-                .disguise
+                .seldom.disguise
                 .as_ref()
                 .unwrap()
                 .is_disguised(),

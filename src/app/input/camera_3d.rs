@@ -1825,7 +1825,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                         ctrl_held,
                         &rt.resources.rules,
                         Some(rt.resources.rules.overlay_registry()),
-                        crate::sim::world::FrameEffects::default(),
+                        &mut crate::sim::world::FrameEffects::default(),
                     )
                 });
             if let Some(outcome) = outcome {
@@ -1872,7 +1872,7 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
                     target_id,
                     &rt.resources.rules,
                     Some(rt.resources.rules.overlay_registry()),
-                    crate::sim::world::FrameEffects::default(),
+                    &mut crate::sim::world::FrameEffects::default(),
                 )
             });
         if planted == Some(true) {
@@ -2241,9 +2241,13 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         };
         cam.fps_pitch = (cam.fps_pitch + kick).clamp(-0.78, 0.92);
         if !report_sound.is_empty() {
+            let sound_id = state.rules().map_or_else(
+                || crate::rules::ruleset::SoundName::Unlisted(report_sound.as_str().into()),
+                |r| r.sound_name(&report_sound),
+            );
             state.match_state.match_audio.sound_events.push(
                 crate::audio::events::GameSoundEvent::VocAt {
-                    sound_id: report_sound,
+                    sound_id,
                     source: None,
                 },
             );
@@ -2371,7 +2375,7 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
                     ctrl_held,
                     &rt.resources.rules,
                     Some(rt.resources.rules.overlay_registry()),
-                    crate::sim::world::FrameEffects::default(),
+                    &mut crate::sim::world::FrameEffects::default(),
                 )
             })
             .unwrap_or(0);
@@ -2534,7 +2538,7 @@ pub(crate) fn handle_fps_interact(state: &mut AppState) -> bool {
                 ctrl_held,
                 &rt.resources.rules,
                 Some(rt.resources.rules.overlay_registry()),
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
         });
     if let Some(result) = result
@@ -2577,7 +2581,7 @@ pub(crate) fn handle_fps_special_r(state: &mut AppState) -> bool {
                 target_id,
                 &rt.resources.rules,
                 Some(rt.resources.rules.overlay_registry()),
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
         });
     if let Some(result) = result
@@ -2625,7 +2629,7 @@ fn fps_chrono_deploy_to_aim(state: &mut AppState, unit_id: u64) -> bool {
                 target_pt.x,
                 target_pt.z,
                 &rt.resources.rules,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
         });
     match res {
@@ -3188,7 +3192,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                                 tx,
                                 tz,
                                 &rt.resources.rules,
-                                crate::sim::world::FrameEffects::default(),
+                                &mut crate::sim::world::FrameEffects::default(),
                             )
                         });
                     if let Some(Ok(dest)) = res {

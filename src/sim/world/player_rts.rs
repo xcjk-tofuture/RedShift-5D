@@ -269,7 +269,7 @@ impl Simulation {
         }
         let owner = self.session.current_house()?;
         let house = self.houses.get(&owner)?;
-        (house.is_controlled_by_human(true)
+        (house.is_controlled_by_human(self.session.rule_policy())
             && !house.multiplay_passive()
             && !house.is_defeated()
             && !house.has_lost()
@@ -522,7 +522,7 @@ impl Simulation {
         rules: &RuleSet,
         owner: InternedId,
         registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
         generated: &mut Vec<CommandEnvelope>,
     ) {
         let Some(mut rts) = self.player_rts.take_if(|rts| rts.owner == owner) else {
@@ -549,7 +549,7 @@ impl Simulation {
         owner: InternedId,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
         building_place_stalls: &mut [u8; 2],
         mut send: impl FnMut(Command),
     ) {
@@ -683,7 +683,7 @@ impl Simulation {
                     });
                 let primary_site = match planned {
                     Some((x, y)) => (x as i16, y as i16),
-                    None => find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary, registry),
+                    None => find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary),
                 };
                 let valid_site = |site: (i16, i16)| {
                     site != (0, 0)
@@ -865,7 +865,7 @@ impl Simulation {
                 return true;
             }
             let primary_site =
-                find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary, registry);
+                find_base_building_site(self, rules, owner, ty, SiteKey::Ordinary);
             if primary_site != (0, 0)
                 && self.map_cell_in_bounds(primary_site)
                 && production::is_within_build_area(
@@ -2039,7 +2039,7 @@ impl Simulation {
                 Some(MissionType::Guard | MissionType::AreaGuard)
             ) && actor.navigation.nav_com().is_none()
                 && actor.attack_target.target().is_none()
-                && !actor.mega_mission.is_attack_move();
+                && !actor.seldom.mega_mission.is_attack_move();
             units.push(UnitFacts {
                 id,
                 rx: actor.position.rx(),

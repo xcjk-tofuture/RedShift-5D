@@ -54,11 +54,10 @@ pub enum DepartureFailure {
 pub fn depart_cargo_head(
     sim: &mut Simulation,
     rules: &RuleSet,
-    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     transport_id: u64,
     route: DepartureRoute,
-    attempt: impl FnOnce(&mut Simulation, u64) -> Result<(), DepartureFailure>,
-    effects: FrameEffects<'_>,
+    attempt: impl FnOnce(&mut Simulation, u64, &mut FrameEffects<'_>) -> Result<(), DepartureFailure>,
+    effects: &mut FrameEffects<'_>,
 ) -> Result<(), DepartureFailure> {
     let transport = sim
         .substrate
@@ -100,14 +99,13 @@ pub fn depart_cargo_head(
         transport_id,
         open_topped: prior.is_some_and(|link| link.open_topped),
     };
-    let result = attempt(sim, passenger_id);
+    let result = attempt(sim, passenger_id, effects);
     if let Err(failure) = result.as_ref()
         && route != DepartureRoute::Hospital
     {
         restore_departure(
             sim,
             rules,
-            registry,
             link,
             passenger_id,
             passenger_size,
@@ -122,13 +120,12 @@ pub fn depart_cargo_head(
 fn restore_departure(
     sim: &mut Simulation,
     rules: &RuleSet,
-    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
     link: CarrierLink,
     passenger_id: u64,
     passenger_size: f64,
     route: DepartureRoute,
     failure: DepartureFailure,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) {
     let reveal_outcome = match failure {
         DepartureFailure::GroundReveal(outcome) | DepartureFailure::ParachuteReveal(outcome) => {
@@ -140,7 +137,7 @@ fn restore_departure(
         // Defensive legacy repair of an already-broken cargo/limbo invariant.
         let _ = sim.techno_limbo_with_context(
             passenger_id,
-            UninitContext::new(rules, registry).with_effects(effects),
+            UninitContext::new(rules).with_effects(effects),
         );
     }
     match route {
@@ -187,7 +184,7 @@ fn restore_departure(
     let _ = sim.add_cargo_passenger_chain(
         transport_id,
         &[(passenger_id, passenger_size)],
-        UninitContext::new(rules, registry).with_effects(effects),
+        UninitContext::new(rules).with_effects(effects),
     );
     if route == DepartureRoute::Absorber {
         // Mission_Unload's failed Unlimbo path first re-adds the passenger,
@@ -258,7 +255,7 @@ pub fn reveal_unloaded_passenger(
     position: RevealPosition,
     placement: PlacementEvidence,
     unlimbo_facing: Option<u8>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Result<(), DepartureFailure> {
     if let Some(passenger) = sim.substrate.entities.get_mut(passenger_id) {
         debug_assert_eq!(
@@ -274,7 +271,7 @@ pub fn reveal_unloaded_passenger(
             placement,
             logic_eligible: true,
         },
-        UninitContext::with_rules(rules)
+        UninitContext::new(rules)
             .with_effects(effects)
             .with_unlimbo_facing(unlimbo_facing),
     );

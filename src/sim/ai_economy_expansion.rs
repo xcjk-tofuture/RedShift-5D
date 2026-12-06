@@ -1149,7 +1149,14 @@ fn apply_order(
     command: Command,
 ) -> bool {
     let name = owner_name(sim, owner);
-    sim.apply_command_with_overlays(&name, &command, rules, registry, FrameEffects::empty())
+    sim.apply_command_with_overlays(
+        None,
+        &name,
+        &command,
+        rules,
+        registry,
+        &mut FrameEffects::empty(),
+    )
 }
 
 /// Drive the expansion state machine. Returns whether it consumed this tick.

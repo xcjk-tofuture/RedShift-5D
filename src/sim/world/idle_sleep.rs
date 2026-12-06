@@ -42,7 +42,6 @@
 use super::{FrameEffects, Simulation};
 use crate::map::entities::EntityCategory;
 use crate::rules::object_type::ObjectType;
-use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::intern::InternedId;
 use crate::sim::mission::{MissionId, MissionType};
@@ -127,8 +126,7 @@ impl Simulation {
         &mut self,
         id: u64,
         rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) -> SleepVisit {
         if !self.idle_sleep.on {
             return SleepVisit::Awake;
@@ -165,7 +163,7 @@ impl Simulation {
             self.substrate.entities.owe_visit(id);
             let hash = self.state_hash_owners();
             self.substrate.entities.forget_owed(id);
-            let expected = self
+            let mut expected = self
                 .substrate
                 .entities
                 .get(id)
@@ -195,7 +193,7 @@ impl Simulation {
                 .as_ref()
                 .is_some_and(|grid| grid.has_dirty())
         {
-            let _ = self.commit_no_fire(rules, registry, effects);
+            let _ = self.commit_no_fire(rules, effects);
         }
         SleepVisit::Counted
     }
@@ -204,7 +202,7 @@ impl Simulation {
     /// would have counted.
     pub(super) fn finish_sleep_check(&self, id: u64, check: SleepCheck) {
         let after = self.substrate.entities.get(id).map(|entity| {
-            let entity = entity.clone();
+            let mut entity = entity.clone();
             entity.settle_sleep(self.substrate.entities.owed_visits(id));
             serde_json::to_value(&entity).expect("an entity serializes")
         });
@@ -301,7 +299,11 @@ impl Simulation {
     /// The frame plain idle building `id` may sleep until and its owner
     /// note, or `None` to stay awake.
     fn building_sleep(&self, id: u64, rules: &RuleSet) -> Option<(u32, u8)> {
-        if self.extension_steps_unsorted(rules) || !self.session.game_mode_nonzero() {
+        // Techno70D997 may update campaign discovery on an otherwise idle turn.
+        if self.extension_steps_unsorted(rules)
+            || self.session.uses_local_player_shroud()
+            || !self.session.rule_policy().allows_idle_object_sleep()
+        {
             return None;
         }
         let entity = self.substrate.entities.get(id)?;
@@ -437,7 +439,10 @@ impl Simulation {
     /// checked at each visit ([`Self::infantry_disturbed`]).
     fn infantry_sleep(&self, id: u64, rules: &RuleSet) -> Option<(u32, u8)> {
         use crate::sim::movement::infantry_action::{DO_GUARD, DO_READY};
-        if self.extension_steps_unsorted(rules) || !self.session.game_mode_nonzero() {
+        if self.extension_steps_unsorted(rules)
+            || self.session.uses_local_player_shroud()
+            || !self.session.rule_policy().allows_idle_object_sleep()
+        {
             return None;
         }
         let entity = self.substrate.entities.get(id)?;
@@ -462,8 +467,8 @@ impl Simulation {
             && infantry.fear_level() == 0
             && !infantry.is_prone()
             && !infantry.is_psycho()
-            && entity.slave.owner().is_none()
-            && !entity.mega_mission.is_attack_move()
+            && entity.seldom.slave.owner().is_none()
+            && !entity.seldom.mega_mission.is_attack_move()
             && !crate::sim::movement::motion_query::is_moving_now(
                 entity,
                 crate::sim::movement::SpeedRules::new(rules, &self.interner, &self.houses),
@@ -524,7 +529,7 @@ fn infantry_rests(entity: &crate::sim::game_entity::GameEntity, object: &ObjectT
         && !entity.is_warped_out()
         && !entity.is_warping_in()
         // The tube tests return before the AI counter.
-        && entity.low_bridge_tube_state.is_none()
+        && entity.active_tube().is_none()
         && entity.drain.is_idle()
         && !entity.veterancy.rank_changed()
         && !crate::sim::rocking::updates(entity)

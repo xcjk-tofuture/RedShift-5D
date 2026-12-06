@@ -84,6 +84,9 @@ impl App {
     /// stops the elapsed clock, theme, sounds and speech before
     /// Start_Scenario).
     fn retire_running_scenario(state: &mut AppState) {
+        // Close out the last frame before retiring its movie hold or
+        // returning its transport to the shell.
+        crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
         // Shell return and campaign restart both end the installed match.
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
         Self::browser_match_ended(state, super::cncnet::ExternalMatchResult::Quit);
@@ -109,20 +112,17 @@ impl App {
         // A match's 0xCF ends with the game: its pump 0x00623120 stops the
         // loop once Main_Tick reports the game over (0x0062314E..0x00623157).
         crate::app::shell_wol::page::close_page_dialog(state);
-        state.match_state.match_presentation.pause_menu_interaction = Default::default();
-        state.match_state.match_presentation.abort_buttons = Default::default();
-        state.match_state.match_presentation.surrender_buttons = Default::default();
-        state.match_state.match_presentation.diplomacy = Default::default();
-        state.match_state.match_presentation.restate = Default::default();
+        state.match_state.match_presentation.dialog_ui = Default::default();
+        state.match_state.match_presentation.diplomacy_page = Default::default();
         state.match_state.match_presentation.sound_dialog = None;
         state.match_state.match_presentation.saved_game_browser = None;
         state.match_state.network_wait = Default::default();
         state.match_state.network_failure = None;
-        state.match_state.frame_stopped = false;
         crate::app::lan_service::return_transport(state);
         // Persist the deterministic diagnostic log before leaving the scenario.
         // Runtime and presentation resources remain retained in the shell.
         crate::app::match_runtime::sim_tick::flush_replay_log(state);
+        state.match_state.frame_stopped = false;
         Self::capture_returned_multiplayer_scenario(state);
         Self::persist_returned_session_toggles(state);
         state.match_state.startup.clear();
@@ -257,6 +257,7 @@ impl App {
             return;
         }
         state.platform.window_active = active;
+        Self::sync_window_movies(state);
         if active {
             state.platform.clear_attention();
         }
@@ -307,6 +308,17 @@ impl App {
         );
     }
 
+    /// Fullscreen Play_Movie (0x00432E40) pauses the Bink handle on deactivation
+    /// and resumes it on activation. A hidden shell can get both edges between
+    /// draws, so update its video and soundtrack here as well as on creation.
+    fn sync_window_movies(state: &mut AppState) {
+        state.frontend.main_menu_movie_clock.pause();
+        let active = crate::app::frontend::fullscreen_movie::playback_active(state);
+        if let Some(movie) = state.frontend.fullscreen_movie.as_mut() {
+            movie.set_active(active);
+        }
+    }
+
     /// Apply one window-visibility edge. Waking on the un-hide edge is what
     /// gets the parked redraw loop turning again.
     pub(super) fn set_window_hidden(state: &mut AppState, hidden: bool) {
@@ -314,6 +326,7 @@ impl App {
             return;
         }
         state.platform.window_hidden = hidden;
+        Self::sync_window_movies(state);
         if !hidden {
             state.platform.window.request_redraw();
         }
@@ -377,6 +390,13 @@ impl App {
         }
         let was_open = previous.is_open();
         let will_be_open = next.is_open();
+        if !was_open && will_be_open {
+            // The skirmish shell's chrome atlas, dropped when the match
+            // started: the menu's pages draw with it
+            // (`native_in_game_shell_active`), so it is back before anything
+            // in this frame reads the open state.
+            Self::ensure_skirmish_shell_chrome(state);
+        }
         if was_open != will_be_open {
             let locked = crate::app::input::campaign_input::is_locked(state);
             let cursor = &mut state.match_state.input.cursor_visibility;
@@ -417,11 +437,8 @@ impl App {
             .match_presentation
             .radar_movies
             .set_active(movie_active);
-        state.match_state.match_presentation.pause_menu_interaction = Default::default();
-        state.match_state.match_presentation.abort_buttons = Default::default();
-        state.match_state.match_presentation.surrender_buttons = Default::default();
-        state.match_state.match_presentation.diplomacy = Default::default();
-        state.match_state.match_presentation.restate = Default::default();
+        state.match_state.match_presentation.dialog_ui = Default::default();
+        state.match_state.match_presentation.diplomacy_page = Default::default();
         state.match_state.match_presentation.sound_dialog = None;
         if will_be_open {
             // Deactivate683EB0/4AEAD0 tears down drag/capture on the way into
@@ -478,7 +495,7 @@ impl App {
             .runtime()
             .map(|runtime| &runtime.simulation);
         let latch = Self::state_machine_admission(
-            state.match_state.session_mode().is_nonzero(),
+            sim.is_some_and(|sim| !sim.session().uses_campaign_world()),
             state.match_state.match_presentation.modal_latch,
             sim.and_then(|sim| {
                 sim.session()
@@ -499,11 +516,11 @@ impl App {
     /// sets the latch again (`0x0048C911`). `None` refuses; `Some` admits
     /// with the latch's new value.
     pub(crate) fn state_machine_admission(
-        game_mode_nonzero: bool,
+        uses_match_latch: bool,
         latch: bool,
         local: Option<&crate::sim::house_state::HouseState>,
     ) -> Option<bool> {
-        let Some(house) = local.filter(|_| game_mode_nonzero) else {
+        let Some(house) = local.filter(|_| uses_match_latch) else {
             return Some(latch);
         };
         if house.has_won() || house.has_lost() || house.is_to_die() {
@@ -738,7 +755,7 @@ impl App {
             .match_state
             .sim_runtime
             .runtime()
-            .is_some_and(|runtime| runtime.simulation.session().game_mode_nonzero())
+            .is_some_and(|runtime| !runtime.simulation.session().uses_campaign_world())
             && state.match_state.live_network.is_none()
             && !crate::app::cooperative_round::applies(state)
             && !state.match_state.map_basic.skip_score.unwrap_or(false);
@@ -894,6 +911,9 @@ impl App {
             ScenarioExitDestination::CampaignDefeat => Self::begin_campaign_defeat(state),
             ScenarioExitDestination::CooperativeResult { victory } => {
                 crate::app::cooperative_round::open_result(state, victory)
+            }
+            ScenarioExitDestination::AuthoredCampaignResult(outcome) => {
+                crate::app::match_runtime::stage_result::open(state, outcome)
             }
             ScenarioExitDestination::MainMenu => {
                 Self::return_to_main_menu(state);

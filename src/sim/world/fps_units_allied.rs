@@ -123,7 +123,7 @@ pub(crate) fn fps_special_facility_interact_f(
     force_fire: bool,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     if force_fire {
         return FpsUnitActionOutcome::noop();
@@ -154,7 +154,6 @@ pub(crate) fn fps_special_facility_interact_f(
                 sim,
                 rules,
                 unit_id,
-                overlay_registry,
                 effects,
             );
             return if ejected > 0 {
@@ -191,7 +190,6 @@ pub(crate) fn fps_special_facility_interact_f(
             sim,
             rules,
             reactor_id,
-            overlay_registry,
             effects,
         );
         return if ejected > 0 {
@@ -278,9 +276,7 @@ pub(crate) fn fps_special_facility_interact_f(
         let _ = sim.assign_destination_represented(
             unit_id,
             Some(NavTargetRef::object(facility_id)),
-            rules,
-            overlay_registry,
-            effects,
+            rules, effects,
         );
         let _ = sim.mission_queue_exact(
             unit_id,
@@ -329,9 +325,7 @@ pub(crate) fn fps_special_facility_interact_f(
         let _ = sim.assign_destination_represented(
             unit_id,
             Some(NavTargetRef::object(facility_id)),
-            rules,
-            overlay_registry,
-            effects,
+            rules, effects,
         );
         let frame = sim.session.binary_frame();
         let _ = sim.mission_queue_exact(
@@ -371,7 +365,7 @@ pub fn fps_allied_interact_f(
     aim_cell: Option<(u16, u16)>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some(entity) = sim.substrate.entities.get(unit_id) else {
         return FpsUnitActionOutcome::noop();
@@ -457,7 +451,7 @@ pub fn fps_allied_special_r(
     target_id: Option<u64>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some(entity) = sim.substrate.entities.get(unit_id) else {
         return FpsUnitActionOutcome::noop();
@@ -505,7 +499,7 @@ fn engineer_interact(
     target_id: Option<u64>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some(target_id) = target_id else {
         return FpsUnitActionOutcome {
@@ -606,7 +600,6 @@ fn engineer_interact(
                 match crate::sim::world::bridge_orchestrator::repair_from_engineer(
                     sim,
                     rules,
-                    overlay_registry,
                     unit_id,
                     effects,
                 ) {
@@ -715,7 +708,7 @@ fn spy_interact(
     target_id: Option<u64>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some(target_id) = target_id else {
         return FpsUnitActionOutcome {
@@ -799,7 +792,7 @@ fn spy_interact(
             .substrate
             .entities
             .get(unit_id)
-            .and_then(|spy| spy.disguise.as_ref())
+            .and_then(|spy| spy.seldom.disguise.as_ref())
             .is_some_and(|disguise| disguise.is_disguised());
         return if disguised {
             FpsUnitActionOutcome::done("间谍已取得伪装")
@@ -831,7 +824,7 @@ fn c4_interact(
     type_name: &str,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some(target_id) = target_id else {
         return FpsUnitActionOutcome {
@@ -951,7 +944,7 @@ fn garrison_interact(
     target_id: Option<u64>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     // Already inside a garrison: eject the occupants (Release mode).
     let holding = sim
@@ -1046,7 +1039,7 @@ fn transport_interact(
     type_name: &str,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     // NightHawk: land first, then load nearby infantry or take back off on F
     // (R / G remain available to unload passengers without grounding the craft forever).
@@ -1202,7 +1195,7 @@ pub(crate) fn transport_unload_all(
     unit_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> u32 {
     let mut unloaded = 0;
     while unloaded < 64 {
@@ -1228,7 +1221,7 @@ fn unload_one_passenger(
     transport_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     let Some(transport) = sim.substrate.entities.get(transport_id) else {
         return false;
@@ -1242,10 +1235,9 @@ fn unload_one_passenger(
     depart_cargo_head(
         sim,
         rules,
-        overlay_registry,
         transport_id,
         route,
-        |sim, passenger_id| {
+        |sim, passenger_id, effects| {
             let Some(position) = find_exit_cell(sim, rules, passenger_id, transport_cell) else {
                 return Err(DepartureFailure::Placement);
             };
@@ -1335,7 +1327,7 @@ fn dolphin_interact(
     target_id: Option<u64>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let dolphin_owner = sim
         .substrate
@@ -1452,7 +1444,7 @@ pub fn fps_harvest_ore_step(
         unit_id,
         rules,
         overlay_registry,
-        FrameEffects::default(),
+        &mut FrameEffects::default(),
     )
     .is_ok()
 }
@@ -1461,7 +1453,7 @@ fn chrono_miner_return(
     sim: &mut Simulation,
     unit_id: u64,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some(dock_types) = sim
         .substrate
@@ -1629,7 +1621,7 @@ fn aircraft_rtb(
     unit_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let (unit_owner, dock_types) = match sim.substrate.entities.get(unit_id) {
         Some(e) => (
@@ -1686,9 +1678,9 @@ fn aircraft_rtb(
             let center = ground_pose::object_get_coords(b, sim.resolved_terrain.as_ref());
             let dock_cap = object.number_of_docks.max(1) as usize;
             let assigned_slot = b
-                .radio_contacts
+                .seldom.radio_contacts
                 .find_slot(unit_id)
-                .or_else(|| (0..dock_cap).find(|&s| b.radio_contacts.slot(s).is_none()));
+                .or_else(|| (0..dock_cap).find(|&s| b.seldom.radio_contacts.slot(s).is_none()));
             let offset = assigned_slot
                 .and_then(|slot| object.pads.get(slot))
                 .map_or((0, 0, 0), |pad| pad.lepton_offset);
@@ -1732,7 +1724,6 @@ fn aircraft_rtb(
         unit_id,
         Some(NavTargetRef::cell(target_cell.0, target_cell.1)),
         rules,
-        overlay_registry,
         effects,
     );
     let _ = sim.mission_queue_exact(
@@ -1790,7 +1781,7 @@ pub fn fps_step_mirage_disguise(
                 object.can_disguise,
                 object.disguise_when_still,
                 entity
-                    .disguise
+                    .seldom.disguise
                     .as_ref()
                     .is_some_and(|disguise| disguise.is_disguised()),
             ))
@@ -1807,7 +1798,7 @@ pub fn fps_step_mirage_disguise(
             .substrate
             .entities
             .get_mut(unit_id)
-            .and_then(|entity| entity.disguise.as_mut())
+            .and_then(|entity| entity.seldom.disguise.as_mut())
         {
             disguise.clear_unit();
         }
@@ -1939,7 +1930,7 @@ pub fn fps_step_vehicle_crush(
     vehicle_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> u32 {
     let Some((cell, layer, capability)) = sim.substrate.entities.get(vehicle_id).map(|vehicle| {
         (
@@ -1988,8 +1979,8 @@ pub fn fps_step_vehicle_crush(
         if fps_allied_crush_resistance(sim, victim, capability.omni_crusher, rules) {
             continue;
         }
-        let kills = crate::sim::movement::bump_crush::select_crush_victims(
-            &[victim],
+        if !crate::sim::movement::bump_crush::crushes(
+            victim,
             &sim.substrate.entities,
             vehicle_id,
             &sim.house_alliances,
@@ -1997,8 +1988,7 @@ pub fn fps_step_vehicle_crush(
             (coord.x, coord.y),
             capability,
             frame,
-        );
-        if !kills.contains(&victim) {
+        ) {
             continue;
         }
         let crusher_location =
@@ -2029,7 +2019,7 @@ pub fn fps_step_vehicle_crush(
             victim,
             KillSource::Techno(Some(vehicle_id)),
             KillCallback::Terminal,
-            UninitContext::new(rules, overlay_registry).with_effects(effects),
+            UninitContext::new(rules).with_effects(effects),
         );
         sim.apply_lifecycle_request(
             LifecycleRequest::Uninit {
@@ -2037,7 +2027,6 @@ pub fn fps_step_vehicle_crush(
                 reason: UninitReason::Crush,
             },
             rules,
-            overlay_registry,
             effects,
         );
         crushed += 1;
@@ -2069,7 +2058,7 @@ pub fn fps_carrier_or_dest_sync_spawns(
     aim_underwater: bool,
     force_fire: bool,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Option<FpsUnitActionOutcome> {
     let (type_name, has_manager) = sim.substrate.entities.get(ship_id).map(|ship| {
         (
@@ -2151,7 +2140,6 @@ pub fn fps_carrier_or_dest_sync_spawns(
             sim,
             rules,
             ship_id,
-            effects.overlay_registry(),
             effects,
         );
         if prev_mode == crate::sim::spawn_manager::SpawnManagerMode::Idle && timer_expired {
@@ -2167,7 +2155,6 @@ pub fn fps_carrier_or_dest_sync_spawns(
                 sim,
                 rules,
                 ship_id,
-                effects.overlay_registry(),
                 effects,
             );
         }
@@ -2213,7 +2200,7 @@ pub fn fps_allied_mcv_toggle_deploy(
     unit_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
     let Some((category, object_undeploys_into, cell, is_mcv)) =
         sim.substrate.entities.get(unit_id).and_then(|entity| {
@@ -2255,7 +2242,7 @@ pub fn fps_allied_mcv_toggle_deploy(
                 ..FpsUnitActionOutcome::default()
             };
         };
-        if !sim.undeploy_building(unit_id, rules, overlay_registry, effects) {
+        if !sim.undeploy_building(unit_id, false, rules, overlay_registry, effects) {
             return FpsUnitActionOutcome {
                 consumed: true,
                 message: Some("当前建筑无法收起".to_string()),
@@ -2390,7 +2377,7 @@ pub(crate) fn fps_tanya_c4_unit_if_close(
     force_fire: bool,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Option<FpsUnitActionOutcome> {
     let (
         attacker_type,
@@ -2465,11 +2452,16 @@ fn consume_entity(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) {
-    let context = UninitContext::new(rules, overlay_registry).with_effects(effects);
-    sim.dispatch_object_tag_event(id, 48, Some(id), None, context);
-    sim.uninit_with_context(id, context);
+    sim.dispatch_object_tag_event(
+        id,
+        48,
+        Some(id),
+        None,
+        UninitContext::new(rules).with_effects(effects),
+    );
+    sim.uninit_with_context(id, UninitContext::new(rules).with_effects(effects));
 }
 
 fn apply_c4_damage(
@@ -2479,7 +2471,7 @@ fn apply_c4_damage(
     damage: i32,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) {
     if damage <= 0 {
         return;
@@ -2957,7 +2949,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert_eq!(
@@ -2979,7 +2971,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         let american = sim.interner.intern("Americans");
@@ -3003,7 +2995,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         let transport = sim.substrate.entities.get(ifv).unwrap();
@@ -3030,7 +3022,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert!(is_consumed(&sim, spy), "a spy is spent on infiltration");
@@ -3048,19 +3040,19 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         let russian = sim.interner.intern("Russians");
         let spy = sim.substrate.entities.get(spy).expect("spy survives");
         assert!(
-            spy.disguise
+            spy.seldom.disguise
                 .as_ref()
                 .is_some_and(|disguise| disguise.is_disguised()),
             "the spy wears the target's look"
         );
         assert_eq!(
-            spy.disguise.as_ref().and_then(|disguise| disguise.house()),
+            spy.seldom.disguise.as_ref().and_then(|disguise| disguise.house()),
             Some(russian)
         );
     }
@@ -3077,7 +3069,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert!(
@@ -3105,7 +3097,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert_eq!(outcome.target_damage.map(|hit| hit.0), Some(sub));
@@ -3124,7 +3116,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert_eq!(
@@ -3152,7 +3144,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(loaded.consumed, "{loaded:?}");
         assert_eq!(
@@ -3172,7 +3164,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(unloaded.consumed, "{unloaded:?}");
         assert_eq!(
@@ -3208,7 +3200,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert_eq!(
@@ -3266,7 +3258,7 @@ Warhead=SA
                 .entities
                 .get(mirage)
                 .unwrap()
-                .disguise
+                .seldom.disguise
                 .as_ref()
                 .is_some_and(|disguise| disguise.is_disguised())
         );
@@ -3276,7 +3268,7 @@ Warhead=SA
                 .entities
                 .get(mirage)
                 .unwrap()
-                .disguise
+                .seldom.disguise
                 .as_ref()
                 .is_some_and(|disguise| disguise.is_disguised())
         );
@@ -3319,7 +3311,7 @@ Warhead=SA
                 tank,
                 &rules,
                 Some(&registry),
-                FrameEffects::default()
+                &mut FrameEffects::default()
             ),
             1
         );
@@ -3339,7 +3331,7 @@ Warhead=SA
                 shielded_tank,
                 &rules,
                 Some(&registry),
-                FrameEffects::default()
+                &mut FrameEffects::default()
             ),
             0
         );
@@ -3363,7 +3355,7 @@ Warhead=SA
                 false,
                 false,
                 &rules,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .is_none(),
             "a surface aim keeps the deck cannon"
@@ -3377,7 +3369,7 @@ Warhead=SA
                 true,
                 false,
                 &rules,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .is_some(),
             "underwater aim launches the ASW spawn"
@@ -3400,7 +3392,7 @@ Warhead=SA
             false,
             false,
             &rules,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("Carrier is a spawner");
         let manager = sim
@@ -3437,7 +3429,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed);
         assert!(
@@ -3468,7 +3460,7 @@ Warhead=SA
         let dolphin = spawn(&mut sim, &rules, "DLPH", "Americans", 10, 10);
         let victim = spawn(&mut sim, &rules, "DEST", "Americans", 11, 10);
         let squid = spawn(&mut sim, &rules, "SQD", "Russians", 12, 10);
-        sim.parasite_attach(squid, Some(victim), &rules, FrameEffects::default());
+        sim.parasite_attach(squid, Some(victim), &rules, &mut FrameEffects::default());
         assert_eq!(
             sim.substrate.entities.get(victim).unwrap().parasite.eater(),
             Some(squid)
@@ -3480,7 +3472,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert_eq!(
@@ -3499,7 +3491,7 @@ Warhead=SA
             mcv,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
         assert!(outcome.message.is_some());
@@ -3535,7 +3527,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed, "{out:?}");
         assert!(
@@ -3565,7 +3557,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(
             f_out.consumed
@@ -3587,7 +3579,7 @@ Warhead=SA
             false,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("Tanya close LMB C4 destroys enemy vehicle");
         assert!(lmb_out.consumed);
@@ -3608,7 +3600,7 @@ Warhead=SA
             &mut sim,
             carrier,
             &rules,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         let first_hornet = sim
             .substrate
@@ -3647,7 +3639,7 @@ Warhead=SA
             false,
             false,
             &rules,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         let after = sim
             .substrate
@@ -3703,7 +3695,7 @@ Warhead=SA
             false,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(
             enter_out.consumed && enter_out.new_attached_id == Some(reactor),
@@ -3728,7 +3720,7 @@ Warhead=SA
             false,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(eject_out.consumed, "{eject_out:?}");
         assert_eq!(
@@ -3751,7 +3743,7 @@ Warhead=SA
             false,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(grind_out.consumed, "{grind_out:?}");
         let money_after = crate::sim::credit_income::available_money(&sim.houses, americans);
@@ -3794,7 +3786,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(rtb_out.consumed);
         let rtb = sim.fps_aircraft_rtb.expect("RTB state");
@@ -3834,7 +3826,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(land_out.consumed);
         assert!(
@@ -3850,7 +3842,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(board_out.consumed);
         assert!(
@@ -3876,7 +3868,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(takeoff_out.consumed);
         assert!(
@@ -3900,7 +3892,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(sim.fps_air_landed());
         let unload_out = fps_allied_special_r(
@@ -3909,7 +3901,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(unload_out.consumed);
         assert_eq!(
@@ -3928,7 +3920,7 @@ Warhead=SA
             None,
             &rules,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(empty_takeoff.consumed);
         assert!(
@@ -3957,7 +3949,7 @@ Warhead=SA
             true,
             false,
             &rules,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(
             out.is_some_and(|o| o.consumed),
@@ -4131,7 +4123,7 @@ Warhead=SA
         assert!(sim.fps_bullets()[0].homing_turn_rad > 0.0);
         assert!(sim.fps_bullets()[0].vel[1] > 0.2, "IFV missile flares upward on launch");
         for _ in 0..5 {
-            sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
         }
         if let Some(b) = sim.fps_bullets().first() {
             assert!(
@@ -4224,7 +4216,7 @@ Warhead=SA
             proximity_fuse: 0.0,
         });
         for _ in 0..4 {
-            sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
         }
         assert_eq!(
             sim.substrate.entities.get(rock).unwrap().health.current(),
@@ -4266,7 +4258,7 @@ Warhead=SA
             proximity_fuse: 0.0,
         });
         for _ in 0..4 {
-            sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
         }
         assert!(
             sim.substrate.entities.get(rock).unwrap().health.current() < 125,
@@ -4351,7 +4343,7 @@ Warhead=SA
             gi,
             building,
             Some(&registry),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         assert!(entered);
@@ -4373,7 +4365,7 @@ Warhead=SA
             false,
         );
         assert!(shot.is_some(), "garrisoned soldier must fire cleanly from inside building");
-        sim.step_fps_bullets(&rules, Some(&registry), FrameEffects::default());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
         assert_eq!(
             sim.substrate.entities.get(building).unwrap().health.current(),
             600,

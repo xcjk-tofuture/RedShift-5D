@@ -10,6 +10,29 @@ use crate::sim::intern::InternedId;
 use crate::sim::vision::FogState;
 use crate::sim::{pathfinding::PathGrid, vision};
 
+/// The clients on which `HouseClass::IsHumanPlayer @ 0x0050B6F0` passes for
+/// a house ([`Simulation::human_player_client_set`]), read as a slice.
+#[derive(Debug)]
+pub(crate) enum HumanPlayerClients {
+    None,
+    /// A PlayerPtr mode: only the house's own client.
+    Own(InternedId),
+    /// Mode zero: every logical client ([`Simulation::fog_viewers`]).
+    All(std::sync::Arc<[InternedId]>),
+}
+
+impl std::ops::Deref for HumanPlayerClients {
+    type Target = [InternedId];
+
+    fn deref(&self) -> &[InternedId] {
+        match self {
+            Self::None => &[],
+            Self::Own(house) => std::slice::from_ref(house),
+            Self::All(clients) => clients,
+        }
+    }
+}
+
 /// Within one `HouseClass::Computer_Paranoid @ 0x00501640` call, the maps
 /// whose alliance walks may still change something.
 ///
@@ -228,11 +251,16 @@ impl Simulation {
     /// every human's map in immutable House order; local input identity never
     /// selects shared fog. Offline/campaign retains its one current viewpoint.
     pub(crate) fn represented_player_maps(&self) -> Vec<InternedId> {
-        if self.session.game_mode().is_network() {
-            self.network_player_maps().collect()
-        } else {
-            self.offline_player_map().into_iter().collect()
-        }
+        self.each_represented_player_map().collect()
+    }
+
+    /// [`Self::represented_player_maps`] without keeping a list, for a
+    /// caller that only reads between maps.
+    pub(crate) fn each_represented_player_map(&self) -> impl Iterator<Item = InternedId> + '_ {
+        let network = self.session.execution_topology().is_lockstep();
+        let network_maps = network.then(|| self.network_player_maps());
+        let offline_map = (!network).then(|| self.offline_player_map()).flatten();
+        network_maps.into_iter().flatten().chain(offline_map)
     }
 
     /// The represented maps of a network game, in House order, for a caller
@@ -281,7 +309,7 @@ impl Simulation {
             .substrate
             .entities
             .get(id)
-            .filter(|entity| entity.selection.is_selected())
+            .filter(|entity| entity.seldom.selection.is_selected())
         else {
             return;
         };
@@ -291,12 +319,10 @@ impl Simulation {
         let location = crate::sim::movement::ground_pose::object_location(entity, Some(terrain));
         let cells = crate::map::resolved_terrain::NativeCellQuery::for_local_input(
             terrain,
-            self.session.game_mode().is_network(),
+            self.session.execution_topology().is_lockstep(),
         );
-        if vision::point_is_shrouded(&self.fog, &cells, player, location)
-            && let Some(entity) = self.substrate.entities.get_mut(id)
-        {
-            entity.selection.deselect();
+        if vision::point_is_shrouded(&self.fog, &cells, player, location) {
+            self.object_deselect(id);
         }
     }
 
@@ -311,7 +337,7 @@ impl Simulation {
     pub(crate) fn trigger_conceal_at_waypoint(
         &mut self,
         index: i32,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) -> bool {
         let viewers = self.represented_player_maps();
         if viewers.is_empty() {
@@ -364,7 +390,7 @@ impl Simulation {
                 self.fog
                     .conceal_map_cell(viewer, cell, native_cells.as_ref());
             }
-            self.update_shroud_edges(viewer, context);
+            self.update_shroud_edges(viewer, context.reborrow());
         }
         true
     }
@@ -373,7 +399,7 @@ impl Simulation {
     /// invokes that same complete update immediately, at any frame. Each
     /// represented viewer has its own native map plane and notification
     /// history; another viewer's pending state never supplies this one.
-    pub(super) fn tick_pending_shroud_conceal(&mut self, context: UninitContext<'_>) {
+    pub(super) fn tick_pending_shroud_conceal(&mut self, mut context: UninitContext<'_>) {
         if (self.session.binary_frame() as i32) % 120 != 0 {
             return;
         }
@@ -397,7 +423,7 @@ impl Simulation {
         extra.sort_unstable();
         viewers.extend(extra);
         for viewer in viewers {
-            self.update_shroud_edges(viewer, context);
+            self.update_shroud_edges(viewer, context.reborrow());
         }
     }
 
@@ -416,8 +442,8 @@ impl Simulation {
         viewer: crate::sim::intern::InternedId,
         context: UninitContext<'_>,
     ) {
-        self.update_shroud_edges_notifying(viewer, context, &mut |sim, notify| {
-            sim.notify_cell_change(notify.cell, viewer, notify.fresh, context);
+        self.update_shroud_edges_notifying(viewer, context, &mut |sim, notify, context| {
+            sim.notify_cell_change(notify.cell, viewer, notify.fresh, context.reborrow());
         });
     }
 
@@ -426,8 +452,8 @@ impl Simulation {
     fn update_shroud_edges_notifying(
         &mut self,
         viewer: crate::sim::intern::InternedId,
-        context: UninitContext<'_>,
-        notify: &mut dyn FnMut(&mut Self, vision::MapCellNotification),
+        mut context: UninitContext<'_>,
+        notify: &mut dyn FnMut(&mut Self, vision::MapCellNotification, &mut UninitContext<'_>),
     ) {
         let order = self
             .map_size_diamond()
@@ -444,7 +470,14 @@ impl Simulation {
                 Some((order, terrain_size)) => {
                     let listed = self.fog.take_edge_cells(viewer, refresh, *terrain_size);
                     let every = listed.is_none();
-                    self.walk_edge_cells(viewer, refresh, order, listed, context, notify);
+                    self.walk_edge_cells(
+                        viewer,
+                        refresh,
+                        order,
+                        listed,
+                        context.reborrow(),
+                        notify,
+                    );
                     self.fog.finish_edge_walk(viewer);
                     if refresh && every {
                         self.fog.complete_edge_cells(viewer);
@@ -452,16 +485,16 @@ impl Simulation {
                 }
                 None => {
                     self.fog.untrack_edge_cells(viewer);
-                    self.for_each_allocated_map_cell(context, |sim, cell| {
+                    self.for_each_allocated_map_cell(&mut context, |sim, cell, context| {
                         if let Some(change) = Self::visit_edge_cell(
                             &mut sim.fog,
                             &sim.resolved_terrain,
                             viewer,
                             cell,
                             refresh,
-                            context,
+                            context.reborrow(),
                         ) {
-                            notify(sim, change);
+                            notify(sim, change, context);
                         }
                     });
                 }
@@ -532,8 +565,8 @@ impl Simulation {
         refresh: bool,
         order: &AllocatedCellOrder,
         listed: Option<vision::ListedEdgeCells>,
-        context: UninitContext<'_>,
-        notify: &mut dyn FnMut(&mut Self, vision::MapCellNotification),
+        mut context: UninitContext<'_>,
+        notify: &mut dyn FnMut(&mut Self, vision::MapCellNotification, &mut UninitContext<'_>),
     ) {
         let mut ranks = RankSet::new(order.len());
         match listed {
@@ -548,17 +581,17 @@ impl Simulation {
                 viewer,
                 order.cell(rank),
                 refresh,
-                context,
+                context.reborrow(),
             ) else {
                 continue;
             };
             if refresh {
-                self.restamp_edge_dummy(viewer, order, notified, rank, context);
+                self.restamp_edge_dummy(viewer, order, notified, rank, context.reborrow());
             }
             let cursor = order.cursor_after(rank);
             self.native_allocated_cell_cursor = Some(cursor);
             let mark = self.fog.edge_cells_listed(viewer, refresh);
-            notify(self, change);
+            notify(self, change, &mut context);
             notified = Some(rank);
             if self.native_allocated_cell_cursor != Some(cursor) {
                 // A nested walk moved the shared cursor: the complete walk
@@ -566,16 +599,16 @@ impl Simulation {
                 // the next update.
                 let rest: Vec<_> = ranks.drain().map(|rank| order.cell(rank)).collect();
                 self.fog.relist_edge_cells(viewer, refresh, rest);
-                while let Some(cell) = self.next_allocated_map_cell(context) {
+                while let Some(cell) = self.next_allocated_map_cell(&context) {
                     if let Some(change) = Self::visit_edge_cell(
                         &mut self.fog,
                         &self.resolved_terrain,
                         viewer,
                         cell,
                         refresh,
-                        context,
+                        context.reborrow(),
                     ) {
-                        notify(self, change);
+                        notify(self, change, &mut context);
                     }
                 }
                 return;
@@ -633,7 +666,11 @@ impl Simulation {
     /// tools/spatial_oracle/trigger_action_values.{py,json,meta.json}.
     /// Ledger: no RNG draws, timer writes or detach calls. A negative radius
     /// natively indexes before the count table; VERA maps no cells (retail9).
-    pub fn trigger_reveal_at_waypoint(&mut self, index: i32, context: UninitContext<'_>) -> bool {
+    pub fn trigger_reveal_at_waypoint(
+        &mut self,
+        index: i32,
+        mut context: UninitContext<'_>,
+    ) -> bool {
         let rules = context.rules();
         let viewers = self.represented_player_maps();
         if viewers.is_empty() {
@@ -680,7 +717,7 @@ impl Simulation {
                     Some(&height_grid),
                     final_pass,
                     &config,
-                    context,
+                    context.reborrow(),
                     crate::sim::vision::MapRevealProjection::Transient,
                     self.session.current_house(),
                 );
@@ -700,7 +737,7 @@ impl Simulation {
     pub(crate) fn trigger_reveal_zone_at_waypoint(
         &mut self,
         index: i32,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) -> bool {
         use crate::map::resolved_terrain::{NativeCellQuery, NativeLocalCellCursor};
         use crate::rules::locomotor_type::MovementZone;
@@ -709,7 +746,7 @@ impl Simulation {
         if viewers.is_empty() {
             return false;
         }
-        let network = self.session.game_mode().is_network();
+        let network = self.session.execution_topology().is_lockstep();
         let viewers: Vec<_> = viewers
             .into_iter()
             .filter(|&viewer| !self.fog.whole_map_revealed_for_owner(viewer))
@@ -799,13 +836,15 @@ impl Simulation {
                         coord.1.wrapping_sub(quarter_level) as u16,
                     )
                 };
+                let current_viewer;
                 let active_viewers = if network {
-                    viewers.clone()
+                    viewers.as_slice()
                 } else {
                     let Some(viewer) = self.session.current_house() else {
                         return false;
                     };
-                    vec![viewer]
+                    current_viewer = [viewer];
+                    current_viewer.as_slice()
                 };
                 let config = self.sight_reveal_config(rules);
                 // Navigation publishes a new immutable Arc when heights
@@ -821,7 +860,7 @@ impl Simulation {
                     height_grid = self.sight_height_grid(&config);
                     height_source = self.path_grid.clone();
                 }
-                for viewer in active_viewers {
+                for &viewer in active_viewers {
                     let _ = self.reveal_area(
                         &[viewer],
                         center,
@@ -830,7 +869,7 @@ impl Simulation {
                         Some(&height_grid),
                         final_pass,
                         &config,
-                        context,
+                        context.reborrow(),
                         crate::sim::vision::MapRevealProjection::Transient,
                         self.session.current_house(),
                     );
@@ -841,7 +880,7 @@ impl Simulation {
 
     /// Talk70F120's Map5673A0(2,Player,0,0,0,1,1): uncached4A9CA0
     /// final0 plus its border. Shared geometry/cache/discovery owners; no RNG.
-    pub(crate) fn reveal_talk_bubble_actor(&mut self, actor: u64, context: UninitContext<'_>) {
+    pub(crate) fn reveal_talk_bubble_actor(&mut self, actor: u64, mut context: UninitContext<'_>) {
         let Some(entity) = self.substrate.entities.get(actor) else {
             return;
         };
@@ -864,7 +903,7 @@ impl Simulation {
                 Some(&heights),
                 false,
                 &config,
-                context,
+                context.reborrow(),
                 vision::MapRevealProjection::UncachedConditional,
                 Some(viewer),
             ) {
@@ -874,7 +913,7 @@ impl Simulation {
                     viewer,
                     origin,
                     5,
-                    context,
+                    context.reborrow(),
                 );
             }
         }
@@ -895,7 +934,7 @@ impl Simulation {
         line_of_sight: Option<&SightHeights>,
         final_pass: bool,
         config: &vision::VisionConfig,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
         projection: vision::MapRevealProjection,
         notification_viewer: Option<crate::sim::intern::InternedId>,
     ) -> Option<(u16, u16, i32)> {
@@ -918,8 +957,13 @@ impl Simulation {
         // native player admission may deliver gameplay notifications. A
         // projected AI/other plane is not another native client callback.
         let notification_viewer = notification_viewer.filter(|viewer| viewers.contains(viewer));
-        let network = self.session.game_mode().is_network();
-        let (cells, local_origin) = config.collect_area_cells(
+        let network = self.session.execution_topology().is_lockstep();
+        let local_origin = config.area_origin(cell, radius, z);
+        // The fog's buffer, lent for this walk: receivers below may reveal
+        // again, and a nested walk takes its own.
+        let mut cells = self.fog.take_reveal_cells();
+        config.extend_area_cells(
+            &mut cells,
             cell,
             radius,
             z,
@@ -954,10 +998,11 @@ impl Simulation {
                     final_pass,
                     projection,
                     notify_view,
-                    context,
+                    context.reborrow(),
                 );
             }
         }
+        self.fog.restore_reveal_cells(cells);
         //5673A0's native House rejection567570..5D0 skips its border too.
         //Keep the admitted local XYZ captured before any synchronous callback;
         //a logical other-viewer projection is not another admitted native call.
@@ -973,7 +1018,7 @@ impl Simulation {
         viewer: InternedId,
         notification_viewer: Option<InternedId>,
     ) -> bool {
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             self.houses
                 .get(&viewer)
                 .is_some_and(|house| house.is_human())
@@ -992,7 +1037,7 @@ impl Simulation {
         final_pass: bool,
         projection: vision::MapRevealProjection,
         notify_view: bool,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         {
             let native_cells = context
@@ -1036,7 +1081,7 @@ impl Simulation {
         };
         if let Some(notify) = notify {
             if notify_view {
-                self.notify_cell_change(notify.cell, viewer, notify.fresh, context);
+                self.notify_cell_change(notify.cell, viewer, notify.fresh, context.reborrow());
             }
             if notify.clean_fog {
                 self.clean_fog(viewer, notify.cell, context);
@@ -1054,7 +1099,7 @@ impl Simulation {
         cell: (u16, u16),
         viewer: crate::sim::intern::InternedId,
         fresh: bool,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         // Its receivers reach state beyond the viewer's map.
         self.fog.note_shared_write();
@@ -1103,7 +1148,7 @@ impl Simulation {
                 crate::sim::movement::locomotor::MovementLayer::Ground,
                 None,
             ) {
-                self.discover_techno(id, viewer, context);
+                self.discover_techno(id, viewer, context.reborrow());
             }
         }
     }
@@ -1131,12 +1176,12 @@ impl Simulation {
     pub fn reveal_entire_map(
         &mut self,
         house: Option<crate::sim::intern::InternedId>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         if let Some(state) = house.and_then(|house| self.houses.get_mut(&house)) {
             state.mark_map_clear();
         }
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             // Map577F4F admits PlayerPtr or NULL. VERA retains each human's
             // map, so a named human updates that same map on every peer;
             // NULL (Shroud=no) updates every represented human in House order.
@@ -1156,7 +1201,7 @@ impl Simulation {
                 .collect();
             for viewer in viewers {
                 if self.fog.admit_whole_map_reveal(viewer) {
-                    self.reveal_allocated_map_cells(false, Some(viewer), context);
+                    self.reveal_allocated_map_cells(false, Some(viewer), context.reborrow());
                 }
             }
         } else {
@@ -1176,8 +1221,8 @@ impl Simulation {
     ///653810->Display4A9890 per allocated cell and final redraw. House241,
     /// sight/gap counters and sustained sources are untouched. Current
     /// PlayerPtr is reread for every receiver after synchronous callbacks.
-    pub(crate) fn trigger_reveal_entire_map(&mut self, context: UninitContext<'_>) -> bool {
-        let network = self.session.game_mode().is_network();
+    pub(crate) fn trigger_reveal_entire_map(&mut self, mut context: UninitContext<'_>) -> bool {
+        let network = self.session.execution_topology().is_lockstep();
         let viewers = self.represented_player_maps();
         if viewers.is_empty()
             || viewers
@@ -1196,7 +1241,11 @@ impl Simulation {
         }
         for viewer in viewers {
             if self.fog.admit_whole_map_reveal(viewer) {
-                self.reveal_allocated_map_cells(true, network.then_some(viewer), context);
+                self.reveal_allocated_map_cells(
+                    true,
+                    network.then_some(viewer),
+                    context.reborrow(),
+                );
             }
         }
         true
@@ -1209,21 +1258,23 @@ impl Simulation {
         &mut self,
         forced: bool,
         represented_viewer: Option<InternedId>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
-        self.for_each_allocated_map_cell(context, |sim, cell| {
-            sim.reveal_allocated_map_cell(cell, forced, represented_viewer, context);
+        self.for_each_allocated_map_cell(&mut context, |sim, cell, context| {
+            sim.reveal_allocated_map_cell(cell, forced, represented_viewer, context.reborrow());
         });
     }
 
+    /// The receiver gets the context back for each cell: the cursor and
+    /// the receiver take turns with the one lent context.
     pub(crate) fn for_each_allocated_map_cell(
         &mut self,
-        context: UninitContext<'_>,
-        mut receive: impl FnMut(&mut Self, (u16, u16)),
+        context: &mut UninitContext<'_>,
+        mut receive: impl FnMut(&mut Self, (u16, u16), &mut UninitContext<'_>),
     ) {
         if self.reset_allocated_map_cell_cursor() {
-            while let Some(cell) = self.next_allocated_map_cell(context) {
-                receive(self, cell);
+            while let Some(cell) = self.next_allocated_map_cell(&context) {
+                receive(self, cell, context);
             }
             return;
         }
@@ -1234,7 +1285,7 @@ impl Simulation {
             None => self.fog.rectangular_cells(),
         };
         for cell in cells {
-            receive(self, cell);
+            receive(self, cell, context);
         }
     }
 
@@ -1251,7 +1302,7 @@ impl Simulation {
     /// the shared cursor after callbacks, including an inner completed scan.
     pub(super) fn next_allocated_map_cell(
         &mut self,
-        context: UninitContext<'_>,
+        context: &UninitContext<'_>,
     ) -> Option<(u16, u16)> {
         let (width, _) = self.map_size_diamond()?;
         let terrain = context.terrain().or(self.resolved_terrain.as_ref())?;
@@ -1268,7 +1319,7 @@ impl Simulation {
         cell: (u16, u16),
         forced: bool,
         represented_viewer: Option<InternedId>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         // Campaign/offline preserves the native per-cell PlayerPtr reread.
         // A network projection keeps the explicitly admitted House viewpoint;
@@ -1289,7 +1340,7 @@ impl Simulation {
             }
         };
         if let Some(notify) = notify {
-            self.notify_cell_change(notify.cell, player, notify.fresh, context);
+            self.notify_cell_change(notify.cell, player, notify.fresh, context.reborrow());
             if notify.clean_fog {
                 self.clean_fog(player, notify.cell, context);
             }
@@ -1370,16 +1421,16 @@ impl Simulation {
     /// represented player's map, in House order. The radar refresh
     /// (`0x00657CE0`) and redraw (`vt+0x38`) are presentation. No RNG draw,
     /// timer write or detach.
-    pub(crate) fn reset_shroud_keeping_counters(&mut self, context: UninitContext<'_>) {
+    pub(crate) fn reset_shroud_keeping_counters(&mut self, mut context: UninitContext<'_>) {
         let viewers = self.represented_player_maps();
         let mut cells = Vec::new();
-        self.for_each_allocated_map_cell(context, |_, cell| cells.push(cell));
+        self.for_each_allocated_map_cell(&mut context, |_, cell, _| cells.push(cell));
         for &viewer in &viewers {
             self.fog.store_cleared_map(viewer, cells.clone());
         }
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             for &viewer in &viewers {
-                self.refresh_techno_shroud(false, false, Some(viewer), context);
+                self.refresh_techno_shroud(false, false, Some(viewer), context.reborrow());
             }
         } else {
             self.refresh_techno_shroud(false, false, None, context);
@@ -1412,7 +1463,7 @@ impl Simulation {
     /// leave sight admissions/House240/241 alone. The Ground display vector
     /// 8A0394 is re-read after each See callback, whose discovery can raise
     /// Tags. AbstractFlags14/1 admits every GameEntity, with no Alive90 gate.
-    pub(crate) fn grow_shroud(&mut self, context: UninitContext<'_>) {
+    pub(crate) fn grow_shroud(&mut self, mut context: UninitContext<'_>) {
         let viewers = self.represented_player_maps();
         if let Some(size) = self.map_size_diamond() {
             let cells = context
@@ -1423,9 +1474,9 @@ impl Simulation {
                 self.fog.grow_shroud(viewer, size, cells.as_ref());
             }
         }
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             for viewer in viewers {
-                self.refresh_techno_shroud(false, false, Some(viewer), context);
+                self.refresh_techno_shroud(false, false, Some(viewer), context.reborrow());
             }
         } else {
             self.refresh_techno_shroud(false, false, None, context);
@@ -1438,8 +1489,9 @@ impl Simulation {
         skip_buildings: bool,
         reveal_fog: bool,
         only_viewer: Option<crate::sim::intern::InternedId>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
+        let rules = context.rules();
         let mut ordinal = 0;
         while let Some(id) = self
             .substrate
@@ -1453,23 +1505,23 @@ impl Simulation {
                 if skip_buildings && building {
                     return None;
                 }
-                // House50B6F0 compares against PlayerPtr in a nonzero
-                // mode. Project that same test onto the explicit viewer;
-                // the process-local receiver belongs only to ordinary calls.
-                let human = only_viewer
-                    .filter(|_| self.session.game_mode_nonzero())
-                    .map_or_else(
-                        || self.house_is_human_player(entity.owner()),
-                        |viewer| entity.owner() == viewer,
-                    );
+                // House50B6F0 compares against the explicit viewer when
+                // supplied; a campaign still asks the two House flags.
+                let human = only_viewer.map_or_else(
+                    || self.house_is_human_player(entity.owner()),
+                    |viewer| {
+                        super::ControlProjection::for_native_view(&self.session, &self.houses)
+                            .native_player_on(entity.owner(), Some(viewer))
+                    },
+                );
                 if human {
                     // RESIDUAL (dormant in stock play, which leaves FogOfWar off): `0x004ADFF0`
                     // admits a human object by its discovered byte (Techno+0x41B); outside
                     // network games the fog regrowth pass asks whether its sight is latched.
                     let discovered = only_viewer.map_or_else(
-                        || entity.discovery.discovered_by_current_house(),
+                        || entity.seldom.discovery.discovered_by_current_house(),
                         |viewer| {
-                            if self.session.game_mode().is_network() {
+                            if self.session.execution_topology().is_lockstep() {
                                 self.techno_discovered_by_viewer(id, viewer)
                             } else {
                                 self.fog.sight_is_latched(id, viewer)
@@ -1478,7 +1530,7 @@ impl Simulation {
                     );
                     discovered.then_some((false, reveal_fog))
                 } else if building
-                    && context.rules().general.ally_reveal
+                    && rules.general.ally_reveal
                     && only_viewer
                         .or(self.session.current_house())
                         .is_some_and(|viewer| {
@@ -1497,7 +1549,7 @@ impl Simulation {
                     incremental,
                     skip_reveal,
                     only_viewer,
-                    context,
+                    context.reborrow(),
                 );
             }
             ordinal += 1;
@@ -1508,7 +1560,7 @@ impl Simulation {
 
     /// Logic55B2B2..55B326: after pending shroud, before lighting/ore/AI.
     /// The timer reload precedes callbacks; no RNG draw or object detach.
-    pub(super) fn tick_fog_regrowth(&mut self, context: UninitContext<'_>) {
+    pub(super) fn tick_fog_regrowth(&mut self, mut context: UninitContext<'_>) {
         let rate = f64::from_bits(context.rules().general.fog_rate.bits());
         if !self.session.game_options().fog_of_war
             || rate == 0.0
@@ -1523,15 +1575,15 @@ impl Simulation {
         // in stable House order, so selecting a different local player cannot
         // alter shared fog hashes, snapshot IDs or the timer's effects.
         for &viewer in self.fog_viewers().iter() {
-            self.for_each_allocated_map_cell(context, |sim, cell| {
+            self.for_each_allocated_map_cell(&mut context, |sim, cell, context| {
                 let cells = context
                     .terrain()
                     .or(sim.resolved_terrain.as_ref())
                     .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
                 sim.fog.mark_pending_fog(viewer, cell, cells.as_ref());
             });
-            self.refresh_techno_shroud(false, true, Some(viewer), context);
-            self.for_each_allocated_map_cell(context, |sim, cell| {
+            self.refresh_techno_shroud(false, true, Some(viewer), context.reborrow());
+            self.for_each_allocated_map_cell(&mut context, |sim, cell, context| {
                 let pending = {
                     let cells = context
                         .terrain()
@@ -1540,7 +1592,7 @@ impl Simulation {
                     sim.fog.take_pending_fog(viewer, cell, cells.as_ref())
                 };
                 if pending {
-                    sim.regrow_fog_at_cell(viewer, cell, context);
+                    sim.regrow_fog_at_cell(viewer, cell, context.reborrow());
                 }
             });
         }
@@ -1564,7 +1616,7 @@ impl Simulation {
     }
 
     fn read_fog_viewers(&self) -> Vec<crate::sim::intern::InternedId> {
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             return self.represented_player_maps();
         }
         let current = self.session.current_house();
@@ -1585,34 +1637,36 @@ impl Simulation {
 
     /// The logical clients ([`Self::fog_viewers`]) on which
     /// `HouseClass::IsHumanPlayer @ 0x0050B6F0` passes for `house`, each
-    /// asking with its own PlayerPtr ([`Self::is_human_player_on`]). A
+    /// asking with its own PlayerPtr. A
     /// nonzero mode's clients are its human houses, and its PlayerPtr test
     /// (`0x0050B716`) passes only on `house`'s own. Mode zero reads `house`'s
     /// human and PlayerControl flags (`+0x1EC`, `+0x1ED`), so a campaign
     /// PlayerControl house passes on the player's client too.
-    pub(crate) fn human_player_clients(
-        &self,
-        house: crate::sim::intern::InternedId,
-    ) -> Vec<crate::sim::intern::InternedId> {
-        let candidates = if self.session.game_mode_nonzero() {
+    pub(crate) fn human_player_clients(&self, house: InternedId) -> Vec<InternedId> {
+        self.human_player_client_set(house).to_vec()
+    }
+
+    /// [`Self::human_player_clients`] without the extra copy of the client
+    /// list (inside the object pass the list is the pass's own, so nothing is
+    /// copied): a shot's RevealOnFire asks it per shot at a human player's
+    /// object.
+    pub(crate) fn human_player_client_set(&self, house: InternedId) -> HumanPlayerClients {
+        let control = super::ControlProjection::for_native_view(&self.session, &self.houses);
+        if control.uses_player_pointer() {
             if self.owner_is_human(house) {
-                vec![house]
+                HumanPlayerClients::Own(house)
             } else {
-                Vec::new()
+                HumanPlayerClients::None
             }
+        } else if control.native_player_on(house, None) {
+            HumanPlayerClients::All(self.fog_viewers())
         } else {
-            self.fog_viewers().to_vec()
-        };
-        candidates
-            .into_iter()
-            .filter(|&client| {
-                Self::is_human_player_on(&self.session, &self.houses, house, Some(client))
-            })
-            .collect()
+            HumanPlayerClients::None
+        }
     }
 
     fn fog_clients_current_first(&self) -> Vec<crate::sim::intern::InternedId> {
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             return self.represented_player_maps();
         }
         let mut clients = self.fog_viewers().to_vec();
@@ -1634,7 +1688,7 @@ impl Simulation {
         &mut self,
         viewer: crate::sim::intern::InternedId,
         cell: (u16, u16),
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         let in_bounds = |cell: (u16, u16)| {
             self.map_size_diamond().map_or(
@@ -1651,9 +1705,9 @@ impl Simulation {
         if !in_bounds(cell) {
             return;
         }
+        let terrain = context.terrain();
         let begin = |sim: &mut Self, cell| {
-            let cells = context
-                .terrain()
+            let cells = terrain
                 .or(sim.resolved_terrain.as_ref())
                 .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
             sim.fog
@@ -1664,7 +1718,7 @@ impl Simulation {
             if *ordinal == 8 {
                 let (current, _, was_known) = stack.pop().unwrap();
                 if was_known {
-                    self.fog_cell(viewer, current, context);
+                    self.fog_cell(viewer, current, context.reborrow());
                 }
                 continue;
             }
@@ -1699,12 +1753,12 @@ impl Simulation {
     }
 
     /// Full_Init687C63 ->5866C0 freezes never-mapped cells after map setup.
-    pub(crate) fn initialize_fog_of_war(&mut self, context: UninitContext<'_>) {
+    pub(crate) fn initialize_fog_of_war(&mut self, mut context: UninitContext<'_>) {
         if !self.session.game_options().fog_of_war {
             return;
         }
         for &viewer in self.fog_viewers().iter() {
-            self.for_each_allocated_map_cell(context, |sim, cell| {
+            self.for_each_allocated_map_cell(&mut context, |sim, cell, context| {
                 let initialized = {
                     let cells = context
                         .terrain()
@@ -1713,7 +1767,7 @@ impl Simulation {
                     sim.fog.fog_cell_initialized(viewer, cell, cells.as_ref())
                 };
                 if !initialized {
-                    sim.fog_cell(viewer, cell, context);
+                    sim.fog_cell(viewer, cell, context.reborrow());
                 }
             });
         }
@@ -1726,7 +1780,7 @@ impl Simulation {
         viewer: crate::sim::intern::InternedId,
         cell: (u16, u16),
         notify_viewer: bool,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         let notify = {
             let cells = context
@@ -1749,12 +1803,12 @@ impl Simulation {
                     .propagate_map_cell_edge(viewer, next, true, cells.as_ref())
             };
             if recurse {
-                self.reveal_fog_map_cell(viewer, next, notify_viewer, context);
+                self.reveal_fog_map_cell(viewer, next, notify_viewer, context.reborrow());
             }
         }
         if let Some(notify) = notify {
             if notify_viewer {
-                self.notify_cell_change(notify.cell, viewer, notify.fresh, context);
+                self.notify_cell_change(notify.cell, viewer, notify.fresh, context.reborrow());
             }
             if notify.clean_fog {
                 self.clean_fog(viewer, notify.cell, context);
@@ -1796,17 +1850,17 @@ impl Simulation {
         {
             return;
         }
-        let context = UninitContext::with_rules(rules);
+        let mut context = UninitContext::new(rules);
         // MapClass::Reveal577D90, Reset_Shroud577AB0 and Reshroud577C90
         // call the SAME live4ADEE0/4ADCD0 visitors as diplomacy. Source:
         // original gamemd instructions. Each visitor snapshots its count,
         // then reloads the next Techno slot after synchronous callbacks.
-        self.walk_map_sight(context, true, Some(&[owner]), false);
+        self.walk_map_sight(context.reborrow(), true, Some(&[owner]), false);
         // Native initializes578350's allocated cursor AFTER pre-release.
         // These scalar cell stores dispatch no occupied-object callbacks.
         let cells = if self.reset_allocated_map_cell_cursor() {
             let mut cells = Vec::new();
-            while let Some(cell) = self.next_allocated_map_cell(context) {
+            while let Some(cell) = self.next_allocated_map_cell(&context) {
                 cells.push(cell);
             }
             cells
@@ -1837,7 +1891,7 @@ impl Simulation {
         gap_reentry: Option<&[vision::GapGeneratorSource]>,
         alternates: &std::collections::BTreeMap<u64, vision::SightAdmission>,
         config: &vision::VisionConfig,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         assert!(
             self.substrate.entities.is_empty(),
@@ -1855,7 +1909,7 @@ impl Simulation {
                     id,
                     &[owner],
                     config,
-                    context,
+                    context.reborrow(),
                     self.session.current_house(),
                 );
             }
@@ -1878,7 +1932,7 @@ impl Simulation {
                     false,
                     config,
                     Some(&heights),
-                    context,
+                    context.reborrow(),
                     self.session.current_house(),
                 );
             }
@@ -1894,7 +1948,7 @@ impl Simulation {
                     false,
                     config,
                     Some(&heights),
-                    context,
+                    context.reborrow(),
                     self.session.current_house(),
                 );
             }
@@ -1953,9 +2007,12 @@ impl Simulation {
     /// reconstructed from interned-name or contribution-map ordering.
     fn release_viewers(&self, id: u64) -> std::sync::Arc<[crate::sim::intern::InternedId]> {
         let clients = self.fog_viewers();
-        let mut others = self.fog.source_sight_viewers(id);
-        others.retain(|viewer| !clients.contains(viewer));
-        if others.is_empty() {
+        let mut others = self
+            .fog
+            .source_sight_viewers(id)
+            .filter(|viewer| !clients.contains(viewer))
+            .peekable();
+        if others.peek().is_none() {
             // The clients already stand in that order: they follow the House
             // order, and an unregistered current House comes last.
             return clients;
@@ -1982,7 +2039,7 @@ impl Simulation {
         requested_viewers: &[InternedId],
         config: &vision::VisionConfig,
         heights: Option<&SightHeights>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         let notification_viewer = self.session.current_house();
         let Some(entity) = self.substrate.entities.get(id) else {
@@ -1996,7 +2053,7 @@ impl Simulation {
         }
         //70AF87 tests exact raw Type+5E8 zero before the latch. Effective
         //radius zero from a nonzero raw Sight is admitted and retains250.
-        if entity.sight.is_zero() && radius == 0 {
+        if entity.seldom.sight.is_zero() && radius == 0 {
             return;
         }
         let override_radius = (radius != 0).then_some(radius);
@@ -2016,57 +2073,80 @@ impl Simulation {
         // Each logical PlayerPtr has its own native Techno +250/+254/+260.
         // Publish all source state before any RevealArea receiver can reenter;
         // a client whose +250 is already set takes no part.
-        let admitted: Vec<_> = requested_viewers
-            .iter()
-            .copied()
-            .filter(|&viewer| self.fog.retain_source_sight(id, viewer, owner, geometry))
-            .filter(|&viewer| {
-                vision::reveal_admits(&self.house_alliances, owner, viewer, config, &self.interner)
-            })
-            .collect();
+        let mut admitted = self.fog.take_admitted_viewers();
+        admitted.extend(
+            requested_viewers
+                .iter()
+                .copied()
+                .filter(|&viewer| self.fog.retain_source_sight(id, viewer, owner, geometry))
+                .filter(|&viewer| {
+                    vision::reveal_admits(
+                        &self.house_alliances,
+                        owner,
+                        viewer,
+                        config,
+                        &self.interner,
+                    )
+                }),
+        );
         // The footprint indexes an admitting map's source counts. A source no
         // requested map admits has published its geometry and needs none
         // (VERA-only: a computer house's unit on a human's client).
-        if admitted.is_empty() {
-            return;
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        REVEAL_CALLS.with_borrow_mut(|trace| {
-            if let Some(trace) = trace {
-                trace.footprints += 1;
-            }
-        });
-        let Some(admission) = vision::sight_admission(
-            &self.fog,
-            geometry,
-            config,
-            heights.and_then(|heights| heights.cell_levels(self.resolved_terrain.as_ref())),
-            terrain,
-        ) else {
-            return;
-        };
-        // Register each accepted map contribution before walking any cells.
-        // A newly latched source may follow a rejected release while its old
-        // knowledge counts remain; retire that stale index without changing
-        // the remembered map counts.
-        for &viewer in &admitted {
-            if self.fog.sight_is_latched(id, viewer) {
-                self.fog.abandon_sight_admission(id, viewer);
-            }
-            self.fog
-                .retain_sight_admission(id, viewer, admission.clone(), false);
-        }
-        for viewer in admitted {
-            self.walk_source_sight(
-                viewer,
-                &admission,
-                false,
+        let admission = if admitted.is_empty() {
+            None
+        } else {
+            #[cfg(any(test, feature = "test-support"))]
+            REVEAL_CALLS.with_borrow_mut(|trace| {
+                if let Some(trace) = trace {
+                    trace.footprints += 1;
+                }
+            });
+            let cells = self.fog.take_footprint();
+            vision::sight_admission(
+                &self.fog,
+                geometry,
                 config,
-                heights,
-                context,
-                notification_viewer,
-            );
+                heights.and_then(|heights| heights.cell_levels(self.resolved_terrain.as_ref())),
+                terrain,
+                cells,
+            )
+        };
+        if let Some(admission) = admission
+            && let Some((&last, rest)) = admitted.split_last()
+        {
+            let (origin, radius) = (admission.origin, admission.radius);
+            // Register each accepted map contribution before walking any
+            // cells. A newly latched source may follow a rejected release
+            // while its old knowledge counts remain; retire that stale index
+            // without changing the remembered map counts. Each map keeps its
+            // own footprint; the last takes this one.
+            let fog = &mut self.fog;
+            let mut register = |viewer, footprint| {
+                if fog.sight_is_latched(id, viewer)
+                    && let Some(stale) = fog.abandon_sight_admission(id, viewer)
+                {
+                    fog.recycle_footprint(stale.cells);
+                }
+                fog.retain_sight_admission(id, viewer, footprint, false);
+            };
+            for &viewer in rest {
+                register(viewer, admission.clone());
+            }
+            register(last, admission);
+            for &viewer in &admitted {
+                self.walk_source_sight_at(
+                    viewer,
+                    origin,
+                    radius,
+                    false,
+                    config,
+                    heights,
+                    context.reborrow(),
+                    notification_viewer,
+                );
+            }
         }
+        self.fog.restore_admitted_viewers(admitted);
     }
 
     /// ReReveal70B1D0 clears its retained latch before its final1 walk. The
@@ -2096,7 +2176,7 @@ impl Simulation {
             // before clearing retained sight. In that case only visit the
             // clients already cached for this source; each release reads its
             // own canonical owner and geometry below.
-            self.fog.source_sight_viewers(id).into()
+            self.fog.source_sight_viewers(id).collect()
         };
         if viewers.is_empty() {
             return;
@@ -2118,7 +2198,7 @@ impl Simulation {
         id: u64,
         viewers: &[crate::sim::intern::InternedId],
         config: &vision::VisionConfig,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
         notification_viewer: Option<crate::sim::intern::InternedId>,
     ) {
         if self.substrate.entities.get(id).is_some_and(|entity| {
@@ -2146,7 +2226,9 @@ impl Simulation {
                 self.fog.abandon_sight_admission(id, viewer);
                 continue;
             }
-            let _ = self.fog.take_sight_admission(id, viewer, false);
+            if let Some(released) = self.fog.take_sight_admission(id, viewer, false) {
+                self.fog.recycle_footprint(released.cells);
+            }
             self.walk_source_sight_at(
                 viewer,
                 source.origin,
@@ -2154,7 +2236,7 @@ impl Simulation {
                 true,
                 config,
                 Some(&heights),
-                context,
+                context.reborrow(),
                 notification_viewer,
             );
         }
@@ -2217,8 +2299,12 @@ impl Simulation {
     /// Ordinary Unlimbo6F6D27 sight precedes border6F6D61 and HouseAdded.
     /// The parent rereads current XYZ and cached260 after synchronous
     /// callbacks, even if they removed the source's retained admission.
-    pub(crate) fn reveal_object_sight_on_unlimbo(&mut self, id: u64, context: UninitContext<'_>) {
-        self.update_object_sight_with_context(id, 0, None, context);
+    pub(crate) fn reveal_object_sight_on_unlimbo(
+        &mut self,
+        id: u64,
+        mut context: UninitContext<'_>,
+    ) {
+        self.update_object_sight_with_context(id, 0, None, context.reborrow());
         self.refresh_object_sight_border(id, context);
     }
 
@@ -2237,7 +2323,7 @@ impl Simulation {
         &mut self,
         id: u64,
         only_viewer: Option<crate::sim::intern::InternedId>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         let Some(entity) = self.substrate.entities.get(id) else {
             return;
@@ -2276,7 +2362,7 @@ impl Simulation {
                 viewer,
                 origin,
                 radius.wrapping_add(3),
-                context,
+                context.reborrow(),
             );
         }
     }
@@ -2349,7 +2435,7 @@ impl Simulation {
         _incremental: bool,
         skip_reveal: bool,
         only_viewer: Option<crate::sim::intern::InternedId>,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         let Some(entity) = self.substrate.entities.get(id) else {
             return;
@@ -2358,7 +2444,7 @@ impl Simulation {
             //41AE00 reads raw Type Sight before GetHeight;41AE10 forces1
             //on the ground. Aircraft See has no Techno playfield/passive,
             //elevation or veterancy gate, and no567DA0 border.
-            let mut radius = entity.sight.range();
+            let mut radius = entity.seldom.sight.range();
             if crate::sim::movement::air_movement::current_fly_height(
                 entity,
                 context.terrain().or(self.resolved_terrain.as_ref()),
@@ -2408,7 +2494,7 @@ impl Simulation {
                     Some(&heights),
                     final_pass,
                     &config,
-                    context,
+                    context.reborrow(),
                     if skip_reveal {
                         vision::MapRevealProjection::FogProtect
                     } else {
@@ -2422,7 +2508,10 @@ impl Simulation {
         let notification_viewer = self.session.current_house();
         let config = self.sight_reveal_config(context.rules());
         if (config.require_playfield_membership() && !entity.in_playfield())
-            || (self.session.game_mode_nonzero() && config.passive_owner(entity.owner()))
+            // TechnoClass::See 0x0070ADDE..0x0070ADEF gates this direct
+            // sight admission for a MultiplayPassive House.
+            || (!self.session.rule_policy().uses_campaign_discovery()
+                && config.passive_owner(entity.owner()))
         {
             return;
         }
@@ -2465,7 +2554,7 @@ impl Simulation {
                     None,
                     false,
                     &config,
-                    context,
+                    context.reborrow(),
                     vision::MapRevealProjection::Rejected,
                     None,
                 );
@@ -2481,7 +2570,7 @@ impl Simulation {
                 Some(&heights),
                 false,
                 &config,
-                context,
+                context.reborrow(),
                 if skip_reveal {
                     vision::MapRevealProjection::FogProtect
                 } else {
@@ -2491,15 +2580,11 @@ impl Simulation {
             );
             let border_origin = border_origin.or_else(|| {
                 only_viewer.and_then(|_| {
-                    config
-                        .collect_area_cells(
-                            (geometry.origin.0, geometry.origin.1),
-                            geometry.radius.clamp(0, i32::from(vision::MAX_SIGHT_RANGE)) as u16,
-                            geometry.origin.2,
-                            heights.cell_levels(self.resolved_terrain.as_ref()),
-                            (self.fog.width(), self.fog.height()),
-                        )
-                        .1
+                    config.area_origin(
+                        (geometry.origin.0, geometry.origin.1),
+                        geometry.radius.clamp(0, i32::from(vision::MAX_SIGHT_RANGE)) as u16,
+                        geometry.origin.2,
+                    )
                 })
             });
             let Some(border_origin) = border_origin else {
@@ -2514,7 +2599,7 @@ impl Simulation {
                 viewer,
                 border_origin,
                 geometry.radius.wrapping_add(3),
-                context,
+                context.reborrow(),
             );
         }
     }
@@ -2539,7 +2624,7 @@ impl Simulation {
             .begin_sight_frame(&self.substrate.entities, self.path_grid.as_deref());
         #[cfg(any(test, feature = "test-support"))]
         if frame.sized {
-            self.admit_sight_on_sized_fog(config, UninitContext::new(rules, None));
+            self.admit_sight_on_sized_fog(config, UninitContext::new(rules));
         }
         // Only that fixture admission reads the reveal settings here.
         #[cfg(not(any(test, feature = "test-support")))]
@@ -2565,7 +2650,7 @@ impl Simulation {
     fn admit_sight_on_sized_fog(
         &mut self,
         config: &vision::VisionConfig,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
     ) {
         // Each owner's viewers are asked once (`vision::RevealViewers`).
         let clients = self.fog_viewers();
@@ -2579,7 +2664,14 @@ impl Simulation {
                 .is_some_and(|entity| vision::holds_sight(entity, config))
             {
                 let heights = self.sight_height_grid(config);
-                self.update_object_sight_in_view(id, 0, None, config, Some(&heights), context);
+                self.update_object_sight_in_view(
+                    id,
+                    0,
+                    None,
+                    config,
+                    Some(&heights),
+                    context.reborrow(),
+                );
             }
         }
         self.reveal_viewers.end();
@@ -2606,8 +2698,7 @@ impl Simulation {
             .houses
             .iter()
             .filter(|(_, house)| house.multiplay_passive())
-            .map(|(&owner, _)| owner)
-            .collect();
+            .map(|(&owner, _)| owner);
         vision::VisionConfig::new(
             rules,
             self.map_size_diamond(),
@@ -2635,7 +2726,7 @@ impl Simulation {
         stable_id: u64,
         rules: &RuleSet,
         radius: i32,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) {
         let config = self.sight_reveal_config(rules);
         if !self
@@ -2646,9 +2737,9 @@ impl Simulation {
         {
             return;
         }
-        let context = UninitContext::new(rules, None).with_effects(effects);
+        let mut context = UninitContext::new(rules).with_effects(effects);
         //The two functions each re-read their receiver after callbacks.
-        self.release_object_sight_in_view(stable_id, &config, context);
+        self.release_object_sight_in_view(stable_id, &config, context.reborrow());
         // The pair shares one read of the settings: the rules, the map's
         // size and playfield and each House's construction make them, and
         // no release callback writes those (VERA-only; debug builds check).
@@ -2827,10 +2918,10 @@ impl Simulation {
     /// House's map, so LAN/WOL runs this same owner for each human viewpoint
     /// in House order; the actual client's presentation identity stays local.
     /// Buildings are skipped at this caller. Source: original gamemd.exe.
-    pub(crate) fn initialize_scenario_sight(&mut self, context: UninitContext<'_>) {
+    pub(crate) fn initialize_scenario_sight(&mut self, mut context: UninitContext<'_>) {
         let viewers = self.represented_player_maps();
         for viewer in viewers {
-            self.walk_map_sight(context, false, Some(&[viewer]), true);
+            self.walk_map_sight(context.reborrow(), false, Some(&[viewer]), true);
         }
     }
 
@@ -2842,7 +2933,7 @@ impl Simulation {
         owner: InternedId,
         context: UninitContext<'_>,
     ) {
-        let represented_view = if self.session.game_mode().is_network() {
+        let represented_view = if self.session.execution_topology().is_lockstep() {
             self.houses
                 .get(&owner)
                 .is_some_and(|house| house.is_human())
@@ -2877,7 +2968,7 @@ impl Simulation {
     /// ([`ParanoidMaps`]), so leaving maps out changes nothing on the rest.
     fn walk_map_sight(
         &mut self,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
         release: bool,
         only_viewers: Option<&[InternedId]>,
         skip_buildings: bool,
@@ -2887,12 +2978,13 @@ impl Simulation {
         // Map4ADEE0/4ADCD0 walk only Map0087F7E8, PlayerPtr's: a computer
         // house is no client and has no map to walk.
         let viewers: Vec<_> = only_viewers
-            .map_or_else(|| self.houses.order().to_vec(), <[_]>::to_vec)
-            .into_iter()
+            .unwrap_or(self.houses.order())
+            .iter()
+            .copied()
             .filter(|viewer| clients.contains(viewer))
             .collect();
         let config = self.sight_reveal_config(context.rules());
-        let network = self.session.game_mode().is_network();
+        let network = self.session.execution_topology().is_lockstep();
         // Map4ADEE0/4ADCD0 retain registration and viewer order. Scratch is
         // local to this invocation: callbacks may reenter the same walk.
         // Followups name viewers by their index in `viewers`.
@@ -2995,7 +3087,7 @@ impl Simulation {
                         id,
                         &callback_viewers,
                         &config,
-                        context,
+                        context.reborrow(),
                         current,
                     );
                 } else {
@@ -3006,7 +3098,7 @@ impl Simulation {
                         &callback_viewers,
                         &config,
                         Some(&heights),
-                        context,
+                        context.reborrow(),
                     );
                 }
             }
@@ -3015,7 +3107,11 @@ impl Simulation {
                     Followup::SightAndGap(index) | Followup::AlliedSight(index) => {
                         let viewer = viewers[index];
                         if !release {
-                            self.refresh_object_sight_border_on(id, Some(viewer), context);
+                            self.refresh_object_sight_border_on(
+                                id,
+                                Some(viewer),
+                                context.reborrow(),
+                            );
                         }
                         //4ADFBF/4ADE21 skip the gap callbacks after allied sight.
                         if matches!(followup, Followup::SightAndGap(_)) {
@@ -3026,8 +3122,8 @@ impl Simulation {
                         //4ADE68 has no matching pre-release; each call counts
                         //again on this logical client's PlayerPtr map.
                         let viewer = viewers[index];
-                        self.reveal_sight_for_house(id, viewer, context);
-                        self.refresh_object_sight_border_on(id, Some(viewer), context);
+                        self.reveal_sight_for_house(id, viewer, context.reborrow());
+                        self.refresh_object_sight_border_on(id, Some(viewer), context.reborrow());
                     }
                     // Native rereads the TYPE after sight/border callbacks
                     // before virtual418/414; shared gap ownership retains that
@@ -3126,13 +3222,13 @@ impl Simulation {
     pub(crate) fn reveal_sight_to_current_house(
         &mut self,
         stable_id: u64,
-        context: UninitContext<'_>,
+        mut context: UninitContext<'_>,
         only_viewer: Option<InternedId>,
     ) {
         let viewers =
             only_viewer.map_or_else(|| self.fog_clients_current_first(), |viewer| vec![viewer]);
         for viewer in viewers {
-            if self.session.game_mode().is_network()
+            if self.session.execution_topology().is_lockstep()
                 && self
                     .substrate
                     .entities
@@ -3141,7 +3237,7 @@ impl Simulation {
             {
                 continue;
             }
-            self.reveal_sight_for_house(stable_id, viewer, context);
+            self.reveal_sight_for_house(stable_id, viewer, context.reborrow());
         }
     }
 
@@ -3220,7 +3316,7 @@ impl Simulation {
             }
         }
         for &client in &clients {
-            if self.session.game_mode().is_network()
+            if self.session.execution_topology().is_lockstep()
                 && skip_owner
                 && self
                     .substrate
@@ -3240,7 +3336,6 @@ impl Simulation {
         let remaining: Vec<_> = self
             .fog
             .source_sight_viewers(stable_id)
-            .into_iter()
             .filter(|viewer| !clients.contains(viewer))
             .collect();
         if !remaining.is_empty() {
@@ -3249,7 +3344,7 @@ impl Simulation {
                 stable_id,
                 &remaining,
                 &config,
-                UninitContext::with_rules(rules),
+                UninitContext::new(rules),
                 self.session.current_house(),
             );
         }
@@ -3295,7 +3390,7 @@ impl Simulation {
             true,
             &config,
             Some(&heights),
-            UninitContext::with_rules(rules),
+            UninitContext::new(rules),
             Some(current),
         );
     }
@@ -3304,7 +3399,7 @@ impl Simulation {
         &mut self,
         stable_id: u64,
         rules: &RuleSet,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) {
         let frame = self.session.binary_frame();
         let Some(entity) = self.substrate.entities.get(stable_id) else {
@@ -3346,6 +3441,7 @@ impl Simulation {
             .copied()
             .filter(|&viewer| {
                 entity
+                    .seldom
                     .sight_refresh_timers
                     .timer(viewer)
                     .expired(frame as i32)
@@ -3356,16 +3452,23 @@ impl Simulation {
         }
         let config = self.sight_reveal_config(rules);
         //The two leaves reload their own receiver after synchronous discovery.
-        let context = UninitContext::new(rules, None).with_effects(effects);
+        let mut context = UninitContext::new(rules).with_effects(effects);
         self.release_object_sight_event(
             stable_id,
             &due,
             &config,
-            context,
+            context.reborrow(),
             self.session.current_house(),
         );
         let heights = self.sight_height_grid(&config);
-        self.update_object_sight_for_viewers(stable_id, 0, &due, &config, Some(&heights), context);
+        self.update_object_sight_for_viewers(
+            stable_id,
+            0,
+            &due,
+            &config,
+            Some(&heights),
+            context.reborrow(),
+        );
         for viewer in due {
             let Some(entity) = self.substrate.entities.get(stable_id) else {
                 break;
@@ -3378,7 +3481,7 @@ impl Simulation {
                 .fog
                 .source_sight(stable_id, viewer)
                 .map_or(0, |source| source.radius);
-            let inner = if height == entity.sight_refresh_timers.last_height(viewer) {
+            let inner = if height == entity.seldom.sight_refresh_timers.last_height(viewer) {
                 radius.wrapping_sub(3)
             } else {
                 0
@@ -3395,7 +3498,7 @@ impl Simulation {
                 origin,
                 radius.wrapping_add(3),
                 inner,
-                context,
+                context.reborrow(),
             );
             let Some(entity) = self.substrate.entities.get(stable_id) else {
                 break;
@@ -3412,6 +3515,7 @@ impl Simulation {
                 .entities
                 .get_mut(stable_id)
                 .unwrap()
+                .seldom
                 .sight_refresh_timers;
             clocks.set_last_height(viewer, height);
             clocks.reload(viewer, now);

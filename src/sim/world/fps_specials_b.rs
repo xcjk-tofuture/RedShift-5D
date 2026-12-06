@@ -503,7 +503,7 @@ impl Simulation {
         force_fire: bool,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) -> bool {
         let Some(warhead) = rules.warhead(warhead_name) else {
             return false;
@@ -591,7 +591,7 @@ impl Simulation {
                 {
                     self.techno_limbo_with_context(
                         shooter,
-                        super::UninitContext::new(rules, registry).with_effects(effects),
+                        super::UninitContext::new(rules).with_effects(effects),
                     );
                 }
                 self.parasite_attach(shooter, Some(target_id), rules, effects);
@@ -623,7 +623,7 @@ impl Simulation {
         shooter: u64,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) -> bool {
         let Some((strength, suicide)) = self.substrate.entities.get(shooter).and_then(|entity| {
             let object = self.object_type(entity.type_ref(), rules)?;
@@ -663,7 +663,7 @@ impl Simulation {
         building: u64,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) -> bool {
         if !fps_c4_target_admits(self, saboteur, building, rules) {
             return false;
@@ -724,7 +724,6 @@ impl Simulation {
                 saboteur,
                 Some(NavTargetRef::object(building)),
                 rules,
-                registry,
                 effects,
             )
             .is_err()
@@ -771,7 +770,7 @@ impl Simulation {
         id: u64,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) -> bool {
         let Some((weapon_index, at)) = self
             .substrate
@@ -812,7 +811,6 @@ impl Simulation {
         let error = crate::sim::combat::fire_error_world::FireSubject {
             world: self,
             rules,
-            overlay_registry,
             fog: None,
             firer: actor,
             obj: object,
@@ -844,7 +842,7 @@ impl Simulation {
         &mut self,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) {
         let Some(id) = self.fps_controlled_entity else {
             return;
@@ -901,7 +899,7 @@ impl Simulation {
         target_wx: f32,
         target_wz: f32,
         rules: &RuleSet,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) -> Result<[f32; 3], &'static str> {
         let Some((object_ok, category)) = self
             .substrate
@@ -1420,7 +1418,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             force_fire,
             rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
     }
 
@@ -1570,7 +1568,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         let mut sim = scene(&rules);
         let terror = spawn(&mut sim, &rules, "TERROR", "Americans", 10, 10);
         let before = sim.substrate.entities.get(terror).unwrap().health.current();
-        assert!(sim.fps_suicide_shot(terror, &rules, None, FrameEffects::default()));
+        assert!(sim.fps_suicide_shot(terror, &rules, None, &mut FrameEffects::default()));
         let entity = sim.substrate.entities.get(terror).unwrap();
         assert!(entity.health.current() < before || !entity.lifecycle.object_alive());
     }
@@ -1606,7 +1604,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             .position
             .put_world_xy([6 * 256 + 128, 6 * 256 + 128]);
         assert!(
-            sim.fps_plant_c4(seal, lab, &rules, None, FrameEffects::default()),
+            sim.fps_plant_c4(seal, lab, &rules, None, &mut FrameEffects::default()),
             "standing on the foundation plants the charge"
         );
         assert!(
@@ -1956,7 +1954,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             prime,
             &rules,
             Some(rules.overlay_registry()),
-            FrameEffects::default()
+            &mut FrameEffects::default()
         ));
         for _ in 0..10 {
             sim.advance_tick(&[], Some(&rules), None, None, 15);
@@ -2012,7 +2010,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             true,
             (sc, Some(americans_ctrl), wh_id_ctrl),
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
 
         let mut sim_safe = scene(&rules);
@@ -2029,7 +2027,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             true,
             (ss, Some(americans_safe), wh_id_safe),
             Some(americans_safe),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
 
         assert_eq!(
@@ -2057,7 +2055,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             true,
             (sa, Some(americans_a), wh_id_a),
             Some(americans_a),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(
             sim_with_ally.substrate.entities.get(ally).unwrap().health.current(),
@@ -2088,7 +2086,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             bfrt,
             crate::sim::passenger::BoardingArm::InfantryTransport,
             Some(rules.overlay_registry()),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         ));
         assert!(crate::sim::passenger::board_passenger(
             &mut sim,
@@ -2097,7 +2095,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             bfrt,
             crate::sim::passenger::BoardingArm::InfantryTransport,
             Some(rules.overlay_registry()),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         ));
         assert!(
             sim.substrate.entities.get(ggi).unwrap().in_limbo()
@@ -2207,7 +2205,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             lab,
             &rules,
             Some(rules.overlay_registry()),
-            FrameEffects::default()
+            &mut FrameEffects::default()
         ));
         assert!(
             sim.substrate

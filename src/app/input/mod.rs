@@ -2,8 +2,8 @@
 //! command scheduling, camera, cursor, entity picking, sidebar gadget input,
 //! in-game options input, tooltips, and messages.
 
-#[cfg(feature = "verax")]
 pub(crate) mod autoload;
+pub(crate) mod smart_command;
 pub(crate) mod build_repeat;
 pub(crate) mod camera;
 pub(crate) mod camera_3d;
@@ -15,7 +15,9 @@ pub(crate) mod control_modes;
 pub(crate) mod cursor;
 pub(crate) mod hardware_cursor;
 pub(crate) mod connection;
+pub(crate) mod dialog_page;
 pub(crate) mod diplomacy;
+pub(crate) mod briefing_diplomacy;
 pub(crate) mod restate;
 pub(crate) mod dispatch;
 pub(crate) mod entity_pick;

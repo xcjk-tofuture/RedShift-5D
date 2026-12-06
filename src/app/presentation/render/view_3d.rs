@@ -663,9 +663,13 @@ pub(super) fn render_3d_tactical_pass(
         }
     }
     if let Some((owner_is_human, promo_sound)) = fps_promoted_audio {
-        if let Some(sound_id) = promo_sound
-            && !sound_id.is_empty()
+        if let Some(sound_name) = promo_sound
+            && !sound_name.is_empty()
         {
+            let sound_id = state.rules().map_or_else(
+                || crate::rules::ruleset::SoundName::Unlisted(sound_name.as_str().into()),
+                |r| r.sound_name(&sound_name),
+            );
             state.match_state.match_audio.sound_events.push(
                 crate::audio::events::GameSoundEvent::VocAt {
                     sound_id,
@@ -883,9 +887,13 @@ pub(super) fn render_3d_tactical_pass(
                 cam.fps_last_score_secs = now_secs;
             }
         }
-        if let Some(sound_id) = extra_sound
-            && !sound_id.is_empty()
+        if let Some(sound_name) = extra_sound
+            && !sound_name.is_empty()
         {
+            let sound_id = state.match_state.sim_runtime.presentation().map_or_else(
+                || crate::rules::ruleset::SoundName::Unlisted(sound_name.as_str().into()),
+                |rt| rt.resources.rules.sound_name(&sound_name),
+            );
             state.match_state.match_audio.sound_events.push(
                 crate::audio::events::GameSoundEvent::VocAt {
                     sound_id,
@@ -2633,7 +2641,7 @@ pub(super) fn render_3d_tactical_pass(
             let total_spawns = object_type.map_or(0, |o| o.spawns_number.max(0) as usize);
             let no_spawn_alt_name = if cat == EntityCategory::Unit
                 && !entity.is_fully_deployed()
-                && object_type.is_some_and(|o| o.no_spawn_alt)
+                && object_type.is_some_and(|o| o.no_spawn_alt())
                 && let Some(docked) = docked_spawns
                 && (docked == 0 || (total_spawns > 1 && docked < total_spawns))
             {

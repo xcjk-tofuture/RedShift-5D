@@ -364,7 +364,7 @@ pub fn fps_sov_yuri_interact_f(
     aim: FpsSovYuriAim,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let Some(upper) = type_name(sim, id) else {
         return FpsSovYuriOutcome::default();
@@ -391,12 +391,12 @@ fn interact_tesla_trooper(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     // A stale target makes `acquire_adjacent_tesla_coil` refuse; clear it so a
     // repeated F press refreshes the ring instead of doing nothing.
-    let _ = sim.assign_target_represented(id, None, rules, None, effects);
-    if !sim.acquire_adjacent_tesla_coil(id, rules, overlay_registry, effects) {
+    let _ = sim.assign_target_represented(id, None, rules, effects);
+    if !sim.acquire_adjacent_tesla_coil(id, rules, effects) {
         return FpsSovYuriOutcome::silent();
     }
     let Some(coil) =
@@ -494,7 +494,7 @@ fn interact_war_miner(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     if !sim
         .substrate
@@ -536,7 +536,7 @@ fn interact_transport(
     aim: &FpsSovYuriAim,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let (cargo_count, carrier_owner) = {
         let Some(carrier) = sim.substrate.entities.get(id) else {
@@ -604,7 +604,7 @@ fn fps_transport_unload(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) {
     let category = sim.substrate.entities.get(id).map(GameEntity::category);
     match category {
@@ -622,7 +622,6 @@ fn fps_transport_unload(
                 sim,
                 rules,
                 id,
-                overlay_registry,
                 effects,
             );
         }
@@ -637,7 +636,7 @@ fn interact_initiate(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     if sim
         .substrate
@@ -674,7 +673,7 @@ fn interact_initiate(
             FpsSovYuriOutcome::consumed("无法撤出建筑")
         };
     }
-    if sim.foot_enter_nearest_occupiable(id, rules, overlay_registry, effects) {
+    if sim.foot_enter_nearest_occupiable(id, rules, effects) {
         FpsSovYuriOutcome::consumed("正在进入可驻守建筑")
     } else {
         FpsSovYuriOutcome::silent()
@@ -689,7 +688,7 @@ fn interact_engineer(
     aim: &FpsSovYuriAim,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let target = aimed_live(sim, aim, |entity| {
         entity.category() == EntityCategory::Structure
@@ -719,9 +718,7 @@ fn interact_engineer(
     let _ = sim.assign_destination_represented(
         id,
         Some(NavTargetRef::object(target)),
-        rules,
-        overlay_registry,
-        effects,
+        rules, effects,
     );
     let now = sim.session.binary_frame();
     let _ = sim.mission_queue_exact(
@@ -755,7 +752,7 @@ fn interact_suicide(
     upper: &str,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let before = sim.substrate.entities.get(id).and_then(|entity| {
         let object = sim.object_type(entity.type_ref(), rules)?;
@@ -815,7 +812,7 @@ pub fn fps_sov_yuri_special_r(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let Some(upper) = type_name(sim, id) else {
         return FpsSovYuriOutcome::default();
@@ -870,7 +867,7 @@ fn war_miner_return_to_refinery(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let Some(dock_types) = sim
         .substrate
@@ -911,9 +908,7 @@ fn war_miner_return_to_refinery(
     let _ = sim.assign_destination_represented(
         id,
         Some(NavTargetRef::object(bay)),
-        rules,
-        overlay_registry,
-        effects,
+        rules, effects,
     );
     let now = sim.session.binary_frame();
     let _ = sim.mission_queue_exact(
@@ -964,7 +959,7 @@ pub(crate) fn fps_step_boris_airstrike_range(
     sim: &mut Simulation,
     id: u64,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     let Some(target) = sim.substrate.airstrike_target(id) else {
         return false;
@@ -991,7 +986,7 @@ pub(crate) fn fps_step_boris_airstrike_range(
 pub(crate) fn fps_step_all_boris_airstrike_ranges(
     sim: &mut Simulation,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) {
     let active_owners: Vec<u64> = sim
         .substrate
@@ -1015,7 +1010,7 @@ pub fn fps_boris_laser_airstrike(
     aim: FpsSovYuriAim,
     rules: &RuleSet,
     _overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Option<FpsSovYuriOutcome> {
     let upper = type_name(sim, id)?;
     if upper != "BORIS" {
@@ -1089,7 +1084,7 @@ pub fn fps_try_fire_spawner_missiles(
     aim: FpsSovYuriAim,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Option<FpsSovYuriOutcome> {
     let upper = type_name(sim, id)?;
     let expected_type = match upper.as_str() {
@@ -1216,7 +1211,7 @@ pub fn fps_try_fire_spawner_missiles(
         manager.set_target(Some(target));
         manager.trigger_ai_now(frame);
     }
-    crate::sim::spawn_manager::spawn_manager_ai(sim, rules, id, overlay_registry, effects);
+    crate::sim::spawn_manager::spawn_manager_ai(sim, rules, id, effects);
     let launched_first = sim
         .substrate
         .entities
@@ -1232,7 +1227,7 @@ pub fn fps_try_fire_spawner_missiles(
         {
             manager.trigger_ai_now(frame);
         }
-        crate::sim::spawn_manager::spawn_manager_ai(sim, rules, id, overlay_registry, effects);
+        crate::sim::spawn_manager::spawn_manager_ai(sim, rules, id, effects);
     }
     let after = sim
         .substrate
@@ -1363,7 +1358,7 @@ pub fn fps_step_virus_clouds(
     state: &mut FpsSovYuriModeState,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> usize {
     let clouds = std::mem::take(&mut state.virus_clouds);
     let mut remaining = Vec::with_capacity(clouds.len());
@@ -1436,7 +1431,7 @@ pub fn fps_step_mastermind_overload(
     mind_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> i32 {
     let Some((count, pip)) = sim
         .substrate
@@ -1522,7 +1517,7 @@ pub fn fps_step_floating_disc_hover(
     force_fire: bool,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> FpsSovYuriOutcome {
     let _ = (overlay_registry, effects);
     if type_name(sim, disk_id).as_deref() != Some("DISK") {
@@ -1585,7 +1580,7 @@ pub fn fps_step_floating_disc_hover(
     } else if is_defense {
         if let Some(building) = sim.substrate.entities.get_mut(building_id) {
             building
-                .rearm_timer
+                .seldom.rearm_timer
                 .start(frame as i32, DISK_DEFENSE_STUN_FRAMES);
         }
         outcome.message = Some("悬浮飞碟瘫痪了防御武器".to_owned());
@@ -1611,7 +1606,7 @@ pub fn fps_magnetron_dual_attack(
     force_fire: bool,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Option<FpsSovYuriOutcome> {
     if type_name(sim, id).as_deref() != Some("TELE") || !is_live(sim, target_id) {
         return None;
@@ -1680,7 +1675,7 @@ pub fn fps_magnetron_building_beam(
     force_fire: bool,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> Option<FpsSovYuriOutcome> {
     if type_name(sim, id).as_deref() != Some("TELE") || !is_live(sim, target_id) {
         return None;
@@ -1700,7 +1695,6 @@ pub fn fps_magnetron_building_beam(
     let error = crate::sim::combat::fire_error_world::FireSubject {
         world: &*sim,
         rules,
-        overlay_registry,
         fog: None,
         firer: sim.substrate.entities.get(id)?,
         obj: object_of(sim, id, rules)?,
@@ -1815,7 +1809,7 @@ pub fn fps_yuri_psi_shockwave(
     force_fire: bool,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> usize {
     let Some(upper) = type_name(sim, id) else {
         return 0;
@@ -1947,7 +1941,7 @@ pub fn fps_desolator_radiation_aura_step(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     if type_name(sim, id).as_deref() != Some("DESO") {
         return false;
@@ -1992,7 +1986,7 @@ pub fn fps_gattling_spin_down(
     sim: &mut Simulation,
     id: u64,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     let Some(entity) = sim.substrate.entities.get(id) else {
         return false;
@@ -2019,7 +2013,7 @@ pub fn fps_zeppelin_crash_on_lethal(
     id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     if type_name(sim, id).as_deref() != Some("ZEP") {
         return false;
@@ -2030,7 +2024,7 @@ pub fn fps_zeppelin_crash_on_lethal(
     if entity.health.current() > 0 || entity.crash.is_crashing() {
         return false;
     }
-    sim.foot_crash(id, None, rules, overlay_registry, effects)
+    sim.foot_crash(id, None, rules, effects)
 }
 
 /// `SLAV` liberation: when an `SMIN`/slave refinery master has died, free its
@@ -2040,7 +2034,7 @@ pub fn fps_slave_liberation_check(
     master_id: u64,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     let Some(nodes) = sim
         .substrate
@@ -2071,7 +2065,7 @@ pub fn fps_squid_grapple(
     squid_id: u64,
     target_id: u64,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     if type_name(sim, squid_id).as_deref() != Some("SQD") {
         return false;
@@ -2097,7 +2091,7 @@ pub fn fps_squid_grapple(
     {
         sim.techno_limbo_with_context(
             squid_id,
-            super::UninitContext::new(rules, None).with_effects(effects),
+            super::UninitContext::new(rules).with_effects(effects),
         );
     }
     sim.parasite_attach(squid_id, Some(target_id), rules, effects);
@@ -2122,7 +2116,7 @@ pub fn fps_terror_drone_eject_check(
     sim: &mut Simulation,
     host_id: u64,
     rules: &RuleSet,
-    effects: FrameEffects<'_>,
+    effects: &mut FrameEffects<'_>,
 ) -> bool {
     let Some(drone_id) = sim
         .substrate
@@ -2693,10 +2687,10 @@ Inviso=yes\n\
         let (mut sim, rules) = fixture();
         let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
         assert!(!sim.fps_boris_is_airstrike_mode(boris));
-        let result = sim.fps_handle_special_r(boris, None, &rules, None, FrameEffects::default());
+        let result = sim.fps_handle_special_r(boris, None, &rules, None, &mut FrameEffects::default());
         assert!(result.consumed);
         assert!(sim.fps_boris_is_airstrike_mode(boris));
-        let result = sim.fps_handle_special_r(boris, None, &rules, None, FrameEffects::default());
+        let result = sim.fps_handle_special_r(boris, None, &rules, None, &mut FrameEffects::default());
         assert!(result.consumed);
         assert!(!sim.fps_boris_is_airstrike_mode(boris));
     }
@@ -2714,7 +2708,7 @@ Inviso=yes\n\
             boris,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed);
         assert_eq!(
@@ -2729,7 +2723,7 @@ Inviso=yes\n\
             boomer,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed);
         assert_eq!(
@@ -2752,7 +2746,7 @@ Inviso=yes\n\
             aim_at(tank),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed, "F is owned by the Ivan interaction");
         assert_eq!(out.new_attached_id, Some(tank));
@@ -2776,7 +2770,7 @@ Inviso=yes\n\
             FpsSovYuriAim::default(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed);
         assert_eq!(out.new_attached_id, Some(coil));
@@ -2799,7 +2793,7 @@ Inviso=yes\n\
             FpsSovYuriAim::default(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed);
         assert_eq!(out.new_attached_id, Some(gi));
@@ -2827,7 +2821,7 @@ Inviso=yes\n\
             FpsSovYuriAim::default(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.consumed);
         assert!(
@@ -2860,7 +2854,7 @@ Inviso=yes\n\
                 mind,
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             );
         }
         assert!(total > 0, "a damaging overload row must fire");
@@ -2881,7 +2875,7 @@ Inviso=yes\n\
             false,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(out.message.as_deref().unwrap().contains("电力"));
         let owner = sim.interner.intern("Americans");
@@ -2913,7 +2907,7 @@ Inviso=yes\n\
         assert_eq!(state.virus_clouds.len(), 1);
         let before = sim.substrate.entities.get(walker).unwrap().health.current();
         for _ in 0..12 {
-            fps_step_virus_clouds(&mut sim, &mut state, &rules, None, FrameEffects::default());
+            fps_step_virus_clouds(&mut sim, &mut state, &rules, None, &mut FrameEffects::default());
         }
         assert!(sim.substrate.entities.get(walker).unwrap().health.current() < before);
     }
@@ -2927,7 +2921,7 @@ Inviso=yes\n\
         let ally_before = sim.substrate.entities.get(ally).unwrap().health.current();
         let foe_before = sim.substrate.entities.get(foe).unwrap().health.current();
         let struck =
-            fps_yuri_psi_shockwave(&mut sim, prime, true, &rules, None, FrameEffects::default());
+            fps_yuri_psi_shockwave(&mut sim, prime, true, &rules, None, &mut FrameEffects::default());
         assert!(struck >= 1);
         assert_eq!(
             sim.substrate.entities.get(ally).unwrap().health.current(),
@@ -2966,7 +2960,7 @@ Inviso=yes\n\
             aim_at(target),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("a Dreadnought missile volley is handled");
         assert!(out.consumed);
@@ -2991,7 +2985,7 @@ Inviso=yes\n\
                 aim_at(target),
                 &rules,
                 None,
-                FrameEffects::default()
+                &mut FrameEffects::default()
             )
             .is_none(),
             "Rifle mode falls through to the AKM bullet"
@@ -3006,7 +3000,7 @@ Inviso=yes\n\
             aim_at(target),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("LaserAirstrike mode owns the click");
         assert!(out.consumed);
@@ -3033,7 +3027,7 @@ Inviso=yes\n\
             aim_at(target),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("LaserAirstrike locks in range");
         assert!(out.consumed);
@@ -3053,7 +3047,7 @@ Inviso=yes\n\
             &mut sim,
             boris,
             &rules,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         ));
         assert_eq!(sim.substrate.airstrike_target(boris), None);
         assert_eq!(
@@ -3081,7 +3075,7 @@ Inviso=yes\n\
             aim_at(target),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("consumed silently when out of range");
         assert!(!out.consumed);
@@ -3127,7 +3121,7 @@ Inviso=yes\n\
             mine,
             &rules,
             None,
-            FrameEffects::default()
+            &mut FrameEffects::default()
         ));
     }
 
@@ -3147,7 +3141,7 @@ Inviso=yes\n\
             boris,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(r1.consumed);
         assert_eq!(
@@ -3163,7 +3157,7 @@ Inviso=yes\n\
             aim_at(tank),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(click_unit.is_some_and(|o| o.consumed));
         let click_blank = fps_boris_laser_airstrike(
@@ -3173,7 +3167,7 @@ Inviso=yes\n\
             FpsSovYuriAim::default(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(click_blank.is_some_and(|o| o.consumed));
 
@@ -3186,7 +3180,7 @@ Inviso=yes\n\
                 aim_at(b1),
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .is_some_and(|o| o.consumed)
         );
@@ -3202,7 +3196,7 @@ Inviso=yes\n\
                 aim_at(b2),
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .is_some_and(|o| o.consumed)
         );
@@ -3222,7 +3216,7 @@ Inviso=yes\n\
             boris,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(r2.consumed);
         assert_eq!(
@@ -3244,7 +3238,7 @@ Inviso=yes\n\
             &mut sim,
             v3,
             &rules,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         let docked_before = sim
             .substrate
@@ -3336,7 +3330,7 @@ Inviso=yes\n\
                 aim_at(target),
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .unwrap_or_else(|| panic!("{kind} owns a missile volley"));
             assert!(outcome.consumed, "{kind}");
@@ -3356,7 +3350,7 @@ Inviso=yes\n\
             );
 
             assert!(
-                sim.fps_spawner_abort_prelaunch(parent, &rules, FrameEffects::default()),
+                sim.fps_spawner_abort_prelaunch(parent, &rules, &mut FrameEffects::default()),
                 "{kind}: moving before liftoff cancels the volley"
             );
             assert!(
@@ -3398,7 +3392,7 @@ Inviso=yes\n\
                 aim_at(target),
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .expect("the cancelled volley fires again");
             assert!(again.consumed, "{kind}");
@@ -3431,7 +3425,7 @@ Inviso=yes\n\
             aim_at(target),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("V3 owns a missile volley");
         let (_, child) = first_launched_child(&sim, v3);
@@ -3445,7 +3439,7 @@ Inviso=yes\n\
             .set_mission_state_for_test(3);
 
         assert!(
-            !sim.fps_spawner_abort_prelaunch(v3, &rules, FrameEffects::default()),
+            !sim.fps_spawner_abort_prelaunch(v3, &rules, &mut FrameEffects::default()),
             "a lifted-off missile is never recalled"
         );
         let entity = sim.substrate.entities.get(child).unwrap();
@@ -3480,7 +3474,7 @@ Inviso=yes\n\
             aim_at(building),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("Laser mode claims the click");
         assert!(out.consumed);
@@ -3502,7 +3496,7 @@ Inviso=yes\n\
             aim_at(building),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("re-click is consumed");
         let still_live = sim.airstrike_aircraft(boris);
@@ -3522,7 +3516,7 @@ Inviso=yes\n\
                 aim,
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .expect("Laser mode owns every click");
             assert!(out.consumed);
@@ -3541,7 +3535,7 @@ Inviso=yes\n\
             boris,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert!(cancel.consumed);
         assert!(
@@ -3589,7 +3583,7 @@ Inviso=yes\n\
             aim_at(far_bldg),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .expect("Laser mode consumes click");
         assert!(out.consumed);
@@ -3637,7 +3631,7 @@ Inviso=yes\n\
             bfrt,
             crate::sim::passenger::BoardingArm::InfantryTransport,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         ));
         assert!(crate::sim::passenger::board_passenger(
             &mut sim,
@@ -3646,7 +3640,7 @@ Inviso=yes\n\
             bfrt,
             crate::sim::passenger::BoardingArm::InfantryTransport,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         ));
         let shots = crate::sim::world::fps_specials_b::fps_open_topped_passenger_shots(
             &sim, bfrt, false, &rules,
