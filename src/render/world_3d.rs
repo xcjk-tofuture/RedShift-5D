@@ -2296,50 +2296,115 @@ fn cell_corners_world_y(cell_level: f32, slope_type: u8) -> [f32; 4] {
     RAMP_LEVEL_OFFSETS[idx].map(|d| (cell_level + d) * ELEVATION_TO_WORLD)
 }
 
-fn terrain_value_noise(x: f32, z: f32) -> f32 {
-    fn lattice(x: i32, z: i32) -> f32 {
-        let mut hash = (x as u32).wrapping_mul(73_856_093) ^ (z as u32).wrapping_mul(19_349_663);
-        hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
-        ((hash ^ (hash >> 16)) & 0xffff) as f32 / 65_535.0
+// Each half of a TMP diamond is 30 pixels across. Its upper-left edge
+// runs SW -> NW, upper-right NW -> NE. The wall is painted on the LOW
+// cell above that edge, not in the middle of the plateau texture.
+#[derive(Clone, Copy)]
+struct RockFace {
+    uv: crate::render::tile_atlas::TileUV,
+    start: usize,
+    height: f32,
+}
+
+fn tile_pixel(uv: &crate::render::tile_atlas::TileUV, x: f32, y: f32) -> [f32; 2] {
+    let pixel = [x, y];
+    std::array::from_fn(|i| {
+        let size = uv.pixel_size[i].max(1.0);
+        let local = (pixel[i] - uv.draw_offset[i]).clamp(0.5, size - 0.5);
+        uv.uv_origin[i] + uv.uv_size[i] * local / size
+    })
+}
+
+impl RockFace {
+    fn sample(self, t: f32, rise: f32) -> [f32; 2] {
+        let x = self.start as f32 + (30.0 * t).clamp(0.5, 29.5);
+        let edge = ((x - 30.0).abs() * 0.5).floor();
+        let h = self.height.max(1.0);
+        tile_pixel(&self.uv, x, edge - 0.5 - rise * (h - 1.0))
     }
-
-    let (ix, iz) = (x.floor() as i32, z.floor() as i32);
-    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
-    let tx = smooth(x - ix as f32);
-    let tz = smooth(z - iz as f32);
-    let lerp = |a, b, t| a + (b - a) * t;
-    lerp(
-        lerp(lattice(ix, iz), lattice(ix + 1, iz), tx),
-        lerp(lattice(ix, iz + 1), lattice(ix + 1, iz + 1), tx),
-        tz,
-    )
 }
 
-struct CliffProfile {
-    rim: Vec3,
-    ledge: Vec3,
-    foot: Vec3,
-    shade: f32,
+// For a reverse view, where the isometric art has no painted rear wall,
+// reuse a complete face from a rock tile in the current theater.
+fn map_rock_face(
+    grid: &TerrainGrid, live: Option<&ResolvedTerrainGrid>, atlas: &TileAtlas,
+) -> Option<RockFace> {
+    let rt = live?;
+    for cell in &grid.cells {
+        let Some(c) = rt.cell(cell.rx, cell.ry) else { continue };
+        if c.slope_type != 0 || c.land_type != crate::rules::terrain_rules::LandType::Rock as u8 {
+            continue;
+        }
+        let (tile_id, sub_tile) = rt.presentation_tile(c);
+        let key = TileKey { tile_id, sub_tile, variant: rt.tactical_draw_variant(cell.rx, cell.ry).unwrap_or(c.variant) };
+        let Some(profile) = atlas.relief(key) else { continue };
+        for start in [0, 30] {
+            let height = *profile[start..start+30].iter().min()?;
+            if height >= 45 {
+                return Some(RockFace { uv: atlas.get_uv(key)?, start, height: f32::from(height) });
+            }
+        }
+    }
+    None
 }
 
-const CLIFF_LEDGE_FRACTION: f32 = 0.34;
-
-/// Sample the same relief field along contiguous cliff edges. Limit the
-/// displacement by the local drop so a ramp tip cannot grow a rock above it.
-fn cliff_profile(top: Vec3, lower_y: f32, outward: Vec3) -> CliffProfile {
-    let broad = terrain_value_noise(top.x * 0.24, top.z * 0.24);
-    let detail = terrain_value_noise(top.x * 1.15 + 19.0, top.z * 1.15 - 7.0);
-    let relief = broad * 0.74 + detail * 0.26;
-    let drop = (top.y - lower_y).max(0.0);
-    let strength = drop.min(1.0);
-    let jut = (0.08 + relief * 0.18) * strength;
-    let lift = (0.03 + detail * 0.10) * strength;
-    let rim = top + outward * jut + Vec3::Y * lift;
-    CliffProfile {
-        rim,
-        ledge: top + outward * (jut * 1.18) - Vec3::Y * (drop * CLIFF_LEDGE_FRACTION),
-        foot: Vec3::new(top.x, lower_y, top.z),
-        shade: 0.92 + 0.14 * relief,
+#[allow(clippy::too_many_arguments)]
+fn append_tmp_edge(
+    vertices: &mut Vec<TerrainVertex>, indices: &mut Vec<u32>,
+    a: Vec3, b: Vec3, high: [f32; 2], inward: Vec3,
+    uv: crate::render::tile_atlas::TileUV, start: usize, strip: Option<&[u8]>,
+    reverse: Option<RockFace>, tint: [f32; 3], fallback: [f32; 2],
+) {
+    // A TMP silhouette includes pixels that overlap neighboring diamonds.
+    // Only the map can create a height discontinuity. For crossing ramps,
+    // each cell owns exactly the part of the edge for which it is lower.
+    let da = high[0] - a.y;
+    let db = high[1] - b.y;
+    if da.max(db) <= 0.0001 {
+        return;
+    }
+    let start_t = if da < 0.0 { da / (da - db) } else { 0.0 };
+    let end_t = if db < 0.0 { da / (da - db) } else { 1.0 };
+    let required = da.max(db) * HEIGHT_STEP / ELEVATION_TO_WORLD;
+    // Never stretch a thin snow cap or a few isolated columns over a cliff.
+    // Choose a single continuous atlas region for both triangles.
+    let own = strip.and_then(|line| {
+        let height = f32::from(*line.iter().min()?);
+        (height >= 6.0 && height >= required * 0.72).then_some(RockFace {
+            uv, start, height: height.min(required.max(6.0)),
+        })
+    });
+    let face = own.or(reverse);
+    let normal = (inward + Vec3::Y * 0.42).normalize().to_array();
+    let mut edge = |t: f32| {
+        let foot = a.lerp(b, t);
+        let height = (da + (db - da) * t).max(0.0);
+        let mut top = foot;
+        top.y = high[0] + (high[1] - high[0]) * t;
+        let lower = vertices.len() as u32;
+        for (pos, amount) in [(foot, 0.0), (top, 1.0)] {
+            if amount > 0.0 && height <= 0.0001 {
+                return (lower, lower);
+            }
+            let tex = if let Some(face) = face {
+                // Anchor to the foot even where a ramp tapers to zero.
+                face.sample(t, amount * height / da.max(db))
+            } else {
+                tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * amount)
+            };
+            vertices.push(TerrainVertex {
+                pos: pos.into(), normal, uv: tex, tint, fallback_uv: fallback,
+            });
+        }
+        (lower, lower + 1)
+    };
+    let (l, lt) = edge(start_t);
+    let (r, rt) = edge(end_t);
+    if r != rt {
+        indices.extend_from_slice(&[l, r, rt]);
+    }
+    if l != lt {
+        indices.extend_from_slice(&[l, rt, lt]);
     }
 }
 
@@ -2419,9 +2484,9 @@ fn terrain_cell_uv_coords(
     let keep = if has_ramp {
         if span_y <= 16.0 { 0.90 } else { 0.97 }
     } else if is_extra_tile {
-        0.72
+        0.96
     } else {
-        0.84
+        0.94
     };
     let corner_uvs = raw_corners.map(|[dx, dy]| {
         let sx = cx + (dx - cx) * keep;
@@ -2458,6 +2523,7 @@ fn build_terrain_mesh_buffers(
         })
         .map_or(([[0.0, 0.0]; 4], [0.0, 0.0]), |u| clear_tile_diamond_uvs(&u));
 
+    let reverse = map_rock_face(grid, live_terrain, tile_atlas);
     for cell in &grid.cells {
         let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
         let (tile_id, sub_tile, variant, level, slope_type) = match (live_terrain, live) {
@@ -2475,58 +2541,14 @@ fn build_terrain_mesh_buffers(
             ),
         };
 
-        let uv = tile_atlas
-            .get_uv(TileKey {
-                tile_id,
-                sub_tile,
-                variant,
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id: cell.tile_id,
-                    sub_tile: cell.sub_tile,
-                    variant: cell.variant,
-                })
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id,
-                    sub_tile,
-                    variant: 0,
-                })
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id: cell.tile_id,
-                    sub_tile: cell.sub_tile,
-                    variant: 0,
-                })
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id: 0,
-                    sub_tile: 0,
-                    variant: 0,
-                })
-            });
-        let Some(uv) = uv else {
+        let Some((key, uv)) = [
+            TileKey { tile_id, sub_tile, variant },
+            TileKey { tile_id: cell.tile_id, sub_tile: cell.sub_tile, variant: cell.variant },
+            TileKey { tile_id, sub_tile, variant: 0 },
+            TileKey { tile_id: cell.tile_id, sub_tile: cell.sub_tile, variant: 0 },
+            TileKey { tile_id: 0, sub_tile: 0, variant: 0 },
+        ].into_iter().find_map(|key| tile_atlas.get_uv(key).map(|uv| (key, uv))) else {
             continue;
-        };
-
-        let pw = uv.pixel_size[0].max(TILE_WIDTH);
-        let ph = uv.pixel_size[1].max(TILE_HEIGHT);
-        let u0 = ((-uv.draw_offset[0]).max(0.0) / pw).clamp(0.0, 1.0);
-        let u1 = (((-uv.draw_offset[0]) + TILE_WIDTH) / pw).clamp(0.0, 1.0);
-        let v0 = ((-uv.draw_offset[1]).max(0.0) / ph).clamp(0.0, 1.0);
-        let v1 = (((-uv.draw_offset[1]) + TILE_HEIGHT) / ph).clamp(0.0, 1.0);
-
-        let uv_map = |nu: f32, nv: f32| -> [f32; 2] {
-            let u = u0 + (u1 - u0) * nu;
-            let v = v0 + (v1 - v0) * nv;
-            [
-                uv.uv_origin[0] + u * uv.uv_size[0],
-                uv.uv_origin[1] + v * uv.uv_size[1],
-            ]
         };
 
         let tint = lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at((cell.rx, cell.ry)));
@@ -2547,7 +2569,6 @@ fn build_terrain_mesh_buffers(
         }
         let n_arr = [n.x, n.y, n.z];
 
-        let is_sloped_or_extra = slope_type != 0 || uv.draw_offset[1] != 0.0 || ph > 32.0;
         let (mut cell_clear_uvs, mut cell_clear_mid) = tile_atlas
             .get_uv(TileKey {
                 tile_id: 0,
@@ -2610,7 +2631,7 @@ fn build_terrain_mesh_buffers(
                 }
             }
         }
-        let ([uv_nw, uv_ne, uv_se, uv_sw], cell_mid_uv, [fb_nw, fb_ne, fb_se, fb_sw]) =
+        let ([uv_nw, uv_ne, uv_se, uv_sw], _cell_mid_uv, [fb_nw, fb_ne, fb_se, fb_sw]) =
             terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
         let base_idx = vertices.len() as u32;
@@ -2646,32 +2667,12 @@ fn build_terrain_mesh_buffers(
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
         let cell_is_water = live.is_some_and(|cell| is_water_land(cell.land_type));
-        let cliff_tex_top = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
-            [
-                uv.uv_origin[0] + (u0 + (u1 - u0) * 0.35) * uv.uv_size[0],
-                uv.uv_origin[1] + (v0 * 0.45).max(0.08) * uv.uv_size[1],
-            ]
+        // Ramps already project their extra pixels onto the sloping surface.
+        let profile = if slope_type == 0 && !cell_is_bridge {
+            tile_atlas.relief(key)
         } else {
-            uv_map(0.36, 0.36)
+            None
         };
-        let cliff_tex_bot = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
-            [
-                uv.uv_origin[0] + (u0 + (u1 - u0) * 0.65) * uv.uv_size[0],
-                uv.uv_origin[1] + (v0 + (v1 - v0) * 0.35).min(0.88) * uv.uv_size[1],
-            ]
-        } else {
-            uv_map(0.64, 0.64)
-        };
-        let cliff_fb = if is_sloped_or_extra {
-            cell_mid_uv
-        } else {
-            cell_clear_mid
-        };
-        let ledge_uv = |top: [f32; 2], bottom: [f32; 2]| {
-            [top[0], top[1] + (bottom[1] - top[1]) * CLIFF_LEDGE_FRACTION]
-        };
-
-        // Beveled, multi-tier rocky cliff & shoreline skirts when adjacent cells drop below this edge
         let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), (usize, usize), Vec3); 4] = [
             // North edge (NW -> NE) meets (rx, ry - 1) SE/SW
             (
@@ -2705,160 +2706,25 @@ fn build_terrain_mesh_buffers(
             ),
         ];
 
-        for (adj, (a, b), (la, lb), wall_n) in edges {
-            let (low_a, low_b, adj_water, adj_bridge) = match adj {
-                Some((nc, lt, is_br)) => (nc[la].min(a.y), nc[lb].min(b.y), is_water_land(lt), is_br),
-                None => (
-                    (level * ELEVATION_TO_WORLD - 2.0).min(a.y),
-                    (level * ELEVATION_TO_WORLD - 2.0).min(b.y),
-                    false,
-                    false,
-                ),
+        for (side, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
+            let (a, b, high, can_use_rock) = if let Some((nc, land, bridge)) = adj {
+                (a, b, [nc[la], nc[lb]], !bridge && !cell_is_bridge
+                    && !cell_is_water && !is_water_land(land))
+            } else {
+                // Close the exterior below the map, including the ends of ramp edges.
+                let y = level * ELEVATION_TO_WORLD - 2.0;
+                (Vec3::new(a.x,y,a.z), Vec3::new(b.x,y,b.z), [a.y,b.y], false)
             };
-            let drop_a = a.y - low_a;
-            let drop_b = b.y - low_b;
-            let max_drop = drop_a.max(drop_b);
-            let skip_crags =
-                adj.is_none() || cell_is_bridge || adj_bridge || cell_is_water || adj_water;
-            if max_drop > 0.02 {
-                if max_drop >= 0.35 && !skip_crags {
-                    let t1 = 1.0 / 3.0;
-                    let t2 = 2.0 / 3.0;
-                    let low1 = low_a + (low_b - low_a) * t1;
-                    let low2 = low_a + (low_b - low_a) * t2;
-                    let p1_base = a.lerp(b, t1);
-                    let p2_base = a.lerp(b, t2);
-                    let profile1 = cliff_profile(p1_base, low1, wall_n);
-                    let profile2 = cliff_profile(p2_base, low2, wall_n);
-                    let (p1, p2) = (profile1.rim, profile2.rim);
-                    let (p1_ledge, p2_ledge) = (profile1.ledge, profile2.ledge);
-                    let (p1_bot, p2_bot) = (profile1.foot, profile2.foot);
-                    // The skirt meets the walkable mesh at the original rim
-                    // and the lower terrain at its original ground height.
-                    let a_ledge = Vec3::new(a.x, a.y - drop_a * CLIFF_LEDGE_FRACTION, a.z);
-                    let b_ledge = Vec3::new(b.x, b.y - drop_b * CLIFF_LEDGE_FRACTION, b.z);
-                    let a_bot = Vec3::new(a.x, low_a, a.z);
-                    let b_bot = Vec3::new(b.x, low_b, b.z);
-                    let shade = (profile1.shade + profile2.shade) * 0.5;
-                    let rim_tint = tint.map(|channel| channel * 0.92 * shade);
-                    let mid_tint = tint.map(|channel| channel * 0.76 * shade);
-                    let bot_tint = tint.map(|channel| channel * 0.59 * shade);
-                    let uv_top_l = cliff_tex_top;
-                    let uv_top_1 = [
-                        cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t1,
-                        cliff_tex_top[1],
-                    ];
-                    let uv_top_2 = [
-                        cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t2,
-                        cliff_tex_top[1],
-                    ];
-                    let uv_top_r = [cliff_tex_bot[0], cliff_tex_top[1]];
-                    let uv_bot_l = [cliff_tex_top[0], cliff_tex_bot[1]];
-                    let uv_bot_1 = [uv_top_1[0], cliff_tex_bot[1]];
-                    let uv_bot_2 = [uv_top_2[0], cliff_tex_bot[1]];
-                    let uv_bot_r = cliff_tex_bot;
-
-                    // Join the exposed rim to the original upper tile edge.
-                    let back_n = (Vec3::Y * 0.90 - wall_n * 0.44).normalize();
-                    let s_back = vertices.len() as u32;
-                    vertices.extend_from_slice(&[
-                        TerrainVertex { pos: a.into(), normal: back_n.into(), uv: uv_top_l, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: p1_base.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: p2_base.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b.into(), normal: back_n.into(), uv: uv_top_r, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: p1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: p2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
-                    ]);
-                    indices.extend_from_slice(&[
-                        s_back, s_back + 4, s_back + 1,
-                        s_back + 1, s_back + 4, s_back + 5,
-                        s_back + 1, s_back + 5, s_back + 2,
-                        s_back + 2, s_back + 5, s_back + 3,
-                    ]);
-
-                    // Three connected spans run from the rim to the foot.
-                    let spans = [
-                        (a, p1, a_ledge, p1_ledge, a_bot, p1_bot, uv_top_l, uv_top_1, uv_bot_l, uv_bot_1),
-                        (p1, p2, p1_ledge, p2_ledge, p1_bot, p2_bot, uv_top_1, uv_top_2, uv_bot_1, uv_bot_2),
-                        (p2, b, p2_ledge, b_ledge, p2_bot, b_bot, uv_top_2, uv_top_r, uv_bot_2, uv_bot_r),
-                    ];
-                    for (t0, t1v, l0, l1, b0, b1, uvt0, uvt1, uvb0, uvb1) in spans {
-                        let tangent = (t1v - t0).normalize_or(Vec3::X);
-                        let face_upper_n = (t1v - t0).cross(l0 - t0).normalize_or(wall_n);
-                        let upper_n = if face_upper_n.dot(wall_n) < 0.0 {
-                            -face_upper_n
-                        } else {
-                            face_upper_n
-                        };
-                        let upper_n = (upper_n * 0.82 + Vec3::Y * 0.35 + tangent * 0.05).normalize();
-                        let lower_n = (wall_n * 0.90 - Vec3::Y * 0.18 + (b1 - b0).normalize_or(tangent) * 0.12).normalize();
-                        let s = vertices.len() as u32;
-                        vertices.extend_from_slice(&[
-                            TerrainVertex { pos: t0.into(), normal: upper_n.into(), uv: uvt0, tint: rim_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: t1v.into(), normal: upper_n.into(), uv: uvt1, tint: rim_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: l1.into(), normal: upper_n.into(), uv: ledge_uv(uvt1, uvb1), tint: mid_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: l0.into(), normal: upper_n.into(), uv: ledge_uv(uvt0, uvb0), tint: mid_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: b1.into(), normal: lower_n.into(), uv: uvb1, tint: bot_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: b0.into(), normal: lower_n.into(), uv: uvb0, tint: bot_tint, fallback_uv: cliff_fb },
-                        ]);
-                        indices.extend_from_slice(&[
-                            s, s + 1, s + 2, s, s + 2, s + 3,
-                            s + 3, s + 2, s + 4, s + 3, s + 4, s + 5,
-                        ]);
-                    }
-                } else if max_drop >= 0.22 {
-                    // Beveled rocky cliff edge + mid strata ledge + dark base contact (corner-welded XZ)
-                    let top_lip_n = (wall_n * 0.72 + Vec3::Y * 0.69).normalize();
-                    let mid_face_n = (wall_n * 0.96 + Vec3::Y * 0.28).normalize();
-                    let lower_face_n = (wall_n * 0.94 - Vec3::Y * 0.16).normalize();
-                    let a_ledge = Vec3::new(a.x, a.y - drop_a * CLIFF_LEDGE_FRACTION, a.z);
-                    let b_ledge = Vec3::new(b.x, b.y - drop_b * CLIFF_LEDGE_FRACTION, b.z);
-                    let a_bot = Vec3::new(a.x, low_a, a.z);
-                    let b_bot = Vec3::new(b.x, low_b, b.z);
-
-                    let (rim_tint, mid_tint, bot_tint) = (
-                        [tint[0] * 0.90, tint[1] * 0.89, tint[2] * 0.88],
-                        [tint[0] * 0.72, tint[1] * 0.71, tint[2] * 0.70],
-                        if adj_water {
-                            [tint[0] * 0.64 + 0.08, tint[1] * 0.70 + 0.10, tint[2] * 0.78 + 0.14]
-                        } else {
-                            [tint[0] * 0.52, tint[1] * 0.51, tint[2] * 0.50]
-                        },
-                    );
-                    let uv_l0 = cliff_tex_top;
-                    let uv_r0 = [cliff_tex_bot[0], cliff_tex_top[1]];
-                    let uv_r1 = cliff_tex_bot;
-                    let uv_l1 = [cliff_tex_top[0], cliff_tex_bot[1]];
-                    let s = vertices.len() as u32;
-                    vertices.extend_from_slice(&[
-                        TerrainVertex { pos: a.into(), normal: top_lip_n.into(), uv: uv_l0, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b.into(), normal: top_lip_n.into(), uv: uv_r0, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b_ledge.into(), normal: mid_face_n.into(), uv: ledge_uv(uv_r0, uv_r1), tint: mid_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: a_ledge.into(), normal: mid_face_n.into(), uv: ledge_uv(uv_l0, uv_l1), tint: mid_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b_bot.into(), normal: lower_face_n.into(), uv: uv_r1, tint: bot_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: a_bot.into(), normal: lower_face_n.into(), uv: uv_l1, tint: bot_tint, fallback_uv: cliff_fb },
-                    ]);
-                    indices.extend_from_slice(&[
-                        s, s + 1, s + 2, s, s + 2, s + 3,
-                        s + 3, s + 2, s + 4, s + 3, s + 4, s + 5,
-                    ]);
-                } else {
-                    let cliff_tint = if adj_water {
-                        [tint[0] * 0.76 + 0.06, tint[1] * 0.82 + 0.08, tint[2] * 0.88 + 0.12]
-                    } else {
-                        [tint[0] * 0.70, tint[1] * 0.69, tint[2] * 0.68]
-                    };
-                    let wn = [wall_n.x, wall_n.y, wall_n.z];
-                    let s = vertices.len() as u32;
-                    vertices.extend_from_slice(&[
-                        TerrainVertex { pos: [a.x, a.y, a.z], normal: wn, uv: cliff_tex_top, tint: cliff_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: [b.x, b.y, b.z], normal: wn, uv: cliff_tex_top, tint: cliff_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: [b.x, low_b, b.z], normal: wn, uv: cliff_tex_bot, tint: cliff_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: [a.x, low_a, a.z], normal: wn, uv: cliff_tex_bot, tint: cliff_tint, fallback_uv: cliff_fb },
-                    ]);
-                    indices.extend_from_slice(&[s, s + 1, s + 2, s, s + 2, s + 3]);
-                }
-            }
+            let start = if side == 0 { 30 } else { 0 };
+            let strip = match side {
+                0 | 3 if adj.is_some() => profile.map(|line| &line[start..start+30]),
+                _ => None,
+            };
+            let inward = if adj.is_some() { -wall_n } else { wall_n };
+            append_tmp_edge(
+                &mut vertices, &mut indices, a, b, high, inward, uv, start, strip,
+                if can_use_rock { reverse } else { None }, tint, cell_clear_mid,
+            );
         }
     }
 
@@ -4774,20 +4640,53 @@ mod tests {
     use crate::assets::vxl_file::VxlLimb;
 
     #[test]
-    fn cliff_relief_stays_continuous_and_tapers_at_a_ramp() {
-        let seam = 1.0 / 0.24;
-        let left = cliff_profile(Vec3::new(seam - 0.001, 2.0, 7.0), 0.0, Vec3::Z);
-        let right = cliff_profile(Vec3::new(seam + 0.001, 2.0, 7.0), 0.0, Vec3::Z);
-        assert!((left.rim.z - right.rim.z).abs() < 0.001);
-        assert!((left.shade - right.shade).abs() < 0.001);
-        assert!(left.rim.y > left.ledge.y && left.ledge.y > left.foot.y);
-        assert_eq!(left.foot, Vec3::new(seam - 0.001, 0.0, 7.0));
+    fn cliff_mesh_projects_the_low_tiles_right_half_and_preserves_its_rim() {
+        let uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0;2], uv_size: [1.0;2],
+            pixel_size: [60.0,90.0], draw_offset: [0.0,-60.0],
+        };
+        let mut vertices = vec![];
+        let mut indices = vec![];
+        let top = 4.0 * ELEVATION_TO_WORLD;
+        append_tmp_edge(&mut vertices,&mut indices,Vec3::ZERO,Vec3::X,
+            [top,top],Vec3::Z,uv,30,Some(&[60;30]),None,[1.0;3],[0.5;2]);
+        assert_eq!(indices.len(),6);
+        assert_eq!(vertices[0].pos,[0.0;3]);
+        assert_eq!(vertices[1].pos,[0.0,top,0.0]);
+        assert!(vertices[1].uv[0]>0.5 && vertices[1].uv[1]<0.01);
+        assert!(vertices[3].uv[0]>0.98 && vertices[3].uv[1]<0.17);
+    }
 
-        let top = Vec3::new(seam, 2.0, 7.0);
-        let level = cliff_profile(top, top.y, Vec3::Z);
-        assert_eq!(level.rim, top);
-        assert_eq!(level.ledge, top);
-        assert_eq!(level.foot, top);
+    #[test]
+    fn painted_caps_do_not_extrude_on_level_or_higher_ground() {
+        let uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2],
+            pixel_size: [60.0, 90.0], draw_offset: [0.0, -60.0],
+        };
+        let mut vertices = vec![];
+        let mut indices = vec![];
+        for high in [[0.0, 0.0], [-1.0, -1.0], [0.0, -1.0]] {
+            append_tmp_edge(&mut vertices, &mut indices, Vec3::Z, Vec3::ZERO,
+                high, Vec3::X, uv, 0, Some(&[60; 30]), None, [1.0; 3], [0.5; 2]);
+        }
+        assert!(vertices.is_empty() && indices.is_empty());
+    }
+
+    #[test]
+    fn crossing_ramp_ends_at_shared_height_and_rejects_thin_art() {
+        let uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2],
+            pixel_size: [60.0, 90.0], draw_offset: [0.0, -60.0],
+        };
+        let mut vertices = vec![];
+        let mut indices = vec![];
+        let face = RockFace { uv, start: 30, height: 60.0 };
+        append_tmp_edge(&mut vertices, &mut indices, Vec3::ZERO, Vec3::X,
+            [-1.0, 1.0], Vec3::Z, uv, 0, Some(&[3; 30]), Some(face), [1.0; 3], [0.5; 2]);
+        assert_eq!(indices, [0, 1, 2]);
+        assert_eq!(vertices[0].pos, [0.5, 0.0, 0.0]);
+        assert_eq!(vertices[2].pos, [1.0, 1.0, 0.0]);
+        assert!(vertices.iter().all(|v| v.uv[0] > 0.5));
     }
 
     #[test]

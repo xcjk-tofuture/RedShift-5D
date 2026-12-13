@@ -6116,7 +6116,42 @@ pub(super) fn render_3d_tactical_pass(
                         let prefix = if is_gem { "GEM" } else { "ORE" };
                         let variant = ((rx as usize).wrapping_mul(31) + (ry as usize).wrapping_mul(17)) % 3;
                         let key = format!("{prefix}_{variant}");
-                        if world_3d
+                        // Collection minerals use the overlay art index and twelve growth levels.
+                        // TIB2_01 and related aliases use the same image as TIB01.
+                        let model_key = overlay_name.and_then(|name| {
+                            let upper = name.to_ascii_uppercase();
+                            let family = if is_gem { "GEM" } else { "TIB" };
+                            let suffix = upper.strip_prefix(family)?;
+                            let id = suffix.rsplit('_').next()?.parse::<u8>().ok()?;
+                            if !(1..=if is_gem { 12 } else { 20 }).contains(&id) {
+                                return None;
+                            }
+                            let amount = live_overlay_grid
+                                .map_or(4, |g| g.cell(rx, ry).overlay_data)
+                                .min(11) + 1;
+                            let snow = if is_snow_theater { "_SNO" } else { "" };
+                            Some(format!("{family}{id:02}_{amount:02}{snow}"))
+                        });
+                        if let Some(vxl_id) = model_key
+                            && let Some((limbs, _, _)) =
+                                world_3d.custom_vxl_limbs_at_frame(device, &vxl_id, 0)
+                        {
+                            let anchor = Mat4::from_translation(Vec3::new(
+                                rx as f32 + 0.5, ground_y + 0.012, ry as f32 + 0.5,
+                            )) * basis * Mat4::from_scale(Vec3::splat(42.4264 / 68.0));
+                            for (limb_idx, local) in limbs.into_iter().enumerate() {
+                                voxel_draws.push((
+                                    VoxelMeshKey::new(&vxl_id, 0, 0, limb_idx),
+                                    VoxelInstanceGpu {
+                                        model: (anchor * local).to_cols_array_2d(),
+                                        tint_alpha,
+                                        remap_and_pal: [0, 0],
+                                        slice_params: [1.0, 0.0, 1.0, 0.0],
+                                    },
+                                ));
+                            }
+                            rendered_3d_resource = true;
+                        } else if world_3d
                             .custom_glb_max_y(device, queue, batch_renderer, &key)
                             .is_some()
                         {
