@@ -232,6 +232,23 @@ impl Simulation {
         .ok()
     }
 
+    /// Encode a synchronized FPS possession notification for LAN/WOL lockstep peers.
+    pub fn encode_fps_possess_record(
+        &self,
+        owner: InternedId,
+        entity_id: Option<u64>,
+    ) -> Option<CommandRecord> {
+        let header =
+            self.encode_header_event(owner, crate::sim::command::VERA_FPS_POSSESS_OPCODE)?;
+        crate::sim::command::FpsPossessRecord {
+            house_id: header.house_id(),
+            frame: header.frame_stamp(),
+            entity_id: entity_id.unwrap_or(0),
+        }
+        .encode()
+        .ok()
+    }
+
     /// SPECIAL_PLACE4C6B60 carries the rules-owned registry index, not an
     /// InternedId. Paid selections use one VERA record so their existing
     /// saved sequence guard and cancellation execute identically on all peers.
@@ -1017,6 +1034,10 @@ impl Simulation {
             return envelope(Command::CycleProducerFocus {
                 category: event.category,
             });
+        }
+        // VERA FPS possession stays raw until its handler so `Command` preserves v0.4.0 snapshot layout.
+        if crate::sim::command::FpsPossessRecord::decode(record).is_some() {
+            return raw();
         }
         // Ares 3.0 TrenchRedirectClick (0x60) stays raw until its handler,
         // which answers on the switch; no stock opcode decodes as 0x60, and

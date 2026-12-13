@@ -481,6 +481,34 @@ impl Simulation {
                         frame_effects,
                     );
                 }
+                if let Some(event) = crate::sim::command::FpsPossessRecord::decode(record) {
+                    let Some(owner) = self.interner.get(command_owner) else {
+                        return false;
+                    };
+                    if !self.houses.contains_key(&owner) {
+                        return false;
+                    }
+                    let Some(source) = self
+                        .executing_sender(sender, owner)
+                        .or_else(|| self.houses.index_of(owner).and_then(|i| i8::try_from(i).ok()))
+                    else {
+                        return false;
+                    };
+                    let entity_id = (event.entity_id != 0).then_some(event.entity_id);
+                    if let Some(id) = entity_id {
+                        let Some(ent) = self.substrate.entities.get(id) else {
+                            return false;
+                        };
+                        if !ent.lifecycle.object_alive()
+                            || ent.lifecycle.in_limbo()
+                            || !self.house_is_friendly_possessable(Some(owner), ent.owner())
+                        {
+                            return false;
+                        }
+                    }
+                    self.record_fps_possess(source, entity_id);
+                    return true;
+                }
                 self.apply_production_record(record, rules, overlay_registry, frame_effects)
             }
             Command::AssignControlGroup { group, entity_ids } => {

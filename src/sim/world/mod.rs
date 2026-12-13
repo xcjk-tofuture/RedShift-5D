@@ -821,6 +821,12 @@ pub struct Simulation {
     /// Local viewer house receiving automatic shroud/fog reveal around the FPS unit (unhashed).
     #[serde(skip)]
     pub(crate) fps_viewer_house: Option<InternedId>,
+    /// Synchronized FPS unit possessions keyed by network sender/house index (unhashed).
+    #[serde(skip)]
+    pub(crate) fps_possessed_peers: std::collections::BTreeMap<i8, u64>,
+    /// Pending network possession notifications `(sender_index, entity_id)` for HUD toasts.
+    #[serde(skip)]
+    pub(crate) pending_fps_possess_notices: Vec<(i8, Option<u64>)>,
     /// Direct FPS velocity & aim heading `(vx_cells_per_tick, vz_cells_per_tick, aim_facing_u16)`
     /// driven straight by WASD + mouselook without A* pathfinding (unhashed, non-serialized).
     #[serde(skip)]
@@ -1880,6 +1886,85 @@ impl Simulation {
         if self.fps_controlled_entity.is_some() {
             self.reveal_fps_surroundings();
         }
+    }
+
+    pub fn fps_controlled_entity(&self) -> Option<u64> {
+        self.fps_controlled_entity
+    }
+
+    pub fn fps_viewer_house_id(&self) -> Option<InternedId> {
+        self.fps_viewer_house.or_else(|| self.session.current_house())
+    }
+
+    /// Only units belonging to the viewer's own house or an active allied (non-neutral/passive)
+    /// house may be possessed or respawned into by FPS mode.
+    pub fn house_is_friendly_possessable(
+        &self,
+        viewer: Option<InternedId>,
+        owner: InternedId,
+    ) -> bool {
+        let Some(viewer_house) = viewer.or_else(|| self.fps_viewer_house_id()) else {
+            return false;
+        };
+        if viewer_house == owner {
+            return true;
+        }
+        let Some(owner_house) = self.houses.get(&owner) else {
+            return false;
+        };
+        if owner_house.multiplay_passive() {
+            return false;
+        }
+        let owner_name = self.interner.resolve(owner);
+        if owner_name.eq_ignore_ascii_case("Neutral")
+            || owner_name.eq_ignore_ascii_case("Special")
+            || owner_name.eq_ignore_ascii_case("Civilian")
+        {
+            return false;
+        }
+        self.house_alliances
+            .is_allied(&self.interner, viewer_house, owner)
+    }
+
+    pub(crate) fn record_fps_possess(&mut self, source: i8, entity_id: Option<u64>) {
+        let changed = match entity_id {
+            Some(id) => self.fps_possessed_peers.insert(source, id) != Some(id),
+            None => self.fps_possessed_peers.remove(&source).is_some(),
+        };
+        if changed {
+            self.pending_fps_possess_notices.push((source, entity_id));
+        }
+    }
+
+    /// Drain synchronized FPS possession notices `(sender_index, entity_id)` for HUD chat/banner output.
+    pub fn take_fps_possess_notices(&mut self) -> Vec<(i8, Option<u64>)> {
+        std::mem::take(&mut self.pending_fps_possess_notices)
+    }
+
+    /// Active FPS possessions `(optional sender index, entity_id)` for overhead markers/names.
+    pub fn fps_possessed_actors(&self) -> Vec<(Option<i8>, u64)> {
+        let mut out = Vec::with_capacity(self.fps_possessed_peers.len() + 1);
+        for (&source, &id) in &self.fps_possessed_peers {
+            if self
+                .substrate
+                .entities
+                .get(id)
+                .is_some_and(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo())
+            {
+                out.push((Some(source), id));
+            }
+        }
+        if let Some(local_id) = self.fps_controlled_entity
+            && !out.iter().any(|&(_, id)| id == local_id)
+            && self
+                .substrate
+                .entities
+                .get(local_id)
+                .is_some_and(|e| e.lifecycle.object_alive() && !e.lifecycle.in_limbo())
+        {
+            out.push((None, local_id));
+        }
+        out
     }
 
     /// Sync tight entity-local 3D model AABB offsets `(min_off, max_off)` from 3D presentation

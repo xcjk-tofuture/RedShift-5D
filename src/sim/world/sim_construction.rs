@@ -191,6 +191,8 @@ impl Simulation {
             fps_controlled_entity: None,
             fps_recent_target: None,
             fps_viewer_house: None,
+            fps_possessed_peers: BTreeMap::new(),
+            pending_fps_possess_notices: Vec::new(),
             fps_direct_move: None,
             fps_firing_held: false,
             fps_force_fire_held: false,

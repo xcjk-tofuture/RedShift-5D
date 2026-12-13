@@ -402,6 +402,9 @@ impl Simulation {
             | crate::sim::command::VERA_PAID_SUPER_OPCODE
             | crate::sim::command::VERA_CYCLE_PRODUCER_OPCODE
             | SpecialPlaceRecord::OPCODE => CommandSubject::Primary(FullControl),
+            crate::sim::command::VERA_FPS_POSSESS_OPCODE => {
+                CommandSubject::Primary(PrimaryHouse)
+            }
             // Only decoded receivers above may execute synchronized records.
             _ => CommandSubject::Refused,
         }

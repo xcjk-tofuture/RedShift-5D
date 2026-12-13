@@ -550,6 +550,9 @@ pub const TARGET_HOUSE_OPCODE: u8 = 0x33;
 pub const TARGET_HOUSE_PAYLOAD_LEN: u8 = 2 + VERA_PAID_SUPER_PAYLOAD_LEN;
 /// `CycleProducerRecord`'s one category byte.
 pub const VERA_CYCLE_PRODUCER_PAYLOAD_LEN: u8 = 1;
+/// VERA FPS possession sync opcode (`FpsPossessRecord`: 8-byte `entity_id`, `0` = clear).
+pub const VERA_FPS_POSSESS_OPCODE: u8 = 0x34;
+pub const VERA_FPS_POSSESS_PAYLOAD_LEN: u8 = 8;
 
 /// Original byte table8208EC, indexed by the 47 Event opcodes (0..2E).
 /// RESPONSE_TIME1B starts at Event+0D; ADDPLAYER1F carries external storage.
@@ -568,6 +571,7 @@ pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
         // Constructor4C65E0's object token, as SELL carries.
         VERA_EJECT_BUNKER_OPCODE => event_body_len(ObjectAction::Sell.opcode()),
         VERA_CYCLE_PRODUCER_OPCODE => Some(VERA_CYCLE_PRODUCER_PAYLOAD_LEN),
+        VERA_FPS_POSSESS_OPCODE => Some(VERA_FPS_POSSESS_PAYLOAD_LEN),
         TARGET_HOUSE_OPCODE => Some(TARGET_HOUSE_PAYLOAD_LEN),
         // Ares 3.0 1006A130: TrenchRedirectClick (0x60) carries 10 bytes. Only
         // a game Ares plays in raises one (`context_order`'s trench Enter).
@@ -847,6 +851,36 @@ impl CycleProducerRecord {
             house_id: record.house_id(),
             frame: record.frame_stamp(),
             category,
+        })
+    }
+}
+
+/// Synchronized FPS possession marker (`entity_id == 0` clears possession for `house_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpsPossessRecord {
+    pub house_id: i8,
+    pub frame: i32,
+    pub entity_id: u64,
+}
+impl FpsPossessRecord {
+    pub fn encode(self) -> Result<CommandRecord, CommandRecordError> {
+        CommandRecord::encode(
+            VERA_FPS_POSSESS_OPCODE,
+            i32::from(self.house_id),
+            self.frame,
+            &self.entity_id.to_le_bytes(),
+        )
+    }
+    pub fn decode(record: &CommandRecord) -> Option<Self> {
+        if record.opcode() != VERA_FPS_POSSESS_OPCODE {
+            return None;
+        }
+        let payload = record.payload();
+        let entity_id = u64::from_le_bytes(payload[..8].try_into().ok()?);
+        Some(Self {
+            house_id: record.house_id(),
+            frame: record.frame_stamp(),
+            entity_id,
         })
     }
 }
@@ -2256,6 +2290,36 @@ mod tests {
         );
         cycle.payload_mut()[0] = 6;
         assert!(super::CycleProducerRecord::decode(&cycle).is_none());
+        let possess = super::FpsPossessRecord {
+            house_id: 2,
+            frame: 99,
+            entity_id: 12345,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            super::FpsPossessRecord::decode(&possess),
+            Some(super::FpsPossessRecord {
+                house_id: 2,
+                frame: 99,
+                entity_id: 12345,
+            })
+        );
+        let release = super::FpsPossessRecord {
+            house_id: 2,
+            frame: 100,
+            entity_id: 0,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            super::FpsPossessRecord::decode(&release),
+            Some(super::FpsPossessRecord {
+                house_id: 2,
+                frame: 100,
+                entity_id: 0,
+            })
+        );
     }
 
     #[test]
