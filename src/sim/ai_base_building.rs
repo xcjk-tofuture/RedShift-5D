@@ -431,17 +431,14 @@ pub(crate) fn update_production_choices(
     if (sim.session.binary_frame() as i32) % 8 != 0 {
         return;
     }
-    if expansion::tactical_ai_enabled(sim, owner)
-        && ai_unit_choice::ai_navy_seal_committed_count(sim, owner)
-            >= ai_unit_choice::AI_NAVY_SEAL_CAP
-    {
+    if expansion::tactical_ai_enabled(sim, owner) {
         let held = sim
             .houses
             .get(&owner)
             .map_or(-1, |house| house.ai_unit_choices().get(UnitChoiceKind::Infantry));
         if rules
             .type_array_at(ObjectCategory::Infantry, held)
-            .is_some_and(|ty| ai_unit_choice::is_navy_seal_type(&ty.id))
+            .is_some_and(|ty| ai_unit_choice::ai_specialist_infantry_at_cap(sim, owner, &ty.id))
             && let Some(house) = sim.houses.get_mut(&owner)
         {
             house.ai_unit_choices_mut().clear(UnitChoiceKind::Infantry);

@@ -555,20 +555,19 @@ fn is_eligible(
     if !condition_holds(sim, rules, trigger, owner, enemy) {
         return false;
     }
-    if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner)
-        && crate::sim::ai_unit_choice::ai_navy_seal_committed_count(sim, owner)
-            >= crate::sim::ai_unit_choice::AI_NAVY_SEAL_CAP
-    {
-        let requests_seal = std::iter::once(primary).chain(secondary).any(|tt| {
+    if crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) {
+        let requests_capped_specialist = std::iter::once(primary).chain(secondary).any(|tt| {
             vm.task_force_entries_of(tt.task_force_id)
                 .iter()
                 .any(|entry| {
-                    crate::sim::ai_unit_choice::is_navy_seal_type(
+                    crate::sim::ai_unit_choice::ai_specialist_infantry_at_cap(
+                        sim,
+                        owner,
                         sim.interner.resolve(entry.member_type.id),
                     )
                 })
         });
-        if requests_seal {
+        if requests_capped_specialist {
             return false;
         }
     }

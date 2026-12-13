@@ -345,6 +345,71 @@ pub(crate) fn is_navy_seal_type(id: &str) -> bool {
     id.eq_ignore_ascii_case("GHOST") || id.eq_ignore_ascii_case("SEAL")
 }
 
+/// Hard cap on niche / high-cost / non-siege specialist infantry types so
+/// tactical AI never wastes its economy spamming commandos, snipers, or
+/// desolators (which cannot damage structures) instead of cost-effective core
+/// frontline infantry.
+pub(crate) fn ai_specialist_infantry_cap(id: &str) -> Option<i32> {
+    if is_navy_seal_type(id) {
+        Some(AI_NAVY_SEAL_CAP)
+    } else if id.eq_ignore_ascii_case("DESO") {
+        Some(3)
+    } else if id.eq_ignore_ascii_case("SNIPE") || id.eq_ignore_ascii_case("CLEG") {
+        Some(2)
+    } else if id.eq_ignore_ascii_case("TANY")
+        || id.eq_ignore_ascii_case("BORIS")
+        || id.eq_ignore_ascii_case("YURIPR")
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// All existing units of `id` belonging to `owner` (active or in limbo inside
+/// transports/garrisons/factories) plus any unspawned or queued copies across
+/// all infantry factories owned by `owner`.
+pub(crate) fn ai_infantry_type_committed_count(
+    sim: &Simulation,
+    owner: InternedId,
+    id: &str,
+) -> i32 {
+    if is_navy_seal_type(id) {
+        return ai_navy_seal_committed_count(sim, owner);
+    }
+    let active = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .filter_map(|&eid| sim.substrate.entities.get(eid))
+        .filter(|entity| {
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && sim.interner.resolve(entity.type_ref()).eq_ignore_ascii_case(id)
+        })
+        .count() as i32;
+    let queued = sim.interner.get(id).map_or(0, |type_id| {
+        sim.production.factories().count_owner_committed(
+            owner,
+            crate::sim::production::ProductionCategory::Infantry,
+            type_id,
+            &sim.substrate.entities,
+        )
+    });
+    active.saturating_add(queued)
+}
+
+/// Whether specialist infantry `id` has already reached its tactical-AI cap for `owner`.
+pub(crate) fn ai_specialist_infantry_at_cap(
+    sim: &Simulation,
+    owner: InternedId,
+    id: &str,
+) -> bool {
+    ai_specialist_infantry_cap(id)
+        .is_some_and(|cap| ai_infantry_type_committed_count(sim, owner, id) >= cap)
+}
+
 /// Whether `id` names a core frontline basic infantry type (`E1` GI, `E2`
 /// Conscript, `INIT` Initiate).
 pub(crate) fn is_basic_combat_infantry_type(id: &str) -> bool {
@@ -500,10 +565,9 @@ fn candidates(
 ) -> Vec<Candidate> {
     let category = kind.category();
     let type_count = rules.type_array_ids(category).len();
-    let cap_seals = kind == UnitChoiceKind::Infantry
-        && crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner)
-        && ai_navy_seal_committed_count(sim, owner) >= AI_NAVY_SEAL_CAP;
-    let basic_inf_fallback = cap_seals
+    let cap_specialists = kind == UnitChoiceKind::Infantry
+        && crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner);
+    let basic_inf_fallback = cap_specialists
         .then(|| replacement_basic_infantry_index(sim, rules, owner))
         .flatten();
     let type_index = |id: InternedId| {
@@ -542,10 +606,10 @@ fn candidates(
                 .filter(|member_type| member_type.category == category)
                 .filter_map(|member_type| {
                     let index = type_index(member_type.id)?;
-                    if cap_seals
+                    if cap_specialists
                         && rules
                             .type_array_at(ObjectCategory::Infantry, index as i32)
-                            .is_some_and(|ty| is_navy_seal_type(&ty.id))
+                            .is_some_and(|ty| ai_specialist_infantry_at_cap(sim, owner, &ty.id))
                     {
                         basic_inf_fallback
                     } else {

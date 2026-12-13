@@ -142,11 +142,11 @@ pub(super) fn assign_squads(
 
     let count = units.len();
     // At least one guard. Up to 8 units keep half home-side; larger armies
-    // scale home guards more gently so ~65-75% push decisively on offense.
+    // cap home guards at 4-6 so ~75-80% concentrate into decisive assault waves.
     let home_count = if count <= 8 {
         ((count + 1) / 2).max(1).min(count)
     } else {
-        (4 + (count - 8) / 5).min(7).min(count)
+        (4 + (count - 8) / 8).min(6).min(count)
     };
     let patrol_count = if home_count >= 2 { home_count / 2 } else { 0 };
     let home_guard_count = home_count - patrol_count;
