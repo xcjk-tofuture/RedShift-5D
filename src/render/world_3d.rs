@@ -159,10 +159,17 @@ struct GpuVoxelMesh {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
+    gpu_bytes: usize,
     lod1: Option<GpuVoxelBuffers>,
     twin_rail_tips: Option<[Vec3; 2]>,
     local_bounds: ([f32; 3], [f32; 3]),
 }
+
+/// Hard GPU VRAM budget for cached `INFANTRY_POSES/*` animation frames (128 MB).
+/// Prevents unbounded VRAM growth / `wgpu error: Out of Memory` during long matches.
+const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum newly disk-loaded infantry pose frames per render frame to prevent hitches.
+const MAX_NEW_POSE_LOADS_PER_FRAME: u32 = 2;
 
 /// Six unnormalized clip-space frustum planes (`-w<=x<=w, -w<=y<=w, 0<=z<=w`).
 struct Frustum3D {
@@ -366,6 +373,9 @@ pub struct World3DRenderer {
     vm_blend_draws: Vec<(usize, usize, MeshInstanceGpu)>,
     vm_fx_add_verts: Vec<crate::render::world_3d_fx::FxVertex3D>,
     infantry_pose_sequences: Option<HashMap<(String, String), (String, u32)>>,
+    pose_lru: HashMap<String, (u64, usize, usize)>,
+    pose_vram_bytes: usize,
+    pose_loads_this_frame: u32,
     voxel_instance_buf: Option<(wgpu::Buffer, usize)>,
     billboard_instance_buf: Option<(wgpu::Buffer, usize)>,
     mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
@@ -377,6 +387,7 @@ pub struct World3DRenderer {
     hud_solid_vbuf: Option<(wgpu::Buffer, usize)>,
     hud_add_vbuf: Option<(wgpu::Buffer, usize)>,
     custom_assets_root: Option<std::path::PathBuf>,
+    unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
     frame_counter: u64,
 }
@@ -1084,6 +1095,9 @@ impl World3DRenderer {
             vm_blend_draws: Vec::new(),
             vm_fx_add_verts: Vec::new(),
             infantry_pose_sequences: None,
+            pose_lru: HashMap::new(),
+            pose_vram_bytes: 0,
+            pose_loads_this_frame: 0,
             voxel_instance_buf: None,
             billboard_instance_buf: None,
             mesh_instance_buf: None,
@@ -1095,6 +1109,7 @@ impl World3DRenderer {
             hud_solid_vbuf: None,
             hud_add_vbuf: None,
             custom_assets_root: None,
+            unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore::load_from_root(None),
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
         }
@@ -1110,7 +1125,73 @@ impl World3DRenderer {
             self.custom_glbs.clear();
             self.viewmodels.clear();
             self.infantry_pose_sequences = None;
+            self.pose_lru.clear();
+            self.pose_vram_bytes = 0;
+            self.unit_calibrations =
+                crate::render::unit_calibration::UnitCalibrationStore::load_from_root(
+                    self.custom_assets_root.as_deref(),
+                );
         }
+    }
+
+    pub fn begin_3d_frame(&mut self) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.pose_loads_this_frame = 0;
+        if self.pose_vram_bytes > MAX_INFANTRY_POSE_VRAM_BYTES {
+            self.evict_old_infantry_poses();
+        }
+    }
+
+    fn evict_old_infantry_poses(&mut self) {
+        let target_bytes = (MAX_INFANTRY_POSE_VRAM_BYTES * 3) / 4;
+        let cur = self.frame_counter;
+        let mut candidates: Vec<(String, u64, usize, usize)> = self
+            .pose_lru
+            .iter()
+            .filter(|(k, (last_used, _, _))| {
+                !k.ends_with("/000") && !k.ends_with("_000") && cur.saturating_sub(*last_used) >= 90
+            })
+            .map(|(k, (last_used, bytes, limbs))| (k.clone(), *last_used, *bytes, *limbs))
+            .collect();
+        candidates.sort_by_key(|c| c.1);
+        let mut evicted = 0usize;
+        for (key, _, bytes, limb_count) in candidates {
+            if self.pose_vram_bytes <= target_bytes {
+                break;
+            }
+            self.pose_lru.remove(&key);
+            self.custom_vxls.remove(&key);
+            for limb_idx in 0..limb_count {
+                self.voxel_meshes.remove(&VoxelMeshKey::new(&key, 0, 0, limb_idx));
+            }
+            self.pose_vram_bytes = self.pose_vram_bytes.saturating_sub(bytes);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            log::info!(
+                "Evicted {} unused infantry pose VXL meshes (pose VRAM now {:.1} MB)",
+                evicted,
+                self.pose_vram_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+
+    pub fn poll_unit_calibrations(&mut self, now_secs: f64) {
+        self.unit_calibrations.poll_hot_reload(now_secs);
+    }
+
+    pub fn unit_muzzle_calibration(
+        &self,
+        key: &str,
+    ) -> Option<&crate::render::unit_calibration::UnitMuzzleCalibration> {
+        self.unit_calibrations.muzzle_for(key)
+    }
+
+    pub fn unit_fp_camera_calibration(
+        &self,
+        key: &str,
+    ) -> Option<&crate::render::unit_calibration::UnitFpCameraCalibration> {
+        self.unit_calibrations.fp_camera_for(key)
     }
 
     pub fn invalidate_map_cache(&mut self) {
@@ -1120,7 +1201,9 @@ impl World3DRenderer {
     pub fn resolve_infantry_pose_key(
         &mut self,
         upper_type_id: &str,
-        state: &str,
+        doing: i32,
+        stage: i32,
+        span: i32,
         anim_frame: u32,
     ) -> Option<String> {
         if self.infantry_pose_sequences.is_none() {
@@ -1164,18 +1247,35 @@ impl World3DRenderer {
         } else {
             unit.as_str()
         };
-        let st = state.to_ascii_uppercase();
-        let (prefix, count) = seqs
-            .get(&(unit_alias.to_string(), st.clone()))
-            .or_else(|| {
-                if st != "IDLE" {
-                    seqs.get(&(unit_alias.to_string(), "IDLE".to_string()))
-                } else {
-                    None
+        let (prefix, count) = infantry_pose::states(doing).iter()
+            .find_map(|state| seqs.get(&(unit_alias.to_string(), (*state).to_string())))?;
+        // Keep the long-clip sampling budget while preserving both endpoints.
+        let stride = if *count >= 20 { 3 } else if *count >= 10 { 2 } else { 1 };
+        let steps = (*count - 1).div_ceil(stride) + 1;
+        let idx = (infantry_pose::index(doing, stage, span, steps, anim_frame) * stride)
+            .min(*count - 1);
+        let key = |prefix: &str, i: u32| {
+            let sep = if prefix.ends_with('_') { "" } else { "/" };
+            format!("{prefix}{sep}{i:03}").to_ascii_uppercase()
+        };
+        let cand = key(prefix, idx);
+        // Rate-limit new disk loads per render frame so switching to 3D or panning over
+        // big infantry fights never freezes the main thread. Reuse cached frame 000 meantime.
+        if !self.custom_vxls.contains_key(&cand)
+            && self.pose_loads_this_frame >= MAX_NEW_POSE_LOADS_PER_FRAME
+        {
+            let fallback = key(prefix, 0);
+            if self.custom_vxls.contains_key(&fallback) {
+                return Some(fallback);
+            }
+            if let Some((idle_prefix, _)) = seqs.get(&(unit_alias.to_string(), "IDLE".to_string())) {
+                let idle0 = key(idle_prefix, 0);
+                if self.custom_vxls.contains_key(&idle0) {
+                    return Some(idle0);
                 }
-            })?;
-        let idx = anim_frame % (*count).max(1);
-        Some(format!("{prefix}/{idx:03}").to_ascii_uppercase())
+            }
+        }
+        Some(cand)
     }
 
     /// Update the bilinear-filtered 2D shroud/fog-of-war texture sampled by 3D shaders.
@@ -1313,11 +1413,19 @@ impl World3DRenderer {
         anim_frame: u32,
     ) -> Option<(Vec<Mat4>, f32, u32)> {
         let key = type_id.to_ascii_uppercase();
+        let is_pose_clip = key.starts_with("INFANTRY_POSES/");
         if !self.custom_vxls.contains_key(&key) {
+            if is_pose_clip {
+                self.pose_loads_this_frame = self.pose_loads_this_frame.saturating_add(1);
+            }
+            let max_dim = if is_pose_clip { Some(80_usize) } else { None };
+            let mut mesh_bytes_total = 0usize;
+            let mut limb_count = 0usize;
             let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(vxl, hva)| {
                 let mut infos = Vec::with_capacity(vxl.limbs.len());
                 let mut max_z_vxl = 16.0_f32;
                 let mut has_native_remap = false;
+                limb_count = vxl.limbs.len();
                 for (limb_idx, limb) in vxl.limbs.iter().enumerate() {
                     if !has_native_remap
                         && limb.voxels.iter().any(|v| (16..32).contains(&v.color_index))
@@ -1325,7 +1433,10 @@ impl World3DRenderer {
                         has_native_remap = true;
                     }
                     let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
-                    self.ensure_voxel_limb_mesh(device, mesh_key, limb);
+                    self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, max_dim);
+                    if let Some(Some(m)) = self.voxel_meshes.get(&mesh_key) {
+                        mesh_bytes_total = mesh_bytes_total.saturating_add(m.gpu_bytes);
+                    }
                     // Estimate maximum VXL Z (world Y) across limb transforms & bounds
                     let base_z = limb.bounds[5] + limb.transform[11] * limb.scale;
                     max_z_vxl = max_z_vxl.max(base_z);
@@ -1342,7 +1453,14 @@ impl World3DRenderer {
                     has_native_remap,
                 }
             });
+            if is_pose_clip && loaded.is_some() {
+                self.pose_vram_bytes = self.pose_vram_bytes.saturating_add(mesh_bytes_total);
+                self.pose_lru
+                    .insert(key.clone(), (self.frame_counter, mesh_bytes_total, limb_count));
+            }
             self.custom_vxls.insert(key.clone(), loaded);
+        } else if is_pose_clip && let Some(entry) = self.pose_lru.get_mut(&key) {
+            entry.0 = self.frame_counter;
         }
         let data = self.custom_vxls.get(&key).and_then(|v| v.as_ref())?;
         let frame_count = data.hva.as_ref().map_or(1, |h| h.frame_count.max(1));
@@ -1507,10 +1625,20 @@ impl World3DRenderer {
         key: VoxelMeshKey,
         limb: &VxlLimb,
     ) -> bool {
+        self.ensure_voxel_limb_mesh_ex(device, key, limb, None)
+    }
+
+    fn ensure_voxel_limb_mesh_ex(
+        &mut self,
+        device: &wgpu::Device,
+        key: VoxelMeshKey,
+        limb: &VxlLimb,
+        max_voxel_dim: Option<usize>,
+    ) -> bool {
         if let Some(entry) = self.voxel_meshes.get(&key) {
             return entry.is_some();
         }
-        let mesh = build_voxel_limb_mesh(device, limb);
+        let mesh = build_voxel_limb_mesh(device, limb, max_voxel_dim);
         let ok = mesh.is_some();
         self.voxel_meshes.insert(key, mesh);
         ok
@@ -2802,27 +2930,67 @@ fn build_terrain_mesh_buffers(
     Some((vbuf, ibuf, indices.len() as u32))
 }
 
-fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVoxelMesh> {
-    let sx = usize::from(limb.size_x);
-    let sy = usize::from(limb.size_y);
-    let sz = usize::from(limb.size_z);
-    if sx == 0 || sy == 0 || sz == 0 || limb.voxels.is_empty() {
+fn build_voxel_limb_mesh(
+    device: &wgpu::Device,
+    limb: &VxlLimb,
+    max_voxel_dim: Option<usize>,
+) -> Option<GpuVoxelMesh> {
+    let raw_sx = usize::from(limb.size_x);
+    let raw_sy = usize::from(limb.size_y);
+    let raw_sz = usize::from(limb.size_z);
+    if raw_sx == 0 || raw_sy == 0 || raw_sz == 0 || limb.voxels.is_empty() {
         return None;
     }
 
+    let max_raw = raw_sx.max(raw_sy).max(raw_sz);
+    let ds_step = match max_voxel_dim {
+        Some(limit) if max_raw > limit || limb.voxels.len() > 24_000 => {
+            let dim_step = max_raw.div_ceil(limit.max(32));
+            let dens_step = if limb.voxels.len() > 120_000 { 3 } else { 2 };
+            dim_step.max(dens_step).clamp(2, 4)
+        }
+        _ => 1,
+    };
+
+    let sx = raw_sx.div_ceil(ds_step);
+    let sy = raw_sy.div_ceil(ds_step);
+    let sz = raw_sz.div_ceil(ds_step);
     let mut grid = vec![0u16; sx * sy * sz];
+    let mut min_vx = usize::MAX;
+    let mut max_vx = 0_usize;
+    let mut min_vy = usize::MAX;
+    let mut max_vy = 0_usize;
+    let mut min_vz = usize::MAX;
+    let mut max_vz = 0_usize;
     for v in &limb.voxels {
-        let ix = usize::from(v.x);
-        let iy = usize::from(v.y);
-        let iz = usize::from(v.z);
-        if ix < sx && iy < sy && iz < sz && v.color_index != 0 {
-            grid[ix * sy * sz + iy * sz + iz] = (u16::from(v.color_index) << 8) | u16::from(v.normal_index);
+        if v.color_index == 0 {
+            continue;
+        }
+        let ix = usize::from(v.x) / ds_step;
+        let iy = usize::from(v.y) / ds_step;
+        let iz = usize::from(v.z) / ds_step;
+        if ix < sx && iy < sy && iz < sz {
+            let cell = &mut grid[ix * sy * sz + iy * sz + iz];
+            // Prefer team-remap colors (16..32) when downsampling so faction armor stripes stay vivid.
+            let packed = (u16::from(v.color_index) << 8) | u16::from(v.normal_index);
+            if *cell == 0 || ((16..32).contains(&v.color_index) && !((16..32).contains(&((*cell >> 8) as u8)))) {
+                *cell = packed;
+            }
+            min_vx = min_vx.min(ix);
+            max_vx = max_vx.max(ix);
+            min_vy = min_vy.min(iy);
+            max_vy = max_vy.max(iy);
+            min_vz = min_vz.min(iz);
+            max_vz = max_vz.max(iz);
         }
     }
 
-    let scale_x = (limb.bounds[3] - limb.bounds[0]) / sx as f32;
-    let scale_y = (limb.bounds[4] - limb.bounds[1]) / sy as f32;
-    let scale_z = (limb.bounds[5] - limb.bounds[2]) / sz as f32;
+    let raw_scale_x = (limb.bounds[3] - limb.bounds[0]) / raw_sx as f32;
+    let raw_scale_y = (limb.bounds[4] - limb.bounds[1]) / raw_sy as f32;
+    let raw_scale_z = (limb.bounds[5] - limb.bounds[2]) / raw_sz as f32;
+    let scale_x = raw_scale_x * ds_step as f32;
+    let scale_y = raw_scale_y * ds_step as f32;
+    let scale_z = raw_scale_z * ds_step as f32;
 
     let (vertices, indices) = build_greedy_voxel_geometry(
         &grid,
@@ -2834,27 +3002,7 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
     if indices.is_empty() {
         return None;
     }
-    let mut min_vx = usize::MAX;
-    let mut max_vx = 0_usize;
-    let mut min_vy = usize::MAX;
-    let mut max_vy = 0_usize;
-    let mut min_vz = usize::MAX;
-    let mut max_vz = 0_usize;
-    for v in &limb.voxels {
-        if v.color_index == 0 {
-            continue;
-        }
-        let ix = usize::from(v.x);
-        let iy = usize::from(v.y);
-        let iz = usize::from(v.z);
-        min_vx = min_vx.min(ix);
-        max_vx = max_vx.max(ix);
-        min_vy = min_vy.min(iy);
-        max_vy = max_vy.max(iy);
-        min_vz = min_vz.min(iz);
-        max_vz = max_vz.max(iz);
-    }
-    let twin_rail_tips = if min_vy <= max_vy && (max_vy - min_vy) >= 4 && min_vx <= max_vx {
+    let twin_rail_tips = if ds_step == 1 && min_vy <= max_vy && (max_vy - min_vy) >= 4 && min_vx <= max_vx {
         let mid_y = 0.5 * (min_vy + max_vy) as f32;
         let half_y = 0.5 * (max_vy - min_vy) as f32;
         let min_z_band = min_vz + ((max_vz - min_vz) / 4);
@@ -2924,6 +3072,8 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
             ],
         )
     };
+    let vbuf_bytes = std::mem::size_of_val(vertices.as_slice());
+    let ibuf_bytes = std::mem::size_of_val(indices.as_slice());
     let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("world_3d_voxel_vbuf"),
         contents: bytemuck::cast_slice(&vertices),
@@ -2934,11 +3084,20 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
         contents: bytemuck::cast_slice(&indices),
         usage: wgpu::BufferUsages::INDEX,
     });
+    let lod1 = if ds_step == 1 {
+        build_voxel_lod1_buffers(device, limb, &grid, sx, sy, sz, scale_x, scale_y, scale_z)
+    } else {
+        None
+    };
+    let lod1_bytes = lod1
+        .as_ref()
+        .map_or(0, |l| (l.index_count as usize) * 4 + (l.index_count as usize / 6) * 4 * 32);
     Some(GpuVoxelMesh {
         vbuf,
         ibuf,
         index_count: indices.len() as u32,
-        lod1: build_voxel_lod1_buffers(device, limb, &grid, sx, sy, sz, scale_x, scale_y, scale_z),
+        gpu_bytes: vbuf_bytes + ibuf_bytes + lod1_bytes,
+        lod1,
         twin_rail_tips,
         local_bounds,
     })
@@ -3344,7 +3503,11 @@ fn demote_prone_action_clips(
     assets_3d_root: &std::path::Path,
 ) {
     demote_prone_action_clips_with_heights(map, |prefix| {
-        let p = assets_3d_root.join(prefix).join("000.vxl");
+        let p = if prefix.ends_with('_') {
+            assets_3d_root.join(format!("{prefix}000.vxl"))
+        } else {
+            assets_3d_root.join(prefix).join("000.vxl")
+        };
         let p = if p.is_file() {
             p
         } else if let Some(rel) = prefix.strip_prefix("INFANTRY_POSES/") {
@@ -5006,3 +5169,94 @@ mod tests {
     }
 }
 
+
+mod infantry_pose {
+    // Presentation only. Doing order follows rules/infantry_sequence.rs (0x8255C8).
+    pub(crate) fn states(doing: i32) -> &'static [&'static str] {
+        match doing {
+            2 => &["PRONE", "IDLE"],
+            3 => &["MOVE", "IDLE"],
+            40 => &["SECONDARYFIRE", "ACTION", "IDLE"],
+            4 => &["ACTION", "IDLE"],
+            5 => &["DOWN", "PRONE", "IDLE"],
+            6 => &["CRAWL", "MOVE", "PRONE", "IDLE"],
+            7 => &["UP", "IDLE"],
+            41 => &["SECONDARYPRONE", "FIREPRONE", "ACTION", "PRONE", "IDLE"],
+            8 => &["FIREPRONE", "ACTION", "PRONE", "IDLE"],
+            9 => &["IDLE1", "IDLE"],
+            10 => &["IDLE2", "IDLE1", "IDLE"],
+            12 => &["DIE2", "DEATH"],
+            11 | 13..=15 => &["DEATH"],
+            16 => &["TREAD", "IDLE"],
+            17 => &["SWIM", "MOVE", "IDLE"],
+            18 => &["WETIDLE1", "TREAD", "IDLE"],
+            19 => &["WETIDLE2", "TREAD", "IDLE"],
+            20 => &["WETDIE1", "DEATH"],
+            21 => &["WETDIE2", "WETDIE1", "DEATH"],
+            22 => &["WETATTACK", "ACTION", "IDLE"],
+            23 => &["HOVER", "IDLE"],
+            24 => &["FLY", "MOVE", "IDLE"],
+            25 => &["TUMBLE", "FLY", "IDLE"],
+            26 => &["FIREFLY", "ACTION", "HOVER", "IDLE"],
+            27 => &["DEPLOY", "IDLE"],
+            28 | 30 => &["DEPLOYED"],
+            29 => &["DEPLOYEDFIRE", "DEPLOYED"],
+            31 => &["UNDEPLOY", "IDLE"],
+            32 => &["CHEER", "IDLE"],
+            33 => &["PARADROP", "CHEER", "IDLE"],
+            34 => &["AIRDEATHSTART", "DEATH"],
+            35 => &["AIRDEATHFALLING", "DEATH"],
+            36 => &["AIRDEATHFINISH", "DEATH"],
+            37 => &["PANIC", "MOVE", "IDLE"],
+            38 => &["HARVEST", "ACTION", "IDLE"],
+            39 => &["CARRY", "MOVE", "IDLE"],
+            _ => &["READY", "IDLE"],
+        }
+    }
+
+    // Draw-frame selector 0x518D80 supplies Stage in SHP units. Resample to
+    // the clip length without starting a one-shot at a random wall-clock offset.
+    pub(crate) fn index(doing: i32, stage: i32, span: i32, count: u32, clock: u32) -> u32 {
+        if count <= 1 {
+            return 0;
+        }
+        let stage = stage.max(0) as u64;
+        if matches!(doing, -1..=1 | 2 | 16 | 23 | 28 | 30 | 33 | 35) {
+            return clock % count;
+        }
+        if matches!(doing, 3 | 6 | 17 | 24 | 37..=39) {
+            return if span > 1 {
+                ((stage % span as u64) * count as u64 / span as u64) as u32
+            } else {
+                clock % count
+            };
+        }
+        if span == 0 {
+            return clock % count;
+        }
+        if span <= 1 {
+            return (stage as u32).min(count - 1);
+        }
+        let end = (span - 1) as u64;
+        ((stage.min(end) * (count - 1) as u64 + end / 2) / end) as u32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn one_shots_start_and_finish_with_the_actor() {
+            assert_eq!(index(4, 0, 6, 10, 83), 0);
+            assert_eq!(index(11, 14, 15, 10, 83), 9);
+            assert_eq!(index(27, 15, 15, 10, 83), 9);
+        }
+        #[test]
+        fn missing_clips_keep_the_action_family() {
+            assert_eq!(states(6)[..2], ["CRAWL", "MOVE"]);
+            assert_eq!(states(41)[1..3], ["FIREPRONE", "ACTION"]);
+            assert_eq!(states(29), ["DEPLOYEDFIRE", "DEPLOYED"]);
+            assert!(!states(12).contains(&"IDLE"));
+            assert_eq!(index(3, 6, 6, 10, 23), 0);
+        }
+    }
+}

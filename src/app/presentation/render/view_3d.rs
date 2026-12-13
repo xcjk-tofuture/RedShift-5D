@@ -1049,6 +1049,9 @@ pub(super) fn render_3d_tactical_pass(
         );
         state.renderer.world_3d_renderer = Some(renderer);
     }
+    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+        world_3d.begin_3d_frame();
+    }
 
     let armed_building_upper = state
         .armed_building_type()
@@ -1449,6 +1452,7 @@ pub(super) fn render_3d_tactical_pass(
         }
     }
 
+    world_3d.poll_unit_calibrations(now_secs);
     let sim_pres = state.match_state.sim_runtime.presentation();
     let live_terrain = sim_pres.and_then(|rt| rt.view().resolved_terrain());
     let lighting_grid = state.match_state.match_presentation.lighting.grid();
@@ -2103,11 +2107,24 @@ pub(super) fn render_3d_tactical_pass(
             let para_sway_x = (para_t * 2.05).sin() * 0.085;
             let para_sway_z = (para_t * 1.55 + 0.7).sin() * 0.115;
             let para_yaw_drift = (para_t * 0.85).cos() * 0.14;
+            let (doing, stage) = entity.infantry_sprite_pose().unwrap_or((-1, 0));
+            let span = |action| {
+                rules
+                    .and_then(|r| interner.animation_sequence_in_category(entity.type_ref(), cat.into(), r))
+                    .and_then(|set| set.infantry_action(action))
+                    .map_or(0, |entry| entry.frames_per_facing)
+            };
+            let death_pose = if cat == EntityCategory::Infantry
+                && matches!(doing, 11..=15 | 20 | 21 | 34..=36)
+            {
+                world_3d.resolve_infantry_pose_key(raw_type, doing, stage, span(doing), stage.max(0) as u32)
+            } else {
+                None
+            };
+            // Keep the actor in the live set until its last pose to defer the bone effect.
             let is_dying_infantry = cat == EntityCategory::Infantry
-                && (entity.health.current() <= 0
-                    || entity
-                        .infantry_sprite_pose()
-                        .is_some_and(|(d, _)| matches!(d, 11..=15)));
+                && death_pose.is_none()
+                && (entity.health.current() <= 0 || matches!(doing, 11..=15 | 20 | 21 | 34..=36));
             if is_dying_infantry {
                 effect_world_positions.insert(
                     entity.stable_id(),
@@ -2207,7 +2224,7 @@ pub(super) fn render_3d_tactical_pass(
                 let (inf_moving, inf_firing, inf_prone) = match inf_doing {
                     Some(doing) => (
                         matches!(doing, 3 | 6 | 17 | 24 | 37),
-                        matches!(doing, 4 | 8 | 22 | 26),
+                        matches!(doing, 4 | 8 | 22 | 26 | 40 | 41),
                         matches!(doing, 2 | 6 | 8),
                     ),
                     None => (false, false, false),
@@ -2295,55 +2312,41 @@ pub(super) fn render_3d_tactical_pass(
                         .wrapping_add((entity.stable_id() as u32).wrapping_mul(7))
                 };
                 let mut using_inf_keypose = false;
-                if cat == EntityCategory::Infantry && !inf_deployed_pose {
-                    let lookup_id = if is_jumpjet_inf {
-                        "JUMPJET"
-                    } else if upper_id == "SEAL" {
-                        "GHOST"
+                if let Some(key) = death_pose {
+                    upper_id = key;
+                    using_inf_keypose = true;
+                } else if cat == EntityCategory::Infantry
+                    && (!inf_deployed_pose || matches!(upper_id.as_str(), "DESO" | "CIVAN" | "PTROOP" | "IVAN" | "YURI" | "YURIPR"))
+                    && !(matches!(upper_id.as_str(), "E1" | "GGI") && matches!(doing, 27..=31))
+                {
+                    let lookup_id = if is_jumpjet_inf { "JUMPJET" } else { upper_id.as_str() };
+                    let selected = if matches!(doing, 27 | 31) {
+                        doing
+                    } else if inf_deployed_pose {
+                        if doing == 29 { 29 } else { 28 }
+                    } else if is_parachuted_air {
+                        33
+                    } else if is_jumpjet_air && !matches!(doing, 25 | 26) {
+                        if inf_firing { 26 } else if is_jumpjet_moving { 24 } else { 23 }
+                    } else if inf_in_water && is_water_cell && !matches!(doing, 16..=22) {
+                        if inf_firing { 22 } else if inf_moving { 17 } else { 16 }
+                    } else if Some(entity.stable_id()) == fps_view_unit_id && !cam_state.fps_third_person && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
+                        4
+                    } else if Some(entity.stable_id()) == fps_view_unit_id && !cam_state.fps_third_person && inf_moving && !matches!(doing, 3 | 6 | 37) {
+                        3
                     } else {
-                        upper_id.as_str()
+                        doing
                     };
-                    let (state_name, query_frame) = if is_parachuted_air {
-                        ("CHEER", 3 + ((anim_frame / 2) % 4))
-                    } else if is_jumpjet_air {
-                        if inf_firing {
-                            ("ACTION", anim_frame)
-                        } else if is_jumpjet_moving {
-                            ("MOVE", anim_frame)
-                        } else {
-                            ("IDLE", anim_frame)
-                        }
-                    } else if inf_in_water {
-                        if inf_firing {
-                            ("ACTION", anim_frame)
-                        } else if inf_moving {
-                            ("MOVE", anim_frame)
-                        } else {
-                            ("IDLE", anim_frame)
-                        }
-                    } else if inf_firing {
-                        ("ACTION", anim_frame)
-                    } else if inf_moving && upper_id != "CLEG" {
-                        ("MOVE", anim_frame)
-                    } else if inf_prone {
-                        ("PRONE", anim_frame)
+                    let (progress, length) = if selected == doing {
+                        (stage, span(doing))
                     } else {
-                        ("IDLE", anim_frame)
+                        (0, 0)
                     };
-                    if let Some(pose_key) =
-                        world_3d.resolve_infantry_pose_key(lookup_id, state_name, query_frame)
-                    {
-                        upper_id = pose_key;
+                    if let Some(key) = world_3d.resolve_infantry_pose_key(
+                        lookup_id, selected, progress, length, anim_frame,
+                    ) {
+                        upper_id = key;
                         using_inf_keypose = true;
-                    } else if is_jumpjet_air {
-                        // Rocketeer pack only ships IDLE + MOVE (_idlf + _fly): never run ground loop when firing.
-                        let fallback_state = if is_jumpjet_moving { "MOVE" } else { "IDLE" };
-                        if let Some(pose_key) =
-                            world_3d.resolve_infantry_pose_key("JUMPJET", fallback_state, anim_frame)
-                        {
-                            upper_id = pose_key;
-                            using_inf_keypose = true;
-                        }
                     }
                 }
                 let (pose_lift_y, pose_extra_rot) = if cat == EntityCategory::Infantry {
@@ -2788,7 +2791,7 @@ pub(super) fn render_3d_tactical_pass(
                         Mat4::from_translation(Vec3::new(0.0, heave, 0.0))
                             * Mat4::from_scale(Vec3::new(sxz, sy, sxz))
                     } else if cat == EntityCategory::Infantry && inf_deployed_pose {
-                        if fog_visible && emit_smoke_tick && upper_id == "DESO" {
+                        if fog_visible && emit_smoke_tick && raw_type.eq_ignore_ascii_case("DESO") {
                             super::view_3d_hud::push_terrain_ring(
                                 &mut fx_add_verts,
                                 live_terrain,
