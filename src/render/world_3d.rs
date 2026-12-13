@@ -81,6 +81,7 @@ pub struct Camera3DUniform {
     pub fog_info: [f32; 4], // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = unused
     pub sky_params: [f32; 4], // x = time_secs
     pub(crate) combat: super::world_3d_fx::CombatLights,
+    pub(crate) water: WaterView,
 }
 
 #[repr(C)]
@@ -91,6 +92,7 @@ pub struct TerrainVertex {
     pub uv: [f32; 2],
     pub tint: [f32; 3],
     pub fallback_uv: [f32; 2],
+    pub water: [f32; 2],
 }
 
 #[repr(C)]
@@ -312,7 +314,223 @@ pub struct BillboardBatch<'a> {
     pub count: u32,
 }
 
+/// Small, view-local list. Each wake is evaluated only by water fragments.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct WaterView {
+    pub eye: [f32; 4],
+    pub params: [f32; 4], // water height, reflection pass, active disturbances, reflection enabled
+    waves: [[[f32; 4]; 2]; 16],
+}
+
+impl WaterView {
+    pub fn disturb(&mut self, pos: Vec3, heading: Vec3, size: f32, moving: bool, phase: f32) {
+        let d2 = pos.distance_squared(Vec3::from_array([self.eye[0], self.eye[1], self.eye[2]]));
+        if d2 > 72.0 * 72.0 {
+            return;
+        }
+        let n = self.params[2] as usize;
+        let slot = if n < self.waves.len() {
+            self.params[2] += 1.0;
+            n
+        } else {
+            let (i, far) = self
+                .waves
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a[1][3].total_cmp(&b[1][3]))
+                .unwrap();
+            if d2 >= far[1][3] {
+                return;
+            }
+            i
+        };
+        let dir = Vec3::new(heading.x, 0., heading.z).normalize_or(Vec3::X);
+        self.waves[slot] = [
+            pos.extend(size).to_array(),
+            [dir.x, dir.z, if moving { phase + 2.0 } else { phase }, d2],
+        ];
+    }
+}
+
+#[derive(Default)]
+struct WaterField {
+    stride: usize,
+    shore: Vec<u8>,
+    // Coarse patches are only used to choose the nearest visible reflection plane.
+    patches: Vec<(u16, u16, i8)>,
+}
+
+impl WaterField {
+    fn new(terrain: Option<&ResolvedTerrainGrid>, grid: &TerrainGrid) -> Self {
+        let Some(rt) = terrain else {
+            return Self::default();
+        };
+        let stride = rt.width() as usize + 1;
+        let rows = rt.height() as usize + 1;
+        let mut shore = vec![6u8; stride * rows];
+        let mut patches = HashSet::new();
+        for cell in &grid.cells {
+            let Some(c) = rt.cell(cell.rx, cell.ry) else {
+                continue;
+            };
+            let i = cell.ry as usize * stride + cell.rx as usize;
+            if c.land_type == crate::rules::terrain_rules::LandType::Water as u8 {
+                patches.insert((cell.rx / 8, cell.ry / 8, c.level as i8));
+            } else {
+                for j in [i, i + 1, i + stride, i + stride + 1] {
+                    shore[j] = 0;
+                }
+            }
+        }
+        if patches.is_empty() {
+            return Self::default();
+        }
+        // Manhattan distance on shared corners. The same point on both sides
+        // of a tile boundary has exactly the same depth and wave attenuation.
+        for y in 0..rows {
+            for x in 0..stride {
+                let i = y * stride + x;
+                if x > 0 {
+                    shore[i] = shore[i].min(shore[i - 1] + 1);
+                }
+                if y > 0 {
+                    shore[i] = shore[i].min(shore[i - stride] + 1);
+                }
+            }
+        }
+        for y in (0..rows).rev() {
+            for x in (0..stride).rev() {
+                let i = y * stride + x;
+                if x + 1 < stride {
+                    shore[i] = shore[i].min(shore[i + 1] + 1);
+                }
+                if y + 1 < rows {
+                    shore[i] = shore[i].min(shore[i + stride] + 1);
+                }
+            }
+        }
+        let mut patches: Vec<_> = patches.into_iter().collect();
+        patches.sort_unstable();
+        Self {
+            stride,
+            shore,
+            patches,
+        }
+    }
+    fn corners(&self, x: u16, z: u16, land: Option<u8>) -> [[f32; 2]; 4] {
+        use crate::rules::terrain_rules::LandType;
+        if self.stride == 0 {
+            return [[0.; 2]; 4];
+        }
+        let mode = if land == Some(LandType::Water as u8) {
+            1.0
+        } else if land == Some(LandType::Beach as u8) {
+            2.0
+        } else {
+            return [[0.; 2]; 4];
+        };
+        let i = z as usize * self.stride + x as usize;
+        [i, i + 1, i + self.stride + 1, i + self.stride].map(|j| [mode, self.shore[j] as f32])
+    }
+    fn reflection_level(&self, frustum: &Frustum3D, focus: Vec3) -> Option<f32> {
+        let mut best = None;
+        for &(x, z, h) in &self.patches {
+            let pos = Vec3::new(
+                x as f32 * 8.0 + 4.,
+                h as f32 * ELEVATION_TO_WORLD,
+                z as f32 * 8.0 + 4.,
+            );
+            let d = pos.distance_squared(focus);
+            if best.is_some_and(|(dist, _)| d >= dist) {
+                continue;
+            }
+            if frustum.intersects_local_aabb(
+                &Mat4::from_translation(pos).to_cols_array_2d(),
+                ([-4., -0.1, -4.], [4., 0.1, 4.]),
+            ) {
+                best = Some((d, pos.y))
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+}
+
+struct WaterReflection {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    camera: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    sampler: wgpu::Sampler,
+}
+impl WaterReflection {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layout: &wgpu::BindGroupLayout,
+        fog: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+    ) -> Self {
+        use wgpu::*;
+        let target = |format| {
+            device
+                .create_texture(&TextureDescriptor {
+                    label: Some("water reflection"),
+                    size: Extent3d {
+                        width: 768,
+                        height: 432,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let camera = device.create_buffer(&BufferDescriptor {
+            label: Some("water camera"),
+            size: std::mem::size_of::<Camera3DUniform>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("water camera"),
+            layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(fog),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(fog_sampler),
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            color: target(format),
+            depth: target(TextureFormat::Depth32Float),
+            camera,
+            group,
+            sampler,
+        }
+    }
+}
+
 struct TerrainMeshCache {
+    water: WaterField,
     cell_count: usize,
     frame_built: u64,
     vbuf: wgpu::Buffer,
@@ -378,6 +596,7 @@ impl SunShadow {
     fn new(
         device: &wgpu::Device,
         cam_layout: &wgpu::BindGroupLayout,
+        reflection: &WaterReflection,
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
     ) -> Self {
@@ -460,6 +679,15 @@ impl SunShadow {
                     count: None,
                     ty: BindingType::Sampler(SamplerBindingType::Comparison),
                 },
+                BindGroupLayoutEntry {
+                    binding: 3, visibility: ShaderStages::FRAGMENT, count: None,
+                    ty: BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2, multisampled: false },
+                },
+                BindGroupLayoutEntry {
+                    binding: 4, visibility: ShaderStages::FRAGMENT, count: None,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
             ],
         });
         let receiver = device.create_bind_group(&BindGroupDescriptor {
@@ -478,6 +706,8 @@ impl SunShadow {
                     binding: 2,
                     resource: BindingResource::Sampler(&sampler),
                 },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&reflection.color) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
             ],
         });
         Self {
@@ -493,6 +723,7 @@ impl SunShadow {
 
 pub struct World3DRenderer {
     shadows: SunShadow,
+    reflection: WaterReflection,
     voxel_shadow_pipeline: wgpu::RenderPipeline,
     mesh_shadow_pipeline: wgpu::RenderPipeline,
     cam_bgl: wgpu::BindGroupLayout,
@@ -606,6 +837,7 @@ impl World3DRenderer {
             fog_info: [1.0, 1.0, 0.0, 0.0],
             sky_params: [0.0; 4],
             combat: Default::default(),
+            water: Default::default(),
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -627,6 +859,7 @@ impl World3DRenderer {
             fog_info: [1.0, 1.0, 0.0, 0.0],
             sky_params: [0.0; 4],
             combat: Default::default(),
+            water: Default::default(),
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -725,7 +958,8 @@ impl World3DRenderer {
             write_mask: wgpu::ColorWrites::ALL,
         });
 
-        let shadows = SunShadow::new(device, &cam_bgl, &fog_view, &fog_sampler);
+        let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler);
+        let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler);
         // 1. Terrain pipeline
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_terrain_layout"),
@@ -738,6 +972,7 @@ impl World3DRenderer {
             2 => Float32x2,
             3 => Float32x3,
             4 => Float32x2,
+            5 => Float32x2,
         ];
         let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_terrain_pipeline"),
@@ -1272,7 +1507,7 @@ impl World3DRenderer {
         });
 
         Self {
-            shadows, voxel_shadow_pipeline, mesh_shadow_pipeline,
+            reflection, shadows, voxel_shadow_pipeline, mesh_shadow_pipeline,
             cam_bgl,
             cam_buffer,
             cam_bind_group,
@@ -1540,6 +1775,24 @@ impl World3DRenderer {
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: self.cam_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
+                    },
+                ],
+            });
+            self.reflection.group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world_3d_cam_bg"),
+                layout: &self.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.reflection.camera.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -1870,6 +2123,15 @@ impl World3DRenderer {
     }
 
     /// Query cached VXL limb occupied-voxel local bounds `(min_xyz, max_xyz)`.
+    /// The gameplay height has a half-cell minimum. A horizontal swim
+    /// frame can be only 0.15 cells tall, so use its actual silhouette.
+    pub fn swim_depth(&self, id: &str) -> f32 {
+        let key = VoxelMeshKey::new(id, 0, 0, 0);
+        self.voxel_limb_local_bounds(&key).map_or(0.075, |(min, max)| {
+            ((max[2] - min[2]) * VXL_TO_WORLD_SCALE * 0.43).clamp(0.045, 0.13)
+        })
+    }
+
     pub fn voxel_limb_local_bounds(&self, key: &VoxelMeshKey) -> Option<([f32; 3], [f32; 3])> {
         self.voxel_meshes
             .get(key)
@@ -1901,10 +2163,11 @@ impl World3DRenderer {
         if !refresh {
             return;
         }
-        if let Some((vbuf, ibuf, index_count)) =
+        if let Some((vbuf, ibuf, index_count, water)) =
             build_terrain_mesh_buffers(device, grid, live_terrain, lighting, tile_atlas)
         {
             self.terrain_cache = Some(TerrainMeshCache {
+                water,
                 cell_count: grid.cells.len(),
                 frame_built: self.frame_counter,
                 vbuf,
@@ -1943,9 +2206,16 @@ impl World3DRenderer {
         if vw == 0 || vh == 0 {
             return;
         }
-        queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(camera));
 
         let frustum = Frustum3D::from_view_proj(Mat4::from_cols_array_2d(&camera.view_proj));
+        let water_level = self.terrain_cache.as_ref().and_then(|cache|
+            cache.water.reflection_level(&frustum, shadow_focus.0)
+        );
+        let mut scene = *camera;
+        scene.water.params[0] = water_level.unwrap_or(0.0);
+        scene.water.params[3] = if water_level.is_some() { 1.0 } else { 0.0 };
+        queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&scene));
+
 
         // Sort/group voxel instances by mesh key and distance LOD, culling off-screen OBBs.
         let mut sorted_voxels: Vec<(VoxelMeshKey, bool, VoxelInstanceGpu)> = voxel_draws
@@ -2155,6 +2425,83 @@ impl World3DRenderer {
                         if let Some(Some(mesh)) = self.custom_glbs.get(key) {
                             if !mesh_raw[start as usize..(start+count) as usize].iter()
                                 .any(|instance| sun_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            for prim in &mesh.primitives {
+                                pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                                pass.set_vertex_buffer(1, mesh_inst_buf.slice(..));
+                                pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..prim.index_count, 0, start..(start + count));
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+
+        if let Some(level) = water_level {
+            let mirror = Mat4::from_translation(Vec3::Y * (2.0 * level))
+                * Mat4::from_scale(Vec3::new(1.0,-1.0,1.0));
+            let reflected = Mat4::from_cols_array_2d(&camera.view_proj) * mirror;
+            let reflection_frustum = Frustum3D::from_view_proj(reflected);
+            let mut water_camera = scene;
+            water_camera.view_proj = reflected.to_cols_array_2d();
+            water_camera.water.params[1] = 1.0;
+            queue.write_buffer(&self.reflection.camera, 0, bytemuck::bytes_of(&water_camera));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("water: visible model reflections"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.reflection.color, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.reflection.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            // 2. 3D Voxels
+            if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
+                if !voxel_runs.is_empty() {
+                    pass.set_pipeline(&self.voxel_pipeline);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(1, &pal.bind_group, &[]);
+                    for (key, use_lod1, start, count) in voxel_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
+                            if !voxel_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| reflection_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            let (vbuf, ibuf, index_count) = match (use_lod1, &mesh.lod1) {
+                                (true, Some(lod)) => (&lod.vbuf, &lod.ibuf, lod.index_count),
+                                _ => (&mesh.vbuf, &mesh.ibuf, mesh.index_count),
+                            };
+                            pass.set_vertex_buffer(0, vbuf.slice(..));
+                            pass.set_vertex_buffer(1, inst_buf.slice(..));
+                            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..index_count, 0, start..(start + count));
+                        }
+                    }
+                }
+            }
+
+            // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+            if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
+                if !mesh_runs.is_empty() {
+                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    for (key, start, count) in mesh_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.custom_glbs.get(key) {
+                            if !mesh_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| reflection_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
                             {
                                 continue;
                             }
@@ -2869,7 +3216,7 @@ fn append_tmp_edge(
                 tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * amount)
             };
             vertices.push(TerrainVertex {
-                pos: pos.into(), normal, uv: tex, tint, fallback_uv: fallback,
+                pos: pos.into(), normal, uv: tex, tint, fallback_uv: fallback, water: [0.; 2],
             });
         }
         (lower, lower + 1)
@@ -2987,7 +3334,8 @@ fn build_terrain_mesh_buffers(
     live_terrain: Option<&ResolvedTerrainGrid>,
     lighting: Option<&CellLightGrid>,
     tile_atlas: &TileAtlas,
-) -> Option<(wgpu::Buffer, wgpu::Buffer, u32)> {
+) -> Option<(wgpu::Buffer, wgpu::Buffer, u32, WaterField)> {
+    let water = WaterField::new(live_terrain, grid);
     let mut vertices: Vec<TerrainVertex> = Vec::with_capacity(grid.cells.len() * 6);
     let mut indices: Vec<u32> = Vec::with_capacity(grid.cells.len() * 10);
 
@@ -3110,12 +3458,13 @@ fn build_terrain_mesh_buffers(
         let ([uv_nw, uv_ne, uv_se, uv_sw], _cell_mid_uv, [fb_nw, fb_ne, fb_se, fb_sw]) =
             terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
+        let wet = water.corners(cell.rx, cell.ry, live.map(|c| c.land_type));
         let base_idx = vertices.len() as u32;
         vertices.extend_from_slice(&[
-            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw },
-            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne },
-            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se },
-            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw },
+            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
+            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne, water: wet[1] },
+            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se, water: wet[2] },
+            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw, water: wet[3] },
         ]);
         indices.extend_from_slice(&[
             base_idx, base_idx + 1, base_idx + 2,
@@ -3217,7 +3566,7 @@ fn build_terrain_mesh_buffers(
         contents: bytemuck::cast_slice(&indices),
         usage: wgpu::BufferUsages::INDEX,
     });
-    Some((vbuf, ibuf, indices.len() as u32))
+    Some((vbuf, ibuf, indices.len() as u32, water))
 }
 
 fn build_voxel_limb_mesh(

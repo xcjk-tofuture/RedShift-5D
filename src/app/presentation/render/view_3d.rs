@@ -1844,7 +1844,9 @@ pub(super) fn render_3d_tactical_pass(
         fog_info,
         sky_params: [now_secs as f32, style_id, ambient, theater],
         combat: Default::default(),
+        water: Default::default(),
     };
+    cam_uniform.water.eye = _eye.extend(1.0).to_array();
 
     // Gather 3D VXL+HVA unit instances, textured GLB overrides, SHP parent anchors, health bars & 3D VFX
     let (_dt, emit_smoke_tick) = world_3d.vfx.begin_frame(now_secs, live_terrain);
@@ -1987,6 +1989,20 @@ pub(super) fn render_3d_tactical_pass(
                 let ey = ((zl as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
                     * ELEVATION_TO_WORLD)
                     .max(gy);
+                // The local first-person body is hidden but it still displaces water.
+                if matches!(entity.category(), EntityCategory::Infantry | EntityCategory::Unit)
+                    && ey <= gy + 0.10 && !entity.on_bridge()
+                    && live_terrain.and_then(|t| t.cell(pos.rx(), pos.ry())).is_some_and(|cell|
+                        cell.land_type == crate::rules::terrain_rules::LandType::Water as u8
+                            && !cell.bridge_facts.has_structural_bridge())
+                {
+                    cam_uniform.water.disturb(
+                        Vec3::new(cx, gy, cz), cam_state.flat_forward(),
+                        if entity.category() == EntityCategory::Infantry { 0.22 } else { 0.55 },
+                        cam_state.fps_was_moving_keys || entity.place.moving_now,
+                        (entity.stable_id() % 113) as f32 / 113.0,
+                    );
+                }
                 let ix = (cx - cz) * 30.0;
                 let iy = (cx + cz) * 15.0 + 30.0 - (ey / ELEVATION_TO_WORLD) * 15.0;
                 fps_self_hidden_screens.push([ix, iy]);
@@ -2395,6 +2411,22 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 (0.0, false)
             };
+            if unit_on_water && fog_visible && !entity.on_bridge()
+                && matches!(cat, EntityCategory::Infantry | EntityCategory::Unit)
+                && entity_world_y <= ground_y_center + 0.10
+                && (!is_sea_stealth || sea_lurk_submerge_frac < 0.50)
+            {
+                let step = (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
+                let heading = (basis * voxel_body_facing(step)).transform_vector3(Vec3::X);
+                let moving = entity.place.moving_now || entity.place.moving == Some(true)
+                    || entity.infantry_sprite_pose().is_some_and(|(d, _)| d == 17)
+                    || (is_fps_self_view && cam_state.fps_was_moving_keys);
+                cam_uniform.water.disturb(
+                    Vec3::new(entity_cx, ground_y_center, entity_cz), heading,
+                    if cat == EntityCategory::Infantry { 0.22 } else { 0.55 },
+                    moving, (entity.stable_id() % 113) as f32 / 113.0,
+                );
+            }
             let _ = health_bar_mode;
             let wants_health_bar = fog_visible
                 && matches!(
@@ -3142,8 +3174,12 @@ pub(super) fn render_3d_tactical_pass(
                     let effective_submerge_frac = inf_water_submerge_frac.max(sea_lurk_submerge_frac);
                     let effective_water_clip = inf_in_water || sea_lurk_clip;
                     let draw_world_y = if inf_in_water && is_water_cell {
-                        // VXL water swimmer depth/pitch/bob is positioned around torso center in `vxl_pose_rot`.
-                        entity_world_y
+                        if upper_id.contains("_SWIM_") || upper_id.contains("/SWIM/") {
+                            ground_y_center + pose_lift_y * 0.5 - world_3d.swim_depth(&upper_id)
+                        } else {
+                            // Non-swim poses pivot around the torso in vxl_pose_rot.
+                            entity_world_y
+                        }
                     } else {
                         entity_world_y + pose_lift_y - model_h * effective_submerge_frac
                     };
@@ -3161,29 +3197,6 @@ pub(super) fn render_3d_tactical_pass(
                         && !(cat == EntityCategory::Structure && entity.in_construction_bstate())
                     {
                         slice_params = [0.0, ground_y_center - 0.01, 0.0, 2.0];
-                        if fog_visible {
-                            let ripple_t =
-                                (now_secs as f32 * 0.9 + entity.stable_id() as f32 * 0.37) % 1.0;
-                            let ripple_r = if sea_lurk_clip {
-                                0.30 + ripple_t * 0.36
-                            } else if inf_moving {
-                                0.22 + ripple_t * 0.42
-                            } else {
-                                0.20 + ripple_t * 0.24
-                            };
-                            let ripple_a =
-                                (1.0 - ripple_t) * if inf_moving { 0.50 } else { 0.34 };
-                            super::view_3d_hud::push_terrain_ring(
-                                &mut fx_add_verts,
-                                live_terrain,
-                                [entity_cx, entity_cz],
-                                ripple_r,
-                                16,
-                                0.03,
-                                [0.62, 0.90, 1.0, ripple_a],
-                                0.025,
-                            );
-                        }
                     }
                     if is_fps_self_1p {
                         fps_self_hidden_screens.push(entity.pose.screen);
@@ -4046,20 +4059,6 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         tint_alpha
                     };
-                    if sea_lurk_clip && cat != EntityCategory::Structure && fog_visible {
-                        let ripple_t =
-                            (now_secs as f32 * 0.8 + entity.stable_id() as f32 * 0.37) % 1.0;
-                        super::view_3d_hud::push_terrain_ring(
-                            &mut fx_add_verts,
-                            live_terrain,
-                            [entity_cx, entity_cz],
-                            0.32 + ripple_t * 0.42,
-                            18,
-                            0.032,
-                            [0.60, 0.90, 1.0, (1.0 - ripple_t) * 0.38],
-                            0.025,
-                        );
-                    }
                     let body_anchor = Mat4::from_translation(Vec3::new(
                         entity_cx,
                         std_draw_y,

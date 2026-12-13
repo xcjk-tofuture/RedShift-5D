@@ -9,6 +9,11 @@ struct CombatLight {
     color: vec4<f32>,
 };
 
+struct Wake {
+    position_size: vec4<f32>,
+    dir_phase: vec4<f32>,
+};
+
 struct Camera3DUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -20,6 +25,9 @@ struct Camera3DUniform {
     sky_params: vec4<f32>, // time, style, map ambient, theater
     light_count: vec4<u32>,
     lights: array<CombatLight,12>,
+    water_eye: vec4<f32>,
+    water_params: vec4<f32>,
+    waves: array<Wake,16>,
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera3DUniform;
@@ -172,6 +180,8 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
 @group(2) @binding(0) var<uniform> sunlight: Camera3DUniform;
 @group(2) @binding(1) var shadow_map: texture_depth_2d;
 @group(2) @binding(2) var shadow_sampler: sampler_comparison;
+@group(2) @binding(3) var water_mirror: texture_2d<f32>;
+@group(2) @binding(4) var mirror_sampler: sampler;
 
 struct TerrainVertexIn {
     @location(0) pos: vec3<f32>,
@@ -179,6 +189,7 @@ struct TerrainVertexIn {
     @location(2) uv: vec2<f32>,
     @location(3) tint: vec3<f32>,
     @location(4) fallback_uv: vec2<f32>,
+    @location(5) water: vec2<f32>,
 };
 
 struct TerrainVertexOut {
@@ -190,6 +201,7 @@ struct TerrainVertexOut {
     @location(4) world_xz: vec2<f32>,
     @location(5) sun_clip: vec3<f32>,
     @location(6) world_y: f32,
+    @location(7) water: vec2<f32>,
 };
 
 @vertex
@@ -202,6 +214,7 @@ fn vs_terrain(in: TerrainVertexIn) -> TerrainVertexOut {
     out.fallback_uv = in.fallback_uv;
     out.world_xz = in.pos.xz;
     out.world_y = in.pos.y;
+    out.water = in.water;
     out.sun_clip = (sunlight.view_proj * vec4<f32>(in.pos, 1.0)).xyz;
     return out;
 }
@@ -440,6 +453,85 @@ fn combat_light(pos: vec3<f32>, n: vec3<f32>, lit: vec3<f32>, kind: u32, fog: f3
     return lit + max(1.0-lit,vec3<f32>(0.0))*reflectance*spill*smoothstep(0.5,0.95,fog);
 }
 
+// Coordinates stay in map cells, independent of tile UVs and zoom.
+struct WaterSample {
+    color: vec3<f32>,
+    normal: vec3<f32>,
+};
+
+fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample {
+    let p = pos.xz;
+    let t = cam.sky_params.x;
+    let delta = cam.water_eye.xyz - pos;
+    let distance_eye = max(length(delta), 0.001);
+    let view = delta / distance_eye;
+    let detail = 1.0 - smoothstep(6.0, 30.0, distance_eye);
+    let deep = smoothstep(0.0, 4.3, shore);
+    let flow = vec2<f32>(0.34, -0.22) * t;
+    let chop = sky_noise(p * 2.7 + flow);
+    let crosswind = sky_noise(p * 4.3 - flow.yx * 1.7);
+    let swell = dot(p, vec2<f32>(2.6, 4.9)) - 1.8*t + chop*2.1;
+    let ripple = dot(p, vec2<f32>(-7.2, 10.7)) + 2.4*t + crosswind*3.2;
+    var slope = vec2<f32>(0.038,0.067)*cos(swell) + vec2<f32>(-0.045,0.058)*cos(ripple)
+        + (vec2<f32>(chop, crosswind)-0.5)*0.15;
+    if detail > 0.001 {
+        let silk = sky_noise(p * vec2<f32>(8.0, 17.0) + flow*3.2);
+        slope += detail * (vec2<f32>(silk-0.5, sin(ripple*2.1 + 5.0*silk)) * 0.094);
+    }
+    slope *= (0.54 + 0.46 * detail) * (0.8 + 0.2 * deep);
+    var froth = 0.0;
+    for (var i = 0u; i < u32(cam.water_params.z); i++) {
+        let source = cam.waves[i];
+        let offset = p - source.position_size.xz;
+        let size = source.position_size.w;
+        if abs(pos.y-source.position_size.y) > 0.12 || dot(offset, offset) > 64.0*size*size { continue; }
+        let q = offset / size;
+        let r = length(q);
+        let dir = source.dir_phase.xy;
+        let phase = fract(source.dir_phase.z) * 6.283;
+        let ring = (r - 0.44) * 5.8 - t * 4.2 + phase + 1.5*chop + crosswind;
+        let decay = 1.0 - smoothstep(0.6, 3.1, r);
+        slope += q / max(0.12, r) * sin(ring) * 0.18 * decay;
+        froth += smoothstep(0.62, 1.0, cos(ring)) * decay * (0.07+0.35*crosswind);
+        if source.dir_phase.z >= 2.0 {
+            let back = -dot(q,dir);
+            let side = vec2<f32>(dir.y, -dir.x);
+            let lat = dot(q, side);
+            let edge = abs(lat) - 0.65 - back * 0.32 + (chop-0.5)*0.55;
+            let mask = smoothstep(-1.0,0.0,back) * (1.0-smoothstep(1.0,6.8,back));
+            let wake = (1.0-smoothstep(0.03,0.57,abs(edge))) * mask;
+            slope += side*sign(lat)*wake*0.24;
+            froth += wake * (0.18 + 0.42*crosswind + 0.16*sin(back*5.0-t*7.0+phase))
+                + mask * (1.0-smoothstep(0.1,1.3,abs(lat))) * crosswind*0.32;
+        }
+    }
+    let n = normalize(vec3<f32>(slope.x, 1.0, slope.y));
+    let ray = reflect(-view,n);
+    var reflected = sky_radiance(vec3<f32>(ray.x, abs(ray.y), ray.z));
+    if cam.water_params.w > 0.5 && abs(pos.y - cam.water_params.x) < 0.03 {
+        let clip = cam.view_proj * vec4<f32>(pos,1.0);
+        let uv = clip.xy / max(0.001,clip.w) * vec2<f32>(0.5,-0.5) + 0.5
+            + slope * vec2<f32>(0.043,0.095);
+        let model = textureSampleLevel(water_mirror, mirror_sampler, uv, 0.0);
+        let fade = smoothstep(0.0,0.024, min(min(uv.x,uv.y),1.0-max(uv.x,uv.y)));
+        let srgb = srgb_encode(model.rgb);
+        reflected = mix(reflected, srgb, model.a * fade * 0.93);
+    }
+    let light = smoothstep(0.24,1.0,cam.sky_params.z);
+    let snow = cam.sky_params.w == 1.0;
+    let shallow = select(vec3<f32>(0.12,0.58,0.61),vec3<f32>(0.28,0.58,0.67),snow);
+    let ocean = select(vec3<f32>(0.034,0.25,0.44),vec3<f32>(0.08,0.26,0.40),snow);
+    let base = mix(shallow,ocean,deep) * tint * (0.92+0.15*chop+0.055*sin(swell));
+    let fresnel = 0.12 + 0.56 * pow(1.0-clamp(dot(n,view),0.0,1.0),4.0);
+    var rgb = mix(base,reflected,fresnel);
+    let spec = max(0.0,dot(normalize(cam.sun_dir.xyz),ray));
+    rgb += vec3<f32>(1.0,0.94,0.78)*light*(0.12*pow(spec,45.0)+0.57*pow(spec,520.0));
+    let front = 0.12 + 0.11*sin(swell*0.63) + (crosswind-0.5)*0.19;
+    let foam = (1.0-smoothstep(0.02,0.16,abs(shore-front))) * (0.23+0.47*chop);
+    let white = mix(vec3<f32>(0.29,0.46,0.58),vec3<f32>(0.87,0.98,1.0),light);
+    return WaterSample(mix(rgb, white, clamp(froth + foam,0.0,0.89)),n);
+}
+
 @fragment
 fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_terrain, s_terrain, in.uv);
@@ -454,8 +546,16 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             rgb = vec3<f32>(0.52, 0.56, 0.60);
         }
     }
-    let n = normalize(in.normal);
-    let styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
+    var n = normalize(in.normal);
+    var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
+    // Retain the sand and rock pixels in mixed shoreline tiles.
+    let wet = in.water.x > 0.5 && (in.water.x < 1.5 ||
+        (tex.b > tex.r + 0.09 && tex.b > tex.g + 0.035 && !is_key_blue));
+    if wet {
+        let water = water_surface(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), in.water.y, in.tint);
+        styled = water.color;
+        n = water.normal;
+    }
     let fog = sample_fog_factor(in.world_xz);
     // Only the ground receives the silhouette. The models retain their own palette shading.
     let sc = in.sun_clip;
@@ -541,6 +641,7 @@ fn building_paint_mask(rgb: vec3<f32>) -> f32 {
 
 @fragment
 fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
+    if cam.water_params.y > 0.5 && in.world_pos.y < cam.water_params.x - 0.01 { discard; }
     let auto_paint = (in.source_palette & 0x100u) != 0u;
     let neutral_building = (in.source_palette & 0x200u) != 0u;
     let garrison_paint = (in.source_palette & 0x400u) != 0u;
@@ -810,6 +911,7 @@ fn vs_mesh(vert: MeshVertexIn, inst: MeshInstanceIn) -> MeshVertexOut {
 @fragment
 fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_terrain, s_terrain, in.uv);
+    if cam.water_params.y > 0.5 && in.world_y < cam.water_params.x - 0.01 { discard; }
     if tex.a < 0.05 {
         discard;
     }
