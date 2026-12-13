@@ -5639,6 +5639,305 @@ mod tests {
     use crate::assets::vxl_file::VxlLimb;
 
     #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn fps_palette_and_shadow_readback() {
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        let root = std::path::PathBuf::from(std::env::var_os("VERA_3D_ASSETS").unwrap());
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        let bytes = std::fs::read(root.join("assets_3d/SNIPE.vxl")).unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry {
+                name: "Red".into(),
+                hsv: [0, 238, 247],
+            },
+            ColorSchemeEntry {
+                name: "Blue".into(),
+                hsv: [155, 221, 252],
+            },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device,
+            queue,
+            &pal,
+            &pal,
+            &ramps,
+            &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+        renderer.set_custom_assets_root(Some(root.clone()));
+        let tile = crate::map::theater::TileImage {
+            width: 60,
+            height: 30,
+            offset_x: 0,
+            offset_y: 0,
+            rgba: std::env::var_os("VERA_RENDER_GROUND")
+                .map(|path| std::fs::read(path).unwrap())
+                .unwrap_or_else(|| [117u8, 132, 83, 255].repeat(1800)),
+            depth: vec![0; 1800],
+        };
+        let key = TileKey {
+            tile_id: 0,
+            sub_tile: 0,
+            variant: 0,
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device,
+            queue,
+            &batch,
+            &HashMap::from([(key, tile)]),
+        );
+        let terrain = TerrainGrid {
+            cells: (0..32)
+                .flat_map(|x| {
+                    (0..32).map(move |z| crate::map::terrain::TerrainCell {
+                        screen_x: 0.,
+                        screen_y: 0.,
+                        tile_id: 0,
+                        sub_tile: 0,
+                        z: 0,
+                        rx: x,
+                        ry: z,
+                        variant: 0,
+                        tint: [1.; 3],
+                        radar_left: [0; 3],
+                        radar_right: [0; 3],
+                    })
+                })
+                .collect(),
+            world_width: 1920.,
+            world_height: 960.,
+            origin_x: 0.,
+            origin_y: 0.,
+            bridge_middle_tiles: None,
+            deformation_tiles: vec![],
+        };
+        renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+        let swimmer = Vec3::new(16.35, 0., 18.1);
+        let mut shore_draws = vec![];
+        for (id, pos) in [
+            ("TREE16", Vec3::new(15.05, 0., 14.55)),
+            ("TREE17", Vec3::new(17.45, 0., 14.55)),
+            ("INFANTRY_POSES/GHOST_SWIM_000", swimmer),
+        ] {
+            let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let swim = id.starts_with("INFANTRY");
+            let offset = if swim { renderer.swim_depth(id) } else { 0.0 };
+            let model = Mat4::from_translation(pos - Vec3::Y * offset) * tree_basis(id);
+            for (idx, limb) in limbs.iter().enumerate() {
+                shore_draws.push((VoxelMeshKey::new(id, 0, 0, idx), VoxelInstanceGpu {
+                    model: (model * *limb).to_cols_array_2d(),
+                    tint_alpha: [1.; 4],
+                    remap_and_pal: if swim { [1, 0x1000] } else { [0, 0] },
+                    slice_params: if swim { [0., -0.01, 0., 2.] } else { [1., 0., 1., 0.] },
+                }));
+            }
+        }
+        let mut draws = vec![];
+        for (id, x, z, row) in [
+            ("GAPOWR", 12.6, 12.7, 1),
+            ("GACNST", 17.0, 12.0, 2),
+            ("TREE01", 14.2, 14.4, 0),
+            ("TREE01", 19.5, 13.6, 0),
+            ("INFANTRY_POSES/R7/SHK/IDLE/000", 15.3, 17.4, 1),
+            ("INFANTRY_POSES/R5/E1/READY/000", 16.2, 17.3, 2),
+            ("INFANTRY_POSES/FLAKT_IDLE_000", 17.2, 17., 1),
+        ] {
+            let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let model = Mat4::from_translation(Vec3::new(x, 0., z))
+                * vxl_to_world_basis()
+                * Mat4::from_rotation_z(-1.1);
+            let first = draws.len();
+            for (idx, limb) in limbs.iter().enumerate() {
+                draws.push((
+                    VoxelMeshKey::new(id, 0, 0, idx),
+                    VoxelInstanceGpu {
+                        model: (model * *limb).to_cols_array_2d(),
+                        tint_alpha: [1.; 4],
+                        remap_and_pal: [row, if id.starts_with("INFANTRY") { 0x1000 } else if id.starts_with("GA") { 0x2000 } else { 0 }],
+                        slice_params: [1., 0., 1., 0.],
+                    },
+                ));
+            }
+            if z < 15.0 {
+                shore_draws.extend_from_slice(&draws[first..]);
+            }
+        }
+        use crate::render::world_3d_fx::{push_contact_shadow, push_electric_bolt_3d, push_beam_segment};
+        let mut contact = Vec::new();
+        for (x,z,w,h) in [(12.6,12.7,1.3,1.3),(17.,12.,2.25,2.2)] {
+            push_contact_shadow(&mut contact,None,Vec3::new(x,0.,z),[w,h],true,0.36);
+        }
+        if let Some(dir) = std::env::var_os("VERA_RENDER_VEHICLE") {
+            renderer.set_custom_assets_root(Some(dir.into()));
+            let ground = Vec3::new(14.55,0.,16.);
+            for id in ["MTNK","MTNKTUR","MTNKBARL"] {
+                let (limbs,_,_) = renderer.custom_vxl_limbs_at_frame(device,id,0).unwrap();
+                for (idx,local) in limbs.into_iter().enumerate() {
+                    let model = Mat4::from_translation(ground) * vxl_to_world_basis()
+                        * Mat4::from_rotation_z(-0.75) * local;
+                    draws.push((VoxelMeshKey::new(id,0,0,idx),VoxelInstanceGpu{
+                        model:model.to_cols_array_2d(), tint_alpha:[1.;4],
+                        remap_and_pal:[2,0x4000],slice_params:[1.,0.,1.,0.]
+                    }));
+                }
+            }
+            push_contact_shadow(&mut contact,None,ground,[0.67,0.58],false,0.46);
+        }
+        let size = [960, 540];
+        let color = gpu.target(size, fmt);
+        let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+        let eye = Vec3::new(16., 0.73, 20.);
+        let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+            * Mat4::look_at_rh(eye, eye - Vec3::Z, Vec3::Y);
+        let mut cam = Camera3DUniform {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            camera_right: [1., 0., 0., 0.],
+            camera_up: [0., 1., 0., 0.],
+            sun_dir: [-0.54, 0.78, 0.24, 0.],
+            params: [0.89, 0.14, 0.48, 0.68],
+            fog_info: [32., 32., 0., 0.],
+            sky_params: [0., 6., 1., 0.],
+            combat: Default::default(),
+            water: Default::default(),
+        };
+        let mut frames = Vec::new();
+        let rigs = [
+            ("INFANTRY_SWIM", "GHOST"), ("INFANTRY_SWIM", "TANY"),
+            ("E1", "E1"), ("SHK", "SHK"), ("DESO", "DESO"),
+            ("ENGINEER", "ENGINEER"), ("E1_DEPLOYED", "E1"),
+        ];
+        for index in 0..9 + rigs.len() {
+            let ambient = if index == 1 { 0.28 } else { 1.0 };
+            if index == 9 {
+                renderer.set_custom_assets_root(Some(root.clone()));
+            }
+            if index >= 9 {
+                let (rig, actor) = rigs[index - 9];
+                let input = ViewmodelRenderInput {
+                    type_key: rig, infantry: Some(actor),
+                    team_rgb: [0.19, 0.46, 0.98], light_tint: [1.; 3],
+                    moving: index < 11, sprinting: false, firing_age_secs: -1.0,
+                    shot_parity: false, ads_t: 0., time_secs: 0.25, rotor_speed: 1.,
+                    sway_offset: [0.; 2], sun_dir_view: Vec3::new(-0.54,0.78,0.24),
+                    payload_ready_mask: None,
+                };
+                assert!(renderer.prepare_viewmodel(device, queue, &batch, Some(&input)), "{rig}");
+                let vm = renderer.viewmodels[renderer.vm_active_key.as_ref().unwrap()].as_ref().unwrap();
+                assert!(vm.meshes.iter().flatten().any(|p| p.material != 0), "no VXL match for {actor}");
+                assert!(vm.meshes.iter().flatten().any(|p| p.is_team_color), "no team slot for {actor}");
+            }
+            if index == 6 {
+                let coast = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+                    let mut cell = crate::map::resolved_terrain::test_flat_cell(x, z);
+                    if z >= 15 {
+                        cell.land_type = crate::rules::terrain_rules::LandType::Water as u8;
+                    }
+                    cell
+                });
+                renderer.invalidate_map_cache();
+                renderer.ensure_terrain_mesh(device, &terrain, Some(&coast), None, &atlas);
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, eye - Vec3::Z - Vec3::Y * 0.22, Vec3::Y);
+                cam.view_proj = vp.to_cols_array_2d();
+                cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                cam.water.eye = eye.extend(1.).to_array();
+            }
+            if index >= 6 {
+                cam.sky_params[0] = if index >= 8 { 1.25 } else { 0.5 };
+                cam.water.params[2] = 0.;
+                cam.water.disturb(swimmer, vxl_to_world_basis().transform_vector3(Vec3::X),
+                    0.22, index >= 7, 0.31);
+            }
+            cam.sky_params[2] = ambient;
+            cam.combat = Default::default();
+            let mut additive = Vec::new();
+            let mut alpha = if index == 2 { Vec::new() } else { contact.clone() };
+            let mut solid = Vec::new();
+            let from = Vec3::new(15.32,0.50,17.46);
+            let to = Vec3::new(16.93,0.37,16.97);
+            if index == 3 || index == 5 {
+                renderer.vfx.register_explosion_if_new(1,Vec3::new(15.79,0.18,17.0),1.15,false);
+                renderer.vfx.combat_lights(&mut cam.combat,eye,|_|true);
+                if index == 5 {
+                    renderer.vfx.append_geometry(Vec3::X,Vec3::Y,&mut solid,&mut alpha,&mut additive);
+                }
+            } else if index == 4 {
+                cam.combat.add(eye,from,to,[0.24,0.57,1.],1.18,0.42);
+                push_electric_bolt_3d(&mut additive,from,to,Vec3::Z,3,65536,[0.24,0.57,1.],[0.9,0.98,1.]);
+                let p = Vec3::new(13.0,1.15,12.9);
+                let q = Vec3::new(16.7,0.36,14.1);
+                cam.combat.add(eye,p,q,[1.,0.16,0.15],1.,0.35);
+                push_beam_segment(&mut additive,p,q,Vec3::Z,0.032,[1.,0.16,0.15,0.85]);
+            }
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device,
+                queue,
+                &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &cam,
+                (Vec3::new(16., 0., 16.), 22.),
+                Some(&atlas),
+                Some(&palettes),
+                None,
+                if index >= 6 { &shore_draws } else { &draws },
+                &[],
+                &[],
+                &[],
+                &solid,
+                &alpha,
+                &additive,
+                &[],
+                &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            frames.push(gpu.finish(enc, &[read], size).remove(0));
+        }
+        // The fixed ground tint isolates the sun shadow below the horizon.
+        let shadow_pixels = frames[0]
+            .chunks_exact(4)
+            .zip(frames[1].chunks_exact(4))
+            .skip(960 * 285)
+            .filter(|(a, b)| b[1].saturating_sub(a[1]) > 12)
+            .count();
+        assert!(shadow_pixels > 150, "only {shadow_pixels} shaded pixels");
+        let differences = |idx: usize| frames[0].chunks_exact(4)
+            .zip(frames[idx].chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0]) > 4).count();
+        assert!(differences(2)>100, "contact layer missing");
+        assert!(differences(3)>1000, "no explosion spill");
+        assert!(differences(4)>1000, "no beam spill");
+        if let Some(output) = std::env::var_os("VERA_RENDER_PROBE") {
+            std::fs::write(output, frames.concat()).unwrap();
+        }
+        let water_changes = |a: usize, b: usize| frames[a].chunks_exact(4)
+            .zip(frames[b].chunks_exact(4)).skip(960 * 300)
+            .filter(|(a, b)| a[1].abs_diff(b[1]) > 4).count();
+        assert!(water_changes(6, 7) > 200, "swimmer wake missing");
+        assert!(water_changes(7, 8) > 10000, "surface stayed static");
+        assert!(frames[6][..960*160*4] == frames[7][..960*160*4], "wake reached the sky");
+        assert!(water_changes(9, 10) > 100, "swimmer skins identical");
+        // Detect accidental double sRGB decoding on the foreground rig.
+        for i in 11..=13 {
+            let bright = frames[i].chunks_exact(4).zip(frames[8].chunks_exact(4))
+                .skip(960 * 340).filter(|(p, q)| p != q && p[0] > 55 && p[1] > 55).count();
+            assert!(bright > 2500, "dark foreground rig {} ({bright})", rigs[i-9].0);
+        }
+        for i in 9..frames.len() {
+            assert!(water_changes(8, i) > 500, "missing rig {}", rigs[i-9].0);
+        }
+    }
+
+    #[test]
     fn sunlight_projects_towards_ground_and_snaps_small_camera_motion() {
         let sun = Vec3::new(-0.54, 0.78, 0.24).normalize();
         let vp = sun_projection(sun, Vec3::ZERO, 24.0, 1536);
