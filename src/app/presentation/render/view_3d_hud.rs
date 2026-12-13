@@ -2020,10 +2020,14 @@ fn append_fps_crosshair(
     let combat_capable = cam_3d
         .fps_unit_id
         .is_none_or(|uid| camera_3d::fps_unit_has_combat_capability(state, uid));
+    let using_unit_model_fp = cam_3d.fps_use_model_fp
+        && (viewmodel_cat.is_some_and(|c| c != EntityCategory::Infantry)
+            || cam_3d.fps_fp_eye_local.is_some());
     if let Some(cat) = viewmodel_cat
         && combat_capable
         && !cam_3d.fps_third_person
         && !has_3d_viewmodel
+        && !using_unit_model_fp
         && !(ads_held && cam_3d.is_sniper_unit())
     {
         let unit_code = cockpit_label.unwrap_or("").trim();

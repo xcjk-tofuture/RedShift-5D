@@ -211,6 +211,14 @@ pub(crate) struct Camera3DState {
     /// held trigger does not re-issue `Command::PlantC4` every shot interval.
     pub(crate) fps_c4_order_target: Option<u64>,
     pub(crate) fps_shot_count: u32,
+    pub(crate) fps_use_model_fp: bool,
+    pub(crate) fps_fp_eye_local: Option<Vec3>,
+    pub(crate) fps_fp_ads_eye_local: Option<Vec3>,
+    pub(crate) fps_fp_anchor_turret: bool,
+    pub(crate) fps_fp_turret_offset_vxl: f32,
+    pub(crate) fps_fp_clip_head_z: Option<f32>,
+    pub(crate) fps_fp_near: f32,
+    pub(crate) fps_fp_follow_pitch: bool,
     pub(crate) fps_vm_ads_t: f32,
     pub(crate) fps_vm_muzzle_world: Option<Vec3>,
     pub(crate) fps_vm_muzzle_alt_world: Option<Vec3>,
@@ -294,6 +302,14 @@ impl Default for Camera3DState {
             fps_deploy_successor: None,
             fps_c4_order_target: None,
             fps_shot_count: 0,
+            fps_use_model_fp: true,
+            fps_fp_eye_local: None,
+            fps_fp_ads_eye_local: None,
+            fps_fp_anchor_turret: false,
+            fps_fp_turret_offset_vxl: 0.0,
+            fps_fp_clip_head_z: None,
+            fps_fp_near: 0.035,
+            fps_fp_follow_pitch: true,
             fps_vm_ads_t: 0.0,
             fps_vm_muzzle_world: None,
             fps_vm_muzzle_alt_world: None,
@@ -449,6 +465,25 @@ impl Camera3DState {
                     };
                     p.y = p.y.max(min_y);
                     p
+                } else if self.fps_use_model_fp && let Some(eye_base_vxl) = self.fps_fp_eye_local {
+                    let eye_vxl = self
+                        .fps_fp_ads_eye_local
+                        .map_or(eye_base_vxl, |ads| eye_base_vxl.lerp(ads, self.fps_vm_ads_t));
+                    let basis = crate::render::world_3d::vxl_to_world_basis();
+                    let eye_off = if self.fps_fp_anchor_turret {
+                        let disp = Mat4::from_rotation_z(-self.fps_smooth_body_yaw)
+                            .transform_vector3(Vec3::new(self.fps_fp_turret_offset_vxl, 0.0, 0.0));
+                        (basis
+                            * (Mat4::from_translation(disp)
+                                * Mat4::from_rotation_z(-self.fps_smooth_aim_yaw)))
+                        .transform_point3(eye_vxl)
+                    } else {
+                        (basis * Mat4::from_rotation_z(-self.fps_yaw)).transform_point3(eye_vxl)
+                    };
+                    let mut p =
+                        Vec3::new(self.target_cell[0], base_y, self.target_cell[1]) + eye_off;
+                    p.y = p.y.max(base_y + 0.16);
+                    p
                 } else {
                     let fwd_xz =
                         Vec3::new(self.fps_yaw.cos(), 0.0, self.fps_yaw.sin()).normalize_or_zero();
@@ -476,10 +511,19 @@ impl Camera3DState {
             } else {
                 62.0_f32
             };
+            let near = if self.fps_unit_id.is_some()
+                && !self.fps_third_person
+                && self.fps_use_model_fp
+                && self.fps_fp_eye_local.is_some()
+            {
+                self.fps_fp_near.clamp(0.02, 0.10)
+            } else {
+                0.10
+            };
             let proj = Mat4::perspective_rh(
                 fov_deg.to_radians(),
                 aspect.max(0.1),
-                0.10,
+                near,
                 210.0,
             );
             let up = right.cross(look_dir).normalize_or(Vec3::Y);
@@ -1002,7 +1046,13 @@ pub(crate) fn possess_fps_unit(
     cam.fps_smooth_pitch_lean = 0.0;
     cam.fps_cleg_last_warp_secs = -10.0;
     cam.fps_unit_air_landed = false;
+    cam.fps_fp_eye_local = None;
+    cam.fps_fp_ads_eye_local = None;
+    cam.fps_fp_anchor_turret = false;
+    cam.fps_fp_turret_offset_vxl = 0.0;
+    cam.fps_fp_clip_head_z = None;
     cam.fps_vm_muzzle_world = None;
+    cam.fps_vm_muzzle_alt_world = None;
     cam.fps_magnet_active = false;
     cam.fps_prev_hp_unit = None;
     cam.fps_prev_vet_rank = None;
@@ -1536,6 +1586,33 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
             .get(&hid)
             .copied()
     });
+    let inf_in_water = ent.category() == EntityCategory::Infantry
+        && !is_low_bridge_cell
+        && !air_capable
+        && raw_world_y <= gy + 0.08
+        && {
+            let cell_water = sim
+                .resolved_terrain()
+                .and_then(|t| t.cell(pos.rx(), pos.ry()))
+                .is_some_and(|c| {
+                    !c.bridge_facts.has_structural_bridge()
+                        && c.land_type == crate::rules::terrain_rules::LandType::Water as u8
+                });
+            let can_swim = rt.resources.rules.object(raw_type_name).is_some_and(|o| {
+                matches!(
+                    o.movement_zone,
+                    crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
+                        | crate::rules::locomotor_type::MovementZone::Amphibious
+                ) || matches!(
+                    o.speed_type,
+                    crate::rules::locomotor_type::SpeedType::Amphibious
+                )
+            });
+            let doing_swim = ent
+                .infantry_sprite_pose()
+                .is_some_and(|(d, _)| matches!(d, 16..=22));
+            doing_swim || (can_swim && cell_water)
+        };
     let eye_h = if let Some((_, kind, _)) = embarked_info {
         match kind {
             crate::sim::world::FpsEmbarkedKind::Garrison => embarked_host_bounds
@@ -1549,6 +1626,8 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         fps_eye_height_for_category(ent.category()) + 0.45
     } else if ent.category() == EntityCategory::Infantry && is_deployed {
         0.38
+    } else if inf_in_water {
+        0.22
     } else {
         fps_eye_height_for_category(ent.category())
     };
@@ -2217,9 +2296,18 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         h.y = 0.0;
         h.normalize_or(ray_dir)
     } else if !third_person {
-        // 1st-person shots (especially Sniper scope and ADS) trace strictly down the crosshair ray
-        // with zero lateral muzzle parallax.
-        ray_dir
+        // In vehicle/aircraft unit-model 1P, emit from calibrated muzzle toward crosshair target except at point-blank (< 1.2 cells).
+        let use_model_muzzle = state.match_state.input.camera_3d.fps_use_model_fp
+            && unit_cat != EntityCategory::Infantry
+            && state.match_state.input.camera_3d.fps_vm_muzzle_world.is_some()
+            && aim_world_pt.distance_squared(muzzle_world) > 1.44;
+        if use_model_muzzle {
+            (aim_world_pt - muzzle_world).normalize_or(ray_dir)
+        } else {
+            // 1st-person shots (infantry viewmodels, Sniper scope, and ADS) trace strictly down the crosshair ray
+            // with zero lateral muzzle parallax.
+            ray_dir
+        }
     } else {
         (aim_world_pt - muzzle_world).normalize_or(ray_dir)
     };
@@ -2237,7 +2325,16 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
         Vec3::new(wx, (base_y - 0.12).max(gy + 0.42), wz)
     } else if !third_person && !is_ballistic_missile && !bsub_torpedo {
         let _ = turret_dir_opt;
-        ray_orig + ray_dir * 0.28
+        let cam = &state.match_state.input.camera_3d;
+        if cam.fps_use_model_fp
+            && unit_cat != EntityCategory::Infantry
+            && cam.fps_vm_muzzle_world.is_some()
+            && aim_world_pt.distance_squared(muzzle_world) > 1.44
+        {
+            muzzle_world
+        } else {
+            ray_orig + ray_dir * 0.28
+        }
     } else {
         let _ = turret_dir_opt;
         muzzle_world

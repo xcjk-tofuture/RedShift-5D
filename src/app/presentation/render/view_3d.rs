@@ -1679,6 +1679,104 @@ pub(super) fn render_3d_tactical_pass(
         );
     }
 
+    // Sync unit-model First-Person camera parameters BEFORE computing `cam_state.matrices(...)` so zero-jitter 1P alignment holds on frame 0.
+    if state.match_state.input.camera_3d.fps_use_model_fp
+        && !state.match_state.input.camera_3d.fps_third_person
+        && let Some(uid) = fps_view_unit_id
+        && let (Some(rt), Some(frame)) = (sim_pres, state.match_state.sim_runtime.frame())
+        && let Some(ent) = frame.object(uid)
+    {
+        let cat = ent.category();
+        let interner = rt.simulation.interner();
+        let raw_t = interner.resolve(ent.type_ref());
+        let upper = raw_t.to_ascii_uppercase();
+        let unit_dep = cat == EntityCategory::Unit && ent.is_fully_deployed();
+        let rules_ref = &rt.resources.rules;
+        let cal_key_owned = if unit_dep {
+            rules_ref
+                .object(raw_t)
+                .and_then(|o| o.unloading_class.as_deref())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| upper.clone())
+        } else if upper == "SCHP"
+            && (ent.is_fully_deployed() || state.match_state.input.camera_3d.fps_unit_air_landed)
+        {
+            "SCHP_DEPLOYED".to_string()
+        } else {
+            upper.clone()
+        };
+        let fp_cal = world_3d.unit_fp_camera_calibration(&cal_key_owned).cloned();
+        let turret_off_vxl = rules_ref
+            .art()
+            .get(cal_key_owned.as_str())
+            .or_else(|| rules_ref.art().get(raw_t))
+            .map_or(0.0_f32, |a| a.turret_offset as f32 * 0.165_728_15);
+
+        let is_sniper_ads = state.match_state.input.camera_3d.fps_ads_held
+            && state.match_state.input.camera_3d.is_sniper_unit();
+        let cam = &mut state.match_state.input.camera_3d;
+        // Infantry keeps dedicated `viewmodels/*.glb` in 1P; vehicles & aircraft use unit-model 1P camera.
+        if is_sniper_ads || cat == EntityCategory::Infantry {
+            cam.fps_fp_eye_local = None;
+            cam.fps_fp_ads_eye_local = None;
+            cam.fps_fp_clip_head_z = None;
+            cam.fps_fp_anchor_turret = false;
+            cam.fps_fp_turret_offset_vxl = 0.0;
+        } else if let Some(cal) = fp_cal {
+            cam.fps_fp_eye_local = Some(Vec3::from_array(cal.eye));
+            cam.fps_fp_ads_eye_local = cal.ads_eye.map(Vec3::from_array);
+            cam.fps_fp_anchor_turret =
+                matches!(cal.anchor.to_ascii_lowercase().as_str(), "turret" | "barrel");
+            cam.fps_fp_turret_offset_vxl = turret_off_vxl;
+            cam.fps_fp_clip_head_z = cal.clip_head_z;
+            cam.fps_fp_near = cal.near.unwrap_or(0.035);
+            cam.fps_fp_follow_pitch = cal.follow_pitch;
+        } else {
+            let obj_t = rules_ref.object(&cal_key_owned).or_else(|| rules_ref.object(raw_t));
+            let voxel_id = voxel_image_id(&cal_key_owned, Some(rules_ref));
+            let model_opt = state
+                .match_state
+                .match_presentation
+                .unit_atlas
+                .as_ref()
+                .and_then(|atlas| atlas.model(&cal_key_owned).or_else(|| atlas.model(&voxel_id)));
+            let t_idx = object_voxel_turret_index(obj_t, ent.current_turret_index());
+            if let Some(m) = model_opt {
+                let (t_part, b_part) = m.gun_parts(t_idx);
+                if cat != EntityCategory::Aircraft
+                    && let Some(tp) = t_part.or(b_part)
+                    && let Some(l) = tp.vxl().limbs.first()
+                {
+                    let mid_y = (l.bounds[1] + l.bounds[4]) * 0.5;
+                    cam.fps_fp_eye_local =
+                        Some(Vec3::new(l.bounds[0] * 0.15, mid_y, l.bounds[5] + 2.8));
+                    cam.fps_fp_ads_eye_local =
+                        Some(Vec3::new(l.bounds[3] * 0.35, mid_y, l.bounds[5] + 1.4));
+                    cam.fps_fp_anchor_turret = true;
+                    cam.fps_fp_turret_offset_vxl = turret_off_vxl;
+                } else if let Some(l) = m.body().and_then(|b| b.vxl().limbs.first()) {
+                    let mid_x = l.bounds[0] + (l.bounds[3] - l.bounds[0]) * 0.35;
+                    let mid_y = (l.bounds[1] + l.bounds[4]) * 0.5;
+                    cam.fps_fp_eye_local = Some(Vec3::new(mid_x, mid_y, l.bounds[5] + 2.6));
+                    cam.fps_fp_ads_eye_local = None;
+                    cam.fps_fp_anchor_turret = false;
+                    cam.fps_fp_turret_offset_vxl = 0.0;
+                } else {
+                    cam.fps_fp_eye_local = None;
+                    cam.fps_fp_ads_eye_local = None;
+                    cam.fps_fp_anchor_turret = false;
+                }
+            } else {
+                cam.fps_fp_eye_local = None;
+                cam.fps_fp_ads_eye_local = None;
+                cam.fps_fp_anchor_turret = false;
+            }
+            cam.fps_fp_clip_head_z = None;
+            cam.fps_fp_near = 0.04;
+            cam.fps_fp_follow_pitch = false;
+        }
+    }
+
     // Build 3D camera matrices centered on target_cell's terrain height (or fixed plane when Tab locked)
     let cam_state = &state.match_state.input.camera_3d;
     let target_level = if !cam_state.fps_active && cam_state.rts_view_locked {
@@ -1793,12 +1891,14 @@ pub(super) fn render_3d_tactical_pass(
     let mut replaced_parachute_iso: Vec<[f32; 2]> = Vec::new();
     let mut cur_live_infantry: Vec<(u64, Vec3, f32)> = Vec::new();
     let mut vm_owned: Option<(String, [f32; 3], [f32; 3])> = None;
+    let mut fps_self_rendered_3d = false;
     let mut cur_live_enemies: HashSet<u64> = HashSet::new();
     let mut rts_enemy_hit_popups: Vec<(Vec3, i32, bool)> = Vec::new();
     let mut rendered_pentagons: HashSet<(i32, i32)> = HashSet::new();
     let mut hud_anchors: Vec<(Option<usize>, super::view_3d_hud::HudEntityAnchor)> = Vec::new();
     let mut tele_rail_tips: HashMap<u64, [Vec3; 2]> = HashMap::new();
     let mut unit_turret_tips: HashMap<u64, Vec3> = HashMap::new();
+    let mut unit_muzzle_tips: HashMap<u64, (Vec3, Option<Vec3>)> = HashMap::new();
     let mut rendered_entity_bounds: Vec<(u64, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     let expand_aabb_xform =
         |bmin: &mut Vec3, bmax: &mut Vec3, m: Mat4, lmin: [f32; 3], lmax: [f32; 3]| {
@@ -1863,7 +1963,14 @@ pub(super) fn render_3d_tactical_pass(
                     )
                 })
                 .map(|inv| (inv.kind(), inv.effect_tint_intensity(256, binary_frame_i32)));
-            if Some(entity.stable_id()) == fps_view_unit_id && !cam_state.fps_third_person {
+            let is_fps_sniper_ads_scope =
+                !cam_state.fps_third_person && cam_state.fps_ads_held && cam_state.is_sniper_unit();
+            let use_model_fp_for_entity =
+                cam_state.fps_use_model_fp && entity.category() != EntityCategory::Infantry;
+            if Some(entity.stable_id()) == fps_view_unit_id
+                && !cam_state.fps_third_person
+                && (!use_model_fp_for_entity || is_fps_sniper_ads_scope)
+            {
                 replaced_entity_ids.insert(entity.stable_id());
                 fps_self_hidden_screens.push(entity.pose.screen);
                 let pos = &entity.position;
@@ -2181,11 +2288,15 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 pos.ry() as f32 + pos.sub_y().to_num::<f32>() / 256.0
             };
+            let is_fps_self_view = Some(entity.stable_id()) == fps_view_unit_id;
+            let is_fps_self_1p = is_fps_self_view && !cam_state.fps_third_person;
             let is_fps_self_air_3p = Some(entity.stable_id()) == fps_unit_id
                 && cam_state.fps_third_person
                 && cam_state.fps_unit_air_capable
                 && !cam_state.fps_unit_air_landed;
-            let (entity_cx, entity_cz) = if is_fps_self_air_3p {
+            let use_fps_smoothed_pos =
+                (is_fps_self_1p && cam_state.fps_use_model_fp) || is_fps_self_air_3p;
+            let (entity_cx, entity_cz) = if use_fps_smoothed_pos {
                 (cam_state.target_cell[0], cam_state.target_cell[1])
             } else {
                 (raw_entity_cx, raw_entity_cz)
@@ -2202,7 +2313,7 @@ pub(super) fn render_3d_tactical_pass(
                 } else {
                     ground_y_center
                 });
-            let entity_world_y = if is_fps_self_air_3p
+            let entity_world_y = if use_fps_smoothed_pos
                 && let Some(smooth_y) = cam_state.fps_base_world_y
             {
                 smooth_y
@@ -2304,9 +2415,7 @@ pub(super) fn render_3d_tactical_pass(
             let mut shp_anchor_idx: Option<usize> = None;
             let mut replaced = false;
             let mut base_model_h = 0.0_f32;
-            let is_fps_self_3p = Some(entity.stable_id()) == fps_view_unit_id
-                && cam_state.fps_third_person
-                && directly_controlled;
+            let is_fps_self_ctrl = is_fps_self_view && directly_controlled;
             let slope_type = live_terrain
                 .and_then(|t| t.cell(pos.rx(), pos.ry()))
                 .map_or(0, |c| if c.slope_type <= 16 { c.slope_type } else { 0 });
@@ -2487,9 +2596,9 @@ pub(super) fn render_3d_tactical_pass(
                 let inf_prone = inf_prone && !inf_in_water;
                 let inf_water_submerge_frac: f32 = if inf_in_water {
                     if is_beach_cell && !is_water_cell {
-                        0.30
+                        0.24
                     } else {
-                        0.46
+                        0.14
                     }
                 } else {
                     0.0
@@ -2539,9 +2648,9 @@ pub(super) fn render_3d_tactical_pass(
                         if inf_firing { 26 } else if is_jumpjet_moving { 24 } else { 23 }
                     } else if inf_in_water && is_water_cell && !matches!(doing, 16..=22) {
                         if inf_firing { 22 } else if inf_moving { 17 } else { 16 }
-                    } else if Some(entity.stable_id()) == fps_view_unit_id && !cam_state.fps_third_person && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
+                    } else if is_fps_self_1p && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
                         4
-                    } else if Some(entity.stable_id()) == fps_view_unit_id && !cam_state.fps_third_person && inf_moving && !matches!(doing, 3 | 6 | 37) {
+                    } else if is_fps_self_1p && inf_moving && !matches!(doing, 3 | 6 | 37) {
                         3
                     } else {
                         doing
@@ -2590,18 +2699,28 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::from_rotation_x(pitch_lean) * Mat4::from_rotation_z(roll_sway),
                         )
                     } else if inf_in_water {
-                        let swim_bob = (anim_phase * 0.95).sin() * 0.022;
-                        let swim_pitch = if inf_firing {
-                            -(anim_phase.sin().abs() * 0.05)
+                        let swim_bob = if is_water_cell {
+                            (anim_phase * 1.1).sin() * 0.025
+                        } else {
+                            (anim_phase * 0.95).sin() * 0.020
+                        };
+                        let swim_pitch = if upper_id.contains("_SWIM_") || upper_id.contains("/SWIM/") { 0.0 } else if is_water_cell {
+                            if inf_firing {
+                                -0.78
+                            } else if inf_moving {
+                                -1.20
+                            } else {
+                                -0.96
+                            }
                         } else if inf_moving {
-                            -0.28
+                            -0.24
                         } else {
                             0.0
                         };
                         let swim_roll = if inf_moving {
-                            (anim_phase * 1.1).sin() * 0.12
+                            (anim_phase * 1.35).sin() * if is_water_cell { 0.22 } else { 0.10 }
                         } else {
-                            (anim_phase * 0.65).cos() * 0.03
+                            (anim_phase * 0.70).cos() * 0.05
                         };
                         (
                             swim_bob,
@@ -2953,7 +3072,7 @@ pub(super) fn render_3d_tactical_pass(
                         } else {
                             Mat4::IDENTITY
                         }
-                    } else if cat == EntityCategory::Aircraft && is_fps_self_3p {
+                    } else if cat == EntityCategory::Aircraft && is_fps_self_ctrl {
                         Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                             * Mat4::from_rotation_y(cam_state.fps_smooth_pitch_lean)
                             * Mat4::from_rotation_x(cam_state.fps_smooth_turn_bank)
@@ -2965,7 +3084,7 @@ pub(super) fn render_3d_tactical_pass(
                             entity.pose.angles[1],
                             entity.pose.angles[0],
                         )
-                    } else if is_fps_self_3p {
+                    } else if is_fps_self_ctrl {
                         compute_slope_rotation(effective_slope)
                             * Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                     } else {
@@ -3018,8 +3137,12 @@ pub(super) fn render_3d_tactical_pass(
                     };
                     let effective_submerge_frac = inf_water_submerge_frac.max(sea_lurk_submerge_frac);
                     let effective_water_clip = inf_in_water || sea_lurk_clip;
-                    let draw_world_y =
-                        entity_world_y + pose_lift_y - model_h * effective_submerge_frac;
+                    let draw_world_y = if inf_in_water && is_water_cell {
+                        // VXL water swimmer depth/pitch/bob is positioned around torso center in `vxl_pose_rot`.
+                        entity_world_y
+                    } else {
+                        entity_world_y + pose_lift_y - model_h * effective_submerge_frac
+                    };
                     let draw_vxl_tint_alpha = if sea_lurk_clip {
                         [
                             vxl_tint_alpha[0] * 0.78,
@@ -3056,6 +3179,20 @@ pub(super) fn render_3d_tactical_pass(
                                 [0.62, 0.90, 1.0, ripple_a],
                                 0.025,
                             );
+                        }
+                    }
+                    if is_fps_self_1p {
+                        fps_self_hidden_screens.push(entity.pose.screen);
+                        fps_self_hidden_screens.push([iso_x, iso_y]);
+                        fps_self_world_xz = Some([entity_cx, entity_cz]);
+                        fps_self_rendered_3d = true;
+                        if let Some(cut_z) = cam_state.fps_fp_clip_head_z {
+                            slice_params = [
+                                0.0,
+                                entity_world_y + cut_z * VXL_TO_WORLD_SCALE,
+                                0.0,
+                                3.0,
+                            ];
                         }
                     }
                     let anchor = Mat4::from_translation(Vec3::new(entity_cx, draw_world_y, entity_cz))
@@ -3328,6 +3465,7 @@ pub(super) fn render_3d_tactical_pass(
                     let attacking = rec_active
                         || (i64::from(sim.session().binary_frame()) - entity.last_fire_frame.frame())
                             <= 18;
+                    let mut muzzle_pose = pose_extra_rot;
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
                         if is_nuke_silo && limb_idx == 1 && nuke_open_frame <= 0 {
                             continue;
@@ -3411,25 +3549,63 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::IDENTITY
                         };
                         let key = VoxelMeshKey::new(&upper_id, 0, 0, limb_idx);
-                        let vxl_pose_rot = if inf_in_water {
-                            let p = if inf_firing {
-                                -(anim_phase.sin().abs() * 0.05)
-                            } else if inf_moving {
-                                0.26
+                        let limb_bounds = world_3d.voxel_limb_local_bounds(&key);
+                        let vxl_pose_rot = if inf_in_water && !upper_id.contains("_SWIM_") && !upper_id.contains("/SWIM/") {
+                            if is_water_cell {
+                                let p = if inf_firing {
+                                    0.72
+                                } else if inf_moving {
+                                    1.26
+                                } else {
+                                    0.94
+                                };
+                                let r = if inf_moving {
+                                    (anim_phase * 1.15).sin() * 0.24
+                                } else {
+                                    (anim_phase * 0.65).cos() * 0.05
+                                };
+                                let yaw_wiggle = if inf_moving {
+                                    (anim_phase * 1.15).cos() * 0.07
+                                } else {
+                                    0.0
+                                };
+                                let center_vxl = limb_bounds
+                                    .map(|(lmin, lmax)| {
+                                        let xform = missile_lift_xf * local;
+                                        let a = xform.transform_point3(Vec3::from_array(lmin));
+                                        let b = xform.transform_point3(Vec3::from_array(lmax));
+                                        (a + b) * 0.5
+                                    })
+                                    .unwrap_or(Vec3::new(0.0, 0.0, 12.0));
+                                let target_z = if inf_firing {
+                                    0.8 + (anim_phase * 0.8).sin() * 0.35
+                                } else if inf_moving {
+                                    -0.4 + (anim_phase * 1.15).sin() * 0.60
+                                } else {
+                                    0.2 + (anim_phase * 0.70).sin() * 0.45
+                                };
+                                Mat4::from_translation(Vec3::new(0.0, 0.0, target_z))
+                                    * Mat4::from_rotation_z(yaw_wiggle)
+                                    * Mat4::from_rotation_y(p)
+                                    * Mat4::from_rotation_x(r)
+                                    * Mat4::from_translation(-center_vxl)
                             } else {
-                                0.0
-                            };
-                            let r = if inf_moving {
-                                (anim_phase * 1.1).sin() * 0.12
-                            } else {
-                                (anim_phase * 0.65).cos() * 0.03
-                            };
-                            Mat4::from_rotation_y(p) * Mat4::from_rotation_x(r)
+                                let p = if inf_moving { 0.18 } else { 0.0 };
+                                let r = if inf_moving {
+                                    (anim_phase * 1.35).sin() * 0.09
+                                } else {
+                                    (anim_phase * 0.70).cos() * 0.04
+                                };
+                                Mat4::from_rotation_y(p) * Mat4::from_rotation_x(r)
+                            }
                         } else {
                             pose_extra_rot
                         };
+                        if limb_idx == 0 && cat == EntityCategory::Infantry {
+                            muzzle_pose = vxl_pose_rot;
+                        }
                         let part_mat = anchor * body_rot * vxl_pose_rot * missile_lift_xf * local;
-                        if let Some((lmin, lmax)) = world_3d.voxel_limb_local_bounds(&key) {
+                        if let Some((lmin, lmax)) = limb_bounds {
                             expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, part_mat, lmin, lmax);
                         }
                         voxel_draws.push((
@@ -3441,6 +3617,53 @@ pub(super) fn render_3d_tactical_pass(
                                 slice_params,
                             },
                         ));
+                    }
+                    let raw_type_upper = raw_type.to_ascii_uppercase();
+                    let cal_key = if cat == EntityCategory::Infantry && inf_deployed_pose {
+                        if raw_type_upper == "E1" {
+                            "E1_DEPLOYED"
+                        } else if raw_type_upper == "GGI" {
+                            "GGI_DEPLOYED"
+                        } else {
+                            raw_type_upper.as_str()
+                        }
+                    } else {
+                        raw_type_upper.as_str()
+                    };
+                    let cal_alias = match cal_key {
+                        "SEAL" => Some("GHOST"),
+                        "ROCK" | "JJET" => Some("JUMPJET"),
+                        "BRUT" => Some("BRUTE"),
+                        _ => None,
+                    };
+                    if let Some(cal) = world_3d
+                        .unit_muzzle_calibration(cal_key)
+                        .or_else(|| cal_alias.and_then(|k| world_3d.unit_muzzle_calibration(k)))
+                    {
+                        let turret_xf = if cal.anchor != "body" && upper_id == "NAFLAK" {
+                            let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
+                            voxel_body_facing(tstep) * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
+                        } else if cal.anchor != "body" && upper_id == "GTGCAN" {
+                            let piv = Vec3::new(-5.5, -5.2, 0.0);
+                            let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
+                            Mat4::from_translation(piv)
+                                * voxel_body_facing(tstep)
+                                * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
+                                * Mat4::from_translation(-piv)
+                        } else {
+                            Mat4::IDENTITY
+                        };
+                        let m_world = anchor * body_rot * muzzle_pose * turret_xf;
+                        let [primary_delta, alt_delta] = cal.pose_offsets.get(&upper_id)
+                            .copied().unwrap_or_default();
+                        let p1 = m_world.transform_point3(
+                            Vec3::from_array(cal.primary) + Vec3::from_array(primary_delta),
+                        );
+                        let p2 = cal.alt.map(|a| m_world.transform_point3(
+                            Vec3::from_array(a) + Vec3::from_array(alt_delta),
+                        ));
+                        unit_muzzle_tips.insert(entity.stable_id(), (p1, p2));
+                        unit_turret_tips.insert(entity.stable_id(), p1);
                     }
                     if let Some(flag_mesh) = national_flag
                         && world_3d.custom_glb_max_y(device, queue, batch_renderer, flag_mesh).is_some()
@@ -3732,7 +3955,7 @@ pub(super) fn render_3d_tactical_pass(
                         slope_type
                     };
                     let base_body_rot = if cat == EntityCategory::Aircraft {
-                        if is_fps_self_3p {
+                        if is_fps_self_ctrl {
                             Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                                 * Mat4::from_rotation_y(cam_state.fps_smooth_pitch_lean)
                                 * Mat4::from_rotation_x(cam_state.fps_smooth_turn_bank)
@@ -3747,7 +3970,7 @@ pub(super) fn render_3d_tactical_pass(
                         }
                     } else if cat == EntityCategory::Structure {
                         Mat4::IDENTITY
-                    } else if is_fps_self_3p {
+                    } else if is_fps_self_ctrl {
                         compute_slope_rotation(vxl_slope)
                             * Mat4::from_rotation_z(-cam_state.fps_smooth_body_yaw)
                     } else {
@@ -3755,7 +3978,7 @@ pub(super) fn render_3d_tactical_pass(
                     };
                     let body_rot = if cat == EntityCategory::Aircraft || cat == EntityCategory::Structure {
                         base_body_rot
-                    } else if is_fps_self_3p {
+                    } else if is_fps_self_ctrl {
                         if crate::map::voxel_pose::voxel_tilt_applies(pose_angles) {
                             let (lift, tilt) = crate::map::voxel_pose::voxel_tilt_frame(
                                 pose_angles,
@@ -3868,6 +4091,22 @@ pub(super) fn render_3d_tactical_pass(
 
                     let eid_cur = entity.stable_id();
                     let raw_upper_vxl = raw_type.to_ascii_uppercase();
+                    let vxl_draw_slice_params = if is_fps_self_1p
+                        && let Some(cut_z) = cam_state.fps_fp_clip_head_z
+                    {
+                        [0.0, entity_world_y + cut_z * VXL_TO_WORLD_SCALE, 0.0, 3.0]
+                    } else {
+                        sea_slice_params
+                    };
+                    if is_fps_self_1p {
+                        let levels_y = entity_world_y / ELEVATION_TO_WORLD;
+                        let ix = (entity_cx - entity_cz) * 30.0;
+                        let iy = (entity_cx + entity_cz) * 15.0 + 30.0 - levels_y * 15.0;
+                        fps_self_hidden_screens.push(entity.pose.screen);
+                        fps_self_hidden_screens.push([ix, iy]);
+                        fps_self_world_xz = Some([entity_cx, entity_cz]);
+                        fps_self_rendered_3d = true;
+                    }
                     let is_rotor_unit = cat == EntityCategory::Aircraft
                         || drawn_object_type.is_some_and(|o| {
                             o.turret_spins
@@ -3954,7 +4193,7 @@ pub(super) fn render_3d_tactical_pass(
                                     model: final_mat.to_cols_array_2d(),
                                     tint_alpha: sea_tint_alpha,
                                     remap_and_pal: [remap_row, 0],
-                                    slice_params: sea_slice_params,
+                                    slice_params: vxl_draw_slice_params,
                                 },
                             ));
                         }
@@ -3982,6 +4221,9 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         0
                     };
+                    let body_mat = body_anchor * body_rot;
+                    let mut turret_mat: Option<Mat4> = None;
+                    let mut barrel_mat: Option<Mat4> = None;
                     if !replaced && let Some(body) = model.body() {
                         push_part(body, 0, 0, body_anchor, body_rot, rotor_hva_frame);
                     }
@@ -4020,7 +4262,7 @@ pub(super) fn render_3d_tactical_pass(
                                 * Mat4::from_rotation_z(
                                     (now_secs as f32 * 18.0) + entity.stable_id() as f32,
                                 )
-                        } else if is_fps_self_3p {
+                        } else if is_fps_self_ctrl {
                             chassis_rock
                                 * compute_slope_rotation(vxl_slope)
                                 * Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
@@ -4048,12 +4290,13 @@ pub(super) fn render_3d_tactical_pass(
                         };
                         let v3_reloading = drawn_upper == "V3"
                             && (entity.voxel_recoil().1
-                                || (is_fps_self_3p
+                                || (is_fps_self_ctrl
                                     && (0.0..1.5)
                                         .contains(&(now_secs - cam_state.fps_last_shot_secs))));
                         if let Some(t) = turret_part
                             && !v3_reloading
                         {
+                            turret_mat = Some(turret_anchor * turret_pose);
                             push_part(t, 1, turret_index, turret_anchor, turret_pose, part_frame);
                         }
                         if let Some(b) = barrel_part {
@@ -4079,50 +4322,70 @@ pub(super) fn render_3d_tactical_pass(
                             } else {
                                 turret_pose * barrel_spin
                             };
+                            barrel_mat = Some(turret_anchor * barrel_pose);
                             push_part(b, 2, turret_index, turret_anchor, barrel_pose, part_frame);
                         }
-                        if gat_firing
-                            && fog_visible
-                            && let Some(&tip) = unit_turret_tips.get(&eid_cur)
-                        {
-                            let just_fired = entity.voxel_recoil().1
-                                || (i64::from(binary_frame_i32) - entity.last_fire_frame.frame()) <= 4;
-                            if just_fired {
-                                let (flash_r, flash_col) = match gat_stage {
-                                    0 => (0.16, [1.0, 0.86, 0.38, 0.85]),
-                                    1 => (0.24, [1.0, 0.64, 0.18, 0.92]),
-                                    _ => (0.34, [1.0, 0.44, 0.12, 0.98]),
-                                };
-                                push_glow_disc(
+                    }
+                    if let Some(cal) = world_3d
+                        .unit_muzzle_calibration(&drawn_upper)
+                        .or_else(|| world_3d.unit_muzzle_calibration(&raw_upper_vxl))
+                    {
+                        let m_world = match cal.anchor.to_ascii_lowercase().as_str() {
+                            "barrel" => barrel_mat.or(turret_mat).unwrap_or(body_mat),
+                            "turret" => turret_mat.unwrap_or(body_mat),
+                            _ => body_mat,
+                        };
+                        let p1 = m_world.transform_point3(Vec3::from_array(cal.primary));
+                        let p2 = cal.alt.map(|a| m_world.transform_point3(Vec3::from_array(a)));
+                        unit_muzzle_tips.insert(eid_cur, (p1, p2));
+                        unit_turret_tips.insert(eid_cur, p1);
+                    }
+                    if gat_firing
+                        && fog_visible
+                        && let Some(&tip) = unit_turret_tips.get(&eid_cur)
+                    {
+                        let just_fired = entity.voxel_recoil().1
+                            || (i64::from(binary_frame_i32) - entity.last_fire_frame.frame()) <= 4;
+                        if just_fired {
+                            let (flash_r, flash_col) = match gat_stage {
+                                0 => (0.20, [1.0, 0.86, 0.38, 0.88]),
+                                1 => (0.28, [1.0, 0.64, 0.18, 0.94]),
+                                _ => (0.38, [1.0, 0.44, 0.12, 0.98]),
+                            };
+                            let roll = (now_secs as f32) * 31.0 + (eid_cur as f32) * 1.7;
+                            push_muzzle_star(
+                                &mut fx_add_verts,
+                                tip,
+                                flash_r,
+                                cam_right,
+                                cam_up,
+                                flash_col,
+                                roll,
+                                if gat_stage >= 2 { 6.0 } else { 5.0 },
+                            );
+                            if gat_stage >= 2 {
+                                push_muzzle_star(
                                     &mut fx_add_verts,
                                     tip,
-                                    flash_r,
+                                    0.22,
                                     cam_right,
                                     cam_up,
-                                    flash_col,
-                                );
-                                if gat_stage >= 2 {
-                                    push_glow_disc(
-                                        &mut fx_add_verts,
-                                        tip,
-                                        0.18,
-                                        cam_right,
-                                        cam_up,
-                                        [1.0, 0.96, 0.78, 0.95],
-                                    );
-                                }
-                            }
-                            if gat_stage >= 2 || gat_val >= 350 {
-                                let heat_pulse = 0.72 + 0.28 * ((now_secs as f32) * 22.0).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    tip,
-                                    0.15 * heat_pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [1.0, 0.30, 0.06, 0.62 * heat_pulse],
+                                    [1.0, 0.96, 0.78, 0.95],
+                                    roll + 0.52,
+                                    6.0,
                                 );
                             }
+                        }
+                        if gat_stage >= 2 || gat_val >= 350 {
+                            let heat_pulse = 0.72 + 0.28 * ((now_secs as f32) * 22.0).sin();
+                            push_glow_disc(
+                                &mut fx_add_verts,
+                                tip,
+                                0.15 * heat_pulse,
+                                cam_right,
+                                cam_up,
+                                [1.0, 0.30, 0.06, 0.62 * heat_pulse],
+                            );
                         }
                     }
                     // Render docked warheads directly on Dreadnought `DREDWO` lying flat
@@ -5295,11 +5558,16 @@ pub(super) fn render_3d_tactical_pass(
                 );
                 continue;
             }
-            if is_new {
+            if is_new && let Some(&(m1, m2)) = unit_muzzle_tips.get(&projectile.source_id()) {
+                let muz = match m2 {
+                    Some(alt) if world_3d.vfx.next_muzzle_parity(projectile.source_id()) => alt,
+                    _ => m1,
+                };
                 world_3d
                     .vfx
-                    .spawn_fps_impact(p_world, [1.0, 0.82, 0.30], false, false);
+                    .register_projectile_muzzle_shift(proj_id, muz - p_world);
             }
+            let p_world = p_world + world_3d.vfx.projectile_visual_offset(proj_id);
             // Classify the live bullet so missiles/bombs/flak never fall back to
             // a flat straight tracer. Velocity-derived heading (not the previous
             // frame's position delta) keeps newly spawned rounds aligned, and
@@ -5757,10 +6025,22 @@ pub(super) fn render_3d_tactical_pass(
             {
                 continue;
             }
-            let mut from = projectile_coord_to_world(ev.fire_coord);
-            let min_fy = sample_terrain_world_y(live_terrain, from.x, from.z) + 0.14;
-            if from.y < min_fy {
-                from.y = min_fy;
+            let mut from = if let Some(&(m1, m2)) = unit_muzzle_tips.get(&ev.attacker_id) {
+                match m2 {
+                    Some(alt) if world_3d.vfx.next_muzzle_parity(ev.attacker_id) => alt,
+                    _ => m1,
+                }
+            } else {
+                let mut f = projectile_coord_to_world(ev.fire_coord);
+                let min_fy = sample_terrain_world_y(live_terrain, f.x, f.z) + 0.14;
+                if f.y < min_fy {
+                    f.y = min_fy;
+                }
+                f
+            };
+            let min_fy_cal = sample_terrain_world_y(live_terrain, from.x, from.z) + 0.06;
+            if from.y < min_fy_cal {
+                from.y = min_fy_cal;
             }
             let to = match ev.target {
                 crate::sim::combat::TargetKind::Entity(tid) => {
@@ -5934,10 +6214,11 @@ pub(super) fn render_3d_tactical_pass(
         };
         for (_, wave) in rt.simulation.waves().iter() {
             if wave.wave_type() == 3 {
-                // In 1st-person FPS Magnetron, twin ribbons are emitted directly from the viewmodel rails.
+                // In 1st-person FPS Magnetron, skip world ribbons only for legacy GLB viewmodel.
                 if wave.owner_id().is_some()
                     && wave.owner_id() == fps_unit_id
                     && !cam_state.fps_third_person
+                    && !cam_state.fps_use_model_fp
                 {
                     continue;
                 }
@@ -6027,8 +6308,21 @@ pub(super) fn render_3d_tactical_pass(
             )
         })
     };
+    let snap_beam_origin = |raw_from: Vec3| -> Vec3 {
+        let mut best: Option<(f32, Vec3)> = None;
+        for &(m1, _m2) in unit_muzzle_tips.values() {
+            let dx = m1.x - raw_from.x;
+            let dz = m1.z - raw_from.z;
+            let dy = (m1.y - raw_from.y).abs();
+            let d2_xz = dx * dx + dz * dz;
+            if d2_xz <= 1.0 && dy <= 1.2 && best.is_none_or(|(b, _)| d2_xz < b) {
+                best = Some((d2_xz, m1));
+            }
+        }
+        best.map_or(raw_from, |(_, p)| p)
+    };
     for (from_c, to_c, inner, outer, fade_t, width) in presentation.lasers.raw_beams() {
-        let from = projectile_coord_to_world(from_c);
+        let from = snap_beam_origin(projectile_coord_to_world(from_c));
         let to = projectile_coord_to_world(to_c);
         if !beam_fog_visible(from) && !beam_fog_visible(to) {
             continue;
@@ -6046,13 +6340,33 @@ pub(super) fn render_3d_tactical_pass(
                 f32::from(out_rgb[2]) / 255.0,
                 fade_t * 0.65,
             ];
-            push_beam_segment(&mut fx_add_verts, from, to, cam_forward, width.max(0.14), out_f);
+            push_beam_segment(&mut fx_add_verts, from, to, cam_forward, width.clamp(0.06, 0.14), out_f);
         }
-        push_beam_segment(&mut fx_add_verts, from, to, cam_forward, width.max(0.06), in_f);
+        push_beam_segment(&mut fx_add_verts, from, to, cam_forward, (width * 0.38).clamp(0.022, 0.055), in_f);
+        if fade_t > 0.25 {
+            push_star_flare(
+                &mut fx_add_verts,
+                from,
+                width.clamp(0.075, 0.16) * 1.55,
+                cam_right,
+                cam_up,
+                [in_f[0], in_f[1], in_f[2], fade_t * 0.85],
+                0.0,
+            );
+            push_star_flare(
+                &mut fx_add_verts,
+                to,
+                width.clamp(0.075, 0.16) * 1.9,
+                cam_right,
+                cam_up,
+                [in_f[0], in_f[1], in_f[2], fade_t * 0.90],
+                0.35,
+            );
+        }
     }
 
     for (from_c, to_c, phase, decay, alt, colors) in presentation.electric_bolts.raw_bolts() {
-        let from = projectile_coord_to_world(from_c);
+        let from = snap_beam_origin(projectile_coord_to_world(from_c));
         let to = projectile_coord_to_world(to_c);
         if !beam_fog_visible(from) && !beam_fog_visible(to) {
             continue;
@@ -6068,7 +6382,7 @@ pub(super) fn render_3d_tactical_pass(
     }
 
     for (from_c, to_c, color, progress, duration, _eruption) in presentation.radiation_beams.raw_beams() {
-        let from = projectile_coord_to_world(from_c);
+        let from = snap_beam_origin(projectile_coord_to_world(from_c));
         let to = projectile_coord_to_world(to_c);
         if !beam_fog_visible(from) && !beam_fog_visible(to) {
             continue;
@@ -7194,6 +7508,7 @@ pub(super) fn render_3d_tactical_pass(
         .collect();
     let vm_input = if state.match_state.input.camera_3d.fps_active
         && !state.match_state.input.camera_3d.fps_third_person
+        && (!state.match_state.input.camera_3d.fps_use_model_fp || !fps_self_rendered_3d)
         && !(state.match_state.input.camera_3d.fps_ads_held
             && state.match_state.input.camera_3d.is_sniper_unit())
     {
@@ -7340,8 +7655,22 @@ pub(super) fn render_3d_tactical_pass(
                 dirty_sim_bounds.push((eid, lmin, lmax));
             }
         }
-        cam_3d.fps_vm_muzzle_world = vm_muzzle_world;
-        cam_3d.fps_vm_muzzle_alt_world = vm_muzzle_alt_world;
+        if let Some(fps_uid) = fps_view_unit_id
+            && let Some(&(m1, m2)) = unit_muzzle_tips.get(&fps_uid)
+        {
+            cam_3d.fps_vm_muzzle_world = Some(m1);
+            cam_3d.fps_vm_muzzle_alt_world = m2;
+        } else if let Some(fps_uid) = fps_view_unit_id
+            && cam_3d.fps_use_model_fp
+            && fps_self_rendered_3d
+            && let Some(&tip) = unit_turret_tips.get(&fps_uid)
+        {
+            cam_3d.fps_vm_muzzle_world = Some(tip);
+            cam_3d.fps_vm_muzzle_alt_world = None;
+        } else {
+            cam_3d.fps_vm_muzzle_world = vm_muzzle_world;
+            cam_3d.fps_vm_muzzle_alt_world = vm_muzzle_alt_world;
+        }
         if cam_3d.fps_unit_type_upper == "TELE" && cam_3d.fps_magnet_active {
             vm_magnet_target_world = cam_3d.fps_magnet_target_world;
         }

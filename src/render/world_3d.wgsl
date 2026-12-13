@@ -478,9 +478,14 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
     var lit = shade_surface_style(encoded * in.tint_alpha.rgb, n, cam.params.z, cam.params.w, false);
     var alpha = in.tint_alpha.a;
 
-    // Waterline clip for swimming / wading units (slice_params.w ~= 2.0) and
+    // Clean first-person roof/hatch cutout (slice_params.w ~= 3.0),
+    // waterline clip for swimming / wading units (slice_params.w ~= 2.0), and
     // holographic / welding scanline construction & selling slice (w ~= +/-1.0)
-    if abs(in.slice_params.w - 2.0) < 0.25 {
+    if in.slice_params.w > 2.5 {
+        if in.world_pos.y > in.slice_params.y {
+            discard;
+        }
+    } else if abs(in.slice_params.w - 2.0) < 0.25 {
         let water_y = in.slice_params.y;
         let dy = in.world_pos.y - water_y;
         if dy < 0.0 {
