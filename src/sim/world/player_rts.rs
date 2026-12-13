@@ -996,6 +996,9 @@ impl Simulation {
         let superweapon_opt =
             best_placeable_building(&|ty| i32::from(ty.super_weapon.is_some()));
 
+        // Reuse the existing pass. Keep one weight per armor class, not an
+        // enemy list per production candidate. Distant sightings count less.
+        let mut pressure = BTreeMap::<usize, i32>::new();
         let (enemy_near_base, enemy_air_exists) = {
             let mut near_base = false;
             let mut air_exists = false;
@@ -1013,6 +1016,17 @@ impl Simulation {
                 }
                 if actor.category() == EntityCategory::Aircraft {
                     air_exists = true;
+                }
+                let pos = (actor.position.rx(), actor.position.ry());
+                if matches!(actor.category(), EntityCategory::Infantry | EntityCategory::Unit)
+                    && self.fog.is_cell_visible(owner, pos.0, pos.1)
+                    && !self.fog.is_cell_gap_covered(owner, pos.0, pos.1)
+                    && let Some(enemy) = self.entity_object_type(actor, rules)
+                    && combat_type(enemy)
+                {
+                    let weight = if squads::cell_distance(base_center, pos) <= DEFEND_RADIUS { 3 } else { 1 };
+                    let bucket = pressure.entry(enemy.armor_id().index()).or_default();
+                    *bucket = (*bucket + weight).min(60);
                 }
                 if matches!(
                     actor.category(),
@@ -1103,6 +1117,27 @@ impl Simulation {
             0
         };
 
+        // Fund the next income unit before parallel queues consume the balance.
+        // Use the actual sidebar price and only reserve when a miner can be ordered.
+        let miner_target = (refineries * 2).clamp(0, 4);
+        let grow_income = gatherers < miner_target
+            && (gatherers < refineries
+                || (vehicle_count >= 1 && !enemy_near_base)
+                || vehicle_count >= 4);
+        let miner_reserve = if has_conyard && war_factories > 0 && grow_income
+            && can_queue(self, ProductionCategory::Vehicle)
+        {
+            choices.iter().filter(|option| {
+                option.queue_category == ProductionCategory::Vehicle
+                    && option.enabled && !option.at_build_limit
+                    && rules.object(self.interner.resolve(option.type_id))
+                        .is_some_and(|ty| ty.resource_gatherer && !ty.naval)
+            }).map(|option| option.cost).min().unwrap_or(0)
+        } else {
+            0
+        };
+        let effective_econ_reserve = effective_econ_reserve.max(miner_reserve);
+
         let need_tech_power = bld_counts.radars >= 1
             && bld_counts.tech_centers == 0
             && tech_opt
@@ -1145,7 +1180,8 @@ impl Simulation {
                 refinery_opt
             } else if bld_counts.radars == 0 && radar_opt.is_some() {
                 radar_opt
-            } else if war_factories < 2 && war_factory_placeable_opt.is_some() {
+            } else if war_factories < 2 && vehicle_count >= 5 && !enemy_near_base
+                && gatherers >= 3 && spendable >= 3000 && war_factory_placeable_opt.is_some() {
                 war_factory_placeable_opt
             } else if need_tech_power && power_opt.is_some() {
                 power_opt
@@ -1164,6 +1200,7 @@ impl Simulation {
             } else if bld_counts.airfields == 0 && airfield_opt.is_some() {
                 airfield_opt
             } else if war_factories < wf_target
+                && gatherers >= 3 && vehicle_count >= 5 && !enemy_near_base
                 && let Some(wf_opt) = war_factory_placeable_opt
                 && spendable >= wf_opt.cost + 600
             {
@@ -1231,7 +1268,7 @@ impl Simulation {
             && spendable >= 800;
         let saving_for_expansion = ((bld_counts.radars >= 1
             && refineries >= 2
-            && war_factories < 2
+            && war_factories < 2 && gatherers >= 3 && vehicle_count >= 5
             && war_factory_placeable_opt.is_some())
             || need_econ_tech
             || (bld_counts.tech_centers >= 1
@@ -1290,9 +1327,11 @@ impl Simulation {
             && !power_short
             && refineries >= 1
             && bld_counts.barracks >= 1
-            && (enemy_near_base || spendable >= 2600);
+            && (enemy_near_base || (vehicle_count < 3 && spendable >= 3400));
         let defense_cap = if bld_counts.tech_centers >= 1 {
             (4 + ref_usize + wf_usize).clamp(6, 14)
+        } else if war_factories >= 1 && gatherers < 3 && !enemy_near_base {
+            2
         } else if war_factories >= 1 {
             (2 + ref_usize).max(4)
         } else if early_rush_defense {
@@ -1396,7 +1435,7 @@ impl Simulation {
         let need_extra_harvester = war_factories > 0
             && refineries > 0
             && gatherers < harvester_wanted
-            && (gatherers < refineries || vehicle_count >= 4);
+            && grow_income;
 
         // When a War Factory stands and is ready to produce, reserve up to one
         // desired combat vehicle's cost (or Tier-3 tank when Battle Lab is up) so
@@ -1423,6 +1462,7 @@ impl Simulation {
                             vehicle_count,
                             enemy_air_exists,
                             bld_counts.tech_centers,
+                            &pressure,
                         ),
                         option.cost,
                     ))
@@ -1509,13 +1549,19 @@ impl Simulation {
                 let need_specialists =
                     has_specialist_infantry && specialist_count < (vehicle_count / 2).clamp(4, 6);
                 let need_aa_infantry = aa_count == 0 && bld_counts.aa_defenses == 0;
-                if infantry_count >= cap && !need_specialists && !need_aa_infantry {
+                if infantry_count >= cap && !need_specialists && !need_aa_infantry
+                    && !(enemy_near_base && combat_total < 8)
+                {
                     continue;
                 }
             }
             let category_reserve = if category == ProductionCategory::Infantry && war_factories > 0
             {
-                base_reserve.max(vehicle_reserve)
+                if enemy_near_base && combat_total < 6 {
+                    effective_econ_reserve
+                } else {
+                    base_reserve.max(vehicle_reserve)
+                }
             } else {
                 base_reserve
             };
@@ -1549,6 +1595,7 @@ impl Simulation {
                             vehicle_count,
                             enemy_air_exists,
                             bld_counts.tech_centers,
+                            &pressure,
                         ),
                             option.cost,
                         ))
@@ -1590,13 +1637,15 @@ impl Simulation {
                             return false;
                         }
                     }
-                    if has_specialist_infantry && option.cost < 250 {
-                        return false;
-                    }
+                    // Cheap basic infantry can occupy buildings and remain useful when
+                    // a specialist exists but is not affordable after reserves.
                     let name = self.interner.resolve(option.type_id);
                     let priority =
                         economy_budget.is_some_and(|plan| plan.protects_unit(rules, name));
-                    may_spend_reserved(spendable, option.cost, category_reserve, priority)
+                    let recover_income = category == ProductionCategory::Vehicle
+                        && miner_reserve > 0 && need_extra_harvester
+                        && rules.object(name).is_some_and(|ty| ty.resource_gatherer);
+                    may_spend_reserved(spendable, option.cost, category_reserve, priority || recover_income)
                 })
                 .filter_map(|option| {
                     let name = self.interner.resolve(option.type_id);
@@ -1625,8 +1674,10 @@ impl Simulation {
                             vehicle_count,
                             enemy_air_exists,
                             bld_counts.tech_centers,
+                            &pressure,
                         );
-                        Some((1_i32, -score, -option.cost, option.cost, option.type_id))
+                        let score = score + if ty.occupier && count_owned < 2 { 400 } else { 0 };
+                        Some((1_i32, -score, option.cost, option.cost, option.type_id))
                     } else {
                         None
                     }
@@ -4511,6 +4562,7 @@ fn strategic_army_score(
     vehicle_count: usize,
     enemy_air_exists: bool,
     tech_centers: usize,
+    pressure: &BTreeMap<usize, i32>,
 ) -> i32 {
     let (anti_air, ground, damage) = weapon_capabilities(rules, ty);
     let is_vehicle = matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle);
@@ -4570,13 +4622,35 @@ fn strategic_army_score(
             0
         };
     let rof = primary_weapon.map_or(45, |w| w.rof.max(15));
-    let firepower = damage.max(0).saturating_mul(60) / rof;
+    let firepower = damage.clamp(0, 500).saturating_mul(60) / rof;
     let hp_score = ty.strength.max(0);
     let repeat_penalty = i32::try_from(count_owned.min(12))
         .unwrap_or(12)
         .saturating_mul(180);
-    (firepower.saturating_mul(3)
-        + hp_score
+    // Blend absolute strength with value per credit. A fixed overhead keeps
+    // cheap bodies from crowding out counters and late-game specialists.
+    let value = (firepower * 3 + hp_score.clamp(0, 2000)).saturating_mul(900)
+        / ty.cost.max(1).saturating_add(300);
+    // Blend in effectiveness against observed units. A neutral prior and a
+    // bounded bonus prevent a single scout from displacing the core army.
+    let counter = if ground && !pressure.is_empty()
+        && let Some(wh) = primary_weapon.and_then(|w| rules.weapon_warhead(w))
+    {
+        let mut weighted = 0_i64;
+        let mut total = 6_i64;
+        for (&index, &weight) in pressure {
+            let armor = crate::rules::armor::ArmorId::from_index(index);
+            let multiplier = f64::from_bits(wh.interaction(armor).multiplier().bits());
+            let percent = (multiplier * 100.0).clamp(0.0, 180.0) as i64;
+            weighted += (percent - 75) * i64::from(weight);
+            total += i64::from(weight);
+        }
+        (weighted * 12 / total).clamp(-800, 950) as i32
+    } else {
+        0
+    };
+    (firepower.saturating_mul(2)
+        + hp_score / 2 + value.min(1500) + counter
         + aa_bonus
         + ground_bonus
         + armor_backbone
@@ -4761,7 +4835,7 @@ mod tests {
                 67,
                 TickLane::Ordinary,
                 false,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
             .unwrap();
             if sim.substrate.entities.values().any(|building| {
@@ -5298,7 +5372,7 @@ mod tests {
             67,
             TickLane::Ordinary,
             false,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         let cur = production::credits_for_owner(&sim, "Americans");
@@ -5385,7 +5459,7 @@ mod tests {
             67,
             TickLane::Ordinary,
             false,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         let cur = production::credits_for_owner(&sim, "Americans");
@@ -5600,7 +5674,7 @@ mod tests {
             67,
             TickLane::Ordinary,
             false,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         let cur = production::credits_for_owner(&sim, "Americans");
@@ -5687,7 +5761,7 @@ mod tests {
             67,
             TickLane::Ordinary,
             false,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         let cur = production::credits_for_owner(&sim, "Americans");
@@ -5809,7 +5883,7 @@ mod tests {
             67,
             TickLane::Ordinary,
             false,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         let cur = production::credits_for_owner(&sim, "Americans");
@@ -5953,7 +6027,7 @@ mod tests {
         use crate::assets::asset_manager::{AssetManager, MediaArchiveMode};
         use crate::headless_scenario::{battle_session, load_session};
         use crate::skirmish_launch::{AiDifficulty, LaunchCountry};
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         let ra2 = std::path::PathBuf::from(
             std::env::var("RA2_DIR").expect("set RA2_DIR to retail directory"),
@@ -6002,7 +6076,7 @@ mod tests {
                     let dmg = w0.map_or(0, |w| w.damage);
                     let rof = w0.map_or(0, |w| w.rof);
                     let rng = w0.map_or(0, |w| w.range_leptons);
-                    let score0 = strategic_army_score(rules, ty, 0, 2, 1, 3, 10, 5, false, 1);
+                    let score0 = strategic_army_score(rules, ty, 0, 2, 1, 3, 10, 5, false, 1, &BTreeMap::new());
                     eprintln!(
                         "  UNIT {id}: cost={} hp={} tech={} cat={:?} dmg={dmg} rof={rof} rng={rng} score0={score0} elig={}",
                         ty.cost, ty.strength, ty.tech_level, ty.category, delegated_combat_unit_eligible(rules, ty)
@@ -6017,7 +6091,7 @@ mod tests {
         let mut player_houses = Vec::new();
         for (&id, h) in &sim.houses {
             if !h.multiplay_passive() {
-                player_houses.push((id, sim.interner.resolve(id).to_string(), h.is_controlled_by_human(true)));
+                player_houses.push((id, sim.interner.resolve(id).to_string(), h.is_controlled_by_human(sim.session.rule_policy())));
             }
         }
         eprintln!("Active houses on {map_name}: {player_houses:?}");
@@ -6124,7 +6198,7 @@ mod tests {
             SkirmishAiSlot, SkirmishHumanSlot, SkirmishLaunchMode, SkirmishLaunchOptions,
             SkirmishLaunchSession, SkirmishLocalSlot,
         };
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         let ra2 = std::path::PathBuf::from(
             std::env::var("RA2_DIR").expect("set RA2_DIR to retail directory"),
@@ -6170,7 +6244,7 @@ mod tests {
         let mut player_houses = Vec::new();
         for (&id, h) in &sim.houses {
             if !h.multiplay_passive() {
-                player_houses.push((id, sim.interner.resolve(id).to_string(), h.is_controlled_by_human(true)));
+                player_houses.push((id, sim.interner.resolve(id).to_string(), h.is_controlled_by_human(sim.session.rule_policy())));
             }
         }
         eprintln!("{label} Active houses on {map_name}: {player_houses:?}");

@@ -56,7 +56,7 @@ fn retail_arctic_circle_delegated_ai_simulation() {
                 &[],
                 SIM_TICK_MS,
                 TickLane::Ordinary,
-                FrameEffects::default().with_production_strip(&visits, &|_| {}),
+                &mut FrameEffects::default().with_production_strip(&visits),
             )
             .expect("advance diagnostic match");
 

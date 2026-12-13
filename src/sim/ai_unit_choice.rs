@@ -438,7 +438,17 @@ pub(crate) fn choose_basic_infantry_swarm_fallback(
         let ty = rules.type_array_at(ObjectCategory::Infantry, idx)?;
         let cost = sim.cost_of(owner, ty, rules);
         // Keep enough reserve so mass infantry never starves harvester/refinery priority.
-        (money >= cost + 350).then_some(idx)
+        let tracking = house.tracking();
+        let reserve = if tracking.resource_gatherers() < tracking.resource_destinations() {
+            1400
+        } else if tracking.war_factories() == 0 && active_basic >= 4 {
+            2000
+        } else if active_basic >= 8 {
+            1000
+        } else {
+            350
+        };
+        (money >= cost.saturating_add(reserve)).then_some(idx)
     });
     if let (Some(idx), Some(house)) = (picked, sim.houses.get_mut(&owner)) {
         *house.ai_unit_choices_mut().slot_mut(UnitChoiceKind::Infantry) = idx;
@@ -450,6 +460,11 @@ fn replacement_basic_infantry_index(
     rules: &RuleSet,
     owner: InternedId,
 ) -> Option<usize> {
+    let house = sim.houses.get(&owner)?;
+    let house_bit = crate::sim::ai_buildable::house_country_bit(
+        rules,
+        sim.interner.resolve(house.house_type_id()),
+    );
     for candidate_id in ["E1", "E2", "INIT"] {
         let Some(index) = rules.type_array_index(ObjectCategory::Infantry, candidate_id) else {
             continue;
@@ -459,7 +474,15 @@ fn replacement_basic_infantry_index(
         };
         if rules
             .type_array_at(ObjectCategory::Infantry, index)
-            .is_some_and(|obj| can_build(sim, rules, owner, obj, false, false) != CanBuild::No)
+            .is_some_and(|obj| {
+                // `E1` (GI) carries `DoubleOwned=yes` in retail `rulesmd.ini`, and
+                // stock AI `can_build` skips `owns_prerequisites`. Require native
+                // faction ownership AND owned prerequisites so Soviet/Yuri AI train
+                // Conscripts (`E2`) / Initiates (`INIT`) instead of Allied GIs.
+                (obj.owner_mask(rules) & house_bit) != 0
+                    && crate::sim::production::owns_prerequisites(sim, rules, house, obj)
+                    && can_build(sim, rules, owner, obj, false, false) != CanBuild::No
+            })
         {
             return Some(slot);
         }
