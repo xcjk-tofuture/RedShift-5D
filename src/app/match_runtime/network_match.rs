@@ -440,6 +440,93 @@ pub(crate) fn post_caught_up(state: &mut AppState) {
     }
 }
 
+/// Announce multiplayer participants and FPS controls once a LAN/WOL match starts.
+pub(crate) fn post_network_match_welcome(state: &mut AppState) {
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return;
+    }
+    let player_names: Vec<String> = nodes(&state.match_state.session)
+        .into_iter()
+        .map(|src| participant_name(&state.match_state.session, src))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let players = if player_names.is_empty() {
+        state
+            .match_state
+            .session
+            .local_player_name()
+            .unwrap_or("Commander")
+            .to_owned()
+    } else {
+        player_names.join(", ")
+    };
+    let text = crate::i18n::tr_fill("VERA:MultiplayerMatchReady", &[("players", &players)]);
+    crate::app::input::messages::post_relay_notice(state, &text);
+}
+
+/// Drain synchronized FPS possession events and announce them in multiplayer chat notices.
+pub(crate) fn post_fps_possess_changes(state: &mut AppState) {
+    if !state.match_state.session_mode().is_network() {
+        return;
+    }
+    let notices = state
+        .match_state
+        .sim_runtime
+        .write_sim(SimWrite::Command)
+        .map(|rt| rt.simulation.take_fps_possess_notices())
+        .unwrap_or_default();
+    if notices.is_empty() {
+        return;
+    }
+    let csf = state.process_assets.csf.as_ref();
+    let mut formatted = Vec::with_capacity(notices.len());
+    {
+        let Some(rt) = state.match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let sim = &rt.simulation;
+        let rules = &rt.resources.rules;
+        for (source, entity_id) in notices {
+            let player_name = house_source(&state.match_state.session, sim, i32::from(source))
+                .map(|idx| participant_name(&state.match_state.session, idx))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("P{}", i32::from(source) + 1));
+            let text = match entity_id {
+                Some(eid) => {
+                    let unit_name = sim
+                        .entities()
+                        .get(eid)
+                        .map(|actor| {
+                            let raw = sim.interner().resolve(actor.type_ref());
+                            rules
+                                .object(raw)
+                                .map(|o| {
+                                    crate::assets::csf_file::type_ui_name(
+                                        o.ui_name.as_deref(),
+                                        csf,
+                                    )
+                                })
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| raw.to_owned())
+                        })
+                        .unwrap_or_else(|| format!("#{eid}"));
+                    crate::i18n::tr_fill(
+                        "VERA:PlayerPossessedUnit",
+                        &[("name", &player_name), ("unit", &unit_name)],
+                    )
+                }
+                None => crate::i18n::tr_fill("VERA:PlayerReleasedUnit", &[("name", &player_name)]),
+            };
+            formatted.push(text);
+        }
+    }
+    for text in formatted {
+        crate::app::input::messages::post_relay_notice(state, &text);
+    }
+}
+
 /// The dialog delay and timeout ProcessNetwork passes this wait from its
 /// GameMode's 837340 row (`LiveCommandMode::wait_timing`).
 pub(crate) fn live_wait_periods(info: LiveWaitInfo) -> (u32, u32) {

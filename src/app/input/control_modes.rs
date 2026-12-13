@@ -8,7 +8,6 @@ use crate::app::AppState;
 use crate::app::match_runtime::sim_host::SimWrite;
 use crate::app::match_runtime::sim_tick::screen_point_to_world_cell;
 use crate::sim::command::Command;
-use crate::sim::intern::InternedId;
 use crate::sim::world::{RtsDirective, RtsTarget};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -22,10 +21,6 @@ pub(crate) enum PlayMode {
 impl PlayMode {
     pub(crate) fn controls_unit(self) -> bool {
         self != Self::Observer
-    }
-
-    pub(super) fn can_attach(self, player: Option<InternedId>, owner: InternedId) -> bool {
-        self != Self::Cooperative || player == Some(owner)
     }
 }
 
@@ -463,13 +458,55 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
         }
     }
     camera_3d::apply_play_mode(state, previous);
+    let msg = match mode {
+        PlayMode::Manual => "已切换为手动 RTS 模式",
+        PlayMode::Cooperative => "已切换为协作模式 (AI 管理 RTS)",
+        PlayMode::Observer => "已切换为观察模式 (AI 托管)",
+    };
+    crate::app::input::messages::post_selection_navigation_text(state, msg);
     true
 }
 
+/// Default campaign scenarios to Cooperative mode when RTS delegation is available.
+pub(crate) fn apply_campaign_default_mode(state: &mut AppState) {
+    if state.match_state.match_diagnostics.is_replay_playback() || !modes_available(state) {
+        return;
+    }
+    let is_campaign = state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .is_some_and(|runtime| {
+            runtime.simulation.session().game_mode()
+                == crate::sim::scenario_session::ScenarioGameMode::Campaign
+        });
+    if !is_campaign {
+        return;
+    }
+    if set_play_mode(state, PlayMode::Cooperative) {
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            "战役默认协作模式：AI 托管基地与部队，V/E 第一人称控制友方，ESC 可切换回 RTS",
+        );
+    }
+}
+
 pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
-    modes_available(state)
-        && play_mode(state) == PlayMode::Cooperative
-        && set_rts_delegated(state, !rts_delegated(state))
+    if !(modes_available(state) && play_mode(state) == PlayMode::Cooperative) {
+        return false;
+    }
+    let next_delegated = !rts_delegated(state);
+    if set_rts_delegated(state, next_delegated) {
+        let msg = if next_delegated {
+            "已交回 AI 管理 RTS"
+        } else {
+            "已接回手动 RTS 控制权"
+        };
+        crate::app::input::messages::post_selection_navigation_text(state, msg);
+        true
+    } else {
+        false
+    }
 }
 
 fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
@@ -508,12 +545,11 @@ fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
     accepted
 }
 
-/// Keep player RTS commands on the existing issue path. Local selection and
-/// match controls stay usable while the AI is managing the house.
-pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
-    if !rts_delegated(state) {
-        return true;
-    }
+fn admits_delegated_command(
+    payload: &Command,
+    controls_unit: bool,
+    fps_unit_id: Option<u64>,
+) -> bool {
     matches!(
         payload,
         Command::Select { .. }
@@ -525,9 +561,43 @@ pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool
             | Command::Destruct
             | Command::CancelPaidSuperWeapon { .. }
             | Command::PlaceProducedMobile { .. }
+    ) || matches!(
+        payload,
+        Command::SynchronizedRecord { record }
+            if record.opcode() == crate::sim::command::VERA_FPS_POSSESS_OPCODE
     ) || matches!(payload, Command::Stop { entity_id }
-        if play_mode(state).controls_unit()
-            && state.match_state.input.camera_3d.fps_unit_id == Some(*entity_id))
+        if controls_unit && fps_unit_id == Some(*entity_id))
+}
+
+pub(crate) fn is_campaign_scenario(state: &AppState) -> bool {
+    state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .is_some_and(|runtime| {
+            runtime.simulation.session().game_mode()
+                == crate::sim::scenario_session::ScenarioGameMode::Campaign
+        })
+}
+
+/// Whether the delegated AI currently locks out the player's own RTS commands.
+/// In Campaign Cooperative mode, the player can still issue RTS commands directly
+/// without losing AI assistance.
+pub(crate) fn rts_blocks_player_commands(state: &AppState) -> bool {
+    rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit())
+}
+
+/// Keep player RTS commands on the existing issue path. Local selection and
+/// match controls stay usable while the AI is managing the house.
+pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
+    if !rts_blocks_player_commands(state) {
+        return true;
+    }
+    admits_delegated_command(
+        payload,
+        play_mode(state).controls_unit(),
+        state.match_state.input.camera_3d.fps_unit_id,
+    )
 }
 
 fn uses_fps_crosshair_targeting(
@@ -571,26 +641,36 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
             "已切换：计划攻击（集结战力后推进）。",
         ),
         AiOrder::RallyForce => {
-            // Cooperative FPS possessor first, then the selected friendly
-            // unit, then a pointer pick; a ghost-roaming FPS player has neither.
+            let rally_msg = if is_campaign_scenario(state) {
+                "已下达：集结部队（全军向目标集结协同）。"
+            } else {
+                "已切换：集结部队（抽调就近小队协同）。"
+            };
+            // Cooperative FPS possessor first, then selected friendly unit, then crosshair friendly unit.
             if directive_admitted(state, RtsDirective::RallyForce(None)) {
-                return apply_directive_with_msg(
-                    state,
-                    RtsDirective::RallyForce(None),
-                    "已切换：集结部队（抽调就近小队协同）。",
-                );
+                return apply_directive_with_msg(state, RtsDirective::RallyForce(None), rally_msg);
             }
             if let Some(unit_id) = selected_rally_unit(state) {
                 return apply_directive_with_msg(
                     state,
                     RtsDirective::RallyForce(Some(unit_id)),
-                    "已切换：集结部队（抽调就近小队协同）。",
+                    rally_msg,
                 );
             }
             if is_cooperative_fps(state) {
+                let (entity, _) = camera_3d::pick_fps_crosshair_target(state);
+                if let Some(unit_id) = entity
+                    && directive_admitted(state, RtsDirective::RallyForce(Some(unit_id)))
+                {
+                    return apply_directive_with_msg(
+                        state,
+                        RtsDirective::RallyForce(Some(unit_id)),
+                        rally_msg,
+                    );
+                }
                 messages::post_selection_navigation_text(
                     state,
-                    "当前未附身或选中己方单位，无法集结部队。",
+                    "当前未附身或选中/瞄准己方单位，无法集结部队。",
                 );
                 return false;
             }
@@ -1068,5 +1148,49 @@ mod tests {
             resolve_hud_button_click(None, AiOrder::RallyForce),
             HudClickAction::IssueOrder(AiOrder::RallyForce)
         );
+    }
+
+    #[test]
+    fn delegated_rts_admits_fps_possess_sync_command() {
+        let possess_rec = crate::sim::command::FpsPossessRecord {
+            house_id: 0,
+            frame: 0,
+            entity_id: 42,
+        }
+        .encode()
+        .unwrap();
+        let release_rec = crate::sim::command::FpsPossessRecord {
+            house_id: 0,
+            frame: 0,
+            entity_id: 0,
+        }
+        .encode()
+        .unwrap();
+        assert!(admits_delegated_command(
+            &Command::SynchronizedRecord {
+                record: possess_rec,
+            },
+            true,
+            Some(42),
+        ));
+        assert!(admits_delegated_command(
+            &Command::SynchronizedRecord {
+                record: release_rec,
+            },
+            false,
+            None,
+        ));
+        assert!(admits_delegated_command(
+            &Command::Stop { entity_id: 42 },
+            true,
+            Some(42),
+        ));
+        assert!(!admits_delegated_command(
+            &Command::Stop { entity_id: 99 },
+            true,
+            Some(42),
+        ));
+        assert!(PlayMode::Cooperative.controls_unit());
+        assert!(!PlayMode::Observer.controls_unit());
     }
 }

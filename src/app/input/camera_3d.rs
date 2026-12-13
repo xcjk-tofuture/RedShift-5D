@@ -613,11 +613,13 @@ fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
     let viewer_name = crate::app::input::commands::preferred_local_owner_name(state);
     let rof_percent = state.persistence.options_profile.fps_rof_percent;
     let range_percent = state.persistence.options_profile.fps_range_percent;
+    let mut prev_id = None;
     if let Some(rt) = state
         .match_state
         .sim_runtime
         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
     {
+        prev_id = rt.simulation.fps_controlled_entity();
         rt.simulation.set_fps_combat_scales(rof_percent, range_percent);
         rt.simulation.set_fps_viewer_name(viewer_name.as_deref());
         if let Some(id) = unit_id {
@@ -625,6 +627,13 @@ fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
         } else {
             rt.simulation.set_fps_controlled_entity(None);
         }
+    }
+    if prev_id != unit_id
+        && state.match_state.session_mode().is_network()
+        && !state.match_state.match_diagnostics.is_replay_playback()
+        && let Some(owner) = crate::app::input::commands::preferred_local_owner(state)
+    {
+        crate::app::input::commands::schedule_fps_possess(state, &owner, unit_id);
     }
 }
 
@@ -791,13 +800,11 @@ fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
     if !slave_can_be_possessed(state, ent) {
         return false;
     }
-    let mode = play_mode(state);
-    mode != PlayMode::Cooperative
-        || mode.can_attach(
-            state.match_state.sim_runtime.presentation()
-                .and_then(|runtime| runtime.simulation.session().current_house()),
-            ent.owner(),
-        )
+    let Some(runtime) = state.match_state.sim_runtime.presentation() else {
+        return false;
+    };
+    let sim = &runtime.simulation;
+    sim.house_is_friendly_possessable(sim.fps_viewer_house_id(), ent.owner())
 }
 
 /// Camera attachment alone never grants direct unit inputs.
@@ -1160,21 +1167,40 @@ pub(crate) fn find_hijack_target_under_reticle(state: &AppState) -> Option<u64> 
     best.map(|(id, _)| id)
 }
 
-/// Hijack whichever mobile unit (ANY faction: friend/enemy/AI/neutral) is under the reticle,
-/// or jump into the closest active combat unit nearby (`E` key in FPS mode).
+/// Possess or respawn into a friendly unit under the reticle, or fall back to
+/// the nearest friendly mobile unit (`E` key in FPS mode). Enemy and neutral
+/// units are never possessable.
 pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
     if !state.match_state.input.camera_3d.fps_active {
         return false;
     }
     let current_id = state.match_state.input.camera_3d.fps_unit_id;
     let aimed = find_hijack_target_under_reticle(state);
+    if aimed.is_none() && current_id.is_some() {
+        let (aim_x, aim_y) = fps_aim_screen_point(state);
+        if let Some(pid) = pick_entity_id_under_ray(state, aim_x, aim_y, current_id)
+            && let Some(ent) = state
+                .match_state
+                .sim_runtime
+                .frame()
+                .and_then(|f| f.object(pid))
+            && (is_valid_fps_entity(ent) || is_deployed_miner_structure(state, ent))
+            && !can_attach_to_unit(state, ent)
+        {
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                "只能附身友方单位，不能复生敌方或中立单位",
+            );
+            return false;
+        }
+    }
     let target_id = aimed.or_else(|| {
         let ref_xz = state.match_state.input.camera_3d.target_cell;
         find_nearest_fps_unit(state, ref_xz, current_id, 30.0 * 30.0)
             .or_else(|| find_nearest_fps_unit(state, ref_xz, current_id, f32::INFINITY))
     });
     let Some(next_id) = target_id else {
-        crate::app::input::messages::post_selection_navigation_text(state, "无可接管单位");
+        crate::app::input::messages::post_selection_navigation_text(state, "无可复生友方单位");
         return false;
     };
     // Preserve reticle direction when snapping into an aimed unit in front of you;

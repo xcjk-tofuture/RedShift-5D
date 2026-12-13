@@ -306,5 +306,6 @@ pub(crate) fn commit_prepared_load(
     // Apply after the incoming local view, so lock cleanup cannot be undone
     // by the saved targeting/cursor projection.
     super::sim_tick::apply_trigger_effects(state, &pause_effects);
+    crate::app::input::control_modes::apply_campaign_default_mode(state);
     log::info!("Load: restored simulation from {}", path.display());
 }
