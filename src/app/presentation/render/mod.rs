@@ -48,6 +48,7 @@ mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
 mod view_3d;
+pub(crate) use view_3d::prewarm_3d_scene_for_match;
 mod view_3d_bridges;
 mod view_3d_hud;
 mod ai_order_hud;

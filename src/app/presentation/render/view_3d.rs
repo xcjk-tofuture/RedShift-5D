@@ -1018,6 +1018,215 @@ fn world_voxel_limb_pose(
     local(0) * Mat4::from_translation(-corner) * spin * Mat4::from_translation(corner)
 }
 
+/// Pre-initialize the 3D renderer, compile WGSL pipelines, build the 3D terrain
+/// heightmap mesh, load calibration data, and warm initial map 3D VXL meshes
+/// during match entry so toggling into 3D/FPS mode never stalls mid-game.
+pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
+    let t0 = std::time::Instant::now();
+    let surface_format = state.renderer.gpu.surface_format;
+    if state.renderer.world_3d_renderer.is_none() {
+        let mut renderer = World3DRenderer::new(
+            &state.renderer.gpu.device,
+            surface_format,
+            &state.renderer.batch_renderer,
+        );
+        renderer.set_custom_assets_root(
+            state
+                .platform
+                .game_config
+                .as_ref()
+                .and_then(|cfg| cfg.paths.assets_3d_dir.clone()),
+        );
+        state.renderer.world_3d_renderer = Some(renderer);
+    }
+    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+        world_3d.begin_3d_frame();
+    }
+    let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() else {
+        return;
+    };
+    world_3d.invalidate_map_cache();
+    world_3d.poll_unit_calibrations(wall_clock_secs());
+
+    let device = &state.renderer.gpu.device;
+    let sim_pres = state.match_state.sim_runtime.presentation();
+    let live_terrain = sim_pres.and_then(|rt| rt.view().resolved_terrain());
+    let lighting_grid = state.match_state.match_presentation.lighting.grid();
+
+    if let (Some(grid), Some(tile_atlas)) = (
+        state.match_state.match_presentation.terrain_grid.as_ref(),
+        state.match_state.match_presentation.tile_atlas.as_ref(),
+    ) {
+        world_3d.ensure_terrain_mesh(
+            device,
+            grid,
+            live_terrain,
+            Some(lighting_grid),
+            tile_atlas,
+        );
+    }
+
+    let mut warmed_types: HashSet<String> = HashSet::new();
+    let mut warmed_trees: HashSet<String> = HashSet::new();
+    let mut warmed_meshes = 0usize;
+    let queue = &state.renderer.gpu.queue;
+    let batch_renderer = &state.renderer.batch_renderer;
+    let is_snow_theater = state
+        .match_state
+        .match_presentation
+        .theater_name
+        .eq_ignore_ascii_case("SNOW");
+    if let (Some(rt), Some(frame)) = (sim_pres, state.match_state.sim_runtime.frame()) {
+        let rules = &rt.resources.rules;
+        let interner = rt.simulation.interner();
+        let unit_atlas = state.match_state.match_presentation.unit_atlas.as_ref();
+        for entity in frame.objects() {
+            if !entity.is_object_alive() || entity.in_limbo() {
+                continue;
+            }
+            let raw_type = interner.resolve(entity.type_ref());
+            let upper = raw_type.to_ascii_uppercase();
+            if !warmed_types.insert(upper.clone()) {
+                continue;
+            }
+            let cat = entity.category();
+            if cat == EntityCategory::Infantry {
+                if let Some(pose_key) = world_3d.resolve_infantry_pose_key(&upper, 0, 0, 1, 0) {
+                    if world_3d.custom_vxl_limbs_at_frame(device, &pose_key, 0).is_some() {
+                        warmed_meshes += 1;
+                    }
+                } else if world_3d.custom_vxl_limbs_at_frame(device, &upper, 0).is_some() {
+                    warmed_meshes += 1;
+                }
+            } else {
+                if world_3d
+                    .custom_glb_max_y(device, queue, batch_renderer, &upper)
+                    .is_some()
+                {
+                    warmed_meshes += 1;
+                }
+                if cat == EntityCategory::Structure
+                    && world_3d
+                        .custom_split_building_parts(device, &upper, 0)
+                        .is_some()
+                {
+                    warmed_meshes += 1;
+                }
+                if world_3d.custom_vxl_limbs_at_frame(device, &upper, 0).is_some() {
+                    warmed_meshes += 1;
+                }
+                if let Some(atlas) = unit_atlas {
+                    let voxel_id = voxel_image_id(raw_type, Some(rules));
+                    let (part_model_id, model_opt) = if let Some(m) = atlas.model(raw_type) {
+                        (raw_type, Some(m))
+                    } else {
+                        (voxel_id.as_str(), atlas.model(&voxel_id))
+                    };
+                    if let Some(model) = model_opt {
+                        if let Some(body) = model.body() {
+                            for (limb_idx, limb) in body.vxl().limbs.iter().enumerate() {
+                                let key = VoxelMeshKey::new(part_model_id, 0, 0, limb_idx);
+                                if world_3d.ensure_voxel_limb_mesh(device, key, limb) {
+                                    warmed_meshes += 1;
+                                }
+                            }
+                        }
+                        let obj_t = rules.object(raw_type);
+                        let t_idx = object_voxel_turret_index(obj_t, entity.current_turret_index());
+                        let (tur_part, bar_part) = model.gun_parts(t_idx);
+                        if let Some(tur) = tur_part {
+                            for (limb_idx, limb) in tur.vxl().limbs.iter().enumerate() {
+                                let key = VoxelMeshKey::new(part_model_id, 1, t_idx, limb_idx);
+                                if world_3d.ensure_voxel_limb_mesh(device, key, limb) {
+                                    warmed_meshes += 1;
+                                }
+                            }
+                        }
+                        if let Some(bar) = bar_part {
+                            for (limb_idx, limb) in bar.vxl().limbs.iter().enumerate() {
+                                let key = VoxelMeshKey::new(part_model_id, 2, t_idx, limb_idx);
+                                if world_3d.ensure_voxel_limb_mesh(device, key, limb) {
+                                    warmed_meshes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Pre-warm unique map terrain tree models (GLB canopies + snow/temperate VXLs)
+        // so switching into 3D never stalls loading 10-25 tree models from disk.
+        let mut warmed_broadleaf_sparse = false;
+        for obj in rt.simulation.terrain_objects().objects().values() {
+            if !obj.is_live() {
+                continue;
+            }
+            let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
+            if !warmed_trees.insert(upper_id.clone()) {
+                continue;
+            }
+            let tree_number = upper_id
+                .strip_prefix("TREE")
+                .and_then(|id| id.parse::<u8>().ok());
+            let broadleaf = tree_number.is_some_and(|id| matches!(id, 2..=8 | 10..=19 | 33));
+            if broadleaf && !is_snow_theater {
+                if !warmed_broadleaf_sparse {
+                    warmed_broadleaf_sparse = true;
+                    for key in [
+                        "BROADLEAF_SPARSE_A",
+                        "BROADLEAF_SPARSE_B",
+                        "BROADLEAF_SPARSE_C",
+                        "BROADLEAF_SPARSE_D",
+                    ] {
+                        if world_3d
+                            .custom_glb_max_y(device, queue, batch_renderer, key)
+                            .is_some()
+                        {
+                            warmed_meshes += 1;
+                        }
+                    }
+                }
+                let canopy_id = format!("{upper_id}_CANOPY");
+                if world_3d
+                    .custom_glb_max_y(device, queue, batch_renderer, &canopy_id)
+                    .is_some()
+                {
+                    warmed_meshes += 1;
+                }
+            }
+            let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
+            for k in [snow_upper.as_deref(), Some(upper_id.as_str())]
+                .into_iter()
+                .flatten()
+            {
+                if world_3d.custom_vxl_limbs_at_frame(device, k, 0).is_some() {
+                    warmed_meshes += 1;
+                    break;
+                }
+            }
+        }
+    }
+    world_3d.begin_3d_frame();
+    // Pre-allocate the FPS 2D PiP offscreen render target so first FPS toggle has zero GPU alloc stall.
+    let rw = state.render_width().max(1);
+    let rh = state.render_height().max(1);
+    let pip = crate::app::renderer_state::FpsPip2dTarget::ensure(
+        &mut state.renderer.fps_pip_2d_target,
+        &state.renderer.gpu,
+        &state.renderer.batch_renderer,
+        rw,
+        rh,
+    );
+    pip.invalidate();
+    log::info!(
+        "Pre-warmed 3D scene for match in {:.1} ms ({} unit/building types, {} tree types, {} meshes)",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        warmed_types.len(),
+        warmed_trees.len(),
+        warmed_meshes,
+    );
+}
+
 /// Render the full 3D tactical viewport (terrain heightmap, 3D voxels, and SHP billboards).
 pub(super) fn render_3d_tactical_pass(
     state: &mut AppState,

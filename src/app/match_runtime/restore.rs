@@ -150,6 +150,7 @@ pub(crate) fn commit_prepared_load(
         map,
         committed.presentation,
     );
+    crate::app::presentation::render::prewarm_3d_scene_for_match(state);
     // MouseLoad5BE092 restores the radar as saved, TacticalMapAvailable
     // included, so the rebuilt radar starts from the loaded House's radar.
     state.match_state.match_presentation.has_radar =
