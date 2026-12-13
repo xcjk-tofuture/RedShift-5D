@@ -101,6 +101,7 @@ pub mod text_engine;
 pub mod tile_atlas;
 pub(crate) mod uniform_windows;
 pub mod unit_atlas;
+pub mod unit_calibration;
 pub mod unit_pose_cache;
 pub(crate) mod unit_shadow;
 pub mod upscale_pass;

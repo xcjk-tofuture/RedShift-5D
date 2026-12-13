@@ -199,3 +199,6 @@ tools/vendor-eval/
 /android/local.properties
 /android/**/build/
 /android/app/src/main/jniLibs/
+
+# Local VXL previews extracted by the unit calibrator
+/tools/unit_calibrator/.vxl_cache/

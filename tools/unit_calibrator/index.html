@@ -1,0 +1,1248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>VERA20K 3D 枪口与第一人称镜头校准器</title>
+<style>
+  :root {
+    --bg: #0f1319;
+    --panel: #171d26;
+    --panel2: #1e2633;
+    --border: #2c3748;
+    --text: #e6edf5;
+    --muted: #8ea0b8;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+    --cyan: #06b6d4;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 13px; overflow: hidden;
+  }
+  #app {
+    display: grid;
+    grid-template-columns: 280px 1fr 390px;
+    grid-template-rows: 46px 1fr;
+    height: 100vh; width: 100vw;
+  }
+  header {
+    grid-column: 1 / 4;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  header .title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+  header .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: #1e3a5f; color: #93c5fd; }
+  header .actions { display: flex; align-items: center; gap: 10px; }
+  #status-bar { font-size: 12px; color: var(--muted); max-width: 480px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button, select, input {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 5px 8px; font-size: 12px; outline: none;
+  }
+  button { cursor: pointer; transition: background 0.12s, border-color 0.12s; }
+  button:hover { background: #263142; border-color: #4b5d78; }
+  button.primary { background: #2563eb; border-color: #3b82f6; font-weight: 600; }
+  button.primary:hover { background: #1d4ed8; }
+  button.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; }
+  button.danger { background: #7f1d1d; border-color: #b91c1c; }
+
+  #left-panel {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .filter-box { padding: 8px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tabs button { padding: 3px 7px; font-size: 11px; flex: 1 0 auto; }
+  #unit-list { flex: 1; overflow-y: auto; padding: 4px; }
+  .unit-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 8px; border-radius: 5px; cursor: pointer; margin-bottom: 2px;
+    border: 1px solid transparent;
+  }
+  .unit-item:hover { background: var(--panel2); }
+  .unit-item.selected { background: #1e3a5f; border-color: #3b82f6; }
+  .unit-main { display: flex; flex-direction: column; min-width: 0; }
+  .unit-id { font-weight: 600; font-size: 12px; }
+  .unit-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .unit-dots { display: flex; gap: 4px; flex-shrink: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #334155; }
+  .dot.muz { background: var(--ok); }
+  .dot.fp { background: var(--cyan); }
+
+  #center-pane {
+    position: relative; display: flex; flex-direction: column; overflow: hidden;
+    background: #0b0e14;
+  }
+  .toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; background: rgba(23, 29, 38, 0.92); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .tool-group { display: flex; align-items: center; gap: 5px; }
+  #main-canvas-wrap { position: relative; flex: 1; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #overlay-hud {
+    position: absolute; left: 10px; top: 10px; pointer-events: none;
+    background: rgba(15, 19, 25, 0.78); padding: 7px 10px; border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.08); font-size: 11px; line-height: 1.5;
+  }
+  #legend-hud {
+    position: absolute; right: 10px; top: 10px; pointer-events: none;
+    background: rgba(15, 19, 25, 0.78); padding: 7px 10px; border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.08); font-size: 11px; line-height: 1.55;
+  }
+  .transport {
+    display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+    background: var(--panel); border-top: 1px solid var(--border);
+  }
+  .transport input[type=range] { flex: 1; padding: 0; }
+
+  #right-panel {
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow-y: auto;
+  }
+  .fp-box { padding: 8px; border-bottom: 1px solid var(--border); }
+  .fp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  #fp-canvas-wrap {
+    position: relative; width: 100%; height: 220px; background: #0a0d12;
+    border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+  }
+  #fp-crosshair {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    pointer-events: none; color: rgba(110, 255, 140, 0.85); font-size: 16px; font-weight: 700;
+  }
+  .section { padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  .section h3 {
+    margin: 0 0 8px 0; font-size: 12px; color: #93c5fd;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .vec-row {
+    display: grid; grid-template-columns: 54px 1fr 1fr 1fr; gap: 4px; align-items: center; margin-bottom: 5px;
+  }
+  .vec-row label { font-size: 11px; color: var(--muted); }
+  .vec-row input[type=number] { width: 100%; text-align: right; font-family: Consolas, monospace; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+  .row label { font-size: 11px; color: var(--muted); }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+  .btn-row button { flex: 1 0 auto; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="title">
+      <span>VERA20K 3D 枪口 &amp; 第一人称镜头校准器</span>
+      <span class="badge" id="progress-badge">加载中...</span>
+    </div>
+    <div id="status-bar">就绪</div>
+    <div class="actions">
+      <label style="font-size:11px;color:var(--muted)">阵营色</label>
+      <select id="house-select"></select>
+      <button id="btn-save" class="primary">保存校准 (Ctrl+S)</button>
+    </div>
+  </header>
+
+  <aside id="left-panel">
+    <div class="filter-box">
+      <input id="search-input" type="search" placeholder="搜索中文名 / 代号 / 武器（如 犀牛、光棱、谭雅）..." />
+      <div class="tabs" id="cat-tabs">
+        <button data-cat="all" class="active">全部</button>
+        <button data-cat="infantry">步兵</button>
+        <button data-cat="vehicle">载具</button>
+        <button data-cat="aircraft">空军</button>
+        <button data-cat="building">防御</button>
+        <button data-cat="uncal">未校</button>
+      </div>
+    </div>
+    <div id="unit-list"></div>
+  </aside>
+
+  <main id="center-pane">
+    <div class="toolbar">
+      <div class="tool-group">
+        <button id="btn-pick" title="开启后左键点击模型直接拾取3D枪口">拾取枪口 (Shift+点)</button>
+        <button data-view="iso">透视</button>
+        <button data-view="side">侧视 XZ</button>
+        <button data-view="top">顶视 XY</button>
+        <button data-view="front">前视 YZ</button>
+      </div>
+      <div class="tool-group">
+        <label style="font-size:11px;color:var(--muted)">炮塔试转</label>
+        <input id="turret-yaw-slider" type="range" min="-180" max="180" value="0" style="width:90px" />
+        <span id="turret-yaw-val" style="font-size:11px;width:36px">0°</span>
+        <button id="btn-test-fire">模拟开火</button>
+      </div>
+    </div>
+
+    <div id="main-canvas-wrap">
+      <canvas id="main-canvas"></canvas>
+      <div id="overlay-hud">
+        <div id="hud-unit">-</div>
+        <div style="color:var(--muted)">左键旋转 · 右键平移 · 滚轮缩放 · <b>Shift+左键</b> 吸附枪口 · 方向键/QE 微调</div>
+      </div>
+      <div id="legend-hud">
+        <div><span style="color:#ef4444">●</span> 红球：主枪口 (Primary)</div>
+        <div><span style="color:#06b6d4">●</span> 青球：副枪口 (Alt)</div>
+        <div><span style="color:#f59e0b">◆</span> 黄棱：原 ini FLH 参考</div>
+        <div><span style="color:#22c55e">▲</span> 绿锥：第一人称眼位 + 朝向</div>
+        <div>坐标：<span style="color:#f87171">+X前</span> <span style="color:#4ade80">+Y左</span> <span style="color:#60a5fa">+Z上</span></div>
+      </div>
+    </div>
+
+    <div class="transport">
+      <select id="pose-select"></select>
+      <button id="btn-play">播放</button>
+      <button id="btn-prev">上一帧</button>
+      <input id="frame-slider" type="range" min="0" max="0" value="0" />
+      <button id="btn-next">下一帧</button>
+      <span id="frame-label" style="font-family:Consolas,monospace;width:62px;text-align:right">000/000</span>
+      <select id="fps-select" style="width:74px">
+        <option value="16">16 FPS</option>
+        <option value="12">12 FPS</option>
+        <option value="8">8 FPS</option>
+        <option value="6">6 FPS</option>
+      </select>
+    </div>
+  </main>
+
+  <section id="right-panel">
+    <div class="fp-box">
+      <div class="fp-head">
+        <span style="font-weight:600;color:#86efac">第一人称实机视角预览 (本机模型转移镜头)</span>
+        <div style="display:flex;gap:4px">
+          <button id="btn-fp-ads" style="padding:2px 6px;font-size:11px">开镜 ADS</button>
+          <button id="btn-fp-reset-look" style="padding:2px 6px;font-size:11px">回正视角</button>
+        </div>
+      </div>
+      <div id="fp-canvas-wrap">
+        <canvas id="fp-canvas"></canvas>
+        <div id="fp-crosshair">+</div>
+      </div>
+      <div id="fp-hint" style="font-size:11px;color:var(--muted);margin-top:4px">可在上方预览窗内拖拽鼠标测试俯仰/左右转头查看自身炮塔或机身遮挡（仅载具/空军 1P 启用模型转移镜头，步兵沿用独立 GLB）</div>
+    </div>
+
+    <div class="section">
+      <h3>
+        <span>弹药射出枪口校准 (Muzzle)</span>
+        <select id="muz-anchor" style="padding:2px 6px;font-size:11px">
+          <option value="body">锚点: body</option>
+          <option value="turret">锚点: turret</option>
+          <option value="barrel">锚点: barrel</option>
+        </select>
+      </h3>
+      <div class="vec-row">
+        <label>主枪口</label>
+        <input id="m-px" type="number" step="0.1" />
+        <input id="m-py" type="number" step="0.1" />
+        <input id="m-pz" type="number" step="0.1" />
+      </div>
+      <div class="row">
+        <label><input id="m-alt-en" type="checkbox" /> 启用双/副枪口 (Alt 左右交替开火)</label>
+        <button id="btn-mirror-y" style="padding:2px 6px;font-size:11px">对称镜像 Y</button>
+      </div>
+      <div class="vec-row" id="m-alt-row" style="opacity:0.45">
+        <label>副枪口</label>
+        <input id="m-ax" type="number" step="0.1" />
+        <input id="m-ay" type="number" step="0.1" />
+        <input id="m-az" type="number" step="0.1" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-auto-muz">自动估算枪口</button>
+        <button id="btn-use-flh">复位到 ini FLH</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>
+        <span>第一人称镜头位置 (1P Camera)</span>
+        <select id="fp-anchor" style="padding:2px 6px;font-size:11px">
+          <option value="body">锚点: body</option>
+          <option value="turret">锚点: turret</option>
+          <option value="barrel">锚点: barrel</option>
+        </select>
+      </h3>
+      <div class="vec-row">
+        <label>眼位 Eye</label>
+        <input id="fp-ex" type="number" step="0.1" />
+        <input id="fp-ey" type="number" step="0.1" />
+        <input id="fp-ez" type="number" step="0.1" />
+      </div>
+      <div class="row">
+        <label><input id="fp-ads-en" type="checkbox" /> 独立开镜眼位 (ADS)</label>
+      </div>
+      <div class="vec-row" id="fp-ads-row" style="opacity:0.45">
+        <label>ADS 眼</label>
+        <input id="fp-ax" type="number" step="0.1" />
+        <input id="fp-ay" type="number" step="0.1" />
+        <input id="fp-az" type="number" step="0.1" />
+      </div>
+      <div class="row">
+        <label><input id="fp-clip-en" type="checkbox" /> 头顶裁剪高度 (避免自身头部挡镜头)</label>
+        <input id="fp-clip-z" type="number" step="0.2" style="width:74px;text-align:right" />
+      </div>
+      <div class="row">
+        <label>近裁面 Near (格)</label>
+        <input id="fp-near" type="number" step="0.005" min="0.015" max="0.10" style="width:74px;text-align:right" />
+        <label><input id="fp-pitch" type="checkbox" checked /> 随俯仰摆动</label>
+      </div>
+      <div class="btn-row">
+        <button id="btn-auto-fp">按模型推荐镜头</button>
+        <button id="btn-delete-cal" class="danger">清除此单位校准</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(() => {
+  const VXL_TO_WORLD = 1 / (30 * Math.SQRT2);
+
+  // ---------- Minimal Matrix & Vector Math (column-major Float32Array) ----------
+  const M4 = {
+    ident: () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+    mul: (a, b) => {
+      const o = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        for (let r = 0; r < 4; r++) {
+          o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+        }
+      }
+      return o;
+    },
+    translate: (x, y, z) => {
+      const m = M4.ident(); m[12] = x; m[13] = y; m[14] = z; return m;
+    },
+    rotZ: (rad) => {
+      const c = Math.cos(rad), s = Math.sin(rad);
+      return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]);
+    },
+    rotY: (rad) => {
+      const c = Math.cos(rad), s = Math.sin(rad);
+      return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);
+    },
+    persp: (fovRad, aspect, near, far) => {
+      const f = 1 / Math.tan(fovRad / 2), nf = 1 / (near - far);
+      const m = new Float32Array(16);
+      m[0] = f / aspect; m[5] = f; m[10] = (far + near) * nf; m[11] = -1; m[14] = 2 * far * near * nf;
+      return m;
+    },
+    lookAt: (eye, target, up) => {
+      let zx = eye[0]-target[0], zy = eye[1]-target[1], zz = eye[2]-target[2];
+      let zl = Math.hypot(zx, zy, zz) || 1; zx/=zl; zy/=zl; zz/=zl;
+      let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+      let xl = Math.hypot(xx, xy, xz);
+      if (xl < 1e-5) { xx=0; xy=1; xz=0; xl=1; } else { xx/=xl; xy/=xl; xz/=xl; }
+      const yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+      const m = M4.ident();
+      m[0]=xx; m[4]=xy; m[8]=xz;   m[12]=-(xx*eye[0]+xy*eye[1]+xz*eye[2]);
+      m[1]=yx; m[5]=yy; m[9]=yz;   m[13]=-(yx*eye[0]+yy*eye[1]+yz*eye[2]);
+      m[2]=zx; m[6]=zy; m[10]=zz;  m[14]=-(zx*eye[0]+zy*eye[1]+zz*eye[2]);
+      return m;
+    },
+    transformPt: (m, p) => [
+      m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12],
+      m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13],
+      m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14],
+    ],
+    invertRigid: (m) => {
+      // Invert rotation+translation matrix (no scale)
+      const o = M4.ident();
+      for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[c*4+r] = m[r*4+c];
+      const tx = m[12], ty = m[13], tz = m[14];
+      o[12] = -(o[0]*tx + o[4]*ty + o[8]*tz);
+      o[13] = -(o[1]*tx + o[5]*ty + o[9]*tz);
+      o[14] = -(o[2]*tx + o[6]*ty + o[10]*tz);
+      return o;
+    }
+  };
+
+  function b64ToF32(b64) {
+    const bin = atob(b64), len = bin.length;
+    const u8 = new Uint8Array(len);
+    for (let i = 0; i < len; i++) u8[i] = bin.charCodeAt(i);
+    return new Float32Array(u8.buffer);
+  }
+  function b64ToU8(b64) {
+    const bin = atob(b64), len = bin.length;
+    const u8 = new Uint8Array(len);
+    for (let i = 0; i < len; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+
+  // ---------- WebGL2 Renderer Helper ----------
+  function createGlScene(canvas) {
+    const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+    const vsVxl = `#version 300 es
+      layout(location=0) in vec3 a_pos;
+      layout(location=1) in vec3 a_norm;
+      layout(location=2) in vec3 a_col;
+      uniform mat4 u_model;
+      uniform mat4 u_vp;
+      out vec3 v_world;
+      out vec3 v_norm;
+      out vec3 v_col;
+      void main() {
+        vec4 w = u_model * vec4(a_pos, 1.0);
+        v_world = w.xyz;
+        v_norm = mat3(u_model) * a_norm;
+        v_col = a_col;
+        gl_Position = u_vp * w;
+      }`;
+    const fsVxl = `#version 300 es
+      precision highp float;
+      in vec3 v_world;
+      in vec3 v_norm;
+      in vec3 v_col;
+      uniform float u_cut_z;
+      out vec4 o_col;
+      void main() {
+        if (u_cut_z > -900.0 && v_world.z > u_cut_z) discard;
+        vec3 n = normalize(v_norm);
+        vec3 l1 = normalize(vec3(0.55, 0.35, 0.78));
+        vec3 l2 = normalize(vec3(-0.6, -0.4, 0.3));
+        float d = 0.42 + 0.52 * max(dot(n, l1), 0.0) + 0.16 * max(dot(n, l2), 0.0);
+        o_col = vec4(clamp(v_col * d, 0.0, 1.0), 1.0);
+      }`;
+    const vsLine = `#version 300 es
+      layout(location=0) in vec3 a_pos;
+      layout(location=1) in vec3 a_col;
+      uniform mat4 u_vp;
+      out vec3 v_col;
+      void main() {
+        v_col = a_col;
+        gl_Position = u_vp * vec4(a_pos, 1.0);
+      }`;
+    const fsLine = `#version 300 es
+      precision highp float;
+      in vec3 v_col;
+      out vec4 o_col;
+      void main() { o_col = vec4(v_col, 1.0); }`;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    }
+    function link(vs, fs) {
+      const p = gl.createProgram();
+      gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+      gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      return p;
+    }
+    const progVxl = link(vsVxl, fsVxl);
+    const progLine = link(vsLine, fsLine);
+
+    return {
+      gl, progVxl, progLine,
+      parts: {}, // { body|turret|barrel: { vao, count, positions } }
+      lineVao: gl.createVertexArray(),
+      linePosBuf: gl.createBuffer(),
+      lineColBuf: gl.createBuffer(),
+      uploadParts(partsMap) {
+        for (const k of Object.keys(this.parts)) {
+          const p = this.parts[k];
+          gl.deleteVertexArray(p.vao);
+          gl.deleteBuffer(p.pBuf); gl.deleteBuffer(p.nBuf); gl.deleteBuffer(p.cBuf);
+        }
+        this.parts = {};
+        for (const [k, d] of Object.entries(partsMap)) {
+          const pos = b64ToF32(d.positions_b64);
+          const norm = b64ToF32(d.normals_b64);
+          const col = b64ToU8(d.colors_b64);
+          const vao = gl.createVertexArray();
+          gl.bindVertexArray(vao);
+          const pBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, pos, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+          const nBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, nBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, norm, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+          const cBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, cBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, col, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+          gl.bindVertexArray(null);
+          this.parts[k] = { vao, pBuf, nBuf, cBuf, count: d.vertex_count, positions: pos, bounds: d.bounds };
+        }
+      },
+      drawLines(vp, posArr, colArr, mode = null) {
+        if (!posArr.length) return;
+        gl.useProgram(this.progLine);
+        gl.uniformMatrix4fv(gl.getUniformLocation(this.progLine, "u_vp"), false, vp);
+        gl.bindVertexArray(this.lineVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.linePosBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(posArr), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.lineColBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colArr), gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(mode ?? gl.LINES, 0, posArr.length / 3);
+        gl.bindVertexArray(null);
+      }
+    };
+  }
+
+  function pushMarkerOcta(posOut, colOut, c, r, rgb) {
+    const pts = [
+      [c[0]+r, c[1], c[2]], [c[0]-r, c[1], c[2]],
+      [c[0], c[1]+r, c[2]], [c[0], c[1]-r, c[2]],
+      [c[0], c[1], c[2]+r], [c[0], c[1], c[2]-r],
+    ];
+    const edges = [
+      [0,2],[2,1],[1,3],[3,0], [4,0],[4,1],[4,2],[4,3], [5,0],[5,1],[5,2],[5,3]
+    ];
+    for (const [a, b] of edges) {
+      posOut.push(...pts[a], ...pts[b]);
+      colOut.push(...rgb, ...rgb);
+    }
+  }
+
+  // ---------- Application State ----------
+  const state = {
+    units: [],
+    filteredUnits: [],
+    calibrations: {},
+    selectedId: null,
+    selectedUnit: null,
+    meshData: null,
+    pose: "ACTION",
+    frame: 0,
+    playing: false,
+    fps: 16,
+    lastAnimMs: 0,
+    house: "AlliedBlue",
+    catFilter: "all",
+    searchText: "",
+    pickMode: false,
+    turretYawDeg: 0,
+    fireAnimUntil: 0,
+    // Main orbit camera (Z-up)
+    cam: { yaw: 0.72, pitch: 0.45, dist: 38.0, target: [2.0, 0.0, 10.0], proj: M4.ident(), view: M4.ident(), vp: M4.ident(), eye: [20, 20, 20] },
+    // 1P preview look offsets
+    fpLookYaw: 0,
+    fpLookPitch: 0,
+    fpAds: false,
+    // Active editable entry
+    edit: {
+      muzzle: { anchor: "body", primary: [8, 0, 12], altEnabled: false, alt: [8, 0, 12] },
+      fp: { anchor: "body", eye: [0.6, -0.4, 20.4], adsEnabled: false, ads_eye: [4.2, -0.8, 17.6], clipEnabled: true, clip_head_z: 19.2, near: 0.03, follow_pitch: true },
+    },
+  };
+
+  const mainScene = createGlScene(document.getElementById("main-canvas"));
+  const fpScene = createGlScene(document.getElementById("fp-canvas"));
+  const reqCache = new Map();
+
+  function setStatus(msg, isErr = false) {
+    const el = document.getElementById("status-bar");
+    el.textContent = msg;
+    el.style.color = isErr ? "#f87171" : "#8ea0b8";
+  }
+
+  function partMatrices() {
+    const toff = state.selectedUnit ? (state.selectedUnit.turret_offset_vxl || 0) : 0;
+    const tyaw = (state.turretYawDeg * Math.PI) / 180;
+    const kick = performance.now() < state.fireAnimUntil ? -1.2 : 0.0;
+    let tur = M4.mul(M4.translate(toff, 0, 0), M4.rotZ(tyaw));
+    if (state.selectedId === "GTGCAN") {
+      // GTGCAN pivots turret limb 1 around (-5.5, -5.2, 0)
+      tur = M4.mul(M4.translate(-5.5, -5.2, 0), M4.mul(M4.rotZ(tyaw), M4.translate(5.5, 5.2, 0)));
+    }
+    const bar = M4.mul(tur, M4.translate(kick, 0, 0));
+    return { body: M4.ident(), turret: tur, barrel: bar };
+  }
+
+  function getAnchorMatrix(anchor) {
+    const mats = partMatrices();
+    if (anchor === "barrel" && mainScene.parts.barrel) return mats.barrel;
+    if ((anchor === "turret" || anchor === "barrel") && mainScene.parts.turret) return mats.turret;
+    return mats.body;
+  }
+
+  function writeControlsFromEdit() {
+    const e = state.edit;
+    document.getElementById("muz-anchor").value = e.muzzle.anchor;
+    document.getElementById("m-px").value = e.muzzle.primary[0].toFixed(2);
+    document.getElementById("m-py").value = e.muzzle.primary[1].toFixed(2);
+    document.getElementById("m-pz").value = e.muzzle.primary[2].toFixed(2);
+    document.getElementById("m-alt-en").checked = e.muzzle.altEnabled;
+    document.getElementById("m-alt-row").style.opacity = e.muzzle.altEnabled ? "1" : "0.45";
+    document.getElementById("m-ax").value = e.muzzle.alt[0].toFixed(2);
+    document.getElementById("m-ay").value = e.muzzle.alt[1].toFixed(2);
+    document.getElementById("m-az").value = e.muzzle.alt[2].toFixed(2);
+
+    document.getElementById("fp-anchor").value = e.fp.anchor;
+    document.getElementById("fp-ex").value = e.fp.eye[0].toFixed(2);
+    document.getElementById("fp-ey").value = e.fp.eye[1].toFixed(2);
+    document.getElementById("fp-ez").value = e.fp.eye[2].toFixed(2);
+    document.getElementById("fp-ads-en").checked = e.fp.adsEnabled;
+    document.getElementById("fp-ads-row").style.opacity = e.fp.adsEnabled ? "1" : "0.45";
+    document.getElementById("fp-ax").value = e.fp.ads_eye[0].toFixed(2);
+    document.getElementById("fp-ay").value = e.fp.ads_eye[1].toFixed(2);
+    document.getElementById("fp-az").value = e.fp.ads_eye[2].toFixed(2);
+    document.getElementById("fp-clip-en").checked = e.fp.clipEnabled;
+    document.getElementById("fp-clip-z").value = e.fp.clip_head_z.toFixed(2);
+    document.getElementById("fp-near").value = e.fp.near.toFixed(3);
+    document.getElementById("fp-pitch").checked = e.fp.follow_pitch;
+  }
+
+  function readControlsToEdit() {
+    const e = state.edit;
+    const num = (id, def) => { const v = parseFloat(document.getElementById(id).value); return Number.isFinite(v) ? v : def; };
+    e.muzzle.anchor = document.getElementById("muz-anchor").value;
+    e.muzzle.primary = [num("m-px", e.muzzle.primary[0]), num("m-py", e.muzzle.primary[1]), num("m-pz", e.muzzle.primary[2])];
+    e.muzzle.altEnabled = document.getElementById("m-alt-en").checked;
+    document.getElementById("m-alt-row").style.opacity = e.muzzle.altEnabled ? "1" : "0.45";
+    e.muzzle.alt = [num("m-ax", e.muzzle.alt[0]), num("m-ay", e.muzzle.alt[1]), num("m-az", e.muzzle.alt[2])];
+
+    e.fp.anchor = document.getElementById("fp-anchor").value;
+    e.fp.eye = [num("fp-ex", e.fp.eye[0]), num("fp-ey", e.fp.eye[1]), num("fp-ez", e.fp.eye[2])];
+    e.fp.adsEnabled = document.getElementById("fp-ads-en").checked;
+    document.getElementById("fp-ads-row").style.opacity = e.fp.adsEnabled ? "1" : "0.45";
+    e.fp.ads_eye = [num("fp-ax", e.fp.ads_eye[0]), num("fp-ay", e.fp.ads_eye[1]), num("fp-az", e.fp.ads_eye[2])];
+    e.fp.clipEnabled = document.getElementById("fp-clip-en").checked;
+    e.fp.clip_head_z = num("fp-clip-z", e.fp.clip_head_z);
+    e.fp.near = Math.max(0.015, Math.min(0.10, num("fp-near", e.fp.near)));
+    e.fp.follow_pitch = document.getElementById("fp-pitch").checked;
+  }
+
+  function renderUnitList() {
+    const q = state.searchText.toLowerCase();
+    const list = document.getElementById("unit-list");
+    list.innerHTML = "";
+    let total = state.units.length, calMuz = 0;
+    state.filteredUnits = state.units.filter(u => {
+      if (u.calibrated_muzzle) calMuz++;
+      if (state.catFilter === "uncal" && u.calibrated_muzzle) return false;
+      if (state.catFilter !== "all" && state.catFilter !== "uncal" && u.category !== state.catFilter) return false;
+      if (q && !(
+        (u.name_zh||"").toLowerCase().includes(q)
+        || u.id.toLowerCase().includes(q)
+        || (u.aliases||[]).some(a => a.toLowerCase().includes(q))
+        || (u.label||"").toLowerCase().includes(q)
+        || (u.weapon||"").toLowerCase().includes(q)
+      )) return false;
+      return true;
+    });
+    document.getElementById("progress-badge").textContent = `已校准 ${calMuz} / ${total}`;
+    for (const u of state.filteredUnits) {
+      const div = document.createElement("div");
+      div.className = "unit-item" + (u.id === state.selectedId ? " selected" : "");
+      const displayName = u.name_zh || u.id;
+      const catZh = u.category_zh || u.category;
+      const aliasTag = (u.aliases && u.aliases.length) ? ` / ${u.aliases.join(",")}` : "";
+      div.innerHTML = `
+        <div class="unit-main">
+          <div class="unit-id">${displayName} <span style="font-weight:400;color:var(--muted);font-size:11px">[${catZh}]</span></div>
+          <div class="unit-sub">${u.id}${aliasTag} · ${u.weapon || "-"}</div>
+        </div>
+        <div class="unit-dots">
+          <span class="dot ${u.calibrated_muzzle ? "muz" : ""}" title="枪口校准"></span>
+          <span class="dot ${u.calibrated_fp ? "fp" : ""}" title="1P镜头校准"></span>
+        </div>`;
+      div.onclick = () => selectUnit(u.id);
+      list.appendChild(div);
+    }
+  }
+
+  async function selectUnit(uid) {
+    state.selectedId = uid;
+    state.selectedUnit = state.units.find(u => u.id === uid);
+    renderUnitList();
+
+    const poses = Object.keys(state.selectedUnit.poses || { STATIC: 1 });
+    const poseSel = document.getElementById("pose-select");
+    poseSel.innerHTML = "";
+    for (const p of poses) {
+      const opt = document.createElement("option");
+      opt.value = p; opt.textContent = `${p} (${state.selectedUnit.poses[p]})`;
+      poseSel.appendChild(opt);
+    }
+    state.pose = poses.includes("ACTION") ? "ACTION" : poses[0];
+    poseSel.value = state.pose;
+    state.frame = 0;
+    state.playing = false;
+    document.getElementById("btn-play").textContent = "播放";
+    state.fpLookYaw = 0; state.fpLookPitch = 0; state.turretYawDeg = 0;
+    document.getElementById("turret-yaw-slider").value = "0";
+    document.getElementById("turret-yaw-val").textContent = "0°";
+
+    await loadMeshFrame(true);
+  }
+
+  async function loadMeshFrame(initFromSaved = false) {
+    if (!state.selectedId) return;
+    const cnt = (state.selectedUnit.poses || {})[state.pose] || 1;
+    const fslider = document.getElementById("frame-slider");
+    fslider.max = String(Math.max(0, cnt - 1));
+    fslider.value = String(state.frame % Math.max(1, cnt));
+    document.getElementById("frame-label").textContent =
+      `${String(state.frame % Math.max(1, cnt)).padStart(3,"0")}/${String(cnt).padStart(3,"0")}`;
+
+    const key = `${state.selectedId}|${state.pose}|${state.frame}|${state.house}`;
+    let data = reqCache.get(key);
+    if (!data) {
+      setStatus(`加载 ${state.selectedId} (${state.pose} #${state.frame}) ...`);
+      const resp = await fetch(`/api/mesh?unit=${encodeURIComponent(state.selectedId)}&pose=${encodeURIComponent(state.pose)}&frame=${state.frame}&house=${encodeURIComponent(state.house)}`);
+      data = await resp.json();
+      if (data.error) { setStatus(`加载失败: ${data.error}`, true); return; }
+      reqCache.set(key, data);
+    }
+    const oldDelta = state.poseDelta || [[0,0,0],[0,0,0]];
+    state.poseDelta = data.calibration?.muzzle?.pose_offsets?.[data.pose_key] || [[0,0,0],[0,0,0]];
+    if (!initFromSaved) {
+      for (const [i,key] of ["primary","alt"].entries()) {
+        state.edit.muzzle[key] = state.edit.muzzle[key].map((x,j)=>x-oldDelta[i][j]+state.poseDelta[i][j]);
+      }
+      writeControlsFromEdit();
+    }
+    state.meshData = data;
+    mainScene.uploadParts(data.parts);
+    fpScene.uploadParts(data.parts);
+
+    if (initFromSaved) {
+      const cal = data.calibration || {};
+      const muz = cal.muzzle || data.auto_muzzle;
+      const fp = cal.fp_camera || data.recommended_fp_camera;
+      state.edit.muzzle = {
+        anchor: muz.anchor || "body",
+        primary: muz.primary.map((x,j)=>x+state.poseDelta[0][j]),
+        altEnabled: Boolean(muz.alt),
+        alt: muz.alt ? muz.alt.map((x,j)=>x+state.poseDelta[1][j]) : [muz.primary[0], -muz.primary[1], muz.primary[2]],
+      };
+      state.edit.fp = {
+        anchor: fp.anchor || "body",
+        eye: [...fp.eye],
+        adsEnabled: Boolean(fp.ads_eye),
+        ads_eye: fp.ads_eye ? [...fp.ads_eye] : [fp.eye[0] + 2.5, fp.eye[1], fp.eye[2] - 1.5],
+        clipEnabled: fp.clip_head_z !== null && fp.clip_head_z !== undefined,
+        clip_head_z: fp.clip_head_z ?? 19.2,
+        near: fp.near ?? 0.035,
+        follow_pitch: fp.follow_pitch ?? true,
+      };
+      writeControlsFromEdit();
+
+      // Frame orbit camera nicely around unit bounds
+      let b0 = [1e9,1e9,1e9], b1 = [-1e9,-1e9,-1e9];
+      for (const p of Object.values(data.parts)) {
+        for (let i = 0; i < 3; i++) { b0[i] = Math.min(b0[i], p.bounds[i]); b1[i] = Math.max(b1[i], p.bounds[i+3]); }
+      }
+      if (b0[0] < 1e8) {
+        const cx = (b0[0]+b1[0])*0.5, cy = (b0[1]+b1[1])*0.5, cz = (b0[2]+b1[2])*0.5;
+        const rad = Math.max(10, Math.hypot(b1[0]-b0[0], b1[1]-b0[1], b1[2]-b0[2]));
+        state.cam.target = [cx, cy, cz];
+        state.cam.dist = rad * 1.45;
+      }
+    }
+
+    const bodyB = data.parts.body ? data.parts.body.bounds.map(v => v.toFixed(1)).join(", ") : "-";
+    const zhTitle = (data.unit && data.unit.name_zh) ? `${data.unit.name_zh} (${state.selectedId})` : state.selectedId;
+    document.getElementById("hud-unit").innerHTML =
+      `<b>${zhTitle}</b> · 武器: ${data.unit.weapon || "-"} | 包围盒: [${bodyB}]` +
+      (data.unit.flh ? ` | FLH→VXL: [${data.unit.flh.join(", ")}]` : "");
+    setStatus(`已加载 ${zhTitle}`);
+  }
+
+  // ---------- Ray-Triangle Surface Picking ----------
+  function pickOnMainCanvas(clientX, clientY) {
+    const canvas = document.getElementById("main-canvas");
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+    // Ray from eye through unprojected near/far point
+    const invVp = invertMat4(state.cam.vp);
+    if (!invVp) return null;
+    const p0 = unprojectNDC(invVp, [nx, ny, -1]);
+    const p1 = unprojectNDC(invVp, [nx, ny, 1]);
+    let rdx = p1[0]-p0[0], rdy = p1[1]-p0[1], rdz = p1[2]-p0[2];
+    const rl = Math.hypot(rdx, rdy, rdz) || 1;
+    rdx /= rl; rdy /= rl; rdz /= rl;
+
+    const mats = partMatrices();
+    let bestT = Infinity;
+    let bestHit = null;
+
+    for (const [pk, part] of Object.entries(mainScene.parts)) {
+      const m = mats[pk] || mats.body;
+      const invM = M4.invertRigid(m);
+      const ro = M4.transformPt(invM, p0);
+      const r1 = M4.transformPt(invM, [p0[0]+rdx, p0[1]+rdy, p0[2]+rdz]);
+      const rd = [r1[0]-ro[0], r1[1]-ro[1], r1[2]-ro[2]];
+      const pos = part.positions;
+      for (let i = 0; i < pos.length; i += 9) {
+        const t = rayTri(ro, rd, pos[i],pos[i+1],pos[i+2], pos[i+3],pos[i+4],pos[i+5], pos[i+6],pos[i+7],pos[i+8]);
+        if (t > 0 && t < bestT) {
+          bestT = t;
+          const localHit = [ro[0] + rd[0]*t, ro[1] + rd[1]*t, ro[2] + rd[2]*t];
+          bestHit = M4.transformPt(m, localHit);
+        }
+      }
+    }
+    return bestHit;
+  }
+
+  function rayTri(o, d, ax, ay, az, bx, by, bz, cx, cy, cz) {
+    const e1x = bx-ax, e1y = by-ay, e1z = bz-az;
+    const e2x = cx-ax, e2y = cy-ay, e2z = cz-az;
+    const px = d[1]*e2z - d[2]*e2y, py = d[2]*e2x - d[0]*e2z, pz = d[0]*e2y - d[1]*e2x;
+    const det = e1x*px + e1y*py + e1z*pz;
+    if (Math.abs(det) < 1e-7) return -1;
+    const inv = 1 / det;
+    const tx = o[0]-ax, ty = o[1]-ay, tz = o[2]-az;
+    const u = (tx*px + ty*py + tz*pz) * inv;
+    if (u < 0 || u > 1) return -1;
+    const qx = ty*e1z - tz*e1y, qy = tz*e1x - tx*e1z, qz = tx*e1y - ty*e1x;
+    const v = (d[0]*qx + d[1]*qy + d[2]*qz) * inv;
+    if (v < 0 || u + v > 1) return -1;
+    return (e2x*qx + e2y*qy + e2z*qz) * inv;
+  }
+
+  function unprojectNDC(inv, ndc) {
+    const x = inv[0]*ndc[0] + inv[4]*ndc[1] + inv[8]*ndc[2] + inv[12];
+    const y = inv[1]*ndc[0] + inv[5]*ndc[1] + inv[9]*ndc[2] + inv[13];
+    const z = inv[2]*ndc[0] + inv[6]*ndc[1] + inv[10]*ndc[2] + inv[14];
+    const w = inv[3]*ndc[0] + inv[7]*ndc[1] + inv[11]*ndc[2] + inv[15];
+    return [x/w, y/w, z/w];
+  }
+
+  function invertMat4(m) {
+    const inv = new Float32Array(16);
+    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+    let det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (Math.abs(det) < 1e-12) return null;
+    det = 1 / det;
+    for (let i = 0; i < 16; i++) inv[i] *= det;
+    return inv;
+  }
+
+  // ---------- Render Loop ----------
+  function resizeCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    return [w, h];
+  }
+
+  function renderMain(now) {
+    const canvas = document.getElementById("main-canvas");
+    const [w, h] = resizeCanvas(canvas);
+    const gl = mainScene.gl;
+    gl.viewport(0, 0, w, h);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(0.06, 0.08, 0.11, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const cp = Math.cos(state.cam.pitch), sp = Math.sin(state.cam.pitch);
+    const ex = state.cam.target[0] + state.cam.dist * cp * Math.cos(state.cam.yaw);
+    const ey = state.cam.target[1] + state.cam.dist * cp * Math.sin(state.cam.yaw);
+    const ez = state.cam.target[2] + state.cam.dist * sp;
+    state.cam.eye = [ex, ey, ez];
+    state.cam.view = M4.lookAt([ex, ey, ez], state.cam.target, [0, 0, 1]);
+    state.cam.proj = M4.persp(45 * Math.PI / 180, w / h, 0.3, 600);
+    state.cam.vp = M4.mul(state.cam.proj, state.cam.view);
+
+    const mats = partMatrices();
+    gl.useProgram(mainScene.progVxl);
+    gl.uniformMatrix4fv(gl.getUniformLocation(mainScene.progVxl, "u_vp"), false, state.cam.vp);
+    gl.uniform1f(gl.getUniformLocation(mainScene.progVxl, "u_cut_z"), -1000.0);
+    for (const [pk, part] of Object.entries(mainScene.parts)) {
+      gl.uniformMatrix4fv(gl.getUniformLocation(mainScene.progVxl, "u_model"), false, mats[pk] || mats.body);
+      gl.bindVertexArray(part.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, part.count);
+    }
+    gl.bindVertexArray(null);
+
+    // Draw grid, axes, FLH, muzzles, and 1P frustum gizmo
+    const lp = [], lc = [];
+    for (let i = -30; i <= 30; i += 5) {
+      const c = i === 0 ? [0.30, 0.36, 0.46] : [0.16, 0.19, 0.25];
+      lp.push(-30, i, 0, 30, i, 0,  i, -30, 0, i, 30, 0);
+      lc.push(...c, ...c, ...c, ...c);
+    }
+    lp.push(0,0,0.02, 18,0,0.02,  0,0,0.02, 0,14,0.02,  0,0,0, 0,0,28);
+    lc.push(1,0.3,0.3, 1,0.3,0.3,  0.3,1,0.3, 0.3,1,0.3,  0.35,0.6,1, 0.35,0.6,1);
+
+    const mMat = getAnchorMatrix(state.edit.muzzle.anchor);
+    const p1 = M4.transformPt(mMat, state.edit.muzzle.primary);
+    pushMarkerOcta(lp, lc, p1, 0.75, [1.0, 0.22, 0.22]);
+    // Aim beam out of muzzle along anchor +X
+    const fwdTip = M4.transformPt(mMat, [state.edit.muzzle.primary[0] + 18, state.edit.muzzle.primary[1], state.edit.muzzle.primary[2]]);
+    const firingNow = now < state.fireAnimUntil;
+    const beamCol = firingNow ? [1.0, 0.92, 0.35] : [0.95, 0.25, 0.25];
+    lp.push(...p1, ...fwdTip); lc.push(...beamCol, ...beamCol);
+
+    if (state.edit.muzzle.altEnabled) {
+      const p2 = M4.transformPt(mMat, state.edit.muzzle.alt);
+      pushMarkerOcta(lp, lc, p2, 0.70, [0.1, 0.85, 0.95]);
+      const fwdTip2 = M4.transformPt(mMat, [state.edit.muzzle.alt[0] + 18, state.edit.muzzle.alt[1], state.edit.muzzle.alt[2]]);
+      lp.push(...p2, ...fwdTip2); lc.push(0.1,0.85,0.95, 0.1,0.85,0.95);
+    }
+
+    if (state.selectedUnit && state.selectedUnit.flh) {
+      const f = M4.transformPt(mats.turret || mats.body, state.selectedUnit.flh);
+      pushMarkerOcta(lp, lc, f, 0.65, [1.0, 0.78, 0.15]);
+    }
+
+    // 1P camera gizmo
+    const fpMat = getAnchorMatrix(state.edit.fp.anchor);
+    const eyePt = state.fpAds && state.edit.fp.adsEnabled ? state.edit.fp.ads_eye : state.edit.fp.eye;
+    const ew = M4.transformPt(fpMat, eyePt);
+    pushMarkerOcta(lp, lc, ew, 0.65, [0.2, 0.95, 0.45]);
+    const frustPts = [
+      M4.transformPt(fpMat, [eyePt[0]+6, eyePt[1]+3.5, eyePt[2]+2.2]),
+      M4.transformPt(fpMat, [eyePt[0]+6, eyePt[1]-3.5, eyePt[2]+2.2]),
+      M4.transformPt(fpMat, [eyePt[0]+6, eyePt[1]-3.5, eyePt[2]-2.2]),
+      M4.transformPt(fpMat, [eyePt[0]+6, eyePt[1]+3.5, eyePt[2]-2.2]),
+    ];
+    for (let i = 0; i < 4; i++) {
+      lp.push(...ew, ...frustPts[i], ...frustPts[i], ...frustPts[(i+1)%4]);
+      lc.push(0.2,0.95,0.45, 0.2,0.95,0.45, 0.2,0.95,0.45, 0.2,0.95,0.45);
+    }
+
+    mainScene.drawLines(state.cam.vp, lp, lc);
+  }
+
+  function renderFp(now) {
+    const canvas = document.getElementById("fp-canvas");
+    const [w, h] = resizeCanvas(canvas);
+    const gl = fpScene.gl;
+    gl.viewport(0, 0, w, h);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clearColor(0.05, 0.08, 0.12, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const fpMat = getAnchorMatrix(state.edit.fp.anchor);
+    const localEye = state.fpAds && state.edit.fp.adsEnabled ? state.edit.fp.ads_eye : state.edit.fp.eye;
+    const eyeWorld = M4.transformPt(fpMat, localEye);
+
+    const isInf = state.selectedUnit && state.selectedUnit.category === "infantry";
+    const baseYaw = state.edit.fp.anchor === "body" ? 0 : (state.turretYawDeg * Math.PI / 180);
+    const yaw = baseYaw + state.fpLookYaw;
+    const pitch = state.fpLookPitch;
+    const dir = [
+      Math.cos(pitch) * Math.cos(yaw),
+      Math.cos(pitch) * Math.sin(yaw),
+      Math.sin(pitch),
+    ];
+    const target = [eyeWorld[0] + dir[0]*10, eyeWorld[1] + dir[1]*10, eyeWorld[2] + dir[2]*10];
+    const fov = state.fpAds ? 26 : 62;
+    const nearVxl = (state.edit.fp.near || 0.035) / VXL_TO_WORLD;
+    const view = M4.lookAt(eyeWorld, target, [0, 0, 1]);
+    const proj = M4.persp(fov * Math.PI / 180, w / h, nearVxl, 500);
+    const vp = M4.mul(proj, view);
+
+    // Optional infantry pitch follow around z=14.5
+    const mats = partMatrices();
+    let pitchXf = M4.ident();
+    if (isInf && state.edit.fp.follow_pitch && !state.selectedId.endsWith("_DEPLOYED")) {
+      const pClamp = Math.max(-0.48, Math.min(0.48, pitch)) * 0.55;
+      pitchXf = M4.mul(M4.translate(0, 0, 14.5), M4.mul(M4.rotY(-pClamp), M4.translate(0, 0, -14.5)));
+    }
+    const cutZ = state.edit.fp.clipEnabled ? state.edit.fp.clip_head_z : -1000.0;
+
+    gl.useProgram(fpScene.progVxl);
+    gl.uniformMatrix4fv(gl.getUniformLocation(fpScene.progVxl, "u_vp"), false, vp);
+    gl.uniform1f(gl.getUniformLocation(fpScene.progVxl, "u_cut_z"), cutZ);
+    for (const [pk, part] of Object.entries(fpScene.parts)) {
+      const m = M4.mul(pitchXf, mats[pk] || mats.body);
+      gl.uniformMatrix4fv(gl.getUniformLocation(fpScene.progVxl, "u_model"), false, m);
+      gl.bindVertexArray(part.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, part.count);
+    }
+    gl.bindVertexArray(null);
+
+    // Draw test tracer & ground reference in 1P preview
+    const lp = [], lc = [];
+    for (let i = -40; i <= 80; i += 10) {
+      lp.push(i, -40, 0, i, 40, 0,  -40, i, 0, 80, i, 0);
+      lc.push(0.15,0.22,0.18, 0.15,0.22,0.18, 0.15,0.22,0.18, 0.15,0.22,0.18);
+    }
+    const mMat = M4.mul(pitchXf, getAnchorMatrix(state.edit.muzzle.anchor));
+    const mp1 = M4.transformPt(mMat, state.edit.muzzle.primary);
+    const farAim = [eyeWorld[0] + dir[0]*120, eyeWorld[1] + dir[1]*120, eyeWorld[2] + dir[2]*120];
+    if (now < state.fireAnimUntil) {
+      lp.push(...mp1, ...farAim); lc.push(1.0, 0.92, 0.35, 1.0, 0.65, 0.15);
+      pushMarkerOcta(lp, lc, mp1, 0.45, [1.0, 0.95, 0.5]);
+      if (state.edit.muzzle.altEnabled) {
+        const mp2 = M4.transformPt(mMat, state.edit.muzzle.alt);
+        lp.push(...mp2, ...farAim); lc.push(0.4, 0.95, 1.0, 0.4, 0.75, 1.0);
+      }
+    } else {
+      pushMarkerOcta(lp, lc, mp1, 0.28, [1.0, 0.3, 0.3]);
+    }
+    fpScene.drawLines(vp, lp, lc);
+  }
+
+  function tick(now) {
+    if (state.playing && state.selectedUnit) {
+      const cnt = (state.selectedUnit.poses || {})[state.pose] || 1;
+      if (cnt > 1 && now - state.lastAnimMs >= (1000 / state.fps)) {
+        state.lastAnimMs = now;
+        state.frame = (state.frame + 1) % cnt;
+        loadMeshFrame(false);
+      }
+    }
+    renderMain(now);
+    renderFp(now);
+    requestAnimationFrame(tick);
+  }
+
+  // ---------- Mouse & Keyboard Interactions ----------
+  const mainCanvas = document.getElementById("main-canvas");
+  let dragMode = null, lastX = 0, lastY = 0;
+  mainCanvas.addEventListener("contextmenu", e => e.preventDefault());
+  mainCanvas.addEventListener("mousedown", e => {
+    if ((e.button === 0) && (e.shiftKey || state.pickMode)) {
+      const hit = pickOnMainCanvas(e.clientX, e.clientY);
+      if (hit) {
+        const inv = M4.invertRigid(getAnchorMatrix(state.edit.muzzle.anchor));
+        const local = M4.transformPt(inv, hit);
+        state.edit.muzzle.primary = local.map(v => Math.round(v * 100) / 100);
+        writeControlsFromEdit();
+        setStatus(`已拾取枪口坐标: [${state.edit.muzzle.primary.join(", ")}]`);
+      } else {
+        setStatus("未命中模型表面，请点击模型部位", true);
+      }
+      return;
+    }
+    dragMode = e.button === 2 ? "pan" : "orbit";
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  window.addEventListener("mouseup", () => { dragMode = null; fpDrag = false; });
+  window.addEventListener("mousemove", e => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    if (dragMode === "orbit") {
+      state.cam.yaw -= dx * 0.008;
+      state.cam.pitch = Math.max(-1.45, Math.min(1.48, state.cam.pitch + dy * 0.008));
+    } else {
+      const fwd = [Math.cos(state.cam.yaw), Math.sin(state.cam.yaw), 0];
+      const right = [-fwd[1], fwd[0], 0];
+      const sp = state.cam.dist * 0.0018;
+      state.cam.target[0] += right[0]*dx*sp;
+      state.cam.target[1] += right[1]*dx*sp;
+      state.cam.target[2] += dy*sp;
+    }
+  });
+  mainCanvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    state.cam.dist = Math.max(4, Math.min(260, state.cam.dist * (e.deltaY > 0 ? 1.12 : 0.89)));
+  }, { passive: false });
+
+  // 1P look drag
+  const fpCanvas = document.getElementById("fp-canvas");
+  let fpDrag = false, fpLastX = 0, fpLastY = 0;
+  fpCanvas.addEventListener("mousedown", e => { fpDrag = true; fpLastX = e.clientX; fpLastY = e.clientY; });
+  window.addEventListener("mousemove", e => {
+    if (!fpDrag) return;
+    const dx = e.clientX - fpLastX, dy = e.clientY - fpLastY;
+    fpLastX = e.clientX; fpLastY = e.clientY;
+    state.fpLookYaw -= dx * 0.006;
+    state.fpLookPitch = Math.max(-1.1, Math.min(1.1, state.fpLookPitch - dy * 0.006));
+  });
+
+  // UI Bindings
+  document.getElementById("search-input").oninput = e => { state.searchText = e.target.value; renderUnitList(); };
+  document.querySelectorAll("#cat-tabs button").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll("#cat-tabs button").forEach(x => x.classList.remove("active"));
+      b.classList.add("active");
+      state.catFilter = b.dataset.cat;
+      renderUnitList();
+    };
+  });
+  document.querySelectorAll("[data-view]").forEach(b => {
+    b.onclick = () => {
+      const v = b.dataset.view;
+      if (v === "iso") { state.cam.yaw = 0.72; state.cam.pitch = 0.45; }
+      else if (v === "side") { state.cam.yaw = -Math.PI/2; state.cam.pitch = 0.0; }
+      else if (v === "top") { state.cam.yaw = 0.0; state.cam.pitch = 1.54; }
+      else if (v === "front") { state.cam.yaw = 0.0; state.cam.pitch = 0.02; }
+    };
+  });
+  document.getElementById("btn-pick").onclick = e => {
+    state.pickMode = !state.pickMode;
+    e.target.classList.toggle("active", state.pickMode);
+  };
+  document.getElementById("turret-yaw-slider").oninput = e => {
+    state.turretYawDeg = parseFloat(e.target.value) || 0;
+    document.getElementById("turret-yaw-val").textContent = `${state.turretYawDeg}°`;
+  };
+  document.getElementById("btn-test-fire").onclick = () => { state.fireAnimUntil = performance.now() + 260; };
+  document.getElementById("btn-fp-ads").onclick = e => { state.fpAds = !state.fpAds; e.target.classList.toggle("active", state.fpAds); };
+  document.getElementById("btn-fp-reset-look").onclick = () => { state.fpLookYaw = 0; state.fpLookPitch = 0; };
+
+  document.getElementById("house-select").onchange = e => { state.house = e.target.value; loadMeshFrame(false); };
+  document.getElementById("pose-select").onchange = e => { state.pose = e.target.value; state.frame = 0; loadMeshFrame(false); };
+  document.getElementById("btn-play").onclick = e => {
+    state.playing = !state.playing;
+    e.target.textContent = state.playing ? "暂停" : "播放";
+  };
+  document.getElementById("btn-prev").onclick = () => {
+    const cnt = (state.selectedUnit.poses || {})[state.pose] || 1;
+    state.playing = false; document.getElementById("btn-play").textContent = "播放";
+    state.frame = (state.frame - 1 + cnt) % cnt; loadMeshFrame(false);
+  };
+  document.getElementById("btn-next").onclick = () => {
+    const cnt = (state.selectedUnit.poses || {})[state.pose] || 1;
+    state.playing = false; document.getElementById("btn-play").textContent = "播放";
+    state.frame = (state.frame + 1) % cnt; loadMeshFrame(false);
+  };
+  document.getElementById("frame-slider").oninput = e => {
+    state.playing = false; document.getElementById("btn-play").textContent = "播放";
+    state.frame = parseInt(e.target.value, 10) || 0; loadMeshFrame(false);
+  };
+  document.getElementById("fps-select").onchange = e => { state.fps = parseInt(e.target.value, 10) || 16; };
+
+  document.querySelectorAll("#right-panel input, #right-panel select").forEach(el => {
+    el.addEventListener("input", readControlsToEdit);
+    el.addEventListener("change", readControlsToEdit);
+  });
+
+  document.getElementById("btn-mirror-y").onclick = () => {
+    readControlsToEdit();
+    state.edit.muzzle.altEnabled = true;
+    state.edit.muzzle.alt = [
+      state.edit.muzzle.primary[0],
+      -state.edit.muzzle.primary[1],
+      state.edit.muzzle.primary[2],
+    ];
+    writeControlsFromEdit();
+  };
+  document.getElementById("btn-auto-muz").onclick = () => {
+    if (!state.meshData) return;
+    state.edit.muzzle.anchor = state.meshData.auto_muzzle.anchor;
+    state.edit.muzzle.primary = [...state.meshData.auto_muzzle.primary];
+    writeControlsFromEdit();
+  };
+  document.getElementById("btn-use-flh").onclick = () => {
+    if (!state.selectedUnit || !state.selectedUnit.flh) { setStatus("该单位无 PrimaryFireFLH 数据", true); return; }
+    state.edit.muzzle.anchor = state.selectedUnit.has_turret ? "turret" : "body";
+    state.edit.muzzle.primary = [...state.selectedUnit.flh];
+    writeControlsFromEdit();
+  };
+  document.getElementById("btn-auto-fp").onclick = () => {
+    if (!state.meshData) return;
+    const fp = state.meshData.recommended_fp_camera;
+    state.edit.fp = {
+      anchor: fp.anchor || "body",
+      eye: [...fp.eye],
+      adsEnabled: Boolean(fp.ads_eye),
+      ads_eye: fp.ads_eye ? [...fp.ads_eye] : [fp.eye[0]+2.5, fp.eye[1], fp.eye[2]-1.5],
+      clipEnabled: fp.clip_head_z !== null && fp.clip_head_z !== undefined,
+      clip_head_z: fp.clip_head_z ?? 19.2,
+      near: fp.near ?? 0.035,
+      follow_pitch: fp.follow_pitch ?? true,
+    };
+    writeControlsFromEdit();
+  };
+
+  async function saveCurrent(deleteEntry = false) {
+    if (!state.selectedId) return;
+    readControlsToEdit();
+    const e = state.edit;
+    const entry = {
+      muzzle: {
+        anchor: e.muzzle.anchor,
+        primary: e.muzzle.primary.map((v,j) => Math.round((v-state.poseDelta[0][j])*1000)/1000),
+        alt: e.muzzle.altEnabled ? e.muzzle.alt.map((v,j) => Math.round((v-state.poseDelta[1][j])*1000)/1000) : null,
+      },
+      fp_camera: {
+        anchor: e.fp.anchor,
+        eye: e.fp.eye.map(v => Math.round(v*1000)/1000),
+        ads_eye: e.fp.adsEnabled ? e.fp.ads_eye.map(v => Math.round(v*1000)/1000) : null,
+        clip_head_z: e.fp.clipEnabled ? Math.round(e.fp.clip_head_z*1000)/1000 : null,
+        near: Math.round(e.fp.near*1000)/1000,
+        follow_pitch: e.fp.follow_pitch,
+      },
+    };
+    const resp = await fetch("/api/calibration", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ unit_id: state.selectedId, entry, delete: deleteEntry }),
+    });
+    const res = await resp.json();
+    if (res.ok) {
+      state.selectedUnit.calibrated_muzzle = !deleteEntry;
+      state.selectedUnit.calibrated_fp = !deleteEntry;
+      reqCache.clear();
+      if (state.meshData) state.meshData.calibration = res.data.units[state.selectedId] || null;
+      renderUnitList();
+      setStatus(deleteEntry ? `已清除 ${state.selectedId} 校准` : `已保存 ${state.selectedId} -> ${res.calibration_path} (游戏内 1 秒热重载)`);
+    } else {
+      setStatus(`保存失败: ${res.error}`, true);
+    }
+  }
+
+  document.getElementById("btn-save").onclick = () => saveCurrent(false);
+  document.getElementById("btn-delete-cal").onclick = () => saveCurrent(true);
+
+  window.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveCurrent(false);
+      return;
+    }
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "SELECT") return;
+    const step = e.shiftKey ? 0.5 : 0.15;
+    let moved = true;
+    if (e.key === "ArrowUp") state.edit.muzzle.primary[0] += step;
+    else if (e.key === "ArrowDown") state.edit.muzzle.primary[0] -= step;
+    else if (e.key === "ArrowLeft") state.edit.muzzle.primary[1] += step;
+    else if (e.key === "ArrowRight") state.edit.muzzle.primary[1] -= step;
+    else if (e.key.toLowerCase() === "e") state.edit.muzzle.primary[2] += step;
+    else if (e.key.toLowerCase() === "q") state.edit.muzzle.primary[2] -= step;
+    else moved = false;
+    if (moved) { e.preventDefault(); writeControlsFromEdit(); }
+  });
+
+  // Boot
+  (async () => {
+    const resp = await fetch("/api/units");
+    const data = await resp.json();
+    state.units = data.units || [];
+    const hSel = document.getElementById("house-select");
+    for (const h of data.houses || ["AlliedBlue"]) {
+      const opt = document.createElement("option");
+      opt.value = h; opt.textContent = h;
+      hSel.appendChild(opt);
+    }
+    renderUnitList();
+    if (state.units.length) {
+      await selectUnit(state.units[0].id);
+    }
+    requestAnimationFrame(tick);
+  })();
+})();
+</script>
+</body>
+</html>
