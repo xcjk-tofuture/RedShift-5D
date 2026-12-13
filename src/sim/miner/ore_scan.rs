@@ -169,6 +169,93 @@ pub(crate) fn scan_for_tiberium(
     foot_scan_for_tiberium(sim, rules, overlay_registry, id, range)
 }
 
+/// Territory guard preventing VERA-managed / tactical AI harvesters and slave
+/// miners from actively driving into enemy base/defense territory to mine ore.
+/// Never active for stock retail houses, preserving exact retail oracle parity.
+pub(crate) struct EnemyTerritoryAvoidance {
+    enemy_structures: Vec<(u16, u16)>,
+    own_structures: Vec<(u16, u16)>,
+}
+
+impl EnemyTerritoryAvoidance {
+    pub(crate) fn for_owner(
+        sim: &Simulation,
+        owner: crate::sim::intern::InternedId,
+    ) -> Option<Self> {
+        let mut enemy_structures = Vec::new();
+        let mut own_structures = Vec::new();
+        for actor in sim
+            .substrate
+            .entities
+            .values_of_category(crate::map::entities::EntityCategory::Structure)
+        {
+            if !sim.order_actor_admits(actor.stable_id()) {
+                continue;
+            }
+            let pt = (actor.position.rx(), actor.position.ry());
+            if actor.owner() == owner {
+                own_structures.push(pt);
+            } else if !sim
+                .house_alliances
+                .is_allied(&sim.interner, owner, actor.owner())
+                && sim.houses.get(&actor.owner()).is_some_and(|h| {
+                    !h.is_defeated()
+                        && !h.multiplay_passive()
+                        && !h.is_to_die()
+                        && !h.has_lost()
+                })
+            {
+                enemy_structures.push(pt);
+            }
+        }
+        if enemy_structures.is_empty() {
+            return None;
+        }
+        if own_structures.is_empty()
+            && let Some(origin) = sim
+                .houses
+                .get(&owner)
+                .map(|h| h.base_origin())
+                .filter(|&c| c != (0, 0))
+        {
+            own_structures.push(origin);
+        }
+        Some(Self {
+            enemy_structures,
+            own_structures,
+        })
+    }
+
+    pub(crate) fn is_hostile_cell(&self, cell: (u16, u16)) -> bool {
+        let dist = |a: (u16, u16), b: (u16, u16)| {
+            u32::from(a.0.abs_diff(b.0)).max(u32::from(a.1.abs_diff(b.1)))
+        };
+        let min_enemy = self
+            .enemy_structures
+            .iter()
+            .map(|&e| dist(cell, e))
+            .min()
+            .unwrap_or(u32::MAX);
+        // Never actively harvest within enemy base/turret perimeter (16 cells).
+        if min_enemy <= 16 {
+            return true;
+        }
+        // Also refuse outer ore fields clearly on the enemy's half of the map.
+        if min_enemy <= 24 && !self.own_structures.is_empty() {
+            let min_own = self
+                .own_structures
+                .iter()
+                .map(|&o| dist(cell, o))
+                .min()
+                .unwrap_or(u32::MAX);
+            if min_enemy.saturating_add(4) < min_own {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// `FootClass::Scan_For_Tiberium @ 0x004DD0A0`: the mover's own cell when
 /// it is Tiberium land; else the rings ([`best_in_rings`]) over the cells
 /// Is_Cell_Harvestable admits. `None` is the `(0,0)` no-cell answer
@@ -184,11 +271,24 @@ fn foot_scan_for_tiberium(
         return Ok(None);
     };
     let own = (entity.position.rx(), entity.position.ry());
-    if cell_is_tiberium_land(sim, overlay_registry, own) {
+    let owner = entity.owner();
+    let avoid = (crate::sim::ai_base_building::expansion::managed_house(sim, owner)
+        || crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner))
+        .then(|| EnemyTerritoryAvoidance::for_owner(sim, owner))
+        .flatten();
+    if cell_is_tiberium_land(sim, overlay_registry, own)
+        && avoid.as_ref().is_none_or(|a| !a.is_hostile_cell(own))
+    {
         return Ok(Some(own));
     }
     let checks_player_shroud = sim.session.uses_local_player_shroud();
     best_in_rings(sim, own, range, |sim, candidate| {
+        if let Some(ref territory) = avoid
+            && let (Ok(cx), Ok(cy)) = (u16::try_from(candidate.0), u16::try_from(candidate.1))
+            && territory.is_hostile_cell((cx, cy))
+        {
+            return Ok(None);
+        }
         let Some(cell) = is_cell_harvestable(sim, rules, id, candidate, checks_player_shroud)
         else {
             return Ok(None);
@@ -212,13 +312,22 @@ fn techno_scan_for_tiberium(
     id: u64,
     range: i32,
 ) -> Result<Option<(u16, u16)>, TiberiumImageError> {
+    let Some(owner) = sim.substrate.entities.get(id).map(|e| e.owner()) else {
+        return Ok(None);
+    };
     let Some((x, y, _, _)) =
         crate::sim::combat::resolve_target_coords(&crate::sim::combat::TargetKind::Entity(id), sim)
     else {
         return Ok(None);
     };
+    let avoid = (crate::sim::ai_base_building::expansion::managed_house(sim, owner)
+        || crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner))
+        .then(|| EnemyTerritoryAvoidance::for_owner(sim, owner))
+        .flatten();
     let own = (x, y);
-    if cell_is_tiberium_land(sim, overlay_registry, own) {
+    if cell_is_tiberium_land(sim, overlay_registry, own)
+        && avoid.as_ref().is_none_or(|a| !a.is_hostile_cell(own))
+    {
         return Ok(Some(own));
     }
     best_in_rings(sim, own, range, |sim, (cx, cy)| {
@@ -226,6 +335,9 @@ fn techno_scan_for_tiberium(
             return Ok(None);
         };
         let cell = (cx, cy);
+        if avoid.as_ref().is_some_and(|a| a.is_hostile_cell(cell)) {
+            return Ok(None);
+        }
         if !cell_is_tiberium_land(sim, overlay_registry, cell) {
             return Ok(None);
         }

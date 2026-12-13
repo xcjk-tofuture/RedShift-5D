@@ -164,6 +164,7 @@ enum ReserveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssuedTask {
     Evacuate,
+    RetreatHarvester,
     Grind,
     RepairUnit,
     DeployInfantry,
@@ -1192,16 +1193,13 @@ impl Simulation {
                             ) <= 10
                     })
             });
-        let max_refineries_usize =
-            (conyard_count.saturating_mul(2) + usize::from(unserved_ore_in_reach)).clamp(2, 4);
-        let max_refineries = i32::try_from(max_refineries_usize).unwrap_or(2);
 
-        // Excess stationary refineries past the per-base / ore-expansion cap
-        // are sold back automatically to prevent dead harvester congestion.
+        // Excess or depleted redundant stationary refineries are sold back
+        // automatically for cash and to avoid long-haul docking bottlenecks.
         let base_center = Some(house.base_plan_center())
             .filter(|&c| c != (0, 0))
             .unwrap_or_else(|| self.rts_defense_anchor(owner, &[]));
-        let mut live_refineries: Vec<(u32, u64)> = self
+        let mut live_refineries: Vec<(bool, std::cmp::Reverse<u32>, u32, u64)> = self
             .substrate
             .entities
             .values_of_category(EntityCategory::Structure)
@@ -1218,21 +1216,47 @@ impl Simulation {
                         })
             })
             .map(|actor| {
+                let pt = (actor.position.rx(), actor.position.ry());
+                let nearby_ore = self.count_live_ore_near(rules, pt, 14);
                 (
-                    squads::cell_distance(
-                        base_center,
-                        (actor.position.rx(), actor.position.ry()),
-                    ),
+                    nearby_ore == 0,
+                    std::cmp::Reverse(nearby_ore),
+                    squads::cell_distance(base_center, pt),
                     actor.stable_id(),
                 )
             })
             .collect();
+        live_refineries.sort();
+        let all_live_refs_dry = !live_refineries.is_empty()
+            && live_refineries.iter().all(|&(dry, _, _, _)| dry);
+        // Keep stationary refineries lean (RA2 pro macro: 2 refineries + 5-6 harvesters).
+        // Only expand to a 3rd refinery when we have a 2nd ConYard OR all existing
+        // refineries are depleted and fresh ore is within reach — never loop build+sell!
+        let max_refineries_usize = if conyard_count >= 2
+            || (unserved_ore_in_reach && all_live_refs_dry)
+        {
+            3
+        } else {
+            2
+        };
+        let max_refineries = i32::try_from(max_refineries_usize).unwrap_or(2);
         if live_refineries.len() > max_refineries_usize {
-            live_refineries.sort();
-            for &(_, surplus_id) in &live_refineries[max_refineries_usize..] {
+            for &(_, _, _, surplus_id) in &live_refineries[max_refineries_usize..] {
                 send(Command::SellBuilding {
                     entity_id: surplus_id,
                 });
+            }
+        } else if live_refineries.len() >= 3
+            && live_refineries.iter().any(|&(dry, _, _, _)| !dry)
+        {
+            // Keep at least 2 active refineries; sell any 3rd+ refinery whose
+            // surrounding ore field is completely depleted to recycle its cash.
+            for &(dry, _, _, depleted_id) in &live_refineries[2..] {
+                if dry {
+                    send(Command::SellBuilding {
+                        entity_id: depleted_id,
+                    });
+                }
             }
         }
 
@@ -1366,13 +1390,24 @@ impl Simulation {
         };
 
         // Fund the next income unit before parallel queues consume the balance.
-        // Use the actual sidebar price and only reserve when a miner can be ordered.
-        let miner_target = (refineries * 2).clamp(0, 4);
-        let grow_income = gatherers < miner_target
+        // Scale harvesters with War Factories in classic RA2 pro ratios:
+        // 1 WF -> 3-4 miners, 2 WF -> 5 miners ("五牛两重"), 3 WF -> 6 miners ("六牛三重").
+        let uses_slave_miners = deployed_slave_miners > 0 || mobile_slave_miners > 0;
+        let harvester_wanted = delegated_harvester_target(
+            refineries,
+            war_factories,
+            vehicle_count,
+            enemy_near_base,
+            uses_slave_miners,
+        );
+        let grow_income = gatherers < harvester_wanted
             && (gatherers < refineries
-                || (vehicle_count >= 1 && !enemy_near_base)
-                || vehicle_count >= 4);
-        let miner_reserve = if has_conyard && war_factories > 0 && grow_income
+                || (vehicle_count >= 2 && !enemy_near_base)
+                || vehicle_count >= 5);
+        let miner_reserve = if has_conyard
+            && war_factories > 0
+            && grow_income
+            && (gatherers < refineries.max(2) || (vehicle_count >= 3 && !enemy_near_base))
             && can_queue(self, ProductionCategory::Vehicle)
         {
             choices.iter().filter(|option| {
@@ -1397,14 +1432,18 @@ impl Simulation {
         // 2) Core opening: Power -> Refinery -> Barracks -> War Factory;
         // 3) 2nd Power Plant -> 2nd Refinery -> Radar -> War Factory #2 -> Battle Lab;
         // 4) Post-Lab economy multipliers (Ore Purifier & Industrial Plant) ->
-        //    Airfield -> additional War Factories / Superweapons (refineries capped at 2).
+        //    Airfield -> 3rd War Factory ("六牛三重") / Superweapons (lean 2-3 refineries).
         let need_econ_tech = bld_counts.tech_centers >= 1
             && ((bld_counts.ore_purifiers == 0 && ore_purifier_opt.is_some())
                 || (bld_counts.industrial_plants == 0 && industrial_plant_opt.is_some()));
+        let wf_target = if bld_counts.tech_centers >= 1 && gatherers >= 5 {
+            3
+        } else {
+            2
+        };
         let desired_building = if building_slot_idle {
             let wf_usize = usize::try_from(war_factories.max(0)).unwrap_or(0);
             let ref_usize = usize::try_from(refineries.max(0)).unwrap_or(0);
-            let wf_target = 2.max(refineries);
             if let Some(protected_bldg) = economy_building_opt && effective_econ_reserve > 0 {
                 if power_short
                     && let Some(pwr) = power_opt
@@ -1424,7 +1463,7 @@ impl Simulation {
                 war_factory_opt
             } else if power_low_headroom && power_opt.is_some() {
                 power_opt
-            } else if refineries < max_refineries && refinery_opt.is_some() {
+            } else if refineries < 2 && refinery_opt.is_some() {
                 refinery_opt
             } else if bld_counts.radars == 0 && radar_opt.is_some() {
                 radar_opt
@@ -1437,9 +1476,14 @@ impl Simulation {
                 // backup & expansion MCVs, repairs heavy tanks, and lets Yuri
                 // grind mind-controlled enemies for 100% cash refunds.
                 service_depot_opt
-            } else if war_factories < 2 && vehicle_count >= 5 && !enemy_near_base
-                && gatherers >= 3 && spendable >= 2200 && war_factory_placeable_opt.is_some() {
+            } else if war_factories < 2 && vehicle_count >= 4 && !enemy_near_base
+                && gatherers >= 3 && spendable >= 2100 && war_factory_placeable_opt.is_some() {
                 war_factory_placeable_opt
+            } else if refineries < max_refineries
+                && (conyard_count >= 2 || (all_live_refs_dry && gatherers < harvester_wanted.max(5)))
+                && refinery_opt.is_some()
+            {
+                refinery_opt
             } else if need_tech_power && power_opt.is_some() {
                 power_opt
             } else if bld_counts.tech_centers == 0 && tech_opt.is_some() {
@@ -1457,7 +1501,7 @@ impl Simulation {
             } else if bld_counts.airfields == 0 && airfield_opt.is_some() {
                 airfield_opt
             } else if war_factories < wf_target
-                && gatherers >= 3 && vehicle_count >= 5 && !enemy_near_base
+                && gatherers >= 5 && vehicle_count >= 5 && !enemy_near_base
                 && let Some(wf_opt) = war_factory_placeable_opt
                 && spendable >= wf_opt.cost + 600
             {
@@ -1528,12 +1572,13 @@ impl Simulation {
             && spendable >= 800;
         let saving_for_expansion = ((bld_counts.radars >= 1
             && refineries >= 2
-            && war_factories < 2 && gatherers >= 3 && vehicle_count >= 5
+            && war_factories < 2 && gatherers >= 3 && vehicle_count >= 4
             && war_factory_placeable_opt.is_some())
             || need_econ_tech
             || (bld_counts.tech_centers >= 1
                 && spendable >= 900
-                && war_factories < 2.max(refineries)
+                && gatherers >= 5
+                && war_factories < wf_target
                 && war_factory_placeable_opt.is_some()))
             && vehicle_count >= 4
             && !enemy_near_base
@@ -1677,22 +1722,6 @@ impl Simulation {
             cost <= budget && (priority || budget.saturating_sub(cost) >= reserve)
         };
 
-        // Scale harvesters conservatively with refineries and army strength so
-        // War Factory does not dump $4200+ into 4th/5th miners while defending
-        // with zero tanks.
-        let harvester_wanted = if war_factories > 0 && refineries > 0 {
-            if gatherers < refineries {
-                refineries
-            } else if war_factories >= 2 && vehicle_count >= 6 && !enemy_near_base {
-                refineries.saturating_add(2).min(4)
-            } else if vehicle_count >= 3 && !enemy_near_base {
-                refineries.saturating_add(1).min(3)
-            } else {
-                gatherers
-            }
-        } else {
-            0
-        };
         let has_mobile_mcv = self.substrate.entities.values().any(|e| {
             e.owner() == owner
                 && self.order_actor_admits(e.stable_id())
@@ -2076,6 +2105,7 @@ impl Simulation {
         owner: InternedId,
         rules: &RuleSet,
     ) -> Vec<RtsEconomySupportPoint> {
+        let base_anchor = self.rts_defense_anchor(owner, &[]);
         let mut points = Vec::new();
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
@@ -2100,12 +2130,14 @@ impl Simulation {
                     matches!(mission, MissionType::Guard | MissionType::AreaGuard)
                 }) || actor.miner_state() == Some(MinerState::WaitNoOre);
                 let damaged = actor.health.current() < ty.strength;
+                let exposed_outer = base_anchor != (0, 0)
+                    && squads::cell_distance(base_anchor, (rx, ry)) >= 10;
                 points.push(RtsEconomySupportPoint {
                     entity_id: id,
                     rx,
                     ry,
                     refinery: false,
-                    needs_escort: idle || damaged,
+                    needs_escort: idle || damaged || exposed_outer,
                 });
             }
         }
@@ -2329,6 +2361,7 @@ impl Simulation {
         // (captured by Psychic Towers, Yuri Clones, Masterminds, Yuri Prime)
         // straight into our Grinder (`YAGRND`) for 100% cash refunds and to
         // immediately free capture slots for the next enemy wave!
+        let harvester_safety_orders = self.plan_harvester_safety(rts, rules);
         let grind_orders = self.plan_yuri_grinder_harvest(rts, rules);
         let repair_orders = self.plan_depot_vehicle_repair(rts, rules, &non_evac_units);
         let non_evac_units: Vec<_> = non_evac_units
@@ -2383,6 +2416,7 @@ impl Simulation {
 
         let mut queues = [
             evacuate,
+            harvester_safety_orders,
             grind_orders,
             repair_orders,
             garrison,
@@ -2553,6 +2587,50 @@ impl Simulation {
         }
         push_unique(&mut defensive, anchor);
 
+        // Exposed outer harvesters and escort-needing mining lines MUST come
+        // at the front of `patrol` (before static base buildings), because
+        // `SquadRole::Patrol` assigns `patrol[rank % patrol.len()]` in order.
+        let support = self.rts_economy_support_points(owner, rules);
+        let mut miner_escorts: Vec<RtsEconomySupportPoint> = support
+            .iter()
+            .copied()
+            .filter(|point| {
+                !point.refinery
+                    && (point.needs_escort
+                        || squads::cell_distance(anchor, (point.rx, point.ry)) >= 8)
+                    && squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 32
+            })
+            .collect();
+        miner_escorts.sort_by_key(|point| {
+            (
+                !point.needs_escort,
+                point.entity_id != 0,
+                std::cmp::Reverse(squads::cell_distance(anchor, (point.rx, point.ry))),
+                point.entity_id,
+            )
+        });
+        let mut escort_clusters: Vec<(u16, u16)> = Vec::new();
+        for point in &miner_escorts {
+            let pt = (point.rx, point.ry);
+            push_unique(&mut defensive, pt);
+            if escort_clusters.len() < 3
+                && escort_clusters
+                    .iter()
+                    .all(|&existing| squads::cell_distance(existing, pt) > 5)
+            {
+                escort_clusters.push(pt);
+                push_unique(&mut patrol, pt);
+            }
+        }
+        // Include remaining active miners in `defensive` so `rts_threats`
+        // responds immediately whenever raiders attack any harvester.
+        for point in support
+            .iter()
+            .filter(|point| squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 32)
+        {
+            push_unique(&mut defensive, (point.rx, point.ry));
+        }
+
         for building in self
             .substrate
             .entities
@@ -2561,28 +2639,22 @@ impl Simulation {
             if building.owner() == owner && self.order_actor_admits(building.stable_id()) {
                 let point = (building.position.rx(), building.position.ry());
                 push_unique(&mut defensive, point);
-                push_unique(&mut patrol, point);
+                if escort_clusters.is_empty() {
+                    push_unique(&mut patrol, point);
+                }
             }
         }
-
-        let support = self.rts_economy_support_points(owner, rules);
-        // Escort-needing miners come first so the patrol ring prioritises the
-        // mining line over a static choke point.
         for point in support
             .iter()
-            .filter(|point| point.needs_escort && squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 14)
+            .filter(|point| squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 32)
         {
-            push_unique(&mut defensive, (point.rx, point.ry));
-            push_unique(&mut patrol, (point.rx, point.ry));
+            if escort_clusters.is_empty() {
+                push_unique(&mut patrol, (point.rx, point.ry));
+            }
         }
-        for point in support
-            .iter()
-            .filter(|point| squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 14)
-        {
-            push_unique(&mut defensive, (point.rx, point.ry));
-            push_unique(&mut patrol, (point.rx, point.ry));
+        if escort_clusters.is_empty() {
+            push_unique(&mut patrol, anchor);
         }
-        push_unique(&mut patrol, anchor);
         if patrol.is_empty() {
             patrol = defensive.clone();
         }
@@ -2873,12 +2945,24 @@ impl Simulation {
                 });
                 continue;
             }
-            if rts.ordered.get(&unit.id).copied()
-                == Some(IssuedOrder {
-                    task: IssuedTask::Guard,
-                    objective: None,
-                    post,
-                })
+            let guard_post_close_enough = matches!(
+                (rts.ordered.get(&unit.id).copied(), post),
+                (
+                    Some(IssuedOrder {
+                        task: IssuedTask::Guard,
+                        objective: None,
+                        post: Some(prev),
+                    }),
+                    Some(next),
+                ) if assignment.role == SquadRole::Patrol && squads::cell_distance(prev, next) <= 4
+            );
+            if guard_post_close_enough
+                || rts.ordered.get(&unit.id).copied()
+                    == Some(IssuedOrder {
+                        task: IssuedTask::Guard,
+                        objective: None,
+                        post,
+                    })
             {
                 continue;
             }
@@ -5028,6 +5112,38 @@ impl Simulation {
         None
     }
 
+    /// Count live tiberium/ore overlay cells within `radius` cells of `center`.
+    fn count_live_ore_near(&self, rules: &RuleSet, center: (u16, u16), radius: u16) -> u32 {
+        let Some(grid) = self.overlay_grid.as_ref() else {
+            return 0;
+        };
+        let overlay_reg = rules.overlay_registry();
+        let r = i32::from(radius);
+        let min_x = (i32::from(center.0) - r).max(0) as u16;
+        let max_x = (i32::from(center.0) + r).min(i32::from(grid.width().saturating_sub(1))) as u16;
+        let min_y = (i32::from(center.1) - r).max(0) as u16;
+        let max_y = (i32::from(center.1) + r).min(i32::from(grid.height().saturating_sub(1))) as u16;
+        let mut count = 0_u32;
+        let mut ry = min_y;
+        while ry <= max_y {
+            let mut rx = min_x;
+            while rx <= max_x {
+                if let Ok(Some(view)) = crate::sim::tiberium::tiberium_cell_view(
+                    grid,
+                    overlay_reg,
+                    &rules.tiberium_types,
+                    (rx, ry),
+                ) && view.nominal_value > 0
+                {
+                    count = count.saturating_add(1);
+                }
+                rx = rx.saturating_add(2);
+            }
+            ry = ry.saturating_add(2);
+        }
+        count
+    }
+
     /// Scan live tiberium/ore overlay cells to find the nearest rich, safe ore
     /// patch at least `min_dist_from_refineries` away from our existing
     /// refineries and at most `max_dist_from_base` from our base center.
@@ -5049,35 +5165,25 @@ impl Simulation {
         if base == (0, 0) {
             return None;
         }
+        let territory =
+            crate::sim::miner::ore_scan::EnemyTerritoryAvoidance::for_owner(self, owner);
         let mut own_refs: Vec<(u16, u16)> = Vec::new();
         let mut own_blds: Vec<(u16, u16)> = Vec::new();
-        let mut enemy_blds: Vec<(u16, u16)> = Vec::new();
         for actor in self
             .substrate
             .entities
             .values_of_category(EntityCategory::Structure)
         {
-            if !self.order_actor_admits(actor.stable_id()) {
+            if !self.order_actor_admits(actor.stable_id()) || actor.owner() != owner {
                 continue;
             }
             let pt = (actor.position.rx(), actor.position.ry());
-            if actor.owner() == owner {
-                own_blds.push(pt);
-                if self
-                    .entity_object_type(actor, rules)
-                    .is_some_and(|ty| is_refinery_building(rules, ty) || ty.resource_destination)
-                {
-                    own_refs.push(pt);
-                }
-            } else if !self
-                .house_alliances
-                .is_allied(&self.interner, owner, actor.owner())
-                && self
-                    .houses
-                    .get(&actor.owner())
-                    .is_some_and(|h| !h.is_defeated() && !h.multiplay_passive())
+            own_blds.push(pt);
+            if self
+                .entity_object_type(actor, rules)
+                .is_some_and(|ty| is_refinery_building(rules, ty) || ty.resource_destination)
             {
-                enemy_blds.push(pt);
+                own_refs.push(pt);
             }
         }
         if own_blds.is_empty() {
@@ -5107,9 +5213,9 @@ impl Simulation {
                             || own_refs.iter().all(|&r_pt| {
                                 squads::cell_distance(r_pt, pt) >= min_dist_from_refineries
                             });
-                        let safe_from_enemy = enemy_blds.iter().all(|&e_pt| {
-                            squads::cell_distance(e_pt, pt) > 14
-                        });
+                        let safe_from_enemy = territory
+                            .as_ref()
+                            .is_none_or(|avoid| !avoid.is_hostile_cell(pt));
                         if far_enough_from_refs && safe_from_enemy {
                             let dist_own = own_blds
                                 .iter()
@@ -5211,6 +5317,103 @@ impl Simulation {
             }
         }
         best.map(|(_, site)| site)
+    }
+
+    /// Harvester territory watchdog: if a friendly harvester is currently inside
+    /// or navigating toward an ore cell in enemy territory (and not already
+    /// returning to a friendly refinery), redirect it to safe friendly/neutral
+    /// ore or pull it back to our nearest refinery.
+    fn plan_harvester_safety(&self, rts: &PlayerRts, rules: &RuleSet) -> Vec<PlannedOrder> {
+        let Some(territory) =
+            crate::sim::miner::ore_scan::EnemyTerritoryAvoidance::for_owner(self, rts.owner)
+        else {
+            return Vec::new();
+        };
+        let mut safe_refineries: Vec<(u16, u16)> = self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+            .filter_map(|actor| {
+                let id = actor.stable_id();
+                if actor.owner() != rts.owner
+                    || !self.order_actor_admits(id)
+                    || actor.building_down()
+                    || actor.in_construction_bstate()
+                {
+                    return None;
+                }
+                self.entity_object_type(actor, rules)
+                    .is_some_and(|ty| is_refinery_building(rules, ty) || ty.resource_destination)
+                    .then_some((actor.position.rx(), actor.position.ry()))
+            })
+            .collect();
+        safe_refineries.sort();
+        let anchor = self.rts_defense_anchor(rts.owner, &[]);
+        let safe_ore = self.find_best_ore_target(rts.owner, rules, 0, 52);
+
+        let mut orders = Vec::new();
+        for actor in self.substrate.entities.values_of_category(EntityCategory::Unit) {
+            let id = actor.stable_id();
+            if actor.owner() != rts.owner
+                || !actor.is_harvester()
+                || !self.order_actor_admits(id)
+                || self.fps_controlled_entity == Some(id)
+                || rts.manual_claims.contains(&id)
+            {
+                continue;
+            }
+            if actor.mission.effective().known().is_some_and(|m| {
+                matches!(m, MissionType::Return | MissionType::Enter)
+            }) {
+                continue;
+            }
+            let pos = (actor.position.rx(), actor.position.ry());
+            let nav_hostile = match actor.navigation.nav_com() {
+                Some(crate::sim::components::NavTargetRef::Cell { rx, ry }) => {
+                    territory.is_hostile_cell((rx, ry))
+                }
+                _ => false,
+            };
+            if !nav_hostile && !territory.is_hostile_cell(pos) {
+                continue;
+            }
+            let fallback = safe_ore
+                .or_else(|| {
+                    safe_refineries
+                        .iter()
+                        .copied()
+                        .min_by_key(|&r| squads::cell_distance(pos, r))
+                })
+                .or_else(|| (anchor != (0, 0) && !territory.is_hostile_cell(anchor)).then_some(anchor));
+            let Some(dest) = fallback else {
+                continue;
+            };
+            if self.same_order(rts, id, IssuedTask::RetreatHarvester, None, Some(dest)) {
+                continue;
+            }
+            let command = if safe_ore == Some(dest) {
+                Command::clicked_mission(
+                    id,
+                    MissionType::Harvest,
+                    TargetKind::Cell(dest.0, dest.1),
+                )
+            } else {
+                Command::Move {
+                    entity_id: id,
+                    target_rx: dest.0,
+                    target_ry: dest.1,
+                }
+            };
+            orders.push(PlannedOrder {
+                unit: id,
+                task: IssuedTask::RetreatHarvester,
+                objective: None,
+                post: Some(dest),
+                command,
+            });
+        }
+        orders.sort_by_key(|o| o.unit);
+        orders
     }
 
     /// Yuri Mind-Control-to-Grinder cash loop: send enemy units captured via
@@ -5561,6 +5764,42 @@ fn delegated_unit_cap(rules: &RuleSet, ty: &ObjectType, infantry_count: usize) -
         return Some((infantry_count / 2).clamp(3, 7));
     }
     None
+}
+
+/// RA2 pro harvester scaling target ("五牛两重、六牛三重"):
+/// - 1 WF -> 3-4 standard harvesters
+/// - 2 WF -> 5 standard harvesters ("五牛两重")
+/// - 3+ WF -> 6 standard harvesters ("六牛三重")
+/// Yuri Slave Miners (`SMIN`/`YAREFN`, 5 slaves each) scale to 3-4.
+fn delegated_harvester_target(
+    refineries: i32,
+    war_factories: i32,
+    vehicle_count: usize,
+    enemy_near_base: bool,
+    uses_slave_miners: bool,
+) -> i32 {
+    if war_factories <= 0 || refineries <= 0 {
+        return 0;
+    }
+    if uses_slave_miners {
+        if war_factories >= 2 && vehicle_count >= 4 && !enemy_near_base {
+            4
+        } else if vehicle_count >= 3 && !enemy_near_base {
+            3
+        } else {
+            refineries.min(3)
+        }
+    } else if war_factories >= 3 && vehicle_count >= 5 && !enemy_near_base {
+        6
+    } else if war_factories >= 2 && vehicle_count >= 4 && !enemy_near_base {
+        5
+    } else if vehicle_count >= 3 && !enemy_near_base {
+        4.max(refineries)
+    } else if vehicle_count >= 2 && !enemy_near_base {
+        3.max(refineries)
+    } else {
+        refineries
+    }
 }
 
 fn delegated_combat_unit_eligible(rules: &RuleSet, ty: &ObjectType) -> bool {
@@ -6920,7 +7159,7 @@ mod tests {
         for (x, y) in [(12, 17), (15, 18)] {
             spawn(&mut sim, &rules, &registry, "GAREFN", "Americans", x, y);
         }
-        for (x, y) in [(8, 18), (9, 20), (10, 21), (11, 21)] {
+        for (x, y) in [(8, 18), (9, 20), (10, 21), (11, 21), (12, 21)] {
             spawn(&mut sim, &rules, &registry, "HARV", "Americans", x, y);
         }
         spawn(&mut sim, &rules, &registry, "GAWEAP", "Americans", 20, 12);
@@ -7966,6 +8205,146 @@ mod tests {
         assert!(
             cmds.iter().any(|c| *c == expected),
             "expected mind-controlled enemy tank to be sent into YAGRND grinder: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn delegated_harvester_target_follows_five_miner_two_wf_and_six_miner_three_wf() {
+        // 1 WF ramps to 3-4 harvesters once early armor stands.
+        assert_eq!(delegated_harvester_target(2, 1, 1, false, false), 2);
+        assert_eq!(delegated_harvester_target(2, 1, 2, false, false), 3);
+        assert_eq!(delegated_harvester_target(2, 1, 3, false, false), 4);
+        // 2 WF -> 5 harvesters ("五牛两重").
+        assert_eq!(delegated_harvester_target(2, 2, 4, false, false), 5);
+        // 3 WF -> 6 harvesters ("六牛三重").
+        assert_eq!(delegated_harvester_target(2, 3, 5, false, false), 6);
+        // Under immediate base attack, hold at refinery replacement floor.
+        assert_eq!(delegated_harvester_target(2, 2, 6, true, false), 2);
+        // Yuri Slave Miners stay bounded to 3-4.
+        assert_eq!(delegated_harvester_target(2, 2, 4, false, true), 4);
+        assert_eq!(delegated_harvester_target(2, 3, 6, false, true), 4);
+    }
+
+    #[test]
+    fn outer_harvester_receives_priority_patrol_escort_over_static_buildings() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n",
+            "[BuildingTypes]\n0=GACNST\n1=GAPOWR\n2=GAPILE\n3=GAREFN\n",
+            "[VehicleTypes]\n0=HARV\n1=MTNK\n",
+            "[GACNST]\nStrength=1000\nConstructionYard=yes\nOwner=Americans\n",
+            "[GAPOWR]\nStrength=750\nPower=500\nOwner=Americans\n",
+            "[GAPILE]\nStrength=600\nOwner=Americans\n",
+            "[GAREFN]\nStrength=1000\nRefinery=yes\nResourceDestination=yes\nOwner=Americans\n",
+            "[HARV]\nCost=1400\nStrength=600\nSpeed=5\nHarvester=yes\nResourceGatherer=yes\nOwner=Americans\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[MTNK]\nCost=700\nStrength=350\nSpeed=7\nPrimary=Cannon\nOwner=Americans\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Cannon]\nDamage=60\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[GACNST]\nFoundation=4x4\n[GAPOWR]\nFoundation=2x2\n[GAPILE]\nFoundation=2x2\n[GAREFN]\nFoundation=3x3\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let mut house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        house.set_base_center_for_test(Some((12, 12)));
+        sim.houses.register(house);
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 12, 12);
+        spawn(&mut sim, &rules, &registry, "GAPOWR", "Americans", 16, 12);
+        spawn(&mut sim, &rules, &registry, "GAPILE", "Americans", 16, 15);
+        spawn(&mut sim, &rules, &registry, "GAREFN", "Americans", 12, 16);
+        let outer_harv_pos = (28_u16, 12_u16);
+        spawn(&mut sim, &rules, &registry, "HARV", "Americans", outer_harv_pos.0, outer_harv_pos.1);
+        for idx in 0..8_u16 {
+            spawn(&mut sim, &rules, &registry, "MTNK", "Americans", 10 + (idx % 4), 10 + (idx / 4));
+        }
+
+        let units = sim.rts_combat_units(player, &rules);
+        let geom = sim.rts_squad_geometry(player, &rules, &units, None);
+        assert_eq!(
+            geom.patrol.first().copied(),
+            Some(outer_harv_pos),
+            "exposed outer harvester must take priority at front of patrol posts: {:?}",
+            geom.patrol
+        );
+        let squads = squads::assign_squads(
+            &units,
+            geom.anchor,
+            &geom.defensive,
+            &geom.patrol,
+            MobileMode::AttackOnly,
+            None,
+        );
+        let patrol_posts: Vec<_> = squads
+            .values()
+            .filter(|a| a.role == SquadRole::Patrol)
+            .map(|a| a.post)
+            .collect();
+        assert!(
+            !patrol_posts.is_empty() && patrol_posts.iter().all(|&p| p == Some(outer_harv_pos)),
+            "patrol escort units should be posted directly on the exposed outer harvester: {patrol_posts:?}"
+        );
+    }
+
+    #[test]
+    fn delegated_harvester_avoids_ore_inside_enemy_territory() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[BuildingTypes]\n0=GACNST\n",
+            "[VehicleTypes]\n0=HARV\n",
+            "[GACNST]\nStrength=1000\nConstructionYard=yes\nOwner=Americans,Russians\n",
+            "[HARV]\nCost=1400\nStrength=600\nSpeed=5\nHarvester=yes\nResourceGatherer=yes\nOwner=Americans\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str("[GACNST]\nFoundation=2x2\n");
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let enemy = sim.interner.intern("Russians");
+        let mut p_house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        p_house.set_base_center_for_test(Some((8, 18)));
+        sim.houses.register(p_house);
+        let mut e_house = HouseState::new(enemy, 1, Some(enemy), false, 0, 10);
+        e_house.set_base_center_for_test(Some((26, 12)));
+        sim.houses.register(e_house);
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 8, 18);
+        spawn(&mut sim, &rules, &registry, "GACNST", "Russians", 26, 12);
+        let harv = spawn(&mut sim, &rules, &registry, "HARV", "Americans", 16, 15);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let avoid =
+            crate::sim::miner::ore_scan::EnemyTerritoryAvoidance::for_owner(&sim, player)
+                .expect("enemy structure creates territory avoidance");
+        assert!(
+            avoid.is_hostile_cell((22, 12)),
+            "ore 4 cells from enemy ConYard must be classified as hostile enemy territory"
+        );
+        assert!(
+            !avoid.is_hostile_cell((8, 16)),
+            "ore 2 cells from friendly ConYard and 18 cells from enemy must be safe"
+        );
+
+        // If harvester somehow heads into enemy territory, watchdog recalls it safely.
+        sim.substrate
+            .entities
+            .get_mut(harv)
+            .unwrap()
+            .navigation
+            .set_nav_com_for_test(Some(crate::sim::components::NavTargetRef::cell(22, 12)));
+        let cmds = combat_pass(&mut sim, &rules);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Move { entity_id, .. } | Command::MegaMission { entity_id, .. }
+                if *entity_id == harv
+            )),
+            "expected harvester safety watchdog to pull back harvester heading into enemy base: {cmds:?}"
         );
     }
 }
