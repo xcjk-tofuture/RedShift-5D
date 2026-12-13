@@ -346,6 +346,7 @@ pub struct World3DRenderer {
     mesh_pipeline: wgpu::RenderPipeline,
     mesh_blend_pipeline: wgpu::RenderPipeline,
     fx_solid_pipeline: wgpu::RenderPipeline,
+    fx_alpha_pipeline: wgpu::RenderPipeline,
     fx_additive_pipeline: wgpu::RenderPipeline,
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
@@ -370,6 +371,7 @@ pub struct World3DRenderer {
     mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
     vm_mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
     fx_solid_vbuf: Option<(wgpu::Buffer, usize)>,
+    fx_alpha_vbuf: Option<(wgpu::Buffer, usize)>,
     fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
     vm_fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
     hud_solid_vbuf: Option<(wgpu::Buffer, usize)>,
@@ -840,6 +842,40 @@ impl World3DRenderer {
             ds.depth_write_enabled = Some(false);
             ds
         });
+        let fx_alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_fx_alpha_pipeline"),
+            layout: Some(&fx_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fx"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
+                        as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &fx_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fx_soft_smoke"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: fx_add_depth.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let fx_additive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_fx_additive_pipeline"),
             layout: Some(&fx_layout),
@@ -1028,6 +1064,7 @@ impl World3DRenderer {
             mesh_pipeline,
             mesh_blend_pipeline,
             fx_solid_pipeline,
+            fx_alpha_pipeline,
             fx_additive_pipeline,
             hud_solid_pipeline,
             hud_additive_pipeline,
@@ -1052,6 +1089,7 @@ impl World3DRenderer {
             mesh_instance_buf: None,
             vm_mesh_instance_buf: None,
             fx_solid_vbuf: None,
+            fx_alpha_vbuf: None,
             fx_add_vbuf: None,
             vm_fx_add_vbuf: None,
             hud_solid_vbuf: None,
@@ -1550,6 +1588,7 @@ impl World3DRenderer {
         billboard_instances: &[BillboardInstanceGpu],
         billboard_batches: &[BillboardBatch<'_>],
         fx_solid_verts: &[crate::render::world_3d_fx::FxVertex3D],
+        fx_alpha_verts: &[crate::render::world_3d_fx::FxVertex3D],
         fx_add_verts: &[crate::render::world_3d_fx::FxVertex3D],
         hud_solid_verts: &[crate::render::world_3d_fx::FxVertex3D],
         hud_add_verts: &[crate::render::world_3d_fx::FxVertex3D],
@@ -1667,6 +1706,15 @@ impl World3DRenderer {
                 &mut self.fx_solid_vbuf,
                 "world_3d_fx_solid_vbuf",
                 fx_solid_verts,
+            );
+        }
+        if !fx_alpha_verts.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.fx_alpha_vbuf,
+                "world_3d_fx_alpha_vbuf",
+                fx_alpha_verts,
             );
         }
         if !fx_add_verts.is_empty() {
@@ -1813,7 +1861,7 @@ impl World3DRenderer {
             }
         }
 
-        // 4. Solid 3D Debris & Volumetric Smoke Puffs
+        // 4. Solid 3D Debris & Field Walls
         if !fx_solid_verts.is_empty()
             && let Some((fx_sbuf, _)) = &self.fx_solid_vbuf
         {
@@ -1821,6 +1869,16 @@ impl World3DRenderer {
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
             pass.set_vertex_buffer(0, fx_sbuf.slice(..));
             pass.draw(0..(fx_solid_verts.len() as u32), 0..1);
+        }
+
+        // 4b. Soft Volumetric Smoke, Blackbody Fire Plumes, Flak Clouds, Toxic Mist & Water Spray
+        if !fx_alpha_verts.is_empty()
+            && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
+        {
+            pass.set_pipeline(&self.fx_alpha_pipeline);
+            pass.set_bind_group(0, &self.cam_bind_group, &[]);
+            pass.set_vertex_buffer(0, fx_albuf.slice(..));
+            pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
         }
 
         // 5. Additive Volumetric Weapon Beams, Lightning, Shockwaves & Fireballs

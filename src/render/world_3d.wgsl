@@ -743,39 +743,199 @@ fn vs_fx(in: FxVertexIn) -> FxVertexOut {
     return out;
 }
 
+fn fx_hash2(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+fn fx_noise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = fx_hash2(i);
+    let b = fx_hash2(i + vec2<f32>(1.0, 0.0));
+    let c = fx_hash2(i + vec2<f32>(0.0, 1.0));
+    let d = fx_hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fx_fbm(p: vec2<f32>) -> f32 {
+    var val = 0.0;
+    var amp = 0.54;
+    var q = p;
+    for (var i = 0; i < 3; i = i + 1) {
+        val = val + amp * fx_noise2(q);
+        q = vec2<f32>(q.x * 1.62 - q.y * 1.18, q.x * 1.18 + q.y * 1.62) + vec2<f32>(11.3, 7.7);
+        amp = amp * 0.5;
+    }
+    return val;
+}
+
 @fragment
 fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
     var alpha = in.color.a;
     var rgb = in.color.rgb;
     if in.uv.y >= -1.2 {
-        // Transverse beam / ribbon falloff: v in [-1, 1]
+        // Transverse beam / ribbon / tapered kinetic streak: uv.x in [0, 1], uv.y in [-1, 1]
         let d = abs(in.uv.y);
-        let halo = exp(-2.6 * d * d);
-        let core = exp(-14.0 * d * d);
-        rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.72);
-        alpha = alpha * halo;
+        let is_tapered = in.world_normal.z > 0.5;
+        let halo = exp(-select(2.6, 3.8, is_tapered) * d * d);
+        let core = exp(-select(14.0, 18.0, is_tapered) * d * d);
+        var along = 1.0;
+        if is_tapered {
+            // Smooth fade-in from tail (uv.x=0) to hot spearhead near tip (uv.x=0.88..1.0)
+            let tail = pow(clamp(in.uv.x, 0.0, 1.0), 1.35);
+            let head = 1.0 - smoothstep(0.84, 1.0, in.uv.x);
+            along = tail * (0.25 + 0.75 * head);
+        }
+        rgb = mix(rgb, vec3<f32>(1.0, 0.99, 0.94), core * select(0.72, 0.88, is_tapered));
+        alpha = alpha * halo * along;
     } else if in.uv.y >= -3.8 {
         // Soft spherical fireball / glow core: local coords (uv.x, uv.y + 2.5) in [-1, 1]
-        let r = length(vec2<f32>(in.uv.x, in.uv.y + 2.5));
+        let p = vec2<f32>(in.uv.x, in.uv.y + 2.5);
+        let r = length(p);
         if r > 1.0 {
             discard;
         }
-        let glow = pow(1.0 - r, 1.7);
-        let hot = pow(max(0.0, 1.0 - r * 1.45), 2.5);
-        rgb = mix(rgb, vec3<f32>(1.0, 0.97, 0.82), hot * 0.8);
+        let glow = pow(1.0 - r, 1.85);
+        let hot = pow(max(0.0, 1.0 - r * 1.55), 2.6);
+        rgb = mix(rgb, vec3<f32>(1.0, 0.98, 0.86), hot * 0.82);
         alpha = alpha * glow;
-    } else if in.uv.y < -9.0 {
-        // Screen-aligned HUD / cockpit / reticle quads: pure flat additive color.
-    } else {
+    } else if in.uv.y >= -6.2 {
         // Ground expanding shockwave ring: local coords (uv.x, uv.y + 5.0) in [-1, 1]
-        let r = length(vec2<f32>(in.uv.x, in.uv.y + 5.0));
-        if r > 1.0 || r < 0.58 {
+        let p = vec2<f32>(in.uv.x, in.uv.y + 5.0);
+        let r = length(p);
+        if r > 1.0 || r < 0.54 {
             discard;
         }
-        let ring = 1.0 - abs(r - 0.79) / 0.21;
-        alpha = alpha * ring * ring;
+        let ring = 1.0 - smoothstep(0.015, 0.135, abs(r - 0.78));
+        let ang_n = 0.82 + 0.18 * fx_noise2(p * 4.5 + vec2<f32>(in.world_normal.x * 7.0, 2.3));
+        alpha = alpha * ring * ring * ang_n;
+    } else if in.uv.y >= -8.8 {
+        // Multi-spiked directional muzzle flash starburst or optical prism star flare
+        // local coords (uv.x, uv.y + 7.5) in [-1, 1]; world_normal = (roll_rad, spikes, flare_kind)
+        let raw_p = vec2<f32>(in.uv.x, in.uv.y + 7.5);
+        let c = cos(in.world_normal.x);
+        let s = sin(in.world_normal.x);
+        let p = vec2<f32>(raw_p.x * c - raw_p.y * s, raw_p.x * s + raw_p.y * c);
+        let r = length(p);
+        if r > 1.0 {
+            discard;
+        }
+        if in.world_normal.z > 0.5 {
+            // Optical 4-point Prism / Chrono / Tesla star flare
+            let ax = exp(-abs(p.y) * 16.0) * pow(max(0.0, 1.0 - abs(p.x)), 1.4);
+            let ay = exp(-abs(p.x) * 16.0) * pow(max(0.0, 1.0 - abs(p.y)), 1.4);
+            let diag = exp(-abs(p.x + p.y) * 14.0) * exp(-abs(p.x - p.y) * 2.5) * 0.45;
+            let core = exp(-r * r * 14.0);
+            let halo = pow(max(0.0, 1.0 - r), 2.4) * 0.55;
+            let inten = clamp(core + (ax + ay) * 0.52 + diag * 0.42 + halo, 0.0, 1.4);
+            rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), clamp(core * 0.92 + (ax + ay) * 0.45, 0.0, 1.0));
+            alpha = alpha * clamp(inten, 0.0, 1.0);
+        } else {
+            // Firearm / tank cannon starburst muzzle flash
+            let ang = atan2(p.y, p.x);
+            let spikes = max(4.0, in.world_normal.y);
+            let wave = 0.5 + 0.5 * cos(ang * spikes);
+            let sub_wave = 0.5 + 0.5 * cos(ang * (spikes * 2.0) + 1.1);
+            let reach = 0.51 + 0.27 * pow(wave, 2.2) + 0.09 * sub_wave;
+            let petal = pow(max(0.0, 1.0 - r / max(0.25, reach)), 1.55);
+            let core = exp(-r * r * 11.5);
+            let inten = clamp(petal * 0.85 + core * 1.1, 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(1.0, 0.98, 0.88), clamp(core * 0.90, 0.0, 1.0));
+            alpha = alpha * inten;
+        }
+    } else {
+        // Screen-aligned HUD / cockpit / reticle quads (uv.y < -9.0): pure flat additive color.
     }
     if alpha < 0.01 {
+        discard;
+    }
+    return vec4<f32>(srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
+}
+
+@fragment
+fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
+    // Procedural volumetric alpha-blended billboards (smoke, fire plumes, flak puffs, toxic mist, water splash).
+    // in.uv in [-1, 1]^2; in.world_normal = (seed, age_t, style_id)
+    let p = in.uv;
+    let r = length(p);
+    if r > 1.0 {
+        discard;
+    }
+    let seed = in.world_normal.x;
+    let age_t = clamp(in.world_normal.y, 0.0, 1.0);
+    let style = in.world_normal.z;
+
+    // Gentle per-puff organic swirl rotation
+    let ang = seed * 6.28318 + age_t * select(0.55, -0.55, fract(seed * 13.7) > 0.5);
+    let cs = cos(ang);
+    let sn = sin(ang);
+    let rp = vec2<f32>(p.x * cs - p.y * sn, p.x * sn + p.y * cs);
+
+    let sun2 = normalize(vec2<f32>(cam.sun_dir.x * 0.7 + 0.35, 0.75));
+    var rgb = in.color.rgb;
+    var alpha = in.color.a;
+
+    if style > 3.5 {
+        // Style 4: Frothy water splash / torpedo wake spray
+        let np = vec2<f32>(p.x * 3.2, p.y * 2.2 - age_t * 1.4) + vec2<f32>(seed * 19.0, seed * 7.0);
+        let n = fx_fbm(np);
+        let n2 = fx_noise2(np * 2.8);
+        let mask = smoothstep(0.96, 0.18, r + (0.52 - n) * 0.65);
+        let droplets = smoothstep(0.32, 0.78, n2);
+        alpha = alpha * mask * (0.45 + 0.55 * droplets);
+        rgb = mix(rgb * 0.82, vec3<f32>(0.96, 0.99, 1.0), clamp(0.35 + n * 0.55, 0.0, 1.0));
+    } else if style > 2.5 {
+        // Style 3: Toxic radiation / virus / chaos gas cloud
+        let np = rp * 2.4 + vec2<f32>(seed * 23.1, -age_t * 0.85);
+        let n = fx_fbm(np);
+        let wisps = fx_fbm(np * 1.8 + vec2<f32>(n * 1.4, -n * 0.9));
+        let mask = smoothstep(0.98, 0.12, r + (0.48 - n) * 0.62);
+        alpha = alpha * mask * (0.55 + 0.45 * wisps);
+        let core_glow = smoothstep(0.42, 0.82, wisps) * (1.0 - r * 0.65);
+        rgb = mix(rgb * 0.62, min(rgb * 1.35 + vec3<f32>(0.18, 0.24, 0.12), vec3<f32>(1.0)), core_glow);
+    } else if style > 1.5 {
+        // Style 2: Dense gritty Flak AA airburst cloud with initial hot spark core
+        let np = rp * 3.1 + vec2<f32>(seed * 17.3, seed * 11.9);
+        let n = fx_fbm(np);
+        let mask = smoothstep(0.95, 0.20, r + (0.46 - n) * 0.58);
+        let lit = 0.68 + 0.32 * clamp(dot(p, sun2) * 0.7 + n * 0.5, 0.0, 1.0);
+        let flash = max(0.0, 1.0 - age_t * 3.4) * exp(-r * r * 5.0) * (0.55 + 0.45 * n);
+        rgb = mix(rgb * lit, vec3<f32>(1.0, 0.62, 0.18), clamp(flash * 1.35, 0.0, 1.0));
+        alpha = alpha * mask;
+    } else if style > 0.5 {
+        // Style 1: Turbulent blackbody explosion fireball / burning flame plume
+        let np = vec2<f32>(p.x * 2.5, p.y * 2.2 - age_t * 1.8) + vec2<f32>(seed * 31.7, seed * 9.3);
+        let n = fx_fbm(np);
+        let shape = smoothstep(0.96, 0.14, r + (0.48 - n) * 0.60);
+        let heat = clamp((1.0 - r * 0.92) * (0.65 + 0.55 * n) * (1.0 - age_t * 0.68), 0.0, 1.0);
+        // Blackbody gradient: dark soot rim -> crimson -> vivid orange -> incandescent yellow-white core
+        let soot = vec3<f32>(0.10, 0.09, 0.10);
+        let crimson = vec3<f32>(0.78, 0.16, 0.03);
+        let orange = mix(vec3<f32>(1.0, 0.48, 0.08), in.color.rgb, 0.45);
+        let white_hot = vec3<f32>(1.0, 0.96, 0.78);
+        var col = mix(soot, crimson, smoothstep(0.06, 0.30, heat));
+        col = mix(col, orange, smoothstep(0.28, 0.62, heat));
+        col = mix(col, white_hot, smoothstep(0.62, 0.92, heat));
+        rgb = col;
+        alpha = alpha * shape;
+    } else {
+        // Style 0: Soft 3D-shaded billowing volumetric smoke / rocket trail / storm cloud
+        let np = rp * 2.35 + vec2<f32>(seed * 29.3, seed * 13.7 - age_t * 0.45);
+        let n = fx_fbm(np);
+        let mask = smoothstep(0.98, 0.16, r + (0.50 - n) * 0.62);
+        // Hemispherical normal approximation for convincing 3D self-shadowed cloud volume
+        let nz = sqrt(max(0.0, 1.0 - r * r));
+        let hemi = normalize(vec3<f32>(p.x + (n - 0.5) * 0.55, p.y + (n - 0.5) * 0.55, nz));
+        let sun_l = normalize(vec3<f32>(sun2.x, sun2.y, 0.65));
+        let ndotl = clamp(dot(hemi, sun_l) * 0.5 + 0.5, 0.0, 1.0);
+        let lit = mix(0.56, 1.12, ndotl);
+        rgb = clamp(rgb * lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        alpha = alpha * mask;
+    }
+
+    if alpha < 0.015 {
         discard;
     }
     return vec4<f32>(srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);

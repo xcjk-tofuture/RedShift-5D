@@ -22,9 +22,10 @@ use crate::render::world_3d::{
     vxl_to_world_basis,
 };
 use crate::render::world_3d_fx::{
-    FxVertex3D, push_beam_segment, push_electric_bolt_3d, push_falling_bomb_3d, push_glow_disc,
-    push_magnetron_ribbon_3d_ex, push_missile_dart_3d, push_nuke_thruster_3d, push_rad_beam_3d,
-    push_storm_cloud_3d,
+    FxVertex3D, SmokeStyle, WeaponVfxKind, push_beam_segment, push_electric_bolt_3d,
+    push_falling_bomb_3d, push_glow_disc, push_magnetron_ribbon_3d_ex, push_missile_dart_3d,
+    push_muzzle_star, push_nuke_thruster_3d, push_rad_beam_3d, push_star_flare,
+    push_storm_cloud_3d, push_tapered_streak,
 };
 use crate::rules::house_colors;
 use crate::rules::voxel_asset_catalog::VoxelPart;
@@ -265,7 +266,7 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
     {
         return Some((1.15, false));
     }
-    if upper_name.contains("PIFF") || upper_name.contains("GUNFIRE") || upper_name.contains("MUZZLE") {
+    if upper_name.contains("PIFF") {
         return Some((0.48, false));
     }
     None
@@ -1252,6 +1253,22 @@ pub(super) fn render_3d_tactical_pass(
         return;
     };
     world_3d.vfx.set_live_fps_bullets(live_bullets);
+    let fps_unit_vfx_kind = match state.match_state.input.camera_3d.fps_unit_type_upper.as_str() {
+        "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST" | "SCHD" | "XCOMET"
+        | "UTNK" => WeaponVfxKind::TankCannon,
+        "FLAKT" | "HTK" | "HYD" => WeaponVfxKind::Flak,
+        "YTNK" => WeaponVfxKind::Gattling,
+        "SREF" | "DISK" => WeaponVfxKind::Prism,
+        "TTNK" | "SHK" => WeaponVfxKind::Tesla,
+        "MGTK" => WeaponVfxKind::Mirage,
+        "DESO" | "VIRUS" => WeaponVfxKind::Radiation,
+        "CLEG" | "CCOMAND" => WeaponVfxKind::Chrono,
+        "DLPH" => WeaponVfxKind::Sonic,
+        "CAOS" => WeaponVfxKind::Chaos,
+        "SUB" | "BSUB" => WeaponVfxKind::Torpedo,
+        "V3" | "DRED" | "FV" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
+        _ => WeaponVfxKind::SmallArms,
+    };
     for (from, to, color, is_beam) in state
         .match_state
         .input
@@ -1259,7 +1276,13 @@ pub(super) fn render_3d_tactical_pass(
         .fps_pending_tracers
         .drain(..)
     {
-        world_3d.vfx.spawn_fps_shot(from, to, color, is_beam);
+        if is_beam {
+            world_3d.vfx.spawn_fps_shot(from, to, color, true);
+        } else {
+            world_3d
+                .vfx
+                .spawn_weapon_shot_vfx(from, to, fps_unit_vfx_kind, color);
+        }
     }
     let pending_fire_events: Vec<crate::app::presentation::state::PendingFireEvent3d> = state
         .match_state
@@ -1304,14 +1327,45 @@ pub(super) fn render_3d_tactical_pass(
         let is_magnet_impact =
             ev.is_beam && ev.color[0] > 0.72 && ev.color[1] < 0.36 && ev.color[2] > 0.85;
         if ev.is_beam && !is_magnet_impact && from_visible {
+            let beam_kind = if ev.is_electric {
+                WeaponVfxKind::Tesla
+            } else if matches!(
+                fps_unit_vfx_kind,
+                WeaponVfxKind::Prism
+                    | WeaponVfxKind::Mirage
+                    | WeaponVfxKind::Radiation
+                    | WeaponVfxKind::Chrono
+                    | WeaponVfxKind::Sonic
+            ) {
+                fps_unit_vfx_kind
+            } else {
+                WeaponVfxKind::Prism
+            };
             world_3d
                 .vfx
-                .spawn_fps_shot_kind(from, to, ev.color, true, ev.is_electric);
-        }
-        if to_visible {
-            world_3d
-                .vfx
-                .spawn_fps_impact(to, ev.color, ev.is_explosive, ev.killed);
+                .spawn_weapon_shot_vfx(from, to, beam_kind, ev.color);
+        } else if to_visible {
+            if ev.is_explosive {
+                let imp_kind = match fps_unit_vfx_kind {
+                    WeaponVfxKind::Flak
+                    | WeaponVfxKind::Prism
+                    | WeaponVfxKind::Tesla
+                    | WeaponVfxKind::Mirage
+                    | WeaponVfxKind::Radiation
+                    | WeaponVfxKind::Chrono
+                    | WeaponVfxKind::Sonic
+                    | WeaponVfxKind::Torpedo
+                    | WeaponVfxKind::Chaos => fps_unit_vfx_kind,
+                    _ => WeaponVfxKind::TankCannon,
+                };
+                world_3d
+                    .vfx
+                    .spawn_weapon_impact_vfx(to, imp_kind, ev.color, ev.killed);
+            } else {
+                world_3d
+                    .vfx
+                    .spawn_weapon_impact_vfx(to, fps_unit_vfx_kind, ev.color, ev.killed);
+            }
         }
         if ev.hit_enemy {
             if let Some(tid) = ev.target_id {
@@ -1496,6 +1550,7 @@ pub(super) fn render_3d_tactical_pass(
     let (_dt, emit_smoke_tick) = world_3d.vfx.begin_frame(now_secs, live_terrain);
     let cam_forward = cam_right.cross(cam_up).normalize_or_zero();
     let mut fx_solid_verts: Vec<FxVertex3D> = Vec::new();
+    let mut fx_alpha_verts: Vec<FxVertex3D> = Vec::new();
     let mut fx_add_verts: Vec<FxVertex3D> = Vec::new();
     let mut hud_solid_verts: Vec<FxVertex3D> = Vec::new();
     let mut hud_add_verts: Vec<FxVertex3D> = Vec::new();
@@ -4867,7 +4922,7 @@ pub(super) fn render_3d_tactical_pass(
                 let gy = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
                 let cloud_pos = Vec3::new(wpos.x, wpos.y.max(gy + 5.2), wpos.z);
                 push_storm_cloud_3d(
-                    &mut fx_solid_verts,
+                    &mut fx_alpha_verts,
                     &mut fx_add_verts,
                     cam_forward,
                     cam_right,
@@ -4947,12 +5002,16 @@ pub(super) fn render_3d_tactical_pass(
         // 3. Live projectiles: bright 3D directional tracers, muzzle flash & glowing rocket streaks,
         //    plus 3D `NAMISL` model + roaring reentry thruster plume on Nuclear missiles.
         let mut live_proj_ids = HashSet::new();
+        let mut visible_launches = HashSet::new();
         for (&proj_id, projectile) in sim.projectiles().iter() {
             live_proj_ids.insert(proj_id);
             let p_world = projectile_coord_to_world(projectile.position());
             let (dir, is_new) = world_3d.vfx.track_projectile_direction(proj_id, p_world);
             if !pos_fog_visible(p_world) {
                 continue;
+            }
+            if is_new {
+                visible_launches.insert((projectile.source_id(), projectile.payload().projectile_type()));
             }
             let proj_type = projectile
                 .payload()
@@ -5062,6 +5121,40 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 dir
             };
+            if is_new {
+                let (muzzle_kind, muzzle_col, muzzle_scale) = match vis_kind {
+                    ProjectileVisKind::Missile => (WeaponVfxKind::Rocket, [1.0, 0.72, 0.24], 1.05),
+                    ProjectileVisKind::Flak => (WeaponVfxKind::Flak, [1.0, 0.70, 0.22], 0.95),
+                    ProjectileVisKind::Torpedo => (WeaponVfxKind::Torpedo, [0.72, 0.94, 1.0], 0.90),
+                    ProjectileVisKind::Bomb => (WeaponVfxKind::SmallArms, [1.0, 0.72, 0.24], 0.55),
+                    ProjectileVisKind::Shell => {
+                        let heavy_gun = matches!(
+                            shooter_upper.as_deref(),
+                            Some(
+                                "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST"
+                                    | "GTGCAN" | "SCHD" | "XCOMET" | "UTNK"
+                            )
+                        );
+                        if heavy_gun {
+                            let s = if matches!(shooter_upper.as_deref(), Some("APOC" | "GTGCAN" | "DEST")) {
+                                1.25
+                            } else {
+                                1.0
+                            };
+                            (WeaponVfxKind::TankCannon, [1.0, 0.76, 0.26], s)
+                        } else {
+                            (WeaponVfxKind::SmallArms, [1.0, 0.86, 0.42], 0.85)
+                        }
+                    }
+                };
+                world_3d.vfx.spawn_weapon_muzzle_vfx(
+                    p_world,
+                    flight_dir,
+                    muzzle_kind,
+                    muzzle_col,
+                    muzzle_scale,
+                );
+            }
             match vis_kind {
                 ProjectileVisKind::Missile => {
                     let model_name = proj_type.as_deref().unwrap_or("");
@@ -5160,63 +5253,73 @@ pub(super) fn render_3d_tactical_pass(
                     }
                 }
                 ProjectileVisKind::Flak => {
-                    let tail = p_world - flight_dir * 0.55;
+                    let tail = p_world - flight_dir * 0.58;
                     let tip = p_world + flight_dir * 0.10;
-                    push_beam_segment(
+                    push_tapered_streak(
                         &mut fx_add_verts,
                         tail,
                         tip,
                         cam_forward,
-                        0.055,
-                        [1.0, 0.94, 0.58, 0.95],
+                        0.052,
+                        [1.0, 0.90, 0.48, 0.96],
                     );
                     push_glow_disc(
                         &mut fx_add_verts,
                         p_world,
-                        0.14,
+                        0.11,
                         cam_right,
                         cam_up,
-                        [1.0, 0.88, 0.42, 0.92],
+                        [1.0, 0.84, 0.36, 0.88],
                     );
                 }
                 ProjectileVisKind::Torpedo => {
                     let tail = p_world - flight_dir * 0.85;
                     let tip = p_world + flight_dir * 0.18;
-                    push_beam_segment(
+                    push_tapered_streak(
                         &mut fx_add_verts,
                         tail,
                         tip,
                         cam_forward,
-                        0.16,
-                        [0.35, 0.92, 1.0, 0.85],
+                        0.13,
+                        [0.46, 0.94, 1.0, 0.84],
                     );
-                    push_glow_disc(
-                        &mut fx_add_verts,
-                        tail,
-                        0.24,
-                        cam_right,
-                        cam_up,
-                        [0.72, 0.96, 1.0, 0.72],
-                    );
+                    if emit_smoke_tick {
+                        world_3d.vfx.spawn_projectile_trail_styled(
+                            p_world,
+                            vel_world,
+                            [0.76, 0.95, 1.0],
+                            false,
+                            SmokeStyle::WaterSplash,
+                        );
+                    }
                 }
                 ProjectileVisKind::Shell => {
                     let bright = projectile.payload().bright();
-                    let tail = p_world - flight_dir * 0.46;
+                    let tail = p_world - flight_dir * 0.52;
                     let tip = p_world + flight_dir * 0.10;
                     let col = if bright {
-                        [1.0, 0.93, 0.62, 0.95]
+                        [1.0, 0.93, 0.62, 0.96]
                     } else {
-                        [1.0, 0.70, 0.24, 0.92]
+                        [1.0, 0.72, 0.26, 0.94]
                     };
-                    push_beam_segment(&mut fx_add_verts, tail, tip, cam_forward, 0.075, col);
+                    push_tapered_streak(&mut fx_add_verts, tail, tip, cam_forward, 0.032, col);
                     push_glow_disc(
                         &mut fx_add_verts,
                         p_world,
-                        0.13,
+                        0.10,
                         cam_right,
                         cam_up,
-                        [1.0, 0.90, 0.48, 0.90],
+                        [1.0, 0.92, 0.55, 0.86],
                     );
+                    if emit_smoke_tick && !bright {
+                        world_3d.vfx.spawn_projectile_trail_styled(
+                            p_world,
+                            vel_world,
+                            [0.72, 0.72, 0.74],
+                            false,
+                            SmokeStyle::Smoke,
+                        );
+                    }
                 }
             }
         }
@@ -5249,28 +5352,21 @@ pub(super) fn render_3d_tactical_pass(
                 ProjectileVisKind::Torpedo => {
                     let tail = p_world - m_dir * 0.85;
                     let tip = p_world + m_dir * 0.18;
-                    push_beam_segment(
+                    push_tapered_streak(
                         &mut fx_add_verts,
                         tail,
                         tip,
                         cam_forward,
-                        0.16,
-                        [0.35, 0.92, 1.0, 0.85],
-                    );
-                    push_glow_disc(
-                        &mut fx_add_verts,
-                        tail,
-                        0.24,
-                        cam_right,
-                        cam_up,
-                        [0.72, 0.96, 1.0, 0.72],
+                        0.13,
+                        [0.46, 0.94, 1.0, 0.84],
                     );
                     if emit_smoke_tick {
-                        world_3d.vfx.spawn_projectile_trail(
+                        world_3d.vfx.spawn_projectile_trail_styled(
                             p_world,
                             vel,
-                            [0.55, 0.86, 1.0],
+                            [0.76, 0.95, 1.0],
                             false,
+                            SmokeStyle::WaterSplash,
                         );
                     }
                 }
@@ -5393,46 +5489,45 @@ pub(super) fn render_3d_tactical_pass(
                     }
                 }
                 ProjectileVisKind::Flak => {
-                    let tail = p_world - m_dir * 0.55;
+                    let tail = p_world - m_dir * 0.58;
                     let tip = p_world + m_dir * 0.10;
-                    push_beam_segment(
+                    push_tapered_streak(
                         &mut fx_add_verts,
                         tail,
                         tip,
                         cam_forward,
-                        0.055,
-                        [1.0, 0.94, 0.58, 0.95],
+                        0.052,
+                        [1.0, 0.90, 0.48, 0.96],
                     );
                     push_glow_disc(
                         &mut fx_add_verts,
                         p_world,
-                        0.14,
+                        0.11,
                         cam_right,
                         cam_up,
-                        [1.0, 0.88, 0.42, 0.92],
+                        [1.0, 0.84, 0.36, 0.88],
                     );
                 }
                 ProjectileVisKind::Shell => {
-                    // Ordinary bullet / cannon round: a short direction-aligned
-                    // tracer slug, never a line stretching back to the muzzle.
-                    let len = if b.is_explosive { 0.42 } else { 0.34 };
+                    // Ordinary bullet / cannon round: a crisp tapered direction-aligned tracer streak.
+                    let len = if b.is_explosive { 0.48 } else { 0.36 };
                     let tail = p_world - m_dir * len;
-                    let tip = p_world + m_dir * 0.055;
-                    push_beam_segment(
+                    let tip = p_world + m_dir * 0.06;
+                    push_tapered_streak(
                         &mut fx_add_verts,
                         tail,
                         tip,
                         cam_forward,
-                        if b.is_explosive { 0.075 } else { 0.05 },
-                        [b.color[0], b.color[1], b.color[2], 0.95],
+                        if b.is_explosive { 0.032 } else { 0.019 },
+                        [b.color[0], b.color[1], b.color[2], 0.96],
                     );
                     push_glow_disc(
                         &mut fx_add_verts,
                         p_world,
-                        0.10,
+                        0.085,
                         cam_right,
                         cam_up,
-                        [1.0, 0.94, 0.72, 0.85],
+                        [1.0, 0.94, 0.72, 0.82],
                     );
                 }
             }
@@ -5441,6 +5536,13 @@ pub(super) fn render_3d_tactical_pass(
         // 3b. World / AI FireEvents (instant/hitscan bullets, MGs, fast shells, Tesla/Prism/AA)
         for ev in &pending_fire_events {
             if Some(ev.attacker_id) == fps_unit_id {
+                continue;
+            }
+            // A live projectile owns the travel and hit. Don't also draw an instant line.
+            if let Some(w) = rules.and_then(|r| r.weapon(interner.resolve(ev.weapon_id)))
+                && let Some(kind) = w.projectile.as_deref().and_then(|p| interner.get(p))
+                && visible_launches.contains(&(ev.attacker_id, Some(kind)))
+            {
                 continue;
             }
             let mut from = projectile_coord_to_world(ev.fire_coord);
@@ -5469,16 +5571,54 @@ pub(super) fn render_3d_tactical_pass(
                 }
             };
             let wname = interner.resolve(ev.weapon_id);
+            let wname_up = wname.to_ascii_uppercase();
             let wpn = rules.and_then(|r| r.weapon(wname));
             let is_mirage_ray = wname.eq_ignore_ascii_case("MirageGun")
                 || wpn.is_some_and(|w| w.warhead.as_deref().is_some_and(|wh| wh.eq_ignore_ascii_case("MirageWH")));
             let is_electric = wpn.is_some_and(|w| w.is_electric_bolt);
-            let is_beam = is_mirage_ray
-                || wpn.is_some_and(|w| {
-                    w.is_laser || w.is_big_laser || w.is_electric_bolt || w.is_rad_beam || w.is_sonic || w.is_mag_beam || w.is_railgun
-                });
+            let is_flak_wpn = wname_up.contains("FLAK");
+            let is_gat_wpn = wname_up.contains("GATTLING");
+            let is_chaos_wpn = wname_up.contains("CHAOS");
+            let is_chrono_wpn = wname_up.contains("NEUTRON") || wname_up.contains("CHRONO");
+            let wvfx = if is_electric {
+                WeaponVfxKind::Tesla
+            } else if is_mirage_ray {
+                WeaponVfxKind::Mirage
+            } else if is_chaos_wpn {
+                WeaponVfxKind::Chaos
+            } else if is_chrono_wpn {
+                WeaponVfxKind::Chrono
+            } else if wpn.is_some_and(|w| w.is_rad_beam || w.rad_level > 0) || wname_up.contains("VIRUS") {
+                WeaponVfxKind::Radiation
+            } else if wpn.is_some_and(|w| w.is_sonic) {
+                WeaponVfxKind::Sonic
+            } else if wpn.is_some_and(|w| w.is_laser || w.is_big_laser || w.is_railgun)
+                || wname_up.contains("COMET")
+                || wname_up.contains("PRISM")
+            {
+                WeaponVfxKind::Prism
+            } else if is_flak_wpn {
+                WeaponVfxKind::Flak
+            } else if is_gat_wpn {
+                WeaponVfxKind::Gattling
+            } else if wpn.is_some_and(|w| w.damage >= 45)
+                || wname_up.contains("120MM")
+                || wname_up.contains("105MM")
+                || wname_up.contains("155MM")
+                || wname_up.contains("SABOT")
+                || wname_up.contains("ATGUN")
+                || wname_up.contains("CANNON")
+            {
+                WeaponVfxKind::TankCannon
+            } else {
+                WeaponVfxKind::SmallArms
+            };
             let color = if is_mirage_ray {
                 [1.0, 0.44, 0.14]
+            } else if is_chaos_wpn {
+                [0.86, 0.34, 0.96]
+            } else if is_chrono_wpn {
+                [0.62, 0.92, 1.0]
             } else if let Some(w) = wpn {
                 if w.is_electric_bolt {
                     [0.42, 0.86, 1.0]
@@ -5488,7 +5628,7 @@ pub(super) fn render_3d_tactical_pass(
                         .is_some_and(|wh| wh.eq_ignore_ascii_case("MagneWH"))
                 {
                     [0.82, 0.32, 1.0]
-                } else if w.is_rad_beam || w.rad_level > 0 {
+                } else if w.is_rad_beam || w.rad_level > 0 || wname_up.contains("VIRUS") {
                     [0.35, 1.0, 0.35]
                 } else if w.is_sonic {
                     [0.55, 0.92, 1.0]
@@ -5527,15 +5667,16 @@ pub(super) fn render_3d_tactical_pass(
             let from_vis = pos_fog_visible(from);
             let to_vis = pos_fog_visible(to);
             if !is_magnet_shot && (from_vis || to_vis) {
+                // Native beam systems below own their geometry and lifetime.
+                if wpn.is_some_and(|w| w.is_electric_bolt || w.is_laser || w.is_big_laser || w.is_rad_beam) {
+                    if to_vis {
+                        world_3d.vfx.spawn_weapon_impact_vfx(to, wvfx, color, false);
+                    }
+                    continue;
+                }
                 world_3d
                     .vfx
-                    .spawn_fps_shot_kind(from, to, color, is_beam, is_electric);
-            }
-            if to_vis {
-                let is_explosive = wpn.is_some_and(|w| w.damage >= 40 || w.is_sonic);
-                if is_explosive {
-                    world_3d.vfx.spawn_fps_impact(to, color, true, false);
-                }
+                    .spawn_weapon_shot_vfx(from, to, wvfx, color);
             }
         }
     }
@@ -5745,7 +5886,13 @@ pub(super) fn render_3d_tactical_pass(
         push_beam_segment(&mut fx_add_verts, from, to, cam_forward, 0.055, col);
     }
 
-    world_3d.vfx.append_geometry(cam_right, cam_up, &mut fx_solid_verts, &mut fx_add_verts);
+    world_3d.vfx.append_geometry(
+        cam_right,
+        cam_up,
+        &mut fx_solid_verts,
+        &mut fx_alpha_verts,
+        &mut fx_add_verts,
+    );
 
     // Gather 3D SHP/Atlas billboards in deterministic stage order:
     //   0: ground overlays (flat ore, gems, rails, low bridges)
@@ -7056,16 +7203,35 @@ pub(super) fn render_3d_tactical_pass(
     } else if let Some(mw) = vm_muzzle_world {
         let cam_3d = &state.match_state.input.camera_3d;
         let shot_age = now_secs - cam_3d.fps_last_shot_secs;
-        if (0.0..0.065).contains(&shot_age) {
-            let fade = 1.0 - (shot_age / 0.065) as f32;
-            push_glow_disc(
-                &mut fx_add_verts,
-                mw + cam_forward * 0.05,
-                0.08 * fade + 0.03,
-                cam_right,
-                cam_up,
-                [1.0, 0.88, 0.45, 0.70 * fade],
+        if (0.0..0.075).contains(&shot_age) {
+            let fade = 1.0 - (shot_age / 0.075) as f32;
+            let roll = (cam_3d.fps_shot_count as f32) * 1.17;
+            let is_optical_1p = matches!(
+                cam_3d.fps_unit_type_upper.as_str(),
+                "SREF" | "ATESLA" | "SHK" | "TTNK" | "CLEG" | "CCOMAND" | "DISK" | "DESO"
             );
+            if is_optical_1p {
+                push_star_flare(
+                    &mut fx_add_verts,
+                    mw + cam_forward * 0.05,
+                    0.18 * fade + 0.05,
+                    cam_right,
+                    cam_up,
+                    [0.62, 0.94, 1.0, 0.85 * fade],
+                    roll,
+                );
+            } else {
+                push_muzzle_star(
+                    &mut fx_add_verts,
+                    mw + cam_forward * 0.05,
+                    0.14 * fade + 0.04,
+                    cam_right,
+                    cam_up,
+                    [1.0, 0.84, 0.38, 0.85 * fade],
+                    roll,
+                    5.0,
+                );
+            }
         }
     }
     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
@@ -7106,6 +7272,7 @@ pub(super) fn render_3d_tactical_pass(
             &billboard_instances,
             &billboard_batches,
             &fx_solid_verts,
+            &fx_alpha_verts,
             &fx_add_verts,
             &hud_solid_verts,
             &hud_add_verts,
