@@ -57,6 +57,18 @@ pub fn vxl_to_world_basis() -> Mat4 {
     )
 }
 
+/// TREE16..19 have foliage down to the ground in the SHP. The pack's short
+/// trunk would otherwise make them look like miniature trees at eye level.
+pub fn tree_basis(id: &str) -> Mat4 {
+    let base = vxl_to_world_basis();
+    if matches!(id.trim_end_matches("_SNO"), "TREE16" | "TREE17" | "TREE18" | "TREE19") {
+        Mat4::from_translation(-Vec3::Y * 0.085)
+            * Mat4::from_scale(Vec3::new(1.24, 0.84, 1.24)) * base
+    } else {
+        base
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Camera3DUniform {

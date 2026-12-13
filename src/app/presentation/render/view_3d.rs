@@ -1154,9 +1154,8 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
                 }
             }
         }
-        // Pre-warm unique map terrain tree models (GLB canopies + snow/temperate VXLs)
+        // Pre-warm unique map terrain tree models (numbered snow/temperate VXLs)
         // so switching into 3D never stalls loading 10-25 tree models from disk.
-        let mut warmed_broadleaf_sparse = false;
         for obj in rt.simulation.terrain_objects().objects().values() {
             if !obj.is_live() {
                 continue;
@@ -1164,35 +1163,6 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
             let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
             if !warmed_trees.insert(upper_id.clone()) {
                 continue;
-            }
-            let tree_number = upper_id
-                .strip_prefix("TREE")
-                .and_then(|id| id.parse::<u8>().ok());
-            let broadleaf = tree_number.is_some_and(|id| matches!(id, 2..=8 | 10..=19 | 33));
-            if broadleaf && !is_snow_theater {
-                if !warmed_broadleaf_sparse {
-                    warmed_broadleaf_sparse = true;
-                    for key in [
-                        "BROADLEAF_SPARSE_A",
-                        "BROADLEAF_SPARSE_B",
-                        "BROADLEAF_SPARSE_C",
-                        "BROADLEAF_SPARSE_D",
-                    ] {
-                        if world_3d
-                            .custom_glb_max_y(device, queue, batch_renderer, key)
-                            .is_some()
-                        {
-                            warmed_meshes += 1;
-                        }
-                    }
-                }
-                let canopy_id = format!("{upper_id}_CANOPY");
-                if world_3d
-                    .custom_glb_max_y(device, queue, batch_renderer, &canopy_id)
-                    .is_some()
-                {
-                    warmed_meshes += 1;
-                }
             }
             let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
             for k in [snow_upper.as_deref(), Some(upper_id.as_str())]
@@ -4982,9 +4952,7 @@ pub(super) fn render_3d_tactical_pass(
 
         world_3d.vfx.prune_enemy_hp(&cur_live_enemies);
 
-        // Broadleaf replacements use separate 3D branches and foliage. Retain
-        // the authored winter and sparse tree models, and fall back if a pack
-        // doesn't have the new canopy assets.
+        // Keep the map's species, including low shrubs. Match prewarm order.
         let view_planes = [
             view_proj.row(3) + view_proj.row(0),
             view_proj.row(3) - view_proj.row(0),
@@ -5019,76 +4987,6 @@ pub(super) fn render_3d_tactical_pass(
                 continue;
             }
             let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
-            let tree_number = upper_id.strip_prefix("TREE").and_then(|id| id.parse::<u8>().ok());
-            let broadleaf = tree_number.is_some_and(|id| matches!(id, 2..=8 | 10..=19 | 33));
-            if broadleaf && !is_snow_theater {
-                let variation =
-                    u32::from(rx).wrapping_mul(73856093) ^ u32::from(ry).wrapping_mul(19349663);
-                let models = [
-                    "BROADLEAF_SPARSE_A",
-                    "BROADLEAF_SPARSE_B",
-                    "BROADLEAF_SPARSE_C",
-                    "BROADLEAF_SPARSE_D",
-                ];
-                let key = models[(variation & 3) as usize];
-                if let Some(height) = world_3d.custom_glb_max_y(device, queue, batch_renderer, key)
-                {
-                    let old_height = world_3d
-                        .custom_vxl_limbs_at_frame(device, &upper_id, 0)
-                        .map_or(1.5, |(_, height, _)| height);
-                    let yaw = ((variation >> 12) & 255) as f32 * std::f32::consts::TAU / 256.0;
-                    let scale = (old_height / height.max(0.1)).clamp(0.65, 3.0);
-                    let x = f32::from(rx) + 0.5;
-                    let z = f32::from(ry) + 0.5;
-                    let y = sample_terrain_world_y(live_terrain, x, z);
-                    let tint = lighting_grid.techno_tint_at((rx, ry));
-                    mesh_draws.push((
-                        key.to_owned(),
-                        MeshInstanceGpu {
-                            model: Mat4::from_scale_rotation_translation(
-                                Vec3::splat(scale),
-                                glam::Quat::from_rotation_y(yaw),
-                                Vec3::new(x, y, z),
-                            )
-                            .to_cols_array_2d(),
-                            tint_alpha: [tint[0], tint[1], tint[2], 1.0],
-                            house_rgb: [0.0; 4],
-                        },
-                    ));
-                    replaced_terrain_ids.insert(obj.stable_id());
-                    continue;
-                }
-                let canopy_id = format!("{upper_id}_CANOPY");
-                if world_3d
-                    .custom_glb_max_y(device, queue, batch_renderer, &canopy_id)
-                    .is_some()
-                {
-                    let tree_x = f32::from(rx) + 0.5;
-                    let tree_z = f32::from(ry) + 0.5;
-                    let tree_y = sample_terrain_world_y(live_terrain, tree_x, tree_z);
-                    let variation = u32::from(rx)
-                        .wrapping_mul(0x45d9_f3b)
-                        .wrapping_add(u32::from(ry).wrapping_mul(0x119d_e1f3));
-                    let turn = (variation >> 16) as f32 * (std::f32::consts::TAU / 65_536.0);
-                    let size = 0.91 + (variation & 0xff) as f32 * (0.18 / 255.0);
-                    let model = Mat4::from_scale_rotation_translation(
-                        Vec3::splat(size),
-                        glam::Quat::from_rotation_y(turn),
-                        Vec3::new(tree_x, tree_y, tree_z),
-                    );
-                    let tint = lighting_grid.techno_tint_at((rx, ry));
-                    mesh_draws.push((
-                        canopy_id,
-                        MeshInstanceGpu {
-                            model: model.to_cols_array_2d(),
-                            tint_alpha: [tint[0], tint[1], tint[2], 1.0],
-                            house_rgb: [0.0; 4],
-                        },
-                    ));
-                    replaced_terrain_ids.insert(obj.stable_id());
-                    continue;
-                }
-            }
             let frame_idx = (now_secs * 10.0) as u32;
             let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
             let resolved_vxl_id = [snow_upper.as_deref(), Some(upper_id.as_str())]
@@ -5108,7 +5006,8 @@ pub(super) fn render_3d_tactical_pass(
                 let oz = ry as f32 + 0.5;
                 let oy = sample_terrain_world_y(live_terrain, ox, oz);
                 let tint = lighting_grid.techno_tint_at((rx, ry));
-                let anchor = Mat4::from_translation(Vec3::new(ox, oy, oz)) * basis;
+                let anchor = Mat4::from_translation(Vec3::new(ox, oy, oz))
+                    * crate::render::world_3d::tree_basis(&vxl_id);
                 for (limb_idx, local) in limbs.into_iter().enumerate() {
                     let key = VoxelMeshKey::new(&vxl_id, 0, 0, limb_idx);
                     voxel_draws.push((
