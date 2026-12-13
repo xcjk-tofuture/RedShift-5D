@@ -679,6 +679,11 @@ pub(super) fn request_setup(
                 let publication_request = if revision.is_none() {
                     Some(service.command_with_id("options", json!({"options":snapshot})))
                 } else {
+                    // Re-confirm the host's map_status/ready for this revision so a prior
+                    // 409 stale_revision cannot leave Start stuck with an unready host.
+                    let agreement = local_agreement(state, service.revision)?;
+                    let status = local_map_status(state, service);
+                    service.publish_options_agreement(agreement, status, true);
                     None
                 };
                 service.start_preparation = Some(StartPreparation {

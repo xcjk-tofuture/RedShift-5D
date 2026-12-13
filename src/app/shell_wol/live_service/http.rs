@@ -477,6 +477,8 @@ enum RequestFailure {
     InvalidOptions,
     /// 409 `stale_revision` ([`CommandFailure::StaleRevision`]).
     StaleRevision,
+    /// Other documented 409/400 static reason codes (no secret/body content).
+    Reason(u16, &'static str),
     /// 426 `upgrade_required` (docs/lobby-protocol.md), with the lobby's
     /// message when it is one short line of plain text.
     UpgradeRequired(Option<String>),
@@ -632,6 +634,12 @@ impl RequestFailure {
             },
             Some("invalid_options") if status == 400 => Self::InvalidOptions,
             Some("stale_revision") if status == 409 => Self::StaleRevision,
+            Some("not_ready") if status == 409 => Self::Reason(409, "not_ready"),
+            Some("map_pending") if status == 409 => Self::Reason(409, "map_pending"),
+            Some("map_changed") if status == 409 => Self::Reason(409, "map_changed"),
+            Some("player_not_in_room") if status == 409 => Self::Reason(409, "player_not_in_room"),
+            Some("not_in_room") if status == 409 => Self::Reason(409, "not_in_room"),
+            Some("request_conflict") if status == 409 => Self::Reason(409, "request_conflict"),
             Some("maintenance") if status == 503 => {
                 Self::Maintenance(plain_message(value.as_ref()))
             }
@@ -733,7 +741,9 @@ impl RequestFailure {
 
     fn status(&self) -> u16 {
         match self {
-            Self::Status(status) | Self::ChannelRejected { status, .. } => *status,
+            Self::Status(status)
+            | Self::ChannelRejected { status, .. }
+            | Self::Reason(status, _) => *status,
             Self::SessionNameClaimed(_) => 403,
             Self::SessionNameInUse
             | Self::LostCursor
@@ -744,6 +754,26 @@ impl RequestFailure {
             Self::UpgradeRequired(_) => 426,
             Self::Maintenance(_) | Self::Full(_) => 503,
             Self::Account { status, .. } => *status,
+        }
+    }
+
+    fn reason_code(&self) -> &'static str {
+        match self {
+            Self::SessionNameInUse => "name_unavailable",
+            Self::SessionNameClaimed(_) => "name_claimed",
+            Self::LostCursor => "lost_cursor",
+            Self::AlreadyFinished => "unknown_match",
+            Self::MatchActive => "match_active",
+            Self::InvalidOptions => "invalid_options",
+            Self::StaleRevision => "stale_revision",
+            Self::Reason(_, code) => code,
+            Self::ChannelRejected { .. } => "channel_rejected",
+            Self::UpgradeRequired(_) => "upgrade_required",
+            Self::Maintenance(_) => "maintenance",
+            Self::Full(_) => "full",
+            Self::Account { .. } => "account",
+            Self::Status(0) => "transport",
+            Self::Status(_) => "http_status",
         }
     }
 }
@@ -1464,11 +1494,12 @@ macro_rules! serial_driver {
                 };
                 let completed = result.is_ok();
                 if let Err(error) = &result {
-                    // Static operation names and numeric status only: request
-                    // bodies, headers and transport errors can carry secrets.
+                    // Static operation names, status and documented static code
+                    // only: request bodies, headers and transport errors can carry secrets.
                     log::warn!(
-                        "Online command failed: operation={operation}, status={}",
-                        error.status()
+                        "Online command failed: operation={operation}, status={}, reason={}",
+                        error.status(),
+                        error.reason_code()
                     );
                 }
                 match result {
@@ -1478,17 +1509,20 @@ macro_rules! serial_driver {
                     Err(error)
                         if !platform_await!(client.session_failed(error.clone(), &output)) && operation != "renew_relay" =>
                     {
+                        let failure = error.command_failure(operation);
                         let _ = output.send(if operation == "start" {
                             Response::StartRejected {
                                 id,
-                                retryable: error.command_failure(operation)
-                                    == CommandFailure::Retryable,
+                                retryable: matches!(
+                                    failure,
+                                    CommandFailure::Retryable | CommandFailure::StaleRevision
+                                ),
                             }
                         } else {
                             Response::CommandFailed {
                                 id,
                                 operation,
-                                failure: error.command_failure(operation),
+                                failure,
                             }
                         });
                     }
