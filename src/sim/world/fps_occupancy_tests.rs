@@ -1048,6 +1048,195 @@ fn fps_rof_and_range_multipliers_scale_from_vanilla_weapon_stats() {
     );
 }
 
+#[test]
+fn campaign_supports_rts_delegation_and_friendly_only_possession_sync() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nCost=200\nSpeed=4\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let british = sim.interner.intern("British");
+    let russians = sim.interner.intern("Russians");
+    let neutral = sim.interner.intern("Neutral");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 1000, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        british, 1, None, false, 1000, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 2, None, false, 1000, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        neutral, 3, None, false, 0, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(americans));
+
+    // Campaign mode admits RTS delegation and manual RTS handoff.
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Campaign);
+    assert!(sim.player_rts_delegation_available());
+    assert!(sim.set_player_rts_delegated(true));
+    assert!(sim.set_player_rts_delegated(false));
+
+    // Allies and Neutral alliances: Neutral/Civilian/Special must NEVER be possessable.
+    let mut graph = crate::map::houses::HouseAllianceMap::default();
+    graph.entry("AMERICANS".to_string()).or_default().extend([
+        "BRITISH".to_string(),
+        "NEUTRAL".to_string(),
+    ]);
+    graph
+        .entry("BRITISH".to_string())
+        .or_default()
+        .insert("AMERICANS".to_string());
+    sim.house_alliances = crate::sim::house_diplomacy::HouseAlliances::new(graph);
+
+    assert!(sim.house_is_friendly_possessable(Some(americans), americans));
+    assert!(sim.house_is_friendly_possessable(Some(americans), british));
+    assert!(!sim.house_is_friendly_possessable(Some(americans), russians));
+    assert!(!sim.house_is_friendly_possessable(Some(americans), neutral));
+
+    let ally_unit = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "British", 10, 10, 0, &rules, &registry)
+        .expect("spawn ally unit");
+    let enemy_unit = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "Russians", 12, 10, 0, &rules, &registry)
+        .expect("spawn enemy unit");
+    let neutral_unit = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "Neutral", 14, 10, 0, &rules, &registry)
+        .expect("spawn neutral unit");
+
+    let mut fx = FrameEffects::default();
+    let ally_rec = sim
+        .encode_fps_possess_record(americans, Some(ally_unit))
+        .expect("encode ally possess");
+    assert!(sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord { record: ally_rec },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+    assert!(sim
+        .fps_possessed_actors()
+        .iter()
+        .any(|&(src, id)| src == Some(0) && id == ally_unit));
+    assert_eq!(sim.take_fps_possess_notices(), vec![(0, Some(ally_unit))]);
+
+    let enemy_rec = sim
+        .encode_fps_possess_record(americans, Some(enemy_unit))
+        .expect("encode enemy possess");
+    assert!(!sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord { record: enemy_rec },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+    let neutral_rec = sim
+        .encode_fps_possess_record(americans, Some(neutral_unit))
+        .expect("encode neutral possess");
+    assert!(!sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord {
+            record: neutral_rec,
+        },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+
+    // Releasing clears the possessed actor and emits notice.
+    let release_rec = sim
+        .encode_fps_possess_record(americans, None)
+        .expect("encode release");
+    assert!(sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord {
+            record: release_rec,
+        },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+    assert!(sim.fps_possessed_actors().is_empty());
+    assert_eq!(sim.take_fps_possess_notices(), vec![(0, None)]);
+}
+
+#[test]
+fn campaign_rally_gathers_all_combat_units_and_respects_manual_claims() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nCost=200\nSpeed=4\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\nPrimary=M60\n[M60]\nDamage=15\nROF=20\nRange=4\nProjectile=Invisible\nWarhead=SA\n[Invisible]\n[SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 1000, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(americans));
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Campaign);
+    assert!(sim.set_player_rts_delegated(true));
+
+    let leader = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "Americans", 20, 20, 0, &rules, &registry)
+        .expect("spawn leader");
+    sim.set_fps_controlled_entity(Some(leader));
+
+    let mut squad = Vec::new();
+    for i in 0..10_u16 {
+        let id = sim
+            .spawn_object_with_overlay_registry(
+                "SOLDIER",
+                "Americans",
+                6 + i,
+                6,
+                0,
+                &rules,
+                &registry,
+            )
+            .expect("spawn squad member");
+        squad.push(id);
+    }
+
+    // Manual claim protects specific units from AI re-tasking.
+    let claimed = squad[0];
+    sim.claim_manual_rts_units(&[claimed]);
+    let mut fx = FrameEffects::default();
+    let mut generated = Vec::new();
+    sim.update_player_rts(&rules, americans, Some(&registry), &mut fx, &mut generated);
+    assert!(
+        generated.iter().all(|cmd| {
+            !matches!(
+                cmd.payload,
+                Command::Move { entity_id, .. } | Command::AttackMove { entity_id, .. } if entity_id == claimed
+            )
+        }),
+        "AI must not override manually claimed unit"
+    );
+
+    // Campaign RallyForce clears claims and gathers ALL 10 combat units (>6 cap).
+    assert!(sim.set_player_rts_directive(crate::sim::world::RtsDirective::RallyForce(None)));
+    generated.clear();
+    sim.update_player_rts(&rules, americans, Some(&registry), &mut fx, &mut generated);
+    let ordered_ralliers: std::collections::BTreeSet<u64> = generated
+        .iter()
+        .filter_map(|cmd| match cmd.payload {
+            Command::Move { entity_id, .. } | Command::AttackMove { entity_id, .. } => {
+                Some(entity_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ordered_ralliers.len(),
+        10,
+        "all 10 combat units should rally in Campaign mode"
+    );
+}
+
 
 
 

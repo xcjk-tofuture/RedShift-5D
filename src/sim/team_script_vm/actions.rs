@@ -1924,6 +1924,20 @@ impl Simulation {
                     self.team_member_queue_mission(member, MissionType::Unload, rules);
                 }
             } else if deployer && !unloading {
+                // In skirmish tactical AI, a generic team Deploy should not
+                // blanket its own squad or nearby allies in radiation.
+                if object.id.eq_ignore_ascii_case("DESO")
+                    && crate::sim::ai_base_building::expansion::tactical_ai_enabled(self, owner)
+                    && self.substrate.entities.values().any(|other| {
+                        other.stable_id() != member && self.order_actor_admits(other.stable_id())
+                            && (other.owner() == owner
+                                || self.house_alliances.is_allied(&self.interner, owner, other.owner()))
+                            && other.position.rx().abs_diff(entity.position.rx()) <= 10
+                            && other.position.ry().abs_diff(entity.position.ry()) <= 10
+                    })
+                {
+                    continue;
+                }
                 self.team_member_queue_mission(member, MissionType::Unload, rules);
             }
         }

@@ -48,6 +48,8 @@ pub(super) enum MobileMode {
     AttackOnly,
     Split { reserve_cap: usize },
     ReserveOnly,
+    /// Gather every eligible combat unit (no home-guard split), used by Campaign `RallyForce`.
+    ReserveAll,
     Idle,
 }
 
@@ -125,6 +127,18 @@ pub(super) fn assign_squads(
     if units.is_empty() {
         return assignments;
     }
+    if mobile == MobileMode::ReserveAll {
+        for unit in units {
+            assignments.insert(
+                unit.id,
+                SquadAssignment {
+                    role: SquadRole::Reserve,
+                    post: None,
+                },
+            );
+        }
+        return assignments;
+    }
 
     let count = units.len();
     // At least one guard. Up to 8 units keep half home-side; larger armies
@@ -175,7 +189,7 @@ pub(super) fn assign_squads(
                 );
             }
         }
-        MobileMode::ReserveOnly | MobileMode::Idle => {
+        MobileMode::ReserveOnly | MobileMode::ReserveAll | MobileMode::Idle => {
             for unit in &mobile_units {
                 assignments.insert(
                     unit.id,

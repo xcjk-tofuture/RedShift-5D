@@ -37,7 +37,7 @@
 //! plus the ore cell of a `RouteBlocked` economy, so the guard planner puts its
 //! post on the mining line and clears the blocked route.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::map::entities::EntityCategory;
 use crate::rules::object_type::{FactoryType, ObjectType};
@@ -165,6 +165,7 @@ enum ReserveMode {
 enum IssuedTask {
     Evacuate,
     DeployInfantry,
+    Garrison,
     Guard,
     Intercept,
     Attack,
@@ -257,12 +258,18 @@ pub(super) struct PlayerRts {
     /// Consecutive passes where a finished ready building had no placeable cell
     /// (`[0]` = Building tab, `[1]` = Defense tab).
     building_place_stalls: [u8; 2],
+    /// Units manually ordered by the player while Cooperative delegation is
+    /// active; AI avoids overriding them until an explicit directive reclaims
+    /// control.
+    manual_claims: BTreeSet<u64>,
 }
 
 impl Simulation {
     fn delegable_rts_owner(&self) -> Option<InternedId> {
-        if self.session.game_mode() != ScenarioGameMode::Skirmish
-            || self.session.watcher()
+        if !matches!(
+            self.session.game_mode(),
+            ScenarioGameMode::Skirmish | ScenarioGameMode::Campaign
+        ) || self.session.watcher()
             || self.replaying_recorded_commands
         {
             return None;
@@ -376,6 +383,7 @@ impl Simulation {
                 explicit: false,
                 next_visit: self.session.tick(),
                 building_place_stalls: [0, 0],
+                manual_claims: BTreeSet::new(),
             });
         }
         true
@@ -389,6 +397,7 @@ impl Simulation {
         if !self.rts_directive_target_is_valid(owner, directive) {
             return false;
         }
+        let is_campaign = self.session.game_mode() == ScenarioGameMode::Campaign;
         let Some(controller) = self.player_rts.as_mut().filter(|rts| rts.owner == owner) else {
             return false;
         };
@@ -396,6 +405,7 @@ impl Simulation {
         controller.explicit = true;
         controller.ordered.clear();
         controller.defenders.clear();
+        controller.manual_claims.clear();
         match directive {
             RtsDirective::Normal => {
                 controller.attack = Some(AttackMode::Hunt {
@@ -430,13 +440,21 @@ impl Simulation {
                 controller.reserve = Some(ReserveMode::Occupy(target));
             }
             RtsDirective::RallyForce(unit) => {
-                // The rest of the mobile half keeps attacking; only the
-                // nearest `RALLY_SQUAD_MAX` units detach to follow the player.
-                controller.attack = Some(AttackMode::Hunt {
-                    launched: false,
-                    target: None,
-                });
-                controller.defend = true;
+                if is_campaign {
+                    // Campaign RallyForce gathers the entire available combat force
+                    // around the player/target instead of holding half back or
+                    // sending the rest off on an autonomous hunt.
+                    controller.attack = None;
+                    controller.defend = false;
+                } else {
+                    // Skirmish: the rest of the mobile half keeps attacking; only the
+                    // nearest `RALLY_SQUAD_MAX` units detach to follow the player.
+                    controller.attack = Some(AttackMode::Hunt {
+                        launched: false,
+                        target: None,
+                    });
+                    controller.defend = true;
+                }
                 controller.reserve = Some(ReserveMode::RallyForce(unit));
             }
         }
@@ -455,7 +473,32 @@ impl Simulation {
             controller.precision_last_known = None;
             controller.defenders.clear();
             controller.ordered.clear();
+            controller.manual_claims.clear();
             controller.next_visit = self.session.tick();
+        }
+    }
+
+    /// Record manual unit orders issued while Cooperative delegation is active so
+    /// the AI does not overwrite player-controlled units.
+    pub fn claim_manual_rts_units(&mut self, ids: &[u64]) {
+        let Some(owner) = self.player_rts.as_ref().map(|rts| rts.owner) else {
+            return;
+        };
+        let admitted: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.substrate.entities.get(id).is_some_and(|e| e.owner() == owner)
+                    && self.order_actor_admits(id)
+            })
+            .collect();
+        let Some(controller) = &mut self.player_rts else {
+            return;
+        };
+        for id in admitted {
+            controller.manual_claims.insert(id);
+            controller.ordered.remove(&id);
+            controller.defenders.remove(&id);
         }
     }
 
@@ -536,9 +579,24 @@ impl Simulation {
             rts.next_visit = now.saturating_add(RTS_PASS_FRAMES);
             let execute = now.saturating_add(1);
             let mut send = |payload| generated.push(CommandEnvelope::new(owner, execute, payload));
-            let mut stalls = rts.building_place_stalls;
-            self.delegated_production(owner, rules, registry, effects, &mut stalls, &mut send);
-            rts.building_place_stalls = stalls;
+            let has_campaign_base = self.session.game_mode() != ScenarioGameMode::Campaign
+                || !self.houses[&owner].build_const_order().is_empty()
+                || self
+                    .substrate
+                    .entities
+                    .values_of_category(EntityCategory::Structure)
+                    .any(|actor| {
+                        actor.owner() == owner
+                            && self.order_actor_admits(actor.stable_id())
+                            && self
+                                .entity_object_type(actor, rules)
+                                .is_some_and(|ty| ty.factory_type().is_some())
+                    });
+            if has_campaign_base {
+                let mut stalls = rts.building_place_stalls;
+                self.delegated_production(owner, rules, registry, effects, &mut stalls, &mut send);
+                rts.building_place_stalls = stalls;
+            }
             self.delegated_combat(&mut rts, rules, &mut send);
         }
         self.player_rts = Some(rts);
@@ -1842,6 +1900,9 @@ impl Simulation {
         rts.ordered.retain(|id, _| {
             self.order_actor_admits(*id) && self.fps_controlled_entity != Some(*id)
         });
+        rts.manual_claims.retain(|id| {
+            self.order_actor_admits(*id) && self.fps_controlled_entity != Some(*id)
+        });
 
         let pending_mcv = self.pending_deploy_mcv_site(rts.owner, rules);
         let mut evacuate = Vec::new();
@@ -1900,25 +1961,37 @@ impl Simulation {
             }
         }
 
-        // Default autonomous mode (before any explicit order) hunts with the
-        // mobile half and defends home/mining lines.
+        // Default autonomous mode (before any explicit order): Skirmish hunts
+        // with the mobile half and defends home/mining lines; Campaign defends
+        // nearby assets without dragging starting units across mission triggers.
+        let is_campaign = self.session.game_mode() == ScenarioGameMode::Campaign;
         let auto_hunt = rts.directive.is_none() && rts.attack.is_none() && rts.reserve.is_none();
         if auto_hunt {
-            rts.attack = Some(AttackMode::Hunt {
-                launched: false,
-                target: None,
-            });
-            rts.defend = true;
+            if is_campaign {
+                rts.attack = None;
+                rts.defend = true;
+                rts.reserve = None;
+            } else {
+                rts.attack = Some(AttackMode::Hunt {
+                    launched: false,
+                    target: None,
+                });
+                rts.defend = true;
+            }
         }
         let has_attack = rts.attack.is_some();
         let reserve = rts.reserve;
-        let mobile = match (has_attack, reserve.is_some()) {
-            (true, true) => MobileMode::Split {
-                reserve_cap: squads::RALLY_SQUAD_MAX,
-            },
-            (true, false) => MobileMode::AttackOnly,
-            (false, true) => MobileMode::ReserveOnly,
-            (false, false) => MobileMode::Idle,
+        let mobile = if is_campaign && matches!(reserve, Some(ReserveMode::RallyForce(_))) {
+            MobileMode::ReserveAll
+        } else {
+            match (has_attack, reserve.is_some()) {
+                (true, true) => MobileMode::Split {
+                    reserve_cap: squads::RALLY_SQUAD_MAX,
+                },
+                (true, false) => MobileMode::AttackOnly,
+                (false, true) => MobileMode::ReserveOnly,
+                (false, false) => MobileMode::Idle,
+            }
         };
 
         let active_defense = matches!(reserve, Some(ReserveMode::ActiveDefense));
@@ -1960,7 +2033,13 @@ impl Simulation {
         let non_evac_units: Vec<UnitFacts> = units
             .iter()
             .copied()
-            .filter(|unit| !evacuating_ids.contains(&unit.id))
+            .filter(|unit| {
+                !evacuating_ids.contains(&unit.id) && !rts.manual_claims.contains(&unit.id)
+            })
+            .collect();
+        let garrison = self.rts_garrison_orders(rts, rules, &non_evac_units, geometry.anchor, defense_zone);
+        let non_evac_units: Vec<_> = non_evac_units.into_iter()
+            .filter(|u| !garrison.iter().any(|order| order.unit == u.id))
             .collect();
         let mut defend = Vec::new();
         let mut guard = Vec::new();
@@ -1970,6 +2049,17 @@ impl Simulation {
         self.plan_defense(rts, &non_evac_units, &threats, &mut defend);
         self.plan_guard(rts, &non_evac_units, &threats, &mut guard);
         self.plan_attack(rts, rules, &non_evac_units, &mut attack_orders);
+        // An interceptor skips staging. Once the wave commits, the advance
+        // itself engages nearby enemies, so drop the conflicting intercept.
+        if let Some(AttackMode::Hunt { launched, .. }) = rts.attack {
+            if launched {
+                let advancing: BTreeSet<_> = attack_orders.iter().map(|order| order.unit).collect();
+                defend.retain(|order| !advancing.contains(&order.unit));
+                rts.defenders.retain(|unit, _| !advancing.contains(unit));
+            } else {
+                attack_orders.retain(|order| !rts.defenders.contains_key(&order.unit));
+            }
+        }
         if let Some(reserve_mode) = reserve {
             self.plan_reserve(
                 rts,
@@ -1989,6 +2079,7 @@ impl Simulation {
 
         let mut queues = [
             evacuate,
+            garrison,
             defend,
             guard,
             attack_orders,
@@ -2051,7 +2142,8 @@ impl Simulation {
     }
 
     fn rts_may_retask(&self, rts: &PlayerRts, facts: &UnitFacts) -> bool {
-        rts.explicit || rts.ordered.contains_key(&facts.id) || facts.idle_guard
+        !rts.manual_claims.contains(&facts.id)
+            && (rts.explicit || rts.ordered.contains_key(&facts.id) || facts.idle_guard)
     }
 
     fn rts_combat_units(&self, owner: InternedId, rules: &RuleSet) -> Vec<UnitFacts> {
@@ -2065,6 +2157,7 @@ impl Simulation {
                     EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
                 )
                 || !self.order_actor_admits(id)
+                || actor.mission.effective().known() == Some(MissionType::Capture)
                 || actor.miner.is_some()
                 || actor.is_harvester()
             {
@@ -2081,6 +2174,9 @@ impl Simulation {
             }
             let (anti_air, ground, damage) = weapon_capabilities(rules, ty);
             let deployer = actor.category() == EntityCategory::Infantry
+                // Area effects are not a guard stance. Keep deployment under player control.
+                && !ty.id.eq_ignore_ascii_case("DESO")
+                && !ty.weapon_at(1).and_then(|id| rules.weapon(id)).is_some_and(|w| w.area_fire)
                 && ty.deployer
                 && ty.deploy_fire
                 && ty.undeploy_delay <= -1;
@@ -2771,13 +2867,14 @@ impl Simulation {
                     .houses
                     .get(&rts.owner)
                     .map_or(0, |h| h.tracking().war_factories());
+                // Scale with available forces without waiting for every reinforcement.
                 let min_wave = if war_factories >= 2 || units.len() >= 18 {
-                    attackers.len().clamp(AUTO_STRIKE_MIN, 14)
+                    8
                 } else if war_factories > 0 || units.len() >= 10 {
-                    attackers.len().clamp(AUTO_STRIKE_MIN, 12)
+                    6
                 } else {
                     AUTO_STRIKE_MIN
-                };
+                }.min(attackers.len().max(AUTO_STRIKE_MIN));
                 let (next_launched, next_target) = self.plan_staged_attack(
                     rts,
                     rules,
@@ -2901,7 +2998,7 @@ impl Simulation {
             });
             let active_armor = attackers.iter().filter(|u| is_mech(u.id)).count();
             let depleted = attackers.len() < AUTO_STRIKE_MIN.min(min_wave)
-                || (has_armor && active_armor < 4);
+                || (has_armor && active_armor < 2 && attackers.len() < min_wave);
             if depleted
                 || objectives.is_empty()
                 || (base_under_heavy_raid && !front_already_sieging)
@@ -2914,31 +3011,33 @@ impl Simulation {
                 target = objectives.first().map(|obj| obj.id);
             }
         }
+        // Don't spend the starting army before the first replacement vehicles
+        // can roll out. Explicit orders and nearby interceptions remain available.
+        let opening = allow_near_engage && self.houses.get(&rts.owner).is_some_and(|h| {
+            !h.build_const_order().is_empty() && h.tracking().war_factories() == 0
+        });
         let wave_ready = if has_armor {
-            staged_armor >= 11 || (staged_armor >= 8 && staged_count >= min_wave.max(12))
+            staged_count >= min_wave
+                && (staged_armor >= 2 || staged_count > min_wave || staged_count == attackers.len())
         } else {
             staged_count >= min_wave
         };
         let staged_cohesive =
             staged_count.saturating_mul(4) >= attackers.len().max(1).saturating_mul(3)
                 || staged_count >= min_wave + 2;
-        let active_armor = attackers.iter().filter(|u| is_mech(u.id)).count();
-        if launched {
-            let target_far_from_base = active_obj.is_some_and(|obj| {
-                anchor != (0, 0)
-                    && squads::cell_distance(anchor, (obj.rx, obj.ry)) > DEFEND_RADIUS + 12
+        // A distant objective is optional. When the visible local force is stronger,
+        // let the next reinforcements join before committing; don't stall near home.
+        let outmatched = allow_near_engage && nearest_enemy_dist > NEAR_ENGAGE_RADIUS
+            && staged_count < 10 && active_obj.is_some_and(|obj| {
+                let nearby = objectives.iter().filter(|other| {
+                    other.outer_threat
+                        && squads::cell_distance((other.rx, other.ry), (obj.rx, obj.ry)) <= 8
+                        && self.fog.is_cell_revealed(rts.owner, other.rx, other.ry)
+                }).count();
+                nearby > staged_count + staged_armor
             });
-            // If we only sallied out for a nearby raider (`< min_wave` or `< 7`
-            // armor), stop before crossing the map into fortified bases.
-            if target_far_from_base
-                && (attackers.len() < min_wave || (has_armor && active_armor < 7))
-            {
-                launched = false;
-                target = None;
-            }
-        }
         if !launched
-            && ((wave_ready && staged_cohesive)
+            && ((!opening && !outmatched && !base_under_heavy_raid && wave_ready && staged_cohesive)
                 || (allow_near_engage
                     && nearest_enemy_dist <= NEAR_ENGAGE_RADIUS
                     && !attackers.is_empty()))
@@ -3829,6 +3928,77 @@ impl Simulation {
                 });
             }
         }
+    }
+
+    fn rts_garrison_orders(
+        &self,
+        rts: &PlayerRts,
+        rules: &RuleSet,
+        units: &[UnitFacts],
+        anchor: (u16, u16),
+        zone: Option<(u16, u16)>,
+    ) -> Vec<PlannedOrder> {
+        if matches!(rts.directive, Some(RtsDirective::PrecisionStrike(_) | RtsDirective::PlannedAttack | RtsDirective::RallyForce(_))) {
+            return Vec::new();
+        }
+        let focus = zone.unwrap_or(anchor);
+        let radius = if zone.is_some() { OCCUPY_HOLD_RADIUS } else { DEFEND_RADIUS };
+        let mut eligible = units.iter().filter(|u| {
+            self.rts_may_retask(rts, u) && !u.deployed
+                && (zone.is_some() || rts.squads.get(&u.id).is_some_and(|s| matches!(s.role, SquadRole::HomeGuard | SquadRole::Patrol)))
+                && self.substrate.entities.get(u.id).is_some_and(|e| {
+                    e.category() == EntityCategory::Infantry
+                        && e.attack_target.target().is_none()
+                        && self.entity_object_type(e, rules).is_some_and(|t| t.occupier)
+                })
+        }).collect::<Vec<_>>();
+        if eligible.is_empty() { return Vec::new(); }
+        eligible.sort_by_key(|u| (squads::cell_distance((u.rx,u.ry),focus),u.id));
+        eligible.truncate(12);
+        let mut reserved = BTreeMap::<u64, usize>::new();
+        for (&id, order) in &rts.ordered {
+            if order.task == IssuedTask::Garrison && let Some(host) = order.objective
+                && self.substrate.entities.get(id).is_some_and(|e| e.mission.effective().known() == Some(MissionType::Capture))
+            {
+                *reserved.entry(host).or_default() += 1;
+            }
+        }
+        let mut buildings = Vec::new();
+        let mut committed = 0usize;
+        for e in self.substrate.entities.values_of_category(EntityCategory::Structure) {
+            let pos = (e.position.rx(),e.position.ry());
+            let distance = squads::cell_distance(pos,focus);
+            if distance > radius || !self.order_actor_admits(e.stable_id()) { continue; }
+            let Some(ty) = self.entity_object_type(e,rules).filter(|t| t.can_be_occupied && t.max_number_occupants > 0) else { continue };
+            if e.owner() == rts.owner {
+                committed += e.passenger_role().occupants().count() as usize;
+            } else if !self.fog.is_cell_revealed(rts.owner,pos.0,pos.1) { continue; }
+            let slots = (ty.max_number_occupants as usize)
+                .saturating_sub(e.passenger_role().occupants().count() as usize);
+            committed += reserved.get(&e.stable_id()).copied().unwrap_or(0);
+            buildings.push((distance,e.stable_id(),pos,slots));
+        }
+        let cap = if zone.is_some() { 6 } else { (units.len()/4).clamp(1,4) };
+        let mut orders = Vec::new();
+        for u in eligible {
+            if committed >= cap || orders.len() >= 2 { break; }
+            let best = buildings.iter().filter_map(|&(distance,id,pos,slots)| {
+                let path = squads::cell_distance((u.rx,u.ry),pos);
+                if path > 12 || reserved.get(&id).copied().unwrap_or(0) >= slots
+                    || !crate::sim::passenger::building_can_be_occupied_by(self,rules,id,u.id)
+                { return None; }
+                Some((path + distance,id))
+            }).min();
+            if let Some((_,id)) = best {
+                *reserved.entry(id).or_default() += 1;
+                committed += 1;
+                orders.push(PlannedOrder {
+                    unit: u.id, task: IssuedTask::Garrison, objective: Some(id), post: None,
+                    command: Command::CaptureBuilding { engineer_id:u.id, target_building_id:id },
+                });
+            }
+        }
+        orders
     }
 
     fn plan_gi_deploy(
@@ -5547,6 +5717,27 @@ mod tests {
             )),
             "4 staged attackers should launch together: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn delegated_guard_does_not_activate_radiation() {
+        let text = SOLDIER_RULES.replace("SOLDIER", "DESO").replace("Speed=4", "Speed=4\nDeployer=yes\nDeployFire=yes\nUndeployDelay=-1");
+        let (mut sim,rules,registry,_,_) = setup(&text);
+        let id=spawn(&mut sim,&rules,&registry,"DESO","Americans",15,15);
+        assert!(sim.set_player_rts_delegated(true));
+        assert!(!combat_pass(&mut sim,&rules).iter().any(|c| matches!(c,Command::ToggleInfantryDeploy{entity_id} if *entity_id==id)));
+    }
+
+    #[test]
+    fn delegated_guard_enters_friendly_building_once() {
+        let text = SOLDIER_RULES.replace("Speed=4", "Speed=4\nOccupier=yes") +
+            "[BuildingTypes]\n0=CABHUT\n1=POST\n[POST]\nStrength=500\nCanBeOccupied=yes\nCanOccupyFire=yes\nMaxNumberOccupants=1\n";
+        let (mut sim,rules,registry,_,_) = setup(&text);
+        let host=spawn(&mut sim,&rules,&registry,"POST","Americans",15,15);
+        for x in 10..14 { spawn(&mut sim,&rules,&registry,"SOLDIER","Americans",x,15); }
+        assert!(sim.set_player_rts_delegated(true));
+        let cmds=combat_pass(&mut sim,&rules);
+        assert_eq!(cmds.iter().filter(|c| matches!(c,Command::CaptureBuilding{target_building_id,..} if *target_building_id==host)).count(),1,"{cmds:?}");
     }
 
     #[test]
