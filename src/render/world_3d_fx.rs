@@ -54,6 +54,7 @@ struct FireballBurst {
     max_radius: f32,
     color: [f32; 3],
     ring_radius: f32,
+    spill: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -139,6 +140,151 @@ struct MoveOrderMarker {
     pos: Vec3,
     age: f32,
     duration: f32,
+}
+
+// Packed as three vec4s in the camera uniform. Point flashes have coincident
+// endpoints; the beam falloff is measured from the nearest point on the segment.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct CombatLights {
+    meta: [u32; 4],
+    lights: [[[f32; 4]; 3]; 12],
+}
+
+impl CombatLights {
+    pub(crate) fn add(
+        &mut self,
+        focus: Vec3,
+        from: Vec3,
+        to: Vec3,
+        color: [f32; 3],
+        radius: f32,
+        intensity: f32,
+    ) {
+        if intensity <= 0.012 || radius <= 0.0 || !from.is_finite() || !to.is_finite() {
+            return;
+        }
+        let line = to - from;
+        let t = ((focus - from).dot(line) / line.length_squared().max(0.0001)).clamp(0., 1.);
+        let d2 = (from + line * t).distance_squared(focus);
+        let score = intensity * radius / (1. + 0.025 * d2);
+        let count = self.meta[0] as usize;
+        let slot = if count < self.lights.len() {
+            self.meta[0] += 1;
+            count
+        } else {
+            let (weakest, light) = self
+                .lights
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a[2][3].total_cmp(&b[2][3]))
+                .unwrap();
+            if light[2][3] >= score {
+                return;
+            }
+            weakest
+        };
+        self.lights[slot] = [
+            from.extend(radius).to_array(),
+            to.extend(intensity).to_array(),
+            [color[0], color[1], color[2], score],
+        ];
+    }
+}
+
+impl Vfx3dState {
+    pub(crate) fn combat_lights(
+        &self,
+        lights: &mut CombatLights,
+        focus: Vec3,
+        visible: impl Fn(Vec3) -> bool,
+    ) {
+        for flash in &self.fireballs {
+            let Some(strength) = flash.spill else {
+                continue;
+            };
+            let t = flash.age / flash.duration.min(0.40);
+            if t >= 1.0 || !visible(flash.pos) {
+                continue;
+            }
+            let radius = (flash.max_radius * 4.1).clamp(1.3, 5.0);
+            let p = flash.pos + Vec3::Y * (radius * 0.15);
+            lights.add(
+                focus,
+                p,
+                p,
+                flash.color,
+                radius,
+                strength * (1. - t).powi(2),
+            );
+        }
+        for shot in &self.fps_shots {
+            if !matches!(shot.kind, WeaponVfxKind::Tesla | WeaponVfxKind::Prism)
+                || !visible(shot.from)
+                || !visible(shot.to)
+            {
+                continue;
+            }
+            let power = (1. - shot.age / shot.duration).clamp(0., 1.);
+            lights.add(
+                focus,
+                shot.from,
+                shot.to,
+                shot.color,
+                1.05,
+                0.38 * power * power,
+            );
+        }
+    }
+}
+
+// Ground-hugging footprint. The center and corners follow the terrain independently.
+// Reject steep discontinuities instead of drawing a dark sheet across a cliff.
+pub(crate) fn push_contact_shadow(
+    out: &mut Vec<FxVertex3D>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    center: Vec3,
+    half: [f32; 2],
+    building: bool,
+    opacity: f32,
+) {
+    if opacity <= 0.005 {
+        return;
+    }
+    let vertex = |uv: [f32; 2]| {
+        let x = center.x + uv[0] * half[0];
+        let z = center.z + uv[1] * half[1];
+        let y = sample_terrain_world_y(terrain, x, z);
+        FxVertex3D {
+            pos: [x, y + 0.009, z],
+            normal: [if building { 1. } else { 0. }, 0., 5.],
+            color: [0.012, 0.017, 0.028, opacity],
+            uv,
+        }
+    };
+    let origin = vertex([0., 0.]);
+    let ring = [
+        [-1., -1.],
+        [0., -1.],
+        [1., -1.],
+        [1., 0.],
+        [1., 1.],
+        [0., 1.],
+        [-1., 1.],
+        [-1., 0.],
+    ];
+    let mut last = vertex(ring[7]);
+    for uv in ring {
+        let next = vertex(uv);
+        if (last.pos[1] - origin.pos[1])
+            .abs()
+            .max((next.pos[1] - origin.pos[1]).abs())
+            < 0.33
+        {
+            out.extend_from_slice(&[origin, last, next]);
+        }
+        last = next;
+    }
 }
 
 pub struct Vfx3dState {
@@ -781,6 +927,7 @@ impl Vfx3dState {
                 self.muzzle_flashes.push(mf);
                 self.fireballs.push(FireballBurst {
                     pos,
+                    spill: Some(0.39),
                     max_radius: 0.30 * k_scale,
                     ring_radius: 0.92 * k_scale,
                     color,
@@ -808,6 +955,7 @@ impl Vfx3dState {
                 self.muzzle_flashes.push(mf);
                 self.fireballs.push(FireballBurst {
                     pos,
+                    spill: Some(0.44),
                     max_radius: 0.28 * k_scale,
                     ring_radius: 0.82 * k_scale,
                     color: [0.42, 0.86, 1.0],
@@ -819,6 +967,7 @@ impl Vfx3dState {
             WeaponVfxKind::Mirage => {
                 self.fireballs.push(FireballBurst {
                     pos,
+                    spill: None,
                     max_radius: 0.38 * k_scale,
                     ring_radius: 0.72 * k_scale,
                     color: [1.0, 0.52, 0.14],
@@ -870,6 +1019,7 @@ impl Vfx3dState {
             WeaponVfxKind::Chaos => {
                 self.fireballs.push(FireballBurst {
                     pos,
+                    spill: None,
                     max_radius: 0.28 * k_scale,
                     ring_radius: 0.95 * k_scale,
                     color,
@@ -902,6 +1052,7 @@ impl Vfx3dState {
             WeaponVfxKind::Sonic | WeaponVfxKind::Torpedo => {
                 self.fireballs.push(FireballBurst {
                     pos,
+                    spill: None,
                     max_radius: 0.26 * k_scale,
                     ring_radius: 1.05 * k_scale,
                     color: [0.64, 0.94, 1.0],
@@ -956,6 +1107,7 @@ impl Vfx3dState {
         if is_explosive || killed {
             self.fireballs.push(FireballBurst {
                 pos,
+                spill: Some(0.53),
                 max_radius: 0.38 * scale,
                 ring_radius: 0.0,
                 color: if is_explosive { [1.0, 0.72, 0.25] } else { color },
@@ -1195,6 +1347,7 @@ impl Vfx3dState {
             pos,
             age: 0.0,
             duration: if is_nuke_or_heavy { 1.15 } else { 0.48 },
+            spill: Some(0.65),
             max_radius: 0.58 * s,
             color: if is_nuke_or_heavy {
                 [1.0, 0.56, 0.14]
@@ -2575,6 +2728,30 @@ fn hash_signed(seed: u64, idx: u64, salt: u64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combat_light_budget_and_decay() {
+        let mut state = Vfx3dState::default();
+        let mut lights = CombatLights::default();
+        state.spawn_weapon_impact_vfx(Vec3::ZERO, WeaponVfxKind::Radiation, [0.,1.,0.], false);
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| true);
+        assert_eq!(lights.meta[0], 0);
+        state.register_explosion_if_new(2, Vec3::ZERO, 1., false);
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| false);
+        assert_eq!(lights.meta[0], 0);
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| true);
+        assert_eq!(lights.meta[0], 1);
+        for i in 1..=20 {
+            state.begin_frame(i as f64 * 0.05, None);
+        }
+        lights = CombatLights::default();
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| true);
+        assert_eq!(lights.meta[0], 0);
+        for i in 1..=20 {
+            lights.add(Vec3::ZERO, Vec3::X * i as f32, Vec3::ZERO, [1.;3], 1., 0.1);
+        }
+        assert_eq!(lights.meta[0], 12);
+    }
 
     #[test]
     fn radiation_hit_is_a_short_residue_even_on_a_kill() {

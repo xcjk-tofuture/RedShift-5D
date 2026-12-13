@@ -1816,7 +1816,25 @@ pub(super) fn render_3d_tactical_pass(
             ([-0.50, 0.82, 0.20, 0.0], [0.89, 0.14, 0.56, 0.62], 5.0)
         }
     };
-    let cam_uniform = Camera3DUniform {
+    let theater = match state.match_state.match_presentation.theater_name.to_ascii_uppercase().as_str() {
+        "SNOW" => 1.0,
+        "DESERT" => 2.0,
+        "URBAN" | "NEWURBAN" => 3.0,
+        "LUNAR" => 4.0,
+        _ => 0.0,
+    };
+    let ambient = sim_pres.map_or(1.0, |rt| {
+        (rt.simulation.session().lighting().current_ambient() as f32 / 100.0).clamp(0.0, 1.5)
+    });
+    let mut focus = Vec3::new(cam_state.target_cell[0], target_level * ELEVATION_TO_WORLD, cam_state.target_cell[1]);
+    let radius = if cam_state.fps_active || cam_state.fps_unit_id.is_some() {
+        focus += cam_state.flat_forward() * 9.0;
+        22.0
+    } else {
+        (cam_state.distance * aspect.max(1.0) * 0.65).clamp(18.0, 64.0)
+    };
+    let shadow_focus = (focus, radius);
+    let mut cam_uniform = Camera3DUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
         camera_right: [cam_right.x, cam_right.y, cam_right.z, 0.0],
@@ -1824,7 +1842,8 @@ pub(super) fn render_3d_tactical_pass(
         sun_dir,
         params: style_params,
         fog_info,
-        sky_params: [now_secs as f32, style_id, 0.0, 0.0],
+        sky_params: [now_secs as f32, style_id, ambient, theater],
+        combat: Default::default(),
     };
 
     // Gather 3D VXL+HVA unit instances, textured GLB overrides, SHP parent anchors, health bars & 3D VFX
@@ -2101,7 +2120,13 @@ pub(super) fn render_3d_tactical_pass(
             };
 
             let pos = &entity.position;
-            let tint = lighting_grid.techno_tint_at((pos.rx(), pos.ry()));
+            // Match the 2D body draw, including the infantry navigation cell and class bonus.
+            let light_cell = entity.place.infantry_light_cell.unwrap_or((pos.rx(), pos.ry()));
+            let tint = if cat == EntityCategory::Structure {
+                lighting_grid.building_body_tint_at(light_cell)
+            } else {
+                lighting_grid.body_tint_at(light_cell, entity.place.extra_light)
+            };
             let hit_flash = world_3d.vfx.entity_hit_flash_strength(entity.stable_id(), now_secs);
             let is_warped = entity.temporal.is_warped();
             let is_mind_ctrl = entity.hud.controller().is_some();
@@ -2224,7 +2249,14 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 [0.72, 0.76, 0.80]
             };
-            let entity_house_remap = if neutral_building {
+            // The palette index remains in the low byte. Upper bits describe
+            // surface response only, independent of team and damage tint.
+            let material = match cat {
+                EntityCategory::Infantry => 0x1000,
+                EntityCategory::Structure => 0x2000,
+                EntityCategory::Unit | EntityCategory::Aircraft => 0x4000,
+            };
+            let mut entity_house_remap = if neutral_building {
                 [0.0, 0.0, 0.0, 1.0]
             } else if occupant_color.is_some() {
                 [house_rgb[0], house_rgb[1], house_rgb[2], 2.0]
@@ -2233,6 +2265,8 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 owner_house_rgb
             };
+            // GLB paint modes use 0..3. Reserve a separate range per model class.
+            entity_house_remap[3] += ((material >> 12) * 4) as f32;
             let is_revealed = !fog_enabled
                 || is_allied
                 || viewer_id.is_none_or(|viewer| {
@@ -2968,7 +3002,7 @@ pub(super) fn render_3d_tactical_pass(
                             VoxelInstanceGpu {
                                 model: part_mat.to_cols_array_2d(),
                                 tint_alpha: vxl_tint_alpha,
-                                remap_and_pal: [remap_row, auto_paint_flag],
+                                remap_and_pal: [remap_row, auto_paint_flag | material],
                                 slice_params,
                             },
                         ));
@@ -3583,7 +3617,7 @@ pub(super) fn render_3d_tactical_pass(
                             VoxelInstanceGpu {
                                 model: part_mat.to_cols_array_2d(),
                                 tint_alpha: draw_vxl_tint_alpha,
-                                remap_and_pal: [remap_row, auto_paint_flag],
+                                remap_and_pal: [remap_row, auto_paint_flag | material],
                                 slice_params,
                             },
                         ));
@@ -4162,7 +4196,7 @@ pub(super) fn render_3d_tactical_pass(
                                 VoxelInstanceGpu {
                                     model: final_mat.to_cols_array_2d(),
                                     tint_alpha: sea_tint_alpha,
-                                    remap_and_pal: [remap_row, 0],
+                                    remap_and_pal: [remap_row, material],
                                     slice_params: vxl_draw_slice_params,
                                 },
                             ));
@@ -4827,6 +4861,31 @@ pub(super) fn render_3d_tactical_pass(
                         (wmin - anchor_p).to_array(),
                         (wmax - anchor_p).to_array(),
                     ));
+                }
+                // Only grounded world models cast this short-range contact layer.
+                if fog_visible && !unit_on_water && !entity.on_bridge() && !is_parachuted_air
+                    && !hide_enemy_mirage_hp && (entity_world_y - ground_y_center).abs() < 0.16
+                    && matches!(cat, EntityCategory::Structure | EntityCategory::Unit)
+                    && entity_aabb_min.is_finite() && entity_aabb_max.is_finite()
+                    && dist_to_focus < 38.0 && tint_alpha[3] > 0.65
+                {
+                    let mid = (entity_aabb_min + entity_aabb_max) * 0.5;
+                    let half = (entity_aabb_max - entity_aabb_min) * 0.5;
+                    let building = cat == EntityCategory::Structure;
+                    let radii = if building {
+                        [
+                            half.x.min(fw.max(1) as f32 * 0.55) + 0.16,
+                            half.z.min(fh.max(1) as f32 * 0.55) + 0.16,
+                        ]
+                    } else {
+                        [(half.x * 0.93).clamp(0.22,1.25), (half.z * 0.93).clamp(0.22,1.25)]
+                    };
+                    let fade = ((38.0 - dist_to_focus) / 12.0).min(1.0);
+                    crate::render::world_3d_fx::push_contact_shadow(
+                        &mut fx_alpha_verts, live_terrain,
+                        Vec3::new(mid.x, ground_y_center, mid.z), radii, building,
+                        fade * tint_alpha[3] * if building { 0.36 } else { 0.46 },
+                    );
                 }
                 let garrison: Option<(u16, u16)> = if cat == EntityCategory::Structure {
                     let occ = entity.passenger_role.occupants_count();
@@ -6207,6 +6266,7 @@ pub(super) fn render_3d_tactical_pass(
             )
         })
     };
+    world_3d.vfx.combat_lights(&mut cam_uniform.combat, shadow_focus.0, &beam_fog_visible);
     let snap_beam_origin = |raw_from: Vec3| -> Vec3 {
         let mut best: Option<(f32, Vec3)> = None;
         for &(m1, _m2) in unit_muzzle_tips.values() {
@@ -6232,6 +6292,10 @@ pub(super) fn render_3d_tactical_pass(
             f32::from(inner[2]) / 255.0,
             fade_t,
         ];
+        if beam_fog_visible(from) && beam_fog_visible(to) {
+            cam_uniform.combat.add(shadow_focus.0, from, to, [in_f[0],in_f[1],in_f[2]],
+                (0.8 + width).min(1.4), 0.35 * fade_t * fade_t);
+        }
         if let Some(out_rgb) = outer {
             let out_f = [
                 f32::from(out_rgb[0]) / 255.0,
@@ -6277,6 +6341,10 @@ pub(super) fn render_3d_tactical_pass(
         let c_core = colors[2]
             .map(|c| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0])
             .unwrap_or([0.92, 0.98, 1.0]);
+        if beam_fog_visible(from) && beam_fog_visible(to) {
+            let intensity = (decay as f32 / 65536.0).clamp(0.0,1.0);
+            cam_uniform.combat.add(shadow_focus.0, from, to, c_main, 1.18, 0.42 * intensity);
+        }
         push_electric_bolt_3d(&mut fx_add_verts, from, to, cam_forward, phase, decay, c_main, c_core);
     }
 
@@ -7704,6 +7772,7 @@ pub(super) fn render_3d_tactical_pass(
             world_depth,
             viewport_rect,
             &cam_uniform,
+            shadow_focus,
             state.match_state.match_presentation.tile_atlas.as_ref(),
             state.match_state.match_presentation.palette_set.as_ref(),
             state.match_state.match_presentation.unit_atlas.as_ref(),

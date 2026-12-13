@@ -80,6 +80,7 @@ pub struct Camera3DUniform {
     pub params: [f32; 4],
     pub fog_info: [f32; 4], // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = unused
     pub sky_params: [f32; 4], // x = time_secs
+    pub(crate) combat: super::world_3d_fx::CombatLights,
 }
 
 #[repr(C)]
@@ -345,7 +346,155 @@ pub struct CustomSplitBuilding {
     has_native_remap: bool,
 }
 
+
+// Quantize the light-space center to whole shadow texels to keep vehicle
+// silhouettes stable when panning the camera across flat ground.
+fn sun_projection(sun: Vec3, center: Vec3, radius: f32, resolution: u32) -> Mat4 {
+    let light = Mat4::look_at_rh(sun.normalize() * 96.0, Vec3::ZERO, Vec3::Y);
+    let p = light.transform_point3(center);
+    let step = 2.0 * radius / resolution as f32;
+    let x = (p.x / step).round() * step;
+    let y = (p.y / step).round() * step;
+    Mat4::orthographic_rh(
+        x - radius,
+        x + radius,
+        y - radius,
+        y + radius,
+        -p.z - 72.0,
+        -p.z + 72.0,
+    ) * light
+}
+
+struct SunShadow {
+    size: u32,
+    depth: wgpu::TextureView,
+    camera: wgpu::Buffer,
+    caster: wgpu::BindGroup,
+    receiver: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl SunShadow {
+    fn new(
+        device: &wgpu::Device,
+        cam_layout: &wgpu::BindGroupLayout,
+        fog: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+    ) -> Self {
+        use wgpu::*;
+        // One reusable depth target. No allocation per object, split or frame.
+        let size = 1536.min(device.limits().max_texture_dimension_2d);
+        let depth = device
+            .create_texture(&TextureDescriptor {
+                label: Some("tactical sun depth"),
+                size: Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("tactical sun PCF"),
+            compare: Some(CompareFunction::LessEqual),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let camera = device.create_buffer(&BufferDescriptor {
+            label: Some("tactical sun camera"),
+            size: std::mem::size_of::<Camera3DUniform>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let caster = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun caster camera"),
+            layout: cam_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(fog),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(fog_sampler),
+                },
+            ],
+        });
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("sun receiver layout"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    count: None,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Depth,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: BindingType::Sampler(SamplerBindingType::Comparison),
+                },
+            ],
+        });
+        let receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun receiver"),
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&depth),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            size,
+            depth,
+            camera,
+            caster,
+            receiver,
+            layout,
+        }
+    }
+}
+
 pub struct World3DRenderer {
+    shadows: SunShadow,
+    voxel_shadow_pipeline: wgpu::RenderPipeline,
+    mesh_shadow_pipeline: wgpu::RenderPipeline,
     cam_bgl: wgpu::BindGroupLayout,
     cam_buffer: wgpu::Buffer,
     cam_bind_group: wgpu::BindGroup,
@@ -456,6 +605,7 @@ impl World3DRenderer {
             params: [0.76, 0.30, 0.65, 0.42],
             fog_info: [1.0, 1.0, 0.0, 0.0],
             sky_params: [0.0; 4],
+            combat: Default::default(),
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -476,6 +626,7 @@ impl World3DRenderer {
             params: [0.76, 0.30, 1.0, 0.0],
             fog_info: [1.0, 1.0, 0.0, 0.0],
             sky_params: [0.0; 4],
+            combat: Default::default(),
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -574,10 +725,11 @@ impl World3DRenderer {
             write_mask: wgpu::ColorWrites::ALL,
         });
 
+        let shadows = SunShadow::new(device, &cam_bgl, &fog_view, &fog_sampler);
         // 1. Terrain pipeline
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_terrain_layout"),
-            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout()), Some(&shadows.layout)],
             immediate_size: 0,
         });
         let terrain_attrs = wgpu::vertex_attr_array![
@@ -637,30 +789,56 @@ impl World3DRenderer {
             8 => Uint32x2,
             9 => Float32x4,
         ];
+        let voxel_buffers = &[
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<VoxelVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &voxel_vert_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<VoxelInstanceGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &voxel_inst_attrs,
+            }),
+        ];
         let voxel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_voxel_pipeline"),
             layout: Some(&voxel_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_voxel"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<VoxelVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &voxel_vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<VoxelInstanceGpu>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &voxel_inst_attrs,
-                    }),
-                ],
+                buffers: voxel_buffers,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_voxel"),
                 targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let voxel_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_voxel_shadow_pipeline"),
+            layout: Some(&voxel_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_voxel"),
+                buffers: voxel_buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow_voxel"),
+                targets: &[],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -738,30 +916,56 @@ impl World3DRenderer {
             7 => Float32x4,
             8 => Float32x4,
         ];
+        let mesh_buffers = &[
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &mesh_vert_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &mesh_inst_attrs,
+            }),
+        ];
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_mesh_pipeline"),
             layout: Some(&mesh_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_mesh"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &mesh_vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &mesh_inst_attrs,
-                    }),
-                ],
+                buffers: mesh_buffers,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_mesh"),
                 targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mesh_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_mesh_shadow_pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                buffers: mesh_buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow_mesh"),
+                targets: &[],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -1068,6 +1272,7 @@ impl World3DRenderer {
         });
 
         Self {
+            shadows, voxel_shadow_pipeline, mesh_shadow_pipeline,
             cam_bgl,
             cam_buffer,
             cam_bind_group,
@@ -1720,6 +1925,7 @@ impl World3DRenderer {
         depth_view: &wgpu::TextureView,
         viewport_rect: [u32; 4],
         camera: &Camera3DUniform,
+        shadow_focus: (Vec3, f32),
         tile_atlas: Option<&TileAtlas>,
         palette_set: Option<&PaletteSet>,
         unit_atlas: Option<&UnitAtlas>,
@@ -1896,6 +2102,76 @@ impl World3DRenderer {
             self.vm_fx_add_verts = vm_fx;
         }
 
+        let sun = Vec3::new(camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2]);
+        let matrix = sun_projection(sun, shadow_focus.0, shadow_focus.1, self.shadows.size);
+        let sun_frustum = Frustum3D::from_view_proj(matrix);
+        let light = Camera3DUniform { view_proj: matrix.to_cols_array_2d(), ..*camera };
+        queue.write_buffer(&self.shadows.camera, 0, bytemuck::bytes_of(&light));
+        if tile_atlas.is_some() && self.terrain_cache.is_some() && camera.sky_params[2] > 0.28 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tactical sun shadows"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadows.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            // 2. 3D Voxels
+            if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
+                if !voxel_runs.is_empty() {
+                    pass.set_pipeline(&self.voxel_shadow_pipeline);
+                    pass.set_bind_group(0, &self.shadows.caster, &[]);
+                    pass.set_bind_group(1, &pal.bind_group, &[]);
+                    for (key, use_lod1, start, count) in voxel_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
+                            if !voxel_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| sun_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            let (vbuf, ibuf, index_count) = match (use_lod1, &mesh.lod1) {
+                                (true, Some(lod)) => (&lod.vbuf, &lod.ibuf, lod.index_count),
+                                _ => (&mesh.vbuf, &mesh.ibuf, mesh.index_count),
+                            };
+                            pass.set_vertex_buffer(0, vbuf.slice(..));
+                            pass.set_vertex_buffer(1, inst_buf.slice(..));
+                            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..index_count, 0, start..(start + count));
+                        }
+                    }
+                }
+            }
+
+            // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+            if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
+                if !mesh_runs.is_empty() {
+                    pass.set_pipeline(&self.mesh_shadow_pipeline);
+                    pass.set_bind_group(0, &self.shadows.caster, &[]);
+                    for (key, start, count) in mesh_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.custom_glbs.get(key) {
+                            if !mesh_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| sun_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            for prim in &mesh.primitives {
+                                pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                                pass.set_vertex_buffer(1, mesh_inst_buf.slice(..));
+                                pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..prim.index_count, 0, start..(start + count));
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world_3d_tactical_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1937,6 +2213,7 @@ impl World3DRenderer {
         if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
             if cache.index_count > 0 {
                 pass.set_pipeline(&self.terrain_pipeline);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
                 pass.set_vertex_buffer(0, cache.vbuf.slice(..));
@@ -2040,6 +2317,7 @@ impl World3DRenderer {
             let aspect = (vw as f32 / vh.max(1) as f32).max(0.2);
             let vm_proj = Mat4::perspective_rh(56.0_f32.to_radians(), aspect, 0.04, 18.0);
             let mut vm_cam = *camera;
+            vm_cam.combat = Default::default();
             vm_cam.view_proj = vm_proj.to_cols_array_2d();
             vm_cam.inv_view_proj = vm_proj.inverse().to_cols_array_2d();
             vm_cam.camera_right = [1.0, 0.0, 0.0, 0.0];
@@ -4871,6 +5149,23 @@ mod tests {
     use super::*;
     use crate::assets::hva_file::HvaFile;
     use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn sunlight_projects_towards_ground_and_snaps_small_camera_motion() {
+        let sun = Vec3::new(-0.54, 0.78, 0.24).normalize();
+        let vp = sun_projection(sun, Vec3::ZERO, 24.0, 1536);
+        let roof = vp.transform_point3(sun);
+        let ground = vp.transform_point3(Vec3::ZERO);
+        assert!(roof.z < ground.z && roof.z >= 0.0 && ground.z <= 1.0);
+        assert!((roof.truncate() - ground.truncate()).length() < 0.00001);
+        let moved = sun_projection(sun, Vec3::X * 0.001, 24.0, 1536);
+        assert!(
+            (moved.transform_point3(Vec3::ZERO) - ground)
+                .truncate()
+                .length()
+                < 0.00001
+        );
+    }
 
     #[test]
     fn cliff_mesh_projects_the_low_tiles_right_half_and_preserves_its_rim() {
