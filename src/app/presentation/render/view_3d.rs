@@ -1881,7 +1881,7 @@ pub(super) fn render_3d_tactical_pass(
     let mut replaced_building_anim_screens: Vec<[f32; 2]> = Vec::new();
     let mut replaced_parachute_iso: Vec<[f32; 2]> = Vec::new();
     let mut cur_live_infantry: Vec<(u64, Vec3, f32)> = Vec::new();
-    let mut vm_owned: Option<(String, [f32; 3], [f32; 3])> = None;
+    let mut vm_owned: Option<(String, [f32; 3], [f32; 3], Option<String>, bool)> = None;
     let mut fps_self_rendered_3d = false;
     let mut cur_live_enemies: HashSet<u64> = HashSet::new();
     let mut rts_enemy_hit_popups: Vec<(Vec3, i32, bool)> = Vec::new();
@@ -2038,16 +2038,18 @@ pub(super) fn render_3d_tactical_pass(
                 let raw_t = interner.resolve(pilot_entity.type_ref());
                 let upper = raw_t.to_ascii_uppercase();
                 let swimming = pilot_entity.stable_id() == entity.stable_id()
+                    && ey <= gy + 0.10
                     && pilot_entity.category() == EntityCategory::Infantry
                     && !pilot_entity.on_bridge()
-                    && rules.and_then(|r| r.object(raw_t)).is_some_and(|object| {
+                    && (pilot_entity.infantry_sprite_pose().is_some_and(|(d, _)| matches!(d, 16..=22))
+                        || rules.and_then(|r| r.object(raw_t)).is_some_and(|object| {
                         matches!(
                             object.movement_zone,
                             crate::rules::locomotor_type::MovementZone::Amphibious
                                 | crate::rules::locomotor_type::MovementZone::AmphibiousCrusher
                                 | crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
-                        )
-                    })
+                        ) || object.speed_type == crate::rules::locomotor_type::SpeedType::Amphibious
+                    }))
                     && live_terrain
                         .and_then(|terrain| terrain.cell(pos.rx(), pos.ry()))
                         .is_some_and(|cell| {
@@ -2105,8 +2107,12 @@ pub(super) fn render_3d_tactical_pass(
                         lt[2].clamp(0.68, 1.12),
                     ],
                 };
-                if swimming || pilot_entity.fps_has_combat_weapon() {
-                    vm_owned = Some((vm_key, team_rgb, vm_light));
+                let infantry = pilot_entity.category() == EntityCategory::Infantry;
+                if infantry || pilot_entity.fps_has_combat_weapon() {
+                    let actor = infantry.then(|| raw_t.to_ascii_uppercase());
+                    let moving = pilot_entity.place.moving_now
+                        || pilot_entity.infantry_sprite_pose().is_some_and(|(d, _)| matches!(d, 3 | 6 | 17 | 24 | 37));
+                    vm_owned = Some((vm_key, team_rgb, vm_light, actor, moving));
                 }
                 continue;
             }
@@ -7478,7 +7484,7 @@ pub(super) fn render_3d_tactical_pass(
         && !(state.match_state.input.camera_3d.fps_ads_held
             && state.match_state.input.camera_3d.is_sniper_unit())
     {
-        vm_owned.as_ref().map(|(vm_key, team_rgb, light_tint)| {
+        vm_owned.as_ref().map(|(vm_key, team_rgb, light_tint, actor, moving)| {
             let sprinting = state
                 .match_state
                 .input
@@ -7496,11 +7502,11 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 -1.0
             };
-            let sun_world = Vec3::new(0.45, 0.80, -0.38).normalize();
+            let sun_world = Vec3::new(sun_dir[0], sun_dir[1], sun_dir[2]).normalize();
             let sun_dir_view = Vec3::new(
                 sun_world.dot(cam_right),
                 sun_world.dot(cam_up),
-                -sun_world.dot(cam_forward),
+                sun_world.dot(cam_forward),
             )
             .normalize_or(Vec3::new(0.35, 0.85, 0.38));
             let gat_rotor_speed = cam_3d
@@ -7547,9 +7553,10 @@ pub(super) fn render_3d_tactical_pass(
             );
             crate::render::world_3d::ViewmodelRenderInput {
                 type_key: vm_key.as_str(),
+                infantry: actor.as_deref(),
                 team_rgb: *team_rgb,
                 light_tint: *light_tint,
-                moving: cam_3d.fps_was_moving_keys,
+                moving: cam_3d.fps_was_moving_keys || (actor.is_some() && *moving),
                 sprinting,
                 firing_age_secs,
                 shot_parity: (cam_3d.fps_shot_count & 1) == 1,

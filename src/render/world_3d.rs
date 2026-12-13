@@ -276,6 +276,7 @@ struct GpuViewmodelPrimitive {
     index_count: u32,
     texture: BatchTexture,
     is_team_color: bool,
+    material: u8,
     is_blend: bool,
     alpha: f32,
 }
@@ -293,6 +294,7 @@ struct GlbHierarchyMesh {
 
 pub struct ViewmodelRenderInput<'a> {
     pub type_key: &'a str,
+    pub infantry: Option<&'a str>,
     pub team_rgb: [f32; 3],
     pub light_tint: [f32; 3],
     pub moving: bool,
@@ -2672,7 +2674,7 @@ impl World3DRenderer {
             let sdv = self.vm_sun_dir_view.normalize_or(Vec3::new(0.35, 0.85, 0.38));
             vm_cam.sun_dir = [sdv.x, sdv.y, sdv.z, 0.0];
             vm_cam.params = [0.80, 0.32, 0.80, 0.32];
-            vm_cam.fog_info = [1.0, 1.0, 0.0, 0.0];
+            vm_cam.fog_info = [1.0, 1.0, 0.0, 1.0];
             queue.write_buffer(&self.vm_cam_buffer, 0, bytemuck::bytes_of(&vm_cam));
 
             let opaque_count = self.vm_opaque_draws.len();
@@ -2837,14 +2839,28 @@ impl World3DRenderer {
         let Some(inp) = input else {
             return false;
         };
-        let key = inp.type_key.to_ascii_uppercase();
+        let rig = inp.type_key.to_ascii_uppercase();
+        // Swimmers share an animation rig, but each keeps their own uniform.
+        let key = if let Some(actor) = inp.infantry {
+            format!("{rig}:{actor}")
+        } else {
+            rig.clone()
+        };
         if !self.viewmodels.contains_key(&key) {
+            let look = inp.infantry.and_then(|actor| {
+                let action = if rig.ends_with("_DEPLOYED") { 28 } else { 0 };
+                let pose = self.resolve_infantry_pose_key(actor, action, 0, 1, 0);
+                let root = self.custom_assets_root.as_deref();
+                pose.as_deref().and_then(|id| InfantryLook::sample(root, id))
+                    .or_else(|| InfantryLook::sample(root, actor))
+            });
             let loaded = load_viewmodel_glb_from_disk(
                 device,
                 queue,
                 batch,
                 self.custom_assets_root.as_deref(),
-                &key,
+                &rig,
+                look.as_ref(),
             );
             self.viewmodels.insert(key.clone(), loaded);
         }
@@ -2908,7 +2924,7 @@ impl World3DRenderer {
         } else {
             self.vm_last_rotor_secs = None;
         }
-        let is_missile_spawner = matches!(key.as_str(), "V3" | "DRED" | "DREAD" | "BSUB");
+        let is_missile_spawner = matches!(rig.as_str(), "V3" | "DRED" | "DREAD" | "BSUB");
         // Ballistic missile decks (`V3`/`DRED`/`DREAD`/`BSUB`) stay rock-steady instead of
         // playing a pre-launch fire/kick animation clip on click.
         if inp.firing_age_secs >= 0.0 && !is_missile_spawner {
@@ -2960,7 +2976,19 @@ impl World3DRenderer {
                 eval_tree(c, wm, nodes, trans, rots, scales, out);
             }
         }
-        let root_parent = Mat4::from_translation(Vec3::new(inp.sway_offset[0], inp.sway_offset[1], 0.0));
+        // Present the side profile of bulky equipment at rest. Move the
+        // whole rig, including both hands, and restore the authored ADS pose.
+        let rest = if inp.infantry.is_some() {
+            1.0 - inp.ads_t.clamp(0.0, 1.0)
+        } else { 0.0 };
+        let (right, down, turn) = match rig.as_str() {
+            "SHK" | "DESO" | "CLEG" | "FLAKT" => (0.32, 0.105, 0.16),
+            "E1" | "E2" | "SNIPE" | "VIRUS" | "GGI" | "GHOST" | "BORIS" | "JUMPJET" => (0.235, 0.068, 0.115),
+            _ => (0.0, 0.0, 0.0),
+        };
+        let root_parent = Mat4::from_translation(Vec3::new(
+            inp.sway_offset[0] + right * rest, inp.sway_offset[1] - down * rest, 0.0,
+        )) * Mat4::from_rotation_y(turn * rest);
         for &r in &vm.roots {
             eval_tree(r, root_parent, &vm.nodes, &trans, &rots, &scales, &mut world_mats);
         }
@@ -3003,7 +3031,7 @@ impl World3DRenderer {
                 let inst = MeshInstanceGpu {
                     model: model_arr,
                     tint_alpha,
-                    house_rgb: [0.0; 4],
+                    house_rgb: [0., 0., 0., f32::from(prim.material) * 4.],
                 };
                 if prim.is_blend {
                     self.vm_blend_draws.push((m_idx, p_idx, inst));
@@ -5041,12 +5069,98 @@ fn sample_anim_quat(times: &[f32], vals: &[glam::Quat], t: f32) -> glam::Quat {
     vals[idx].slerp(vals[idx + 1], u)
 }
 
+// The animated first-person rig has separate material slots. The matching
+// infantry pose is a single indexed BODY, so sample the two regions once on load.
+struct InfantryLook {
+    cloth: Vec3,
+    gear: Vec3,
+    sleeve: f32,
+}
+
+impl InfantryLook {
+    fn sample(root: Option<&std::path::Path>, id: &str) -> Option<Self> {
+        let file = resolve_custom_3d_path(root, &format!("assets_3d/{id}.vxl"), |p| p.is_file())?;
+        let bytes = std::fs::read(file).ok()?;
+        let model = VxlFile::from_bytes(&bytes).ok()?;
+        let palette = bytes.get(33..801)?;
+        let body = model.limbs.iter().max_by_key(|l| l.voxels.len())?;
+        let mut torso = [0u32; 256];
+        let mut front = [0u32; 256];
+        for v in &body.voxels {
+            let index = usize::from(v.color_index);
+            // Team markings remain a live house ramp, never a baked color.
+            if index == 0 || (16..32).contains(&index) {
+                continue;
+            }
+            let z = f32::from(v.z) / f32::from(body.size_z.max(1));
+            let x = f32::from(v.x) / f32::from(body.size_x.max(1));
+            if (0.36..0.78).contains(&z) && x < 0.70 {
+                torso[index] += 1;
+            }
+            if z > 0.30 && x > 0.76 {
+                front[index] += 1;
+            }
+        }
+        let rgb = |i: usize| {
+            Vec3::new(
+                palette[i * 3] as f32,
+                palette[i * 3 + 1] as f32,
+                palette[i * 3 + 2] as f32,
+            ) / 63.
+        };
+        let pick = |counts: &[u32; 256], cloth: bool| {
+            (1..256)
+                .filter(|&i| {
+                    let c = rgb(i);
+                    counts[i] > 0
+                        && c.max_element() < 0.94
+                        && if cloth {
+                            c.max_element() >= 0.20 && c.min_element() < 0.68
+                        } else {
+                            c.max_element() - c.min_element() < 0.20 && c.max_element() < 0.74
+                        }
+                })
+                .max_by_key(|&i| counts[i])
+                .map(rgb)
+        };
+        let cloth = pick(&torso, true)?;
+        let gear = pick(&front, false).unwrap_or(Vec3::splat(0.32));
+        let width = (body.bounds[4] - body.bounds[1]).abs();
+        let height = (body.bounds[5] - body.bounds[2]).abs().max(1.);
+        Some(Self {
+            cloth,
+            gear,
+            sleeve: (0.77 + 0.73 * width / height).clamp(0.98, 1.22),
+        })
+    }
+
+    fn recolor(&self, slot: &str, src: [u8; 3]) -> [u8; 3] {
+        let base = Vec3::from_array(src.map(|v| v as f32 / 255.));
+        let (swatch, weight) = match slot {
+            "skin" | "white" | "cream" | "gold" | "wood" | "wood_dark" => return src,
+            "ally" | "soviet" | "yuri" => (self.gear, 0.66),
+            "steel" | "edge" | "dark" | "deep" => (self.gear, 0.38),
+            "wetsuit" | "cuff" => (self.cloth, 0.68),
+            s if s.ends_with("_fabric") => (self.cloth, 0.87),
+            _ => return src,
+        };
+        // Preserve authored hi/lo steps and keep very dark voxels readable at eye level.
+        let peak = base.max_element();
+        let tint = swatch / swatch.max_element().max(0.04);
+        let level = (peak * 0.68 + swatch.max_element().clamp(0.19, 0.72) * 0.32).max(0.09);
+        base.lerp(tint * level, weight)
+            .to_array()
+            .map(|c| (c * 255.).round() as u8)
+    }
+}
+
 fn load_viewmodel_glb_from_disk(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     batch: &BatchRenderer,
     custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
+    look: Option<&InfantryLook>,
 ) -> Option<GlbHierarchyMesh> {
     let glb_path = resolve_custom_3d_path(
         custom_root,
@@ -5177,7 +5291,12 @@ fn load_viewmodel_glb_from_disk(
     };
 
     let mut meshes = Vec::with_capacity(raw_meshes.len());
-    for mesh in raw_meshes {
+    for (mesh_idx, mesh) in raw_meshes.iter().enumerate() {
+        let node = raw_nodes.iter().find(|node|
+            node.get("mesh").and_then(|m| m.as_u64()) == Some(mesh_idx as u64))
+            .and_then(|n| n.get("name")?.as_str()).unwrap_or("").to_ascii_lowercase();
+        let forearm = node.contains("forearm");
+        let hand = node.contains("hand_") || node.starts_with("arm_");
         let mut prims_out = Vec::new();
         if let Some(prims) = mesh.get("primitives").and_then(|p| p.as_array()) {
             for prim in prims {
@@ -5208,7 +5327,13 @@ fn load_viewmodel_glb_from_disk(
                     .and_then(|e| e.get("teamColor"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
-                    || mat_name.starts_with("TeamColor");
+                    || mat_name.starts_with("TeamColor") || mat_name == "Team_Band";
+                let slot = mat_name.split("__").next().unwrap_or("").to_ascii_lowercase();
+                let material = if look.is_none() { 0 }
+                    else if forearm || hand || slot.ends_with("_fabric")
+                        || matches!(slot.as_str(), "skin" | "rubber" | "wood" | "wood_dark") { 1 }
+                    else if matches!(slot.as_str(), "lime" | "cyan" | "amber" | "purple") { 3 }
+                    else { 4 };
                 let is_blend = mat_obj
                     .and_then(|m| m.get("alphaMode"))
                     .and_then(|v| v.as_str())
@@ -5246,15 +5371,28 @@ fn load_viewmodel_glb_from_disk(
                     let r = arr[0].as_f64().map_or(255, lin_to_srgb);
                     let g = arr[1].as_f64().map_or(255, lin_to_srgb);
                     let b = arr[2].as_f64().map_or(255, lin_to_srgb);
+                    let [r, g, b] = look.map_or([r, g, b], |a| a.recolor(&slot, [r, g, b]));
                     (vec![r, g, b, 255], 1, 1)
                 } else {
                     (vec![255, 255, 255, 255], 1, 1)
                 };
 
+                // Widen the sleeve around the wrist-to-elbow axis, keeping
+                // grip points, finger positions and animation pivots fixed.
+                let sleeve = if forearm && tex_bv_idx.is_none() {
+                    look.map_or(1.0, |a| a.sleeve)
+                } else { 1.0 };
+                let axis = if node.ends_with("_l") {
+                    Vec3::new(-0.50, -0.37, 0.67).normalize()
+                } else {
+                    Vec3::new(0.06, -0.30, 0.38).normalize()
+                };
                 let mut verts = Vec::with_capacity(positions.len());
                 for i in 0..positions.len() {
+                    let p = Vec3::from_array(positions[i]);
+                    let radial = p - axis * p.dot(axis);
                     verts.push(MeshVertex {
-                        pos: positions[i],
+                        pos: (p + radial * (sleeve - 1.0)).to_array(),
                         normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                         uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                     });
@@ -5305,6 +5443,7 @@ fn load_viewmodel_glb_from_disk(
                     index_count: indices.len() as u32,
                     texture,
                     is_team_color,
+                    material,
                     is_blend,
                     alpha,
                 });

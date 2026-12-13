@@ -917,7 +917,10 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
     }
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
+    // The mipmapped GLB sampler has already decoded the sRGB source.
+    // First-person materials use the same display-space ramps as the VXL.
     var base_rgb = tex.rgb;
+    if cam.fog_info.w > 0.5 { base_rgb = srgb_encode(tex.rgb); }
     var paint_coverage = 0.0;
     if in.house_rgb.w > 2.5 {
         let lum = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
