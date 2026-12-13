@@ -164,6 +164,8 @@ enum ReserveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssuedTask {
     Evacuate,
+    Grind,
+    RepairUnit,
     DeployInfantry,
     Garrison,
     Guard,
@@ -663,8 +665,86 @@ impl Simulation {
                     send(Command::DeployMcv { entity_id: mcv_id });
                 }
             }
-        } else if house.base_plan().nodes().is_empty() {
-            self.initialize_house_base_from_build_const(owner, rules, registry, effects);
+        } else {
+            if house.base_plan().nodes().is_empty() {
+                self.initialize_house_base_from_build_const(owner, rules, registry, effects);
+            }
+            // Drive and deploy any extra expansion MCV toward an unserved outer
+            // ore field to establish a 2nd Construction Yard.
+            if !expansion_owns_mcv
+                && let Some((mcv_id, mcv_rx, mcv_ry, ox, oy, w, h, yard)) =
+                    self.pending_deploy_mcv_site(owner, rules)
+            {
+                let conyard_cells: Vec<(u16, u16)> = self.houses[&owner]
+                    .build_const_order()
+                    .iter()
+                    .filter_map(|&cid| self.substrate.entities.get(cid))
+                    .map(|e| (e.position.rx(), e.position.ry()))
+                    .collect();
+                let dist_to_nearest_yard = conyard_cells
+                    .iter()
+                    .map(|&c| squads::cell_distance((mcv_rx, mcv_ry), c))
+                    .min()
+                    .unwrap_or(0);
+                let target_ore = self.find_best_ore_target(owner, rules, 16, 60);
+                let arrived_at_expansion = target_ore.map_or(dist_to_nearest_yard >= 14, |ore| {
+                    squads::cell_distance((mcv_rx, mcv_ry), ore) <= 8
+                        && dist_to_nearest_yard >= 12
+                });
+                if arrived_at_expansion {
+                    let (has_movable_blocker, has_immovable_blocker) = self
+                        .classify_mcv_site_blockers(
+                            owner,
+                            mcv_id,
+                            (ox, oy, w, h),
+                            yard,
+                            rules,
+                            registry,
+                        );
+                    if has_immovable_blocker {
+                        let already_moving = self
+                            .substrate
+                            .entities
+                            .get(mcv_id)
+                            .and_then(|actor| actor.navigation.nav_com())
+                            .is_some();
+                        if !already_moving
+                            && let Some((tx, ty)) = self.find_nearby_deployable_mcv_cell(
+                                mcv_id,
+                                (mcv_rx, mcv_ry),
+                                yard,
+                                rules,
+                                registry,
+                            )
+                        {
+                            send(Command::Move {
+                                entity_id: mcv_id,
+                                target_rx: tx,
+                                target_ry: ty,
+                            });
+                        }
+                    } else if !has_movable_blocker {
+                        send(Command::DeployMcv { entity_id: mcv_id });
+                    }
+                } else if let Some(ore) = target_ore {
+                    let already_moving = self
+                        .substrate
+                        .entities
+                        .get(mcv_id)
+                        .and_then(|actor| actor.navigation.nav_com())
+                        .is_some();
+                    if !already_moving {
+                        let dest = self
+                            .find_nearby_deployable_mcv_cell(mcv_id, ore, yard, rules, registry)
+                            .unwrap_or(ore);
+                        send(Command::Move {
+                            entity_id: mcv_id,
+                            target_rx: dest.0,
+                            target_ry: dest.1,
+                        });
+                    }
+                }
+            }
         }
         let owner_name = self.interner.resolve(owner).to_owned();
         // Auto-repair damaged structures when credits are healthy, capped per pass.
@@ -758,9 +838,56 @@ impl Simulation {
                             self, rules, registry, ty, site, None, None, None,
                         )
                 };
-                let chosen_site = if is_defense_turret(rules, ty) {
+                let is_refinery = ty.resource_destination || is_refinery_building(rules, ty);
+                let ore_creep_target = if is_refinery {
+                    // Always place refineries as close as possible to rich live ore
+                    // to shorten harvester round-trip paths.
+                    self.find_best_ore_target(owner, rules, 0, 36)
+                } else if ty.power > 0
+                    || ty.factory_type() == Some(FactoryType::InfantryType)
+                    || ty.radar
+                    || ty.unit_repair
+                {
+                    // Base-creep toward the nearest unserved rich ore patch (>= 10
+                    // cells from existing refineries) so build radius extends right
+                    // onto new ore fields.
+                    self.find_best_ore_target(owner, rules, 10, 34)
+                } else {
+                    None
+                };
+                let ore_directed_site = ore_creep_target.and_then(|ore| {
+                    self.find_ore_directed_building_site(
+                        owner,
+                        &owner_name,
+                        ty,
+                        rules,
+                        registry,
+                        ore,
+                    )
+                });
+                let chosen_site = if is_refinery {
+                    planned
+                        .map(|(x, y)| (x as i16, y as i16))
+                        .filter(|&s| valid_site(s))
+                        .or(ore_directed_site)
+                        .or_else(|| valid_site(primary_site).then_some(primary_site))
+                        .or_else(|| {
+                            self.find_fallback_building_site(
+                                owner,
+                                &owner_name,
+                                ty,
+                                rules,
+                                registry,
+                                false,
+                            )
+                        })
+                } else if is_defense_turret(rules, ty) || ty.grinding {
+                    // Place defenses and Yuri's Grinder near the forward perimeter
+                    // so mind-controlled enemies walk straight into the Grinder.
                     self.find_fallback_building_site(owner, &owner_name, ty, rules, registry, true)
                         .or_else(|| valid_site(primary_site).then_some(primary_site))
+                } else if let Some(creep_site) = ore_directed_site {
+                    Some(creep_site)
                 } else if valid_site(primary_site) {
                     Some(primary_site)
                 } else {
@@ -843,9 +970,27 @@ impl Simulation {
             });
         let power_short = power_drain > power_out || blackout;
         let bld_counts = self.delegated_building_snapshot(owner, rules);
+        let mobile_slave_miners = i32::try_from(
+            self.substrate
+                .entities
+                .values_of_category(EntityCategory::Unit)
+                .filter(|actor| {
+                    actor.owner() == owner
+                        && self.order_actor_admits(actor.stable_id())
+                        && self.entity_object_type(actor, rules).is_some_and(|ty| {
+                            ty.deploys_into
+                                .as_deref()
+                                .and_then(|d| rules.object(d))
+                                .is_some_and(|d| is_refinery_building(rules, d))
+                        })
+                })
+                .count(),
+        )
+        .unwrap_or(0);
         let refineries = tracking
             .resource_destinations()
-            .max(i32::try_from(bld_counts.refineries).unwrap_or(i32::MAX));
+            .max(i32::try_from(bld_counts.refineries).unwrap_or(i32::MAX))
+            .saturating_add(mobile_slave_miners);
         let queued_power_drain: i32 = [ProductionCategory::Building, ProductionCategory::Defense]
             .into_iter()
             .filter_map(|cat| {
@@ -1022,11 +1167,37 @@ impl Simulation {
         let airfield_opt = best_placeable_building(&|ty| {
             i32::from(ty.factory_type() == Some(FactoryType::AircraftType))
         });
-        const DELEGATED_MAX_REFINERIES: i32 = 2;
-        const DELEGATED_MAX_REFINERIES_USIZE: usize = 2;
+        let service_depot_opt = best_placeable_building(&|ty| {
+            if ty.grinding {
+                3
+            } else if ty.unit_repair {
+                2
+            } else {
+                0
+            }
+        });
+        let conyard_count = house.build_const_order().len().max(1);
+        let unserved_ore_in_reach = self
+            .find_best_ore_target(owner, rules, 10, 32)
+            .is_some_and(|ore| {
+                self.substrate
+                    .entities
+                    .values_of_category(EntityCategory::Structure)
+                    .any(|actor| {
+                        actor.owner() == owner
+                            && self.order_actor_admits(actor.stable_id())
+                            && squads::cell_distance(
+                                (actor.position.rx(), actor.position.ry()),
+                                ore,
+                            ) <= 10
+                    })
+            });
+        let max_refineries_usize =
+            (conyard_count.saturating_mul(2) + usize::from(unserved_ore_in_reach)).clamp(2, 4);
+        let max_refineries = i32::try_from(max_refineries_usize).unwrap_or(2);
 
-        // Excess stationary refineries (> 2) are sold back automatically to keep
-        // economy lean and prevent dead harvester congestion.
+        // Excess stationary refineries past the per-base / ore-expansion cap
+        // are sold back automatically to prevent dead harvester congestion.
         let base_center = Some(house.base_plan_center())
             .filter(|&c| c != (0, 0))
             .unwrap_or_else(|| self.rts_defense_anchor(owner, &[]));
@@ -1056,9 +1227,9 @@ impl Simulation {
                 )
             })
             .collect();
-        if live_refineries.len() > DELEGATED_MAX_REFINERIES_USIZE {
+        if live_refineries.len() > max_refineries_usize {
             live_refineries.sort();
-            for &(_, surplus_id) in &live_refineries[DELEGATED_MAX_REFINERIES_USIZE..] {
+            for &(_, surplus_id) in &live_refineries[max_refineries_usize..] {
                 send(Command::SellBuilding {
                     entity_id: surplus_id,
                 });
@@ -1161,7 +1332,7 @@ impl Simulation {
                 .filter(non_wall_building)
                 .find(|option| {
                     let name = self.interner.resolve(option.type_id);
-                    let blocked_extra_ref = refineries >= DELEGATED_MAX_REFINERIES
+                    let blocked_extra_ref = refineries >= max_refineries
                         && rules
                             .object(name)
                             .is_some_and(|ty| is_refinery_building(rules, ty));
@@ -1253,12 +1424,21 @@ impl Simulation {
                 war_factory_opt
             } else if power_low_headroom && power_opt.is_some() {
                 power_opt
-            } else if refineries < DELEGATED_MAX_REFINERIES && refinery_opt.is_some() {
+            } else if refineries < max_refineries && refinery_opt.is_some() {
                 refinery_opt
             } else if bld_counts.radars == 0 && radar_opt.is_some() {
                 radar_opt
+            } else if bld_counts.service_depots == 0
+                && refineries >= 2
+                && (vehicle_count >= 3 || bld_counts.radars >= 1)
+                && service_depot_opt.is_some()
+            {
+                // Build faction Service Depot / Yuri Grinder early: unlocks
+                // backup & expansion MCVs, repairs heavy tanks, and lets Yuri
+                // grind mind-controlled enemies for 100% cash refunds.
+                service_depot_opt
             } else if war_factories < 2 && vehicle_count >= 5 && !enemy_near_base
-                && gatherers >= 3 && spendable >= 3000 && war_factory_placeable_opt.is_some() {
+                && gatherers >= 3 && spendable >= 2200 && war_factory_placeable_opt.is_some() {
                 war_factory_placeable_opt
             } else if need_tech_power && power_opt.is_some() {
                 power_opt
@@ -1283,7 +1463,7 @@ impl Simulation {
             {
                 Some(wf_opt)
             } else if bld_counts.tech_centers >= 1
-                && refineries >= DELEGATED_MAX_REFINERIES
+                && refineries >= 2
                 && war_factories >= 2
                 && bld_counts.superweapons < 2
                 && let Some(sw_opt) = superweapon_opt
@@ -1310,7 +1490,10 @@ impl Simulation {
                     if !can_place_any_site(ty) {
                         return false;
                     }
-                    if is_refinery_building(rules, ty) && refineries >= DELEGATED_MAX_REFINERIES {
+                    if is_refinery_building(rules, ty) && refineries >= max_refineries {
+                        return false;
+                    }
+                    if (ty.unit_repair || ty.grinding) && bld_counts.service_depots >= 1 {
                         return false;
                     }
                     if ty.ore_purifier && bld_counts.ore_purifiers >= 1 {
@@ -1510,19 +1693,24 @@ impl Simulation {
         } else {
             0
         };
-        let need_replacement_mcv = !has_conyard
-            && war_factories > 0
-            && !self
-                .substrate
-                .entities
-                .values()
-                .any(|e| {
-                    e.owner() == owner
-                        && self.order_actor_admits(e.stable_id())
-                        && self
-                            .entity_object_type(e, rules)
-                            .is_some_and(|ty| ty.deploys_into.is_some())
-                });
+        let has_mobile_mcv = self.substrate.entities.values().any(|e| {
+            e.owner() == owner
+                && self.order_actor_admits(e.stable_id())
+                && self
+                    .entity_object_type(e, rules)
+                    .is_some_and(|ty| ty.deploys_into.is_some())
+        });
+        let need_replacement_mcv = !has_conyard && war_factories > 0 && !has_mobile_mcv;
+        let need_expansion_mcv = has_conyard
+            && conyard_count < 2
+            && bld_counts.service_depots >= 1
+            && bld_counts.tech_centers >= 1
+            && war_factories >= 1
+            && vehicle_count >= 5
+            && !enemy_near_base
+            && !has_mobile_mcv
+            && spendable >= 2700
+            && self.find_best_ore_target(owner, rules, 18, 56).is_some();
         let need_extra_harvester = war_factories > 0
             && refineries > 0
             && gatherers < harvester_wanted
@@ -1752,10 +1940,15 @@ impl Simulation {
                     // unique BuildLimit=1 faction hero once Tech Center + 4 vehicles stand.
                     if category == ProductionCategory::Infantry && option.cost > 450 {
                         let is_first_unique_hero = ty.build_limit == 1 && count_owned == 0;
-                        let tech_hero_ready = bld_counts.tech_centers >= 1
+                        let grinder_mind_ctrl_ready = is_mind_controller(rules, ty)
+                            && bld_counts.grinders >= 1
+                            && vehicle_count >= 3
+                            && spendable >= base_reserve + option.cost;
+                        let tech_hero_ready = (bld_counts.tech_centers >= 1
                             && vehicle_count >= 4
                             && (is_first_unique_hero || basic_infantry_count >= 6)
-                            && spendable >= base_reserve + option.cost;
+                            && spendable >= base_reserve + option.cost)
+                            || grinder_mind_ctrl_ready;
                         if !tech_hero_ready && (spendable < 3500 || vehicle_count < 8) {
                             return false;
                         }
@@ -1803,7 +1996,7 @@ impl Simulation {
                 .filter_map(|option| {
                     let name = self.interner.resolve(option.type_id);
                     let ty = rules.object(name)?;
-                    if need_replacement_mcv
+                    if (need_replacement_mcv || need_expansion_mcv)
                         && ty.deploys_into.as_deref().and_then(|d| rules.object(d)).is_some_and(|d| d.build_const_eligible())
                     {
                         return Some((0_i32, -2_i32, -option.cost, option.cost, option.type_id));
@@ -2132,6 +2325,22 @@ impl Simulation {
                 !evacuating_ids.contains(&unit.id) && !rts.manual_claims.contains(&unit.id)
             })
             .collect();
+        // Yuri Grinder cash-harvesting loop: send mind-controlled enemy units
+        // (captured by Psychic Towers, Yuri Clones, Masterminds, Yuri Prime)
+        // straight into our Grinder (`YAGRND`) for 100% cash refunds and to
+        // immediately free capture slots for the next enemy wave!
+        let grind_orders = self.plan_yuri_grinder_harvest(rts, rules);
+        let repair_orders = self.plan_depot_vehicle_repair(rts, rules, &non_evac_units);
+        let non_evac_units: Vec<_> = non_evac_units
+            .into_iter()
+            .filter(|u| {
+                !grind_orders.iter().any(|o| o.unit == u.id)
+                    && !repair_orders.iter().any(|o| o.unit == u.id)
+                    && !rts.ordered.get(&u.id).is_some_and(|o| {
+                        matches!(o.task, IssuedTask::Grind | IssuedTask::RepairUnit)
+                    })
+            })
+            .collect();
         let garrison = self.rts_garrison_orders(rts, rules, &non_evac_units, geometry.anchor, defense_zone);
         let non_evac_units: Vec<_> = non_evac_units.into_iter()
             .filter(|u| !garrison.iter().any(|order| order.unit == u.id))
@@ -2174,6 +2383,8 @@ impl Simulation {
 
         let mut queues = [
             evacuate,
+            grind_orders,
+            repair_orders,
             garrison,
             defend,
             guard,
@@ -2252,7 +2463,10 @@ impl Simulation {
                     EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
                 )
                 || !self.order_actor_admits(id)
-                || actor.mission.effective().known() == Some(MissionType::Capture)
+                || matches!(
+                    actor.mission.effective().known(),
+                    Some(MissionType::Capture | MissionType::Eaten | MissionType::Repair)
+                )
                 || actor.miner.is_some()
                 || actor.is_harvester()
             {
@@ -4621,6 +4835,12 @@ impl Simulation {
             if ty.super_weapon.is_some() {
                 counts.superweapons += 1;
             }
+            if ty.unit_repair || ty.grinding {
+                counts.service_depots += 1;
+            }
+            if ty.grinding {
+                counts.grinders += 1;
+            }
             if is_defense_turret(rules, ty) {
                 counts.defenses += 1;
                 if ty.anti_air_value > 0 {
@@ -4807,6 +5027,380 @@ impl Simulation {
         }
         None
     }
+
+    /// Scan live tiberium/ore overlay cells to find the nearest rich, safe ore
+    /// patch at least `min_dist_from_refineries` away from our existing
+    /// refineries and at most `max_dist_from_base` from our base center.
+    fn find_best_ore_target(
+        &self,
+        owner: InternedId,
+        rules: &RuleSet,
+        min_dist_from_refineries: u32,
+        max_dist_from_base: u32,
+    ) -> Option<(u16, u16)> {
+        let grid = self.overlay_grid.as_ref()?;
+        let overlay_reg = rules.overlay_registry();
+        let base = self
+            .houses
+            .get(&owner)
+            .map(|h| h.base_plan_center())
+            .filter(|&c| c != (0, 0))
+            .unwrap_or_else(|| self.rts_defense_anchor(owner, &[]));
+        if base == (0, 0) {
+            return None;
+        }
+        let mut own_refs: Vec<(u16, u16)> = Vec::new();
+        let mut own_blds: Vec<(u16, u16)> = Vec::new();
+        let mut enemy_blds: Vec<(u16, u16)> = Vec::new();
+        for actor in self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+        {
+            if !self.order_actor_admits(actor.stable_id()) {
+                continue;
+            }
+            let pt = (actor.position.rx(), actor.position.ry());
+            if actor.owner() == owner {
+                own_blds.push(pt);
+                if self
+                    .entity_object_type(actor, rules)
+                    .is_some_and(|ty| is_refinery_building(rules, ty) || ty.resource_destination)
+                {
+                    own_refs.push(pt);
+                }
+            } else if !self
+                .house_alliances
+                .is_allied(&self.interner, owner, actor.owner())
+                && self
+                    .houses
+                    .get(&actor.owner())
+                    .is_some_and(|h| !h.is_defeated() && !h.multiplay_passive())
+            {
+                enemy_blds.push(pt);
+            }
+        }
+        if own_blds.is_empty() {
+            own_blds.push(base);
+        }
+        let r = max_dist_from_base.min(64) as i32;
+        let min_x = (i32::from(base.0) - r).max(2) as u16;
+        let max_x = (i32::from(base.0) + r).min(i32::from(grid.width().saturating_sub(2))) as u16;
+        let min_y = (i32::from(base.1) - r).max(2) as u16;
+        let max_y = (i32::from(base.1) + r).min(i32::from(grid.height().saturating_sub(2))) as u16;
+        let mut best: Option<((u32, i32, u16, u16), (u16, u16))> = None;
+        let mut ry = min_y;
+        while ry <= max_y {
+            let mut rx = min_x;
+            while rx <= max_x {
+                if let Ok(Some(view)) = crate::sim::tiberium::tiberium_cell_view(
+                    grid,
+                    overlay_reg,
+                    &rules.tiberium_types,
+                    (rx, ry),
+                ) && view.nominal_value > 0
+                {
+                    let pt = (rx, ry);
+                    let dist_base = squads::cell_distance(base, pt);
+                    if dist_base <= max_dist_from_base {
+                        let far_enough_from_refs = min_dist_from_refineries == 0
+                            || own_refs.iter().all(|&r_pt| {
+                                squads::cell_distance(r_pt, pt) >= min_dist_from_refineries
+                            });
+                        let safe_from_enemy = enemy_blds.iter().all(|&e_pt| {
+                            squads::cell_distance(e_pt, pt) > 14
+                        });
+                        if far_enough_from_refs && safe_from_enemy {
+                            let dist_own = own_blds
+                                .iter()
+                                .map(|&b_pt| squads::cell_distance(b_pt, pt))
+                                .min()
+                                .unwrap_or(dist_base);
+                            let score = (dist_own, -view.nominal_value, rx, ry);
+                            if best.is_none_or(|(bs, _)| score < bs) {
+                                best = Some((score, pt));
+                            }
+                        }
+                    }
+                }
+                rx = rx.saturating_add(2);
+            }
+            ry = ry.saturating_add(2);
+        }
+        best.map(|(_, pt)| pt)
+    }
+
+    /// Pick a valid buildable site within `owner`'s build area that is as close
+    /// as possible to `target_ore`, enabling short-path refinery drops and
+    /// step-by-step building creeping toward outer ore fields.
+    fn find_ore_directed_building_site(
+        &self,
+        owner: InternedId,
+        owner_name: &str,
+        ty: &ObjectType,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        target_ore: (u16, u16),
+    ) -> Option<(i16, i16)> {
+        let mut anchors: Vec<(i16, i16)> = self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+            .filter_map(|actor| {
+                if actor.owner() != owner || !self.order_actor_admits(actor.stable_id()) {
+                    return None;
+                }
+                Some((
+                    i16::try_from(actor.position.rx()).ok()?,
+                    i16::try_from(actor.position.ry()).ok()?,
+                ))
+            })
+            .collect();
+        anchors.sort_by_key(|&(ax, ay)| {
+            squads::cell_distance((ax as u16, ay as u16), target_ore)
+        });
+        anchors.dedup();
+        anchors.truncate(4);
+        let mut best: Option<((u32, u32, i16, i16), (i16, i16))> = None;
+        for &(ax, ay) in &anchors {
+            for radius in 2_i16..=10 {
+                for dy in -radius..=radius {
+                    for dx in -radius..=radius {
+                        if dx.abs() != radius && dy.abs() != radius {
+                            continue;
+                        }
+                        let sx = ax.saturating_add(dx);
+                        let sy = ay.saturating_add(dy);
+                        if sx < 0 || sy < 0 || !self.map_cell_in_bounds((sx, sy)) {
+                            continue;
+                        }
+                        let pt = (sx as u16, sy as u16);
+                        let d_ore = squads::cell_distance(pt, target_ore);
+                        // Don't place directly on top of ore if another spot is close;
+                        // prefer right beside the ore patch (2..4 cells away).
+                        let ore_penalty = if d_ore < 2 { 4 } else { d_ore };
+                        if let Some((bs, _)) = best
+                            && ore_penalty > bs.0
+                        {
+                            continue;
+                        }
+                        if production::is_within_build_area(
+                            self,
+                            rules,
+                            owner_name,
+                            ty,
+                            sx as u16,
+                            sy as u16,
+                        ) && crate::sim::build_site::can_place_building_at(
+                            self,
+                            rules,
+                            registry,
+                            ty,
+                            (sx, sy),
+                            None,
+                            None,
+                            None,
+                        ) {
+                            let score = (ore_penalty, u32::try_from(radius).unwrap_or(0), sx, sy);
+                            if best.is_none_or(|(bs, _)| score < bs) {
+                                best = Some((score, (sx, sy)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, site)| site)
+    }
+
+    /// Yuri Mind-Control-to-Grinder cash loop: send enemy units captured via
+    /// Psychic Towers, Yuri Clones, Masterminds, or Yuri Prime directly into
+    /// the nearest friendly Grinder (`YAGRND`) for a 100% credit refund and to
+    /// immediately free mind-control capacity for the next enemy unit.
+    fn plan_yuri_grinder_harvest(
+        &self,
+        rts: &PlayerRts,
+        rules: &RuleSet,
+    ) -> Vec<PlannedOrder> {
+        let mut grinders: Vec<(u64, (u16, u16))> = self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+            .filter_map(|actor| {
+                let id = actor.stable_id();
+                if actor.owner() != rts.owner
+                    || !self.order_actor_admits(id)
+                    || actor.building_down()
+                    || actor.in_construction_bstate()
+                {
+                    return None;
+                }
+                self.entity_object_type(actor, rules)
+                    .is_some_and(|ty| ty.grinding)
+                    .then_some((id, (actor.position.rx(), actor.position.ry())))
+            })
+            .collect();
+        if grinders.is_empty() {
+            return Vec::new();
+        }
+        grinders.sort_by_key(|&(id, _)| id);
+
+        let mut victims: Vec<(u64, u64, u32)> = Vec::new();
+        for actor in self.substrate.entities.values() {
+            let id = actor.stable_id();
+            if actor.owner() != rts.owner
+                || self.fps_controlled_entity == Some(id)
+                || rts.manual_claims.contains(&id)
+                || !matches!(
+                    actor.category(),
+                    EntityCategory::Unit | EntityCategory::Infantry
+                )
+                || !self.order_actor_admits(id)
+                || !actor.seldom.mind_control.is_mind_controlled()
+            {
+                continue;
+            }
+            let pos = (actor.position.rx(), actor.position.ry());
+            let Some(&(grinder_id, gpos)) = grinders
+                .iter()
+                .min_by_key(|&&(_, gp)| squads::cell_distance(pos, gp))
+            else {
+                continue;
+            };
+            let dist = squads::cell_distance(pos, gpos);
+            let controlled_by_tower = actor
+                .seldom
+                .mind_control
+                .controller()
+                .and_then(|cid| self.substrate.entities.get(cid))
+                .is_some_and(|c| c.category() == EntityCategory::Structure);
+            if dist <= 42 || controlled_by_tower {
+                victims.push((id, grinder_id, dist));
+            }
+        }
+        victims.sort_by_key(|&(id, _, dist)| (dist, id));
+
+        let mut orders = Vec::new();
+        for (victim_id, grinder_id, _) in victims {
+            let already_eating = self
+                .substrate
+                .entities
+                .get(victim_id)
+                .is_some_and(|e| e.mission.effective().known() == Some(MissionType::Eaten));
+            if already_eating
+                || rts.ordered.get(&victim_id).copied()
+                    == Some(IssuedOrder {
+                        task: IssuedTask::Grind,
+                        objective: Some(grinder_id),
+                        post: None,
+                    })
+            {
+                continue;
+            }
+            orders.push(PlannedOrder {
+                unit: victim_id,
+                task: IssuedTask::Grind,
+                objective: Some(grinder_id),
+                post: None,
+                command: Command::clicked_mission(
+                    victim_id,
+                    MissionType::Eaten,
+                    TargetKind::Entity(grinder_id),
+                ),
+            });
+        }
+        orders
+    }
+
+    /// Send heavily damaged (< 55% HP) expensive combat vehicles near home to a
+    /// friendly Service Depot (`GADEPT`/`NADEPT`) for automatic repair instead
+    /// of losing them.
+    fn plan_depot_vehicle_repair(
+        &self,
+        rts: &PlayerRts,
+        rules: &RuleSet,
+        units: &[UnitFacts],
+    ) -> Vec<PlannedOrder> {
+        let owner_name = self.interner.resolve(rts.owner);
+        if production::credits_for_owner(self, owner_name) < 350 {
+            return Vec::new();
+        }
+        let mut depots: Vec<(u64, (u16, u16))> = self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Structure)
+            .filter_map(|actor| {
+                let id = actor.stable_id();
+                if actor.owner() != rts.owner
+                    || !self.order_actor_admits(id)
+                    || actor.building_down()
+                    || actor.in_construction_bstate()
+                {
+                    return None;
+                }
+                self.entity_object_type(actor, rules)
+                    .is_some_and(|ty| ty.unit_repair && !ty.grinding)
+                    .then_some((id, (actor.position.rx(), actor.position.ry())))
+            })
+            .collect();
+        if depots.is_empty() {
+            return Vec::new();
+        }
+        depots.sort_by_key(|&(id, _)| id);
+
+        let mut orders = Vec::new();
+        for unit in units {
+            let Some(actor) = self.substrate.entities.get(unit.id) else {
+                continue;
+            };
+            if actor.category() != EntityCategory::Unit {
+                continue;
+            }
+            let Some(ty) = self.entity_object_type(actor, rules) else {
+                continue;
+            };
+            if ty.cost < 700 || ty.strength <= 0 || unit.health * 100 >= ty.strength * 55 {
+                continue;
+            }
+            if actor.mission.effective().known() == Some(MissionType::Repair) {
+                continue;
+            }
+            let pos = (unit.rx, unit.ry);
+            let Some(&(depot_id, dpos)) = depots
+                .iter()
+                .min_by_key(|&&(_, dp)| squads::cell_distance(pos, dp))
+            else {
+                continue;
+            };
+            if squads::cell_distance(pos, dpos) > 26 {
+                continue;
+            }
+            if rts.ordered.get(&unit.id).copied()
+                == Some(IssuedOrder {
+                    task: IssuedTask::RepairUnit,
+                    objective: Some(depot_id),
+                    post: None,
+                })
+            {
+                continue;
+            }
+            orders.push(PlannedOrder {
+                unit: unit.id,
+                task: IssuedTask::RepairUnit,
+                objective: Some(depot_id),
+                post: None,
+                command: Command::clicked_mission(
+                    unit.id,
+                    MissionType::Repair,
+                    TargetKind::Entity(depot_id),
+                ),
+            });
+            if orders.len() >= 2 {
+                break;
+            }
+        }
+        orders
+    }
 }
 
 #[derive(Default)]
@@ -4820,6 +5414,8 @@ struct BuildingCounts {
     industrial_plants: usize,
     airfields: usize,
     superweapons: usize,
+    service_depots: usize,
+    grinders: usize,
     defenses: usize,
     aa_defenses: usize,
     ground_defenses: usize,
@@ -4899,6 +5495,15 @@ fn warhead_building_effectiveness(rules: &RuleSet, ty: &ObjectType) -> f64 {
     best
 }
 
+/// Whether `ty`'s primary weapon is a mind-control weapon (`YURI`, `YURIPR`,
+/// `MIND`), enabling Yuri's capture-and-grind economy.
+fn is_mind_controller(rules: &RuleSet, ty: &ObjectType) -> bool {
+    ty.weapon_at(0)
+        .and_then(|name| rules.weapon(name))
+        .and_then(|w| rules.weapon_warhead(w))
+        .is_some_and(|wh| wh.mind_control)
+}
+
 /// Per-type hard cap for delegated Player RTS production so niche, hero, or
 /// non-siege specialist infantry (SEAL, Tanya, Desolator, Sniper, Chrono
 /// Legionnaire, etc.) are never spammed at the expense of cost-effective core
@@ -4915,6 +5520,20 @@ fn delegated_unit_cap(rules: &RuleSet, ty: &ObjectType, infantry_count: usize) -
     // instead of real frontline tanks (`LTNK`/`YTNK`).
     if ty.id.eq_ignore_ascii_case("CAOS") {
         return Some(0);
+    }
+    // Cap light AA transports (`HTK` Flak Track, `FV` IFV) at 3 so they escort
+    // against air without draining heavy tank / Prism / Apoc production.
+    if ty.id.eq_ignore_ascii_case("HTK") || ty.id.eq_ignore_ascii_case("FV") {
+        return Some(3);
+    }
+    if is_mind_controller(rules, ty) {
+        // Cap Yuri Clones (`YURI`) at 3 and Masterminds (`MIND`) at 2 so Yuri
+        // captures enemy armor/harvesters into the Grinder without over-spending.
+        return Some(if matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle) {
+            2
+        } else {
+            3
+        });
     }
     if !matches!(ty.category, crate::rules::object_type::ObjectCategory::Infantry) {
         return None;
@@ -4991,8 +5610,9 @@ fn strategic_army_score(
     let is_vehicle = matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle);
     let is_infantry = matches!(ty.category, crate::rules::object_type::ObjectCategory::Infantry);
     let is_basic_inf = is_infantry && crate::sim::ai_unit_choice::is_basic_combat_infantry_type(&ty.id);
+    let mind_ctrl = is_mind_controller(rules, ty);
     let bld_eff = warhead_building_effectiveness(rules, ty);
-    let non_siege_inf = is_infantry && !is_basic_inf && bld_eff < 0.15;
+    let non_siege_inf = is_infantry && !is_basic_inf && !mind_ctrl && bld_eff < 0.15;
 
     let need_mobile_aa = vehicle_count >= 3
         && ((enemy_air_exists
@@ -5165,6 +5785,19 @@ fn strategic_army_score(
     } else {
         0
     };
+    // Reward bounded mind-controllers (`YURI` Clone / `MIND` Mastermind) once
+    // frontline exists so Yuri can capture enemy armor/harvesters into Grinder.
+    let mind_ctrl_bonus = if mind_ctrl {
+        if is_vehicle && tech_centers > 0 && heavy_armor_count >= 3 && count_owned < 2 {
+            2800
+        } else if is_infantry && combat_total >= 10 && count_owned < 2 {
+            2200
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     (firepower.saturating_mul(2)
         + hp_score / 2
         + value.min(1900)
@@ -5174,6 +5807,7 @@ fn strategic_army_score(
         + armor_backbone
         + basic_inf_swarm_bonus
         + non_siege_penalty
+        + mind_ctrl_bonus
         + tech_bonus
         + range_bonus)
         .saturating_sub(repeat_penalty)
@@ -7289,6 +7923,49 @@ mod tests {
         assert!(
             !retreated_home,
             "committed attackers engaged near enemy ({foe}) must not abort and retreat home after vanguard losses: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn yuri_grinder_sends_mind_controlled_enemy_unit_into_grinder() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[BuildingTypes]\n0=YAGRND\n",
+            "[VehicleTypes]\n0=HTNK\n",
+            "[YAGRND]\nStrength=1000\nGrinding=yes\nOwner=Americans\n",
+            "[HTNK]\nCost=900\nStrength=400\nSpeed=6\nPrimary=Cannon\nOwner=Russians\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[Cannon]\nDamage=90\nRange=5\nWarhead=SA\nProjectile=Invisible\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str("[YAGRND]\nFoundation=2x2\n");
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let mut house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        house.set_base_center_for_test(Some((12, 12)));
+        sim.houses.register(house);
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        let grinder = spawn(&mut sim, &rules, &registry, "YAGRND", "Americans", 12, 12);
+        let captured = spawn(&mut sim, &rules, &registry, "HTNK", "Americans", 16, 12);
+        sim.substrate
+            .entities
+            .get_mut(captured)
+            .unwrap()
+            .seldom
+            .mind_control = crate::sim::capture_manager::MindControlLink::controlled_by_for_test(grinder);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let cmds = combat_pass(&mut sim, &rules);
+        let expected = Command::clicked_mission(
+            captured,
+            MissionType::Eaten,
+            TargetKind::Entity(grinder),
+        );
+        assert!(
+            cmds.iter().any(|c| *c == expected),
+            "expected mind-controlled enemy tank to be sent into YAGRND grinder: {cmds:?}"
         );
     }
 }

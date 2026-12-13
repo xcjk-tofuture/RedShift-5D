@@ -224,8 +224,23 @@ fn retail_multi_faction_delegated_ai_benchmark() {
                 if frame % 3000 == 0 || frame == frames || local_defeated || enemy_defeated {
                     let local_name = sim.interner.resolve(local);
                     let credits = production::credits_for_owner(sim, local_name);
+                    let key_blds: BTreeMap<&str, usize> = local_blds
+                        .iter()
+                        .filter(|(k, _)| {
+                            matches!(
+                                k.as_str(),
+                                "GACNST" | "NACNST" | "YACNST"
+                                | "GAREFN" | "NAREFN" | "YAREFN"
+                                | "GAWEAP" | "NAWEAP" | "YAWEAP"
+                                | "GADEPT" | "NADEPT" | "YAGRND"
+                                | "GATECH" | "NATECH" | "YATECH"
+                                | "GAOREP" | "NAINDP" | "YAPSYT"
+                            )
+                        })
+                        .map(|(k, &v)| (k.as_str(), v))
+                        .collect();
                     eprintln!(
-                        "[{label}] F{frame} $={credits} local_def={local_defeated} enemy_def={enemy_defeated} local_blds={} local_units={local_units:?} | enemy_blds={} enemy_units={enemy_units:?}",
+                        "[{label}] F{frame} $={credits} local_def={local_defeated} enemy_def={enemy_defeated} local_blds={}({key_blds:?}) local_units={local_units:?} | enemy_blds={} enemy_units={enemy_units:?}",
                         local_blds.values().sum::<usize>(),
                         enemy_blds.values().sum::<usize>(),
                     );
