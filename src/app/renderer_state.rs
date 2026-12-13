@@ -77,6 +77,9 @@ pub(crate) struct FpsPip2dTarget {
     pub(crate) batch_tex: crate::render::batch::BatchTexture,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) frame_tick: u64,
+    pub(crate) last_rendered_tick: u64,
+    pub(crate) last_cam_pos: [f32; 2],
 }
 
 impl FpsPip2dTarget {
@@ -86,7 +89,7 @@ impl FpsPip2dTarget {
         batch: &BatchRenderer,
         width: u32,
         height: u32,
-    ) -> &'a Self {
+    ) -> &'a mut Self {
         let width = width.max(1);
         let height = height.max(1);
         let needs_rebuild = slot
@@ -143,9 +146,43 @@ impl FpsPip2dTarget {
                 batch_tex,
                 width,
                 height,
+                frame_tick: 0,
+                last_rendered_tick: 0,
+                last_cam_pos: [f32::NAN, f32::NAN],
             });
         }
-        slot.as_ref().expect("just created")
+        slot.as_mut().expect("just created")
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.last_rendered_tick = 0;
+        self.last_cam_pos = [f32::NAN, f32::NAN];
+    }
+
+    /// Throttle the heavy 65+ pass 2D PiP minimap redraw to ~15 Hz (every 4th
+    /// frame), matching RA2's 15 Hz sim tick, while redrawing immediately on
+    /// first frame, resize, or large camera jumps (> 120 px).
+    pub(crate) fn should_redraw(&mut self, cam_pos: [f32; 2]) -> bool {
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+        if self.last_rendered_tick == 0
+            || !self.last_cam_pos[0].is_finite()
+            || !self.last_cam_pos[1].is_finite()
+        {
+            self.last_rendered_tick = self.frame_tick;
+            self.last_cam_pos = cam_pos;
+            return true;
+        }
+        let dx = cam_pos[0] - self.last_cam_pos[0];
+        let dy = cam_pos[1] - self.last_cam_pos[1];
+        if dx * dx + dy * dy >= 120.0 * 120.0
+            || self.frame_tick.wrapping_sub(self.last_rendered_tick) >= 4
+        {
+            self.last_rendered_tick = self.frame_tick;
+            self.last_cam_pos = cam_pos;
+            true
+        } else {
+            false
+        }
     }
 }
 

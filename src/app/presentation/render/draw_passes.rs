@@ -73,6 +73,8 @@ pub(super) struct DrawPassData<'a> {
     /// `SidebarInstances::smooth_chrome` and `smooth_command_bar`.
     pub smooth_chrome: bool,
     pub smooth_command_bar: bool,
+    /// Whether the FPS 2D PiP offscreen target should be re-rendered this frame.
+    pub fps_pip_redraw: bool,
 }
 
 /// Draw the sidebar into its own surface, as gamemd draws `g_SidebarSurface`
@@ -414,7 +416,8 @@ pub(super) fn dispatch_draw_passes(
             [tac_x, tac_y, tac_w, tac_h],
             data,
         );
-        if state.match_state.input.camera_3d.fps_active
+        if data.fps_pip_redraw
+            && state.match_state.input.camera_3d.fps_active
             && state.match_state.input.camera_3d.fps_hud_radar_visible
             && let Some(pip_targets) = state
                 .renderer

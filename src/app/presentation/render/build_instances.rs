@@ -212,6 +212,7 @@ pub(super) fn build_world_instances(
     sh: f32,
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
+    pip_cam: Option<(f32, f32)>,
 ) -> WorldInstances {
     let hover = cursor.hover;
     let terrain_started = Instant::now();
@@ -243,14 +244,7 @@ pub(super) fn build_world_instances(
         None
     };
     let is_3d = state.match_state.input.camera_3d.enabled;
-    let fps_pip_active = is_3d
-        && state.match_state.input.camera_3d.fps_active
-        && state.match_state.input.camera_3d.fps_hud_radar_visible;
-    let pip_cam = fps_pip_active.then(|| {
-        let rw = state.render_width() as f32;
-        let rh = state.render_height() as f32;
-        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw, rh)
-    });
+    let fps_pip_active = is_3d && pip_cam.is_some();
     let terrain = if (!is_3d || fps_pip_active)
         && let Some(grid) = &state.match_state.match_presentation.terrain_grid
     {
