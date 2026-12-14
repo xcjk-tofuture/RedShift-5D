@@ -23,10 +23,12 @@ fn retail_arctic_circle_delegated_ai_simulation() {
         .unwrap_or(12_000);
     assert!(frames > 0);
     let assets = PathBuf::from(std::env::var_os("RA2_DIR").expect("set RA2_DIR"));
-    let map = "XMP32S8.MAP";
-    let session = battle_session(map, &[(LaunchCountry::Russia, AiDifficulty::Hard)]);
+    let map = std::env::var("VERA20K_RTS_DIAGNOSTIC_MAP")
+        .unwrap_or_else(|_| "XMP32S8.MAP".to_string());
+    eprintln!("=== BENCHMARK MAP: {map} (max_frames={frames}) ===");
+    let session = battle_session(&map, &[(LaunchCountry::Russia, AiDifficulty::Hard)]);
     let mut scenario =
-        load_session(&assets, map, 0x1234_5678, session).expect("load Arctic Circle");
+        load_session(&assets, &map, 0x1234_5678, session).expect("load map");
 
     let sim = &mut scenario.runtime.simulation;
     let local = sim.session().current_house().expect("local player");
@@ -122,7 +124,9 @@ fn retail_multi_faction_delegated_ai_benchmark() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(24_000);
     let assets = PathBuf::from(std::env::var_os("RA2_DIR").expect("set RA2_DIR"));
-    let map = "XMP32S8.MAP";
+    let map = std::env::var("VERA20K_RTS_DIAGNOSTIC_MAP")
+        .unwrap_or_else(|_| "XMP32S8.MAP".to_string());
+    eprintln!("=== BENCHMARK MAP: {map} (max_frames={frames}) ===");
 
     let matchups = [
         ("America_vs_NormalRussia", LaunchCountry::America, LaunchCountry::Russia, AiDifficulty::Normal),
@@ -163,7 +167,7 @@ fn retail_multi_faction_delegated_ai_benchmark() {
             }],
             SkirmishLaunchOptions::default(),
         );
-        let mut scenario = load_session(&assets, map, 0x1234_5678, session).expect("load map");
+        let mut scenario = load_session(&assets, &map, 0x1234_5678, session).expect("load map");
         let sim = &mut scenario.runtime.simulation;
         let local = sim.session().current_house().expect("local player");
         assert!(sim.set_player_rts_delegated(true));
