@@ -127,15 +127,6 @@ struct FpsShotEffect {
     duration: f32,
 }
 
-#[derive(Clone, Copy)]
-pub struct BoneCorpse {
-    pub pos: Vec3,
-    pub yaw: f32,
-    pub kind: u8,
-    pub age: f32,
-    pub duration: f32,
-}
-
 struct MoveOrderMarker {
     pos: Vec3,
     age: f32,
@@ -292,7 +283,6 @@ pub struct Vfx3dState {
     prev_proj_pos: HashMap<u64, Vec3>,
     proj_muzzle_shift: HashMap<u64, (Vec3, f32)>,
     entity_muzzle_parity: HashMap<u64, u32>,
-    prev_live_infantry: HashMap<u64, (Vec3, f32)>,
     prev_enemy_hp: HashMap<u64, i32>,
     entity_hit_until: HashMap<u64, f64>,
     entity_attacked_until: HashMap<u64, f64>,
@@ -305,7 +295,6 @@ pub struct Vfx3dState {
     debris: Vec<DebrisChunk>,
     smoke: Vec<SmokePuff>,
     fps_shots: Vec<FpsShotEffect>,
-    bone_corpses: Vec<BoneCorpse>,
     rng_seed: u64,
 }
 
@@ -316,7 +305,6 @@ impl Default for Vfx3dState {
             prev_proj_pos: HashMap::new(),
             proj_muzzle_shift: HashMap::new(),
             entity_muzzle_parity: HashMap::new(),
-            prev_live_infantry: HashMap::new(),
             prev_enemy_hp: HashMap::new(),
             entity_hit_until: HashMap::new(),
             entity_attacked_until: HashMap::new(),
@@ -329,7 +317,6 @@ impl Default for Vfx3dState {
             debris: Vec::new(),
             smoke: Vec::new(),
             fps_shots: Vec::new(),
-            bone_corpses: Vec::new(),
             rng_seed: 0x5EED_3D7F_A2B1_C903,
         }
     }
@@ -376,11 +363,6 @@ impl Vfx3dState {
             mk.age += dt;
         }
         self.move_markers.retain(|mk| mk.age < mk.duration);
-
-        for c in &mut self.bone_corpses {
-            c.age += dt;
-        }
-        self.bone_corpses.retain(|c| c.age < c.duration);
 
         // Advance ballistic 3D shrapnel debris with terrain bounce
         for d in &mut self.debris {
@@ -440,38 +422,6 @@ impl Vfx3dState {
         self.entity_attacked_until.retain(|_, &mut t| t > now_secs);
 
         (dt, emit_smoke_tick)
-    }
-
-    pub fn sync_infantry_corpses(
-        &mut self,
-        live_infantry: &[(u64, Vec3, f32)],
-        live_terrain: Option<&ResolvedTerrainGrid>,
-        is_in_limbo: impl Fn(u64) -> bool,
-    ) {
-        let cur_ids: HashSet<u64> = live_infantry.iter().map(|&(id, _, _)| id).collect();
-        for (&prev_id, &(pos, yaw)) in &self.prev_live_infantry {
-            if !cur_ids.contains(&prev_id) && !is_in_limbo(prev_id) {
-                let gy = sample_terrain_world_y(live_terrain, pos.x, pos.z);
-                if self.bone_corpses.len() >= 96 {
-                    self.bone_corpses.remove(0);
-                }
-                self.bone_corpses.push(BoneCorpse {
-                    pos: Vec3::new(pos.x, gy + 0.015, pos.z),
-                    yaw,
-                    kind: (prev_id % 3) as u8,
-                    age: 0.0,
-                    duration: 22.0,
-                });
-            }
-        }
-        self.prev_live_infantry.clear();
-        for &(id, pos, yaw) in live_infantry {
-            self.prev_live_infantry.insert(id, (pos, yaw));
-        }
-    }
-
-    pub fn live_bone_corpses(&self) -> &[BoneCorpse] {
-        &self.bone_corpses
     }
 
     pub fn mark_entity_hit(&mut self, entity_id: u64, until_secs: f64) {

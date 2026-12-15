@@ -1703,7 +1703,6 @@ pub(super) fn render_3d_tactical_pass(
     let mut building_visual_info: HashMap<u64, ([f32; 3], [f32; 2], f32)> = HashMap::new();
     let mut replaced_building_anim_screens: Vec<[f32; 2]> = Vec::new();
     let mut replaced_parachute_iso: Vec<[f32; 2]> = Vec::new();
-    let mut cur_live_infantry: Vec<(u64, Vec3, f32)> = Vec::new();
     let mut vm_owned: Option<(String, [f32; 3], [f32; 3], Option<String>, bool)> = None;
     let mut fps_self_rendered_3d = false;
     let mut cur_live_enemies: HashSet<u64> = HashSet::new();
@@ -1764,7 +1763,12 @@ pub(super) fn render_3d_tactical_pass(
         };
 
         for entity in frame.objects() {
-            if !entity.is_object_alive() || entity.in_limbo() {
+            // The map can retain a dying infantry body until its SHP sequence
+            // ends. It still needs its matching voxel frame for that interval.
+            let dying_pose = entity.category() == EntityCategory::Infantry
+                && entity.infantry_sprite_pose().is_some_and(|(action, _)|
+                    crate::render::world_3d::infantry_death_action(action));
+            if entity.in_limbo() || (!entity.is_object_alive() && !dying_pose) {
                 continue;
             }
             let invuln_kind = entity
@@ -2283,31 +2287,18 @@ pub(super) fn render_3d_tactical_pass(
                     .and_then(|set| set.infantry_action(action))
                     .map_or(0, |entry| entry.frames_per_facing)
             };
-            let death_pose = if cat == EntityCategory::Infantry
-                && matches!(doing, 11..=15 | 20 | 21 | 34..=36)
-            {
+            let death_pose = if dying_pose {
                 world_3d.resolve_infantry_pose_key(raw_type, doing, stage, span(doing), stage.max(0) as u32)
             } else {
                 None
             };
-            // Keep the actor in the live set until its last pose to defer the bone effect.
             let is_dying_infantry = cat == EntityCategory::Infantry
-                && death_pose.is_none()
-                && (entity.health.current() <= 0 || matches!(doing, 11..=15 | 20 | 21 | 34..=36));
+                && death_pose.is_none() && (entity.health.current() <= 0 || dying_pose);
             if is_dying_infantry {
                 effect_world_positions.insert(
                     entity.stable_id(),
                     Vec3::new(entity_cx, entity_world_y.max(ground_y_center) + 0.04, entity_cz),
                 );
-            }
-            if cat == EntityCategory::Infantry && !is_dying_infantry {
-                let body_step = (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
-                let inf_yaw = (f32::from(body_step) / 32.0) * std::f32::consts::TAU;
-                cur_live_infantry.push((
-                    entity.stable_id(),
-                    Vec3::new(entity_cx, ground_y_center, entity_cz),
-                    inf_yaw,
-                ));
             }
 
             // Compute exact 3D coordinate & record parent anchors for non-voxel SHP entities (and SHP units like DLPH/SQD)
@@ -4813,55 +4804,6 @@ pub(super) fn render_3d_tactical_pass(
 
         world_3d.vfx.prune_enemy_hp(&cur_live_enemies);
 
-        // Optional 3D GLB trees (assets_3d/TREE*.glb) replacing static 2D tree billboards
-        world_3d.vfx.sync_infantry_corpses(&cur_live_infantry, live_terrain, |id| {
-            frame.object(id).is_some_and(|e| e.in_limbo())
-        });
-        let corpses_snapshot: Vec<_> = world_3d.vfx.live_bone_corpses().to_vec();
-        for corpse in &corpses_snapshot {
-            let bone_key = match corpse.kind {
-                0 => "BONES_SKELETON",
-                1 => "BONES_SCATTER",
-                _ => "BONES_SKULL",
-            };
-            let rx = corpse.pos.x.floor().max(0.0) as u16;
-            let ry = corpse.pos.z.floor().max(0.0) as u16;
-            let fog_vis = !fog_enabled
-                || viewer_id.is_none_or(|viewer| {
-                    crate::app::presentation::instances::cell_shows_objects(
-                        viewer,
-                        sim.fog(),
-                        rx,
-                        ry,
-                        fog_of_war,
-                    )
-                });
-            if !fog_vis {
-                continue;
-            }
-            if let Some((limbs, _model_h, _)) =
-                world_3d.custom_vxl_limbs_at_frame(device, bone_key, 0)
-            {
-                let tint = lighting_grid.techno_tint_at((rx, ry));
-                let fade = ((corpse.duration - corpse.age) / 4.0).clamp(0.0, 1.0);
-                let anchor = Mat4::from_translation(corpse.pos) * basis;
-                let rot = Mat4::from_rotation_z(-corpse.yaw);
-                for (limb_idx, local) in limbs.into_iter().enumerate() {
-                    voxel_draws.push((
-                        VoxelMeshKey::new(bone_key, 0, 0, limb_idx),
-                        VoxelInstanceGpu {
-                            model: (anchor * rot * local).to_cols_array_2d(),
-                            tint_alpha: [tint[0], tint[1], tint[2], fade],
-                            remap_and_pal: [0, 0],
-                            slice_params: [1.0, 0.0, 1.0, 0.0],
-                        },
-                    ));
-                }
-            }
-        }
-
-        world_3d.vfx.prune_enemy_hp(&cur_live_enemies);
-
         // Keep the map's species, including low shrubs. Match prewarm order.
         let view_planes = [
             view_proj.row(3) + view_proj.row(0),
@@ -5068,6 +5010,43 @@ pub(super) fn render_3d_tactical_pass(
                 .anim_coord(anim_id)
                 .unwrap_or_else(|| anim.world_coord());
             let type_name = interner.resolve(anim.type_id()).to_ascii_uppercase();
+            if let Some((key, opacity)) = crate::render::world_3d::infantry_effect_pose(
+                &type_name, anim.runtime().current_frame,
+            ) {
+                let pos = anim_coord_to_world(coord);
+                if opacity <= 0.0 || !pos_fog_visible(pos) || anim.hidden_for(viewer_id)
+                    || anim.draw_runtime().special_hidden || anim.runtime().inactive
+                {
+                    hidden_3d_effect_ids.insert(anim_id);
+                    continue;
+                }
+                if let Some((limbs, _, _)) = world_3d.custom_vxl_limbs_at_frame(device, &key, 0) {
+                    let rx = pos.x.floor().max(0.0) as u16;
+                    let ry = pos.z.floor().max(0.0) as u16;
+                    let y = sample_terrain_world_y(live_terrain, pos.x, pos.z).max(pos.y);
+                    let anchor = Mat4::from_translation(Vec3::new(pos.x, y + 0.012, pos.z)) * basis;
+                    let tint = lighting_grid.techno_tint_at((rx, ry));
+                    let row = crate::render::sprite_atlas::anim_remap_color_with(anim, |house| {
+                        house_color_map.get(interner.resolve(house)).copied()
+                            .unwrap_or(house_colors::NO_REMAP)
+                    }).filter(|&hc| hc != house_colors::NO_REMAP).map_or(0, |hc| u32::from(hc.0) + 1);
+                    for (limb_idx, part) in limbs.into_iter().enumerate() {
+                        voxel_draws.push((
+                            VoxelMeshKey::new(&key, 0, 0, limb_idx),
+                            VoxelInstanceGpu {
+                                model: (anchor * part).to_cols_array_2d(),
+                                tint_alpha: [tint[0], tint[1], tint[2], opacity],
+                                remap_and_pal: [row, 0x1000],
+                                slice_params: [1.0, 0.0, 1.0, 0.0],
+                            },
+                        ));
+                    }
+                    hidden_3d_effect_ids.insert(anim_id);
+                }
+                // Keep the original art if this installation lacks the pack.
+                // NUKEDIE is a unit effect, never a map-scale nuclear flash.
+                continue;
+            }
             if type_name.contains("PARACH")
                 || rules.is_some_and(|r| {
                     r.general

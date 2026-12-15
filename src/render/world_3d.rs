@@ -1108,6 +1108,28 @@ pub(crate) fn marine_pose(id: &str, moving: bool, walk: u32, firing: i32, idle: 
     Some(format!("INFANTRY_POSES/SEA_{id}_{clip}_{frame:03}"))
 }
 
+/// A body on the ground is a separate AnimClass chosen by the simulation.
+/// Never infer one from a missing unit, a camera change, or a limbo transition.
+pub(crate) fn infantry_effect_pose(name: &str, frame: i32) -> Option<(String, f32)> {
+    let frame = u32::try_from(frame).ok()?;
+    let (clip, index, opacity) = match name {
+        "DEATH_A" | "DEATH_B" | "DEATH_C" | "DEATH_D" | "DEATH_E" | "DEATH_F" =>
+            (name, frame.min(3), [1.0, 0.86, 0.60, 0.32][frame.min(3) as usize]),
+        "ELECTRO" if frame < 4 => ("ELECTRO", frame, 1.0),
+        // The supplied ending is ordered from collapsed to upright.
+        "ELECTRO" => ("ELECTRO_END", 3 - ((frame - 4) / 2).min(3),
+            (14_u32.saturating_sub(frame) as f32 * 0.25).min(1.0)),
+        "NUKEDIE" => ("NUKEDIE", frame.min(59), 1.0),
+        "YURIDIE" => ("YURIDIE", frame.min(29), 1.0),
+        _ => return None,
+    };
+    Some((format!("INFANTRY_POSES/FX_{clip}_{index:03}"), opacity))
+}
+
+pub(crate) fn infantry_death_action(doing: i32) -> bool {
+    matches!(doing, 11..=15 | 20 | 21 | 34..=36)
+}
+
 pub struct CustomVxlData {
     limbs: Vec<CustomLimbInfo>,
     hva: Option<crate::assets::hva_file::HvaFile>,
@@ -2271,7 +2293,11 @@ impl World3DRenderer {
         let (prefix, count) = infantry_pose::states(doing).iter()
             .find_map(|state| seqs.get(&(unit_alias.to_string(), (*state).to_string())))?;
         // Keep the long-clip sampling budget while preserving both endpoints.
-        let stride = if *count >= 20 { 3 } else if *count >= 10 { 2 } else { 1 };
+        let death = infantry_death_action(doing);
+        let stride = if death || prefix.starts_with("INFANTRY_POSES/SHP8_")
+            || prefix.starts_with("INFANTRY_POSES/FBX_") {
+            1 // Indexed SHP frames already have a one-to-one simulation stage.
+        } else if *count >= 20 { 3 } else if *count >= 10 { 2 } else { 1 };
         let steps = (*count - 1).div_ceil(stride) + 1;
         let idx = (infantry_pose::index(doing, stage, span, steps, anim_frame) * stride)
             .min(*count - 1);
@@ -2282,7 +2308,7 @@ impl World3DRenderer {
         let cand = key(prefix, idx);
         // Rate-limit new disk loads per render frame so switching to 3D or panning over
         // big infantry fights never freezes the main thread. Reuse cached frame 000 meantime.
-        if !self.custom_vxls.contains_key(&cand)
+        if !death && !self.custom_vxls.contains_key(&cand)
             && self.pose_loads_this_frame >= MAX_NEW_POSE_LOADS_PER_FRAME
         {
             let fallback = key(prefix, 0);
@@ -6729,6 +6755,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_live_effect_can_request_a_stock_corpse() {
+        for name in ["DOG","ADOG","YDOG","YADOG","COW","POLARB","WALK","S_BANG34"] {
+            assert!(infantry_effect_pose(name,0).is_none());
+        }
+        for variant in 'A'..='F' {
+            let name = format!("DEATH_{variant}");
+            for frame in 0..4 {
+                let (pose, _) = infantry_effect_pose(&name,frame).unwrap();
+                assert_eq!(pose, format!("INFANTRY_POSES/FX_{name}_{frame:03}"));
+            }
+        }
+        assert!(infantry_effect_pose("DEATH_A",-1).is_none());
+        assert_eq!(infantry_effect_pose("NUKEDIE",59).unwrap().0, "INFANTRY_POSES/FX_NUKEDIE_059");
+        assert_eq!(infantry_effect_pose("ELECTRO",14).unwrap().1,0.);
+    }
+
+    #[test]
     fn marine_cycles_use_the_native_frame_counts() {
         assert_eq!(marine_pose("SQD", true, 21, -1, 0).as_deref(), Some("INFANTRY_POSES/SEA_SQD_SWIM_001"));
         assert_eq!(marine_pose("DLPH", true, 9, -1, 0).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_SWIM_003"));
@@ -7125,6 +7168,9 @@ mod infantry_pose {
             } else {
                 clock % count
             };
+        }
+        if super::infantry_death_action(doing) && span <= 1 {
+            return (stage as u32).min(count - 1);
         }
         if span == 0 {
             return clock % count;
