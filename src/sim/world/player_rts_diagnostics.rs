@@ -137,7 +137,11 @@ fn retail_multi_faction_delegated_ai_benchmark() {
         ("Yuri_vs_HardRussia", LaunchCountry::Yuri, LaunchCountry::Russia, AiDifficulty::Hard),
     ];
 
+    let filter = std::env::var("VERA20K_RTS_DIAGNOSTIC_FILTER").ok();
     for (label, local_country, enemy_country, difficulty) in matchups {
+        if let Some(ref f) = filter && !label.contains(f.as_str()) {
+            continue;
+        }
         let session = SkirmishLaunchSession::from_rows(
             SkirmishLaunchMode::stock(BATTLE_MODE_ID).expect("stock Battle row"),
             Some(map.to_string()),
@@ -225,7 +229,7 @@ fn retail_multi_faction_delegated_ai_benchmark() {
                     .iter()
                     .filter(|&(&id, h)| id != local && !h.multiplay_passive())
                     .all(|(_, h)| h.is_defeated());
-                if frame % 3000 == 0 || frame == frames || local_defeated || enemy_defeated {
+                if frame % 1500 == 0 || frame == frames || local_defeated || enemy_defeated {
                     let local_name = sim.interner.resolve(local);
                     let credits = production::credits_for_owner(sim, local_name);
                     let key_blds: BTreeMap<&str, usize> = local_blds
@@ -243,8 +247,9 @@ fn retail_multi_faction_delegated_ai_benchmark() {
                         })
                         .map(|(k, &v)| (k.as_str(), v))
                         .collect();
+                    let rts_dbg = sim.player_rts_debug_summary(local);
                     eprintln!(
-                        "[{label}] F{frame} $={credits} local_def={local_defeated} enemy_def={enemy_defeated} local_blds={}({key_blds:?}) local_units={local_units:?} | enemy_blds={} enemy_units={enemy_units:?}",
+                        "[{label}] F{frame} $={credits} local_def={local_defeated} enemy_def={enemy_defeated} local_blds={}({key_blds:?}) local_units={local_units:?} | enemy_blds={} enemy_units={enemy_units:?}\n    {rts_dbg}",
                         local_blds.values().sum::<usize>(),
                         enemy_blds.values().sum::<usize>(),
                     );

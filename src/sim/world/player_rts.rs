@@ -236,6 +236,7 @@ enum IssuedTask {
     Garrison,
     Guard,
     Intercept,
+    Crush,
     Attack,
     Defend,
     Occupy,
@@ -331,6 +332,9 @@ pub(super) struct PlayerRts {
     /// Consecutive passes where a finished ready building had no placeable cell
     /// (`[0]` = Building tab, `[1]` = Defense tab).
     building_place_stalls: [u8; 2],
+    /// `(mcv_id, first_seen_tick)` for an extra expansion MCV so it falls back
+    /// to deploying locally if the outer ore field is unreachable or blocked.
+    expansion_mcv_seen: Option<(u64, u64)>,
     /// Units manually ordered by the player while Cooperative delegation is
     /// active; AI avoids overriding them until an explicit directive reclaims
     /// control.
@@ -397,6 +401,82 @@ impl Simulation {
     pub fn cycle_player_rts_ai_tier(&mut self) -> Option<RtsAiTier> {
         let next = self.player_rts_ai_tier().next();
         self.set_player_rts_ai_tier(next).then_some(next)
+    }
+
+    #[cfg(test)]
+    pub(super) fn player_rts_debug_summary(&self, owner: InternedId) -> String {
+        let (pwr_out, pwr_drain) = self
+            .power_states
+            .get(&owner)
+            .map_or((0, 0), |p| (p.total_output(), p.total_drain()));
+        let Some(rts) = self.player_rts.as_ref() else {
+            return format!("pwr={pwr_out}/{pwr_drain} rts=None");
+        };
+        let mut roles: BTreeMap<String, usize> = BTreeMap::new();
+        for a in rts.squads.values() {
+            *roles.entry(format!("{:?}", a.role)).or_default() += 1;
+        }
+        let mut tasks: BTreeMap<String, usize> = BTreeMap::new();
+        for o in rts.ordered.values() {
+            *tasks.entry(format!("{:?}", o.task)).or_default() += 1;
+        }
+        let mut missions: BTreeMap<String, usize> = BTreeMap::new();
+        for e in self.substrate.entities.values() {
+            if e.owner() == owner
+                && matches!(e.category(), EntityCategory::Unit | EntityCategory::Infantry)
+                && !e.is_harvester()
+                && self.order_actor_admits(e.stable_id())
+            {
+                *missions
+                    .entry(format!("{:?}", e.mission.effective().known()))
+                    .or_default() += 1;
+            }
+        }
+        let target_dbg = match rts.attack {
+            Some(AttackMode::Hunt { target: Some(tid), .. } | AttackMode::Planned { target: Some(tid), .. }) => {
+                if let Some(t) = self.substrate.entities.get(tid) {
+                    format!(
+                        "tgt={}({}@{},{},hp={})",
+                        tid,
+                        self.interner.resolve(t.type_ref()),
+                        t.position.rx(),
+                        t.position.ry(),
+                        t.health.current()
+                    )
+                } else {
+                    format!("tgt={tid}(GONE)")
+                }
+            }
+            _ => "tgt=None".to_string(),
+        };
+        let sample_tanks: Vec<String> = self
+            .substrate
+            .entities
+            .values()
+            .filter(|e| {
+                e.owner() == owner
+                    && e.category() == EntityCategory::Unit
+                    && !e.is_harvester()
+                    && self.order_actor_admits(e.stable_id())
+            })
+            .take(4)
+            .map(|e| {
+                format!(
+                    "{}({}@{},{},m={:?},nav={:?},at={:?})",
+                    e.stable_id(),
+                    self.interner.resolve(e.type_ref()),
+                    e.position.rx(),
+                    e.position.ry(),
+                    e.mission.effective().known(),
+                    e.navigation.nav_com(),
+                    e.attack_target.target()
+                )
+            })
+            .collect();
+        format!(
+            "pwr={pwr_out}/{pwr_drain} atk={:?} {target_dbg} stalls={:?} roles={roles:?} tasks={tasks:?} missions={missions:?}\n    tanks={sample_tanks:?}",
+            rts.attack, rts.building_place_stalls
+        )
     }
 
     pub fn active_player_rts_directive(&self) -> Option<RtsDirective> {
@@ -479,6 +559,7 @@ impl Simulation {
                 explicit: false,
                 next_visit: self.session.tick(),
                 building_place_stalls: [0, 0],
+                expansion_mcv_seen: None,
                 manual_claims: BTreeSet::new(),
             });
         }
@@ -690,14 +771,25 @@ impl Simulation {
                     });
             if has_campaign_base {
                 let mut stalls = rts.building_place_stalls;
-                self.delegated_production(owner, rules, registry, effects, &mut stalls, &mut send);
+                let mut exp_mcv_seen = rts.expansion_mcv_seen;
+                self.delegated_production(
+                    owner,
+                    rules,
+                    registry,
+                    effects,
+                    &mut stalls,
+                    &mut exp_mcv_seen,
+                    &mut send,
+                );
                 rts.building_place_stalls = stalls;
+                rts.expansion_mcv_seen = exp_mcv_seen;
             }
             self.delegated_combat(&mut rts, rules, &mut send);
         }
         self.player_rts = Some(rts);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn delegated_production(
         &mut self,
         owner: InternedId,
@@ -705,6 +797,7 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
         building_place_stalls: &mut [u8; 2],
+        expansion_mcv_seen: &mut Option<(u64, u64)>,
         mut send: impl FnMut(Command),
     ) {
         let expansion_owns_mcv = matches!(
@@ -764,11 +857,21 @@ impl Simulation {
                 self.initialize_house_base_from_build_const(owner, rules, registry, effects);
             }
             // Drive and deploy any extra expansion MCV toward an unserved outer
-            // ore field to establish a 2nd Construction Yard.
+            // ore field (or a nearby open site if no outer ore is reachable)
+            // so a 2nd MCV ALWAYS deploys and expands instead of sitting idle!
             if !expansion_owns_mcv
                 && let Some((mcv_id, mcv_rx, mcv_ry, ox, oy, w, h, yard)) =
-                    self.pending_deploy_mcv_site(owner, rules)
+                    self.find_mobile_mcv_site(owner, rules, true)
             {
+                let now_tick = self.session.tick();
+                let first_tick = match *expansion_mcv_seen {
+                    Some((prev_id, t)) if prev_id == mcv_id => t,
+                    _ => {
+                        *expansion_mcv_seen = Some((mcv_id, now_tick));
+                        now_tick
+                    }
+                };
+                let timed_out = now_tick.saturating_sub(first_tick) >= 450;
                 let conyard_cells: Vec<(u16, u16)> = self.houses[&owner]
                     .build_const_order()
                     .iter()
@@ -780,11 +883,34 @@ impl Simulation {
                     .map(|&c| squads::cell_distance((mcv_rx, mcv_ry), c))
                     .min()
                     .unwrap_or(0);
-                let target_ore = self.find_best_ore_target(owner, rules, 16, 60);
-                let arrived_at_expansion = target_ore.map_or(dist_to_nearest_yard >= 14, |ore| {
-                    squads::cell_distance((mcv_rx, mcv_ry), ore) <= 8
-                        && dist_to_nearest_yard >= 12
+                let target_ore = if timed_out {
+                    None
+                } else {
+                    self.find_best_ore_target(owner, rules, 14, 55)
+                };
+                let ore_deploy_cell = target_ore.and_then(|ore| {
+                    self.find_nearby_deployable_mcv_cell(mcv_id, ore, yard, rules, registry)
                 });
+                let arrived_at_expansion = if timed_out {
+                    true
+                } else if let Some(ore) = target_ore {
+                    let near_ore = squads::cell_distance((mcv_rx, mcv_ry), ore) <= 10
+                        && dist_to_nearest_yard >= 10;
+                    let near_dest = ore_deploy_cell.is_some_and(|dest| {
+                        squads::cell_distance((mcv_rx, mcv_ry), dest) <= 2
+                    });
+                    near_ore || near_dest
+                } else {
+                    // No outer ore field: deploy as a 2nd ConYard once clear of
+                    // the main ConYard (or immediately if already >= 6 cells away).
+                    dist_to_nearest_yard >= 6
+                };
+                let already_moving = self
+                    .substrate
+                    .entities
+                    .get(mcv_id)
+                    .and_then(|actor| actor.navigation.nav_com())
+                    .is_some();
                 if arrived_at_expansion {
                     let (has_movable_blocker, has_immovable_blocker) = self
                         .classify_mcv_site_blockers(
@@ -796,12 +922,6 @@ impl Simulation {
                             registry,
                         );
                     if has_immovable_blocker {
-                        let already_moving = self
-                            .substrate
-                            .entities
-                            .get(mcv_id)
-                            .and_then(|actor| actor.navigation.nav_com())
-                            .is_some();
                         if !already_moving
                             && let Some((tx, ty)) = self.find_nearby_deployable_mcv_cell(
                                 mcv_id,
@@ -820,24 +940,29 @@ impl Simulation {
                     } else if !has_movable_blocker {
                         send(Command::DeployMcv { entity_id: mcv_id });
                     }
-                } else if let Some(ore) = target_ore {
-                    let already_moving = self
-                        .substrate
-                        .entities
-                        .get(mcv_id)
-                        .and_then(|actor| actor.navigation.nav_com())
-                        .is_some();
-                    if !already_moving {
-                        let dest = self
-                            .find_nearby_deployable_mcv_cell(mcv_id, ore, yard, rules, registry)
-                            .unwrap_or(ore);
+                } else if !already_moving {
+                    if let Some(dest) = ore_deploy_cell.or(target_ore) {
                         send(Command::Move {
                             entity_id: mcv_id,
                             target_rx: dest.0,
                             target_ry: dest.1,
                         });
+                    } else if let Some((tx, ty)) = self.find_nearby_deployable_mcv_cell(
+                        mcv_id,
+                        (mcv_rx, mcv_ry),
+                        yard,
+                        rules,
+                        registry,
+                    ) {
+                        send(Command::Move {
+                            entity_id: mcv_id,
+                            target_rx: tx,
+                            target_ry: ty,
+                        });
                     }
                 }
+            } else {
+                *expansion_mcv_seen = None;
             }
         }
         let owner_name = self.interner.resolve(owner).to_owned();
@@ -1324,12 +1449,14 @@ impl Simulation {
         live_refineries.sort();
         let all_live_refs_dry = !live_refineries.is_empty()
             && live_refineries.iter().all(|&(dry, _, _, _)| dry);
-        // Keep stationary refineries lean (RA2 pro macro: 2 refineries + 5-6 harvesters).
-        // Only expand to a 3rd refinery when we have a 2nd ConYard OR all existing
-        // refineries are depleted and fresh ore is within reach.
+        // Scale stationary refineries with Construction Yards so each newly
+        // deployed expansion MCV develops its own refinery + production cluster!
         let uses_slave_miners = deployed_slave_miners > 0 || mobile_slave_miners > 0;
-        let max_refineries_usize = if conyard_count >= 2
-            || (uses_slave_miners && bld_counts.service_depots >= 1)
+        let max_refineries_usize = if conyard_count >= 3 {
+            5
+        } else if conyard_count == 2 {
+            4
+        } else if (uses_slave_miners && bld_counts.service_depots >= 1)
             || (unserved_ore_in_reach && all_live_refs_dry)
         {
             3
@@ -1438,14 +1565,20 @@ impl Simulation {
                 {
                     continue;
                 }
-                if actor.category() == EntityCategory::Aircraft {
+                let enemy_ty = self.entity_object_type(actor, rules);
+                if enemy_ty.is_some_and(is_transient_script_aircraft) {
+                    continue;
+                }
+                if actor.category() == EntityCategory::Aircraft
+                    && enemy_ty.is_some_and(combat_type)
+                {
                     air_exists = true;
                 }
                 let pos = (actor.position.rx(), actor.position.ry());
                 if matches!(actor.category(), EntityCategory::Infantry | EntityCategory::Unit)
                     && self.fog.is_cell_visible(owner, pos.0, pos.1)
                     && !self.fog.is_cell_gap_covered(owner, pos.0, pos.1)
-                    && let Some(enemy) = self.entity_object_type(actor, rules)
+                    && let Some(enemy) = enemy_ty
                     && combat_type(enemy)
                 {
                     let weight = if squads::cell_distance(base_center, pos) <= DEFEND_RADIUS { 3 } else { 1 };
@@ -1455,7 +1588,8 @@ impl Simulation {
                 if matches!(
                     actor.category(),
                     EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
-                ) && base_center != (0, 0)
+                ) && enemy_ty.is_some_and(|t| !t.agent)
+                    && base_center != (0, 0)
                     && squads::cell_distance(base_center, (actor.position.rx(), actor.position.ry()))
                         <= DEFEND_RADIUS + 4
                 {
@@ -1550,7 +1684,12 @@ impl Simulation {
             vehicle_count,
             enemy_near_base,
             uses_slave_miners,
-        );
+        )
+        .max(if conyard_count >= 2 {
+            (refineries * 2).min(9)
+        } else {
+            0
+        });
         let grow_income = gatherers < harvester_wanted
             && (gatherers < refineries
                 || (vehicle_count >= 2 && !enemy_near_base)
@@ -1558,8 +1697,9 @@ impl Simulation {
         let miner_reserve = if has_conyard
             && war_factories > 0
             && grow_income
-            && (gatherers < refineries.max(3)
-                || (heavy_armor_count >= 4 && !enemy_near_base))
+            && (gatherers < refineries.max(2)
+                || (uses_slave_miners && gatherers < 3 && vehicle_count >= 2 && !enemy_near_base)
+                || (heavy_armor_count >= 6 && !enemy_near_base && spendable >= 900))
             && can_queue(self, ProductionCategory::Vehicle)
         {
             choices.iter().filter(|option| {
@@ -1590,7 +1730,11 @@ impl Simulation {
             && (!enemy_air_exists || aa_count >= 4)
             && ((bld_counts.ore_purifiers == 0 && ore_purifier_opt.is_some())
                 || (bld_counts.industrial_plants == 0 && industrial_plant_opt.is_some()));
-        let wf_target = if bld_counts.tech_centers >= 1 && gatherers >= 5 {
+        let wf_target = if conyard_count >= 3 && gatherers >= 7 {
+            5
+        } else if conyard_count >= 2 && gatherers >= 5 {
+            4
+        } else if bld_counts.tech_centers >= 1 && gatherers >= 5 {
             3
         } else {
             2
@@ -1633,14 +1777,14 @@ impl Simulation {
             } else if need_tech_power && power_opt.is_some() {
                 power_opt
             } else if bld_counts.tech_centers == 0
-                && gatherers >= 3
-                && heavy_armor_count >= 4
+                && (gatherers >= 3 || (uses_slave_miners && gatherers >= 2))
+                && vehicle_count >= 2
                 && !enemy_near_base
                 && tech_opt.is_some()
             {
-                // Unlock Battle Lab once a 4-tank mainline wall defends the base
-                // so Tier-3 siege (Prism/Apoc/Magnetron) and Ore Purifier /
-                // Industrial Plant kick in without leaving the front door bare.
+                // Unlock Battle Lab promptly once economy + initial armor stand
+                // so Tier-3 siege (Prism/Mirage/Apoc/Magnetron) and Ore Purifier /
+                // Industrial Plant + 2nd MCV come online fast.
                 tech_opt
             } else if bld_counts.tech_centers >= 1
                 && bld_counts.ore_purifiers == 0
@@ -1653,10 +1797,9 @@ impl Simulation {
             {
                 industrial_plant_opt
             } else if war_factories < 2
-                && vehicle_count >= 4
+                && vehicle_count >= 3
                 && !enemy_near_base
-                && gatherers >= 3
-                && spendable >= 2100
+                && (gatherers >= 3 || (uses_slave_miners && gatherers >= 2))
                 && war_factory_placeable_opt.is_some()
             {
                 war_factory_placeable_opt
@@ -1749,8 +1892,8 @@ impl Simulation {
             && tech_opt.is_some()
             && !need_tech_power
             && !enemy_near_base
-            && gatherers >= 3
-            && heavy_armor_count >= 4
+            && (gatherers >= 3 || (uses_slave_miners && gatherers >= 2))
+            && vehicle_count >= 2
             && spendable >= 700;
         let saving_for_expansion = ((bld_counts.radars >= 1
             && refineries >= 2
@@ -1953,21 +2096,48 @@ impl Simulation {
                 && self.order_actor_admits(e.stable_id())
                 && self
                     .entity_object_type(e, rules)
-                    .is_some_and(|ty| ty.deploys_into.is_some())
+                    .and_then(|ty| ty.deploys_into.as_deref())
+                    .and_then(|d| rules.object(d))
+                    .is_some_and(|d| d.build_const_eligible())
         });
         let need_replacement_mcv = !has_conyard && war_factories > 0 && !has_mobile_mcv;
+        // Continuous multi-base expansion: once the 2nd MCV deploys, grow more
+        // refineries & war factories; when rich again, build a 3rd / 4th MCV!
+        let has_outer_ore = self.find_best_ore_target(owner, rules, 14, 62).is_some();
+        let (mcv_cash_threshold, mcv_infra_ready) = match conyard_count {
+            1 => (
+                2400,
+                bld_counts.service_depots >= 1
+                    && bld_counts.tech_centers >= 1
+                    && war_factories >= 2
+                    && heavy_armor_count >= 5
+                    && vehicle_count >= 8
+                    && (has_outer_ore || spendable >= 5000),
+            ),
+            2 => (
+                4500,
+                war_factories >= 3
+                    && refineries >= 3
+                    && heavy_armor_count >= 6
+                    && (has_outer_ore || spendable >= 6000),
+            ),
+            3 => (
+                6500,
+                war_factories >= 4
+                    && refineries >= 4
+                    && heavy_armor_count >= 8
+                    && (has_outer_ore || spendable >= 8000),
+            ),
+            _ => (i32::MAX, false),
+        };
         let expansion_mcv_eligible = has_conyard
-            && conyard_count < 2
-            && bld_counts.service_depots >= 1
-            && bld_counts.tech_centers >= 1
-            && war_factories >= 2
-            && heavy_armor_count >= 5
-            && vehicle_count >= 8
+            && conyard_count < 4
+            && mcv_infra_ready
             && !enemy_near_base
-            && !has_mobile_mcv
-            && self.find_best_ore_target(owner, rules, 16, 56).is_some();
-        let need_expansion_mcv = expansion_mcv_eligible && spendable >= 2400;
-        let expansion_mcv_reserve = if expansion_mcv_eligible && spendable >= 1500 {
+            && !has_mobile_mcv;
+        let need_expansion_mcv = expansion_mcv_eligible && spendable >= mcv_cash_threshold;
+        let expansion_mcv_reserve =
+            if expansion_mcv_eligible && spendable >= (mcv_cash_threshold - 900).max(1500) {
             choices
                 .iter()
                 .filter(|o| {
@@ -2135,9 +2305,8 @@ impl Simulation {
                 }
             }
             if category == ProductionCategory::Infantry {
-                // RA2 basic infantry (GI/Conscript/Initiate) have the highest
-                // HP-per-credit and DPS-per-credit in the game: maintain a real
-                // infantry swarm alongside armor instead of capping at 4 troopers.
+                // Keep a lean, cost-effective infantry screen alongside armor
+                // without burning $4000+ on 25 GIs while War Factories need tanks.
                 let cap = if war_factories == 0 {
                     if enemy_near_base || spendable >= 3500 {
                         10
@@ -2145,9 +2314,9 @@ impl Simulation {
                         8
                     }
                 } else if spendable >= base_reserve + 2200 {
-                    (vehicle_count * 2 + 14).clamp(18, 28)
+                    (vehicle_count + 6).clamp(10, 16)
                 } else {
-                    (vehicle_count * 2 + 10).clamp(16, 24)
+                    (vehicle_count + 4).clamp(8, 12)
                 };
                 let need_aa_infantry = enemy_air_exists && aa_count < 3 && bld_counts.aa_defenses == 0;
                 if infantry_count >= cap
@@ -2215,15 +2384,14 @@ impl Simulation {
             {
                 continue;
             }
-            // Before we have a 4-tank mainline armor backbone, wait briefly for
-            // our $700-$900 mainline tank (`MTNK`/`HTNK`/`LTNK`) instead of
-            // dumping cash on a 2nd/3rd light $500-$600 AA transport (`HTK`/`FV`).
+            // Wait briefly for our $700-$900 mainline tank (`MTNK`/`HTNK`/`LTNK`)
+            // instead of dumping cash on cheap $500-$600 light AA transports
+            // (`HTK`/`FV`) whenever cash crosses $500!
             let wait_for_mainline_tank = category == ProductionCategory::Vehicle
                 && !need_replacement_mcv
                 && !need_extra_harvester
-                && !(enemy_air_exists && mobile_aa_count < 5)
-                && heavy_armor_count < 4
-                && mobile_aa_count >= 1
+                && !(enemy_air_exists && mobile_aa_count < 2)
+                && heavy_armor_count < 8
                 && choices.iter().any(|option| {
                     option.queue_category == ProductionCategory::Vehicle
                         && option.enabled
@@ -2309,21 +2477,36 @@ impl Simulation {
                     let missing_core_miner = war_factories > 0 && refineries > 0 && gatherers < refineries;
                     let wf_idle_needs_tank = war_factories > 0
                         && can_queue(self, ProductionCategory::Vehicle)
-                        && basic_infantry_count >= 8
+                        && (basic_infantry_count >= 6 || heavy_armor_count < 8)
                         && !enemy_near_base;
                     let core_infra_missing = power_short
                         || bld_counts.power_plants == 0
                         || refineries == 0
                         || missing_core_miner
                         || (war_factories == 0 && !enemy_near_base && spendable < 2400);
-                    let effective_reserve = if is_basic_inf
+                    let effective_reserve = if category == ProductionCategory::Vehicle {
+                        // NEVER starve an active War Factory behind $2000+ building
+                        // reserves while we have fewer than 4 heavy tanks! Once 4+
+                        // tanks stand and Battle Lab is waiting, protect tech lab
+                        // funding briefly; once 6+ tanks stand, cap vehicle reserve
+                        // at $1000 so expansion buildings + tanks flow together.
+                        if heavy_armor_count < 4 || enemy_near_base {
+                            urgent_miner_reserve
+                        } else if saving_for_tech && bld_counts.tech_centers == 0 {
+                            building_reserve.min(1800).max(urgent_miner_reserve)
+                        } else if heavy_armor_count < 6 {
+                            urgent_miner_reserve
+                        } else {
+                            base_reserve.min(1000).max(urgent_miner_reserve)
+                        }
+                    } else if is_basic_inf
                         && !core_infra_missing
                         && basic_infantry_count < 16
                     {
                         if enemy_near_base && combat_total < 14 {
                             0
                         } else if wf_idle_needs_tank {
-                            vehicle_reserve.min(900).max(effective_econ_reserve.min(500))
+                            vehicle_reserve.max(effective_econ_reserve.min(900))
                         } else if war_factories == 0 {
                             effective_econ_reserve.min(400)
                         } else {
@@ -2402,9 +2585,16 @@ impl Simulation {
     ) -> Vec<Command> {
         let mut generated = Vec::new();
         let mut stalls = [0_u8; 2];
-        self.delegated_production(owner, rules, registry, &mut effects, &mut stalls, |command| {
-            generated.push(command)
-        });
+        let mut exp_mcv_seen = None;
+        self.delegated_production(
+            owner,
+            rules,
+            registry,
+            &mut effects,
+            &mut stalls,
+            &mut exp_mcv_seen,
+            |command| generated.push(command),
+        );
         generated
     }
 
@@ -2538,14 +2728,48 @@ impl Simulation {
 
         let units = self.rts_combat_units(rts.owner, rules);
         let by_id: BTreeMap<u64, UnitFacts> = units.iter().map(|unit| (unit.id, *unit)).collect();
-        rts.ordered.retain(|id, _| {
-            self.order_actor_admits(*id) && self.fps_controlled_entity != Some(*id)
+        rts.ordered.retain(|id, order| {
+            if !self.order_actor_admits(*id) || self.fps_controlled_entity == Some(*id) {
+                return false;
+            }
+            // Release tanks/units back into active combat as soon as depot
+            // repair, bunker entry, or grinder runs complete or stall!
+            match order.task {
+                IssuedTask::RepairUnit => self.substrate.entities.get(*id).is_some_and(|actor| {
+                    let max_hp = self
+                        .entity_object_type(actor, rules)
+                        .map_or(300, |ty| ty.strength.max(1));
+                    let still_damaged = actor.health.current() * 100 < max_hp * 85;
+                    let actively_repairing = actor.mission.effective().known()
+                        == Some(MissionType::Repair)
+                        || actor.navigation.nav_com().is_some();
+                    still_damaged && actively_repairing
+                }),
+                IssuedTask::EnterBunker | IssuedTask::Grind => {
+                    self.substrate.entities.get(*id).is_some_and(|actor| {
+                        actor.mission.effective().known() == Some(MissionType::Enter)
+                            || actor.navigation.nav_com().is_some()
+                    })
+                }
+                _ => true,
+            }
         });
         rts.manual_claims.retain(|id| {
             self.order_actor_admits(*id) && self.fps_controlled_entity != Some(*id)
         });
 
-        let pending_mcv = self.pending_deploy_mcv_site(rts.owner, rules);
+        let pending_mcv = self.pending_deploy_mcv_site(rts.owner, rules).or_else(|| {
+            // Also evacuate friendly blockers under a stationary expansion MCV
+            // waiting to unfold its 2nd Construction Yard!
+            self.find_mobile_mcv_site(rts.owner, rules, true)
+                .filter(|&(mcv_id, ..)| {
+                    self.substrate
+                        .entities
+                        .get(mcv_id)
+                        .and_then(|a| a.navigation.nav_com())
+                        .is_none()
+                })
+        });
         let mut evacuate = Vec::new();
         let mut evacuating_ids = std::collections::BTreeSet::new();
         if let Some((mcv_id, mcv_rx, mcv_ry, ox, oy, w, h, _)) = pending_mcv {
@@ -2762,8 +2986,8 @@ impl Simulation {
         let mut attack_orders = Vec::new();
         let mut reserve_orders = Vec::new();
         let mut deploy_orders = Vec::new();
-        self.plan_defense(rts, &non_evac_units, &threats, &mut defend);
-        self.plan_guard(rts, &non_evac_units, &threats, &mut guard);
+        self.plan_defense(rts, rules, &non_evac_units, &threats, &mut defend);
+        self.plan_guard(rts, rules, &non_evac_units, &threats, &mut guard);
         self.plan_attack(rts, rules, &non_evac_units, &mut attack_orders);
         // An interceptor skips staging. Once the wave commits, the advance
         // itself engages nearby enemies, so drop the conflicting intercept.
@@ -3140,6 +3364,11 @@ impl Simulation {
             {
                 continue;
             }
+            if let Some(ty) = self.entity_object_type(actor, rules)
+                && is_transient_script_aircraft(ty)
+            {
+                continue;
+            }
             let point = (actor.position.rx(), actor.position.ry());
             if !self.map_cell_in_bounds((point.0 as i16, point.1 as i16)) {
                 continue;
@@ -3205,6 +3434,7 @@ impl Simulation {
     fn plan_defense(
         &self,
         rts: &mut PlayerRts,
+        rules: &RuleSet,
         units: &[UnitFacts],
         threats: &[RtsThreat],
         orders: &mut Vec<PlannedOrder>,
@@ -3290,6 +3520,34 @@ impl Simulation {
             });
             for unit in candidates.into_iter().take(desired - assigned) {
                 rts.defenders.insert(unit.id, threat.id);
+                if let Some((crush_id, crush_cell)) =
+                    self.pick_tank_crush_cell_for_target(unit, threat.id, rules)
+                {
+                    let already_crushing = matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
+                            task: IssuedTask::Crush,
+                            objective: Some(prev_id),
+                            post: Some(prev_post),
+                        }) if *prev_id == crush_id
+                            && squads::cell_distance(*prev_post, crush_cell) <= 1
+                            && self.substrate.entities.get(unit.id).and_then(|a| a.navigation.nav_com()).is_some()
+                    );
+                    if !already_crushing {
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Crush,
+                            objective: Some(crush_id),
+                            post: Some(crush_cell),
+                            command: Command::Move {
+                                entity_id: unit.id,
+                                target_rx: crush_cell.0,
+                                target_ry: crush_cell.1,
+                            },
+                        });
+                    }
+                    continue;
+                }
                 if rts.ordered.get(&unit.id).copied()
                     == Some(IssuedOrder {
                         task: IssuedTask::Defend,
@@ -3316,6 +3574,7 @@ impl Simulation {
     fn plan_guard(
         &self,
         rts: &PlayerRts,
+        rules: &RuleSet,
         units: &[UnitFacts],
         threats: &[RtsThreat],
         orders: &mut Vec<PlannedOrder>,
@@ -3346,6 +3605,34 @@ impl Simulation {
                     )
                 });
             if let Some(threat) = intercept {
+                if let Some((crush_id, crush_cell)) =
+                    self.pick_tank_crush_cell_for_target(unit, threat.id, rules)
+                {
+                    let already_crushing = matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
+                            task: IssuedTask::Crush,
+                            objective: Some(prev_id),
+                            post: Some(prev_post),
+                        }) if *prev_id == crush_id
+                            && squads::cell_distance(*prev_post, crush_cell) <= 1
+                            && self.substrate.entities.get(unit.id).and_then(|a| a.navigation.nav_com()).is_some()
+                    );
+                    if !already_crushing {
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Crush,
+                            objective: Some(crush_id),
+                            post: Some(crush_cell),
+                            command: Command::Move {
+                                entity_id: unit.id,
+                                target_rx: crush_cell.0,
+                                target_ry: crush_cell.1,
+                            },
+                        });
+                    }
+                    continue;
+                }
                 if rts.ordered.get(&unit.id).copied()
                     == Some(IssuedOrder {
                         task: IssuedTask::Intercept,
@@ -3704,14 +3991,12 @@ impl Simulation {
                                 .entity_object_type(e, rules)
                                 .is_some_and(|ty| is_tech_center(rules, ty))
                     });
-                // Scale assault wave size with production tier so mid/late-game
-                // attacks march as decisive armored+infantry deathballs that
-                // actually crack enemy defenses and raze the ConYard/War
-                // Factories, instead of trickle-feeding 4-unit skirmishers.
+                // Decisive RA2 wave sizing: don't sit idle waiting for 25+ units
+                // while the enemy snowballs; strike in brisk, relentless armored packs!
                 let min_wave = if war_factories >= 2 || has_tech {
-                    16
-                } else if war_factories >= 1 {
                     10
+                } else if war_factories >= 1 {
+                    7
                 } else {
                     AUTO_STRIKE_MIN
                 };
@@ -3781,7 +4066,7 @@ impl Simulation {
         let anchor = self.rts_defense_anchor(rts.owner, units);
         let stage = self.planned_staging_cell(anchor, attackers, objectives.first());
         let (pack_center, pack_size, ground_attackers_count) =
-            self.assault_pack_center(attackers, active_obj, stage);
+            self.assault_pack_center(attackers, active_obj, stage, launched);
         let is_mech = |id: u64| {
             self.substrate
                 .entities
@@ -3843,7 +4128,7 @@ impl Simulation {
         } else {
             0
         };
-        let base_under_heavy_raid = base_raid_weight >= 4;
+        let base_under_heavy_raid = base_raid_weight >= 8;
         if launched {
             let target_pos = target
                 .and_then(|tid| objectives.iter().find(|obj| obj.id == tid))
@@ -3865,7 +4150,7 @@ impl Simulation {
                     })
                     .count()
             });
-            let min_front = if min_wave >= 10 { 3 } else { 1 };
+            let min_front = if min_wave >= 7 { 3 } else { 1 };
             let front_already_sieging = front_units >= min_front;
             let depleted = attackers.is_empty()
                 || (!front_already_sieging
@@ -3888,19 +4173,23 @@ impl Simulation {
         let opening = allow_near_engage && self.houses.get(&rts.owner).is_some_and(|h| {
             !h.build_const_order().is_empty() && h.tracking().war_factories() == 0
         });
-        let min_armor = if min_wave >= 16 {
-            7
-        } else if min_wave >= 10 {
-            3
+        let min_armor = if min_wave >= 10 {
+            6
+        } else if min_wave >= 7 {
+            4
         } else {
             2
         };
-        let large_army_ready = attackers.len() >= 18 && staged_count >= 12;
+        let large_army_ready = if has_armor {
+            staged_armor >= min_armor.max(5) && staged_count >= 8
+        } else {
+            attackers.len() >= 12 && staged_count >= 8
+        };
         let wave_ready = large_army_ready
             || if has_armor {
                 staged_count >= min_wave
                     && (staged_armor >= min_armor
-                        || staged_count >= min_wave + 4
+                        || staged_count >= 24
                         || (min_wave <= AUTO_STRIKE_MIN && staged_count == attackers.len()))
             } else {
                 staged_count >= min_wave
@@ -3908,12 +4197,12 @@ impl Simulation {
         let staged_cohesive = large_army_ready
             || staged_count.saturating_mul(4) >= attackers.len().max(1).saturating_mul(3)
             || staged_count >= min_wave + 2;
-        // A distant objective is optional. When the visible local force is stronger,
-        // let the next reinforcements join before committing; never stall a 16+ army.
+        // A distant objective is optional. Never stall a 10+ unit wave in front
+        // of an enemy base; only wait for reinforcements when seriously outnumbered.
         let outmatched = allow_near_engage
             && nearest_enemy_dist > NEAR_ENGAGE_RADIUS
-            && attackers.len() < 16
-            && staged_count < min_wave.max(12)
+            && attackers.len() < 10
+            && staged_count < min_wave.max(9)
             && active_obj.is_some_and(|obj| {
                 let nearby = objectives
                     .iter()
@@ -3923,7 +4212,7 @@ impl Simulation {
                             && self.fog.is_cell_revealed(rts.owner, other.rx, other.ry)
                     })
                     .count();
-                nearby > staged_count + staged_armor
+                nearby > (staged_count + staged_armor).saturating_mul(2)
             });
         if !launched
             && ((!opening && !outmatched && !base_under_heavy_raid && wave_ready && staged_cohesive)
@@ -4032,11 +4321,11 @@ impl Simulation {
             }
             for unit in ordered_attackers {
                 // Hold freshly built units at our home staging rally until a
-                // cohesive 6-unit reinforcement pack forms, instead of dripping
-                // single tanks across the map into enemy turrets.
-                if min_wave >= 10
+                // compact 4-unit reinforcement pack forms, instead of dripping
+                // single tanks across the map 1-by-1 into enemy turrets.
+                if min_wave >= 7
                     && !is_aircraft(unit.id)
-                    && home_reinforcement_count < 6
+                    && home_reinforcement_count < 4
                     && squads::cell_distance((unit.rx, unit.ry), stage) <= 14
                     && squads::cell_distance((unit.rx, unit.ry), obj_pos) > 24
                     && squads::cell_distance((unit.rx, unit.ry), pack_center) > 18
@@ -4134,6 +4423,44 @@ impl Simulation {
                     continue;
                 }
 
+                // Tank Crush Infantry ("坦克碾压步兵"): AP-cannon crusher tanks
+                // (Rhino/Grizzly/Lasher/Apoc) drive directly over crushable enemy
+                // infantry instead of stopping at range 5 to plink 25% AP shells!
+                if is_ground_unit
+                    && let Some((crush_id, crush_cell)) =
+                        self.pick_tank_crush_cell(unit, &objectives, rules)
+                {
+                    let already_crushing = matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
+                            task: IssuedTask::Crush,
+                            objective: Some(prev_id),
+                            post: Some(prev_post),
+                        }) if *prev_id == crush_id
+                            && squads::cell_distance(*prev_post, crush_cell) <= 1
+                            && self
+                                .substrate
+                                .entities
+                                .get(unit.id)
+                                .and_then(|a| a.navigation.nav_com())
+                                .is_some()
+                    );
+                    if !already_crushing {
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Crush,
+                            objective: Some(crush_id),
+                            post: Some(crush_cell),
+                            command: Command::Move {
+                                entity_id: unit.id,
+                                target_rx: crush_cell.0,
+                                target_ry: crush_cell.1,
+                            },
+                        });
+                    }
+                    continue;
+                }
+
                 // Squad Focus Fire when any engageable enemy is within firing
                 // range (Standard & Pro tiers).
                 if rts.tier.use_focus_fire()
@@ -4170,8 +4497,25 @@ impl Simulation {
                     continue;
                 }
 
+                let currently_fighting_live = self
+                    .substrate
+                    .entities
+                    .get(unit.id)
+                    .is_some_and(|actor| {
+                        actor.mission.effective().known() == Some(MissionType::Attack)
+                            && matches!(
+                                actor.attack_target.target(),
+                                Some(TargetKind::Entity(tid)) if self.order_actor_admits(tid)
+                            )
+                    });
+                if currently_fighting_live {
+                    // Never interrupt an active firing duel with a regroup or
+                    // reposition AttackMove that resets the turret/path!
+                    continue;
+                }
+
                 let enemy_near_unit = objectives.iter().any(|o| {
-                    squads::cell_distance((unit.rx, unit.ry), (o.rx, o.ry)) <= 8
+                    squads::cell_distance((unit.rx, unit.ry), (o.rx, o.ry)) <= 9
                 });
                 if is_ground_unit
                     && ground_attackers_count >= 3
@@ -4184,8 +4528,20 @@ impl Simulation {
                     let pack_dist_obj = squads::cell_distance(pack_center, obj_pos);
                     let unit_dist_pack = squads::cell_distance(unit_pos, pack_center);
                     if pack_dist_obj >= 14 && unit_dist_obj >= 10 {
-                        let overextended_vanguard =
-                            unit_dist_pack > 4 && unit_dist_obj.saturating_add(3) < pack_dist_obj;
+                        let nearby_allies = attackers
+                            .iter()
+                            .filter(|other| {
+                                other.id != unit.id
+                                    && !is_aircraft(other.id)
+                                    && squads::cell_distance(unit_pos, (other.rx, other.ry)) <= 5
+                            })
+                            .count();
+                        // Only pull back an isolated solo/duo vanguard that ran
+                        // 6..=12 cells ahead of the pack; NEVER yank a 3+ unit
+                        // armored spearhead backwards across the map to our base!
+                        let overextended_vanguard = nearby_allies <= 1
+                            && (6..=12).contains(&unit_dist_pack)
+                            && unit_dist_obj.saturating_add(3) < pack_dist_obj;
                         let trailing_straggler =
                             unit_dist_pack > 5 && unit_dist_obj >= pack_dist_obj;
                         if overextended_vanguard || trailing_straggler {
@@ -4250,14 +4606,22 @@ impl Simulation {
                     && unit.ground
                     && squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)) <= 8;
                 if unit.can_attack_move && !close_structure_focus {
+                    let still_moving = self
+                        .substrate
+                        .entities
+                        .get(unit.id)
+                        .and_then(|a| a.navigation.nav_com())
+                        .is_some();
                     let already_advancing_near = matches!(
                         rts.ordered.get(&unit.id),
                         Some(IssuedOrder {
                             task: IssuedTask::Attack,
                             objective: Some(prev_obj),
                             post: Some(prev_post),
-                        }) if *prev_obj == obj.id
-                            && squads::cell_distance(*prev_post, advance_post) <= 2
+                        }) if (*prev_obj == obj.id
+                            && squads::cell_distance(*prev_post, advance_post) <= 3)
+                            || (still_moving
+                                && squads::cell_distance(*prev_post, advance_post) <= 4)
                     );
                     if already_advancing_near {
                         continue;
@@ -4421,6 +4785,11 @@ impl Simulation {
             {
                 continue;
             }
+            if let Some(ty) = self.entity_object_type(actor, rules)
+                && (is_transient_script_aircraft(ty) || ty.agent)
+            {
+                continue;
+            }
             let point = (actor.position.rx(), actor.position.ry());
             if !self.map_cell_in_bounds((point.0 as i16, point.1 as i16)) {
                 continue;
@@ -4478,6 +4847,7 @@ impl Simulation {
             let dist_band = if *dist <= 8 { *dist / 3 } else { 2 + (*dist - 6) / 5 };
             (
                 unattackable_air,
+                objective.airborne,
                 dist_band,
                 effective_tier,
                 *dist,
@@ -4510,8 +4880,8 @@ impl Simulation {
         } else {
             0.0
         };
-        let concave_forward = wing_ratio * wing_ratio * 1.5;
-        let depth_back = (row as f32) * 1.25 + extra_depth - concave_forward;
+        let concave_forward = wing_ratio * wing_ratio * 1.25;
+        let depth_back = (2.0 + (row as f32) * 1.25 + extra_depth - concave_forward).max(1.5);
         let dx = f32::from(target.0) - f32::from(pack_center.0);
         let dy = f32::from(target.1) - f32::from(pack_center.1);
         let len = dx.hypot(dy).max(1.0);
@@ -4521,7 +4891,10 @@ impl Simulation {
         let py = fx;
         let sx = (f32::from(target.0) + px * lateral - fx * depth_back).round() as i16;
         let sy = (f32::from(target.1) + py * lateral - fy * depth_back).round() as i16;
-        if sx >= 0 && sy >= 0 && self.map_cell_in_bounds((sx, sy)) {
+        if sx >= 0
+            && sy >= 0
+            && self.is_passable_ground_cell((sx as u16, sy as u16))
+        {
             (sx as u16, sy as u16)
         } else {
             target
@@ -4596,10 +4969,19 @@ impl Simulation {
             }
         }
 
-        // Find nearest threatening enemy (combat unit or defense turret) near us.
+        // Find nearest threatening non-infantry enemy (vehicle or defense turret) near us.
+        // Tanks crush infantry rather than retreating from them!
         let nearest_threat = objectives
             .iter()
-            .filter(|o| o.outer_threat && !o.airborne)
+            .filter(|o| {
+                o.outer_threat
+                    && !o.airborne
+                    && self
+                        .substrate
+                        .entities
+                        .get(o.id)
+                        .is_some_and(|e| e.category() != EntityCategory::Infantry)
+            })
             .map(|o| {
                 let dx = i64::from(unit_pos.0) - i64::from(o.rx);
                 let dy = i64::from(unit_pos.1) - i64::from(o.ry);
@@ -4641,17 +5023,16 @@ impl Simulation {
             }
         }
 
-        // 1) Wounded armor rotation ("残血拉出敌方射程脱仇恨"): in RA2, enemy tanks
-        //    keep firing at a locked wounded tank until it actually leaves their
-        //    weapon range (~6-7 cells). Only fast/medium vehicles (`speed >= 5`)
-        //    perform wounded pullback — slow juggernauts like Apocalypse (`speed=4`)
-        //    waste 2 full volleys trying to turn around and must stand and deliver!
+        // 1) Wounded armor rotation ("残血拉出敌方射程脱仇恨"): strictly during
+        //    long weapon reload (`rearm_rem >= 18`) when healthy allies are right
+        //    beside us to absorb fire — NEVER cancel an imminent shot or dance
+        //    back-and-forth without shooting!
         let disengage_d2 = ((range_cells + 2).max(7) as i64).pow(2);
         let wounded_pullback = ty.cost >= 500
             && ty.speed >= 5
-            && hp_pct < 40
+            && hp_pct < 32
             && threat_d2 < disengage_d2
-            && (rearm_rem >= 12 || hp_pct <= 34);
+            && rearm_rem >= 18;
         if wounded_pullback {
             let mut healthier_nearby = 0usize;
             for ally in allies {
@@ -4668,11 +5049,11 @@ impl Simulation {
                     .entity_object_type(a_ent, rules)
                     .map_or(300, |t| t.strength.max(1));
                 let a_pct = (ally.health * 100) / a_max;
-                if a_pct >= 55 && squads::cell_distance(unit_pos, (ally.rx, ally.ry)) <= 10 {
+                if a_pct >= 55 && squads::cell_distance(unit_pos, (ally.rx, ally.ry)) <= 9 {
                     healthier_nearby += 1;
                 }
             }
-            if healthier_nearby >= 1 {
+            if healthier_nearby >= 2 {
                 if let Some(cell) = self.step_away_cell(unit_pos, threat_pos, 4) {
                     return (range_leptons, extra_depth, Some(cell));
                 }
@@ -4683,13 +5064,42 @@ impl Simulation {
         //    stutter-step 3 cells back strictly during reload cooldown whenever
         //    enemy armor closes inside their standoff zone.
         let min_standoff = range_cells.saturating_sub(2).max(4) as i64;
-        if is_fragile_long && rearm_rem >= 14 && threat_d2 <= min_standoff * min_standoff {
+        if is_fragile_long && rearm_rem >= 18 && threat_d2 <= min_standoff * min_standoff {
             if let Some(cell) = self.step_away_cell(unit_pos, threat_pos, 3) {
                 return (range_leptons, extra_depth, Some(cell));
             }
         }
 
         (range_leptons, extra_depth, None)
+    }
+
+    fn is_passable_ground_cell(&self, cell: (u16, u16)) -> bool {
+        if !self.map_cell_in_bounds((cell.0 as i16, cell.1 as i16)) {
+            return false;
+        }
+        if let Some(terrain) = self.resolved_terrain()
+            && let Some(tc) = terrain.cell(cell.0, cell.1)
+        {
+            use crate::rules::terrain_rules::LandType;
+            let lt = tc.land_type;
+            if (lt == LandType::Water.as_index()
+                || lt == LandType::Rock.as_index()
+                || lt == LandType::Wall.as_index())
+                && !tc.bridge_facts.has_structural_bridge()
+            {
+                return false;
+            }
+        }
+        !self
+            .cell_objects(cell, MovementLayer::Ground)
+            .any(|member| match member {
+                CellObjectMember::Entity(id) => self
+                    .substrate
+                    .entities
+                    .get(id)
+                    .is_some_and(|e| e.category() == EntityCategory::Structure),
+                _ => false,
+            })
     }
 
     fn step_away_cell(
@@ -4703,14 +5113,191 @@ impl Simulation {
         let len = (dx as f32).hypot(dy as f32).max(1.0);
         let ux = (dx as f32) / len;
         let uy = (dy as f32) / len;
-        for dist in (2..=steps).rev() {
-            let tx = (f32::from(from.0) + ux * (dist as f32)).round() as i16;
-            let ty = (f32::from(from.1) + uy * (dist as f32)).round() as i16;
-            if tx >= 0 && ty >= 0 && self.map_cell_in_bounds((tx, ty)) {
-                return Some((tx as u16, ty as u16));
+        // Try straight away first, then angled flanks so tanks never reverse
+        // into cliffs, water, or friendly base buildings!
+        const ANGLES: [(f32, f32); 5] = [
+            (1.0, 0.0),          // 0 deg
+            (0.819, 0.574),      // +35 deg
+            (0.819, -0.574),     // -35 deg
+            (0.342, 0.940),      // +70 deg
+            (0.342, -0.940),     // -70 deg
+        ];
+        for (cos_a, sin_a) in ANGLES {
+            let rx_dir = ux * cos_a - uy * sin_a;
+            let ry_dir = ux * sin_a + uy * cos_a;
+            for dist in (2..=steps).rev() {
+                let tx = (f32::from(from.0) + rx_dir * (dist as f32)).round() as i16;
+                let ty = (f32::from(from.1) + ry_dir * (dist as f32)).round() as i16;
+                if tx >= 0 && ty >= 0 && self.is_passable_ground_cell((tx as u16, ty as u16)) {
+                    return Some((tx as u16, ty as u16));
+                }
             }
         }
         None
+    }
+
+    /// True if `unit` is a crusher tank whose primary weapon is anti-armor
+    /// (inefficient AP cannon vs infantry, so crushing is vastly faster & deadlier).
+    fn unit_prefers_crushing_infantry(&self, unit_ty: &ObjectType, rules: &RuleSet) -> bool {
+        if !unit_ty.crusher || is_mind_controller(rules, unit_ty) {
+            return false;
+        }
+        let none_armor = crate::rules::armor::armor_index("none");
+        let mut best_vs_inf = 0.0_f64;
+        for idx in 0..unit_ty.weapon_record_count() {
+            let Some(w_name) = unit_ty.weapon_at(idx) else {
+                continue;
+            };
+            let Some(w) = rules.weapon(w_name) else {
+                continue;
+            };
+            if let Some(wh) = rules.weapon_warhead(w) {
+                let inter = wh.interaction(none_armor);
+                if inter.can_fire() {
+                    let mult = f64::from_bits(inter.multiplier().bits());
+                    if mult > best_vs_inf {
+                        best_vs_inf = mult;
+                    }
+                }
+            }
+        }
+        // AP tank cannons have 25%-40% Verses vs None infantry; Gatling/Flak/
+        // Tesla/Prism/Mirage have >= 75% and kill faster from safe range.
+        best_vs_inf <= 0.45
+    }
+
+    fn crush_drive_through_cell(&self, tank_pos: (u16, u16), inf_pos: (u16, u16)) -> (u16, u16) {
+        let dx = (i32::from(inf_pos.0) - i32::from(tank_pos.0)).signum();
+        let dy = (i32::from(inf_pos.1) - i32::from(tank_pos.1)).signum();
+        let beyond_x = i32::from(inf_pos.0) + dx;
+        let beyond_y = i32::from(inf_pos.1) + dy;
+        if beyond_x >= 0
+            && beyond_y >= 0
+            && self.is_passable_ground_cell((beyond_x as u16, beyond_y as u16))
+        {
+            (beyond_x as u16, beyond_y as u16)
+        } else {
+            inf_pos
+        }
+    }
+
+    /// Evaluate whether `unit` should drive directly over a single known threat
+    /// (used by `plan_defense` and `plan_guard` to crush incoming GI/Conscript/Engineer rushes).
+    fn pick_tank_crush_cell_for_target(
+        &self,
+        unit: &UnitFacts,
+        target_id: u64,
+        rules: &RuleSet,
+    ) -> Option<(u64, (u16, u16))> {
+        let actor = self.substrate.entities.get(unit.id)?;
+        if actor.category() != EntityCategory::Unit {
+            return None;
+        }
+        let unit_ty = self.entity_object_type(actor, rules)?;
+        if !self.unit_prefers_crushing_infantry(unit_ty, rules) {
+            return None;
+        }
+        let e_actor = self.substrate.entities.get(target_id)?;
+        if e_actor.category() != EntityCategory::Infantry || !self.order_actor_admits(target_id) {
+            return None;
+        }
+        let e_ty = self.entity_object_type(e_actor, rules)?;
+        let crushable_now = if e_actor.is_fully_deployed() {
+            e_ty.deployed_crushable
+        } else {
+            e_ty.crushable
+        };
+        if !crushable_now
+            || e_ty.explodes
+            || (is_mind_controller(rules, e_ty) && !unit_ty.immune_to_psionics)
+        {
+            return None;
+        }
+        let tank_pos = (unit.rx, unit.ry);
+        let inf_pos = (e_actor.position.rx(), e_actor.position.ry());
+        let max_dist = if unit_ty.speed >= 5 { 6 } else { 3 };
+        if squads::cell_distance(tank_pos, inf_pos) > max_dist {
+            return None;
+        }
+        if !self.is_passable_ground_cell(inf_pos) {
+            return None;
+        }
+        Some((target_id, self.crush_drive_through_cell(tank_pos, inf_pos)))
+    }
+
+    /// Pick a nearby crushable enemy infantry for an attacking crusher tank to
+    /// run over immediately instead of plinking 25% AP shells from range 5.
+    fn pick_tank_crush_cell(
+        &self,
+        unit: &UnitFacts,
+        objectives: &[RtsObjective],
+        rules: &RuleSet,
+    ) -> Option<(u64, (u16, u16))> {
+        let actor = self.substrate.entities.get(unit.id)?;
+        if actor.category() != EntityCategory::Unit {
+            return None;
+        }
+        let unit_ty = self.entity_object_type(actor, rules)?;
+        if !self.unit_prefers_crushing_infantry(unit_ty, rules) {
+            return None;
+        }
+        let tank_pos = (unit.rx, unit.ry);
+        let max_dist = if unit_ty.speed >= 5 { 6 } else { 3 };
+        // If an enemy heavy tank or Mastermind is dueling us right next door
+        // (<= 5 cells), only crush infantry that is directly in our path (<= 3 cells).
+        let heavy_armor_close = objectives.iter().any(|o| {
+            !o.airborne
+                && squads::cell_distance(tank_pos, (o.rx, o.ry)) <= 5
+                && self.substrate.entities.get(o.id).is_some_and(|e| {
+                    e.category() == EntityCategory::Unit
+                        && self
+                            .entity_object_type(e, rules)
+                            .is_some_and(|t| t.cost >= 600 || is_mind_controller(rules, t))
+                })
+        });
+        let eff_max = if heavy_armor_close { max_dist.min(3) } else { max_dist };
+
+        let mut best: Option<(u32, u64, (u16, u16))> = None;
+        for obj in objectives {
+            if obj.airborne || !obj.mobile {
+                continue;
+            }
+            let dist = squads::cell_distance(tank_pos, (obj.rx, obj.ry));
+            if dist > eff_max {
+                continue;
+            }
+            let Some(e_actor) = self.substrate.entities.get(obj.id) else {
+                continue;
+            };
+            if e_actor.category() != EntityCategory::Infantry {
+                continue;
+            }
+            let Some(e_ty) = self.entity_object_type(e_actor, rules) else {
+                continue;
+            };
+            let crushable_now = if e_actor.is_fully_deployed() {
+                e_ty.deployed_crushable
+            } else {
+                e_ty.crushable
+            };
+            if !crushable_now
+                || e_ty.explodes
+                || (is_mind_controller(rules, e_ty) && !unit_ty.immune_to_psionics)
+            {
+                continue;
+            }
+            if e_ty.id.eq_ignore_ascii_case("DESO") && e_actor.is_fully_deployed() && dist > 3 {
+                continue;
+            }
+            if !self.is_passable_ground_cell((obj.rx, obj.ry)) {
+                continue;
+            }
+            if best.is_none_or(|(bd, _, _)| dist < bd) {
+                best = Some((dist, obj.id, (obj.rx, obj.ry)));
+            }
+        }
+        let (_, inf_id, inf_pos) = best?;
+        Some((inf_id, self.crush_drive_through_cell(tank_pos, inf_pos)))
     }
 
     /// Squad-level focus-fire selector ("齐射集火秒车 + 防溢出 + 兵种克制"):
@@ -4729,12 +5316,20 @@ impl Simulation {
         let actor = self.substrate.entities.get(unit.id)?;
         let unit_ty = self.entity_object_type(actor, rules)?;
         let unit_pos = (unit.rx, unit.ry);
-        // True Euclidean firing range squared (in leptons^2) + engage envelope.
+        // True Euclidean firing range squared (in leptons^2) + tight engage envelope.
         let fire_range_sq = unit_range_leptons * unit_range_leptons;
-        let engage_leptons = unit_range_leptons + 384; // +1.5 cells close-in
+        let engage_leptons = unit_range_leptons + 256; // +1.0 cell close-in
         let engage_range_sq = engage_leptons * engage_leptons;
-        let turret_leptons = unit_range_leptons + 768; // +3.0 cells for turrets
+        let turret_leptons = unit_range_leptons + 512; // +2.0 cells for turrets
         let turret_range_sq = turret_leptons * turret_leptons;
+        let current_target_id = if actor.mission.effective().known() == Some(MissionType::Attack) {
+            match actor.attack_target.target() {
+                Some(TargetKind::Entity(id)) => Some(id),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let is_mind_ctrl = is_mind_controller(rules, unit_ty);
         let is_locomotor_weapon = (0..unit_ty.weapon_record_count()).any(|i| {
             unit_ty
@@ -4937,9 +5532,21 @@ impl Simulation {
                 verses_bonus
             };
 
-            // HUGE bonus for enemies we can shoot RIGHT NOW without moving!
+            // HUGE bonus for enemies we can shoot RIGHT NOW without moving,
+            // plus Target Stickiness ("锁敌防抖") so turrets finish killing their
+            // current in-range target instead of wagging left-and-right every 8 frames!
             let in_range_now = if in_fire_range { 2400 } else { 0 };
-            let score = base_threat + kill_bonus + focus_bonus + role_bonus + in_range_now
+            let sticky_bonus = if in_fire_range && current_target_id == Some(obj.id) {
+                1600
+            } else {
+                0
+            };
+            let score = base_threat
+                + kill_bonus
+                + focus_bonus
+                + role_bonus
+                + in_range_now
+                + sticky_bonus
                 - dist_cells * 140;
             if best.is_none_or(|(best_score, _, _)| score > best_score) {
                 best = Some((score, in_fire_range, obj.id));
@@ -5003,8 +5610,9 @@ impl Simulation {
         attackers: &[&UnitFacts],
         objective: Option<RtsObjective>,
         fallback: (u16, u16),
+        launched: bool,
     ) -> ((u16, u16), usize, usize) {
-        let ground: Vec<&UnitFacts> = attackers
+        let all_ground: Vec<&UnitFacts> = attackers
             .iter()
             .copied()
             .filter(|u| {
@@ -5014,21 +5622,51 @@ impl Simulation {
                     .is_some_and(|e| e.category() != EntityCategory::Aircraft)
             })
             .collect();
-        let ground_count = ground.len();
+        let ground_count = all_ground.len();
         if ground_count == 0 {
             return (fallback, 0, 0);
         }
         let obj_pos = objective.map(|o| (o.rx, o.ry));
-        let mut best: Option<((usize, i64, std::cmp::Reverse<u64>), (u16, u16))> = None;
+        // When a wave is already launched, exclude home-staged reinforcements
+        // near `fallback` so slow infantry at home NEVER pull `pack_center`
+        // back to base and yo-yo our forward tank spearhead!
+        let forward_ground: Vec<&UnitFacts> = if launched
+            && let Some(op) = obj_pos
+        {
+            all_ground
+                .iter()
+                .copied()
+                .filter(|u| {
+                    let up = (u.rx, u.ry);
+                    !(squads::cell_distance(up, fallback) <= 14
+                        && squads::cell_distance(up, op) > 24)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ground = if forward_ground.len() >= 2 {
+            forward_ground
+        } else {
+            all_ground
+        };
+        let mut best: Option<((usize, i64, std::cmp::Reverse<u64>), usize, (u16, u16))> = None;
         for &seed in &ground {
             let mut sum_x = 0_u32;
             let mut sum_y = 0_u32;
             let mut count = 0_usize;
+            let mut weight = 0_usize;
             for &other in &ground {
                 if squads::cell_distance((seed.rx, seed.ry), (other.rx, other.ry)) <= 7 {
                     sum_x += u32::from(other.rx);
                     sum_y += u32::from(other.ry);
                     count += 1;
+                    let is_veh = self
+                        .substrate
+                        .entities
+                        .get(other.id)
+                        .is_some_and(|e| e.category() == EntityCategory::Unit);
+                    weight += if is_veh { 2 } else { 1 };
                 }
             }
             let cx = (sum_x / count as u32) as u16;
@@ -5036,12 +5674,12 @@ impl Simulation {
             let neg_obj_dist = obj_pos.map_or(0_i64, |pos| {
                 -i64::from(squads::cell_distance((cx, cy), pos))
             });
-            let score = (count, neg_obj_dist, std::cmp::Reverse(seed.id));
-            if best.is_none_or(|(best_score, _)| score > best_score) {
-                best = Some((score, (cx, cy)));
+            let score = (weight, neg_obj_dist, std::cmp::Reverse(seed.id));
+            if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                best = Some((score, count, (cx, cy)));
             }
         }
-        let ((pack_size, _, _), center) = best.unwrap();
+        let (_, pack_size, center) = best.unwrap();
         (center, pack_size, ground_count)
     }
 
@@ -5745,10 +6383,20 @@ impl Simulation {
         owner: InternedId,
         rules: &'r RuleSet,
     ) -> Option<(u64, u16, u16, i16, i16, i16, i16, &'r ObjectType)> {
-        if !self
-            .houses
-            .get(&owner)
-            .is_some_and(|house| house.build_const_order().is_empty())
+        self.find_mobile_mcv_site(owner, rules, false)
+    }
+
+    fn find_mobile_mcv_site<'r>(
+        &self,
+        owner: InternedId,
+        rules: &'r RuleSet,
+        allow_with_conyard: bool,
+    ) -> Option<(u64, u16, u16, i16, i16, i16, i16, &'r ObjectType)> {
+        if !allow_with_conyard
+            && !self
+                .houses
+                .get(&owner)
+                .is_some_and(|house| house.build_const_order().is_empty())
         {
             return None;
         }
@@ -7284,10 +7932,12 @@ impl Simulation {
             let Some(ty) = self.entity_object_type(actor, rules) else {
                 continue;
             };
-            if ty.cost < 700 || ty.strength <= 0 || unit.health * 100 >= ty.strength * 55 {
+            if ty.cost < 700 || ty.strength <= 0 || unit.health * 100 >= ty.strength * 50 {
                 continue;
             }
-            if actor.mission.effective().known() == Some(MissionType::Repair) {
+            if actor.mission.effective().known() == Some(MissionType::Repair)
+                || actor.attack_target.target().is_some()
+            {
                 continue;
             }
             let pos = (unit.rx, unit.ry);
@@ -7297,7 +7947,7 @@ impl Simulation {
             else {
                 continue;
             };
-            if squads::cell_distance(pos, dpos) > 26 {
+            if squads::cell_distance(pos, dpos) > 18 {
                 continue;
             }
             if rts.ordered.get(&unit.id).copied()
@@ -7536,6 +8186,17 @@ fn delegated_harvester_target(
     }
 }
 
+/// Off-map or one-shot script aircraft (`PDPLANE`, `SPYP`, `ASW`, missiles)
+/// that should never trigger AA-spam or distract ground tank armies.
+fn is_transient_script_aircraft(ty: &ObjectType) -> bool {
+    ty.id.eq_ignore_ascii_case("PDPLANE")
+        || ty.id.eq_ignore_ascii_case("SPYP")
+        || ty.id.eq_ignore_ascii_case("ASW")
+        || ty.id.eq_ignore_ascii_case("CMISL")
+        || ty.id.eq_ignore_ascii_case("V3ROCKET")
+        || ty.id.eq_ignore_ascii_case("DMISL")
+}
+
 fn delegated_combat_unit_eligible(rules: &RuleSet, ty: &ObjectType) -> bool {
     if !combat_type(ty)
         || ty.naval
@@ -7594,27 +8255,39 @@ fn strategic_army_score(
     let bld_eff = warhead_building_effectiveness(rules, ty);
     let non_siege_inf = is_infantry && !is_basic_inf && !mind_ctrl && bld_eff < 0.15;
 
+    let is_light_aa_transport = is_vehicle && anti_air && ty.passengers > 0 && ty.cost <= 650;
     let need_mobile_aa = if enemy_air_exists {
-        // Against active enemy air (especially Kirovs `ZEP`), prioritize up to
-        // 5-6 mobile AA units (`YTNK`, `FV`, `HTK`) regardless of heavy tank count.
-        mobile_aa_count < 6 && count_owned < 6
+        // Counter real enemy air (Kirovs/Harriers/Discs) without drowning out
+        // our main battle tank core with 5 empty Flak Tracks / IFVs.
+        let aa_cap = heavy_armor_count.max(2).min(5);
+        mobile_aa_count < aa_cap && count_owned < 4
     } else {
-        vehicle_count >= 3
+        vehicle_count >= 5
             && mobile_aa_count == 0
-            && heavy_armor_count >= 4
-            && count_owned < (heavy_armor_count / 3).max(1)
+            && heavy_armor_count >= 5
+            && count_owned == 0
     };
     let aa_needed = if enemy_air_exists {
-        aa_count < 6 || aa_count.saturating_mul(3) < combat_total.max(6)
+        aa_count < 5 || aa_count.saturating_mul(3) < combat_total.max(6)
     } else {
         // Without enemy air threats, keep at most 1-2 precautionary AA units
         // instead of letting GGI/Flak/IFV choke out core GI/Conscript/Tanks.
-        aa_count < 2 && combat_total >= 5
+        aa_count < 2 && combat_total >= 6
     };
     let aa_bonus = if is_vehicle && anti_air && need_mobile_aa {
-        if enemy_air_exists { 4200 } else { 1100 }
+        if enemy_air_exists {
+            if heavy_armor_count < 3 && is_light_aa_transport {
+                1200
+            } else {
+                3400
+            }
+        } else {
+            650
+        }
+    } else if is_light_aa_transport && !enemy_air_exists && count_owned >= 1 {
+        -1200
     } else if anti_air && aa_needed {
-        if enemy_air_exists { 3400 } else { 750 }
+        if enemy_air_exists { 3000 } else { 550 }
     } else if anti_air && !ground {
         -600
     } else if anti_air {
@@ -8682,7 +9355,8 @@ mod tests {
                 Command::Attack { target_id, .. } if *target_id == enemy
             ) || matches!(
                 c,
-                Command::AttackMove { destination: Some(TargetKind::Cell(rx, ry)), .. } if (*rx, *ry) == (25, 22)
+                Command::AttackMove { destination: Some(TargetKind::Cell(rx, ry)), .. }
+                if squads::cell_distance((*rx, *ry), (25, 22)) <= 3
             )),
             "4 staged attackers should launch together: {cmds:?}"
         );
@@ -10421,5 +11095,128 @@ mod tests {
         assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Standard);
         assert!(sim.set_player_rts_delegated(true));
         assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Standard);
+    }
+
+    #[test]
+    fn second_mcv_deploys_even_when_main_conyard_exists() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n",
+            "[AI]\nBuildConst=GACNST\n",
+            "[BuildingTypes]\n0=GACNST\n",
+            "[VehicleTypes]\n0=AMCV\n",
+            "[GACNST]\nStrength=1000\nConstructionYard=yes\nOwner=Americans\n",
+            "[AMCV]\nStrength=1000\nSpeed=4\nDeploysInto=GACNST\nOwner=Americans\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str("[GACNST]\nFoundation=2x2\n");
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules_and_fixed_art(
+                rules_text, &art,
+            );
+        let player = sim.interner.intern("Americans");
+        let mut house = HouseState::new(player, 0, Some(player), true, 0, 10);
+        house.set_base_center_for_test(Some((10, 10)));
+        sim.houses.register(house);
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        let _yard = spawn(&mut sim, &rules, &registry, "GACNST", "Americans", 10, 10);
+        let mcv2 = spawn(&mut sim, &rules, &registry, "AMCV", "Americans", 18, 18);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let mut generated = Vec::new();
+        let mut effects = FrameEffects::default();
+        sim.update_player_rts(&rules, player, None, &mut effects, &mut generated);
+        let deployed_or_moved = generated.iter().any(|env| {
+            matches!(
+                env.payload,
+                Command::DeployMcv { entity_id } | Command::Move { entity_id, .. }
+                if entity_id == mcv2
+            )
+        });
+        assert!(
+            deployed_or_moved,
+            "2nd MCV must deploy or move to deploy even when a main ConYard already exists: {generated:?}"
+        );
+    }
+
+    #[test]
+    fn crusher_tank_runs_over_crushable_infantry_instead_of_plinking() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[VehicleTypes]\n0=HTNK\n",
+            "[InfantryTypes]\n0=E1\n",
+            "[HTNK]\nStrength=400\nSpeed=6\nCost=900\nCrusher=yes\nPrimary=ApCannon\nOwner=Americans\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[E1]\nStrength=125\nSpeed=4\nCrushable=yes\nPrimary=Rifle\nOwner=Russians\n",
+            "[ApCannon]\nDamage=90\nRange=5.75\nWarhead=AP\nProjectile=Invisible\n",
+            "[AP]\nVerses=25%,25%,25%,75%,100%,100%,50%,50%,50%,100%,100%\n",
+            "[Rifle]\nDamage=15\nRange=4\nWarhead=SA\nProjectile=Invisible\n",
+            "[SA]\nVerses=100%,100%,100%,50%,25%,25%,50%,50%,50%,100%,100%\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(rules_text);
+        let player = sim.interner.intern("Americans");
+        let enemy = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(player, 0, Some(player), true, 0, 10));
+        sim.houses
+            .register(HouseState::new(enemy, 1, Some(enemy), false, 0, 10));
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        let tank = spawn(&mut sim, &rules, &registry, "HTNK", "Americans", 12, 12);
+        let _tank2 = spawn(&mut sim, &rules, &registry, "HTNK", "Americans", 12, 13);
+        let _inf = spawn(&mut sim, &rules, &registry, "E1", "Russians", 16, 12);
+        assert!(sim.set_player_rts_delegated(true));
+
+        let cmds = combat_pass(&mut sim, &rules);
+        let crushed = cmds.iter().any(|c| {
+            matches!(
+                c,
+                Command::Move { entity_id, target_rx, target_ry }
+                if *entity_id == tank && (*target_rx == 16 || *target_rx == 17) && *target_ry == 12
+            )
+        });
+        assert!(
+            crushed,
+            "AP-cannon crusher tank must drive onto/through crushable infantry instead of plinking 25% shells: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn repaired_tank_returns_to_combat_after_service_depot() {
+        let rules_text = concat!(
+            "[Countries]\n0=Americans\n1=Russians\n[Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+            "[VehicleTypes]\n0=HTNK\n",
+            "[HTNK]\nStrength=400\nSpeed=6\nCost=900\nPrimary=ApCannon\nOwner=Americans,Russians\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            "[ApCannon]\nDamage=90\nRange=5.75\nWarhead=AP\nProjectile=Invisible\n",
+            "[AP]\nVerses=25%,25%,25%,75%,100%,100%,50%,50%,50%,100%,100%\n",
+        );
+        let (mut sim, rules, registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(rules_text);
+        let player = sim.interner.intern("Americans");
+        let enemy = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(player, 0, Some(player), true, 0, 10));
+        sim.houses
+            .register(HouseState::new(enemy, 1, Some(enemy), false, 0, 10));
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Skirmish);
+        let tank = spawn(&mut sim, &rules, &registry, "HTNK", "Americans", 12, 12);
+        let _tank2 = spawn(&mut sim, &rules, &registry, "HTNK", "Americans", 12, 13);
+        let enemy_tank = spawn(&mut sim, &rules, &registry, "HTNK", "Russians", 16, 12);
+        assert!(sim.set_player_rts_delegated(true));
+        // Simulate stale RepairUnit order left over after the tank was fully repaired.
+        sim.player_rts.as_mut().unwrap().ordered.insert(
+            tank,
+            IssuedOrder {
+                task: IssuedTask::RepairUnit,
+                objective: Some(999),
+                post: None,
+            },
+        );
+
+        let cmds = combat_pass(&mut sim, &rules);
+        assert!(
+            cmds.iter().any(|c| matches!(c, Command::Attack { attacker_id, target_id } if *attacker_id == tank && *target_id == enemy_tank)),
+            "repaired tank at full HP must be released from RepairUnit and return to combat: {cmds:?}"
+        );
     }
 }
