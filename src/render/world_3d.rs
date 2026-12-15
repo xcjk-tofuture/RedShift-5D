@@ -6703,6 +6703,270 @@ mod tests {
         assert!(differences(2)>100, "contact layer missing");
         assert!(differences(3)>1000, "no explosion spill");
         assert!(differences(4)>1000, "no beam spill");
+        if std::env::var_os("VERA_RENDER_ACTORS").is_some() {
+            renderer.invalidate_map_cache();
+            renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+            cam.water = Default::default();
+            cam.sky_params = [0.25, 6., 1., 0.];
+            let pose_dir = root.join("assets_3d/INFANTRY_POSES");
+            let mut checked = 0;
+            for entry in std::fs::read_dir(&pose_dir).unwrap().flatten() {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                if !name.ends_with(".vxl") || !["SHP8_", "WEEDGUY_SUIT_", "SEA_", "CIV1_", "CIV2_", "CIV3_", "FBX_", "FX_", "R3_", "PACK_"]
+                    .iter().any(|prefix| name.starts_with(prefix)) { continue; }
+                let raw = std::fs::read(entry.path()).unwrap();
+                let model = VxlFile::from_bytes(&raw).unwrap_or_else(|e| panic!("{:?}: {e:?}", entry.path()));
+                assert!(model.limbs.iter().any(|l| !l.voxels.is_empty()), "{:?}", entry.path());
+                checked += 1;
+            }
+            eprintln!("Decoded {checked} reconstructed and adapted pose assets");
+            let extra_rigs = [
+                "SHK", "DESO", "TANY", "YURI", "BORIS", "LUNR", "CCOMAND", "EINS",
+                "VLADIMIR", "E2", "GHOST", "GGI", "CLEG", "VIRUS", "FLAKT", "SPY",
+            ];
+            let pose_start = 18 + extra_rigs.len();
+            let shots = pose_start + 10;
+            let mut swim_capture = std::env::var_os("VERA_RENDER_SWIM")
+                .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+            let mut cases: Vec<_> = (0..shots).map(|shot| (shot, None)).collect();
+            if swim_capture.is_some() {
+                cases.splice(15..15, (0u32..60).map(|t| (14, Some(t))));
+            }
+            for (shot, capture) in cases {
+                let mut marks = Vec::new();
+                renderer.begin_3d_frame();
+                renderer.prepare_viewmodel(device, queue, &batch, None);
+                if capture.is_none() && matches!(shot, 5 | 7 | 13 | 14 | 17) {
+                    let river = crate::map::resolved_terrain::test_grid(32,32, |x,z| {
+                        let mut cell = crate::map::resolved_terrain::test_flat_cell(x,z);
+                        if (matches!(shot, 5 | 13) && x >= 16) || (shot == 14 && z > 15) {
+                            cell.land_type = crate::rules::terrain_rules::LandType::Water as u8;
+                        }
+                        cell
+                    });
+                    renderer.invalidate_map_cache();
+                    renderer.ensure_terrain_mesh(device, &terrain, Some(&river), None, &atlas);
+                }
+                cam.water = Default::default();
+                let mut specimens = vec![];
+                let mut eye = Vec3::new(16., 0.69, 20.);
+                let mut aim = Vec3::new(16., 0.41, 18.);
+                let mut actors = vec![];
+                if shot >= pose_start {
+                    let sample = shot - pose_start;
+                    if sample <= 3 {
+                        // The normal resolver must retain all death stages even
+                        // when other visible infantry spent the streaming budget.
+                        renderer.pose_loads_this_frame = MAX_NEW_POSE_LOADS_PER_FRAME;
+                        eye = Vec3::new(16.,1.10,20.9);
+                        aim = Vec3::new(16.,0.22,18.);
+                        for (i,id) in ["E1","SHK","EINS","MUMY","DOG","ADOG"].iter().enumerate() {
+                            let key = renderer.resolve_infantry_pose_key(id,11,[0,6,10,14][sample],15,0).unwrap();
+                            assert!(!key.contains("IDLE") && !key.contains("BONES"), "{id}: {key}");
+                            if sample == 3 { assert!(!key.ends_with("000"), "{id}: {key}"); }
+                            actors.push((key,13.85+i as f32*0.85,18.,2,0x1000,-0.7));
+                        }
+                    } else if sample <= 6 {
+                        eye = Vec3::new(16.,1.2,21.);
+                        aim = Vec3::new(16.,0.35,18.);
+                        for (i,id) in ["POLARB","COW","JOSH","CAML","ALL"].iter().enumerate() {
+                            let (doing,stage)=[(0,0),(3,3),(4,2)][sample-4];
+                            let key = renderer.resolve_infantry_pose_key(id,doing,stage,6,0).unwrap();
+                            actors.push((key,13.95+i as f32*1.0,18.,1,0x1000,-0.38));
+                        }
+                    } else {
+                        eye = Vec3::new(16.,1.08,20.4);
+                        aim = Vec3::new(16.,0.20,18.);
+                        for (i,name) in ["DEATH_A","ELECTRO","YURIDIE","NUKEDIE"].iter().enumerate() {
+                            let fr = [[0,1,1,2],[1,4,6,15],[2,9,17,33]][sample-7][i];
+                            let (key,_) = infantry_effect_pose(name,fr).unwrap();
+                            actors.push((key,14.5+i as f32,18.,1,0x1000,-0.6));
+                        }
+                    }
+                } else if shot < 3 || (9..=11).contains(&shot) || shot >= 18 {
+                    let rig = match shot {
+                        9 => "SSRV",
+                        10 => "SLAV",
+                        11 => "MUMY",
+                        n if n >= 18 => extra_rigs[n-18],
+                        _ => "JUMPJET",
+                    };
+                    let inp = ViewmodelRenderInput {
+                        type_key: rig,
+                        infantry: Some(rig),
+                        team_rgb: [0.12, 0.4, 1.],
+                        light_tint: [1.; 3],
+                        moving: shot != 0,
+                        sprinting: false,
+                        firing_age_secs: if shot == 0 { -1. } else { 0.07 },
+                        shot_parity: shot == 2,
+                        ads_t: 0.,
+                        time_secs: 0.32,
+                        rotor_speed: 1.,
+                        sway_offset: [0.; 2],
+                        sun_dir_view: Vec3::new(-0.54, 0.78, 0.24),
+                        payload_ready_mask: None,
+                    };
+                    assert!(
+                        renderer.prepare_viewmodel(device, queue, &batch, Some(&inp)),
+                        "{rig}"
+                    );
+                    if shot < 3 {
+                        let left = renderer.active_viewmodel_muzzle_view().unwrap();
+                        let right = renderer.active_viewmodel_muzzle_alt_view().unwrap();
+                        assert!(left.x * right.x < 0. && (left.x - right.x).abs() > 0.45);
+                        assert_eq!(left.x > 0., shot == 2);
+                    }
+                    specimens.extend_from_slice(&draws);
+                    aim = eye - Vec3::Z;
+                } else if (14..=16).contains(&shot) {
+                    eye = Vec3::new(16.,1.45,20.7);
+                    aim = Vec3::new(16.,0.01,18.);
+                    for (i,id) in ["SQD","DLPH"].iter().enumerate() {
+                        let walk = capture.unwrap_or(if shot == 14 { 1 } else { 10 });
+                        let key = marine_pose(id, true, walk, if shot == 16 { 3 } else { -1 },0).unwrap();
+                        let x=15.13+1.88*i as f32;
+                        cam.sky_params[0] = 0.25 + capture.unwrap_or(0) as f32/15.0;
+                        actors.push((key,x,18.,2,0x4000,-0.12));
+                        cam.water.disturb(Vec3::new(x,0.,18.),Vec3::X,0.27,true,0.37);
+                    }
+                } else if shot == 17 {
+                    for (i,id) in ["CIV1","CIV2","CIV3","ARND","STLN","CLNT","LUNR"].iter().enumerate() {
+                        actors.push((id.to_string(),14.65+i as f32*0.45,18.,2,0x1000,-1.28));
+                    }
+                } else if shot == 12 {
+                    eye = Vec3::new(16., 1.0, 21.6);
+                    aim = Vec3::new(16., 0.35, 18.);
+                    for (i, id) in ["COW","CAML","JOSH","POLARB","ALL"].iter().enumerate() {
+                        actors.push((id.to_string(), 13.7 + i as f32 * 1.06, 18., 1, 0x1000, -0.05));
+                    }
+                } else if shot == 13 {
+                    eye = Vec3::new(16., 1.7, 22.);
+                    aim = Vec3::new(16., 0.75, 17.);
+                    actors.push(("DNOA".to_owned(), 13.9, 17., 1, 0x1000, 0.));
+                    actors.push(("DNOB".to_owned(), 17.2, 17., 1, 0x1000, 0.));
+                } else if shot == 3 || shot == 4 {
+                    for (i, id) in ["EINS", "VLADIMIR", "CIVBF", "SSRV", "CIVBBP", "RMNV"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let pose = renderer
+                            .resolve_infantry_pose_key(id, if shot == 3 { 0 } else { 3 }, 2, 6, 0)
+                            .unwrap();
+                        assert!(pose.contains(id), "{pose}");
+                        actors.push((pose, 14.75 + i as f32 * 0.50, 18.15, 1, 0x1000, -1.17));
+                    }
+                } else if shot == 5 || shot == 6 {
+                    let team = if shot == 5 { 1 } else { 2 };
+                    for (i, id) in ["DOG", "ADOG"].iter().enumerate() {
+                        let pose = renderer.resolve_infantry_pose_key(id, 3, 3, 6, 0).unwrap();
+                        actors.push((pose, 14.92 + i as f32 * 0.68, 18.32, team, 0x1000, 0.));
+                    }
+                    actors.push(("SQD".to_owned(), 17.02, 18.21, team, 0x4000, -0.15));
+                    eye = Vec3::new(16.2, 0.95, 20.58);
+                    cam.water.disturb(Vec3::new(17.02,0.,18.21),Vec3::X,0.5,false,0.2);
+                    aim = Vec3::new(16., 0.23, 18.);
+                } else {
+                    eye = Vec3::new(20.1, 3.4, 22.4);
+                    aim = Vec3::new(16., 1.65, 16.);
+                    for (i, id) in ["CAHSE01", "CACHIG03"].iter().enumerate() {
+                        let x = 13.6 + 4.3 * i as f32;
+                        actors.push((
+                            id.to_string(),
+                            x,
+                            16.,
+                            1,
+                            if shot == 7 { 0x2200 } else { 0x2400 },
+                            0.,
+                        ));
+                        if shot == 8 {
+                            let (hx,h,hz) = if i==0 {(1.17,1.53,0.91)} else {(1.61,4.18,1.28)};
+                            crate::render::world_3d_fx::push_occupied_marker(&mut marks,
+                                Vec3::new(x-hx,0.,16.-hz), Vec3::new(x+hx,h,16.+hz),0.,[0.98,0.13,0.07],0.91);
+                            actors.push((format!("{id}_GARRISON"), x, 16., 1, 0x2000, 0.));
+                        }
+                    }
+                }
+                cam.water.eye = eye.extend(1.).to_array();
+                for (id, x, z, row, material, yaw) in actors {
+                    let (limbs, _, _) = renderer
+                        .custom_vxl_limbs_at_frame(device, &id, 0)
+                        .unwrap_or_else(|| panic!("missing {id}"));
+                    if shot == 5 || shot == 6 {
+                        assert!(renderer.custom_vxl_has_native_remap(&id), "{id}");
+                    }
+                    for (i, limb) in limbs.into_iter().enumerate() {
+                        let offset = match id.as_str() {
+                            "SQD" => -0.082, "DNOB" => -0.075,
+                            name if name.starts_with("INFANTRY_POSES/SEA_SQD") => -0.082,
+                            name if name.starts_with("INFANTRY_POSES/SEA_DLPH") => -0.136,
+                            _ => 0.,
+                        };
+                        let model = Mat4::from_translation(Vec3::new(x, offset, z))
+                            * vxl_to_world_basis()
+                            * Mat4::from_rotation_z(yaw)
+                            * limb;
+                        specimens.push((
+                            VoxelMeshKey::new(&id, 0, 0, i),
+                            VoxelInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha: [1.; 4],
+                                remap_and_pal: [row, material],
+                                slice_params: [1., 0., 1., 0.],
+                            },
+                        ));
+                    }
+                }
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, aim, Vec3::Y);
+                cam.view_proj = vp.to_cols_array_2d();
+                cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    &color.create_view(&Default::default()),
+                    &depth.create_view(&Default::default()),
+                    [0, 0, size[0], size[1]],
+                    &cam,
+                    (aim, 22.),
+                    Some(&atlas),
+                    Some(&palettes),
+                    None,
+                    &specimens,
+                    &[],
+                    &[],
+                    &[],
+                    &marks,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let read = gpu.read(&mut enc, &color);
+                let frame = gpu.finish(enc, &[read], size).remove(0);
+                if capture.is_some() {
+                    use std::io::Write;
+                    swim_capture.as_mut().unwrap().write_all(&frame).unwrap();
+                } else {
+                    frames.push(frame);
+                }
+            }
+            let start = frames.len() - shots;
+            for (a, b) in [(1, 2), (3, 4), (5, 6), (7, 8), (14, 15), (15, 16)] {
+                assert!(
+                    frames[start + a]
+                        .chunks_exact(4)
+                        .zip(frames[start + b].chunks_exact(4))
+                        .filter(|(p, q)| p[0].abs_diff(q[0]) > 12)
+                        .count()
+                        > 200,
+                    "unchanged actor pass {a}"
+                );
+            }
+        }
         if let Some(output) = std::env::var_os("VERA_RENDER_PROBE") {
             std::fs::write(output, frames.concat()).unwrap();
         }
