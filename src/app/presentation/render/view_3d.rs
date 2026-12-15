@@ -2474,6 +2474,19 @@ pub(super) fn render_3d_tactical_pass(
                     ((now_secs * 16.0) as u32)
                         .wrapping_add((entity.stable_id() as u32).wrapping_mul(7))
                 };
+                let sea_actor = is_shp_unit_override && matches!(raw_upper_kind.as_str(), "SQD" | "DLPH");
+                if sea_actor
+                    && let Some(pose) = crate::render::world_3d::marine_pose(
+                        &raw_upper_kind,
+                        entity.place.moving == Some(true) || entity.place.moving_now,
+                        entity.body_frame_counter.get(),
+                        entity.unit_firing_counter.get(),
+                        (now_secs * 6.0) as u32 + (entity.stable_id() % 12) as u32,
+                    )
+                    && world_3d.custom_vxl_limbs_at_frame(device, &pose, 0).is_some()
+                {
+                    upper_id = pose;
+                }
                 let mut using_inf_keypose = false;
                 if let Some(key) = death_pose {
                     upper_id = key;
@@ -2619,7 +2632,7 @@ pub(super) fn render_3d_tactical_pass(
                     _ => None,
                 };
                 if pentagon_center.is_none()
-                    && !using_inf_keypose
+                    && !using_inf_keypose && !sea_actor
                     && let Some(img_raw) = object_type
                         .map(|o| o.image.trim())
                         .filter(|s| !s.is_empty())
@@ -2983,8 +2996,12 @@ pub(super) fn render_3d_tactical_pass(
                         Mat4::IDENTITY
                     };
                     let effective_submerge_frac = inf_water_submerge_frac.max(sea_lurk_submerge_frac);
-                    let effective_water_clip = inf_in_water || sea_lurk_clip;
-                    let draw_world_y = if inf_in_water && is_water_cell {
+                    let floating = sea_actor && unit_on_water;
+                    let effective_water_clip = inf_in_water || sea_lurk_clip || floating;
+                    let draw_world_y = if floating {
+                        let draft = if raw_upper_kind == "SQD" { 0.082 } else { 0.136 };
+                        ground_y_center - draft - 0.32 * sea_lurk_submerge_frac
+                    } else if inf_in_water && is_water_cell {
                         if upper_id.contains("_SWIM_") || upper_id.contains("/SWIM/") {
                             ground_y_center + pose_lift_y * 0.5 - world_3d.swim_depth(&upper_id)
                         } else {

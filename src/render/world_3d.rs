@@ -1062,6 +1062,52 @@ struct CustomLimbInfo {
     transform: [f32; 12],
 }
 
+// Some custom animals have no house indices at all. Assign the native
+// palette ramp on the collar or mantle before meshing, once per pose. Keep
+// the original shading and never recolor fur/skin via the building hue mask.
+fn animal_remap(key: &str, limb: &mut VxlLimb) {
+    let dog = matches!(key, "DOG" | "ADOG" | "YDOG" | "YADOG")
+        || key.contains("__DOG_") || key.contains("/DOG/") || key.contains("/ADOG/");
+    if !(dog || key == "SQD") || limb.voxels.iter().any(|v| (16..32).contains(&v.color_index)) {
+        return;
+    }
+    let width = f32::from(limb.size_x.max(1));
+    let height = f32::from(limb.size_z.max(1));
+    for v in &mut limb.voxels {
+        let x = (f32::from(v.x) + 0.5) / width;
+        let z = (f32::from(v.z) + 0.5) / height;
+        let mark = if dog {
+            // The forward head sits at +X, with the neck rising towards it.
+            let neck = x + 0.12 * (z - 0.67);
+            (0.719..0.786).contains(&neck) && z > 0.43
+        } else {
+            // On the stock mantle only the white collar behind the eyes
+            // carries house colour. Eye highlights finish at column 46.
+            (0.51..0.626).contains(&x) && (32..=43).contains(&v.color_index)
+        };
+        if mark {
+            v.color_index = 18 + ((1.0 - z) * 9.0).round() as u8;
+        }
+    }
+}
+
+/// Match the 2D walk/firing counters; a resting animal has its own slow cycle.
+pub(crate) fn marine_pose(id: &str, moving: bool, walk: u32, firing: i32, idle: u32) -> Option<String> {
+    let (swim, action) = match id {
+        "SQD" => (20, 16),
+        "DLPH" => (6, 6),
+        _ => return None,
+    };
+    let (clip, frame) = if firing >= 0 {
+        ("ACTION", (action - 1_u32).saturating_sub(firing as u32 / 2))
+    } else if moving {
+        ("SWIM", walk % swim)
+    } else {
+        ("IDLE", idle % 12)
+    };
+    Some(format!("INFANTRY_POSES/SEA_{id}_{clip}_{frame:03}"))
+}
+
 pub struct CustomVxlData {
     limbs: Vec<CustomLimbInfo>,
     hva: Option<crate::assets::hva_file::HvaFile>,
@@ -2419,15 +2465,24 @@ impl World3DRenderer {
             if is_pose_clip {
                 self.pose_loads_this_frame = self.pose_loads_this_frame.saturating_add(1);
             }
-            let max_dim = if is_pose_clip { Some(80_usize) } else { None };
+            // Sparse, mesh-baked actors retain facial detail at eye level.
+            let max_dim = if key.starts_with("INFANTRY_POSES/SHP8_")
+                || key.starts_with("INFANTRY_POSES/SEA_")
+                || key.starts_with("INFANTRY_POSES/FBX_")
+                || key.starts_with("INFANTRY_POSES/PACK_")
+                || ["CIV1_", "CIV2_", "CIV3_"].iter().any(|id|
+                    key.strip_prefix("INFANTRY_POSES/").is_some_and(|k| k.starts_with(id))) {
+                Some(128)
+            } else if is_pose_clip { Some(80) } else { None };
             let mut mesh_bytes_total = 0usize;
             let mut limb_count = 0usize;
-            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(vxl, hva)| {
+            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(mut vxl, hva)| {
                 let mut infos = Vec::with_capacity(vxl.limbs.len());
                 let mut max_z_vxl = 16.0_f32;
                 let mut has_native_remap = false;
                 limb_count = vxl.limbs.len();
-                for (limb_idx, limb) in vxl.limbs.iter().enumerate() {
+                for (limb_idx, limb) in vxl.limbs.iter_mut().enumerate() {
+                    animal_remap(&key, limb);
                     if !has_native_remap
                         && limb.voxels.iter().any(|v| (16..32).contains(&v.color_index))
                     {
@@ -4677,7 +4732,7 @@ fn demote_prone_action_clips_with_heights(
     let candidates: Vec<(String, String, String)> = map
         .iter()
         .filter_map(|((unit, state), (action_pref, _))| {
-            if state != "ACTION" {
+            if state != "ACTION" || action_pref.starts_with("INFANTRY_POSES/SHP8_") || action_pref.starts_with("INFANTRY_POSES/FBX_") {
                 return None;
             }
             let (idle_pref, _) = map.get(&(unit.clone(), "IDLE".to_string()))?;
@@ -6674,6 +6729,16 @@ mod tests {
     }
 
     #[test]
+    fn marine_cycles_use_the_native_frame_counts() {
+        assert_eq!(marine_pose("SQD", true, 21, -1, 0).as_deref(), Some("INFANTRY_POSES/SEA_SQD_SWIM_001"));
+        assert_eq!(marine_pose("DLPH", true, 9, -1, 0).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_SWIM_003"));
+        assert_eq!(marine_pose("SQD", true, 7, 31, 0).as_deref(), Some("INFANTRY_POSES/SEA_SQD_ACTION_000"));
+        assert_eq!(marine_pose("DLPH", false, 0, -1, 13).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_IDLE_001"));
+        assert_eq!(marine_pose("DLPH", false, 0, 9, 0).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_ACTION_001"));
+        assert!(marine_pose("SUB", false, 0, -1, 0).is_none());
+    }
+
+    #[test]
     fn sunlight_projects_towards_ground_and_snaps_small_camera_motion() {
         let sun = Vec3::new(-0.54, 0.78, 0.24).normalize();
         let vp = sun_projection(sun, Vec3::ZERO, 24.0, 1536);
@@ -7038,7 +7103,7 @@ mod infantry_pose {
             35 => &["AIRDEATHFALLING", "DEATH"],
             36 => &["AIRDEATHFINISH", "DEATH"],
             37 => &["PANIC", "MOVE", "IDLE"],
-            38 => &["HARVEST", "ACTION", "IDLE"],
+            38 => &["SHOVEL", "HARVEST", "ACTION", "IDLE"],
             39 => &["CARRY", "MOVE", "IDLE"],
             _ => &["READY", "IDLE"],
         }
