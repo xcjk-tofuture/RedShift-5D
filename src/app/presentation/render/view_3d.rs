@@ -1634,6 +1634,10 @@ pub(super) fn render_3d_tactical_pass(
     world_3d.poll_unit_calibrations(now_secs);
     let sim_pres = state.match_state.sim_runtime.presentation();
     let live_terrain = sim_pres.and_then(|rt| rt.view().resolved_terrain());
+    // Ordinary low bridges occupy the ground layer. Only a high deck
+    // permits an actor on the water layer below it.
+    let over_low_deck = |x, z| live_terrain.and_then(|t| t.cell(x, z))
+        .is_some_and(|c| c.has_bridge_deck && c.high_bridge_deck_level().is_none());
     let lighting_grid = state.match_state.match_presentation.lighting.grid();
 
     if let (Some(grid), Some(tile_atlas)) = (
@@ -1992,9 +1996,7 @@ pub(super) fn render_3d_tactical_pass(
                 // The local first-person body is hidden but it still displaces water.
                 if matches!(entity.category(), EntityCategory::Infantry | EntityCategory::Unit)
                     && ey <= gy + 0.10 && !entity.on_bridge()
-                    && live_terrain.and_then(|t| t.cell(pos.rx(), pos.ry())).is_some_and(|cell|
-                        cell.land_type == crate::rules::terrain_rules::LandType::Water as u8
-                            && !cell.bridge_facts.has_structural_bridge())
+                    && world_3d.water_at(pos.rx(), pos.ry()) && !over_low_deck(pos.rx(), pos.ry())
                 {
                     cam_uniform.water.disturb(
                         Vec3::new(cx, gy, cz), cam_state.flat_forward(),
@@ -2050,12 +2052,7 @@ pub(super) fn render_3d_tactical_pass(
                                 | crate::rules::locomotor_type::MovementZone::AmphibiousDestroyer
                         ) || object.speed_type == crate::rules::locomotor_type::SpeedType::Amphibious
                     }))
-                    && live_terrain
-                        .and_then(|terrain| terrain.cell(pos.rx(), pos.ry()))
-                        .is_some_and(|cell| {
-                            cell.land_type == crate::rules::terrain_rules::LandType::Water as u8
-                                && !cell.bridge_facts.has_structural_bridge()
-                        });
+                    && world_3d.water_at(pos.rx(), pos.ry()) && !over_low_deck(pos.rx(), pos.ry());
                 let inf_dep = pilot_entity.category() == EntityCategory::Infantry
                     && (pilot_entity.is_fully_deployed()
                         || pilot_entity
@@ -2391,12 +2388,7 @@ pub(super) fn render_3d_tactical_pass(
             let raw_upper_kind = raw_type.to_ascii_uppercase();
             let is_dog_inf = cat == EntityCategory::Infantry
                 && matches!(raw_upper_kind.as_str(), "DOG" | "ADOG" | "YDOG" | "YADOG");
-            let unit_on_water = live_terrain
-                .and_then(|t| t.cell(pos.rx(), pos.ry()))
-                .is_some_and(|c| {
-                    c.land_type == crate::rules::terrain_rules::LandType::Water as u8
-                        && !c.bridge_facts.has_structural_bridge()
-                });
+            let unit_on_water = !entity.on_bridge() && world_3d.water_at(pos.rx(), pos.ry()) && !over_low_deck(pos.rx(), pos.ry());
             let is_sea_stealth = cat == EntityCategory::Unit
                 && unit_on_water
                 && entity_world_y <= ground_y_center + 0.15
@@ -2609,15 +2601,9 @@ pub(super) fn render_3d_tactical_pass(
                 } else {
                     None
                 };
-                let inf_off_bridge =
-                    inf_cell.is_none_or(|c| !c.bridge_facts.has_structural_bridge());
-                let inf_land = inf_cell.map(|c| c.land_type);
-                let is_water_cell = inf_land
-                    == Some(crate::rules::terrain_rules::LandType::Water as u8)
-                    && inf_off_bridge;
-                let is_beach_cell = inf_land
-                    == Some(crate::rules::terrain_rules::LandType::Beach as u8)
-                    && inf_off_bridge;
+                let is_water_cell = cat == EntityCategory::Infantry && unit_on_water;
+                let is_beach_cell = !entity.on_bridge() && inf_cell.is_some_and(|cell|
+                    cell.land_type == crate::rules::terrain_rules::LandType::Beach as u8);
                 let can_swim = cat == EntityCategory::Infantry
                     && object_type.is_some_and(|o| {
                         matches!(
@@ -6431,6 +6417,33 @@ pub(super) fn render_3d_tactical_pass(
                     world_3d.vfx.spawn_damage_smoke(edge, true, 0.9);
                 }
             }
+            let panels = span.sections().map(|(section, pier)| {
+                let (panel, texture, model) = section.native_panel(
+                    pier, terrain, overlays, &presentation.overlay_names, bridge_atlas, overlay_atlas,
+                )?;
+                Some((section, panel, texture, model))
+            }).collect::<Option<Vec<_>>>();
+            if let Some(panels) = panels {
+                for (section, panel, texture, model) in panels {
+                    let ((xa, xb), (za, zb)) = section.cell_bounds();
+                    if !(za..=zb).any(|z| (xa..=xb).any(|x| visible(x, z))) { continue; }
+                    let key = world_3d.bridge_panel(device, texture, panel);
+                    let center = (xa + (xb - xa).div_ceil(2), za + (zb - za).div_ceil(2));
+                    let tint = if section.raised() {
+                        lighting_grid.bridge_body_tint_at(center)
+                    } else {
+                        lighting_grid.terrain_tile_tint_at(center)
+                    };
+                    mesh_draws.push((key, MeshInstanceGpu {
+                        model: model.to_cols_array_2d(),
+                        tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                        house_rgb: panel.material(),
+                    }));
+                    modeled.extend((za..=zb).flat_map(|z| (xa..=xb).map(move |x| (x, z))));
+                }
+                continue;
+            }
+            // Nonstandard or missing SHP canvases keep the supplied GLB fallback.
             let (intact, damaged) = span.asset_keys();
             let Some((key, model)) = damaged.into_iter().chain([intact]).find_map(|key| {
                 world_3d.custom_glb_max_y(device, queue, batch_renderer, key)?;

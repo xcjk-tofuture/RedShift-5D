@@ -243,6 +243,474 @@ struct GpuMeshPrimitive {
     texture: BatchTexture,
 }
 
+// Each panel is one cell long. The shared mesh pipeline reads (surface,
+// brightness) from the UV channel of these procedural sections. The SHP
+// projection is per instance, independent of the geometry and its materials.
+#[repr(u8)]
+#[derive(Copy, Clone)]
+enum BridgeFinish {
+    Plank = 1,
+    Timber = 2,
+    Runner = 3,
+    Iron = 4,
+    Concrete = 5,
+    Asphalt = 6,
+    Curb = 7,
+    Galvanized = 8,
+    White = 9,
+    Yellow = 10,
+    Joint = 11,
+    Pile = 12,
+}
+
+#[derive(Default)]
+struct BridgeGeometry {
+    verts: Vec<MeshVertex>,
+    indices: Vec<u32>,
+}
+impl BridgeGeometry {
+    fn face(&mut self, points: &[Vec3], normal: Vec3, finish: BridgeFinish, shade: f32) {
+        let start = self.verts.len() as u32;
+        for p in points {
+            self.verts.push(MeshVertex {
+                pos: p.to_array(),
+                normal: normal.to_array(),
+                uv: [finish as u8 as f32, shade],
+            });
+        }
+        for j in 2..points.len() as u32 {
+            self.indices
+                .extend_from_slice(&[start, start + j - 1, start + j]);
+        }
+    }
+
+    // Extrude a chamfered section in its own frame. Flat normals keep
+    // end-grain, beveled edges and broad faces distinct under the map sun.
+    fn beam(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        width: f32,
+        height: f32,
+        bevel: f32,
+        finish: BridgeFinish,
+        shade: f32,
+    ) {
+        let axis = (b - a).normalize();
+        let side = axis.cross(Vec3::Y).normalize_or(Vec3::Z);
+        let up = side.cross(axis);
+        let (w, h) = (width * 0.5, height * 0.5);
+        let c = bevel.min(w * 0.8).min(h * 0.8);
+        let ring = [
+            (-w + c, -h),
+            (w - c, -h),
+            (w, -h + c),
+            (w, h - c),
+            (w - c, h),
+            (-w + c, h),
+            (-w, h - c),
+            (-w, -h + c),
+        ];
+        let n = if c > 0. { 8 } else { 4 };
+        let mut left = [a; 8];
+        let mut right = [b; 8];
+        for i in 0..n {
+            let (x, y) = ring[i * 8 / n];
+            let d = side * x + up * y;
+            left[i] += d;
+            right[i] += d;
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let normal = axis.cross(left[j] - left[i]).normalize();
+            self.face(
+                &[left[i], right[i], right[j], left[j]],
+                normal,
+                finish,
+                shade,
+            );
+        }
+        self.face(&left[..n], -axis, finish, shade * 0.84);
+        right[..n].reverse();
+        self.face(&right[..n], axis, finish, shade * 0.84);
+    }
+
+    fn run(&mut self, y: f32, z: f32, w: f32, h: f32, bevel: f32, f: BridgeFinish, shade: f32) {
+        self.beam(
+            Vec3::new(-0.5, y, z),
+            Vec3::new(0.5, y, z),
+            w,
+            h,
+            bevel,
+            f,
+            shade,
+        );
+    }
+    fn timber_span(&mut self, half: f32, pier: bool) {
+        use BridgeFinish::*;
+        let p = Vec3::new;
+        // Three boards per native row. Separate left and right board ends
+        // meet over the middle stringer. Keep genuine gaps above the joists.
+        for (i, x) in [-1. / 3., 0., 1. / 3.].into_iter().enumerate() {
+            for sign in [-1., 1.] {
+                let height = [0.078, 0.082, 0.075][i];
+                self.beam(
+                    p(x, -0.083 + height / 2., sign * 0.014),
+                    p(x, -0.083 + height / 2., sign * (half - 0.012)),
+                    1. / 3. - 0.013,
+                    height,
+                    0.012,
+                    Plank,
+                    [0.92, 1.04, 0.98][i],
+                );
+                for z in [0.108, half - 0.15] {
+                    self.beam(
+                        p(x, -0.014, sign * z),
+                        p(x, 0.003, sign * z),
+                        0.029,
+                        0.029,
+                        0.009,
+                        Iron,
+                        1.,
+                    );
+                }
+            }
+        }
+        self.run(-0.168, 0., 0.24, 0.17, 0.012, Timber, 0.69);
+        for sign in [-1., 1.] {
+            // Low twin rubbing strips, no upright fence on a timber crossing.
+            for z in [0.044, half - 0.060] {
+                self.run(0.016, sign * z, 0.074, 0.049, 0.008, Runner, 1.0);
+                self.beam(
+                    p(0.28, 0.039, sign * z),
+                    p(0.28, 0.049, sign * z),
+                    0.031,
+                    0.031,
+                    0.009,
+                    Iron,
+                    1.,
+                );
+            }
+            for z in [0.49 * half, half - 0.16] {
+                self.run(-0.174, sign * z, 0.176, 0.18, 0.012, Timber, 0.85);
+            }
+            let edge = sign * (half - 0.059);
+            self.run(-0.133, edge, 0.06, 0.103, 0.006, Timber, 1.1);
+            self.beam(
+                p(0., -0.231, edge),
+                p(0., -0.06, edge),
+                0.083,
+                0.048,
+                0.004,
+                Iron,
+                0.87,
+            );
+        }
+        if !pier {
+            return;
+        }
+        self.beam(
+            p(0., -0.34, -half),
+            p(0., -0.34, half),
+            0.31,
+            0.16,
+            0.016,
+            Timber,
+            0.9,
+        );
+        for sign in [-1., 1.] {
+            let z = sign * half * 0.76;
+            self.beam(
+                p(0., -1.74, z * 1.11),
+                p(0., -0.41, z),
+                0.205,
+                0.205,
+                0.052,
+                Pile,
+                1.,
+            );
+            self.beam(
+                p(0., -1.74, z * 0.43),
+                p(0., -0.41, z * 0.43),
+                0.16,
+                0.16,
+                0.041,
+                Pile,
+                0.9,
+            );
+            for dx in [-1., 1.] {
+                self.beam(
+                    p(0., -0.91, z),
+                    p(dx * 0.48, -0.215, z),
+                    0.115,
+                    0.12,
+                    0.009,
+                    Timber,
+                    0.86,
+                );
+            }
+            self.beam(
+                p(sign * 0.14, -1.48, -half * 0.864 * sign),
+                p(sign * 0.14, -0.42, z),
+                0.085,
+                0.115,
+                0.006,
+                Timber,
+                1.,
+            );
+            for y in [-0.51, -1.37] {
+                self.beam(
+                    p(0., y - 0.037, z * (1.0 + (-y - 0.41) * 0.082)),
+                    p(0., y + 0.037, z * (1.0 + (-y - 0.41) * 0.082)),
+                    0.228,
+                    0.228,
+                    0.055,
+                    Iron,
+                    0.97,
+                );
+            }
+        }
+    }
+
+    fn road_span(&mut self, half: f32, pier: bool) {
+        use BridgeFinish::*;
+        let p = Vec3::new;
+        let lane = if half > 1.5 { 1.46 } else { 1.34 };
+        self.run(-0.135, 0., half * 2. - 0.04, 0.19, 0.018, Concrete, 0.90);
+        self.run(-0.021, 0., lane * 2., 0.046, 0., Asphalt, 1.);
+        for s in [-1., 1.] {
+            // Paint lives in the road plane and keeps a constant width.
+            self.run(0.003, s * 0.032, 0.031, 0.003, 0., Yellow, 1.);
+            self.run(0.003, s * (lane - 0.068), 0.017, 0.003, 0., Yellow, 0.86);
+            self.beam(
+                p(-0.295, 0.003, s * lane * 0.52),
+                p(0.295, 0.003, s * lane * 0.52),
+                0.034,
+                0.003,
+                0.,
+                White,
+                1.,
+            );
+            let walk = half - lane;
+            self.beam(
+                p(-0.497, 0., s * (lane + walk * 0.5)),
+                p(0.497, 0., s * (lane + walk * 0.5)),
+                walk - 0.008,
+                0.088,
+                0.009,
+                Curb,
+                1.,
+            );
+            self.run(
+                0.038,
+                s * (lane + 0.031),
+                0.06,
+                0.043,
+                0.009,
+                Concrete,
+                1.06,
+            );
+            let z = s * (half - 0.071);
+            self.run(-0.163, z, 0.154, 0.044, 0.006, Concrete, 1.09);
+            self.run(-0.098, z, 0.141, 0.027, 0.002, Joint, 1.);
+            // Pressed steel guard with two rolled highlights and a recessed
+            // centre. Its brackets bolt into shoes on the outer curb.
+            self.beam(
+                p(0., 0.042, z),
+                p(0., 0.067, z),
+                0.119,
+                0.147,
+                0.005,
+                Iron,
+                0.9,
+            );
+            self.beam(
+                p(0., 0.064, z),
+                p(0., 0.223, z),
+                0.064,
+                0.074,
+                0.004,
+                Galvanized,
+                0.7,
+            );
+            self.run(0.193, z - s * 0.043, 0.028, 0.081, 0.006, Galvanized, 0.92);
+            for y in [0.166, 0.219] {
+                self.run(y, z - s * 0.045, 0.046, 0.023, 0.009, Galvanized, 1.11);
+            }
+            self.beam(
+                p(0., 0.193, z - s * 0.072),
+                p(0., 0.193, z + s * 0.04),
+                0.022,
+                0.022,
+                0.006,
+                Iron,
+                1.,
+            );
+            // Recessed girder webs, lower flanges and stiffener plates.
+            for offset in [half - 0.175, half * 0.37] {
+                let g = s * offset;
+                self.run(-0.331, g, 0.067, 0.201, 0., Iron, 0.88);
+                self.run(-0.431, g, 0.177, 0.035, 0.006, Galvanized, 0.68);
+                self.beam(
+                    p(0., -0.411, g),
+                    p(0., -0.23, g),
+                    0.155,
+                    0.036,
+                    0.,
+                    Galvanized,
+                    0.78,
+                );
+            }
+        }
+        if !pier {
+            return;
+        }
+        self.beam(
+            p(0., -0.562, -half + 0.067),
+            p(0., -0.562, half - 0.067),
+            0.46,
+            0.185,
+            0.026,
+            Concrete,
+            0.88,
+        );
+        for sign in [-1., 1.] {
+            let z = sign * half * 0.65;
+            self.beam(
+                p(0., -1.74, z),
+                p(0., -1.428, z),
+                0.61,
+                0.65,
+                0.077,
+                Concrete,
+                0.73,
+            );
+            self.beam(
+                p(0., -1.43, z),
+                p(0., -0.635, z),
+                0.405,
+                0.428,
+                0.07,
+                Concrete,
+                0.95,
+            );
+            self.beam(
+                p(0., -1.467, z),
+                p(0., -1.39, z),
+                0.558,
+                0.58,
+                0.03,
+                Concrete,
+                1.,
+            );
+            for k in [-1., 1.] {
+                self.beam(
+                    p(0., -0.96, z),
+                    p(0., -0.612, z + k * 0.438),
+                    0.393,
+                    0.177,
+                    0.017,
+                    Concrete,
+                    0.86,
+                );
+            }
+            for g in [half - 0.175, half * 0.37] {
+                self.beam(
+                    p(0., -0.474, g * sign),
+                    p(0., -0.444, g * sign),
+                    0.257,
+                    0.31,
+                    0.005,
+                    Joint,
+                    1.,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BridgePanel {
+    pub wood: bool,
+    pub raised: bool,
+    pub along_x: bool,
+    pub pier: bool,
+    pub art: crate::render::overlay_atlas::OverlaySpriteEntry,
+}
+
+impl BridgePanel {
+    // Origin in the source atlas, signed width (orientation), shader family.
+    // Geometry can be shared across all live frame and damage variations.
+    pub(crate) fn material(self) -> [f32; 4] {
+        let art = self.art;
+        // Raised bridge entries keep their entire SHP canvas. Ordinary
+        // overlay entries are cropped and carry a draw-point displacement.
+        let (cx, cy) = if !self.raised {
+            (
+                art.draw_point_offset[0] as f32,
+                art.draw_point_offset[1] as f32 - if self.along_x { 12. } else { 11. },
+            )
+        } else if self.wood {
+            if self.along_x {
+                (133., 75.)
+            } else {
+                (120., 89.)
+            }
+        } else if self.along_x {
+            (90., 45.)
+        } else {
+            (90., 61.)
+        };
+        let half = if self.raised { 2.0 } else { 1.5 };
+        [
+            self.art.uv_origin[0] + cx * art.uv_size[0] / art.pixel_size[0],
+            self.art.uv_origin[1] + cy * art.uv_size[1] / art.pixel_size[1],
+            if self.along_x { half } else { -half },
+            if self.wood { 24.0 } else { 20.0 },
+        ]
+    }
+
+    fn mesh(self, device: &wgpu::Device, texture: &BatchTexture) -> GpuTexturedMesh {
+        let half = if self.raised { 2.0 } else { 1.5 };
+        let mut geometry = BridgeGeometry::default();
+        if self.wood {
+            geometry.timber_span(half, self.pier);
+        } else {
+            geometry.road_span(half, self.pier);
+        }
+        let BridgeGeometry { verts, indices } = geometry;
+        let buffer = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let primitive = GpuMeshPrimitive {
+            vbuf: buffer(
+                "bridge plank vertices",
+                bytemuck::cast_slice(&verts),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            ibuf: buffer(
+                "bridge plank indices",
+                bytemuck::cast_slice(&indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+            index_count: indices.len() as u32,
+            texture: texture.clone(),
+        };
+        GpuTexturedMesh {
+            primitives: vec![primitive],
+            max_local_y: 0.25,
+            local_bounds: (
+                [-0.5, if self.pier { -1.75 } else { -0.46 }, -half],
+                [0.5, 0.25, half],
+            ),
+        }
+    }
+}
+
 struct GpuTexturedMesh {
     primitives: Vec<GpuMeshPrimitive>,
     max_local_y: f32,
@@ -359,6 +827,10 @@ impl WaterView {
 struct WaterField {
     stride: usize,
     shore: Vec<u8>,
+    wet: Vec<bool>,
+    // A single Shore TMP can have Beach and Rough subtiles. Both can
+    // contain part of the same waterline, regardless of passability.
+    beach_tiles: HashSet<i32>,
     // Coarse patches are only used to choose the nearest visible reflection plane.
     patches: Vec<(u16, u16, i8)>,
 }
@@ -372,12 +844,46 @@ impl WaterField {
         let rows = rt.height() as usize + 1;
         let mut shore = vec![6u8; stride * rows];
         let mut patches = HashSet::new();
+        let mut wet = vec![false; stride * rows];
+        let mut beach_tiles = HashSet::new();
+        use crate::rules::terrain_rules::LandType;
+        let water = LandType::Water as u8;
+        let bridge_water = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| {
+            if c.land_type == water || (c.base_land_type == water && c.slope_type == 0) {
+                return true;
+            }
+            // Bridge middle TMPs can encode the river bed as Rock or Rough.
+            // Require water on both sides at this exact level. Never extend
+            // water over an approach, a dry ravine or an elevated road.
+            if c.slope_type != 0 || !(c.has_bridge_deck || c.bridge_facts.has_structural_bridge()
+                || grid.bridge_middle_tiles.as_ref().is_some_and(|m|
+                    m.tile_ids.contains(&rt.presentation_tile(c).0))) {
+                return false;
+            }
+            let reaches = |dx: i32, dz: i32| {
+                for step in 1..=5 {
+                    let x = i32::from(c.rx) + dx*step;
+                    let z = i32::from(c.ry) + dz*step;
+                    let Some(n) = rt.cell(x as u16, z as u16) else { return false; };
+                    if n.level != c.level || n.slope_type != 0 { return false; }
+                    if n.land_type == water || n.base_land_type == water { return true; }
+                    if !n.has_bridge_deck && !n.bridge_facts.has_structural_bridge()
+                        && n.final_tile_index != c.final_tile_index { return false; }
+                }
+                false
+            };
+            (reaches(1, 0) && reaches(-1, 0)) || (reaches(0, 1) && reaches(0, -1))
+        };
         for cell in &grid.cells {
             let Some(c) = rt.cell(cell.rx, cell.ry) else {
                 continue;
             };
             let i = cell.ry as usize * stride + cell.rx as usize;
-            if c.land_type == crate::rules::terrain_rules::LandType::Water as u8 {
+            wet[i] = bridge_water(c);
+            if c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8 {
+                beach_tiles.insert(c.final_tile_index);
+            }
+            if wet[i] {
                 patches.insert((cell.rx / 8, cell.ry / 8, c.level as i8));
             } else {
                 for j in [i, i + 1, i + stride, i + stride + 1] {
@@ -417,17 +923,27 @@ impl WaterField {
         Self {
             stride,
             shore,
+            wet,
+            beach_tiles,
             patches,
         }
     }
-    fn corners(&self, x: u16, z: u16, land: Option<u8>) -> [[f32; 2]; 4] {
+    fn is_water(&self, x: u16, z: u16) -> bool {
+        let x = usize::from(x);
+        x < self.stride && self.wet.get(usize::from(z) * self.stride + x).copied().unwrap_or(false)
+    }
+
+    fn corners(&self, x: u16, z: u16, cell: Option<&crate::map::resolved_terrain::ResolvedTerrainCell>) -> [[f32; 2]; 4] {
         use crate::rules::terrain_rules::LandType;
         if self.stride == 0 {
             return [[0.; 2]; 4];
         }
-        let mode = if land == Some(LandType::Water as u8) {
+        let mode = if self.is_water(x, z) {
             1.0
-        } else if land == Some(LandType::Beach as u8) {
+        } else if cell.is_some_and(|c| {
+            c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8
+                || (c.land_type == LandType::Rough as u8 && self.beach_tiles.contains(&c.final_tile_index))
+        }) {
             2.0
         } else {
             return [[0.; 2]; 4];
@@ -1650,6 +2166,11 @@ impl World3DRenderer {
 
     pub fn invalidate_map_cache(&mut self) {
         self.terrain_cache = None;
+        self.custom_glbs.retain(|k, _| !k.starts_with("@DECK/"));
+    }
+
+    pub(crate) fn water_at(&self, x: u16, z: u16) -> bool {
+        self.terrain_cache.as_ref().is_some_and(|c| c.water.is_water(x, z))
     }
 
     pub fn resolve_infantry_pose_key(
@@ -1846,6 +2367,14 @@ impl World3DRenderer {
             },
         );
         [w as f32, h as f32, 1.0, 0.0]
+    }
+
+    pub(crate) fn bridge_panel(
+        &mut self, device: &wgpu::Device, texture: &BatchTexture, panel: BridgePanel,
+    ) -> String {
+        let key = format!("@DECK/{}/{}/{}", panel.wood as u8, panel.raised as u8, panel.pier as u8);
+        self.custom_glbs.entry(key.clone()).or_insert_with(|| Some(panel.mesh(device, texture)));
+        key
     }
 
     /// Look up (and lazily load from `assets_3d/<TYPE_ID>.glb`) a pre-baked textured 3D GLB mesh,
@@ -3486,7 +4015,7 @@ fn build_terrain_mesh_buffers(
         let ([uv_nw, uv_ne, uv_se, uv_sw], _cell_mid_uv, [fb_nw, fb_ne, fb_se, fb_sw]) =
             terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
-        let wet = water.corners(cell.rx, cell.ry, live.map(|c| c.land_type));
+        let wet = water.corners(cell.rx, cell.ry, live);
         let base_idx = vertices.len() as u32;
         vertices.extend_from_slice(&[
             TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
@@ -3514,12 +4043,12 @@ fn build_terrain_mesh_buffers(
             let c = rt.cell(rx, ry)?;
             Some((
                 cell_corners_world_y(f32::from(c.level as i8), c.slope_type),
-                c.land_type,
+                if water.is_water(rx, ry) { crate::rules::terrain_rules::LandType::Water as u8 } else { c.land_type },
                 is_bridge_like_cell(c),
             ))
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
-        let cell_is_water = live.is_some_and(|cell| is_water_land(cell.land_type));
+        let cell_is_water = water.is_water(cell.rx, cell.ry);
         // Ramps already project their extra pixels onto the sloping surface.
         let profile = if slope_type == 0 && !cell_is_bridge {
             tile_atlas.relief(key)
@@ -5813,12 +6342,62 @@ mod tests {
             ("E1", "E1"), ("SHK", "SHK"), ("DESO", "DESO"),
             ("ENGINEER", "ENGINEER"), ("E1_DEPLOYED", "E1"),
         ];
-        for index in 0..9 + rigs.len() {
+        let bridges = [
+            ("bridge", 180, 180, true, false, true),
+            ("bridgb", 253, 242, true, true, true),
+            ("lobrdg01", 117, 70, false, true, true),
+            ("lobrdb10", 120, 70, false, false, false),
+        ];
+        let bridge_dir = std::env::var_os("VERA_RENDER_BRIDGE").map(std::path::PathBuf::from);
+        let first_bridge = 9 + rigs.len();
+        let mut crossing = Vec::new();
+        let count = if bridge_dir.is_some() { bridges.len() + 4 } else { 0 };
+        for index in 0..first_bridge + count {
             let ambient = if index == 1 { 0.28 } else { 1.0 };
             if index == 9 {
                 renderer.set_custom_assets_root(Some(root.clone()));
             }
-            if index >= 9 {
+            let mut panels = Vec::new();
+            if index >= first_bridge {
+                renderer.prepare_viewmodel(device, queue, &batch, None);
+                let shot = index - first_bridge;
+                let (name, width, height, raised, wood, along_x) = bridges[if shot < 4 { shot } else { shot % 2 }];
+                let bytes = std::fs::read(bridge_dir.as_ref().unwrap().join(format!("vera-{name}.rgba"))).unwrap();
+                let tex = batch.create_texture_on_device(device, queue, &bytes, width, height, None);
+                let art = crate::render::overlay_atlas::OverlaySpriteEntry {
+                    uv_origin: [0.;2], uv_size: [1.;2], pixel_size: [width as f32, height as f32],
+                    offset_x: -60., offset_y: -41., draw_point_offset: [60,41], extended: false,
+                };
+                let y = if raised { ELEVATION_TO_WORLD * 4.0 } else { 0.0 } + 0.04;
+                for x in 9..24 {
+                    let panel = BridgePanel { wood, raised, along_x, pier: raised && x % 4 == 0, art };
+                    let key = renderer.bridge_panel(device, &tex, panel);
+                    panels.push((key,MeshInstanceGpu {
+                        model: Mat4::from_translation(Vec3::new(x as f32+0.5,y,20.)).to_cols_array_2d(),
+                        tint_alpha:[1.;4],house_rgb:panel.material(),
+                    }));
+                }
+                if shot == 2 {
+                    for (row, (key, instance)) in panels.iter().enumerate() {
+                        let anchor = Vec3::new(14.5, y, 15.5 + row as f32);
+                        let model = Mat4::from_translation(anchor)
+                            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+                        crossing.push((key.clone(), MeshInstanceGpu {
+                            model: model.to_cols_array_2d(), ..*instance
+                        }));
+                    }
+                }
+                let (eye, aim) = match shot {
+                    4 | 5 => (Vec3::new(12.1, y+0.64, 21.16), Vec3::new(14.9, y-0.17, 20.74)),
+                    6 | 7 => (Vec3::new(14.2, 0.55, 23.35), Vec3::new(16.7, 0.97, 21.35)),
+                    _ => (Vec3::new(11.0, 4.8, 25.0), Vec3::new(15.5,y,20.)),
+                };
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16./9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, aim, Vec3::Y);
+                cam.view_proj=vp.to_cols_array_2d();
+                cam.inv_view_proj=vp.inverse().to_cols_array_2d();
+                cam.water.eye=eye.extend(1.).to_array();
+            } else if index >= 9 {
                 let (rig, actor) = rigs[index - 9];
                 let input = ViewmodelRenderInput {
                     type_key: rig, infantry: Some(actor),
@@ -5836,13 +6415,21 @@ mod tests {
             if index == 6 {
                 let coast = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
                     let mut cell = crate::map::resolved_terrain::test_flat_cell(x, z);
+                    use crate::rules::terrain_rules::LandType;
                     if z >= 15 {
-                        cell.land_type = crate::rules::terrain_rules::LandType::Water as u8;
+                        cell.land_type = LandType::Water as u8;
+                    }
+                    if (9..24).contains(&x) && ((18..22).contains(&z) || z == 8) {
+                        cell.has_bridge_deck = true;
+                        cell.land_type = LandType::Road as u8;
+                        if z == 19 { cell.base_land_type = LandType::Water as u8; }
                     }
                     cell
                 });
                 renderer.invalidate_map_cache();
                 renderer.ensure_terrain_mesh(device, &terrain, Some(&coast), None, &atlas);
+                assert!(renderer.water_at(12, 19) && renderer.water_at(12, 21));
+                assert!(!renderer.water_at(12, 8), "dry bridge flooded");
                 let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
                     * Mat4::look_at_rh(eye, eye - Vec3::Z - Vec3::Y * 0.22, Vec3::Y);
                 cam.view_proj = vp.to_cols_array_2d();
@@ -5890,7 +6477,7 @@ mod tests {
                 Some(&palettes),
                 None,
                 if index >= 6 { &shore_draws } else { &draws },
-                &[],
+                &panels,
                 &[],
                 &[],
                 &solid,
@@ -5901,6 +6488,118 @@ mod tests {
             );
             let read = gpu.read(&mut enc, &color);
             frames.push(gpu.finish(enc, &[read], size).remove(0));
+        }
+        // Urban shore includes gray, green and violet texels in one water ramp.
+        // Keep the same unlit palette on both sides of a Water / Beach boundary.
+        if let Some(dir) = std::env::var_os("VERA_RENDER_COAST") {
+            use crate::rules::terrain_rules::LandType;
+            let mut tiles = HashMap::new();
+            for (id, name, n) in [
+                (0, "clear01", 1),
+                (1, "water01", 4),
+                (2, "shore01", 4),
+                (3, "shore02", 4),
+                (4, "shore03", 4),
+                (5, "shore05", 6),
+                (6, "shore06", 6),
+            ] {
+                for sub_tile in 0..n {
+                    let file =
+                        std::path::Path::new(&dir).join(format!("vera-urb-{name}-{sub_tile}.rgba"));
+                    tiles.insert(
+                        TileKey {
+                            tile_id: id,
+                            sub_tile,
+                            variant: 0,
+                        },
+                        crate::map::theater::TileImage {
+                            width: 60,
+                            height: 30,
+                            offset_x: 0,
+                            offset_y: 0,
+                            rgba: std::fs::read(file).unwrap(),
+                            depth: vec![0; 1800],
+                        },
+                    );
+                }
+            }
+            let beach_atlas = crate::render::tile_atlas::build_atlas(device, queue, &batch, &tiles);
+            let beach = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                let id = [2, 3, 5, 6, 4, 3][usize::from(x / 2) % 6];
+                let last = if id >= 5 { 17 } else { 16 };
+                if z > last {
+                    c.final_tile_index = 1;
+                    c.final_sub_tile = ((x % 2) + 2 * (z % 2)) as u8;
+                    c.land_type = if x >= 16 && z == 19 {
+                        LandType::Beach
+                    } else {
+                        LandType::Water
+                    } as u8;
+                } else if z >= 15 {
+                    c.final_tile_index = id;
+                    c.final_sub_tile = (x % 2 + 2 * (z - 15)) as u8;
+                    c.land_type = if z == 15
+                        || (id == 5 && c.final_sub_tile == 3)
+                        || (id == 6 && c.final_sub_tile == 2)
+                    {
+                        LandType::Rough
+                    } else {
+                        LandType::Beach
+                    } as u8;
+                }
+                c
+            });
+            // Change only the ground fixture. The low deck still uses the
+            // current map's bridge atlas and cached procedural geometry.
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &terrain, Some(&beach), None, &beach_atlas);
+            renderer.prepare_viewmodel(device, queue, &batch, None);
+            cam.water = Default::default();
+            cam.sky_params = [1.25, 6., 1., 3.];
+            let eye = Vec3::new(16., 4.8, 12.);
+            let vp = Mat4::perspective_rh(52f32.to_radians(), 16. / 9., 0.08, 100.)
+                * Mat4::look_at_rh(eye, Vec3::new(16., 0., 17.), Vec3::Y);
+            cam.view_proj = vp.to_cols_array_2d();
+            cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+            cam.water.eye = eye.extend(1.).to_array();
+            for (time, show_bridge) in [(1.25, false), (2.0, false), (1.25, true)] {
+                if show_bridge {
+                    if crossing.is_empty() { continue; }
+                    let eye = Vec3::new(20.2, 4.9, 13.1);
+                    let vp = Mat4::perspective_rh(52f32.to_radians(),16./9.,0.08,100.)
+                        * Mat4::look_at_rh(eye, Vec3::new(15.,0.,18.),Vec3::Y);
+                    cam.view_proj = vp.to_cols_array_2d();
+                    cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                    cam.water.eye = eye.extend(1.).to_array();
+                }
+                cam.sky_params[0] = time;
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    &color.create_view(&Default::default()),
+                    &depth.create_view(&Default::default()),
+                    [0, 0, size[0], size[1]],
+                    &cam,
+                    (Vec3::new(16., 0., 16.), 22.),
+                    Some(&beach_atlas),
+                    Some(&palettes),
+                    None,
+                    &[],
+                    if show_bridge { &crossing } else { &[] },
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let read = gpu.read(&mut enc, &color);
+                frames.push(gpu.finish(enc, &[read], size).remove(0));
+            }
         }
         // The fixed ground tint isolates the sun shadow below the horizon.
         let shadow_pixels = frames[0]
@@ -5919,12 +6618,42 @@ mod tests {
         if let Some(output) = std::env::var_os("VERA_RENDER_PROBE") {
             std::fs::write(output, frames.concat()).unwrap();
         }
+        if std::env::var_os("VERA_RENDER_COAST").is_some() {
+            let frame = &frames[first_bridge + count];
+            let mut rgb = [0u64; 3];
+            for pixel in frame.chunks_exact(4).skip(960 * 64).take(960 * 116) {
+                for k in 0..3 { rgb[k] += u64::from(pixel[k]); }
+            }
+            let mean = rgb.map(|c| c as f64 / (960. * 116.));
+            // Both the mixed tile and the adjacent open channel must animate.
+            let later = &frames[first_bridge + count + 1];
+            for x in [180, 660] {
+                let changes = (80..180).flat_map(|y| (x..x+120).map(move |u| (y*960+u)*4+2))
+                    .filter(|&i| frame[i].abs_diff(later[i]) > 2).count();
+                assert!(changes > 4800, "static water patch at x={x}");
+            }
+            if !crossing.is_empty() {
+                let joined = &frames[first_bridge + count + 2];
+                let wood_pixels = joined.chunks_exact(4)
+                    .filter(|p| p[0] > 76 && p[0] > p[1].saturating_add(17)
+                        && p[1] > p[2].saturating_add(12)).count();
+                assert!(wood_pixels > 25000, "missing low bridge on shore: {wood_pixels}");
+            }
+            eprintln!("Urban water RGB {mean:?}");
+            for (v, target) in mean.into_iter().zip([51., 57., 80.]) {
+                assert!((v-target).abs() < 3., "urban water cast: {mean:?}");
+            }
+        }
         let water_changes = |a: usize, b: usize| frames[a].chunks_exact(4)
             .zip(frames[b].chunks_exact(4)).skip(960 * 300)
             .filter(|(a, b)| a[1].abs_diff(b[1]) > 4).count();
         assert!(water_changes(6, 7) > 200, "swimmer wake missing");
         assert!(water_changes(7, 8) > 10000, "surface stayed static");
         assert!(frames[6][..960*160*4] == frames[7][..960*160*4], "wake reached the sky");
+        if count > 0 {
+            assert!(water_changes(first_bridge, first_bridge+1) > 1000, "identical high bridges");
+            assert!(water_changes(first_bridge+2, first_bridge+3) > 1000, "identical low bridges");
+        }
         assert!(water_changes(9, 10) > 100, "swimmer skins identical");
         // Detect accidental double sRGB decoding on the foreground rig.
         for i in 11..=13 {
@@ -5932,7 +6661,7 @@ mod tests {
                 .skip(960 * 340).filter(|(p, q)| p != q && p[0] > 55 && p[1] > 55).count();
             assert!(bright > 2500, "dark foreground rig {} ({bright})", rigs[i-9].0);
         }
-        for i in 9..frames.len() {
+        for i in 9..first_bridge {
             assert!(water_changes(8, i) > 500, "missing rig {}", rigs[i-9].0);
         }
     }

@@ -459,7 +459,16 @@ struct WaterSample {
     normal: vec3<f32>,
 };
 
-fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample {
+// The urban TMP water ramp contains gray, violet and green samples too.
+// Test the encoded, untinted palette colors only on coast subtiles.
+fn shore_water(tex: vec4<f32>) -> bool {
+    let c = tex.rgb * 255.0;
+    let cool = c.b >= c.r - 1.0 && c.b >= c.g * 0.81 && c.b >= 58.0;
+    let charcoal = abs(c.r-c.g) < 2.0 && abs(c.g-c.b) < 2.0 && c.b >= 49.0;
+    return tex.a >= 0.96 && max(c.r,c.g) <= 100.0 && c.b <= 110.0 && (cool || charcoal);
+}
+
+fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) -> WaterSample {
     let p = pos.xz;
     let t = cam.sky_params.x;
     let delta = cam.water_eye.xyz - pos;
@@ -467,18 +476,28 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample {
     let view = delta / distance_eye;
     let detail = 1.0 - smoothstep(6.0, 30.0, distance_eye);
     let deep = smoothstep(0.0, 4.3, shore);
-    let flow = vec2<f32>(0.34, -0.22) * t;
-    let chop = sky_noise(p * 2.7 + flow);
-    let crosswind = sky_noise(p * 4.3 - flow.yx * 1.7);
-    let swell = dot(p, vec2<f32>(2.6, 4.9)) - 1.8*t + chop*2.1;
-    let ripple = dot(p, vec2<f32>(-7.2, 10.7)) + 2.4*t + crosswind*3.2;
-    var slope = vec2<f32>(0.038,0.067)*cos(swell) + vec2<f32>(-0.045,0.058)*cos(ripple)
-        + (vec2<f32>(chop, crosswind)-0.5)*0.15;
+    // Short, interleaved wave trains as in the native animated sea tiles.
+    // Filter the shortest waves in the distance to avoid sparkling at RTS zoom.
+    let flow = vec2<f32>(0.43, -0.31) * t;
+    let drift = vec2<f32>(
+        sky_noise(p*0.93 + flow*0.47),
+        sky_noise(p*1.67 - flow.yx*0.68)) - 0.5;
+    let q_wave = p + drift * 0.19;
+    let chop = sky_noise(q_wave * vec2<f32>(5.4,8.1) + flow);
+    let crosswind = sky_noise(q_wave * vec2<f32>(8.3,11.1) - flow.yx * 1.6);
+    let swell = dot(q_wave, vec2<f32>(5.6, 10.7)) - 2.0*t + chop*3.6;
+    let ripple = dot(q_wave, vec2<f32>(-14.7, 23.4)) + 2.9*t + crosswind*4.1;
+    let short_wave = 1.0 - smoothstep(14.0, 55.0, distance_eye);
+    var slope = vec2<f32>(0.030,0.049)*cos(swell)
+        + vec2<f32>(-0.036,0.049)*cos(ripple)*short_wave
+        + (vec2<f32>(chop, crosswind)-0.5)*0.14;
+    var fine = 0.0;
     if detail > 0.001 {
-        let silk = sky_noise(p * vec2<f32>(8.0, 17.0) + flow*3.2);
-        slope += detail * (vec2<f32>(silk-0.5, sin(ripple*2.1 + 5.0*silk)) * 0.094);
+        let silk = sky_noise(p * vec2<f32>(17.0, 29.0) + flow*3.2);
+        fine = sin(ripple*1.97 + 5.0*silk - t*1.8) * detail;
+        slope += vec2<f32>((silk-0.5)*detail, fine) * 0.066;
     }
-    slope *= (0.54 + 0.46 * detail) * (0.8 + 0.2 * deep);
+    slope *= (0.60 + 0.40 * detail) * (0.8 + 0.2 * deep);
     var froth = 0.0;
     for (var i = 0u; i < u32(cam.water_params.z); i++) {
         let source = cam.waves[i];
@@ -519,17 +538,34 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample {
     }
     let light = smoothstep(0.24,1.0,cam.sky_params.z);
     let snow = cam.sky_params.w == 1.0;
-    let shallow = select(vec3<f32>(0.12,0.58,0.61),vec3<f32>(0.28,0.58,0.67),snow);
-    let ocean = select(vec3<f32>(0.034,0.25,0.44),vec3<f32>(0.08,0.26,0.40),snow);
-    let base = mix(shallow,ocean,deep) * tint * (0.92+0.15*chop+0.055*sin(swell));
-    let fresnel = 0.12 + 0.56 * pow(1.0-clamp(dot(n,view),0.0,1.0),4.0);
-    var rgb = mix(base,reflected,fresnel);
+    // Air -> water. Refract the shallow bed pattern, not the sky or the
+    // above-water model reflection. The shore field approximates optical depth.
+    const IOR: f32 = 1.333;
+    const R0: f32 = ((IOR-1.0)/(IOR+1.0))*((IOR-1.0)/(IOR+1.0));
+    let transmitted = refract(-view, n, 1.0/IOR);
+    let bed = p + transmitted.xz * (0.10+0.67*deep) / max(-transmitted.y,0.25);
+    let bed_tone = (sky_noise(bed*3.7)-0.5) * (1.0-deep);
+    // Urban daytime RGB reference (51,57,80), including reflected sky.
+    // Keep the same dark indigo at cell boundaries and on mixed shore pixels.
+    let overhead = smoothstep(0.24,0.66,view.y);
+    let ocean = select(vec3<f32>(45.0,49.0,73.0), vec3<f32>(55.0,66.0,88.0),snow)/255.0;
+    let shallow = ocean + vec3<f32>(0.008,0.016,0.012)*(1.0-0.78*overhead);
+    let facets = 0.31*sin(swell) + 0.22*sin(ripple)*short_wave + 0.17*fine
+        + 0.73*(chop-0.5) + 0.38*(crosswind-0.5);
+    let crest = smoothstep(0.22,0.90,facets+0.30*(crosswind-0.5));
+    let base = mix(shallow,ocean,deep) * (0.99 + 0.02*chop + 0.045*bed_tone);
+    let facets_rgb = vec3<f32>(0.048,0.058,0.074) * facets;
+    let fresnel = R0 + (1.0-R0)*pow(1.0-clamp(dot(n,view),0.0,1.0),5.0);
+    let shine = mix(0.70,0.48,overhead);
+    var rgb = mix((base + facets_rgb + grain)*tint,reflected,fresnel*shine);
+    rgb += vec3<f32>(0.025,0.031,0.048) * crest * tint;
     let spec = max(0.0,dot(normalize(cam.sun_dir.xyz),ray));
-    rgb += vec3<f32>(1.0,0.94,0.78)*light*(0.12*pow(spec,45.0)+0.57*pow(spec,520.0));
-    let front = 0.12 + 0.11*sin(swell*0.63) + (crosswind-0.5)*0.19;
-    let foam = (1.0-smoothstep(0.02,0.16,abs(shore-front))) * (0.23+0.47*chop);
+    rgb += vec3<f32>(1.0,0.94,0.78)*light*(1.0-overhead*0.93)
+        *(0.09*pow(spec,45.0)+0.43*pow(spec,520.0));
+    // Shore distance is measured at grid corners, so it must not be
+    // used to paint a white line around every whole water cell.
     let white = mix(vec3<f32>(0.29,0.46,0.58),vec3<f32>(0.87,0.98,1.0),light);
-    return WaterSample(mix(rgb, white, clamp(froth + foam,0.0,0.89)),n);
+    return WaterSample(mix(rgb, white, clamp(froth,0.0,0.89)),n);
 }
 
 @fragment
@@ -548,11 +584,14 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     }
     var n = normalize(in.normal);
     var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
-    // Retain the sand and rock pixels in mixed shoreline tiles.
-    let wet = in.water.x > 0.5 && (in.water.x < 1.5 ||
-        (tex.b > tex.r + 0.09 && tex.b > tex.g + 0.035 && !is_key_blue));
-    if wet {
-        let water = water_surface(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), in.water.y, in.tint);
+    let native_water = shore_water(tex);
+    if in.water.x > 0.5 && (in.water.x < 1.5 || native_water) {
+        // Use the source only for fine palette variation. A bridge or dry
+        // fallback tile must never tint the water beneath its deck.
+        let mean = select(vec3<f32>(66.,68.,89.),vec3<f32>(57.,59.,83.),cam.sky_params.w == 3.0);
+        let residual = clamp(tex.rgb - mean/255.0, vec3<f32>(-0.085), vec3<f32>(0.085));
+        let grain = select(vec3<f32>(0.), residual * 0.67, native_water);
+        let water = water_surface(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), in.water.y, in.tint, grain);
         styled = water.color;
         n = water.normal;
     }
@@ -877,6 +916,7 @@ struct MeshVertexOut {
     @location(4) @interpolate(flat) house_rgb: vec4<f32>,
     @location(5) world_y: f32,
     @location(6) @interpolate(flat) material_id: u32,
+    @location(7) local: vec4<f32>,
 };
 
 @vertex
@@ -904,23 +944,108 @@ fn vs_mesh(vert: MeshVertexIn, inst: MeshInstanceIn) -> MeshVertexOut {
     out.world_xz = world_pos.xz;
     out.material_id = u32(max(0.0,floor(inst.house_rgb.w*0.25)));
     out.world_y = world_pos.y;
+    let longitudinal = model[0].xz / max(length(model[0].xz),0.00001);
+    out.local = vec4<f32>(local_pos, dot(world_pos.xz,longitudinal));
     out.house_rgb = vec4<f32>(inst.house_rgb.rgb,inst.house_rgb.w-f32(out.material_id)*4.0);
     return out;
 }
 
+// Only the wear, tint and damage footprint come from the active SHP.
+// The road, paint, curb, steel work and separate timber boards are geometry.
+fn bridge_uv(in: MeshVertexOut) -> vec2<f32> {
+    let width = abs(in.house_rgb.z);
+    let dir = sign(in.house_rgb.z);
+    let along = in.local.x * 0.91;
+    let across = in.local.z * (width-0.095) / max(width,1.0);
+    let pixel = vec2<f32>(30.0*(along-dir*across),15.0*(dir*along+across));
+    return in.house_rgb.xy + pixel / vec2<f32>(textureDimensions(t_terrain));
+}
+
+fn bridge_finish(in: MeshVertexOut, n: vec3<f32>, sample_rgb: vec3<f32>, footprint: f32) -> vec3<f32> {
+    let part = u32(round(in.uv.x));
+    let x = in.local.w;
+    let z = in.local.z;
+    let y = in.local.y;
+    let half = abs(in.house_rgb.z);
+    let up = max(0.0,n.y);
+    let face = vec2<f32>(x+z, y);
+    let plane = mix(face,vec2<f32>(x,z),abs(n.y));
+    let focus = 1.0-smoothstep(0.007,0.048,footprint);
+    let grit = (sky_noise(plane*118.0)-0.5)*focus;
+    let stain = sky_noise(plane*vec2<f32>(3.8,5.1))-0.5;
+    let worn = clamp(dot(sample_rgb,vec3<f32>(0.30,0.59,0.11))-0.36,-0.22,0.30);
+    let edge = half-abs(z);
+    var albedo = vec3<f32>(0.19,0.18,0.17);
+    if part <= 3u || part == 12u {
+        let board = floor(x*3.0);
+        let seed = sky_hash(vec2<f32>(board,sign(z)*6.0));
+        var grain_uv = vec2<f32>(x,z+y);
+        if part == 1u {
+            grain_uv = vec2<f32>(z, x+y+seed);
+        } else if part == 12u {
+            grain_uv = vec2<f32>(y, x+z);
+        }
+        let warp = sky_noise(grain_uv*vec2<f32>(1.6,8.5));
+        let ring = grain_uv.y*53.0+1.4*warp;
+        let fiber = sky_noise(vec2<f32>(grain_uv.x*3.0,ring))-0.5;
+        let streak = sin(ring*2.4 + 2.0*warp)*focus;
+        let oak = select(vec3<f32>(0.44,0.28,0.164),vec3<f32>(0.475,0.357,0.244),part==1u);
+        let tone = 0.96 + 0.48*fiber + 0.072*streak + 0.20*stain + 0.14*grit;
+        albedo = oak * tone;
+        if part == 1u {
+            let seam = abs(fract(x*3.0)-0.5);
+            let shadow = smoothstep(0.0,0.32,edge)*smoothstep(0.03,0.19,abs(z));
+            albedo *= (0.78+0.43*seed) * (0.69+0.31*shadow) * (1.0-0.76*smoothstep(0.30,0.48,seam));
+            albedo += vec3<f32>(0.08,0.064,0.05)*worn;
+        } else if part == 3u {
+            albedo = vec3<f32>(0.664,0.422,0.252)*tone;
+        } else if part == 12u {
+            albedo *= 0.59+0.41*smoothstep(-1.57,-1.10,y);
+        }
+    } else if part == 4u || part == 8u {
+        let steel = select(vec3<f32>(0.245,0.242,0.238),vec3<f32>(0.68,0.70,0.715),part==8u);
+        albedo = steel*(0.91+0.16*up+0.11*stain+0.11*grit);
+    } else if part == 5u || part == 7u {
+        let speckle = sky_noise(plane*32.0)-0.5;
+        let stone = select(vec3<f32>(0.644,0.639,0.615),vec3<f32>(0.762,0.755,0.718),part==7u);
+        let runoff = sky_noise(face*vec2<f32>(17.,2.1))-0.5;
+        albedo = stone * (0.98+0.09*stain+0.13*grit+0.085*speckle+0.09*runoff*(1.-up));
+        if part == 7u {
+            albedo *= 0.82+0.18*smoothstep(0.04,0.21,edge);
+        }
+    } else if part == 6u {
+        let wheel = abs(fract(z*1.4)-0.5);
+        let track = smoothstep(0.06,0.13,abs(wheel-0.26));
+        let asphalt = vec3<f32>(0.235,0.243,0.260);
+        let gravel = sky_noise(plane*47.0)-0.5;
+        albedo = asphalt + vec3<f32>(0.11*grit+0.066*gravel+0.043*stain+0.086*worn+0.024*track);
+    } else if part == 9u || part == 10u {
+        let paint = select(vec3<f32>(0.83,0.82,0.76),vec3<f32>(0.86,0.647,0.17),part==10u);
+        albedo = paint * (0.92+0.19*grit+0.13*stain);
+    }
+    // Contact darkening at the bearing, underside and waterline.
+    let ambient = 0.66+0.34*smoothstep(-0.51,0.03,y);
+    return albedo * ambient * in.uv.y * (0.82+0.18*up);
+}
+
+
 @fragment
 fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(t_terrain, s_terrain, in.uv);
+    let bridge = in.material_id == 5u || in.material_id == 6u;
+    let tex = textureSample(t_terrain, s_terrain, select(in.uv,bridge_uv(in),bridge));
+    let footprint = length(fwidth(in.world_xz));
     if cam.water_params.y > 0.5 && in.world_y < cam.water_params.x - 0.01 { discard; }
-    if tex.a < 0.05 {
-        discard;
-    }
+    let part = u32(max(0.,round(in.uv.x)));
+    let deck = part == 1u || part == 6u || part == 7u || part == 9u || part == 10u;
+    if tex.a < 0.05 && (!bridge || deck) { discard; }
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
-    // The mipmapped GLB sampler has already decoded the sRGB source.
-    // First-person materials use the same display-space ramps as the VXL.
     var base_rgb = tex.rgb;
-    if cam.fog_info.w > 0.5 { base_rgb = srgb_encode(tex.rgb); }
+    if bridge {
+        base_rgb = bridge_finish(in,n,srgb_encode(tex.rgb),footprint);
+    } else if cam.fog_info.w > 0.5 {
+        base_rgb = srgb_encode(tex.rgb);
+    }
     var paint_coverage = 0.0;
     if in.house_rgb.w > 2.5 {
         let lum = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
@@ -957,11 +1082,12 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
         );
     }
     let fog = sample_fog_factor(in.world_xz);
-    let kind = surface_kind(in.material_id,base_rgb,paint_coverage > 0.1,tex.a);
+    let bridge_kind = select(2u,4u,part == 4u || part == 8u);
+    let kind = select(surface_kind(in.material_id,base_rgb,paint_coverage > 0.1,tex.a),bridge_kind,bridge);
     styled = material_response(styled,base_rgb*in.tint_alpha.rgb,n,kind);
     let pos = vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y);
     let lit = clamp(combat_light(pos,n,styled,kind,fog) * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), tex.a * in.tint_alpha.a);
+    return vec4<f32>(srgb_decode(lit), select(tex.a,1.0,bridge) * in.tint_alpha.a);
 }
 
 // ============================================================================
@@ -1221,5 +1347,9 @@ fn fs_shadow_voxel(in: VoxelVertexOut) {
 
 @fragment
 fn fs_shadow_mesh(in: MeshVertexOut) {
-    if textureSample(t_terrain, s_terrain, in.uv).a * in.tint_alpha.a < 0.55 { discard; }
+    let bridge = in.material_id == 5u || in.material_id == 6u;
+    let alpha = textureSample(t_terrain, s_terrain, select(in.uv,bridge_uv(in),bridge)).a;
+    let part = u32(max(0.,round(in.uv.x)));
+    let deck = part == 1u || part == 6u || part == 7u || part == 9u || part == 10u;
+    if (!bridge || deck) && alpha * in.tint_alpha.a < 0.55 { discard; }
 }
