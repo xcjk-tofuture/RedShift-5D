@@ -188,6 +188,7 @@ impl Simulation {
             type_tech_levels: TypeTechLevels::default(),
             rule_handles: None,
             player_rts: None,
+            player_rts_tier: super::RtsAiTier::Pro,
             fps_controlled_entity: None,
             fps_recent_target: None,
             fps_viewer_house: None,

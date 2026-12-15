@@ -127,7 +127,7 @@ mod master_frame;
 mod player_rts;
 #[cfg(all(test, tests_sim_world_p_s))]
 mod player_rts_diagnostics;
-pub use player_rts::{RtsDirective, RtsTarget, player_rts_zone_radii};
+pub use player_rts::{RtsAiTier, RtsDirective, RtsTarget, player_rts_zone_radii};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use master_frame::FrameStep;
 mod load_object_lifecycle;
@@ -810,6 +810,9 @@ pub struct Simulation {
     /// Local skirmish controller assignment, reset with direct input on load.
     #[serde(skip)]
     player_rts: Option<player_rts::PlayerRts>,
+    /// Selected AI skill tier persisted across delegation toggles (Novice / Standard / Pro).
+    #[serde(skip)]
+    player_rts_tier: player_rts::RtsAiTier,
     /// Entity currently piloted directly by the standalone 3D FPS mode (unhashed, non-serialized).
     #[serde(skip)]
     pub(crate) fps_controlled_entity: Option<u64>,
