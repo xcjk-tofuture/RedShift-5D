@@ -1329,7 +1329,8 @@ fn fs_fx_solid(in: FxVertexOut) -> @location(0) vec4<f32> {
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     let ndotl = max(dot(n, normalize(cam.sun_dir.xyz)), 0.0);
-    let shade = cam.params.z + cam.params.w * ndotl;
+    let shade = select(cam.params.z + cam.params.w * ndotl,
+        0.84 + 0.16 * abs(dot(n, normalize(cam.sun_dir.xyz))), in.uv.y < -10.5);
     let lit = clamp(in.color.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(srgb_decode(lit), in.color.a);
 }

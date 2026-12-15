@@ -734,10 +734,9 @@ fn naval_stealth_submerge_frac(
     }
 }
 
-/// Represent active building garrisoning or transport cargo directly on 3D models:
-/// fortified sandbags, illuminated firing ports, rooftop house-color pennant, and cargo pips.
-#[allow(clippy::too_many_arguments)]
-fn push_garrison_model_visual_3d(
+/// World-space cargo indicators belong only to transports. The occupied
+/// facade and low sandbags are drawn with the building's own VXL transform.
+fn push_transport_cargo_3d(
     solid_verts: &mut Vec<FxVertex3D>,
     add_verts: &mut Vec<FxVertex3D>,
     wmin: Vec3,
@@ -745,229 +744,32 @@ fn push_garrison_model_visual_3d(
     ground_y: f32,
     house_rgb: [f32; 3],
     occ_cur: u16,
-    occ_max: u16,
-    is_structure: bool,
-    now_secs: f32,
 ) {
-    if occ_cur == 0 {
-        return;
-    }
     let cx = (wmin.x + wmax.x) * 0.5;
     let cz = (wmin.z + wmax.z) * 0.5;
-    let hx = ((wmax.x - wmin.x) * 0.5).max(0.32);
-    let hz = ((wmax.z - wmin.z) * 0.5).max(0.32);
-    let base_y = wmin.y.min(ground_y).max(ground_y - 0.05);
     let top_y = wmax.y.max(ground_y + 0.45);
-    let fill = (f32::from(occ_cur) / f32::from(occ_max.max(1))).clamp(0.15, 1.0);
-
-    if !is_structure {
-        // Transport roof cargo rack + glowing house-tinted passenger pips
-        let slots = occ_cur.min(6) as usize;
-        let step = 0.12_f32;
-        let span = (slots as f32 - 1.0) * step;
-        let rack_y = top_y + 0.05;
-        for i in 0..slots {
-            let ox = cx + i as f32 * step - span * 0.5;
-            let pmin = Vec3::new(ox - 0.04, rack_y, cz - 0.05);
-            let pmax = Vec3::new(ox + 0.04, rack_y + 0.07, cz + 0.05);
-            push_box_prism_3d(solid_verts, pmin, pmax, [0.16, 0.20, 0.24, 0.96]);
-            push_box_prism_3d(
-                add_verts,
-                pmin + Vec3::new(0.01, 0.04, 0.01),
-                pmax + Vec3::new(-0.01, 0.02, -0.01),
-                [house_rgb[0].max(0.35), house_rgb[1].max(0.65), house_rgb[2].max(0.45), 0.90],
-            );
-        }
-        return;
-    }
-
-    // 1. Perimeter 3D fortified sandbags & timber stakes around building base
-    let tiers = if fill >= 0.65 { 2 } else { 1 };
-    let bag_h = 0.11_f32;
-    let bag_pad = 0.09_f32;
-    let sandbag_cols = [
-        [0.64, 0.57, 0.39, 0.98],
-        [0.54, 0.48, 0.33, 0.98],
-    ];
-    for t in 0..tiers {
-        let y0 = base_y + (t as f32) * bag_h;
-        let y1 = y0 + bag_h * 0.92;
-        let inset = (t as f32) * 0.025;
-        let sx = (hx + bag_pad - inset).max(0.30);
-        let sz = (hz + bag_pad - inset).max(0.30);
-        let wall_thick = 0.08_f32;
-        let col = sandbag_cols[t % sandbag_cols.len()];
+    // Transport roof cargo rack + glowing house-tinted passenger pips
+    let slots = occ_cur.min(6) as usize;
+    let step = 0.12_f32;
+    let span = (slots as f32 - 1.0) * step;
+    let rack_y = top_y + 0.05;
+    for i in 0..slots {
+        let ox = cx + i as f32 * step - span * 0.5;
+        let pmin = Vec3::new(ox - 0.04, rack_y, cz - 0.05);
+        let pmax = Vec3::new(ox + 0.04, rack_y + 0.07, cz + 0.05);
+        push_box_prism_3d(solid_verts, pmin, pmax, [0.16, 0.20, 0.24, 0.96]);
         push_box_prism_3d(
-            solid_verts,
-            Vec3::new(cx - sx, y0, cz + sz - wall_thick),
-            Vec3::new(cx + sx, y1, cz + sz),
-            col,
-        );
-        push_box_prism_3d(
-            solid_verts,
-            Vec3::new(cx - sx, y0, cz - sz),
-            Vec3::new(cx + sx, y1, cz - sz + wall_thick),
-            col,
-        );
-        push_box_prism_3d(
-            solid_verts,
-            Vec3::new(cx + sx - wall_thick, y0, cz - sz + wall_thick),
-            Vec3::new(cx + sx, y1, cz + sz - wall_thick),
-            col,
-        );
-        push_box_prism_3d(
-            solid_verts,
-            Vec3::new(cx - sx, y0, cz - sz + wall_thick),
-            Vec3::new(cx - sx + wall_thick, y1, cz + sz - wall_thick),
-            col,
+            add_verts,
+            pmin + Vec3::new(0.01, 0.04, 0.01),
+            pmax + Vec3::new(-0.01, 0.02, -0.01),
+            [house_rgb[0].max(0.35), house_rgb[1].max(0.65), house_rgb[2].max(0.45), 0.90],
         );
     }
+}
 
-    // 2. Timber nailed across the wall openings, above the sandbag cover.
-    let wall_height = top_y - base_y;
-    let port_y = base_y + (wall_height * 0.48).clamp(0.25, 1.6);
-    let plank_colors = [
-        [0.57, 0.39, 0.22, 1.0],
-        [0.49, 0.33, 0.19, 1.0],
-        [0.61, 0.43, 0.25, 1.0],
-        [0.44, 0.29, 0.17, 1.0],
-    ];
-    for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
-        let along = Vec3::Y.cross(side);
-        let across_x = side.x != 0.0;
-        let depth = if across_x { hx } else { hz };
-        let width = if across_x { hz } else { hx };
-        let bay_offsets: &[f32] = if width >= 0.85 { &[-0.38, 0.38] } else { &[0.0] };
-        let half_plank = if bay_offsets.len() > 1 {
-            (width * 0.33).clamp(0.18, 0.44)
-        } else {
-            (width * 0.64).clamp(0.21, 0.66)
-        };
-        let plank_size = along.abs() * half_plank + side.abs() * 0.025 + Vec3::Y * 0.044;
-        for (bay_idx, bay_frac) in bay_offsets.iter().enumerate() {
-            let face = Vec3::new(cx, port_y, cz)
-                + side * (depth + 0.022)
-                + along * (bay_frac * width);
-            // Vertical backing cleats behind the boarded planks
-            for cleat_side in [-0.72_f32, 0.72] {
-                let cleat_ctr = face + along * (cleat_side * half_plank) - side * 0.01 + Vec3::Y * 0.07;
-                let cleat_ext = along.abs() * 0.032 + side.abs() * 0.018 + Vec3::Y * 0.22;
-                push_box_prism_3d(solid_verts, cleat_ctr - cleat_ext, cleat_ctr + cleat_ext, [0.39, 0.26, 0.15, 1.0]);
-            }
-            for (row, color) in plank_colors.iter().enumerate() {
-                let stagger = if (row + bay_idx) % 2 == 0 { 0.035 } else { -0.035 };
-                let center = face
-                    + Vec3::Y * (-0.095 + 0.112 * row as f32)
-                    + along * stagger;
-                push_box_prism_3d(solid_verts, center - plank_size, center + plank_size, *color);
-                for end in [-1.0_f32, 1.0] {
-                    let nail = center + along * (end * (half_plank - 0.055)) + side * 0.026;
-                    push_box_prism_3d(
-                        solid_verts,
-                        nail - Vec3::splat(0.014),
-                        nail + Vec3::splat(0.014),
-                        [0.17, 0.19, 0.20, 1.0],
-                    );
-                }
-            }
-        }
-    }
-
-    // Keep the garrison trim low and just outside the sandbags so it remains
-    // readable from above without adding a colored frame to the roof.
-    let stripe_color = [house_rgb[0], house_rgb[1], house_rgb[2], 1.0];
-    let stripe_y = ground_y + 0.028;
-    let stripe_offset = bag_pad + 0.035;
-    for side in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
-        let across_x = side.x != 0.0;
-        let depth = if across_x { hx } else { hz };
-        let width = if across_x { hz } else { hx };
-        let center = Vec3::new(cx, stripe_y, cz) + side * (depth + stripe_offset);
-        let extent = side.abs() * 0.035
-            + Vec3::Y * 0.023
-            + Vec3::Y.cross(side).abs() * (width + stripe_offset + 0.035);
-        push_box_prism_3d(solid_verts, center - extent, center + extent, stripe_color);
-    }
-
-    // Fortified gun-port shutters and house-colored embrasure slits.
-    let ports_per_side = usize::from(occ_cur.min(6).div_ceil(2)).clamp(1, 3);
-    let glow_pulse = 0.72 + 0.28 * (now_secs * 3.8 + cx * 0.7).sin();
-    let slit_col = [house_rgb[0], house_rgb[1], house_rgb[2], 0.92 * glow_pulse];
-    for p in 0..ports_per_side {
-        let frac = if ports_per_side == 1 {
-            0.0
-        } else {
-            (p as f32 / (ports_per_side - 1) as f32) * 2.0 - 1.0
-        };
-        let px = cx + frac * (hx * 0.52);
-        let pz = cz + frac * (hz * 0.52);
-        for z_face in [cz + hz + 0.02, cz - hz - 0.02] {
-            push_box_prism_3d(
-                solid_verts,
-                Vec3::new(px - 0.09, port_y - 0.05, z_face - 0.02),
-                Vec3::new(px + 0.09, port_y + 0.05, z_face + 0.02),
-                [0.18, 0.20, 0.22, 0.98],
-            );
-            push_box_prism_3d(
-                add_verts,
-                Vec3::new(px - 0.06, port_y - 0.02, z_face - 0.028),
-                Vec3::new(px + 0.06, port_y + 0.02, z_face + 0.028),
-                slit_col,
-            );
-        }
-        for x_face in [cx + hx + 0.02, cx - hx - 0.02] {
-            push_box_prism_3d(
-                solid_verts,
-                Vec3::new(x_face - 0.02, port_y - 0.05, pz - 0.09),
-                Vec3::new(x_face + 0.02, port_y + 0.05, pz + 0.09),
-                [0.18, 0.20, 0.22, 0.98],
-            );
-            push_box_prism_3d(
-                add_verts,
-                Vec3::new(x_face - 0.028, port_y - 0.02, pz - 0.06),
-                Vec3::new(x_face + 0.028, port_y + 0.02, pz + 0.06),
-                slit_col,
-            );
-        }
-    }
-
-    // Rooftop banner and 3D capacity pips.
-    let mast_x = cx;
-    let mast_z = cz;
-    let mast_top = top_y + 0.85;
-    push_box_prism_3d(
-        solid_verts,
-        Vec3::new(mast_x - 0.025, top_y - 0.05, mast_z - 0.025),
-        Vec3::new(mast_x + 0.025, mast_top, mast_z + 0.025),
-        [0.72, 0.76, 0.80, 0.98],
-    );
-    let flutter = (now_secs * 5.2 + cx * 0.4 + cz * 0.3).sin() * 0.05;
-    push_box_prism_3d(
-        solid_verts,
-        Vec3::new(mast_x + 0.02, mast_top - 0.32, mast_z - 0.035 + flutter * 0.4),
-        Vec3::new(mast_x + 0.57, mast_top - 0.02, mast_z + 0.035 + flutter),
-        [house_rgb[0], house_rgb[1], house_rgb[2], 0.98],
-    );
-    let pip_cap = occ_max.max(occ_cur).min(10) as usize;
-    let pip_step = 0.085_f32;
-    let pip_span = (pip_cap as f32 - 1.0) * pip_step;
-    let pip_y = top_y + 0.06;
-    for i in 0..pip_cap {
-        let px = mast_x + i as f32 * pip_step - pip_span * 0.5;
-        let occupied = i < usize::from(occ_cur);
-        let pmin = Vec3::new(px - 0.028, pip_y, mast_z + 0.08);
-        let pmax = Vec3::new(px + 0.028, pip_y + 0.06, mast_z + 0.14);
-        if occupied {
-            push_box_prism_3d(
-                add_verts,
-                pmin,
-                pmax,
-                [house_rgb[0], house_rgb[1], house_rgb[2], 0.92],
-            );
-        } else {
-            push_box_prism_3d(solid_verts, pmin, pmax, [0.14, 0.17, 0.21, 0.85]);
-        }
-    }
+fn occupied_facade(id: &str, occupants: u16, damaged: bool, building: bool) -> Option<String> {
+    (building && occupants > 0 && !damaged && id.starts_with("CA"))
+        .then(|| format!("{id}_GARRISON"))
 }
 
 fn infantry_rig(id: &str) -> &str {
@@ -3491,6 +3293,30 @@ pub(super) fn render_3d_tactical_pass(
                     let attacking = rec_active
                         || (i64::from(sim.session().binary_frame()) - entity.last_fire_frame.frame())
                             <= 18;
+                    // Frame 2 in the stock civilian art replaces the regular
+                    // facade only while occupied and above the damage threshold.
+                    // Sparse additions are in the original building's model space.
+                    if cat == EntityCategory::Structure && fog_visible && civilian_garrison
+                        && let Some(facade) = occupied_facade(
+                            &upper_id, entity.passenger_role.occupants_count(),
+                            entity.health.current() <= object_type.map_or(0, |o| o.strength / 2),
+                            !entity.in_construction_bstate(),
+                        )
+                        && let Some((pieces, _, _)) =
+                            world_3d.custom_vxl_limbs_at_frame(device, &facade, 0)
+                    {
+                        for (idx, part) in pieces.into_iter().enumerate() {
+                            voxel_draws.push((
+                                VoxelMeshKey::new(&facade, 0, 0, idx),
+                                VoxelInstanceGpu {
+                                    model: (anchor * body_rot * part).to_cols_array_2d(),
+                                    tint_alpha: draw_vxl_tint_alpha,
+                                    remap_and_pal: [remap_row, material],
+                                    slice_params,
+                                },
+                            ));
+                        }
+                    }
                     let mut muzzle_pose = pose_extra_rot;
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
                         if is_nuke_silo && limb_idx == 1 && nuke_open_frame <= 0 {
@@ -4919,7 +4745,9 @@ pub(super) fn render_3d_tactical_pass(
                     None
                 };
                 if fog_visible
-                    && let Some((occ_cur, occ_max)) = garrison
+                    && (cat == EntityCategory::Unit
+                        || (cat == EntityCategory::Structure && !entity.in_construction_bstate()))
+                    && let Some((occ_cur, _)) = garrison
                     && occ_cur > 0
                 {
                     let (gmin, gmax) = if entity_aabb_min.x.is_finite() && entity_aabb_max.x.is_finite() {
@@ -4932,18 +4760,16 @@ pub(super) fn render_3d_tactical_pass(
                             Vec3::new(entity_cx + hw, entity_max_y.max(ground_y_center + 0.5), entity_cz + hh),
                         )
                     };
-                    push_garrison_model_visual_3d(
-                        &mut fx_solid_verts,
-                        &mut fx_add_verts,
-                        gmin,
-                        gmax,
-                        ground_y_center,
-                        house_rgb,
-                        occ_cur,
-                        occ_max,
-                        cat == EntityCategory::Structure,
-                        now_secs as f32,
-                    );
+                    if cat == EntityCategory::Structure {
+                        crate::render::world_3d_fx::push_occupied_marker(
+                            &mut fx_solid_verts, gmin, gmax, ground_y_center, house_rgb, now_secs as f32,
+                        );
+                    } else {
+                        push_transport_cargo_3d(
+                            &mut fx_solid_verts, &mut fx_add_verts, gmin, gmax, ground_y_center,
+                            house_rgb, occ_cur,
+                        );
+                    }
                 }
                 hud_anchors.push((
                     shp_anchor_idx,
@@ -7973,28 +7799,15 @@ mod tests {
     }
 
     #[test]
-    fn garrison_boarded_planks_cover_multiple_bays_and_tiers() {
-        let mut solid = Vec::new();
-        let mut add = Vec::new();
-        push_garrison_model_visual_3d(
-            &mut solid,
-            &mut add,
-            Vec3::new(10.0, 0.0, 10.0),
-            Vec3::new(12.0, 1.6, 12.0),
-            0.0,
-            [0.2, 0.5, 1.0],
-            4,
-            10,
-            true,
-            1.0,
-        );
-        // 4 faces * 2 bays * (4 planks + 8 nails + 2 cleats) = 112 boxes * 36 verts = 4032 plank verts alone
-        // plus sandbags, trim, shutters, and flagpole.
-        assert!(
-            solid.len() > 3600,
-            "dense multi-bay timber planks should emit rich garrison geometry, got {} verts",
-            solid.len()
-        );
+    fn native_occupied_facades_follow_occupancy_and_damage() {
+        assert_eq!(occupied_facade("CACHIG03", 1, false, true).as_deref(), Some("CACHIG03_GARRISON"));
+        assert!(occupied_facade("CACHIG03", 0, false, true).is_none());
+        assert!(occupied_facade("CAHSE01", 3, true, true).is_none());
+        assert!(occupied_facade("NABNKR", 1, false, true).is_none());
+        assert!(occupied_facade("CAHSE02", 1, false, false).is_none());
+        assert_eq!(infantry_rig("JJET"), "JUMPJET");
+        assert_ne!(infantry_rig("LUNR"), infantry_rig("JUMPJET"));
+        assert_eq!(infantry_rig("PTROOP"), "YURI");
     }
 
     #[test]

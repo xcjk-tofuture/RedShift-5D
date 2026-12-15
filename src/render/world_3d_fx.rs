@@ -2255,6 +2255,91 @@ pub fn push_shockwave_ring(
     out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
 }
 
+/// A low house-colour skirt and a double-sided pennant remain visible when
+/// the authored facade has no boards or its windows face away from the camera.
+pub(crate) fn push_occupied_marker(
+    out: &mut Vec<FxVertex3D>,
+    min: Vec3,
+    max: Vec3,
+    ground: f32,
+    house: [f32; 3],
+    time: f32,
+) {
+    let start = out.len();
+    let middle = (min + max) * 0.5;
+    let center = Vec3::new(middle.x, ground, middle.z);
+    let hw = ((max.x - min.x) * 0.5).max(0.34) + 0.075;
+    let hz = ((max.z - min.z) * 0.5).max(0.34) + 0.075;
+    let shade = |gain: f32| [house[0] * gain, house[1] * gain, house[2] * gain, 1.0];
+    let y = Vec3::Y;
+    let lift = 0.024;
+    let span = (hw + hz).clamp(1.4, 4.8);
+    let h = 0.057 + span * 0.006;
+    for (side, depth, along, width) in [
+        (Vec3::Z, hz, Vec3::X, hw),
+        (-Vec3::Z, hz, -Vec3::X, hw),
+        (Vec3::X, hw, -Vec3::Z, hz),
+        (-Vec3::X, hw, Vec3::Z, hz),
+    ] {
+        let a = center + side * depth - along * width + y * lift;
+        let b = a + along * (2. * width);
+        let top = y * h;
+        let inset = side * 0.09;
+        push_fx_quad(out, a, b, b + top, a + top, shade(0.88));
+        push_fx_quad(
+            out,
+            a + top,
+            b + top,
+            b + top - inset,
+            a + top - inset,
+            shade(1.06),
+        );
+    }
+    let foot = Vec3::new(center.x, max.y.max(ground + 0.45), center.z);
+    let mut mast = |lo: Vec3, hi: Vec3, r: f32, c: [f32; 4]| {
+        for i in 0..6 {
+            let edge = |n: i32| {
+                let a = std::f32::consts::TAU * n as f32 / 6.;
+                Vec3::new(a.cos() * r, 0., a.sin() * r)
+            };
+            let a = edge(i);
+            let b = edge(i + 1);
+            push_fx_quad(out, lo + a, hi + a, hi + b, lo + b, c);
+        }
+    };
+    let tip = foot + y * (0.63 + span * 0.058);
+    mast(foot - y * 0.28, tip, 0.019, [0.66, 0.68, 0.69, 1.]);
+    mast(tip, tip + y * 0.052, 0.032, [0.88, 0.75, 0.39, 1.]);
+    let length = 0.46 + 0.079 * span;
+    let wind = time * 4.5 + center.x * 0.72 + center.z * 0.38;
+    let cloth = |u: f32, v: f32| {
+        let w = wind - u * 8.0 + v * 0.46;
+        tip + Vec3::new(
+            length * u,
+            -0.035 - v * length * 0.58 - 0.055 * u * u + 0.035 * w.sin() * u,
+            length * u * (0.32 + 0.18 * w.sin() + 0.06 * (w * 1.8).cos()),
+        )
+    };
+    for i in 0..10 {
+        let u = i as f32 / 10.;
+        for j in 0..3 {
+            let v = j as f32 / 3.;
+            let c = shade(0.93 + 0.12 * (wind - 8. * u).cos());
+            push_fx_quad(
+                out,
+                cloth(u, v),
+                cloth(u + 0.1, v),
+                cloth(u + 0.1, v + 1. / 3.),
+                cloth(u, v + 1. / 3.),
+                c,
+            );
+        }
+    }
+    for vert in &mut out[start..] {
+        vert.uv[1] = -11.;
+    }
+}
+
 /// Flat-shaded additive triangle. `uv.y = -10` selects the shader's plain-color
 /// branch, so a constructed 3D hull keeps its authored colour instead of the
 /// transverse beam / glow-disc falloff used by the other emitters.
