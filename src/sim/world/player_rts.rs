@@ -380,17 +380,17 @@ impl Simulation {
     pub fn player_rts_ai_tier(&self) -> RtsAiTier {
         self.player_rts
             .as_ref()
-            .map_or(RtsAiTier::Pro, |controller| controller.tier)
+            .map_or(self.player_rts_tier, |controller| controller.tier)
     }
 
     pub fn set_player_rts_ai_tier(&mut self, tier: RtsAiTier) -> bool {
         let Some(owner) = self.delegable_rts_owner() else {
             return false;
         };
-        let Some(controller) = self.player_rts.as_mut().filter(|rts| rts.owner == owner) else {
-            return false;
-        };
-        controller.tier = tier;
+        self.player_rts_tier = tier;
+        if let Some(controller) = self.player_rts.as_mut().filter(|rts| rts.owner == owner) {
+            controller.tier = tier;
+        }
         true
     }
 
@@ -467,7 +467,7 @@ impl Simulation {
         {
             self.player_rts = Some(PlayerRts {
                 owner,
-                tier: RtsAiTier::Pro,
+                tier: self.player_rts_tier,
                 directive: None,
                 attack: None,
                 defend: false,
@@ -10389,5 +10389,37 @@ mod tests {
             cmds.iter().any(|c| matches!(c, Command::Stop { entity_id } if *entity_id == mag)),
             "magnetron holding lifted enemy tank directly over enemy building must Stop to drop-crush it: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn ai_tier_selection_persists_before_and_across_rts_delegation_toggles() {
+        let rules_text = "[Countries]\n0=Americans\n[Americans]\nSide=GDI\n";
+        let (mut sim, _rules, _registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(rules_text);
+        let player = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(player, 0, Some(player), true, 0, 10));
+        sim.session.set_current_house_for_test(Some(player));
+        sim.session.set_game_mode(ScenarioGameMode::Campaign);
+        assert!(!sim.player_rts_delegated());
+        assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Pro);
+
+        // Player can change AI tier before turning RTS delegation on (e.g. Campaign Cooperative).
+        assert_eq!(sim.cycle_player_rts_ai_tier(), Some(RtsAiTier::Novice));
+        assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Novice);
+
+        // Enabling RTS delegation picks up the chosen tier.
+        assert!(sim.set_player_rts_delegated(true));
+        assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Novice);
+
+        // Cycling while delegated updates both active controller and persisted tier.
+        assert_eq!(sim.cycle_player_rts_ai_tier(), Some(RtsAiTier::Standard));
+        assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Standard);
+
+        // Disabling and re-enabling RTS delegation preserves Standard tier.
+        assert!(sim.set_player_rts_delegated(false));
+        assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Standard);
+        assert!(sim.set_player_rts_delegated(true));
+        assert_eq!(sim.player_rts_ai_tier(), RtsAiTier::Standard);
     }
 }

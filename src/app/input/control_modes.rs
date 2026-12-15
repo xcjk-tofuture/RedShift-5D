@@ -88,16 +88,6 @@ fn order_allowed_in_mode(order: AiOrder, controls_unit: bool) -> bool {
 
 pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool {
     let modifiers = state.match_state.input.hotkey_modifiers;
-    // Alt+7 cycles delegated AI skill tier: 新手 (Novice) -> 普通 (Standard) -> 专业 (Pro).
-    if key == KeyCode::Digit7
-        && modifiers.alt_key()
-        && !modifiers.control_key()
-        && !modifiers.shift_key()
-        && rts_delegated(state)
-        && !state.match_state.paused()
-    {
-        return cycle_rts_ai_tier(state);
-    }
     let Some(order) = ai_order_shortcut(
         key,
         modifiers.alt_key(),
@@ -470,39 +460,48 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
     camera_3d::apply_play_mode(state, previous);
     let msg = match mode {
         PlayMode::Manual => "已切换为手动 RTS 模式",
-        PlayMode::Cooperative => "已切换为协作模式 (AI 管理 RTS)",
-        PlayMode::Observer => "已切换为观察模式 (AI 托管)",
+        PlayMode::Cooperative => "已切换为协作模式 (AI 代理管理 RTS，ESC 可自由开关与调等级)",
+        PlayMode::Observer => "已切换为自动模式 (AI 全面托管，按 V/E 可附身单位实时观战，F5/右键切视角)",
     };
     crate::app::input::messages::post_selection_navigation_text(state, msg);
     true
 }
 
-/// Default campaign scenarios to Cooperative mode when RTS delegation is available.
+/// Default campaign scenarios to Cooperative mode with manual RTS (AI delegation off).
+/// The player can freely toggle AI RTS delegation and AI skill tier in the ESC menu.
 pub(crate) fn apply_campaign_default_mode(state: &mut AppState) {
     if state.match_state.match_diagnostics.is_replay_playback() || !modes_available(state) {
         return;
     }
-    let is_campaign = state
+    if !is_campaign_scenario(state) {
+        return;
+    }
+    let previous = play_mode(state);
+    if !set_rts_delegated(state, false) {
+        return;
+    }
+    state.match_state.input.control_mode.mode = PlayMode::Cooperative;
+    camera_3d::apply_play_mode(state, previous);
+    crate::app::input::messages::post_selection_navigation_text(
+        state,
+        "战役默认协作模式（未开启 AI 代理，可在 ESC 菜单自由开启 RTS 代理与调整 AI 等级）",
+    );
+}
+
+pub(crate) fn rts_ai_tier(state: &AppState) -> RtsAiTier {
+    state
         .match_state
         .sim_runtime
         .presentation()
-        .is_some_and(|runtime| {
-            runtime.simulation.session().game_mode()
-                == crate::sim::scenario_session::ScenarioGameMode::Campaign
-        });
-    if !is_campaign {
-        return;
-    }
-    if set_play_mode(state, PlayMode::Cooperative) {
-        crate::app::input::messages::post_selection_navigation_text(
-            state,
-            "战役默认协作模式：AI 托管基地与部队，V/E 第一人称控制友方，ESC 可切换回 RTS",
-        );
-    }
+        .map_or(RtsAiTier::Pro, |runtime| {
+            runtime.simulation.player_rts_ai_tier()
+        })
 }
 
 pub(crate) fn cycle_rts_ai_tier(state: &mut AppState) -> bool {
-    if !rts_delegated(state) {
+    if !modes_available(state)
+        || !matches!(play_mode(state), PlayMode::Cooperative | PlayMode::Observer)
+    {
         return false;
     }
     let updated = state
@@ -517,6 +516,7 @@ pub(crate) fn cycle_rts_ai_tier(state: &mut AppState) -> bool {
             RtsAiTier::Pro => "AI 等级已切换：专业（全微操：残血拉扯 + 反心控 + 磁电摔砸）",
         };
         crate::app::input::messages::post_selection_navigation_text(state, msg);
+        state.platform.window.request_redraw();
         true
     } else {
         false
@@ -530,9 +530,9 @@ pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
     let next_delegated = !rts_delegated(state);
     if set_rts_delegated(state, next_delegated) {
         let msg = if next_delegated {
-            "已交回 AI 管理 RTS"
+            "已开启 AI 代理管理 RTS"
         } else {
-            "已接回手动 RTS 控制权"
+            "已关闭 AI 代理，切回手动 RTS"
         };
         crate::app::input::messages::post_selection_navigation_text(state, msg);
         true

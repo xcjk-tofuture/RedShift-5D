@@ -154,11 +154,13 @@ pub(crate) fn current_layout(state: &AppState) -> Option<PauseMenuLayout> {
         None => {}
     }
     if category == Some(Category::GameControls) && control_modes::modes_available(state) {
+        let mode = control_modes::play_mode(state);
         layout.show_match_controls(
             shell.width,
             shell.height,
             shell.button_size,
-            control_modes::play_mode(state) == PlayMode::Cooperative,
+            mode == PlayMode::Cooperative,
+            matches!(mode, PlayMode::Cooperative | PlayMode::Observer),
         );
     }
     Some(layout)
@@ -509,6 +511,7 @@ pub(crate) fn match_control_caption(
     state: &AppState,
     button: PauseMenuButton,
 ) -> Option<&'static str> {
+    use crate::sim::world::RtsAiTier;
     use PauseMenuButton::*;
     Some(match button {
         PlayManual => "VERA:PlayModeManual",
@@ -516,6 +519,11 @@ pub(crate) fn match_control_caption(
         PlayObserver => "VERA:PlayModeObserver",
         RtsHandoff if control_modes::rts_delegated(state) => "VERA:TakeRtsControl",
         RtsHandoff => "VERA:DelegateRtsControl",
+        AiTier => match control_modes::rts_ai_tier(state) {
+            RtsAiTier::Novice => "VERA:AiTierNovice",
+            RtsAiTier::Standard => "VERA:AiTierStandard",
+            RtsAiTier::Pro => "VERA:AiTierPro",
+        },
         _ => return None,
     })
 }
@@ -576,6 +584,7 @@ pub(crate) fn hovered_help(state: &AppState) -> Option<&str> {
             PauseMenuButton::PlayCooperative => Some("VERA:PlayModeCooperativeHelp"),
             PauseMenuButton::PlayObserver => Some("VERA:PlayModeObserverHelp"),
             PauseMenuButton::RtsHandoff => Some("VERA:RtsHandoffHelp"),
+            PauseMenuButton::AiTier => Some("VERA:AiTierHelp"),
             _ => None,
         };
     }
@@ -694,6 +703,9 @@ fn activate(state: &mut AppState, button: PauseMenuButton) {
         }
         PauseMenuButton::RtsHandoff => {
             control_modes::toggle_rts_control(state);
+        }
+        PauseMenuButton::AiTier => {
+            control_modes::cycle_rts_ai_tier(state);
         }
     }
 }

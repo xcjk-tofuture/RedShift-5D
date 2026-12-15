@@ -166,6 +166,7 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_ads_held: bool,
     pub(crate) fps_firing_held: bool,
     last_fps_look_cursor: Option<[f32; 2]>,
+    fps_last_mouselook_secs: f64,
     fps_last_move_emit_secs: f64,
     fps_last_fire_secs: f64,
     fps_last_harvest_secs: f64,
@@ -266,6 +267,7 @@ impl Default for Camera3DState {
             fps_ads_held: false,
             fps_firing_held: false,
             last_fps_look_cursor: None,
+            fps_last_mouselook_secs: -10.0,
             fps_last_move_emit_secs: 0.0,
             fps_last_fire_secs: 0.0,
             fps_last_harvest_secs: 0.0,
@@ -372,6 +374,7 @@ impl Camera3DState {
         self.reset_fps_feedback();
     }
     pub(crate) fn reset_fps_feedback(&mut self) {
+        self.fps_last_mouselook_secs = -10.0;
         self.fps_last_shot_secs = -10.0;
         self.fps_hitmarker_until_secs = -10.0;
         self.fps_hit_was_kill = false;
@@ -844,6 +847,11 @@ fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
     if !slave_can_be_possessed(state, ent) {
         return false;
     }
+    if !play_mode(state).controls_unit() {
+        // Auto/Observer mode only attaches a passive follow camera (never takes
+        // sim control), so any live mobile unit can be watched in real time.
+        return is_valid_fps_entity(ent);
+    }
     let Some(runtime) = state.match_state.sim_runtime.presentation() else {
         return false;
     };
@@ -954,8 +962,11 @@ fn find_nearest_fps_unit(
     let rt = state.match_state.sim_runtime.presentation()?;
     let frame = state.match_state.sim_runtime.frame()?;
     let sim = &rt.simulation;
-    let mut best_combat: Option<(u64, f32)> = None;
-    let mut best_fallback: Option<(u64, f32)> = None;
+    let viewer_house = sim.fps_viewer_house_id();
+    let mut best_friendly_combat: Option<(u64, f32)> = None;
+    let mut best_friendly_fallback: Option<(u64, f32)> = None;
+    let mut best_any_combat: Option<(u64, f32)> = None;
+    let mut best_any_fallback: Option<(u64, f32)> = None;
     for ent in frame.objects() {
         let id = ent.stable_id();
         if Some(id) == exclude_id || !can_attach_to_unit(state, ent) {
@@ -967,17 +978,29 @@ fn find_nearest_fps_unit(
         let dz = uz - ref_xz[1];
         let d2 = dx * dx + dz * dz;
         if d2 <= max_radius_sq {
-            if is_preferred_auto_fps_entity(sim, ent)
-                && best_combat.is_none_or(|(_, bd2)| d2 < bd2)
-            {
-                best_combat = Some((id, d2));
+            let friendly = sim.house_is_friendly_possessable(viewer_house, ent.owner());
+            let preferred = is_preferred_auto_fps_entity(sim, ent);
+            if friendly {
+                if preferred && best_friendly_combat.is_none_or(|(_, bd2)| d2 < bd2) {
+                    best_friendly_combat = Some((id, d2));
+                }
+                if best_friendly_fallback.is_none_or(|(_, bd2)| d2 < bd2) {
+                    best_friendly_fallback = Some((id, d2));
+                }
             }
-            if best_fallback.is_none_or(|(_, bd2)| d2 < bd2) {
-                best_fallback = Some((id, d2));
+            if preferred && best_any_combat.is_none_or(|(_, bd2)| d2 < bd2) {
+                best_any_combat = Some((id, d2));
+            }
+            if best_any_fallback.is_none_or(|(_, bd2)| d2 < bd2) {
+                best_any_fallback = Some((id, d2));
             }
         }
     }
-    best_combat.or(best_fallback).map(|(id, _)| id)
+    best_friendly_combat
+        .or(best_friendly_fallback)
+        .or(best_any_combat)
+        .or(best_any_fallback)
+        .map(|(id, _)| id)
 }
 
 /// Attach the camera to a mobile unit. A control preset may give the player
@@ -1034,6 +1057,7 @@ pub(crate) fn possess_fps_unit(
     cam.fps_eye_offset_y = fps_eye_height_for_category(cat);
     cam.fps_ghost_y_offset = 0.0;
     cam.fps_was_moving_keys = false;
+    cam.fps_last_mouselook_secs = -10.0;
     cam.fps_last_move_emit_secs = 0.0;
     let init_yaw = unit_facing_to_world_yaw(facing_u16);
     if align_to_unit_facing {
@@ -1067,6 +1091,8 @@ pub(crate) fn possess_fps_unit(
                 crate::sim::command::Command::Stop { entity_id: unit_id },
             );
         }
+    } else {
+        sync_sim_fps_control(state, None);
     }
     sync_fps_camera_pose(state);
     log::info!(
@@ -1080,7 +1106,7 @@ pub(crate) fn possess_fps_unit(
         let msg = if has_control {
             format!("已接管 [{type_name}]")
         } else {
-            format!("跟随 [{type_name}]")
+            format!("实时观战跟随 [{type_name}]（AI 自动作战中，E 切单位 / F5 或右键切视角）")
         };
         crate::app::input::messages::post_selection_navigation_text(state, &msg);
     }
@@ -1487,6 +1513,22 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
             hp,
             mission
         );
+        // In Auto/Observer mode, if the watched unit dies, seamlessly hop onto
+        // the nearest live unit so the player keeps watching the battle live.
+        let died = !garrisoned_in_building && !(exists && alive && in_limbo);
+        if died && !play_mode(state).controls_unit() {
+            let ref_xz = state.match_state.input.camera_3d.target_cell;
+            if let Some(next_id) = find_nearest_fps_unit(state, ref_xz, Some(unit_id), f32::INFINITY)
+                && possess_fps_unit(state, next_id, true, false)
+            {
+                let next_name = state.match_state.input.camera_3d.fps_unit_type_upper.clone();
+                crate::app::input::messages::post_selection_navigation_text(
+                    state,
+                    &format!("观战单位阵亡，已自动切换跟随 [{next_name}]"),
+                );
+                return;
+            }
+        }
         // Stay in standalone FPS mode as Ghost Spectator instead of exiting 3D/FPS!
         let cam = &mut state.match_state.input.camera_3d;
         cam.fps_unit_id = None;
@@ -1631,7 +1673,35 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     } else {
         fps_eye_height_for_category(ent.category())
     };
+    let observer_follow_yaw = if !play_mode(state).controls_unit() {
+        let obj = rt.resources.rules.object(raw_type_name);
+        let has_turret = ent.category() == EntityCategory::Unit
+            && obj.is_some_and(|o| o.has_turret);
+        let body_yaw = unit_facing_to_world_yaw(
+            ent.body_facing_current(sim.session().binary_frame()),
+        );
+        let aim_yaw = if has_turret {
+            unit_facing_to_world_yaw(ent.pose.turret)
+        } else {
+            body_yaw
+        };
+        Some((body_yaw, aim_yaw))
+    } else {
+        None
+    };
     let cam = &mut state.match_state.input.camera_3d;
+    if let Some((body_yaw, aim_yaw)) = observer_follow_yaw {
+        let now_secs = cam.last_step_secs.unwrap_or(0.0);
+        let step_angle = |cur: f32, target: f32, alpha: f32| {
+            let delta = (target - cur + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
+            (cur + delta * alpha).rem_euclid(TAU)
+        };
+        cam.fps_smooth_body_yaw = step_angle(cam.fps_smooth_body_yaw, body_yaw, 0.25);
+        cam.fps_smooth_aim_yaw = step_angle(cam.fps_smooth_aim_yaw, aim_yaw, 0.25);
+        if now_secs - cam.fps_last_mouselook_secs >= 1.5 {
+            cam.fps_yaw = step_angle(cam.fps_yaw, aim_yaw, 0.08);
+        }
+    }
     cam.fps_garrison_host_id = embarked_info.map(|(hid, _, _)| hid);
     cam.fps_embarked_kind = embarked_info.map(|(_, k, _)| k);
     let is_air_pose = air_capable && !sim_air_landed && raw_world_y > gy + 0.30;
@@ -1689,6 +1759,7 @@ pub(crate) fn handle_fps_raw_motion(state: &mut AppState, dx: f32, dy: f32) {
     };
     cam.fps_yaw = (cam.fps_yaw + dx * sens).rem_euclid(TAU);
     cam.fps_pitch = (cam.fps_pitch - dy * sens).clamp(-0.78, 0.92);
+    cam.fps_last_mouselook_secs = cam.last_step_secs.unwrap_or(0.0);
     state.platform.window.request_redraw();
 }
 
@@ -1702,10 +1773,19 @@ pub(crate) fn handle_fps_mouse_button(
         return false;
     }
     if !play_mode(state).controls_unit() {
-        if pressed && (button == MouseButton::Middle ||
-            button == MouseButton::Left && state.match_state.input.camera_3d.fps_unit_id.is_none())
-        {
-            hijack_aimed_or_nearest_unit(state);
+        if pressed {
+            match button {
+                MouseButton::Middle => {
+                    hijack_aimed_or_nearest_unit(state);
+                }
+                MouseButton::Left if state.match_state.input.camera_3d.fps_unit_id.is_none() => {
+                    hijack_aimed_or_nearest_unit(state);
+                }
+                MouseButton::Right => {
+                    toggle_fps_third_person(state);
+                }
+                _ => {}
+            }
         }
         return true;
     }
@@ -3121,6 +3201,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             let cam = &mut state.match_state.input.camera_3d;
             let sens = if cam.fps_ads_held { 1.1 } else { 2.2 };
             cam.fps_yaw = (cam.fps_yaw + turn_yaw * sens * dt).rem_euclid(TAU);
+            cam.fps_last_mouselook_secs = cam.last_step_secs.unwrap_or(0.0);
             state.platform.window.request_redraw();
         }
         if let Some(fps_id) = state.match_state.input.camera_3d.fps_unit_id {
