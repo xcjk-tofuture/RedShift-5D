@@ -64,10 +64,10 @@ mod squads;
 
 use squads::{MobileMode, SquadAssignment, SquadRole, UnitFacts};
 
-/// Frames between delegation passes.
-const RTS_PASS_FRAMES: u64 = 15;
+/// Frames between delegation passes (8 frames ≈ 2 passes/sec at 15 FPS for crisp PvP micro).
+const RTS_PASS_FRAMES: u64 = 8;
 /// Commands one pass may emit, shared round-robin across the active tasks.
-const RTS_ORDERS_PER_PASS: usize = 16;
+const RTS_ORDERS_PER_PASS: usize = 48;
 /// An enemy this close to a defended asset, the base anchor, or an owned
 /// object it is attacking is a defend threat.
 const DEFEND_RADIUS: u32 = 14;
@@ -2561,14 +2561,44 @@ impl Simulation {
             _ => None,
         };
         let geometry = self.rts_squad_geometry(rts.owner, rules, &units, defense_zone);
-        rts.squads = squads::assign_squads(
-            &units,
-            geometry.anchor,
-            &geometry.defensive,
-            &geometry.patrol,
-            mobile,
-            rally_focus,
-        );
+        let has_home_assets = self.substrate.entities.values().any(|e| {
+            e.owner() == rts.owner
+                && self.order_actor_admits(e.stable_id())
+                && (e.category() == EntityCategory::Structure || e.is_harvester())
+        }) || self
+            .houses
+            .get(&rts.owner)
+            .and_then(|h| h.base_center())
+            .is_some_and(|bc| {
+                units
+                    .iter()
+                    .any(|u| squads::cell_distance((u.rx, u.ry), bc) <= 18)
+            });
+        rts.squads = if !has_home_assets && mobile == MobileMode::AttackOnly && units.len() > 1 {
+            // Pure field army with no base structures/harvesters: fight as one
+            // unified strike force instead of splitting 40% to guard empty grass.
+            units
+                .iter()
+                .map(|unit| {
+                    (
+                        unit.id,
+                        SquadAssignment {
+                            role: SquadRole::Attack,
+                            post: None,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            squads::assign_squads(
+                &units,
+                geometry.anchor,
+                &geometry.defensive,
+                &geometry.patrol,
+                mobile,
+                rally_focus,
+            )
+        };
         let (threat_radius, zone_radius) = if active_defense {
             (ACTIVE_DEFENSE_RADIUS, ACTIVE_DEFENSE_RADIUS)
         } else {
@@ -3236,6 +3266,17 @@ impl Simulation {
                 });
                 continue;
             }
+            // Never wipe an active combat target by re-issuing Guard(post), and
+            // tolerate minor post drift (<= 3 cells) so HomeGuard/Patrol units
+            // don't drop into idle AreaGuard(t=None) in front of enemies.
+            let currently_fighting = self
+                .substrate
+                .entities
+                .get(unit.id)
+                .is_some_and(|e| e.attack_target.target().is_some());
+            if currently_fighting {
+                continue;
+            }
             let guard_post_close_enough = matches!(
                 (rts.ordered.get(&unit.id).copied(), post),
                 (
@@ -3245,7 +3286,7 @@ impl Simulation {
                         post: Some(prev),
                     }),
                     Some(next),
-                ) if assignment.role == SquadRole::Patrol && squads::cell_distance(prev, next) <= 4
+                ) if squads::cell_distance(prev, next) <= if assignment.role == SquadRole::Patrol { 4 } else { 3 }
             );
             if guard_post_close_enough
                 || rts.ordered.get(&unit.id).copied()
@@ -3839,8 +3880,56 @@ impl Simulation {
                         && squads::cell_distance(up, pack_center) > 18
                 })
                 .count();
-            let mut ground_rank = 0_usize;
-            for unit in attackers {
+            let mut assigned_focus_damage: BTreeMap<u64, i32> = BTreeMap::new();
+            let now_frame = self.session.tick() as i32;
+            let enemy_has_active_heavy_turret = objectives.iter().any(|o| {
+                !o.mobile
+                    && self
+                        .substrate
+                        .entities
+                        .get(o.id)
+                        .and_then(|e| self.entity_object_type(e, rules))
+                        .is_some_and(|ty| {
+                            is_defense_turret(rules, ty)
+                                && (ty.id.eq_ignore_ascii_case("ATESLA")
+                                    || ty.id.eq_ignore_ascii_case("TESLA")
+                                    || ty.id.eq_ignore_ascii_case("YAPSYT")
+                                    || ty.id.eq_ignore_ascii_case("GTGCAN"))
+                        })
+            });
+            // Pre-sort ground attackers by their lateral projection perpendicular
+            // to the attack vector so wing units stay on their own flank instead
+            // of crossing paths in a traffic jam!
+            let fdx = f32::from(obj.rx) - f32::from(pack_center.0);
+            let fdy = f32::from(obj.ry) - f32::from(pack_center.1);
+            let flen = fdx.hypot(fdy).max(1.0);
+            let perp_x = -fdy / flen;
+            let perp_y = fdx / flen;
+            let mut ordered_attackers: Vec<&UnitFacts> = attackers.to_vec();
+            ordered_attackers.sort_by(|a, b| {
+                let da = squads::cell_distance((a.rx, a.ry), (obj.rx, obj.ry));
+                let db = squads::cell_distance((b.rx, b.ry), (obj.rx, obj.ry));
+                // Process closest-to-enemy units first so units ALREADY in firing
+                // range claim focus-fire kill budgets before out-of-range rear units.
+                da.cmp(&db).then_with(|| a.id.cmp(&b.id))
+            });
+            let mut lateral_rank_by_id: BTreeMap<u64, usize> = BTreeMap::new();
+            {
+                let mut ground_lat: Vec<(i32, u64)> = attackers
+                    .iter()
+                    .filter(|u| !is_aircraft(u.id))
+                    .map(|u| {
+                        let proj = ((f32::from(u.rx) * perp_x + f32::from(u.ry) * perp_y) * 100.0)
+                            .round() as i32;
+                        (proj, u.id)
+                    })
+                    .collect();
+                ground_lat.sort();
+                for (r, &(_, uid)) in ground_lat.iter().enumerate() {
+                    lateral_rank_by_id.insert(uid, r);
+                }
+            }
+            for unit in ordered_attackers {
                 // Hold freshly built units at our home staging rally until a
                 // cohesive 6-unit reinforcement pack forms, instead of dripping
                 // single tanks across the map into enemy turrets.
@@ -3903,37 +3992,115 @@ impl Simulation {
                     .entities
                     .get(unit.id)
                     .is_some_and(|e| e.category() != EntityCategory::Aircraft);
-                let unit_ground_rank = if is_ground_unit {
-                    let r = ground_rank;
-                    ground_rank += 1;
-                    r
-                } else {
-                    0
-                };
-                if is_ground_unit && ground_attackers_count >= 3 && pack_size >= 2 {
+                let unit_ground_rank = lateral_rank_by_id.get(&unit.id).copied().unwrap_or(0);
+
+                // Pro PvP Tactical Micro Layer:
+                // 1) Wounded armor rotation (step 2-3 cells back ONLY during
+                //    reload cooldown when < 36% HP and exposed at the front).
+                // 2) Fragile long-range kiting (Prism/Magnetron/V3/Mirage
+                //    stutter-step back during reload when rushed).
+                // 3) True Euclidean-range squad focus fire with overkill
+                //    prevention, never dropping into idle AreaGuard in combat!
+                let (unit_range_leptons, extra_depth, retreat_cell) = self
+                    .tactical_unit_profile_and_retreat(
+                        unit,
+                        attackers,
+                        &objectives,
+                        rules,
+                        now_frame,
+                    );
+                if let Some(escape_cell) = retreat_cell {
+                    let already_retreating = matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
+                            task: IssuedTask::Attack,
+                            objective: None,
+                            post: Some(prev),
+                        }) if squads::cell_distance(*prev, escape_cell) <= 1
+                    );
+                    if !already_retreating {
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Attack,
+                            objective: None,
+                            post: Some(escape_cell),
+                            command: Command::Move {
+                                entity_id: unit.id,
+                                target_rx: escape_cell.0,
+                                target_ry: escape_cell.1,
+                            },
+                        });
+                    }
+                    continue;
+                }
+
+                // Squad Focus Fire when any engageable enemy is within firing
+                // range (true Euclidean leptons + 1.5 cells engage margin).
+                if let Some(focus_id) = self.pick_squad_focus_target(
+                    unit,
+                    unit_range_leptons,
+                    &objectives,
+                    rules,
+                    now_frame,
+                    enemy_has_active_heavy_turret,
+                    &mut assigned_focus_damage,
+                ) {
+                    let already_shooting_focus = self
+                        .substrate
+                        .entities
+                        .get(unit.id)
+                        .is_some_and(|actor| {
+                            actor.attack_target.target() == Some(TargetKind::Entity(focus_id))
+                                && actor.mission.effective().known() == Some(MissionType::Attack)
+                        });
+                    if !already_shooting_focus {
+                        orders.push(PlannedOrder {
+                            unit: unit.id,
+                            task: IssuedTask::Attack,
+                            objective: Some(focus_id),
+                            post: None,
+                            command: Command::Attack {
+                                attacker_id: unit.id,
+                                target_id: focus_id,
+                            },
+                        });
+                    }
+                    continue;
+                }
+
+                let enemy_near_unit = objectives.iter().any(|o| {
+                    squads::cell_distance((unit.rx, unit.ry), (o.rx, o.ry)) <= 8
+                });
+                if is_ground_unit
+                    && ground_attackers_count >= 3
+                    && pack_size >= 2
+                    && !enemy_near_unit
+                {
                     let unit_pos = (unit.rx, unit.ry);
                     let obj_pos = (obj.rx, obj.ry);
                     let unit_dist_obj = squads::cell_distance(unit_pos, obj_pos);
                     let pack_dist_obj = squads::cell_distance(pack_center, obj_pos);
                     let unit_dist_pack = squads::cell_distance(unit_pos, pack_center);
-                    if pack_dist_obj > 9 && unit_dist_obj > 9 {
+                    if pack_dist_obj >= 14 && unit_dist_obj >= 10 {
                         let overextended_vanguard =
                             unit_dist_pack > 4 && unit_dist_obj.saturating_add(3) < pack_dist_obj;
                         let trailing_straggler =
-                            unit_dist_pack > 4 && unit_dist_obj >= pack_dist_obj;
+                            unit_dist_pack > 5 && unit_dist_obj >= pack_dist_obj;
                         if overextended_vanguard || trailing_straggler {
                             let regroup_cell = self.zone_spread_post(
                                 pack_center,
                                 (unit.id as usize) % 9,
                                 1,
                             );
-                            if rts.ordered.get(&unit.id).copied()
-                                == Some(IssuedOrder {
+                            let close_regroup = matches!(
+                                rts.ordered.get(&unit.id),
+                                Some(IssuedOrder {
                                     task: IssuedTask::Attack,
                                     objective: None,
-                                    post: Some(regroup_cell),
-                                })
-                            {
+                                    post: Some(prev),
+                                }) if squads::cell_distance(*prev, regroup_cell) <= 2
+                            );
+                            if close_regroup {
                                 continue;
                             }
                             let cmd = if unit.can_attack_move {
@@ -3969,6 +4136,7 @@ impl Simulation {
                         (obj.rx, obj.ry),
                         unit_ground_rank,
                         ground_attackers_count,
+                        extra_depth,
                     )
                 } else {
                     (obj.rx, obj.ry)
@@ -3980,13 +4148,16 @@ impl Simulation {
                     && unit.ground
                     && squads::cell_distance((unit.rx, unit.ry), (obj.rx, obj.ry)) <= 8;
                 if unit.can_attack_move && !close_structure_focus {
-                    if rts.ordered.get(&unit.id).copied()
-                        == Some(IssuedOrder {
+                    let already_advancing_near = matches!(
+                        rts.ordered.get(&unit.id),
+                        Some(IssuedOrder {
                             task: IssuedTask::Attack,
-                            objective: Some(obj.id),
-                            post: Some(advance_post),
-                        })
-                    {
+                            objective: Some(prev_obj),
+                            post: Some(prev_post),
+                        }) if *prev_obj == obj.id
+                            && squads::cell_distance(*prev_post, advance_post) <= 2
+                    );
+                    if already_advancing_near {
                         continue;
                     }
                     orders.push(PlannedOrder {
@@ -4222,15 +4393,23 @@ impl Simulation {
         target: (u16, u16),
         rank: usize,
         total: usize,
+        extra_depth: f32,
     ) -> (u16, u16) {
-        // Compact shoulder-to-shoulder assault cluster (1-cell spacing, max 4
-        // columns) so every unit hits enemy defenses simultaneously with zero
-        // wasted empty gaps between them.
-        let cols = total.clamp(1, 4);
+        // Wide concave PvP firing arc (up to 10 wide with slight inward wing
+        // curve + combined-arms depth layering) so ALL frontline armor fires
+        // simultaneously while fragile long-range siege stays safely behind.
+        let cols = total.clamp(1, 10);
         let col = rank % cols;
         let row = rank / cols;
-        let lateral = col as f32 - (cols as f32 - 1.0) * 0.5;
-        let depth_back = row as f32;
+        let half = (cols as f32 - 1.0) * 0.5;
+        let lateral = (col as f32 - half) * 1.25;
+        let wing_ratio = if half > 0.5 {
+            ((col as f32 - half).abs() / half).min(1.0)
+        } else {
+            0.0
+        };
+        let concave_forward = wing_ratio * wing_ratio * 1.5;
+        let depth_back = (row as f32) * 1.25 + extra_depth - concave_forward;
         let dx = f32::from(target.0) - f32::from(pack_center.0);
         let dy = f32::from(target.1) - f32::from(pack_center.1);
         let len = dx.hypot(dy).max(1.0);
@@ -4245,6 +4424,307 @@ impl Simulation {
         } else {
             target
         }
+    }
+
+    /// Compute a unit's effective weapon range (leptons), combined-arms formation
+    /// depth, and optional pro-PvP retreat/kite cell (wounded tank pull-back
+    /// behind healthy allies during reload, or fragile long-range kiting).
+    fn tactical_unit_profile_and_retreat(
+        &self,
+        unit: &UnitFacts,
+        allies: &[&UnitFacts],
+        objectives: &[RtsObjective],
+        rules: &RuleSet,
+        now_frame: i32,
+    ) -> (i64, f32, Option<(u16, u16)>) {
+        let Some(actor) = self.substrate.entities.get(unit.id) else {
+            return (5 * 256, 0.0, None);
+        };
+        let Some(ty) = self.entity_object_type(actor, rules) else {
+            return (5 * 256, 0.0, None);
+        };
+        let range_leptons = (0..ty.weapon_record_count())
+            .filter_map(|idx| ty.weapon_at(idx).and_then(|n| rules.weapon(n)))
+            .map(|w| i64::from(w.range_leptons).clamp(256, 14 * 256))
+            .max()
+            .unwrap_or(5 * 256);
+        let range_cells = ((range_leptons + 128) / 256) as u32;
+        let is_vehicle = actor.category() == EntityCategory::Unit;
+        let is_mind_ctrl = is_mind_controller(rules, ty);
+        let is_fragile_long = is_vehicle && ty.strength <= 220 && range_cells >= 7;
+        let extra_depth = if is_fragile_long || is_mind_ctrl {
+            3.5
+        } else if is_vehicle && ty.strength < 290 {
+            1.5
+        } else {
+            0.0
+        };
+        if !is_vehicle || ty.strength <= 0 {
+            return (range_leptons, extra_depth, None);
+        }
+        let max_hp = ty.strength.max(1);
+        let hp_pct = (unit.health * 100) / max_hp;
+        let rearm_rem = actor.seldom.rearm_timer.remaining(now_frame);
+
+        // Find nearest threatening enemy (combat unit or defense turret) near us.
+        let unit_pos = (unit.rx, unit.ry);
+        let nearest_threat = objectives
+            .iter()
+            .filter(|o| o.outer_threat && !o.airborne)
+            .map(|o| {
+                let dx = i64::from(unit_pos.0) - i64::from(o.rx);
+                let dy = i64::from(unit_pos.1) - i64::from(o.ry);
+                ((dx * dx + dy * dy), (o.rx, o.ry))
+            })
+            .min_by_key(|&(d2, _)| d2);
+        let Some((threat_d2, threat_pos)) = nearest_threat else {
+            return (range_leptons, extra_depth, None);
+        };
+
+        // 1) Wounded armor rotation ("残血拉出敌方射程脱仇恨"): in RA2, enemy tanks
+        //    keep firing at a locked wounded tank until it actually leaves their
+        //    weapon range (~6-7 cells). When a valuable vehicle drops below 40% HP
+        //    with healthier teammates nearby, pull it back out of enemy range
+        //    during reload (or immediately when critically low < 35% HP) so enemy
+        //    tanks lose lock or chase into our healthy firing line!
+        let disengage_d2 = ((range_cells + 2).max(7) as i64).pow(2);
+        let wounded_pullback = ty.cost >= 500
+            && hp_pct < 40
+            && threat_d2 < disengage_d2
+            && (rearm_rem >= 12 || hp_pct <= 34);
+        if wounded_pullback {
+            let mut healthier_nearby = 0usize;
+            for ally in allies {
+                if ally.id == unit.id {
+                    continue;
+                }
+                let Some(a_ent) = self.substrate.entities.get(ally.id) else {
+                    continue;
+                };
+                if a_ent.category() != EntityCategory::Unit {
+                    continue;
+                }
+                let a_max = self
+                    .entity_object_type(a_ent, rules)
+                    .map_or(300, |t| t.strength.max(1));
+                let a_pct = (ally.health * 100) / a_max;
+                if a_pct >= 55 && squads::cell_distance(unit_pos, (ally.rx, ally.ry)) <= 10 {
+                    healthier_nearby += 1;
+                }
+            }
+            if healthier_nearby >= 1 {
+                if let Some(cell) = self.step_away_cell(unit_pos, threat_pos, 4) {
+                    return (range_leptons, extra_depth, Some(cell));
+                }
+            }
+        }
+
+        // 2) Long-range fragile kiting ("长手风筝"): Prism/Magnetron/V3/Mirage
+        //    stutter-step 3 cells back strictly during reload cooldown whenever
+        //    enemy armor closes inside their standoff zone.
+        let min_standoff = range_cells.saturating_sub(2).max(4) as i64;
+        if is_fragile_long && rearm_rem >= 14 && threat_d2 <= min_standoff * min_standoff {
+            if let Some(cell) = self.step_away_cell(unit_pos, threat_pos, 3) {
+                return (range_leptons, extra_depth, Some(cell));
+            }
+        }
+
+        (range_leptons, extra_depth, None)
+    }
+
+    fn step_away_cell(
+        &self,
+        from: (u16, u16),
+        threat: (u16, u16),
+        steps: i32,
+    ) -> Option<(u16, u16)> {
+        let dx = i32::from(from.0) - i32::from(threat.0);
+        let dy = i32::from(from.1) - i32::from(threat.1);
+        let len = (dx as f32).hypot(dy as f32).max(1.0);
+        let ux = (dx as f32) / len;
+        let uy = (dy as f32) / len;
+        for dist in (2..=steps).rev() {
+            let tx = (f32::from(from.0) + ux * (dist as f32)).round() as i16;
+            let ty = (f32::from(from.1) + uy * (dist as f32)).round() as i16;
+            if tx >= 0 && ty >= 0 && self.map_cell_in_bounds((tx, ty)) {
+                return Some((tx as u16, ty as u16));
+            }
+        }
+        None
+    }
+
+    /// Squad-level focus-fire selector ("齐射集火秒车 + 防溢出 + 兵种克制"):
+    /// uses TRUE Euclidean weapon range so units immediately shoot reachable
+    /// enemies and only in-range shooters claim a target's kill budget!
+    fn pick_squad_focus_target(
+        &self,
+        unit: &UnitFacts,
+        unit_range_leptons: i64,
+        objectives: &[RtsObjective],
+        rules: &RuleSet,
+        now_frame: i32,
+        enemy_has_heavy_turret: bool,
+        assigned_focus_damage: &mut BTreeMap<u64, i32>,
+    ) -> Option<u64> {
+        let actor = self.substrate.entities.get(unit.id)?;
+        let unit_ty = self.entity_object_type(actor, rules)?;
+        let unit_pos = (unit.rx, unit.ry);
+        // True Euclidean firing range squared (in leptons^2) + engage envelope.
+        let fire_range_sq = unit_range_leptons * unit_range_leptons;
+        let engage_leptons = unit_range_leptons + 384; // +1.5 cells close-in
+        let engage_range_sq = engage_leptons * engage_leptons;
+        let turret_leptons = unit_range_leptons + 768; // +3.0 cells for turrets
+        let turret_range_sq = turret_leptons * turret_leptons;
+        let is_mind_ctrl = is_mind_controller(rules, unit_ty);
+        let is_anti_inf = unit_ty.id.eq_ignore_ascii_case("YTNK")
+            || unit_ty.id.eq_ignore_ascii_case("FV")
+            || unit_ty.id.eq_ignore_ascii_case("HTK")
+            || unit_ty.id.eq_ignore_ascii_case("MGTK")
+            || actor.category() == EntityCategory::Infantry;
+        let is_heavy_ap = actor.category() == EntityCategory::Unit && !is_anti_inf && !is_mind_ctrl;
+        let unit_volley = unit.damage.max(35);
+        let ready_soon = actor.seldom.rearm_timer.remaining(now_frame) <= 25;
+
+        let mut best: Option<(i32, bool, u64)> = None;
+        for obj in objectives {
+            if obj.airborne {
+                if !unit.anti_air {
+                    continue;
+                }
+            } else if !unit.ground {
+                continue;
+            }
+            let dx_l = (i64::from(unit_pos.0) - i64::from(obj.rx)) * 256;
+            let dy_l = (i64::from(unit_pos.1) - i64::from(obj.ry)) * 256;
+            let dist_sq_l = dx_l * dx_l + dy_l * dy_l;
+            let Some(e_actor) = self.substrate.entities.get(obj.id) else {
+                continue;
+            };
+            let Some(e_ty) = self.entity_object_type(e_actor, rules) else {
+                continue;
+            };
+            let e_is_turret = !obj.mobile && is_defense_turret(rules, e_ty);
+            let max_reach_sq = if e_is_turret {
+                turret_range_sq
+            } else {
+                engage_range_sq
+            };
+            if dist_sq_l > max_reach_sq {
+                continue;
+            }
+            if is_mind_ctrl
+                && (e_actor.category() == EntityCategory::Structure || e_ty.immune_to_psionics)
+            {
+                continue;
+            }
+
+            let in_fire_range = dist_sq_l <= fire_range_sq;
+            let dist_cells = ((dist_sq_l as f64).sqrt() / 256.0).round() as i32;
+            let e_hp = e_actor.health.current().max(1);
+            let e_max = e_ty.strength.max(e_hp);
+            let hp_pct = (e_hp * 100 / e_max).clamp(0, 100);
+
+            // Base threat value: delete lethal turrets & fragile high-DPS units first!
+            let base_threat: i32 = if e_is_turret {
+                if e_ty.id.eq_ignore_ascii_case("ATESLA")
+                    || e_ty.id.eq_ignore_ascii_case("TESLA")
+                    || e_ty.id.eq_ignore_ascii_case("YAPSYT")
+                    || e_ty.id.eq_ignore_ascii_case("GTGCAN")
+                {
+                    2900
+                } else {
+                    1850
+                }
+            } else if !obj.mobile {
+                if enemy_has_heavy_turret && e_ty.power > 0 {
+                    1450
+                } else if e_ty.build_const_eligible() || e_ty.factory_type().is_some() {
+                    700
+                } else {
+                    400
+                }
+            } else if e_ty.id.eq_ignore_ascii_case("SREF")
+                || e_ty.id.eq_ignore_ascii_case("TELE")
+                || e_ty.id.eq_ignore_ascii_case("MIND")
+                || e_ty.id.eq_ignore_ascii_case("YURI")
+                || e_ty.id.eq_ignore_ascii_case("YURIPR")
+                || e_ty.id.eq_ignore_ascii_case("MGTK")
+                || e_ty.id.eq_ignore_ascii_case("DESO")
+                || e_ty.id.eq_ignore_ascii_case("V3")
+                || e_ty.id.eq_ignore_ascii_case("DRON")
+            {
+                2000
+            } else if e_actor.category() == EntityCategory::Unit {
+                1150
+            } else {
+                680
+            };
+
+            // Kill-confirm bonus ("残血必秒"): ruthlessly finish 1-2 shot enemies
+            // first so wounded enemy tanks never stay alive firing at 100% DPS!
+            let kill_bonus = (100 - hp_pct) * 32
+                + if e_hp <= 150 {
+                    3000
+                } else if e_hp <= 260 {
+                    1500
+                } else {
+                    0
+                };
+
+            // Squad focus pile-on + overkill prevention ("齐射点杀不溢出"):
+            let assigned = assigned_focus_damage.get(&obj.id).copied().unwrap_or(0);
+            let kill_budget = (e_hp * 15 / 10).max(e_hp + 95);
+            let focus_bonus = if assigned > 0 && assigned < kill_budget {
+                2000
+            } else if assigned >= kill_budget {
+                -2600
+            } else {
+                0
+            };
+
+            // Role counter matching ("兵种克制"):
+            let role_bonus = if is_mind_ctrl {
+                if e_actor.category() == EntityCategory::Unit && e_ty.cost >= 600 {
+                    2400
+                } else {
+                    -1200
+                }
+            } else if is_anti_inf {
+                if e_actor.category() == EntityCategory::Infantry
+                    || e_ty.id.eq_ignore_ascii_case("DRON")
+                {
+                    900
+                } else {
+                    0
+                }
+            } else if is_heavy_ap {
+                if e_actor.category() == EntityCategory::Unit || e_is_turret {
+                    750
+                } else if e_actor.category() == EntityCategory::Infantry {
+                    -450
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            // HUGE bonus for enemies we can shoot RIGHT NOW without moving!
+            let in_range_now = if in_fire_range { 2400 } else { 0 };
+            let score = base_threat + kill_bonus + focus_bonus + role_bonus + in_range_now
+                - dist_cells * 140;
+            if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                best = Some((score, in_fire_range, obj.id));
+            }
+        }
+        let (_, in_fire_range, chosen) = best?;
+        // Only credit kill-budget damage when this shooter is ACTUALLY in firing
+        // range and able to shoot soon, so out-of-range rear tanks never block
+        // front tanks from finishing a 40-HP enemy!
+        if in_fire_range && ready_soon {
+            *assigned_focus_damage.entry(chosen).or_default() += unit_volley;
+        }
+        Some(chosen)
     }
 
     fn classify_objective_threat(
