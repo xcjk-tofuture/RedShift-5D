@@ -105,6 +105,68 @@ pub enum RtsTarget {
     Cell { rx: u16, ry: u16 },
 }
 
+/// Three selectable skill tiers for the delegated/tactical AI:
+/// - [`RtsAiTier::Novice`] (新手): slower command cadence, basic AttackMove waves,
+///   no focus-fire pile-on, no wounded rotation/kiting, no Magnetron/Engineer micro.
+/// - [`RtsAiTier::Standard`] (普通): medium cadence, concave formation, warhead
+///   counter focus fire, multi-building garrison, Tank Bunkers, Superweapons.
+/// - [`RtsAiTier::Pro`] (专业 / 冰天王级): high-APM cadence, full squad focus fire
+///   with overkill prevention, wounded disengage rotation, long-range & anti-MC
+///   kiting, Kirov bomb dodge, Magnetron lift-drop crush, full Engineer steals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtsAiTier {
+    Novice,
+    Standard,
+    #[default]
+    Pro,
+}
+
+impl RtsAiTier {
+    pub const fn pass_frames(self) -> u64 {
+        match self {
+            Self::Novice => 24,
+            Self::Standard => 14,
+            Self::Pro => RTS_PASS_FRAMES,
+        }
+    }
+
+    pub const fn orders_per_pass(self) -> usize {
+        match self {
+            Self::Novice => 12,
+            Self::Standard => 24,
+            Self::Pro => RTS_ORDERS_PER_PASS,
+        }
+    }
+
+    pub const fn use_focus_fire(self) -> bool {
+        !matches!(self, Self::Novice)
+    }
+
+    pub const fn use_advanced_micro(self) -> bool {
+        matches!(self, Self::Pro)
+    }
+
+    pub const fn use_support_tactics(self) -> bool {
+        !matches!(self, Self::Novice)
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Novice => Self::Standard,
+            Self::Standard => Self::Pro,
+            Self::Pro => Self::Novice,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Novice => "新手",
+            Self::Standard => "普通",
+            Self::Pro => "专业",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtsDirective {
     /// Alt+1: 正常 — AI 自主发展、常规留守与分波进攻。
@@ -243,6 +305,8 @@ pub(crate) struct RtsEconomySupportPoint {
 #[derive(Clone)]
 pub(super) struct PlayerRts {
     owner: InternedId,
+    /// Selected AI skill tier (Novice / Standard / Pro). Defaults to `Pro`.
+    tier: RtsAiTier,
     /// The last player-visible tactical mode. It drives both HUD state and how
     /// the autonomous, attack, escort, occupy, and area-defense squads run.
     directive: Option<RtsDirective>,
@@ -313,6 +377,28 @@ impl Simulation {
                 .is_some_and(|controller| controller.owner == owner)
     }
 
+    pub fn player_rts_ai_tier(&self) -> RtsAiTier {
+        self.player_rts
+            .as_ref()
+            .map_or(RtsAiTier::Pro, |controller| controller.tier)
+    }
+
+    pub fn set_player_rts_ai_tier(&mut self, tier: RtsAiTier) -> bool {
+        let Some(owner) = self.delegable_rts_owner() else {
+            return false;
+        };
+        let Some(controller) = self.player_rts.as_mut().filter(|rts| rts.owner == owner) else {
+            return false;
+        };
+        controller.tier = tier;
+        true
+    }
+
+    pub fn cycle_player_rts_ai_tier(&mut self) -> Option<RtsAiTier> {
+        let next = self.player_rts_ai_tier().next();
+        self.set_player_rts_ai_tier(next).then_some(next)
+    }
+
     pub fn active_player_rts_directive(&self) -> Option<RtsDirective> {
         let rts = self.player_rts.as_ref()?;
         let directive = rts.directive.unwrap_or(RtsDirective::Normal);
@@ -381,6 +467,7 @@ impl Simulation {
         {
             self.player_rts = Some(PlayerRts {
                 owner,
+                tier: RtsAiTier::Pro,
                 directive: None,
                 attack: None,
                 defend: false,
@@ -585,7 +672,7 @@ impl Simulation {
         }
         let now = self.session.tick();
         if rts.next_visit <= now {
-            rts.next_visit = now.saturating_add(RTS_PASS_FRAMES);
+            rts.next_visit = now.saturating_add(rts.tier.pass_frames());
             let execute = now.saturating_add(1);
             let mut send = |payload| generated.push(CommandEnvelope::new(owner, execute, payload));
             let has_campaign_base = self.session.game_mode() != ScenarioGameMode::Campaign
@@ -2633,9 +2720,21 @@ impl Simulation {
         // straight into our Grinder (`YAGRND`) for 100% cash refunds and to
         // immediately free capture slots for the next enemy wave!
         let harvester_safety_orders = self.plan_harvester_safety(rts, rules);
-        let (magnetron_orders, busy_magnetrons) = self.plan_magnetron_micro(rts, rules, &non_evac_units);
-        let engineer_orders = self.plan_engineer_captures(rts, rules);
-        let bunker_orders = self.plan_tank_bunker_garrison(rts, rules, &non_evac_units);
+        let (magnetron_orders, busy_magnetrons) = if rts.tier.use_advanced_micro() {
+            self.plan_magnetron_micro(rts, rules, &non_evac_units)
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
+        let engineer_orders = if rts.tier.use_support_tactics() {
+            self.plan_engineer_captures(rts, rules)
+        } else {
+            Vec::new()
+        };
+        let bunker_orders = if rts.tier.use_support_tactics() {
+            self.plan_tank_bunker_garrison(rts, rules, &non_evac_units)
+        } else {
+            Vec::new()
+        };
         let grind_orders = self.plan_yuri_grinder_harvest(rts, rules);
         let repair_orders = self.plan_depot_vehicle_repair(rts, rules, &non_evac_units);
         let non_evac_units: Vec<_> = non_evac_units
@@ -2694,7 +2793,9 @@ impl Simulation {
             &mut deploy_orders,
         );
 
-        self.delegated_fire_superweapons(rts.owner, rules, &units, &mut send);
+        if rts.tier.use_support_tactics() {
+            self.delegated_fire_superweapons(rts.owner, rules, &units, &mut send);
+        }
 
         let mut queues = [
             evacuate,
@@ -2742,7 +2843,7 @@ impl Simulation {
                 );
                 emitted += 1;
                 progressed = true;
-                if emitted == RTS_ORDERS_PER_PASS {
+                if emitted == rts.tier.orders_per_pass() {
                     break 'pass;
                 }
             }
@@ -3994,13 +4095,11 @@ impl Simulation {
                     .is_some_and(|e| e.category() != EntityCategory::Aircraft);
                 let unit_ground_rank = lateral_rank_by_id.get(&unit.id).copied().unwrap_or(0);
 
-                // Pro PvP Tactical Micro Layer:
-                // 1) Wounded armor rotation (step 2-3 cells back ONLY during
-                //    reload cooldown when < 36% HP and exposed at the front).
-                // 2) Fragile long-range kiting (Prism/Magnetron/V3/Mirage
-                //    stutter-step back during reload when rushed).
-                // 3) True Euclidean-range squad focus fire with overkill
-                //    prevention, never dropping into idle AreaGuard in combat!
+                // Pro PvP Tactical Micro Layer (scaled by RtsAiTier):
+                // - Novice: basic AttackMove without focus fire or kiting/rotation.
+                // - Standard: concave formation + warhead-counter focus fire.
+                // - Pro: full wounded disengage, anti-MC/long-range kiting, Kirov
+                //   bomb dodge, and overkill-prevented squad focus fire!
                 let (unit_range_leptons, extra_depth, retreat_cell) = self
                     .tactical_unit_profile_and_retreat(
                         unit,
@@ -4008,6 +4107,7 @@ impl Simulation {
                         &objectives,
                         rules,
                         now_frame,
+                        rts.tier.use_advanced_micro(),
                     );
                 if let Some(escape_cell) = retreat_cell {
                     let already_retreating = matches!(
@@ -4035,16 +4135,18 @@ impl Simulation {
                 }
 
                 // Squad Focus Fire when any engageable enemy is within firing
-                // range (true Euclidean leptons + 1.5 cells engage margin).
-                if let Some(focus_id) = self.pick_squad_focus_target(
-                    unit,
-                    unit_range_leptons,
-                    &objectives,
-                    rules,
-                    now_frame,
-                    enemy_has_active_heavy_turret,
-                    &mut assigned_focus_damage,
-                ) {
+                // range (Standard & Pro tiers).
+                if rts.tier.use_focus_fire()
+                    && let Some(focus_id) = self.pick_squad_focus_target(
+                        unit,
+                        unit_range_leptons,
+                        &objectives,
+                        rules,
+                        now_frame,
+                        enemy_has_active_heavy_turret,
+                        &mut assigned_focus_damage,
+                    )
+                {
                     let already_shooting_focus = self
                         .substrate
                         .entities
@@ -4436,6 +4538,7 @@ impl Simulation {
         objectives: &[RtsObjective],
         rules: &RuleSet,
         now_frame: i32,
+        advanced_micro: bool,
     ) -> (i64, f32, Option<(u16, u16)>) {
         let Some(actor) = self.substrate.entities.get(unit.id) else {
             return (5 * 256, 0.0, None);
@@ -4459,15 +4562,41 @@ impl Simulation {
         } else {
             0.0
         };
-        if !is_vehicle || ty.strength <= 0 {
+        if !advanced_micro || !is_vehicle || ty.strength <= 0 {
             return (range_leptons, extra_depth, None);
         }
         let max_hp = ty.strength.max(1);
         let hp_pct = (unit.health * 100) / max_hp;
         let rearm_rem = actor.seldom.rearm_timer.remaining(now_frame);
+        let unit_pos = (unit.rx, unit.ry);
+
+        // -1) Kirov bomb dodge ("躲基洛夫轰炸"): non-AA ground vehicles sitting
+        //     directly underneath an enemy heavy bomber (`ZEP`, HP >= 1000) step
+        //     4 cells out from under its drop zone instead of eating free bombs!
+        if !unit.anti_air && ty.speed >= 5 {
+            let overhead_bomber = objectives
+                .iter()
+                .filter(|o| o.airborne)
+                .filter_map(|o| {
+                    let e_actor = self.substrate.entities.get(o.id)?;
+                    let e_ty = self.entity_object_type(e_actor, rules)?;
+                    if e_ty.strength < 1000 {
+                        return None;
+                    }
+                    let dx = i64::from(unit_pos.0) - i64::from(o.rx);
+                    let dy = i64::from(unit_pos.1) - i64::from(o.ry);
+                    let d2 = dx * dx + dy * dy;
+                    (d2 <= 3 * 3).then_some((d2, (o.rx, o.ry)))
+                })
+                .min_by_key(|&(d2, _)| d2);
+            if let Some((_, bomber_pos)) = overhead_bomber {
+                if let Some(cell) = self.step_away_cell(unit_pos, bomber_pos, 4) {
+                    return (range_leptons, extra_depth, Some(cell));
+                }
+            }
+        }
 
         // Find nearest threatening enemy (combat unit or defense turret) near us.
-        let unit_pos = (unit.rx, unit.ry);
         let nearest_threat = objectives
             .iter()
             .filter(|o| o.outer_threat && !o.airborne)
@@ -4481,14 +4610,45 @@ impl Simulation {
             return (range_leptons, extra_depth, None);
         };
 
+        // 0) Anti-Mind-Control standoff kiting ("反心控拉扯"): BOTH Masterminds
+        //    (`MIND`, Range=7) AND Psychic Towers (`YAPSYT`, Range=7)! Any
+        //    mind-controllable long-range unit (SREF/MGTK/V3/TELE, range >= 7)
+        //    steps back outside range 7-8 so it snipes them without being stolen!
+        if !ty.immune_to_psionics && range_cells >= 7 && !is_mind_ctrl {
+            let nearest_mc = objectives
+                .iter()
+                .filter(|o| !o.airborne)
+                .filter_map(|o| {
+                    let e_actor = self.substrate.entities.get(o.id)?;
+                    let e_ty = self.entity_object_type(e_actor, rules)?;
+                    let is_mc_threat = is_mind_controller(rules, e_ty)
+                        || e_ty.id.eq_ignore_ascii_case("YAPSYT");
+                    if !is_mc_threat {
+                        return None;
+                    }
+                    let dx = i64::from(unit_pos.0) - i64::from(o.rx);
+                    let dy = i64::from(unit_pos.1) - i64::from(o.ry);
+                    Some((dx * dx + dy * dy, (o.rx, o.ry)))
+                })
+                .min_by_key(|&(d2, _)| d2);
+            if let Some((mc_d2, mc_pos)) = nearest_mc
+                && mc_d2 <= 8 * 8
+                && (mc_d2 <= 7 * 7 || rearm_rem >= 6)
+            {
+                if let Some(cell) = self.step_away_cell(unit_pos, mc_pos, 4) {
+                    return (range_leptons, extra_depth, Some(cell));
+                }
+            }
+        }
+
         // 1) Wounded armor rotation ("残血拉出敌方射程脱仇恨"): in RA2, enemy tanks
         //    keep firing at a locked wounded tank until it actually leaves their
-        //    weapon range (~6-7 cells). When a valuable vehicle drops below 40% HP
-        //    with healthier teammates nearby, pull it back out of enemy range
-        //    during reload (or immediately when critically low < 35% HP) so enemy
-        //    tanks lose lock or chase into our healthy firing line!
+        //    weapon range (~6-7 cells). Only fast/medium vehicles (`speed >= 5`)
+        //    perform wounded pullback — slow juggernauts like Apocalypse (`speed=4`)
+        //    waste 2 full volleys trying to turn around and must stand and deliver!
         let disengage_d2 = ((range_cells + 2).max(7) as i64).pow(2);
         let wounded_pullback = ty.cost >= 500
+            && ty.speed >= 5
             && hp_pct < 40
             && threat_d2 < disengage_d2
             && (rearm_rem >= 12 || hp_pct <= 34);
@@ -4576,12 +4736,13 @@ impl Simulation {
         let turret_leptons = unit_range_leptons + 768; // +3.0 cells for turrets
         let turret_range_sq = turret_leptons * turret_leptons;
         let is_mind_ctrl = is_mind_controller(rules, unit_ty);
-        let is_anti_inf = unit_ty.id.eq_ignore_ascii_case("YTNK")
-            || unit_ty.id.eq_ignore_ascii_case("FV")
-            || unit_ty.id.eq_ignore_ascii_case("HTK")
-            || unit_ty.id.eq_ignore_ascii_case("MGTK")
-            || actor.category() == EntityCategory::Infantry;
-        let is_heavy_ap = actor.category() == EntityCategory::Unit && !is_anti_inf && !is_mind_ctrl;
+        let is_locomotor_weapon = (0..unit_ty.weapon_record_count()).any(|i| {
+            unit_ty
+                .weapon_at(i)
+                .and_then(|n| rules.weapon(n))
+                .and_then(|w| rules.weapon_warhead(w))
+                .is_some_and(|wh| wh.is_locomotor)
+        });
         let unit_volley = unit.damage.max(35);
         let ready_soon = actor.seldom.rearm_timer.remaining(now_frame) <= 25;
 
@@ -4603,8 +4764,10 @@ impl Simulation {
             let Some(e_ty) = self.entity_object_type(e_actor, rules) else {
                 continue;
             };
-            let e_is_turret = !obj.mobile && is_defense_turret(rules, e_ty);
-            let max_reach_sq = if e_is_turret {
+            let e_is_garrisoned = !obj.mobile && e_actor.passenger_role().occupants().count() > 0;
+            let e_is_turret = !obj.mobile && (is_defense_turret(rules, e_ty) || e_is_garrisoned);
+            let e_is_mc = is_mind_controller(rules, e_ty) || e_ty.id.eq_ignore_ascii_case("YAPSYT");
+            let max_reach_sq = if e_is_turret || e_is_mc || obj.airborne {
                 turret_range_sq
             } else {
                 engage_range_sq
@@ -4617,6 +4780,64 @@ impl Simulation {
             {
                 continue;
             }
+            if is_locomotor_weapon && e_actor.category() == EntityCategory::Infantry {
+                continue;
+            }
+
+            // Data-driven warhead-vs-armor effectiveness directly from rulesmd.ini:
+            // filters out immune targets (e.g. Dogs/SEALs/Virus vs Tanks, Drones vs
+            // Buildings) and naturally scores optimal hard counters for ANY random mix!
+            // Note: inspect all weapons for `unit_ty.deployer` (e.g. Guardian GI `GGI`)
+            // so it can acquire enemy Air (`ZEP`/`JUMPJET`) & Heavy Armor and auto-deploy!
+            let target_armor = crate::rules::armor::armor_index(&e_ty.armor);
+            let mut can_hurt = is_mind_ctrl || is_locomotor_weapon;
+            let mut best_verses = if is_mind_ctrl || is_locomotor_weapon {
+                1.0_f64
+            } else {
+                0.0_f64
+            };
+            if !can_hurt {
+                for idx in 0..unit_ty.weapon_record_count() {
+                    let Some(w_name) = unit_ty.weapon_at(idx) else {
+                        continue;
+                    };
+                    let Some(w) = rules.weapon(w_name) else {
+                        continue;
+                    };
+                    if w.area_fire && unit_ty.id.eq_ignore_ascii_case("DESO") {
+                        continue;
+                    }
+                    let proj_ok = match rules.weapon_projectile(w) {
+                        Some(p) => {
+                            if obj.airborne {
+                                p.aa
+                            } else {
+                                p.ag
+                            }
+                        }
+                        None => !obj.airborne,
+                    };
+                    if !proj_ok {
+                        continue;
+                    }
+                    if let Some(wh) = rules.weapon_warhead(w) {
+                        let inter = wh.interaction(target_armor);
+                        let mult = f64::from_bits(inter.multiplier().bits());
+                        if inter.can_fire() && mult > 0.01 {
+                            can_hurt = true;
+                            if mult > best_verses {
+                                best_verses = mult;
+                            }
+                        }
+                    } else {
+                        can_hurt = true;
+                        best_verses = best_verses.max(1.0);
+                    }
+                }
+            }
+            if !can_hurt {
+                continue;
+            }
 
             let in_fire_range = dist_sq_l <= fire_range_sq;
             let dist_cells = ((dist_sq_l as f64).sqrt() / 256.0).round() as i32;
@@ -4624,14 +4845,35 @@ impl Simulation {
             let e_max = e_ty.strength.max(e_hp);
             let hp_pct = (e_hp * 100 / e_max).clamp(0, 100);
 
-            // Base threat value: delete lethal turrets & fragile high-DPS units first!
-            let base_threat: i32 = if e_is_turret {
+            // Base threat value: Masterminds / Yuri Prime are #1 priority (killing
+            // them instantly frees every stolen ally!), followed by active enemy
+            // aircraft (Kirovs/Discs/Rocketeers for AA units), lethal turrets &
+            // enemy-garrisoned buildings, and fragile high-DPS killers.
+            let base_threat: i32 = if e_ty.id.eq_ignore_ascii_case("MIND")
+                || e_ty.id.eq_ignore_ascii_case("YURIPR")
+            {
+                4800
+            } else if e_ty.id.eq_ignore_ascii_case("YAPSYT") {
+                4500
+            } else if obj.airborne {
+                if e_max >= 500 {
+                    3600
+                } else {
+                    2500
+                }
+            } else if e_ty.id.eq_ignore_ascii_case("YURI") {
+                3200
+            } else if e_is_turret {
                 if e_ty.id.eq_ignore_ascii_case("ATESLA")
                     || e_ty.id.eq_ignore_ascii_case("TESLA")
                     || e_ty.id.eq_ignore_ascii_case("YAPSYT")
                     || e_ty.id.eq_ignore_ascii_case("GTGCAN")
                 {
                     2900
+                } else if e_is_garrisoned {
+                    // Enemy-occupied civilian building fires heavy garrison bursts:
+                    // clear it immediately instead of walking past it!
+                    2650
                 } else {
                     1850
                 }
@@ -4645,15 +4887,13 @@ impl Simulation {
                 }
             } else if e_ty.id.eq_ignore_ascii_case("SREF")
                 || e_ty.id.eq_ignore_ascii_case("TELE")
-                || e_ty.id.eq_ignore_ascii_case("MIND")
-                || e_ty.id.eq_ignore_ascii_case("YURI")
-                || e_ty.id.eq_ignore_ascii_case("YURIPR")
                 || e_ty.id.eq_ignore_ascii_case("MGTK")
                 || e_ty.id.eq_ignore_ascii_case("DESO")
                 || e_ty.id.eq_ignore_ascii_case("V3")
                 || e_ty.id.eq_ignore_ascii_case("DRON")
+                || e_ty.id.eq_ignore_ascii_case("VIRUS")
             {
-                2000
+                2100
             } else if e_actor.category() == EntityCategory::Unit {
                 1150
             } else {
@@ -4682,31 +4922,19 @@ impl Simulation {
                 0
             };
 
-            // Role counter matching ("兵种克制"):
+            // Data-driven warhead counter matching + psionic-immune hunter bonus:
+            let verses_bonus = ((best_verses.clamp(0.0, 1.5) - 0.5) * 1400.0) as i32;
             let role_bonus = if is_mind_ctrl {
                 if e_actor.category() == EntityCategory::Unit && e_ty.cost >= 600 {
                     2400
                 } else {
                     -1200
                 }
-            } else if is_anti_inf {
-                if e_actor.category() == EntityCategory::Infantry
-                    || e_ty.id.eq_ignore_ascii_case("DRON")
-                {
-                    900
-                } else {
-                    0
-                }
-            } else if is_heavy_ap {
-                if e_actor.category() == EntityCategory::Unit || e_is_turret {
-                    750
-                } else if e_actor.category() == EntityCategory::Infantry {
-                    -450
-                } else {
-                    0
-                }
+            } else if unit_ty.immune_to_psionics && e_is_mc {
+                // Dogs, Robot Tanks and Terror Drones shred Masterminds/Yuris safely!
+                2500 + verses_bonus
             } else {
-                0
+                verses_bonus
             };
 
             // HUGE bonus for enemies we can shoot RIGHT NOW without moving!
@@ -5408,13 +5636,13 @@ impl Simulation {
                                     || squads::cell_distance(
                                         (unit.rx, unit.ry),
                                         (e.position.rx(), e.position.ry()),
-                                    ) > 5
+                                    ) > 6
                             }),
                         Some(IssuedOrder {
                             task: IssuedTask::Attack,
                             post: Some(post),
                             ..
-                        }) => squads::cell_distance((unit.rx, unit.ry), *post) > 5,
+                        }) => squads::cell_distance((unit.rx, unit.ry), *post) > 6,
                         _ => false,
                     };
                 if stalled_deployed_mover
@@ -5451,7 +5679,7 @@ impl Simulation {
                         && squads::cell_distance(
                             (unit.rx, unit.ry),
                             (e.position.rx(), e.position.ry()),
-                        ) <= 4
+                        ) <= 6
                 })
             );
             let holds_post = unit.idle_guard

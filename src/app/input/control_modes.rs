@@ -8,7 +8,7 @@ use crate::app::AppState;
 use crate::app::match_runtime::sim_host::SimWrite;
 use crate::app::match_runtime::sim_tick::screen_point_to_world_cell;
 use crate::sim::command::Command;
-use crate::sim::world::{RtsDirective, RtsTarget};
+use crate::sim::world::{RtsAiTier, RtsDirective, RtsTarget};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum PlayMode {
@@ -88,6 +88,16 @@ fn order_allowed_in_mode(order: AiOrder, controls_unit: bool) -> bool {
 
 pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool {
     let modifiers = state.match_state.input.hotkey_modifiers;
+    // Alt+7 cycles delegated AI skill tier: 新手 (Novice) -> 普通 (Standard) -> 专业 (Pro).
+    if key == KeyCode::Digit7
+        && modifiers.alt_key()
+        && !modifiers.control_key()
+        && !modifiers.shift_key()
+        && rts_delegated(state)
+        && !state.match_state.paused()
+    {
+        return cycle_rts_ai_tier(state);
+    }
     let Some(order) = ai_order_shortcut(
         key,
         modifiers.alt_key(),
@@ -488,6 +498,28 @@ pub(crate) fn apply_campaign_default_mode(state: &mut AppState) {
             state,
             "战役默认协作模式：AI 托管基地与部队，V/E 第一人称控制友方，ESC 可切换回 RTS",
         );
+    }
+}
+
+pub(crate) fn cycle_rts_ai_tier(state: &mut AppState) -> bool {
+    if !rts_delegated(state) {
+        return false;
+    }
+    let updated = state
+        .match_state
+        .sim_runtime
+        .write_sim(SimWrite::Command)
+        .and_then(|runtime| runtime.simulation.cycle_player_rts_ai_tier());
+    if let Some(tier) = updated {
+        let msg = match tier {
+            RtsAiTier::Novice => "AI 等级已切换：新手（基础自动推进）",
+            RtsAiTier::Standard => "AI 等级已切换：普通（阵型集火 + 碉堡/驻扎/超武）",
+            RtsAiTier::Pro => "AI 等级已切换：专业（全微操：残血拉扯 + 反心控 + 磁电摔砸）",
+        };
+        crate::app::input::messages::post_selection_navigation_text(state, msg);
+        true
+    } else {
+        false
     }
 }
 
