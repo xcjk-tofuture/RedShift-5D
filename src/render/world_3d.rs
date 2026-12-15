@@ -3383,14 +3383,16 @@ impl World3DRenderer {
                 pose.as_deref().and_then(|id| InfantryLook::sample(root, id))
                     .or_else(|| InfantryLook::sample(root, actor))
             });
-            let loaded = load_viewmodel_glb_from_disk(
-                device,
-                queue,
-                batch,
-                self.custom_assets_root.as_deref(),
-                &rig,
-                look.as_ref(),
+            // Keep mode-specific rigs (swim, deploy, targeting) ahead of
+            // the pilot. On foot prefer their own detailed hands and clothing.
+            let load = |id: &str| load_viewmodel_glb_from_disk(
+                device, queue, batch, self.custom_assets_root.as_deref(), id, look.as_ref(),
             );
+            let personal = inp.infantry.filter(|actor| {
+                !actor.eq_ignore_ascii_case(&rig)
+                    && rig != "INFANTRY_SWIM" && !rig.ends_with("_DEPLOYED") && rig != "BORIS_AIRSTRIKE"
+            });
+            let loaded = personal.and_then(load).or_else(|| load(&rig));
             self.viewmodels.insert(key.clone(), loaded);
         }
         let Some(Some(vm)) = self.viewmodels.get(&key) else {
@@ -3465,6 +3467,8 @@ impl World3DRenderer {
                 }
             } else {
                 vm.animations.get("Fire")
+                    .or_else(|| vm.animations.get("Use_Tool"))
+                    .or_else(|| vm.animations.get("Place"))
             };
             if let Some(anim) = fire_clip
                 && inp.firing_age_secs < anim.duration
@@ -3512,7 +3516,7 @@ impl World3DRenderer {
         } else { 0.0 };
         let (right, down, turn) = match rig.as_str() {
             "SHK" | "DESO" | "CLEG" | "FLAKT" => (0.32, 0.105, 0.16),
-            "E1" | "E2" | "SNIPE" | "VIRUS" | "GGI" | "GHOST" | "BORIS" | "JUMPJET" => (0.235, 0.068, 0.115),
+            "E1" | "E2" | "SNIPE" | "VIRUS" | "GGI" | "GHOST" | "BORIS" => (0.235, 0.068, 0.115),
             _ => (0.0, 0.0, 0.0),
         };
         let root_parent = Mat4::from_translation(Vec3::new(
@@ -5819,6 +5823,9 @@ fn load_viewmodel_glb_from_disk(
         (s.clamp(0.0, 1.0) * 255.0).round() as u8
     };
 
+    let fitted_gloves = raw_nodes.first()
+        .and_then(|node| node.get("extras")?.get("detail")?.as_str())
+        == Some("anatomical sleeves and articulated grip");
     let mut meshes = Vec::with_capacity(raw_meshes.len());
     for (mesh_idx, mesh) in raw_meshes.iter().enumerate() {
         let node = raw_nodes.iter().find(|node|
@@ -5908,7 +5915,7 @@ fn load_viewmodel_glb_from_disk(
 
                 // Widen the sleeve around the wrist-to-elbow axis, keeping
                 // grip points, finger positions and animation pivots fixed.
-                let sleeve = if forearm && tex_bv_idx.is_none() {
+                let sleeve = if forearm && !fitted_gloves && tex_bv_idx.is_none() {
                     look.map_or(1.0, |a| a.sleeve)
                 } else { 1.0 };
                 let axis = if node.ends_with("_l") {

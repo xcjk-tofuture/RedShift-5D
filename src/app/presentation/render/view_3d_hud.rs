@@ -2023,8 +2023,11 @@ fn append_fps_crosshair(
     let using_unit_model_fp = cam_3d.fps_use_model_fp
         && (viewmodel_cat.is_some_and(|c| c != EntityCategory::Infantry)
             || cam_3d.fps_fp_eye_local.is_some());
+    // Do not draw the generic human fallback over an animal POV.
+    let animal_view = matches!(cam_3d.fps_unit_type_upper.as_str(),
+        "COW" | "ALL" | "JOSH" | "CAML" | "POLARB" | "DNOA" | "DNOB");
     if let Some(cat) = viewmodel_cat
-        && combat_capable
+        && combat_capable && !animal_view
         && !cam_3d.fps_third_person
         && !has_3d_viewmodel
         && !using_unit_model_fp
@@ -2698,8 +2701,8 @@ fn append_fps_crosshair(
                         }
                     }
                     // Brute / Guard Dog: articulated knuckles/paws with shading
-                    "BRUTE" | "DOG" | "ADOG" => {
-                        let is_dog = matches!(unit_code, "DOG" | "ADOG");
+                    "BRUTE" | "DOG" | "ADOG" | "YDOG" | "YADOG" => {
+                        let is_dog = matches!(unit_code, "DOG" | "ADOG" | "YDOG" | "YADOG");
                         let paw_col = if is_dog { [0.42, 0.28, 0.16, 1.0] } else { [0.58, 0.45, 0.36, 1.0] };
                         let paw_hi = if is_dog { [0.54, 0.38, 0.24, 1.0] } else { [0.70, 0.56, 0.46, 1.0] };
                         for side in [-1.0_f32, 1.0_f32] {

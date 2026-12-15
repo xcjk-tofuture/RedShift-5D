@@ -970,6 +970,23 @@ fn push_garrison_model_visual_3d(
     }
 }
 
+fn infantry_rig(id: &str) -> &str {
+    match id {
+        "ROCK" | "JJET" => "JUMPJET",
+        "LUNR" => "CLEG",
+        "SEAL" | "CCOMAND" => "GHOST",
+        "PTROOP" => "YURI",
+        "CIVAN" => "IVAN",
+        "BRUT" => "BRUTE",
+        "PENTGEN" | "CLNT" | "CIVB" | "CIVC" | "CIVA" | "VLADIMIR" | "CTECH" => "SSRV",
+        "WWLF" => "MUMY",
+        "STLN" => "E2",
+        "ARND" => "E1",
+        "WEEDGUY" => "DESO",
+        _ => id,
+    }
+}
+
 fn voxel_limb_local_bounds_max_y(final_mat: Mat4, limb: &crate::assets::vxl_file::VxlLimb) -> f32 {
     let dx = limb.bounds[3] - limb.bounds[0];
     let dy = limb.bounds[4] - limb.bounds[1];
@@ -2070,10 +2087,8 @@ pub(super) fn render_3d_tactical_pass(
                         "SCHP" if pilot_entity.is_fully_deployed() || cam_state.fps_unit_air_landed => {
                             "SCHP_DEPLOYED".to_string()
                         }
-                        "SEAL" => "GHOST".to_string(),
+                        _ if pilot_entity.category() == EntityCategory::Infantry => infantry_rig(&upper).to_owned(),
                         "CMIN" => "HARV".to_string(),
-                        "ROCK" | "JJET" => "JUMPJET".to_string(),
-                        "BRUT" => "BRUTE".to_string(),
                         "DREAD" => "DRED".to_string(),
                         _ => upper,
                     }
@@ -2665,7 +2680,9 @@ pub(super) fn render_3d_tactical_pass(
                     && (!inf_deployed_pose || matches!(upper_id.as_str(), "DESO" | "CIVAN" | "PTROOP" | "IVAN" | "YURI" | "YURIPR"))
                     && !(matches!(upper_id.as_str(), "E1" | "GGI") && matches!(doing, 27..=31))
                 {
-                    let lookup_id = if is_jumpjet_inf { "JUMPJET" } else { upper_id.as_str() };
+                    let lookup_id = if is_jumpjet_inf && upper_id != "LUNR" {
+                        "JUMPJET"
+                    } else { upper_id.as_str() };
                     let selected = if matches!(doing, 27 | 31) {
                         doing
                     } else if inf_deployed_pose {
