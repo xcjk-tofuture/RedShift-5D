@@ -608,6 +608,38 @@ fn every_frame() -> Option<std::num::NonZeroU64> {
     Some(std::num::NonZeroU64::MIN)
 }
 
+/// Manual Sonic fire sweeps a strip one map cell wide in the horizontal plane.
+pub const FPS_SONIC_HALF_WIDTH_CELLS: f32 = 0.5;
+
+/// Distance along the horizontal wave to a unit centre or a building's near
+/// edge. Test both rectangles' axes so diagonal shots keep flat end caps.
+fn fps_sonic_intersection(
+    origin: [f32; 3],
+    delta: [f32; 3],
+    length: f32,
+    center: [f32; 2],
+    foundation: [f32; 2],
+) -> Option<f32> {
+    if length <= 0.0 {
+        return None;
+    }
+    let (ux, uz) = (delta[0] / length, delta[2] / length);
+    let (dx, dz) = (center[0] - origin[0], center[1] - origin[2]);
+    let (hx, hz) = (foundation[0] * 0.5, foundation[1] * 0.5);
+    let along = dx * ux + dz * uz;
+    let reach = hx * ux.abs() + hz * uz.abs();
+    let width = FPS_SONIC_HALF_WIDTH_CELLS;
+    if along < -reach
+        || along > length + reach
+        || (dx * uz - dz * ux).abs() > width + hx * uz.abs() + hz * ux.abs()
+        || (dx - delta[0] * 0.5).abs() > hx + delta[0].abs() * 0.5 + width * uz.abs()
+        || (dz - delta[2] * 0.5).abs() > hz + delta[2].abs() * 0.5 + width * ux.abs()
+    {
+        return None;
+    }
+    Some((along - reach).max(0.0))
+}
+
 /// Live 3D projectile fired in standalone FPS mode (unhashed, non-serialized).
 #[derive(Debug, Clone)]
 pub struct FpsBullet {
@@ -624,6 +656,7 @@ pub struct FpsBullet {
     pub warhead_id: InternedId,
     pub color: [f32; 3],
     pub is_beam: bool,
+    pub is_sonic: bool,
     pub is_electric: bool,
     pub is_prism: bool,
     pub is_dog_bite: bool,
@@ -658,6 +691,16 @@ pub struct FpsBullet {
     /// Airburst radius for flak shells: detonate when this close to the
     /// tracked target. `0.0` disables the proximity fuse.
     pub proximity_fuse: f32,
+}
+
+impl FpsBullet {
+    /// Psychic control keeps its hit feedback and the capture owner's link.
+    /// It has no physical tracer, even when aimed at empty space.
+    pub fn is_mind_control(&self, rules: &RuleSet) -> bool {
+        rules
+            .warhead(&self.warhead_name)
+            .is_some_and(|wh| wh.mind_control)
+    }
 }
 
 /// Host container kind when a piloted entity enters Limbo inside a structure or transport.
@@ -742,6 +785,10 @@ pub(crate) struct FpsAircraftRtbState {
 /// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
 #[derive(Debug, Clone, Copy)]
 pub struct FpsImpactEvent {
+    pub contact_only: bool,
+    pub secondary_hit: bool,
+    pub missile: bool,
+    pub sonic: bool,
     pub seq: u64,
     pub start_pos: [f32; 3],
     pub hit_pos: [f32; 3],
@@ -834,6 +881,8 @@ pub struct Simulation {
     /// driven straight by WASD + mouselook without A* pathfinding (unhashed, non-serialized).
     #[serde(skip)]
     pub(crate) fps_direct_move: Option<(f32, f32, u16)>,
+    #[serde(skip)]
+    pub(crate) fps_moved_hull: Option<(u64, u32)>,
     /// Whether the FPS player is currently holding the fire trigger (LMB / Space).
     #[serde(skip)]
     pub(crate) fps_firing_held: bool,
@@ -859,6 +908,9 @@ pub struct Simulation {
     /// Remaining simulation ticks before the FPS weapon can fire again.
     #[serde(skip)]
     pub(crate) fps_fire_cooldown_ticks: u16,
+    /// Expiry frame of an unfinished reload on a previously piloted unit.
+    #[serde(skip)]
+    fps_parked_reloads: BTreeMap<u64, u32>,
     /// User-configurable FPS fire-rate multiplier in percent (`100` = `1.0x` vanilla ROF; default `300` = `3.0x`).
     #[serde(skip)]
     pub(crate) fps_rof_percent: u16,
@@ -1782,6 +1834,21 @@ impl Simulation {
     /// Set or clear the entity piloted directly by standalone 3D FPS mode, and immediately reveal
     /// fog around its position for the local viewer so FPS & 2D PiP never open into black shroud.
     pub fn set_fps_controlled_entity(&mut self, id: Option<u64>) {
+        if self.fps_controlled_entity != id {
+            // Switching seats must neither carry the previous unit's reload to
+            // a new shooter nor bypass it when switching back.
+            let now = self.session.binary_frame();
+            self.fps_parked_reloads.retain(|_, end| *end > now);
+            if let Some(prev) = self.fps_controlled_entity
+                && self.fps_fire_cooldown_ticks != 0
+            {
+                let end = now.saturating_add(u32::from(self.fps_fire_cooldown_ticks));
+                self.fps_parked_reloads.insert(prev, end);
+            }
+            self.fps_fire_cooldown_ticks = id
+                .and_then(|next| self.fps_parked_reloads.remove(&next))
+                .map_or(0, |end| (end - now) as u16);
+        }
         if let Some(prev_id) = self.fps_controlled_entity {
             self.restore_rts_unit_control(prev_id);
             self.clear_fps_magnet_wave_for(prev_id);
@@ -2053,6 +2120,7 @@ impl Simulation {
         if let Some(id) = self.fps_controlled_entity {
             let frame = self.session.binary_frame();
             if let Some(ent) = self.substrate.entities.get_mut(id)
+                && ent.category() == EntityCategory::Unit
                 && let Some(disguise) = ent.seldom.disguise.as_mut()
             {
                 if now_moving {
@@ -2107,6 +2175,9 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) -> FpsInteractResult {
+        if let Some(result) = fps_units_allied::fps_engineer_disarm(self, unit_id, target_id, rules) {
+            return result;
+        }
         let facility = fps_units_allied::fps_special_facility_interact_f(
             self,
             unit_id,
@@ -2812,6 +2883,14 @@ impl Simulation {
         let Some(id) = self.fps_controlled_entity else {
             return;
         };
+        // A borrowed Jumpjet must finish its own approach, drop and restoration.
+        // Do not clear its NavCom or drive it as player-controlled aircraft.
+        if self.is_magnet_airborne(id) || self.substrate.entities.get(id)
+            .is_some_and(|e| e.lift.swap_active() || e.is_falling_down())
+        {
+            // Input is sent only on change. Keep the last request for touchdown.
+            return;
+        }
         if self
             .fps_direct_move
             .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
@@ -2879,7 +2958,7 @@ impl Simulation {
             // never sway the ship left/right under the camera.
             let steady_hull = matches!(
                 type_name.to_ascii_uppercase().as_str(),
-                "DRED" | "DREAD" | "V3" | "BSUB"
+                "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB"
             );
             let loco_is_air = ent.locomotor.as_ref().is_some_and(|l| {
                 matches!(
@@ -2892,9 +2971,14 @@ impl Simulation {
                 || speed_type == SpeedType::Winged
                 || loco_is_air;
             let default_fl = rules.map_or(500, |r| r.general.flight_level);
-            let target_fl = obj
-                .map_or(default_fl, |o| o.flight_level(default_fl))
-                .max(620);
+            // Both infantry use the same JumpjetHeight as their RTS locomotor.
+            // The aircraft FlightLevel floor used to raise just the piloted soldier.
+            let target_fl = if ent.category() == EntityCategory::Infantry && loco_is_air {
+                obj.map_or(default_fl, |o| o.jumpjet_params.height)
+                    .max(2 * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS)
+            } else {
+                obj.map_or(default_fl, |o| o.flight_level(default_fl)).max(620)
+            };
             let is_locked_deployed = ent.is_fully_deployed()
                 || ent.unit_deploying()
                 || ent.landing_for_deploy()
@@ -3008,7 +3092,7 @@ impl Simulation {
                     let min_z = if self.fps_air_landed {
                         ground_z_lep
                     } else {
-                        ground_z_lep + 420
+                        ground_z_lep + target_flight_level.min(420)
                     };
                     let new_z = (cur_z + delta).max(min_z);
                     ent.position.put_z(new_z);
@@ -3389,10 +3473,10 @@ impl Simulation {
         if let Some(ent) = self.substrate.entities.get_mut(id) {
             if cat == EntityCategory::Unit && !is_airborne {
                 let has_turret = ent.barrel_facing.is_some();
-                if moving {
+                if moving && (has_turret || !self.fps_firing_held || steady_hull) {
                     let move_facing = Self::world_dir_to_ra2_facing(vx, vz);
                     let reverse_angle = (move_facing.wrapping_sub(aim_facing)) as i16;
-                    if has_turret && reverse_angle.abs() > 24576 {
+                    if has_turret && reverse_angle.unsigned_abs() > 24576 {
                         // Reversing a turreted vehicle with `S`: keep hull facing forward, reverse tracks cleanly.
                     } else {
                         // Native `ROT=`: the hull eases onto the travel heading
@@ -3406,7 +3490,7 @@ impl Simulation {
                     // small idle mouse jitter never wiggles the whole vehicle.
                     let heading = ent.body_facing.current(binary_frame);
                     let aim_error = (aim_facing.wrapping_sub(heading)) as i16;
-                    if self.fps_firing_held && aim_error.unsigned_abs() > 2048 {
+                    if self.fps_firing_held && aim_error.unsigned_abs() > 512 {
                         ent.body_facing.set_rot(body_rot);
                         ent.body_facing.set(aim_facing, binary_frame);
                     }
@@ -3450,13 +3534,21 @@ impl Simulation {
                 }
                 ent.navigation.stop_moving();
                 ent.navigation.store_nav_com(None);
+                // Hover's altitude_step (0x00513D20) also runs while driving.
+                // Carry its height over the new terrain instead of grounding the
+                // hull each time WASD changes the horizontal position.
+                let hover_height = if ent.locomotor.as_ref().is_some_and(|loco|
+                    loco.active_kind() == crate::rules::locomotor_type::LocomotorKind::Hover)
+                {
+                    crate::sim::movement::air_movement::current_fly_height(ent, terrain_ref)
+                } else { 0 };
                 ent.position.put_world_xy([best_x, best_y]);
                 if !is_airborne {
                     ent.on_bridge.store(new_on_bridge);
                     if let Some(loco) = ent.locomotor.as_mut() {
                         loco.store_ground_layer(new_on_bridge);
                     }
-                    ent.position.set_height(new_on_bridge, 0, terrain_ref, path_ref);
+                    ent.position.set_height(new_on_bridge, hover_height, terrain_ref, path_ref);
                     if on_low_bridge_dst {
                         let cur_z = ent.position.exact_z_leptons().unwrap_or(air_ground_z_lep);
                         ent.position.put_z(cur_z.max(air_ground_z_lep + 18));
@@ -3475,7 +3567,7 @@ impl Simulation {
                 let min_z = if self.fps_air_landed {
                     air_ground_z_lep
                 } else {
-                    air_ground_z_lep + 420
+                    air_ground_z_lep + target_flight_level.min(420)
                 };
                 let new_z = (cur_z + delta).max(min_z);
                 ent.position.put_z(new_z);
@@ -3495,6 +3587,9 @@ impl Simulation {
                     (new_rx as i16, new_ry as i16),
                 );
             }
+        }
+        if cat == EntityCategory::Unit && (best_x != cur_xy[0] || best_y != cur_xy[1]) {
+            self.fps_moved_hull = Some((id, binary_frame));
         }
         self.sync_fps_entity_occupancy(id, old_rx, old_ry);
         if let Some(r) = rules {
@@ -3650,6 +3745,10 @@ impl Simulation {
                     );
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        contact_only: false,
+                        secondary_hit: false,
+                        missile: false,
+                        sonic: false,
                         seq: self.fps_impact_seq,
                         start_pos: vpos,
                         hit_pos: vpos,
@@ -3804,7 +3903,7 @@ impl Simulation {
             return false;
         };
         let upper = self.interner.resolve(ent.type_ref()).to_ascii_uppercase();
-        if matches!(
+        if obj.engineer || matches!(
             upper.as_str(),
             "AMCV" | "SMCV" | "PCV" | "ENGI" | "SPY" | "CMIN" | "LCRF"
         ) {
@@ -3837,13 +3936,24 @@ impl Simulation {
         if has_weapon {
             return true;
         }
-        if upper == "BORIS" || upper == "TELE" {
+        if matches!(upper.as_str(), "BORIS" | "TELE" | "CAOS") {
             return true;
         }
         // C4 sabotage and warhead-driven click arms fire without a bullet.
         fps_specials_b::fps_special_profile(self, id, rules).is_some_and(|profile| {
             profile.c4 || profile.click != fps_specials_b::FpsClickAction::Fire
         })
+    }
+
+    // Use the same waterline from the first segment onward. The model's
+    // muzzle can be submerged or high above a ship's hull in either view.
+    fn fps_torpedo_at_surface(&self, mut pos: [f32; 3]) -> [f32; 3] {
+        if let Some(terrain) = self.resolved_terrain.as_ref()
+            && let Some(cell) = terrain.cell(pos[0].max(0.0) as u16, pos[2].max(0.0) as u16)
+        {
+            pos[1] = f32::from(cell.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD + 0.08;
+        }
+        pos
     }
 
     /// Enqueue a real 3D projectile along the FPS aim ray using the piloted unit's weapon stats.
@@ -3892,7 +4002,10 @@ impl Simulation {
     ) -> Option<String> {
         // Unarmed / non-combatant hulls (MCV, Engineer, Spy, miner, deployed
         // refinery, empty BFRT) never invent a phantom round from the LMB.
-        if !self.fps_entity_has_combat_weapon(shooter_id, rules) {
+        if !self.fps_entity_has_combat_weapon(shooter_id, rules)
+            || self.is_magnet_airborne(shooter_id)
+            || self.substrate.entities.get(shooter_id).is_some_and(|e| e.lift.swap_active())
+        {
             return None;
         }
         let aim_world_hint = self.fps_aim_world_hint.take();
@@ -3936,10 +4049,11 @@ impl Simulation {
                 && (raw_type.eq_ignore_ascii_case("SCHP")
                     || obj.is_some_and(|o| o.is_simple_deployer)));
         let raw_type_upper = raw_type.to_ascii_uppercase();
-        let boomer_cruise_mode = raw_type_upper == "BSUB" && self.fps_boomer_is_cruise_mode(shooter_id);
+        // The spawner below handles land targets and explicit cruise mode.
+        // Camera pitch must not veto a torpedo aimed at a ship.
         let bsub_torpedo_mode =
-            raw_type_upper == "BSUB" && !boomer_cruise_mode && dir_xyz[1].abs() < 0.18;
-        let is_torpedo = bsub_torpedo_mode || matches!(raw_type_upper.as_str(), "SUB" | "SQD");
+            raw_type_upper == "BSUB" && !self.fps_boomer_is_cruise_mode(shooter_id);
+        let is_torpedo = bsub_torpedo_mode || raw_type_upper == "SUB";
         let gunner_slot = ent.current_weapon_number();
         let is_gunner_unit = obj.is_some_and(|o| o.gunner);
         let is_gattling_unit = obj.is_some_and(|o| o.is_gattling);
@@ -3996,6 +4110,12 @@ impl Simulation {
             && fps_units_allied::fps_robot_tank_operational(self, shooter_id, rules).is_err()
         {
             return None;
+        }
+        if raw_type_upper == "CAOS" {
+            fps_units_sov_yuri::fps_chaos_drone_gas(self, shooter_id, force_fire, rules);
+            self.fps_fire_cooldown_ticks = obj.and_then(|o| o.primary()).and_then(|name| rules.weapon(name))
+                .map_or(45, |w| w.rof.clamp(1, 240) as u16);
+            return Some(String::new());
         }
         let resolved_aim = if target_id.is_none() {
             let mut hit_pt = aim_world_hint.unwrap_or([
@@ -4054,10 +4174,10 @@ impl Simulation {
         // Boris in `LaserAirstrike` mode: the click designates a building and
         // summons the real MiGs instead of firing the AKM.
         if raw_type_upper == "BORIS" {
-            let sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
+            let mut sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
             let boris = fps_units_sov_yuri::fps_boris_laser_airstrike(
                 self,
-                &sov_state,
+                &mut sov_state,
                 shooter_id,
                 aim,
                 rules,
@@ -4066,8 +4186,8 @@ impl Simulation {
             );
             self.fps_sov_yuri_state = sov_state;
             if let Some(outcome) = boris.filter(|outcome| outcome.consumed) {
-                self.fps_fire_cooldown_ticks = 30;
-                self.fps_fire_feedback = None;
+                self.fps_fire_cooldown_ticks = 3;
+                self.fps_fire_feedback = outcome.message;
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
                 return Some(String::new());
             }
@@ -4153,7 +4273,7 @@ impl Simulation {
         // V3 / Dreadnought / Boomer cruise mode: launch the real interceptable
         // spawn-manager rockets when the pool has a ready round, and never
         // conjure an unlinked phantom bullet out of thin air.
-        if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
+        if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB") {
             let sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
             let volley = fps_units_sov_yuri::fps_try_fire_spawner_missiles(
                 self,
@@ -4165,6 +4285,7 @@ impl Simulation {
                 &mut FrameEffects::default(),
             );
             self.fps_sov_yuri_state = sov_state;
+            let manager_handled = volley.is_some();
             if let Some(outcome) = volley.filter(|outcome| outcome.consumed) {
                 self.fps_fire_cooldown_ticks = 30;
                 // The launched rockets and the reticle hitmarker are the
@@ -4173,7 +4294,7 @@ impl Simulation {
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
                 return Some(String::new());
             }
-            if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD") {
+            if !bsub_torpedo_mode || manager_handled {
                 return None;
             }
         }
@@ -4211,7 +4332,7 @@ impl Simulation {
                         .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
                         .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
                 } else if bsub_torpedo_mode {
-                    o.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY)
+                    crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16)
                         .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
                 } else if use_deployed_secondary {
                     crate::sim::combat::combat_weapon::secondary_for_tier(o, vet_u16)
@@ -4242,6 +4363,18 @@ impl Simulation {
         let melee_kind = obj.and_then(|o| fps_specials_a::fps_melee_kind(o, &raw_type));
         let is_dog_bite = melee_kind == Some(fps_specials_a::FpsMeleeKind::DogBite);
         let is_melee = melee_kind.is_some();
+        let sonic_weapon = weapon.filter(|w| w.is_sonic && !is_melee && !is_repair);
+        let dir = if sonic_weapon.is_some() || is_torpedo {
+            // Level=yes. Pitching the camera down at a nearby ship must not
+            // shorten the shot or bury its far end beneath the water.
+            let horizontal = dir[0].hypot(dir[2]);
+            if !horizontal.is_finite() || horizontal < 1e-6 || !origin_xyz.into_iter().all(f32::is_finite) {
+                return None;
+            }
+            [dir[0] / horizontal, 0.0, dir[2] / horizontal]
+        } else {
+            dir
+        };
         if is_dog_bite {
             // A dog's bark rings the nearby spy detector before it bites.
             let _ = fps_specials_a::fps_dog_detect_spies_around(self, shooter_id, 3.2);
@@ -4254,7 +4387,7 @@ impl Simulation {
             || weapon.is_some_and(|w| w.is_electric_bolt);
         let is_kirov = raw_type_upper == "ZEP";
         let is_ballistic_missile =
-            !is_torpedo && matches!(raw_type_upper.as_str(), "DRED" | "DREAD" | "BSUB" | "V3");
+            !is_torpedo && matches!(raw_type_upper.as_str(), "DRED" | "DREAD" | "VLAD" | "BSUB" | "V3");
         let is_missile_ship = !is_torpedo
             && !is_repair
             && !(is_gunner_unit && gunner_slot > 0)
@@ -4384,7 +4517,7 @@ impl Simulation {
             "TORP".to_string()
         } else if raw_type_upper == "V3" {
             "V3ROCKET".to_string()
-        } else if matches!(raw_type_upper.as_str(), "DRED" | "DREAD") {
+        } else if matches!(raw_type_upper.as_str(), "DRED" | "DREAD" | "VLAD") {
             "DMISL".to_string()
         } else if raw_type_upper == "BSUB" {
             "CMISL".to_string()
@@ -4414,32 +4547,34 @@ impl Simulation {
             ent.fire_voxel_recoil(has_turret);
             ent.last_fire_frame.record(binary_frame);
         }
-        let effective_beam = is_beam
+        let effective_beam = !is_melee && (is_beam
             || is_prism
             || is_mirage
             || is_electric
             || is_repair
             || weapon.is_some_and(|w| {
                 w.is_laser || w.is_big_laser || w.is_rad_beam || w.is_sonic || w.is_railgun
-            });
+            }));
         // Guided flak/missile family. `HTK` fires a high-velocity AA flak
         // shell with an airburst fuse; `BEAG` drops unguided gravity bombs;
         // Orca/IFV/Aegis/Destroyer and `RedEye2`-class rounds climb off the
         // rail and then home on the aimed target.
         let is_flak = raw_type_upper == "HTK";
-        let is_beag_bomb = raw_type_upper == "BEAG";
+        let is_beag_bomb = raw_type_upper == "BEAG"
+            && (projectile_name.eq_ignore_ascii_case("Bomb")
+                || rules.projectile(&projectile_name).is_some_and(|projectile| projectile.dropping));
         let homing_shot = !is_melee
             && !is_torpedo
             && !effective_beam
             && !is_ballistic_missile
             && !is_beag_bomb
             && (is_missile_ship
-                || raw_type_upper == "ORCA"
+                || matches!(raw_type_upper.as_str(),"ORCA" | "BEAG")
                 || fps_is_homing_projectile(
                     &projectile_name,
                     weapon.map_or("", |w| w.id.as_str()),
                 ));
-        let is_explosive = !is_repair
+        let is_explosive = !is_melee && !is_repair
             && (is_kirov
                 || is_ballistic_missile
                 || is_torpedo
@@ -4449,6 +4584,10 @@ impl Simulation {
                 || is_beag_bomb
                 || cell_spread > 0.2
                 || (!is_sniper && raw_dmg >= 65));
+        // WeaponType.speed has already undergone ReadSpeed (e.g. 40 -> 102 leptons/tick).
+        let missile_speed = weapon.map_or(1.0, |w| if w.speed > 0 {
+            (w.speed as f32 / 256.0).clamp(0.20, 2.0)
+        } else { 1.0 });
         let range_mult = self.fps_range_mult();
         let vanilla_range_cells = weapon.map_or(5.0_f32, |w| {
             ((w.range_leptons.max(256) as f32) / 256.0).max(1.5)
@@ -4463,13 +4602,17 @@ impl Simulation {
             // Point-blank bites/pounces must not fall short: the shot starts
             // at the body center and reaches the melee reach plus a body width.
             let melee_reach =
-                fps_specials_a::fps_melee_reach_cells(kind, range_mult) + 0.80;
+                if kind == fps_specials_a::FpsMeleeKind::Contact {
+                    weapon.map_or(1.5, |w| (w.range_leptons as f32 / 256.0).clamp(0.5, 2.0)) * range_mult + 0.35
+                } else {
+                    fps_specials_a::fps_melee_reach_cells(kind, range_mult) + 0.80
+                };
             (
                 [dir[0] * melee_reach, dir[1] * melee_reach, dir[2] * melee_reach],
                 0.0_f32,
                 1_u16,
                 melee_reach * melee_reach,
-                if is_dog_bite { raw_dmg } else { raw_dmg.max(65) },
+                if is_dog_bite || melee_kind == Some(fps_specials_a::FpsMeleeKind::Contact) { raw_dmg } else { raw_dmg.max(65) },
                 if is_dog_bite { 0.0 } else { cell_spread },
             )
         } else if is_kirov {
@@ -4484,11 +4627,10 @@ impl Simulation {
             )
         } else if is_torpedo {
             // Submarines / Boomer naval attack: fast water-skimming torpedo.
-            let h_len = dir[0].hypot(dir[2]).max(1e-4);
             let t_speed = 1.15_f32;
             let ticks = (effective_range_cells / t_speed).ceil().clamp(1.0, 240.0) as u16;
             (
-                [(dir[0] / h_len) * t_speed, 0.0_f32, (dir[2] / h_len) * t_speed],
+                [dir[0] * t_speed, 0.0_f32, dir[2] * t_speed],
                 0.0_f32,
                 ticks,
                 effective_range_cells * effective_range_cells,
@@ -4530,14 +4672,14 @@ impl Simulation {
                 cell_spread.max(0.5),
             )
         } else if is_missile_ship {
-            let speed = 2.45_f32;
-            let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
+            let speed = missile_speed;
+            let ticks = (effective_range_cells / speed + 2.0).ceil().clamp(1.0, 240.0) as u16;
             let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
                 .hypot(resolved_aim.1[2] - origin_xyz[2])
                 .hypot(resolved_aim.1[1] - origin_xyz[1]);
             // Oblique climbing launch off the rail for both locked and free-aimed
             // missile shots, scaled with distance so close shots still converge on crosshair.
-            let flare = 0.55 * ((aim_dist - 2.5) / 8.0).clamp(0.0, 1.0);
+            let flare = (speed * 0.45).min(0.40) * ((aim_dist - 1.5) / 7.0).clamp(0.0, 1.0);
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
                 0.0_f32,
@@ -4549,16 +4691,16 @@ impl Simulation {
         } else if homing_shot {
             // Orca / IFV missile / deployed GGI `RedEye2`: oblique pod flare +
             // curving homing arc for both locked and free-aimed shots.
-            let speed = if raw_type_upper == "ORCA" { 3.2 } else { 3.1 };
-            let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
+            let speed = missile_speed;
+            let ticks = (effective_range_cells / speed + 2.0).ceil().clamp(1.0, 240.0) as u16;
             let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
                 .hypot(resolved_aim.1[2] - origin_xyz[2])
                 .hypot(resolved_aim.1[1] - origin_xyz[1]);
             let dist_scale = ((aim_dist - 2.5) / 8.0).clamp(0.0, 1.0);
-            let flare = if raw_type_upper == "ORCA" {
+            let flare = if matches!(raw_type_upper.as_str(),"ORCA" | "BEAG") {
                 -0.10 * dist_scale
             } else {
-                0.58 * dist_scale
+                (speed * 0.38).min(0.40) * dist_scale
             };
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
@@ -4613,12 +4755,17 @@ impl Simulation {
                 0.0,
             )
         } else if effective_beam {
+            // WaveClass::DamageArea (0x0075F330) reads AmbientDamage for
+            // occupants along the wave. Free aim has no separate end target.
+            let damage = sonic_weapon
+                .filter(|w| w.ambient_damage > 0)
+                .map_or(raw_dmg, |w| w.ambient_damage);
             (
                 [dir[0] * effective_range_cells, dir[1] * effective_range_cells, dir[2] * effective_range_cells],
                 0.0_f32,
                 1_u16,
                 effective_range_cells * effective_range_cells,
-                raw_dmg,
+                damage,
                 cell_spread,
             )
         } else if cat != EntityCategory::Infantry && is_explosive {
@@ -4703,6 +4850,8 @@ impl Simulation {
                     * crate::map::terrain::ELEVATION_TO_WORLD;
                 [xy[0] as f32 / 256.0, base_y + 0.45, xy[1] as f32 / 256.0]
             })
+        } else if is_torpedo {
+            self.fps_torpedo_at_surface(origin_xyz)
         } else {
             origin_xyz
         };
@@ -4720,6 +4869,7 @@ impl Simulation {
             warhead_id,
             color,
             is_beam: effective_beam,
+            is_sonic: sonic_weapon.is_some(),
             is_electric,
             is_prism,
             is_dog_bite,
@@ -4784,8 +4934,7 @@ impl Simulation {
             dir[1] > 0.25,
             rules,
         );
-        let count = shots.len();
-        if count == 0 {
+        if shots.is_empty() {
             return 0;
         }
         let converge_pt = aim_world_hint.unwrap_or([
@@ -4796,10 +4945,8 @@ impl Simulation {
         let rof_mult = self.fps_rof_mult();
         let range_mult = self.fps_range_mult();
         let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
-        let right = [-dir[2], 0.0, dir[0]];
-        let right_len = right[0].hypot(right[2]).max(1e-4);
         let mut fired = 0_usize;
-        for (index, shot) in shots.into_iter().enumerate() {
+        for shot in shots {
             if self
                 .fps_passenger_cooldowns
                 .get(&shot.passenger_id)
@@ -4831,12 +4978,7 @@ impl Simulation {
             self.fps_passenger_cooldowns
                 .insert(shot.passenger_id, pax_cd.max(1));
 
-            let lateral = (index as f32 - (count as f32 - 1.0) * 0.5) * 0.35;
-            let origin = [
-                origin_xyz[0] + right[0] / right_len * lateral,
-                origin_xyz[1] + 0.55,
-                origin_xyz[2] + right[2] / right_len * lateral,
-            ];
+            let origin = shot.origin;
             let dx = converge_pt[0] - origin[0];
             let dy = converge_pt[1] - origin[1];
             let dz = converge_pt[2] - origin[2];
@@ -4894,6 +5036,7 @@ impl Simulation {
                 warhead_id,
                 color: shot.color,
                 is_beam: shot.is_beam,
+                is_sonic: false,
                 is_electric: shot.is_electric,
                 is_prism: false,
                 is_dog_bite: false,
@@ -4952,13 +5095,8 @@ impl Simulation {
             transport,
             self.resolved_terrain.as_ref(),
         );
-        let t_world = [
-            t_loc.x as f32 / 256.0,
-            (t_loc.z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
-                * crate::map::terrain::ELEVATION_TO_WORLD
-                + 0.65,
-            t_loc.y as f32 / 256.0,
-        ];
+        let hull_x = t_loc.x as f32 / 256.0;
+        let hull_z = t_loc.y as f32 / 256.0;
         let ground_shots =
             fps_specials_b::fps_open_topped_passenger_shots(self, transport_id, false, rules);
         let air_shots =
@@ -4966,11 +5104,9 @@ impl Simulation {
         let range_mult = self.fps_range_mult();
         let rof_mult = self.fps_rof_mult();
         let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
-        let count = ground_shots.len().max(air_shots.len()).max(1);
-
         let mut queued_bullets = Vec::new();
         let mut new_cooldowns = Vec::new();
-        for (index, g_shot) in ground_shots.into_iter().enumerate() {
+        for g_shot in ground_shots {
             let pid = g_shot.passenger_id;
             if self.fps_passenger_cooldowns.get(&pid).copied().unwrap_or(0) > 0 {
                 continue;
@@ -5027,7 +5163,7 @@ impl Simulation {
                     });
                 let is_airborne =
                     target.category() == EntityCategory::Aircraft || ty > ground_y + 0.55;
-                let dist = (tx - t_world[0]).hypot(tz - t_world[2]);
+                let dist = (tx - hull_x).hypot(tz - hull_z);
                 if dist > max_scan {
                     continue;
                 }
@@ -5082,12 +5218,7 @@ impl Simulation {
                 crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cd as u16,
             };
             new_cooldowns.push((pid, pax_cd.max(1)));
-            let angle = (index as f32 / count as f32) * std::f32::consts::TAU;
-            let origin = [
-                t_world[0] + angle.cos() * 0.28,
-                t_world[1] + 0.15,
-                t_world[2] + angle.sin() * 0.28,
-            ];
+            let origin = shot.origin;
             let dx = target_pt[0] - origin[0];
             let dy = target_pt[1] - origin[1];
             let dz = target_pt[2] - origin[2];
@@ -5139,6 +5270,7 @@ impl Simulation {
                 warhead_id,
                 color: shot.color,
                 is_beam: shot.is_beam,
+                is_sonic: false,
                 is_electric: shot.is_electric,
                 is_prism: false,
                 is_dog_bite: false,
@@ -5399,6 +5531,10 @@ impl Simulation {
             target_id.map_or((0, 0), |id| self.fps_target_meta(id, rules));
         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
         self.fps_impact_events.push(FpsImpactEvent {
+            contact_only: false,
+            secondary_hit: false,
+            missile: false,
+            sonic: false,
             seq: self.fps_impact_seq,
             start_pos,
             hit_pos,
@@ -5760,6 +5896,10 @@ impl Simulation {
                 let (t_val, t_kind) = self.fps_target_meta(tid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    contact_only: false,
+                    secondary_hit: false,
+                    missile: false,
+                    sonic: false,
                     seq: self.fps_impact_seq,
                     start_pos: [
                         caster_xy[0] as f32 / 256.0,
@@ -6109,7 +6249,7 @@ impl Simulation {
                 };
                 let wh_id = self.interner.intern(c4_wh_name);
                 let crush_wh_id = self.interner.intern(crush_wh_name);
-                self.apply_fps_crash_damage(
+                self.apply_fps_entity_damage(
                     fid,
                     crash_dmg,
                     caster_id,
@@ -6134,6 +6274,10 @@ impl Simulation {
                 let (fid_val, fid_kind) = self.fps_target_meta(fid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    contact_only: false,
+                    secondary_hit: false,
+                    missile: false,
+                    sonic: false,
                     seq: self.fps_impact_seq,
                     start_pos: [fx, wy + 1.5, fz],
                     hit_pos: [fx, wy + 0.1, fz],
@@ -6157,7 +6301,7 @@ impl Simulation {
                 // that lands on another tank destroys it directly.
                 for (under_id, under_owner, under_before_hp) in &hit_under_units {
                     let under_lethal = (*under_before_hp).max(1).saturating_add(10_000);
-                    self.apply_fps_crash_damage(
+                    self.apply_fps_entity_damage(
                         *under_id,
                         under_lethal,
                         caster_id,
@@ -6188,6 +6332,10 @@ impl Simulation {
                     let (under_val, under_kind) = self.fps_target_meta(*under_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        contact_only: false,
+                        secondary_hit: false,
+                        missile: false,
+                        sonic: false,
                         seq: self.fps_impact_seq,
                         start_pos: [fx, wy + 1.5, fz],
                         hit_pos: [fx, wy + 0.2, fz],
@@ -6211,7 +6359,7 @@ impl Simulation {
                 // Dropping a tank onto a building deals original Crush/Super damage equal to falling tank strength * FallingDamageMultiplier (100% vs all building armors).
                 if let Some((bld_id, bld_owner, bld_before_hp, _)) = hit_struct {
                     let bld_crash_dmg = fall_dmg.max(1);
-                    self.apply_fps_crash_damage(
+                    self.apply_fps_entity_damage(
                         bld_id,
                         bld_crash_dmg,
                         caster_id,
@@ -6233,6 +6381,10 @@ impl Simulation {
                     let (bld_val, bld_kind) = self.fps_target_meta(bld_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        contact_only: false,
+                        secondary_hit: false,
+                        missile: false,
+                        sonic: false,
                         seq: self.fps_impact_seq,
                         start_pos: [fx, wy + 1.2, fz],
                         hit_pos: [fx, wy + 0.3, fz],
@@ -6371,7 +6523,7 @@ impl Simulation {
         }
         if matches!(
             type_upper.as_str(),
-            "V3" | "DRED" | "DREAD" | "BSUB" | "CARRIER" | "DEST"
+            "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB" | "CARRIER" | "DEST"
         ) && self
             .substrate
             .entities
@@ -6388,7 +6540,7 @@ impl Simulation {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_fps_crash_damage(
+    fn apply_fps_entity_damage(
         &mut self,
         target_eid: u64,
         dmg_amount: i32,
@@ -6620,6 +6772,7 @@ impl Simulation {
         let mut surviving = Vec::with_capacity(bullets.len());
 
         for mut b in bullets {
+            let is_torpedo = b.projectile_name == "TORP";
             // Guided flight: resolve the live target, fly the launch flare
             // for `climb_ticks`, then steer the velocity toward it. The
             // proximity fuse (flak) detonates when the step ends near it.
@@ -6738,7 +6891,9 @@ impl Simulation {
             let mut hit_tree_cell: Option<(u16, u16)> = None;
             let delta_len =
                 (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-            if let Some(terrain) = self.resolved_terrain.as_ref() {
+            if !b.is_sonic
+                && let Some(terrain) = self.resolved_terrain.as_ref()
+            {
                 let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
                 let steps = (delta_len * 3.0).ceil().clamp(16.0, 96.0) as usize;
                 for s in 1..=steps {
@@ -6754,7 +6909,10 @@ impl Simulation {
                         + (py - b.start_pos[1]).powi(2)
                         + (pz - b.start_pos[2]).powi(2);
                     // Rockets & explosive shells clear the launcher/muzzle before colliding with terrain/walls.
-                    if (b.is_explosive || b.vel[1] > 0.05) && dist_from_start_sq < 0.90 * 0.90 {
+                    if !is_torpedo
+                        && (b.is_explosive || b.vel[1] > 0.05)
+                        && dist_from_start_sq < 0.90 * 0.90
+                    {
                         continue;
                     }
                     let rx = px.floor() as u16;
@@ -6802,22 +6960,15 @@ impl Simulation {
                                 break;
                             }
                         }
-                        if b.projectile_name == "TORP"
-                            && dist >= 0.35
-                            && cell.land_type != crate::rules::terrain_rules::LandType::Water as u8
-                        {
-                            best_t = t;
-                            hit_terrain = true;
-                            hit_wall_cell = None;
-                            break;
-                        }
-                        // Melee bites/pounces start at the body and must reach a
-                        // soldier/dog under the crosshair, so the terrain floor
-                        // never intercepts them first.
-                        if b.melee_kind.is_none()
-                            && dist >= 0.35
-                            && py <= ground_y + 0.04
-                        {
+                        // A torpedo follows water instead of colliding with the
+                        // terrain floor. Check shore even on a short final step.
+                        let hits_ground = if is_torpedo {
+                            cell.land_type != crate::rules::terrain_rules::LandType::Water as u8
+                        } else {
+                            // Melee starts at body height and ignores the floor.
+                            b.melee_kind.is_none() && dist >= 0.35 && py <= ground_y + 0.04
+                        };
+                        if hits_ground {
                             best_t = t;
                             hit_terrain = true;
                             hit_wall_cell = None;
@@ -6829,7 +6980,8 @@ impl Simulation {
 
             let effective_shooter_owner = b.logical_shooter_owner;
 
-            // 2. Earliest entity intersection (structures of any house, or non-friendly mobile entities)
+            // 2. Sonic sweeps the entire strip. Other shots stop at first contact.
+            let mut sonic_hits = Vec::new();
             let mut hit_entity_id: Option<u64> = None;
             let terrain_ref = self.resolved_terrain.as_ref();
             let shooter_host_id = self.fps_embarked_host(b.shooter_id).map(|(h, _)| h);
@@ -6872,6 +7024,22 @@ impl Simulation {
                 } else {
                     f32::from(ent.position.ry()) + ent.position.sub_y().to_num::<f32>() / 256.0
                 };
+                if b.is_sonic {
+                    if cat != EntityCategory::Aircraft
+                        && ent.air_spatial_bucket().is_none()
+                        && !self.is_magnet_airborne(eid)
+                        && let Some(distance) = fps_sonic_intersection(
+                            p0,
+                            delta,
+                            delta_len,
+                            [cx, cz],
+                            [f32::from(fw), f32::from(fh)],
+                        )
+                    {
+                        sonic_hits.push((distance, eid, [cx, p0[1], cz], !is_ally));
+                    }
+                    continue;
+                }
                 let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
                 let ground_y = terrain_ref
                     .and_then(|t| t.cell(cx.max(0.0) as u16, cz.max(0.0) as u16))
@@ -6943,6 +7111,55 @@ impl Simulation {
                 }
             }
 
+            // A single manual pulse has no tracked target. Resolve every
+            // receiver once, near to far, then let the unobstructed beam
+            // expiry below emit one full-length visual even on a miss.
+            sonic_hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            for (_, tid, hit_pos, hit_enemy) in sonic_hits {
+                let Some(target) = self.substrate.entities.get(tid).filter(|e| e.is_live_on_map())
+                else {
+                    continue;
+                };
+                let before = target.health.current();
+                let (target_value, target_kind) = self.fps_target_meta(tid, rules);
+                self.apply_fps_entity_damage(
+                    tid,
+                    b.damage,
+                    b.shooter_id,
+                    b.shooter_house,
+                    b.warhead_id,
+                    rules,
+                    overlay_registry,
+                    effects,
+                );
+                let after = self
+                    .substrate
+                    .entities
+                    .get(tid)
+                    .filter(|e| e.lifecycle.object_alive())
+                    .map_or(0, |e| e.health.current().max(0));
+                self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
+                self.fps_impact_events.push(FpsImpactEvent {
+                    contact_only: false,
+                    secondary_hit: true,
+                    missile: false,
+                    sonic: true,
+                    seq: self.fps_impact_seq,
+                    start_pos: p0,
+                    hit_pos,
+                    target_id: Some(tid),
+                    target_value,
+                    target_kind,
+                    hit_enemy,
+                    killed: after == 0,
+                    damage_dealt: (before - after).max(0),
+                    color: b.color,
+                    is_beam: false,
+                    is_electric: false,
+                    is_explosive: false,
+                });
+            }
+
             // The flak fuse wins only when nothing solid was struck first:
             // detonate at the shell's current point against the locked entity
             // (or the air target point).
@@ -6957,6 +7174,8 @@ impl Simulation {
                 }
             }
 
+            let mind_control = b.is_mind_control(rules);
+            let sonic_visual = b.is_sonic || b.projectile_name.eq_ignore_ascii_case("Sonic");
             if hit_entity_id.is_some() || hit_terrain {
                 let t_clamped = best_t.clamp(0.0, 1.0);
                 let hit_pos = [
@@ -7153,7 +7372,7 @@ impl Simulation {
                         let r = b.cell_spread + 1.15;
                         dx * dx + dz * dz <= r * r
                     });
-                if !b.is_dog_bite
+                if b.melee_kind.is_none()
                     && !b.is_repair
                     && !near_self_ground
                     && (b.cell_spread > 0.0 || hit_entity_id.is_none())
@@ -7244,6 +7463,10 @@ impl Simulation {
                             let (s_val, s_kind) = self.fps_target_meta(eid, rules);
                             self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                             self.fps_impact_events.push(FpsImpactEvent {
+                                contact_only: b.melee_kind.is_some(),
+                                secondary_hit: true,
+                                missile: b.homing_turn_rad > 0.0 && !b.projectile_name.eq_ignore_ascii_case("TORP"),
+                                sonic: sonic_visual,
                                 seq: self.fps_impact_seq,
                                 start_pos: b.start_pos,
                                 hit_pos: epos,
@@ -7357,7 +7580,7 @@ impl Simulation {
                             }),
                         },
                     ));
-                } else if b.is_beam {
+                } else if b.is_beam && !mind_control && !sonic_visual {
                     let col_u8 = if b.is_prism {
                         [150_u8, 232, 255]
                     } else {
@@ -7381,7 +7604,7 @@ impl Simulation {
                             fade_end: crate::util::native_x87::NativeF32Bits::POSITIVE_ZERO,
                         },
                     ));
-                } else if !b.is_dog_bite
+                } else if b.melee_kind.is_none() && !b.is_beam && !mind_control
                     && rules.projectile(&b.projectile_name).is_some_and(|p| p.inviso)
                 {
                     self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
@@ -7399,7 +7622,7 @@ impl Simulation {
                         },
                     ));
                 }
-                if (!b.is_dog_bite || hit_enemy)
+                if b.melee_kind.is_none()
                     && let Some(warhead) = rules.warhead(&b.warhead_name)
                 {
                     let land = self
@@ -7429,6 +7652,10 @@ impl Simulation {
 
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    contact_only: b.melee_kind.is_some(),
+                    secondary_hit: mind_control,
+                    missile: b.homing_turn_rad > 0.0 && !b.projectile_name.eq_ignore_ascii_case("TORP"),
+                    sonic: sonic_visual,
                     seq: self.fps_impact_seq,
                     start_pos: b.start_pos,
                     hit_pos,
@@ -7531,6 +7758,10 @@ impl Simulation {
                         ));
                         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                         self.fps_impact_events.push(FpsImpactEvent {
+                            contact_only: false,
+                            secondary_hit: false,
+                            missile: false,
+                            sonic: false,
                             seq: self.fps_impact_seq,
                             start_pos: hit_pos,
                             hit_pos: tpos,
@@ -7548,18 +7779,11 @@ impl Simulation {
                     }
                 }
             } else {
-                let mut next_pos = p1;
-                if b.projectile_name == "TORP"
-                    && let Some(terrain) = self.resolved_terrain.as_ref()
-                    && let Some(cell) = terrain.cell(
-                        next_pos[0].max(0.0) as u16,
-                        next_pos[2].max(0.0) as u16,
-                    )
-                {
-                    let wy = f32::from(cell.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD;
-                    next_pos[1] = wy + 0.08;
-                }
-                b.pos = next_pos;
+                b.pos = if is_torpedo {
+                    self.fps_torpedo_at_surface(p1)
+                } else {
+                    p1
+                };
                 b.vel[1] -= b.gravity;
                 b.ticks_left = b.ticks_left.saturating_sub(1);
                 if !reached_max_range && b.ticks_left > 0 {
@@ -7584,7 +7808,7 @@ impl Simulation {
                                 }),
                             },
                         ));
-                    } else {
+                    } else if !mind_control && !sonic_visual {
                         let col_u8 = [
                             (b.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                             (b.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -7611,6 +7835,10 @@ impl Simulation {
                     }
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        contact_only: b.melee_kind.is_some(),
+                        secondary_hit: mind_control,
+                        missile: b.homing_turn_rad > 0.0 && !b.projectile_name.eq_ignore_ascii_case("TORP"),
+                        sonic: sonic_visual,
                         seq: self.fps_impact_seq,
                         start_pos: b.start_pos,
                         hit_pos: p1,
@@ -7800,6 +8028,17 @@ pub(crate) fn wake_anchor_for(
     terrain: Option<&ResolvedTerrainGrid>,
     binary_frame: u32,
 ) -> Option<crate::sim::anim_class::AnimWorldCoord> {
+    wake_anchor_after_motion(entity, rules, underwater, terrain, binary_frame, false)
+}
+
+fn wake_anchor_after_motion(
+    entity: &crate::sim::game_entity::GameEntity,
+    rules: crate::sim::movement::SpeedRules<'_>,
+    underwater: bool,
+    terrain: Option<&ResolvedTerrainGrid>,
+    binary_frame: u32,
+    direct_motion: bool,
+) -> Option<crate::sim::anim_class::AnimWorldCoord> {
     // Foot4DA81A bypasses the locomotor (and its movement-wake producer)
     // while sinking. Unit AI owns that hull's separate jittered wake.
     if entity.sinking.is_active() {
@@ -7818,7 +8057,7 @@ pub(crate) fn wake_anchor_for(
         _ => false,
     };
     if !on_cadence
-        || !crate::sim::movement::motion_query::is_moving_now(entity, rules, binary_frame)
+        || !(direct_motion || crate::sim::movement::motion_query::is_moving_now(entity, rules, binary_frame))
     {
         return None;
     }

@@ -98,6 +98,8 @@ pub struct FpsVirusCloud {
 #[derive(Debug, Clone, Default)]
 pub struct FpsSovYuriModeState {
     pub boris_mode: BTreeMap<u64, FpsBorisWeaponMode>,
+    // Latest valid follow-up only, with the original force-fire choice.
+    pending_boris: BTreeMap<u64, (u64, bool)>,
     pub boomer_mode: BTreeMap<u64, FpsBoomerWeaponMode>,
     pub mastermind_overload_tick: BTreeMap<u64, u32>,
     pub disk_hover_tick: BTreeMap<u64, u32>,
@@ -826,6 +828,7 @@ pub fn fps_sov_yuri_special_r(
             };
             let next_mode = *mode;
             if next_mode == FpsBorisWeaponMode::Rifle {
+                state.pending_boris.remove(&id);
                 sim.airstrike_clear_target(id, rules, effects);
             }
             FpsSovYuriOutcome::consumed(match next_mode {
@@ -997,6 +1000,28 @@ pub(crate) fn fps_step_all_boris_airstrike_ranges(
     for id in active_owners {
         let _ = fps_step_boris_airstrike_range(sim, id, rules, effects);
     }
+    if sim.fps_sov_yuri_state.pending_boris.is_empty() {
+        return;
+    }
+    let mut pending = std::mem::take(&mut sim.fps_sov_yuri_state.pending_boris);
+    pending.retain(|&id, &mut (target, force)| {
+        if !sim.fps_boris_is_airstrike_mode(id) || sim.airstrike_target(id) != Some(target) {
+            return false;
+        }
+        let valid = sim.substrate.entities.get(id).is_some_and(|owner| {
+            owner.lifecycle.object_alive() && !owner.lifecycle.in_limbo()
+                && owner.health.current() > 0 && owner.airstrike_link() == Some(id)
+                && sim.substrate.entities.get(target).is_some_and(|t| {
+                    !t.lifecycle.in_limbo() && (force || !is_ally(sim, owner.owner(), t.owner()))
+                })
+        });
+        if !valid {
+            sim.airstrike_clear_target(id, rules, effects);
+            return false;
+        }
+        !sim.fps_start_followup_strike(id, target, rules, effects)
+    });
+    sim.fps_sov_yuri_state.pending_boris = pending;
 }
 
 /// Boris' Left Click in `LaserAirstrike` mode: lock the aimed enemy building
@@ -1005,7 +1030,7 @@ pub(crate) fn fps_step_all_boris_airstrike_ranges(
 /// mode this returns `None` so the ordinary `AKM` bullet fires.
 pub fn fps_boris_laser_airstrike(
     sim: &mut Simulation,
-    state: &FpsSovYuriModeState,
+    state: &mut FpsSovYuriModeState,
     id: u64,
     aim: FpsSovYuriAim,
     rules: &RuleSet,
@@ -1063,6 +1088,16 @@ pub fn fps_boris_laser_airstrike(
     if !linked {
         return Some(FpsSovYuriOutcome::consumed("当前无法呼叫空袭"));
     }
+    if state.pending_boris.get(&id).is_some_and(|&(next, _)| next == target)
+        && sim.airstrike_target(id) == Some(target)
+    {
+        return Some(FpsSovYuriOutcome::silent());
+    }
+    if sim.fps_mark_returning_strike(id, target) {
+        state.pending_boris.insert(id, (target, aim.force_fire));
+        return Some(FpsSovYuriOutcome::consumed("已标记下一目标，机群返航后自动出击"));
+    }
+    state.pending_boris.remove(&id);
     sim.airstrike_detonation(id, Some(target), rules, effects);
     // The continuous beam and target tint are drawn from `airstrike`, not
     // from a one-frame FPS tracer: keep the fake straight-line flash out of
@@ -1097,20 +1132,21 @@ pub fn fps_try_fire_spawner_missiles(
     let upper = type_name(sim, id)?;
     let expected_type = match upper.as_str() {
         "V3" => "V3ROCKET",
-        "DRED" | "DREAD" => "DMISL",
+        "DRED" | "DREAD" | "VLAD" => "DMISL",
         "BSUB" => {
             let cruise_mode = state.boomer_mode.get(&id).copied().unwrap_or_default()
                 == FpsBoomerWeaponMode::CruiseMissile;
+            // A ray grazing a ship near shore may end over land. Prefer the picked hull.
             let non_water_aim = aim
                 .target_id
                 .and_then(|tid| sim.substrate.entities.get(tid))
-                .is_some_and(|ent| {
+                .map(|ent| {
                     ent.category() == EntityCategory::Structure
                         || !sim
                             .object_type(ent.type_ref(), rules)
                             .is_some_and(|o| o.naval || o.underwater)
                 })
-                || aim
+                .unwrap_or_else(|| aim
                     .cell
                     .or_else(|| {
                         aim.world.map(|[wx, _, wz]| {
@@ -1123,7 +1159,7 @@ pub fn fps_try_fire_spawner_missiles(
                                 c.land_type != crate::rules::terrain_rules::LandType::Water as u8
                             })
                         })
-                    });
+                    }));
             if !cruise_mode && !non_water_aim {
                 return None;
             }
@@ -1150,7 +1186,15 @@ pub fn fps_try_fire_spawner_missiles(
             );
         let obj = sim.object_type(entity.type_ref(), rules);
         let max_range_cells = obj
-            .and_then(|o| primary_weapon(entity, o, rules))
+            .and_then(|o| {
+                if upper == "BSUB" {
+                    combat_weapon::secondary_for_tier(o, entity.veterancy.rank())
+                        .and_then(|name| rules.weapon(name))
+                        .or_else(|| primary_weapon(entity, o, rules))
+                } else {
+                    primary_weapon(entity, o, rules)
+                }
+            })
             .map_or(f32::INFINITY, |w| {
                 ((w.range_leptons as f32 / 256.0) + 0.5) * sim.fps_range_mult()
             });
@@ -2241,6 +2285,7 @@ OverloadFrames=30,60,60,60\n\
 10=SUB\n\
 11=SMIN\n\
 12=MIND\n\
+13=VLAD\n\
 [BuildingTypes]\n\
 0=TESLA\n\
 1=NAPULS\n\
@@ -2366,6 +2411,15 @@ SpawnsNumber=1\n\
 SpawnRegenRate=300\n\
 SpawnReloadRate=60\n\
 Primary=V3Launcher\n\
+[VLAD]\n\
+Strength=800\n\
+Armor=heavy\n\
+Speed=4\n\
+Spawns=DMISL\n\
+SpawnsNumber=2\n\
+SpawnRegenRate=300\n\
+SpawnReloadRate=80\n\
+Primary=Torpedo\n\
 [DRED]\n\
 Strength=800\n\
 Armor=heavy\n\
@@ -2990,7 +3044,7 @@ Inviso=yes\n\
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim_at(target),
                 &rules,
@@ -3005,7 +3059,7 @@ Inviso=yes\n\
             .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(target),
             &rules,
@@ -3032,7 +3086,7 @@ Inviso=yes\n\
             .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(target),
             &rules,
@@ -3162,7 +3216,7 @@ Inviso=yes\n\
         // Clicking a tank or blank ground in LaserAirstrike mode NEVER falls through to gun.
         let click_unit = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(tank),
             &rules,
@@ -3172,7 +3226,7 @@ Inviso=yes\n\
         assert!(click_unit.is_some_and(|o| o.consumed));
         let click_blank = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             FpsSovYuriAim::default(),
             &rules,
@@ -3185,7 +3239,7 @@ Inviso=yes\n\
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim_at(b1),
                 &rules,
@@ -3201,7 +3255,7 @@ Inviso=yes\n\
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim_at(b2),
                 &rules,
@@ -3328,7 +3382,7 @@ Inviso=yes\n\
     /// next click launches it again, instead of spending `SpawnRegenRate`.
     #[test]
     fn fps_spawner_move_before_liftoff_returns_the_rail_missile() {
-        for kind in ["V3", "DRED", "BSUB"] {
+        for kind in ["V3", "DRED", "VLAD", "BSUB"] {
             let (mut sim, rules) = fixture();
             let parent = spawn(&mut sim, &rules, kind, "Russians", 10, 10);
             let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 14, 10);
@@ -3479,7 +3533,7 @@ Inviso=yes\n\
 
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(building),
             &rules,
@@ -3501,7 +3555,7 @@ Inviso=yes\n\
         // A same-target re-click is a no-op for the live wing.
         fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(building),
             &rules,
@@ -3521,7 +3575,7 @@ Inviso=yes\n\
         for aim in [FpsSovYuriAim::default(), aim_at(tank)] {
             let out = fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim,
                 &rules,
@@ -3588,7 +3642,7 @@ Inviso=yes\n\
             .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(far_bldg),
             &rules,
@@ -3799,7 +3853,7 @@ Inviso=yes\n\
         };
         let boris_out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim,
             &rules,

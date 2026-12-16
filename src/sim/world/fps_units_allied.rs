@@ -200,6 +200,14 @@ pub(crate) fn fps_special_facility_interact_f(
     }
 
     let resolved_target = resolve_target(sim, target_id, aim_cell);
+    // Never redirect a deliberate disguise to a nearby grinder or reactor.
+    if resolved_target.and_then(|id| sim.substrate.entities.get(id))
+        .is_some_and(|target| target.category() == EntityCategory::Infantry)
+        && sim.substrate.entities.get(unit_id)
+            .and_then(|e| sim.object_type(e.type_ref(), rules)).is_some_and(|o| o.agent)
+    {
+        return FpsUnitActionOutcome::noop();
+    }
     let is_friendly_facility = |sim_ref: &Simulation, bid: u64| -> Option<(bool, bool, bool)> {
         let b = sim_ref.substrate.entities.get(bid)?;
         if b.category() != EntityCategory::Structure || !entity_is_usable(b) {
@@ -493,6 +501,42 @@ pub fn fps_allied_special_r(
 // Engineer
 // ---------------------------------------------------------------------------
 
+/// Direct-control equivalent of the BombDisarm warhead. Resolve contact
+/// at the target footprint so even a large building can be serviced from its edge.
+/// No fallback projectile and no ownership change on a failed disarm.
+pub fn fps_engineer_disarm(
+    sim: &mut Simulation,
+    actor: u64,
+    target: Option<u64>,
+    rules: &RuleSet,
+) -> Option<super::FpsInteractResult> {
+    let victim = target?;
+    let engineer = sim.substrate.entities.get(actor)?;
+    let ty = sim.object_type(engineer.type_ref(), rules)?;
+    if !ty.engineer || !entity_is_usable(engineer) || actor == victim
+        || !sim.bomb_carriers().contains(&victim)
+    {
+        return None;
+    }
+    let weapon = ty.primary().and_then(|name| rules.weapon(name))
+        .filter(|w| rules.weapon_warhead(w).is_some_and(|wh| wh.bomb_disarm))?;
+    let reach = i64::from(weapon.range_leptons.max(0));
+    let message = if !sim.bomb_detachable(victim, rules) {
+        "无法拆除此炸弹"
+    } else if !within_reach(sim, rules, actor, victim, reach * reach) {
+        "靠近目标后再拆弹"
+    } else {
+        Simulation::bomb_defuse(&mut sim.substrate, &mut sim.bombs, &mut sim.sound_events, victim);
+        sim.fps_pending_infantry_fire = Some(actor);
+        "炸弹已拆除"
+    };
+    Some(super::FpsInteractResult {
+        consumed: true,
+        message: Some(message.to_string()),
+        ..Default::default()
+    })
+}
+
 fn engineer_interact(
     sim: &mut Simulation,
     unit_id: u64,
@@ -554,8 +598,7 @@ fn engineer_interact(
             overlay_registry,
             effects,
         ) {
-            return FpsUnitActionOutcome::done("工程师已进入多功能步兵车")
-                .with_tracer(entity_tracer(sim, unit_id, target_id));
+            return FpsUnitActionOutcome::done("工程师已进入多功能步兵车");
         }
         return FpsUnitActionOutcome {
             consumed: true,
@@ -596,7 +639,6 @@ fn engineer_interact(
                 .and_then(|entity| sim.object_type(entity.type_ref(), rules))
                 .is_some_and(|object| object.bridge_repair_hut);
             if bridge_hut {
-                let tracer = entity_tracer(sim, unit_id, target_id);
                 match crate::sim::world::bridge_orchestrator::repair_from_engineer(
                     sim,
                     rules,
@@ -605,7 +647,7 @@ fn engineer_interact(
                 ) {
                     Ok(true) => {
                         consume_entity(sim, unit_id, rules, overlay_registry, effects);
-                        FpsUnitActionOutcome::done("工程师已修复桥梁").with_tracer(tracer)
+                        FpsUnitActionOutcome::done("工程师已修复桥梁")
                     }
                     Ok(false) => FpsUnitActionOutcome::done("桥梁无需维修"),
                     Err(_) => FpsUnitActionOutcome {
@@ -615,10 +657,9 @@ fn engineer_interact(
                     },
                 }
             } else {
-                let tracer = entity_tracer(sim, unit_id, target_id);
                 crate::sim::production::engineer_repair(sim, rules, target_id);
                 consume_entity(sim, unit_id, rules, overlay_registry, effects);
-                FpsUnitActionOutcome::done("工程师已修复建筑").with_tracer(tracer)
+                FpsUnitActionOutcome::done("工程师已修复建筑")
             }
         }
         EngineerBuildingAction::Repair(false) => FpsUnitActionOutcome::done("建筑无需维修"),
@@ -627,11 +668,10 @@ fn engineer_interact(
             else {
                 return FpsUnitActionOutcome::noop();
             };
-            let tracer = entity_tracer(sim, unit_id, target_id);
             sim.announce_building_capture(target_id, capture_owner, rules);
             sim.change_owner_with_rules(target_id, capture_owner, rules, overlay_registry, effects);
             consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome::done("工程师已占领建筑").with_tracer(tracer)
+            FpsUnitActionOutcome::done("工程师已占领建筑")
         }
         EngineerBuildingAction::Damage if rules.ares_form() => {
             let (strength, share) = sim
@@ -658,12 +698,11 @@ fn engineer_interact(
                     effects,
                 );
             }
-            let tracer = entity_tracer(sim, unit_id, target_id);
             consume_entity(sim, unit_id, rules, overlay_registry, effects);
             FpsUnitActionOutcome {
                 consumed: true,
                 message: Some("工程师已破坏建筑".to_string()),
-                tracer,
+                tracer: None,
                 new_attached_id: None,
                 target_damage: (damage > 0).then_some((target_id, damage, damage >= strength)),
             }
@@ -679,9 +718,8 @@ fn engineer_interact(
                 .unwrap_or(actor_owner);
             sim.announce_building_capture(target_id, capture_owner, rules);
             sim.change_owner_with_rules(target_id, capture_owner, rules, overlay_registry, effects);
-            let tracer = entity_tracer(sim, unit_id, target_id);
             consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome::done("工程师已占领建筑").with_tracer(tracer)
+            FpsUnitActionOutcome::done("工程师已占领建筑")
         }
         EngineerBuildingAction::NoEnter => FpsUnitActionOutcome {
             consumed: true,
@@ -771,14 +809,16 @@ fn spy_interact(
     }
 
     if target_category == EntityCategory::Infantry {
-        if allied {
-            return FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("不能伪装成己方步兵".to_string()),
-                ..FpsUnitActionOutcome::default()
-            };
+        // The worn uniform follows the chosen infantryman's actual or apparent
+        // house. Only building infiltration above is restricted to enemies.
+        if unit_id == target_id || !sim.substrate.entities.get(target_id).is_some_and(entity_is_usable) {
+            return FpsUnitActionOutcome::done("请选择另一名存活的步兵");
         }
-        if !within_reach(sim, rules, unit_id, target_id, REACH_4_0_CELLS_SQ) {
+        // MakeupKit uses Range=-2. Use the spy's sight, not the building interaction radius.
+        let reach = sim.substrate.entities.get(unit_id)
+            .and_then(|e| sim.object_type(e.type_ref(), rules))
+            .map_or(4, |o| o.sight.clamp(4, 255));
+        if !within_reach(sim, rules, unit_id, target_id, (i64::from(reach) * 256).pow(2)) {
             return FpsUnitActionOutcome {
                 consumed: true,
                 message: Some("距离目标太远".to_string()),
@@ -796,7 +836,6 @@ fn spy_interact(
             .is_some_and(|disguise| disguise.is_disguised());
         return if disguised {
             FpsUnitActionOutcome::done("间谍已取得伪装")
-                .with_tracer(entity_tracer(sim, unit_id, target_id))
         } else {
             FpsUnitActionOutcome {
                 consumed: true,
@@ -2876,9 +2915,11 @@ Range=5
 Projectile=Invisible
 Warhead=SA
 [Sonic]
-Damage=100
+Damage=4
+AmbientDamage=10
+IsSonic=yes
 ROF=60
-Range=10
+Range=6
 Projectile=Invisible
 Warhead=SA
 [Squid]
@@ -3060,6 +3101,23 @@ Warhead=SA
     }
 
     #[test]
+    fn spy_can_copy_friendly_infantry_without_entering_a_friendly_building() {
+        let (mut sim, rules, registry) = scene();
+        let spy = spawn(&mut sim, &rules, "SPY", "Americans", 10, 10);
+        let gi = spawn(&mut sim, &rules, "GI", "Americans", 12, 10);
+        let response = sim.fps_handle_interact_f(spy, Some(gi), None, false, &rules,
+            Some(&registry), &mut FrameEffects::default());
+        assert!(response.consumed && response.tracer.is_none());
+        let mask = sim.substrate.entities.get(spy).unwrap().seldom.disguise.as_ref().unwrap();
+        assert_eq!(mask.type_id(), Some(sim.substrate.entities.get(gi).unwrap().type_ref()));
+        assert_eq!(mask.house(), Some(sim.substrate.entities.get(gi).unwrap().owner()));
+        let refinery = spawn(&mut sim, &rules, "GAREFN", "Americans", 11, 12);
+        sim.fps_handle_interact_f(spy, Some(refinery), None, false, &rules, Some(&registry),
+            &mut FrameEffects::default());
+        assert!(!is_consumed(&sim, spy));
+    }
+
+    #[test]
     fn spy_takes_an_enemy_infantrymans_disguise() {
         let (mut sim, rules, registry) = scene();
         let spy = spawn(&mut sim, &rules, "SPY", "Americans", 10, 10);
@@ -3074,6 +3132,10 @@ Warhead=SA
             &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
+        assert!(outcome.tracer.is_none());
+        sim.set_fps_controlled_entity(Some(spy));
+        sim.set_fps_direct_move(Some((0.12, 0.0, 0)));
+        sim.set_fps_direct_move(None);
         let russian = sim.interner.intern("Russians");
         let spy = sim.substrate.entities.get(spy).expect("spy survives");
         assert!(
@@ -3483,6 +3545,41 @@ Warhead=SA
                 .is_some_and(|rtb| rtb.airfield_id == pad),
             "ORCA RTB tracks target airfield for flight + timed reload"
         );
+    }
+
+    #[test]
+    fn dolphin_pulse_hits_the_whole_strip_once_and_draws_one_full_wave() {
+        let (mut sim, rules, registry) = scene();
+        sim.set_fps_combat_scales(100, 100);
+        let dolphin = spawn(&mut sim, &rules, "DLPH", "Americans", 10, 10);
+        let near = spawn(&mut sim, &rules, "SUB", "Russians", 12, 10);
+        let ally = spawn(&mut sim, &rules, "SUB", "Americans", 13, 10);
+        let far = spawn(&mut sim, &rules, "SUB", "Russians", 15, 10);
+        let side = spawn(&mut sim, &rules, "SUB", "Russians", 12, 11);
+        let behind = spawn(&mut sim, &rules, "SUB", "Russians", 9, 10);
+        let beyond = spawn(&mut sim, &rules, "SUB", "Russians", 17, 10);
+        let start = [10.5, 0.4, 10.5];
+        sim.spawn_fps_bullet_with_target(
+            dolphin, Some(near), start, [1.0, -0.3, 0.0], &rules, [1.0; 3], false,
+        )
+        .expect("manual sonic shot");
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+
+        for id in [near, far] {
+            assert_eq!(sim.substrate.entities.get(id).unwrap().health.current(), 190);
+        }
+        for id in [ally, side, behind, beyond] {
+            assert_eq!(sim.substrate.entities.get(id).unwrap().health.current(), 200);
+        }
+        let events = sim.fps_impact_events();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|ev| ev.sonic));
+        let mut waves = events.iter().filter(|ev| !ev.secondary_hit);
+        let wave = waves.next().expect("one full-length wave");
+        assert_eq!(wave.start_pos, start);
+        assert_eq!(wave.hit_pos, [16.5, 0.4, 10.5]);
+        assert!(waves.next().is_none());
+        assert!(sim.fps_bullets().is_empty());
     }
 
     #[test]
@@ -4227,6 +4324,7 @@ Warhead=SA
             warhead_id: sim.interner.intern("SA"),
             color: [1.0, 0.9, 0.4],
             is_beam: false,
+            is_sonic: false,
             is_electric: false,
             is_prism: false,
             is_dog_bite: false,
@@ -4269,6 +4367,7 @@ Warhead=SA
             warhead_id: sim.interner.intern("SA"),
             color: [1.0, 0.9, 0.4],
             is_beam: false,
+            is_sonic: false,
             is_electric: false,
             is_prism: false,
             is_dog_bite: false,

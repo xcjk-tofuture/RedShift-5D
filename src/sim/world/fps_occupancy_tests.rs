@@ -34,6 +34,28 @@ const FPS_SHORE_RULES: &str = r#"
 0=MTNK
 1=HOVR
 2=FAST
+3=SUB
+4=BSUB
+
+[SUB]
+Strength=400
+Naval=yes
+Primary=Torpedo
+
+[BSUB]
+Strength=800
+Naval=yes
+Primary=Torpedo
+
+[Torpedo]
+Damage=100
+ROF=80
+Range=8
+Projectile=TestTorp
+Warhead=SA
+
+[TestTorp]
+Level=yes
 
 [MTNK]
 Strength=300
@@ -94,6 +116,95 @@ fn set_fps_shore_cell(sim: &mut Simulation, rules: &RuleSet, rx: u16, ry: u16, l
     cell.base_land_type = land.as_index();
     cell.speed_costs = semantics.speed_costs;
     cell.base_speed_costs = semantics.speed_costs;
+}
+
+#[test]
+fn changing_pilots_keeps_each_submarines_own_reload() {
+    let (mut sim, rules, _) = fps_shore_fixture();
+    for x in 10..=11 {
+        set_fps_shore_cell(&mut sim, &rules, x, 15, LandType::Water);
+    }
+    let sub = sim.spawn_object("SUB", "Americans", 10, 15, 0, &rules).unwrap();
+    let boomer = sim.spawn_object("BSUB", "Americans", 11, 15, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(sub));
+    sim.fps_fire_cooldown_ticks = 80;
+    sim.set_fps_controlled_entity(None);
+    sim.set_fps_controlled_entity(Some(boomer));
+    assert_eq!(sim.fps_fire_cooldown_ticks, 0);
+    sim.fps_fire_cooldown_ticks = 40;
+    sim.set_fps_controlled_entity(Some(sub));
+    assert_eq!(sim.fps_fire_cooldown_ticks, 80);
+    sim.set_fps_controlled_entity(Some(boomer));
+    assert_eq!(sim.fps_fire_cooldown_ticks, 40);
+}
+
+#[test]
+fn fps_torpedoes_cross_open_water_but_stop_at_the_first_shore() {
+    for (kind, muzzle_y, shore) in [
+        ("SUB", -0.2, false),
+        ("BSUB", 1.2, false),
+        ("SUB", 0.0, true),
+    ] {
+        let (mut sim, rules, registry) = fps_shore_fixture();
+        let enemy = sim.interner.intern("Russians");
+        sim.houses.register(crate::sim::house_state::HouseState::new(
+            enemy, 1, None, false, 0, 20,
+        ));
+        for x in 10..=19 {
+            if !shore || x != 14 {
+                set_fps_shore_cell(&mut sim, &rules, x, 15, LandType::Water);
+            }
+        }
+        let sub = sim
+            .spawn_object_with_overlay_registry(kind, "Americans", 10, 15, 0, &rules, &registry)
+            .unwrap();
+        let target = sim
+            .spawn_object_with_overlay_registry("SUB", "Russians", 18, 15, 0, &rules, &registry)
+            .unwrap();
+        sim.set_fps_combat_scales(100, 100);
+        sim.set_fps_aim_world_hint(Some([18.5, 0.0, 15.5]));
+        sim.spawn_fps_bullet_with_target(
+            sub,
+            Some(target),
+            [10.5, muzzle_y, 15.5],
+            [1.0, -0.3, 0.0],
+            &rules,
+            [1.0; 3],
+            false,
+        )
+        .expect("fire at a distant ship");
+        for _ in 0..8 {
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+        }
+        let impact = sim.fps_impact_events.last().expect("ship or shore");
+        if shore {
+            assert!((14.0..15.0).contains(&impact.hit_pos[0]));
+            assert_eq!(
+                sim.substrate.entities.get(target).unwrap().health.current(),
+                400
+            );
+        } else {
+            assert_eq!(impact.target_id, Some(target), "{kind}");
+            assert!(impact.damage_dealt > 0);
+        }
+    }
+}
+
+#[test]
+fn fps_hover_movement_preserves_the_locomotor_height() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let hover = sim.spawn_object("HOVR", "Americans", 10, 10, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(hover));
+    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    for height in [42, 51, 37] {
+        let entity = sim.substrate.entities.get_mut(hover).unwrap();
+        entity.position.put_z(height);
+        let before = crate::sim::movement::ground_pose::position_world_xy(&entity.position);
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        let pos = &sim.substrate.entities.get(hover).unwrap().position;
+        assert_ne!(crate::sim::movement::ground_pose::position_world_xy(pos), before);
+        assert_eq!(pos.exact_z_leptons(), Some(height));
+    }
 }
 
 #[test]

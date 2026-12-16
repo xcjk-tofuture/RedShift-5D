@@ -1188,7 +1188,7 @@ impl Simulation {
             .interner
             .resolve(parent.type_ref())
             .to_ascii_uppercase();
-        if !matches!(parent_type.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
+        if !matches!(parent_type.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB") {
             return false;
         }
         let Some(manager) = parent.spawn_manager.as_ref() else {

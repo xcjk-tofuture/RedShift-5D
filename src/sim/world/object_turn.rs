@@ -284,6 +284,7 @@ impl Simulation {
             && matches!(kind, LocomotorKind::Fly | LocomotorKind::Jumpjet)
             && self.substrate.entities.get(stable_id).is_some_and(|e| {
                 e.health.current() > 0
+                    && !e.lift.swap_active()
                     && !e.landing_for_deploy()
                     && !e.unit_deploying()
                     && !e.is_fully_deployed()
@@ -1075,6 +1076,7 @@ impl Simulation {
             sim.substrate
                 .entities
                 .get(stable_id)
+                .filter(|e| !e.lift.swap_active())
                 .map(|e| (e.body_facing, e.barrel_facing))
         }).flatten();
         let mut ai = sim.object_ai_visit_one_with_effects(stable_id, rules, object_ctx);

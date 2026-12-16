@@ -357,7 +357,13 @@ impl Simulation {
                 let underwater = self
                     .object_type(entity.type_ref(), rules)
                     .is_some_and(|object| object.underwater);
-                wake_anchor_for(entity, rules_context, underwater, terrain, binary_frame)
+                if self.fps_controlled_entity == Some(entity.stable_id())
+                    && self.fps_moved_hull == Some((entity.stable_id(), binary_frame))
+                {
+                    super::wake_anchor_after_motion(entity, rules_context, underwater, terrain, binary_frame, true)
+                } else {
+                    wake_anchor_for(entity, rules_context, underwater, terrain, binary_frame)
+                }
             })
             .collect();
         if wake_positions.is_empty() {
