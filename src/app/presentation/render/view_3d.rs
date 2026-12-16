@@ -5394,6 +5394,11 @@ pub(super) fn render_3d_tactical_pass(
                 .payload()
                 .projectile_type()
                 .map(|id| interner.resolve(id).to_ascii_uppercase());
+            // Electric shrapnel has its own bolt from the struck unit.
+            // Do not shift these invisible projectiles to the firer's muzzle.
+            if matches!(proj_type.as_deref(), Some("ELECTRICBOUNCE" | "SMALLTESLAP")) {
+                continue;
+            }
             if proj_type.as_deref().is_some_and(|n| n.contains("NUKE")) {
                 let raw_p = projectile.position();
                 let (sx_iso, sy_iso) = crate::util::lepton::absolute_leptons_to_screen(

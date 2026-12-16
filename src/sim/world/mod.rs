@@ -7287,6 +7287,25 @@ impl Simulation {
                                 .get(tid)
                                 .is_none_or(|e| !e.lifecycle.object_alive());
                         } else if hit_enemy || b.force_fire {
+                            // ElectricBoltE / TankBoltE: SpawnShrapnel (0x0046A310)
+                            // runs before the victim can die. The 3D ray hits the
+                            // hull surface, sometimes in the cell next to its owner.
+                            if b.is_electric
+                                && target_cat != EntityCategory::Structure
+                                && let Some(parent) = rules.projectile(&b.projectile_name)
+                                && parent.shrapnel_weapon.is_some()
+                                && let Some(target) = self.substrate.entities.get(tid)
+                            {
+                                let center = crate::sim::movement::ground_pose::object_get_coords(
+                                    target, self.resolved_terrain.as_ref(),
+                                );
+                                let mut origin = Self::world_xyz_to_proj_coord(hit_pos);
+                                origin.x = center.x;
+                                origin.y = center.y;
+                                crate::sim::combat::emit_shrapnel_at(
+                                    self, rules, b.shooter_id, parent, origin,
+                                );
+                            }
                             // Stream A melee shapes: a dog's retail bite is
                             // lethal only to infantry (0 otherwise), replacing
                             // the old unconditional 4; the Brute and Terror

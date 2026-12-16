@@ -119,6 +119,47 @@ fn set_fps_shore_cell(sim: &mut Simulation, rules: &RuleSet, rx: u16, ry: u16, l
 }
 
 #[test]
+fn fps_elite_tesla_hits_launch_two_real_fragments_from_the_victim() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let rules = &retail.rules;
+    for kind in ["SHK", "TTNK"] {
+        for elite in [false, true] {
+            let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+            sim.intern_rule_type_ids(rules);
+            sim.resolve_type_handles(rules);
+            let source = sim.spawn_object(kind, "Americans", 13, 16, 64, rules).unwrap();
+            let victim = sim.spawn_object("MTNK", "Russians", 16, 16, 0, rules).unwrap();
+            let left = sim.spawn_object("MTNK", "Russians", 16, 15, 0, rules).unwrap();
+            let right = sim.spawn_object("MTNK", "Russians", 16, 17, 0, rules).unwrap();
+            sim.spawn_object("MTNK", "Americans", 17, 16, 0, rules).unwrap();
+            if elite {
+                sim.substrate.entities.get_mut(source).unwrap().veterancy.set_elite();
+            }
+            sim.set_fps_controlled_entity(Some(source));
+            sim.spawn_fps_bullet_with_target(
+                source, Some(victim), [13.5, 0.45, 16.5], [1.0, 0.0, 0.0],
+                rules, [1.0; 3], true,
+            ).unwrap();
+            sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+            let children = sim.projectiles().iter().filter(|(_, p)| p.source_id() == source)
+                .map(|(_, p)| p).collect::<Vec<_>>();
+            assert_eq!(children.len(), if elite { 2 } else { 0 }, "{kind}");
+            if elite {
+                for target in [left, right] {
+                    assert!(children.iter().any(|p| {
+                        p.target() == crate::sim::projectile::ProjectileTarget::Entity(target)
+                            && p.launch_origin().x / 256 == 16
+                            && p.launch_origin().y / 256 == 16
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn changing_pilots_keeps_each_submarines_own_reload() {
     let (mut sim, rules, _) = fps_shore_fixture();
     for x in 10..=11 {
