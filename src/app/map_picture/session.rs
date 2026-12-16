@@ -103,6 +103,34 @@ impl MapPictureSession {
             "{} changed since its picture was asked for",
             self.request.map
         );
+        if self.request.campaign_save.is_some() {
+            use crate::app::match_bootstrap::{prepare_campaign_startup, OrdinaryMatchSeedClock};
+            let map = self.request.map.to_ascii_uppercase();
+            let side = match map.get(..3) {
+                Some("ALL") => "ALL1",
+                Some("SOV") => "SOV1",
+                Some("TRN") => "TUT1",
+                _ => bail!("unsupported campaign {map}"),
+            };
+            let number = map.get(3..5).and_then(|s| s.parse::<u8>().ok())
+                .filter(|n| *n > 0).context("invalid mission number")?;
+            state.process_assets.refresh_empty_campaigns_if_available();
+            let catalog = state.process_assets.campaigns().context("missing battle catalog")?;
+            ensure!(catalog.iter().any(|c| c.scenario().eq_ignore_ascii_case(&map)),
+                "{map} is not listed by this edition");
+            let startup = prepare_campaign_startup(
+                catalog, side, state.persistence.options_profile.difficulty,
+                Some(&map), None, &mut OrdinaryMatchSeedClock,
+            ).context("campaign not installed")?.for_opening_save(number);
+            // Never arm the automatic scenario slot during an import.
+            state.persistence.loaded_campaign();
+            state.match_state.input.zoom_level = 1.0;
+            state.match_state.input.zoom_target = 1.0;
+            crate::app::loading::pump::begin_loading(
+                state, crate::app::loading::pump::LoadingRequest::campaign(startup),
+            );
+            return Ok(());
+        }
         self.header =
             crate::map::scenario_menu::preview_source_bounds_from_verified_source(&loaded.ini)
                 .as_ref()
@@ -157,6 +185,20 @@ impl MapPictureSession {
             GameScreen::InGame => {}
             GameScreen::MissionResult { title, detail } => bail!("{title}: {detail}"),
             _ => bail!("{} did not load", self.request.map),
+        }
+        if let Some(title) = self.request.campaign_save.as_deref() {
+            let filename = self.request.output.to_str().context("missing save filename")?;
+            let path = crate::app::persistence::commands::save_campaign_opening(state, title, filename)?;
+            let restored = state.match_state.startup.installed_campaign()
+                .context("saved campaign lost continuation")?;
+            ensure!(restored.scenario().eq_ignore_ascii_case(&self.request.map),
+                "restored a different scenario");
+            // Advance only the restored copy. The file stays at the original
+            // camera, before the first gameplay tick and any scripted events.
+            crate::app::match_runtime::sim_tick::advance_in_game_runtime_exact_step(state)?;
+            log::info!("Verified campaign opening {} at {}", self.request.map, path.display());
+            self.outcome = Some(Ok(()));
+            return Ok(());
         }
         if self.plan.is_none() {
             self.plan = Some(self.plan(state)?);
