@@ -1134,6 +1134,111 @@ fn animal_remap(key: &str, limb: &mut VxlLimb) {
     }
 }
 
+// The supplied DRON is one rigid 96x96x64 BODY. Its four diagonal legs
+// have identical pivots. Coordinates below are in model space (+Z up).
+const DRONE_HIP: Vec3 = Vec3::new(4.80, 4.80, 7.55);
+const DRONE_KNEE: Vec3 = Vec3::new(9.95, 9.95, 9.55);
+const DRONE_FOOT: Vec3 = Vec3::new(12.95, 12.95, 0.0);
+const DRONE_STRIDE: f32 = 18.0;
+
+fn drone_limbs(original: &VxlLimb) -> Option<Vec<VxlLimb>> {
+    if (original.size_x, original.size_y, original.size_z) != (96, 96, 64)
+        || !original.bounds.iter().zip([-13.36, -13.36, 0.0, 13.36, 13.36, 17.75])
+            .all(|(actual, expected)| (actual - expected).abs() < 0.02)
+    {
+        return None;
+    }
+    let limbs = split_vxl_upper_groups(
+        original, 0, "BODY",
+        &["FL_UP", "FL_LOW", "FR_UP", "FR_LOW", "RL_UP", "RL_LOW", "RR_UP", "RR_LOW"],
+        |v, x, y| {
+            // The four small horizontal plates above the hips stay on the body.
+            let span = x.abs() + y.abs();
+            if span < 2.0 * DRONE_HIP.x || (v.z >= 38 && span < 12.0) {
+                return None;
+            }
+            let leg = usize::from(x < 0.0) * 2 + usize::from(y < 0.0);
+            Some(2 * leg + usize::from(span >= 2.0 * DRONE_KNEE.x))
+        },
+    );
+    limbs.iter().all(|part| !part.voxels.is_empty()).then_some(limbs)
+}
+
+#[derive(Default)]
+struct DroneGait {
+    last: Option<(u32, Vec3)>,
+    seen: u64,
+    phase: f32,
+    travel: Vec3,
+    weight: f32,
+}
+
+impl DroneGait {
+    // Advance on rendered displacement. Direct driving can strafe, back up or
+    // stop against terrain without setting the normal locomotor's walking flag.
+    fn advance(&mut self, tick: u32, pos: Vec3) {
+        let Some((prev, old)) = self.last.replace((tick, pos)) else { return; };
+        let step = pos - old;
+        let distance = step.length();
+        let ticks = tick.wrapping_sub(prev);
+        if ticks > 4 || distance > 0.75 {
+            self.phase = 0.0;
+            self.weight = 0.0;
+        } else if distance > 1e-5 {
+            self.travel = step / distance;
+            self.phase = (self.phase + distance / (VXL_TO_WORLD_SCALE * DRONE_STRIDE)).fract();
+            self.weight = (self.weight + distance / (VXL_TO_WORLD_SCALE * 3.0)).min(1.0);
+        } else if ticks > 0 {
+            self.weight = (self.weight - ticks as f32 * 0.5).max(0.0);
+        }
+    }
+
+    fn pose(&self, body: Mat4, limbs: &mut [Mat4]) {
+        if self.weight <= 0.0 || limbs.len() != 9 {
+            return;
+        }
+        let local = body.transpose().transform_vector3(self.travel);
+        let forward = Vec3::new(local.x, local.y, 0.0).normalize_or(Vec3::X);
+        let bob = (self.phase * std::f32::consts::TAU).sin().powi(2);
+        let heave = Vec3::Z * (0.48 * self.weight * bob);
+        limbs[0] = Mat4::from_translation(heave) * limbs[0];
+        for (leg, pair) in limbs[1..].chunks_exact_mut(2).enumerate() {
+            let mirror = Vec3::new(if leg < 2 { 1.0 } else { -1.0 },
+                                   if leg % 2 == 0 { 1.0 } else { -1.0 }, 1.0);
+            let hip = DRONE_HIP * mirror;
+            let knee = DRONE_KNEE * mirror;
+            let foot = DRONE_FOOT * mirror;
+            let phase = (self.phase + if matches!(leg, 1 | 2) { 0.5 } else { 0.0 }).fract();
+            // Translate back exactly as far as the hull travels during stance.
+            // The opposite diagonal clears the ground in a smooth return arc.
+            let (stride, lift) = if phase < 0.5 {
+                (0.25 - phase, 0.0)
+            } else {
+                let t = phase * 2.0 - 1.0;
+                let ease = t * t * (3.0 - 2.0 * t);
+                (0.5 * ease - 0.25, 3.2 * bob)
+            };
+            let goal = foot + self.weight * (forward * (stride * DRONE_STRIDE) + Vec3::Z * lift);
+            let root = hip + heave;
+            // Two rigid links. Choose the raised solution at the elbow and
+            // rotate both segments about their measured joints, never scaling.
+            let axis = (goal - root).normalize();
+            let upper = knee - hip;
+            let lower = foot - knee;
+            let d = goal.distance(root);
+            let along = (upper.length_squared() - lower.length_squared() + d * d) / (2.0 * d);
+            let rise = (upper.length_squared() - along * along).max(0.0).sqrt();
+            let joint = root + axis * along + (Vec3::Z - axis * axis.z).normalize() * rise;
+            let link = |pivot: Vec3, dir: Vec3, dst: Vec3, target: Vec3| {
+                let q = glam::Quat::from_rotation_arc(dir.normalize(), (target - dst).normalize());
+                Mat4::from_rotation_translation(q, dst - q * pivot)
+            };
+            pair[0] = link(hip, upper, root, joint) * pair[0];
+            pair[1] = link(knee, lower, joint, goal) * pair[1];
+        }
+    }
+}
+
 /// Match the 2D walk/firing counters; a resting animal has its own slow cycle.
 pub(crate) fn marine_pose(id: &str, moving: bool, walk: u32, firing: i32, idle: u32) -> Option<String> {
     let (swim, action) = match id {
@@ -1454,6 +1559,7 @@ pub struct World3DRenderer {
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
     pub(crate) pilot_wake: PilotWake,
+    drone_gaits: Option<HashMap<u64, DroneGait>>,
     voxel_meshes: HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
     custom_vxls: HashMap<String, Option<CustomVxlData>>,
     custom_splits: HashMap<String, Option<CustomSplitBuilding>>,
@@ -2239,6 +2345,7 @@ impl World3DRenderer {
             hud_additive_pipeline,
             terrain_cache: None,
             pilot_wake: PilotWake::default(),
+            drone_gaits: None,
             voxel_meshes: HashMap::new(),
             custom_vxls: HashMap::new(),
             custom_splits: HashMap::new(),
@@ -2282,6 +2389,7 @@ impl World3DRenderer {
         if self.custom_assets_root != root {
             self.custom_assets_root = root;
             self.custom_vxls.clear();
+            self.drone_gaits = None;
             self.custom_splits.clear();
             self.custom_glbs.clear();
             self.viewmodels.clear();
@@ -2343,8 +2451,21 @@ impl World3DRenderer {
         None
     }
 
+    pub(crate) fn pose_drone(
+        &mut self, id: u64, tick: u32, position: Vec3, body: Mat4, limbs: &mut [Mat4],
+    ) {
+        let Some(gaits) = &mut self.drone_gaits else { return; };
+        let gait = gaits.entry(id).or_default();
+        gait.seen = self.frame_counter;
+        gait.advance(tick, position);
+        gait.pose(body, limbs);
+    }
+
     pub fn begin_3d_frame(&mut self) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        if self.frame_counter % 127 == 0 && let Some(gaits) = &mut self.drone_gaits {
+            gaits.retain(|_, gait| self.frame_counter.wrapping_sub(gait.seen) < 120);
+        }
         self.pose_loads_this_frame = 0;
         if self.pose_vram_bytes > MAX_INFANTRY_POSE_VRAM_BYTES {
             self.evict_old_infantry_poses(false);
@@ -2403,6 +2524,9 @@ impl World3DRenderer {
     pub fn invalidate_map_cache(&mut self) {
         self.terrain_cache = None;
         self.pilot_wake = PilotWake::default();
+        if let Some(gaits) = &mut self.drone_gaits {
+            gaits.clear();
+        }
         self.custom_glbs.retain(|k, _| !k.starts_with("@DECK/"));
     }
 
@@ -2459,13 +2583,14 @@ impl World3DRenderer {
         } else {
             unit.as_str()
         };
-        let (prefix, count) = infantry_pose::states(doing).iter()
+        let (prefix, count) = infantry_pose::unit_states(unit_alias, doing).iter()
             .find_map(|state| seqs.get(&(unit_alias.to_string(), (*state).to_string())))?;
         // Keep the long-clip sampling budget while preserving both endpoints.
         let death = infantry_death_action(doing);
-        let stride = if death || prefix.starts_with("INFANTRY_POSES/SHP8_")
+        let stride = if death || (unit_alias == "GGI" && doing == 27)
+            || prefix.starts_with("INFANTRY_POSES/SHP8_")
             || prefix.starts_with("INFANTRY_POSES/FBX_") {
-            1 // Indexed SHP frames already have a one-to-one simulation stage.
+            1 // Preserve individual SHP frames and the short GGI deployment clip.
         } else if *count >= 20 { 3 } else if *count >= 10 { 2 } else { 1 };
         let steps = (*count - 1).div_ceil(stride) + 1;
         let idx = (infantry_pose::index(doing, stage, span, steps, anim_frame) * stride)
@@ -2672,6 +2797,15 @@ impl World3DRenderer {
             let mut mesh_bytes_total = 0usize;
             let mut limb_count = 0usize;
             let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(mut vxl, hva)| {
+                // Leave replacement models with their own skeleton/animation intact.
+                if key == "DRON" && vxl.limbs.len() == 1
+                    && hva.as_ref().is_none_or(|h| h.frame_count == 1)
+                    && let Some(parts) = drone_limbs(&vxl.limbs[0])
+                {
+                    vxl.limbs = parts;
+                    vxl.limb_count = vxl.limbs.len() as u32;
+                    self.drone_gaits = Some(HashMap::new());
+                }
                 let mut infos = Vec::with_capacity(vxl.limbs.len());
                 let mut max_z_vxl = 16.0_f32;
                 let mut has_native_remap = false;
@@ -5153,7 +5287,8 @@ where
     let orig_sx = orig.size_x.max(1);
     let orig_sy = orig.size_y.max(1);
     let orig_sz = orig.size_z.max(1);
-    let split_z = split_z.min(orig_sz.saturating_sub(1)).max(1);
+    // A jointed leg can touch the bottom layer of the source grid.
+    let split_z = split_z.min(orig_sz.saturating_sub(1));
     let upper_sz = orig_sz.saturating_sub(split_z).max(1);
     let step_x = (orig.bounds[3] - orig.bounds[0]) / f32::from(orig_sx);
     let step_y = (orig.bounds[4] - orig.bounds[1]) / f32::from(orig_sy);
@@ -7382,6 +7517,61 @@ mod tests {
     }
 
     #[test]
+    fn drone_walk_swaps_diagonals_and_keeps_planted_feet_on_the_ground() {
+        let mut gait = DroneGait::default();
+        gait.advance(0, Vec3::ZERO);
+        let mut feet = [Vec3::ZERO; 4];
+        for step in 1..=16 {
+            let travel = DRONE_STRIDE * step as f32 / 16.0;
+            let pos = Vec3::X * (travel * VXL_TO_WORLD_SCALE);
+            gait.advance(step, pos);
+            let mut pose = [Mat4::IDENTITY; 9];
+            gait.pose(Mat4::IDENTITY, &mut pose);
+            for (leg, prev) in feet.iter_mut().enumerate() {
+                let mirror = Vec3::new(if leg < 2 { 1.0 } else { -1.0 },
+                                       if leg % 2 == 0 { 1.0 } else { -1.0 }, 1.0);
+                let upper = pose[2 * leg + 1];
+                let lower = pose[2 * leg + 2];
+                let knee = DRONE_KNEE * mirror;
+                assert!(upper.transform_point3(knee).distance(lower.transform_point3(knee)) < 0.001);
+                let foot = lower.transform_point3(DRONE_FOOT * mirror) + Vec3::X * travel;
+                let planted = (step <= 8) == matches!(leg, 0 | 3);
+                if planted {
+                    assert!(foot.z.abs() < 0.001);
+                    if step > 3 {
+                        assert!(foot.distance(*prev) < 0.001);
+                    }
+                } else if step == 4 || step == 12 {
+                    assert!(foot.z > 3.0);
+                }
+                *prev = foot;
+            }
+        }
+    }
+
+    #[test]
+    fn drone_repeated_draws_hold_the_step_and_stopping_restores_the_asset() {
+        let mut gait = DroneGait::default();
+        let pos = -Vec3::Y * 0.12;
+        gait.advance(1, Vec3::ZERO);
+        gait.advance(2, pos);
+        let pose = |gait: &DroneGait| {
+            let mut parts = [Mat4::IDENTITY; 9];
+            gait.pose(Mat4::from_rotation_z(1.7), &mut parts);
+            parts
+        };
+        let moving = pose(&gait);
+        assert_ne!(moving, [Mat4::IDENTITY; 9]);
+        gait.advance(2, pos);
+        assert_eq!(pose(&gait), moving);
+        gait.advance(3, pos);
+        gait.advance(4, pos);
+        assert_eq!(pose(&gait), [Mat4::IDENTITY; 9]);
+        gait.advance(5, Vec3::X * 10.);
+        assert_eq!(pose(&gait), [Mat4::IDENTITY; 9]);
+    }
+
+    #[test]
     fn wake_budget_and_sinking_follow_the_water_plane() {
         let mut pilot = PilotWake::default();
         assert_eq!(pilot.motion(7, 5, Vec3::X), Vec3::ZERO);
@@ -7787,6 +7977,18 @@ mod tests {
 
 
 mod infantry_pose {
+    pub(crate) fn unit_states(unit: &str, doing: i32) -> &'static [&'static str] {
+        match (unit, doing) {
+            // Only the GI needs the static transition model. The Guardian GI
+            // clip carries house colors, while the legacy GGI.vxl does not.
+            ("E1", 27..=31) => &[],
+            // GuardianGISequence uses the same two frames (180,2,2) for
+            // Undeploy and Up. Prefer an explicit clip if the pack has one.
+            ("GGI", 31) => &["UNDEPLOY", "UP", "IDLE"],
+            _ => states(doing),
+        }
+    }
+
     // Presentation only. Doing order follows rules/infantry_sequence.rs (0x8255C8).
     pub(crate) fn states(doing: i32) -> &'static [&'static str] {
         match doing {
@@ -7869,6 +8071,15 @@ mod infantry_pose {
             assert_eq!(index(11, 14, 15, 10, 83), 9);
             assert_eq!(index(27, 15, 15, 10, 83), 9);
         }
+        #[test]
+        fn guardian_transition_uses_team_colored_clips_and_keeps_gi_static() {
+            assert_eq!(unit_states("GGI", 27), ["DEPLOY", "IDLE"]);
+            assert_eq!(unit_states("GGI", 31), ["UNDEPLOY", "UP", "IDLE"]);
+            assert_eq!(unit_states("GGI", 29), ["DEPLOYEDFIRE", "DEPLOYED"]);
+            assert!(unit_states("E1", 27).is_empty());
+            assert_eq!(unit_states("DESO", 31), ["UNDEPLOY", "IDLE"]);
+        }
+
         #[test]
         fn missing_clips_keep_the_action_family() {
             assert_eq!(states(6)[..2], ["CRAWL", "MOVE"]);

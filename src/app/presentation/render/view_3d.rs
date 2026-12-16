@@ -123,6 +123,14 @@ enum ProjectileVisKind {
     Shell,
 }
 
+// Flight clips supply the body pose, with heading applied by body_rot.
+// VXL +X points forward, so an extra X rotation would bank the whole soldier.
+fn jumpjet_air_pose(phase: f32, piloted: bool) -> (f32, Mat4) {
+    let amplitude = if piloted { 0.25 } else { 1.0 };
+    let bob = ((phase * 3.8).sin() * 0.085 + (phase * 1.9).cos() * 0.035) * amplitude;
+    (bob, Mat4::IDENTITY)
+}
+
 // Model-local outlet centers for stock models or pre-variant calibration files.
 fn ifv_turret_mount(id: &str, turret: i32) -> Option<(&'static str, [f32; 3])> {
     match (id, turret) {
@@ -2526,7 +2534,6 @@ pub(super) fn render_3d_tactical_pass(
                     using_inf_keypose = true;
                 } else if cat == EntityCategory::Infantry
                     && (!inf_deployed_pose || matches!(upper_id.as_str(), "DESO" | "CIVAN" | "PTROOP" | "IVAN" | "YURI" | "YURIPR"))
-                    && !(matches!(upper_id.as_str(), "E1" | "GGI") && matches!(doing, 27..=31))
                 {
                     let lookup_id = if is_jumpjet_inf && upper_id != "LUNR" {
                         "JUMPJET"
@@ -2549,7 +2556,7 @@ pub(super) fn render_3d_tactical_pass(
                         doing
                     };
                     let (progress, length) = if is_fps_self_ctrl && cam_state.arm_fire_pose
-                        && !matches!(doing, 4 | 8 | 22 | 26 | 29 | 40 | 41) {
+                        && !matches!(doing, 4 | 8 | 22 | 26 | 27 | 29 | 31 | 40 | 41) {
                         (0,1)
                     } else if selected == doing {
                         (stage, span(doing))
@@ -2574,26 +2581,9 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::from_rotation_y(pitch_hang) * Mat4::from_rotation_x(roll_hang),
                         )
                     } else if is_jumpjet_air {
-                        // Smooth jetpack hover bob & pitch/roll flight wobble (damped for FPS-piloted unit).
-                        let ft = now_secs as f32 + (entity.stable_id() as f32) * 0.67;
-                        let is_fps_jj = Some(entity.stable_id()) == fps_unit_id;
-                        let wobble_scale = if is_fps_jj { 0.25 } else { 1.0 };
-                        let hover_bob =
-                            ((ft * 3.8).sin() * 0.085 + (ft * 1.9).cos() * 0.035) * wobble_scale;
-                        let turn_bank = if is_fps_jj {
-                            cam_state.fps_smooth_turn_bank * 1.1
-                        } else {
-                            0.0
-                        };
-                        let roll_sway = (ft * 2.7).sin() * 0.095 * wobble_scale + turn_bank;
-                        let pitch_lean = if is_jumpjet_moving {
-                            -0.16 - (ft * 3.2).sin() * 0.025 * wobble_scale
-                        } else {
-                            (ft * 2.2).cos() * 0.04 * wobble_scale
-                        };
-                        (
-                            hover_bob,
-                            Mat4::from_rotation_x(pitch_lean) * Mat4::from_rotation_z(roll_sway),
+                        jumpjet_air_pose(
+                            now_secs as f32 + entity.stable_id() as f32 * 0.67,
+                            Some(entity.stable_id()) == fps_unit_id,
                         )
                     } else if inf_in_water {
                         let swim_bob = if is_water_cell {
@@ -2951,7 +2941,7 @@ pub(super) fn render_3d_tactical_pass(
                             _ => {}
                         }
                     }
-                } else if let Some((limbs, model_h, _frame_cnt)) =
+                } else if let Some((mut limbs, model_h, _frame_cnt)) =
                     world_3d.custom_vxl_limbs_at_frame(device, &upper_id, anim_frame)
                 {
                     slice_params[2] = entity_world_y + model_h;
@@ -3379,6 +3369,15 @@ pub(super) fn render_3d_tactical_pass(
                                 },
                             ));
                         }
+                    }
+                    if upper_id == "DRON" {
+                        world_3d.pose_drone(
+                            entity.stable_id(),
+                            binary_frame,
+                            Vec3::new(entity_cx, -entity_cz, 0.0),
+                            body_rot,
+                            &mut limbs,
+                        );
                     }
                     let mut muzzle_pose = pose_extra_rot;
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
@@ -7663,6 +7662,21 @@ mod tests {
         assert_eq!(structure_3d_color(red, true, Some(blue)), blue);
         assert_eq!(structure_3d_color(blue, true, None), neutral);
         assert_eq!(structure_3d_color(red, false, None), red);
+    }
+
+    #[test]
+    fn jumpjet_flight_preserves_heading_and_vertical_hover_in_both_views() {
+        let yaw = Mat4::from_rotation_z(1.2);
+        for phase in [0.0, 0.35, 1.5] {
+            let (world_bob, world_pose) = jumpjet_air_pose(phase, false);
+            let (pilot_bob, pilot_pose) = jumpjet_air_pose(phase, true);
+            assert_eq!(pilot_bob, world_bob * 0.25);
+            for pose in [world_pose, pilot_pose] {
+                assert_eq!((yaw * pose).transform_vector3(Vec3::Z), Vec3::Z);
+                assert_eq!((yaw * pose).transform_vector3(Vec3::X), yaw.transform_vector3(Vec3::X));
+            }
+        }
+        assert_ne!(jumpjet_air_pose(0.0, true).0, jumpjet_air_pose(0.35, true).0);
     }
 
     #[test]
