@@ -9,6 +9,12 @@ After taking over a unit, RTS orders skip it until the player releases it.
 Aiming at a unit and pressing `E` changes the attachment. Scrolling in FPS
 keeps the current unit.
 
+When driving a transport, aim at a nearby ally and press `F` to board them.
+An out-of-range target or a full hold leaves everyone aboard. Use `G` or `R`
+to unload. Press `G` to exit as a passenger. For transport helicopters,
+`F` lands before boarding. With passengers aboard, aim at empty ground
+and press `F` to take off.
+
 | Mode | RTS control | Attached unit | AI orders |
 | --- | --- | --- | --- |
 | Manual (老蒋模式) | Player | Player | Normal tactical orders |

@@ -1632,7 +1632,7 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     // Strictly helicopters (`SCHP` / `SHAD` / `HIND`) allow manual F takeoff/landing;
     // Jumpjet infantry, Flying Discs, Kirovs, and airfield jets disallow F VTOL toggle.
     let manual_vtol_capable = matches!(unit_type_upper.as_str(), "SCHP" | "SHAD" | "HIND");
-    let is_transport_unit = ent.category() == EntityCategory::Unit
+    let is_transport_unit = matches!(ent.category(), EntityCategory::Unit | EntityCategory::Aircraft)
         && rt
             .resources
             .rules
@@ -2807,9 +2807,11 @@ fn apply_fps_interact_result(
     if !result.consumed {
         return false;
     }
-    // These interactions deliberately have no tracer.
-    if matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(),
-        "SPY" | "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI")
+    // Give drivers feedback even if a missed pickup produced no tracer.
+    let cam = &state.match_state.input.camera_3d;
+    if (cam.fps_unit_is_transport
+        || matches!(cam.fps_unit_type_upper.as_str(),
+            "SPY" | "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI"))
         && let Some(message) = result.message.as_deref()
     {
         crate::app::input::messages::post_selection_navigation_text(state, message);

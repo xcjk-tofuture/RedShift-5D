@@ -134,6 +134,13 @@ pub(crate) fn fps_special_facility_interact_f(
                 return None;
             }
             let obj = sim.object_type(e.type_ref(), rules)?;
+            // A transport's F is reserved for boarding. A nearby grinder must
+            // never recycle the carrier or eject its occupants on a missed aim.
+            if matches!(e.category(), EntityCategory::Unit | EntityCategory::Aircraft)
+                && obj.passengers > 0
+            {
+                return None;
+            }
             Some((e.category(), e.owner(), obj.engineer))
         })
     else {
@@ -361,7 +368,7 @@ pub(crate) fn fps_special_facility_interact_f(
 }
 
 /// F interaction: engineer repair/capture, spy infiltration/disguise, C4,
-/// garrison, transport load/unload, chrono-miner harvest and Dolphin rescue.
+/// garrison, passenger boarding, chrono-miner harvest and Dolphin rescue.
 ///
 /// `target_id` is the entity under the FPS crosshair; `aim_cell` is the
 /// terrain cell under it when no entity was picked (used to resolve a
@@ -1110,32 +1117,35 @@ fn transport_interact(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
-    // NightHawk: land first, then load nearby infantry or take back off on F
-    // (R / G remain available to unload passengers without grounding the craft forever).
-    if type_name == "SHAD" && !sim.fps_air_landed() {
+    // Helicopters keep the existing landing / untargeted takeoff control.
+    // An attempted pickup (even if it fails) leaves a grounded craft in place.
+    let helicopter = matches!(type_name, "SHAD" | "HIND");
+    if helicopter && !sim.fps_air_landed() {
         sim.set_fps_air_landed(true);
-        return FpsUnitActionOutcome::done("夜鹰已降落");
+        return FpsUnitActionOutcome::done("运输直升机已降落");
     }
-    let allows_vehicles = type_name == "LCRF";
-    let cargo_count = sim
-        .substrate
-        .entities
-        .get(unit_id)
-        .and_then(|carrier| carrier.passenger_role().cargo())
-        .map_or(0, |cargo| cargo.count());
-
-    // Aimed passenger first, then a nearby one when the hold is empty.
-    let aimed = target_id.filter(|&target| {
-        target != unit_id
-            && eligible_passenger(sim, rules, unit_id, target, allows_vehicles)
-            && within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ)
-    });
-    let candidate = aimed.or_else(|| {
-        if cargo_count > 0 {
-            return None;
+    let allows_vehicles = matches!(type_name, "LCRF" | "SAPC" | "YHVR" | "YAPC");
+    let cargo = sim.substrate.entities.get(unit_id).and_then(|e| e.passenger_role().cargo());
+    let loaded = cargo.is_some_and(|c| c.count() > 0);
+    let full = cargo.is_some_and(|c| c.total_size() >= c.capacity() as i32);
+    let candidate = if let Some(target) = target_id {
+        if full {
+            return FpsUnitActionOutcome::done("载具已满");
         }
+        if target == unit_id || !eligible_passenger(sim, rules, unit_id, target, allows_vehicles) {
+            return FpsUnitActionOutcome::done("目标无法登车");
+        }
+        if !within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ) {
+            return FpsUnitActionOutcome::done("请靠近乘客后再装载");
+        }
+        Some(target)
+    } else if helicopter && loaded {
+        None
+    } else if full {
+        return FpsUnitActionOutcome::done("载具已满");
+    } else {
         nearest_eligible_passenger(sim, rules, unit_id, allows_vehicles, REACH_3_5_CELLS_SQ)
-    });
+    };
     if let Some(passenger) = candidate {
         let arm = if sim
             .substrate
@@ -1166,28 +1176,12 @@ fn transport_interact(
         };
     }
 
-    if type_name == "SHAD" {
+    if helicopter {
         sim.set_fps_air_landed(false);
-        return FpsUnitActionOutcome::done("夜鹰已升空");
+        return FpsUnitActionOutcome::done("运输直升机已升空");
     }
-
-    if cargo_count > 0 {
-        let unloaded = transport_unload_all(sim, unit_id, rules, overlay_registry, effects);
-        return if unloaded > 0 {
-            FpsUnitActionOutcome::done(format!("已卸载 {unloaded} 名乘客"))
-        } else {
-            FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("当前没有安全的卸载位置".to_string()),
-                ..FpsUnitActionOutcome::default()
-            }
-        };
-    }
-    FpsUnitActionOutcome {
-        consumed: true,
-        message: None,
-        ..FpsUnitActionOutcome::default()
-    }
+    // F never routes to unload, including an occupied hold with no candidate.
+    FpsUnitActionOutcome::done("附近没有可装载的乘客")
 }
 
 fn eligible_passenger(
@@ -2700,6 +2694,7 @@ Value=25
 9=CARRIER
 10=AMCV
 11=MGTK
+12=BFRT
 [AircraftTypes]
 0=ORCA
 1=HORNET
@@ -2757,6 +2752,12 @@ Speed=6
 Passengers=1
 SizeLimit=1
 Gunner=yes
+[BFRT]
+Strength=600
+Speed=4
+Passengers=5
+SizeLimit=2
+OpenTopped=yes
 [LCRF]
 Strength=400
 Armor=light
@@ -3223,6 +3224,47 @@ Warhead=SA
             1
         );
         assert!(is_consumed(&sim, gi));
+    }
+
+    #[test]
+    fn transport_f_keeps_the_first_four_when_a_fifth_is_far_or_the_hold_is_full() {
+        for kind in ["BFRT", "LCRF"] {
+            let (mut sim, rules, registry) = scene();
+            let carrier = spawn(&mut sim, &rules, kind, "Americans", 10, 10);
+            sim.set_fps_controlled_entity(Some(carrier));
+            let load = |sim: &mut Simulation, target| {
+                let out = sim.fps_handle_interact_f(
+                    carrier, target, None, false, &rules, Some(&registry),
+                    &mut FrameEffects::default(),
+                );
+                assert!(out.consumed && out.new_attached_id.is_none(), "{kind}: {out:?}");
+            };
+            let cargo = |sim: &Simulation| {
+                sim.substrate.entities.get(carrier).unwrap()
+                    .passenger_role().cargo().unwrap().passengers().to_vec()
+            };
+            for x in 9..13 {
+                let pax = spawn(&mut sim, &rules, "GI", "Americans", x, 11);
+                load(&mut sim, Some(pax));
+            }
+            let four = cargo(&sim);
+            assert_eq!(four.len(), 4);
+            let fifth = spawn(&mut sim, &rules, "GI", "Americans", 20, 10);
+            load(&mut sim, Some(fifth));
+            load(&mut sim, None);
+            assert_eq!(cargo(&sim), four, "{kind}");
+            move_to_cell(&mut sim, fifth, (11, 10));
+            load(&mut sim, Some(fifth));
+            let five = cargo(&sim);
+            assert_eq!(five.len(), 5);
+            let extra = spawn(&mut sim, &rules, "GI", "Americans", 9, 10);
+            load(&mut sim, Some(extra));
+            load(&mut sim, None);
+            assert_eq!(cargo(&sim), five, "{kind}");
+            assert!(!is_consumed(&sim, extra));
+            assert_eq!(sim.toggle_fps_deploy(&rules, Some(&registry)), Ok(true));
+            assert!(cargo(&sim).is_empty());
+        }
     }
 
     #[test]
@@ -3987,7 +4029,16 @@ Warhead=SA
         );
         assert!(is_consumed(&sim, gi));
 
-        // Third F with passengers onboard and no remaining nearby candidate takes off cleanly
+        // Missing the next pickup must not toggle flight or eject anyone.
+        let distant = spawn(&mut sim, &rules, "GI", "Americans", 19, 10);
+        let miss = sim.fps_handle_interact_f(
+            shad, Some(distant), None, false, &rules, Some(&registry),
+            &mut FrameEffects::default(),
+        );
+        assert!(miss.consumed && sim.fps_air_landed());
+        assert!(is_consumed(&sim, gi) && !is_consumed(&sim, distant));
+
+        // F with passengers onboard and no remaining nearby candidate takes off cleanly
         // instead of prematurely ejecting passengers or trapping the aircraft grounded.
         let takeoff_out = fps_allied_interact_f(
             &mut sim,

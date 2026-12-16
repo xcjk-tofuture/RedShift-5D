@@ -3372,7 +3372,7 @@ fn append_fps_crosshair(
                     push_hud_text(
                         fx_solid_verts,
                         fx_add_verts,
-                        "F EXIT",
+                        if is_tr { "G EXIT" } else { "F EXIT" },
                         st_x1 - 54.0 * s,
                         card_y0 + 31.0 * s,
                         (1.45 * s).max(1.05),
@@ -3395,6 +3395,21 @@ fn append_fps_crosshair(
                         card_y0 - 8.5 * s,
                         (1.45 * s).max(1.05),
                         [0.38, 1.0, 0.76, 0.98],
+                    );
+                } else if cam_3d.fps_unit_is_transport {
+                    let hint = if cam_3d.fps_unit_manual_vtol_capable && !cam_3d.fps_unit_air_landed {
+                        "F LAND"
+                    } else {
+                        "F LOAD  R OUT"
+                    };
+                    push_hud_text(
+                        fx_solid_verts,
+                        fx_add_verts,
+                        hint,
+                        st_x1 - 88.0 * s,
+                        card_y0 + 31.0 * s,
+                        (1.25 * s).max(0.9),
+                        [0.86, 0.88, 0.36, 0.92],
                     );
                 } else if cam_3d.fps_unit_manual_vtol_capable {
                     let air_tag = if cam_3d.fps_unit_air_landed { "F LAND" } else { "F AIR" };
@@ -3421,16 +3436,6 @@ fn append_fps_crosshair(
                         card_y0 + 31.0 * s,
                         (1.5 * s).max(1.1),
                         [0.36, 0.95, 1.0, 0.95],
-                    );
-                } else if cam_3d.fps_unit_is_transport {
-                    push_hud_text(
-                        fx_solid_verts,
-                        fx_add_verts,
-                        "G EXIT",
-                        st_x1 - 54.0 * s,
-                        card_y0 + 31.0 * s,
-                        (1.5 * s).max(1.1),
-                        [0.86, 0.88, 0.36, 0.92],
                     );
                 } else if cam_3d.fps_unit_is_deployed {
                     push_hud_text(

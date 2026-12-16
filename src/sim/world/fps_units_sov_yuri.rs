@@ -152,7 +152,6 @@ pub struct FpsSovYuriAim {
 }
 
 const IVAN_PLANT_RANGE_CELLS: f32 = 3.5;
-const TRANSPORT_INTERACT_RANGE_CELLS: f32 = 3.5;
 const ENGINEER_INTERACT_RANGE_CELLS: f32 = 3.5;
 
 const VIRUS_CLOUD_TICKS: u32 = 300;
@@ -375,8 +374,20 @@ pub fn fps_sov_yuri_interact_f(
         "SHK" => interact_tesla_trooper(sim, id, rules, overlay_registry, effects),
         "IVAN" | "CIVAN" => interact_ivan(sim, id, &aim, rules),
         "HARV" | "SMIN" => interact_war_miner(sim, id, rules, overlay_registry, effects),
-        "HTK" | "FLAKT" | "SAPC" | "YAPC" => {
-            interact_transport(sim, id, &aim, rules, overlay_registry, effects)
+        "HTK" | "FLAKT" | "SAPC" | "YHVR" | "YAPC"
+            if object_of(sim, id, rules).is_some_and(|obj| obj.passengers > 0) =>
+        {
+            // Use the same admission, distance and load-only behavior as the
+            // shared driver dispatch. Boarding never transfers the camera.
+            let out = super::fps_units_allied::fps_allied_interact_f(
+                sim, id, aim.target_id, aim.cell, rules, overlay_registry, effects,
+            );
+            FpsSovYuriOutcome {
+                consumed: out.consumed,
+                message: out.message,
+                tracer: out.tracer,
+                new_attached_id: out.new_attached_id,
+            }
         }
         "INIT" => interact_initiate(sim, id, rules, overlay_registry, effects),
         "ENGI" => interact_engineer(sim, id, &aim, rules, overlay_registry, effects),
@@ -528,77 +539,6 @@ fn interact_war_miner(
         }
         Err(message) => FpsSovYuriOutcome::consumed(message),
     }
-}
-
-/// Transport (`HTK`/`FLAKT`/`SAPC`/`YAPC`) F: board the aimed or nearest
-/// friendly passenger, else start the clean unload path when cargo is present.
-fn interact_transport(
-    sim: &mut Simulation,
-    id: u64,
-    aim: &FpsSovYuriAim,
-    rules: &RuleSet,
-    overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: &mut FrameEffects<'_>,
-) -> FpsSovYuriOutcome {
-    let (cargo_count, carrier_owner) = {
-        let Some(carrier) = sim.substrate.entities.get(id) else {
-            return FpsSovYuriOutcome::consumed("运输单位已失效");
-        };
-        (
-            carrier
-                .passenger_role()
-                .cargo()
-                .map_or(0, |cargo| cargo.count()),
-            carrier.owner(),
-        )
-    };
-    let eligible = |entity: &GameEntity| {
-        matches!(
-            entity.category(),
-            EntityCategory::Infantry | EntityCategory::Unit
-        ) && is_ally(sim, carrier_owner, entity.owner())
-    };
-    let aimed = aimed_live(sim, aim, |entity| {
-        eligible(entity) && entity.passenger_role().inside_transport_id().is_none()
-    });
-    let target = aimed.or_else(|| {
-        nearest_live_in_range(sim, rules, id, TRANSPORT_INTERACT_RANGE_CELLS, |entity| {
-            eligible(entity) && entity.passenger_role().inside_transport_id().is_none()
-        })
-    });
-    if let Some(passenger) = target {
-        let arm = match sim
-            .substrate
-            .entities
-            .get(passenger)
-            .map(GameEntity::category)
-        {
-            Some(EntityCategory::Infantry) => crate::sim::passenger::BoardingArm::InfantryTransport,
-            Some(EntityCategory::Unit) => crate::sim::passenger::BoardingArm::UnitTransport,
-            _ => {
-                return FpsSovYuriOutcome::consumed("该单位无法登上运输载具");
-            }
-        };
-        if crate::sim::passenger::board_passenger(
-            sim,
-            rules,
-            passenger,
-            id,
-            arm,
-            overlay_registry,
-            effects,
-        ) {
-            let mut outcome = FpsSovYuriOutcome::consumed("乘客已登车");
-            outcome.new_attached_id = Some(passenger);
-            return outcome;
-        }
-        return FpsSovYuriOutcome::consumed("乘客无法登车");
-    }
-    if cargo_count == 0 {
-        return FpsSovYuriOutcome::silent();
-    }
-    fps_transport_unload(sim, id, rules, overlay_registry, effects);
-    FpsSovYuriOutcome::consumed(format!("正在卸下 {cargo_count} 名乘客"))
 }
 
 fn fps_transport_unload(
@@ -2860,7 +2800,12 @@ Inviso=yes\n\
             &mut FrameEffects::default(),
         );
         assert!(out.consumed);
-        assert_eq!(out.new_attached_id, Some(gi));
+        assert_eq!(out.new_attached_id, None);
+        let miss = fps_sov_yuri_interact_f(
+            &mut sim, &mut state, apc, FpsSovYuriAim::default(), &rules, None,
+            &mut FrameEffects::default(),
+        );
+        assert!(miss.consumed);
         assert!(sim.substrate.entities.get(gi).unwrap().lifecycle.in_limbo());
         assert_eq!(
             sim.substrate
