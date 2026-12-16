@@ -74,11 +74,11 @@ UNIT_ALIASES: dict[str, list[str]] = {
 # Excluded non-combat, duplicate-alias, cut beta, or unused placeholder entries
 EXCLUDED_UNITS: set[str] = {
     # Unarmed / non-combat / unused infantry
-    "CIVA", "CIVB", "CIVC", "PENTGEN", "ENGINEER", "SENGINEER", "YENGINEER", "SPY", "RA3_RIROCKET",
+    "ENGINEER", "SENGINEER", "YENGINEER", "SPY", "RA3_RIROCKET",
     # Model-sharing aliases (covered by UNIT_ALIASES)
     "SEAL", "YADOG", "YDOG", "XCOMET", "UTNK", "CAMEX01",
     # Cut beta / unarmed trucks
-    "HOWI", "HIND", "TRUCKA", "TRUCKB",
+    "TRUCKA", "TRUCKB",
 }
 
 CATEGORY_ZH: dict[str, str] = {
@@ -114,8 +114,11 @@ ZH_NAMES: dict[str, str] = {
     "INIT": "尤里新兵",
     "BRUTE": "狂兽人",
     "VIRUS": "病毒狙击手",
-    "PTROOP": "尤里复制人",
-    "YURI": "尤里X",
+    "PTROOP": "心灵部队士兵",
+    "YURI": "尤里复制人",
+    "YURIPR": "尤里X",
+    "CIVA": "德州平民 A", "CIVB": "德州平民 B", "CIVC": "德州平民 C",
+    "PENTGEN": "五角大楼将军",
     # Vehicles & Naval
     "MTNK": "灰熊坦克",
     "FV": "多功能步兵车",
@@ -278,7 +281,7 @@ def extract_retail_asset(filename: str) -> pathlib.Path | None:
                 [str(ASSET_EXE), "extract", filename, "--out", str(CACHE_DIR)],
                 cwd=str(REPO_ROOT),
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=15,
             )
             if proc.returncode == 0 and extracted.is_file():
@@ -671,7 +674,7 @@ def build_unit_catalog() -> list[dict[str, Any]]:
             img = r.get("IMAGE", uid).upper()
             if (cat_name, img) in seen_images:
                 continue
-            a = art.get(uid) or art.get(img) or {}
+            a = art.get(img) or art.get(uid) or {}
             # Check custom 3D or Voxel=yes retail model
             is_voxel = a.get("VOXEL", "").lower() in ("yes", "true", "1")
             has_custom = (ASSETS_3D_DIR / f"{uid}.vxl").is_file() or (ASSETS_3D_DIR / f"{img}.vxl").is_file()
@@ -702,6 +705,22 @@ def build_unit_catalog() -> list[dict[str, Any]]:
                 "poses": {"STATIC": 1},
                 "source": "assets_3d" if has_custom else "retail_vxl",
             })
+
+            # IFV passenger roles share a hull but select four separate VXL turrets.
+            if uid == "FV":
+                hull = catalog[-1]
+                for index, title, weapon_slot in (
+                    (1, "步兵炮塔", 3), (2, "维修炮塔", 2), (3, "特殊炮塔", 7)
+                ):
+                    variant = f"FV_TUR{index}"
+                    seen.add(variant)
+                    catalog.append({
+                        **hull, "id": variant, "aliases": [], "turret_index": index,
+                        "name_zh": f"多功能步兵车 · {title}",
+                        "label": f"IFV turret {index}",
+                        "weapon": r.get(f"WEAPON{weapon_slot}", ""),
+                        "flh": parse_flh(a.get(f"WEAPON{weapon_slot}FLH")), "flh2": None,
+                    })
 
     # 3. Armed Defense Buildings that have custom 3D VXLs in assets_3d/
     for _, raw_id in rules.get("BUILDINGTYPES", {}).items():
@@ -879,7 +898,7 @@ def build_unit_mesh_payload(unit_id: str, pose: str, frame: int, house: str) -> 
         # Vehicle / Aircraft / Building
         img = info["image"]
         special = uid if uid in ("NAFLAK", "GTGCAN") else None
-        pair = resolve_vxl_hva_pair(uid, allow_retail=True) or resolve_vxl_hva_pair(img, allow_retail=True)
+        pair = resolve_vxl_hva_pair(img, allow_retail=True) or resolve_vxl_hva_pair(uid, allow_retail=True)
         if pair is None:
             raise FileNotFoundError(f"Missing body VXL for {uid} ({img})")
         decoded = decode_vxl_and_mesh(pair[0], pair[1], house, frame, special_custom_unit=special)
@@ -895,10 +914,10 @@ def build_unit_mesh_payload(unit_id: str, pose: str, frame: int, house: str) -> 
 
         # Turret & barrel parts for retail/split vehicles
         if "turret" not in parts and info["has_turret"]:
-            tur_pair = (
-                resolve_vxl_hva_pair(f"{uid}TUR", allow_retail=True)
-                or resolve_vxl_hva_pair(f"{img}TUR", allow_retail=True)
-            )
+            suffix = info.get("turret_index") or ""
+            tur_pair = resolve_vxl_hva_pair(f"{img}TUR{suffix}", allow_retail=True)
+            if tur_pair is None and uid != img and not suffix:
+                tur_pair = resolve_vxl_hva_pair(f"{uid}TUR", allow_retail=True)
             if tur_pair is not None:
                 td = decode_vxl_and_mesh(tur_pair[0], tur_pair[1], house, frame)
                 if td["main"] is not None:
@@ -906,10 +925,9 @@ def build_unit_mesh_payload(unit_id: str, pose: str, frame: int, house: str) -> 
                     parts["turret"] = td["main"]
                     muzzle_verts_for_est = tverts
                     est_anchor = "turret"
-            barl_pair = (
-                resolve_vxl_hva_pair(f"{uid}BARL", allow_retail=True)
-                or resolve_vxl_hva_pair(f"{img}BARL", allow_retail=True)
-            )
+            barl_pair = resolve_vxl_hva_pair(f"{img}BARL{suffix}", allow_retail=True)
+            if barl_pair is None and uid != img and not suffix:
+                barl_pair = resolve_vxl_hva_pair(f"{uid}BARL", allow_retail=True)
             if barl_pair is not None:
                 bd = decode_vxl_and_mesh(barl_pair[0], barl_pair[1], house, frame)
                 if bd["main"] is not None:
@@ -922,6 +940,8 @@ def build_unit_mesh_payload(unit_id: str, pose: str, frame: int, house: str) -> 
     cals = load_calibrations().get("units", {})
     saved = cals.get(uid)
     rec_fp = default_fp_camera_for(info, parts)
+    if info.get("turret_index"):
+        rec_fp = (cals.get("FV") or {}).get("fp_camera") or rec_fp
 
     return {
         "unit": info,

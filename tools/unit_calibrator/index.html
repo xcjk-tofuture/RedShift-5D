@@ -250,6 +250,12 @@
         <input id="m-ay" type="number" step="0.1" />
         <input id="m-az" type="number" step="0.1" />
       </div>
+      <div class="vec-row" id="m-third-row" hidden>
+        <label>第三发射口</label>
+        <input id="m-tx" type="number" step="0.1" />
+        <input id="m-ty" type="number" step="0.1" />
+        <input id="m-tz" type="number" step="0.1" />
+      </div>
       <div class="btn-row">
         <button id="btn-auto-muz">自动估算枪口</button>
         <button id="btn-use-flh">复位到 ini FLH</button>
@@ -578,6 +584,8 @@
     document.getElementById("m-pz").value = e.muzzle.primary[2].toFixed(2);
     document.getElementById("m-alt-en").checked = e.muzzle.altEnabled;
     document.getElementById("m-alt-row").style.opacity = e.muzzle.altEnabled ? "1" : "0.45";
+    document.getElementById("m-third-row").style.display = e.muzzle.third ? "grid" : "none";
+    if (e.muzzle.third) ["x","y","z"].forEach((a,j) => document.getElementById("m-t"+a).value = e.muzzle.third[j].toFixed(2));
     document.getElementById("m-ax").value = e.muzzle.alt[0].toFixed(2);
     document.getElementById("m-ay").value = e.muzzle.alt[1].toFixed(2);
     document.getElementById("m-az").value = e.muzzle.alt[2].toFixed(2);
@@ -604,6 +612,7 @@
     e.muzzle.primary = [num("m-px", e.muzzle.primary[0]), num("m-py", e.muzzle.primary[1]), num("m-pz", e.muzzle.primary[2])];
     e.muzzle.altEnabled = document.getElementById("m-alt-en").checked;
     document.getElementById("m-alt-row").style.opacity = e.muzzle.altEnabled ? "1" : "0.45";
+    if (e.muzzle.third) e.muzzle.third = ["x","y","z"].map((a,j)=>num("m-t"+a,e.muzzle.third[j]));
     e.muzzle.alt = [num("m-ax", e.muzzle.alt[0]), num("m-ay", e.muzzle.alt[1]), num("m-az", e.muzzle.alt[2])];
 
     e.fp.anchor = document.getElementById("fp-anchor").value;
@@ -719,6 +728,7 @@
         anchor: muz.anchor || "body",
         primary: muz.primary.map((x,j)=>x+state.poseDelta[0][j]),
         altEnabled: Boolean(muz.alt),
+        third: muz.third || (state.selectedId === "AEGIS" ? [muz.primary[0],-muz.primary[1],muz.primary[2]] : null),
         alt: muz.alt ? muz.alt.map((x,j)=>x+state.poseDelta[1][j]) : [muz.primary[0], -muz.primary[1], muz.primary[2]],
       };
       state.edit.fp = {
@@ -899,6 +909,13 @@
     lp.push(...p1, ...fwdTip); lc.push(...beamCol, ...beamCol);
 
     if (state.edit.muzzle.altEnabled) {
+      if (state.edit.muzzle.third) {
+        const pt = state.edit.muzzle.third;
+        const p3 = M4.transformPt(mMat, pt);
+        pushMarkerOcta(lp, lc, p3, 0.70, [0.38,1,0.34]);
+        lp.push(...p3,...M4.transformPt(mMat,[pt[0]+18,pt[1],pt[2]]));
+        lc.push(0.38,1,0.34,0.38,1,0.34);
+      }
       const p2 = M4.transformPt(mMat, state.edit.muzzle.alt);
       pushMarkerOcta(lp, lc, p2, 0.70, [0.1, 0.85, 0.95]);
       const fwdTip2 = M4.transformPt(mMat, [state.edit.muzzle.alt[0] + 18, state.edit.muzzle.alt[1], state.edit.muzzle.alt[2]]);
@@ -991,6 +1008,10 @@
       lp.push(...mp1, ...farAim); lc.push(1.0, 0.92, 0.35, 1.0, 0.65, 0.15);
       pushMarkerOcta(lp, lc, mp1, 0.45, [1.0, 0.95, 0.5]);
       if (state.edit.muzzle.altEnabled) {
+        if (state.edit.muzzle.third) {
+          lp.push(...M4.transformPt(mMat,state.edit.muzzle.third), ...farAim);
+          lc.push(0.38,1,0.34,0.38,1,0.34);
+        }
         const mp2 = M4.transformPt(mMat, state.edit.muzzle.alt);
         lp.push(...mp2, ...farAim); lc.push(0.4, 0.95, 1.0, 0.4, 0.75, 1.0);
       }
@@ -1173,6 +1194,7 @@
       muzzle: {
         anchor: e.muzzle.anchor,
         primary: e.muzzle.primary.map((v,j) => Math.round((v-state.poseDelta[0][j])*1000)/1000),
+        third: e.muzzle.altEnabled ? e.muzzle.third : null,
         alt: e.muzzle.altEnabled ? e.muzzle.alt.map((v,j) => Math.round((v-state.poseDelta[1][j])*1000)/1000) : null,
       },
       fp_camera: {
@@ -1238,7 +1260,8 @@
     }
     renderUnitList();
     if (state.units.length) {
-      await selectUnit(state.units[0].id);
+      const requested = new URLSearchParams(location.search).get("unit")?.toUpperCase();
+      await selectUnit(state.units.find(u => u.id === requested)?.id ?? state.units[0].id);
     }
     requestAnimationFrame(tick);
   })();

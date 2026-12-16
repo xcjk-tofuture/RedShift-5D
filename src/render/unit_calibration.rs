@@ -59,6 +59,8 @@ pub struct UnitMuzzleCalibration {
     pub primary: [f32; 3],
     #[serde(default)]
     pub alt: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub third: Option<[f32; 3]>,
     /// Deltas from the editable base points, in VXL model coordinates.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pose_offsets: HashMap<String, [[f32; 3]; 2]>,
