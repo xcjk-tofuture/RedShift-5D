@@ -396,6 +396,10 @@ fn bullet_shp_palette_light(kind: &ProjectileType, scheme_rgb: [i32; 3]) -> Pale
     }
 }
 
+pub(crate) fn fps_bullet_draw_id(idx: usize) -> u64 {
+    0x6D00_0000_0000_0000_u64 + idx as u64
+}
+
 /// Emit authentic RA2 SHP sprites into the 2D display plan for active non-beam FPS projectiles.
 pub(super) fn append_fps_bullet_draws(
     input: &super::DisplayEffectInputs<'_>,
@@ -496,9 +500,9 @@ pub(super) fn append_fps_bullet_draws(
             });
         }
         let parent = crate::render::tactical_draw_plan::ObjectDraw {
-            id: 0x6D00_0000_0000_0000_u64 + idx as u64,
+            id: fps_bullet_draw_id(idx),
             layer: crate::render::tactical_draw_plan::TacticalLayer(3),
-            display_order: 0x6D00_0000_0000_0000_u64 + idx as u64,
+            display_order: fps_bullet_draw_id(idx),
             policy: BlitPolicy::z_read(SpriteEncoding::Plain),
         };
         objects.object(parent, pieces);

@@ -505,24 +505,19 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) 
         let size = source.position_size.w;
         if abs(pos.y-source.position_size.y) > 0.12 || dot(offset, offset) > 64.0*size*size { continue; }
         let q = offset / size;
-        let r = length(q);
         let dir = source.dir_phase.xy;
-        let phase = fract(source.dir_phase.z) * 6.283;
-        let ring = (r - 0.44) * 5.8 - t * 4.2 + phase + 1.5*chop + crosswind;
-        let decay = 1.0 - smoothstep(0.6, 3.1, r);
-        slope += q / max(0.12, r) * sin(ring) * 0.18 * decay;
-        froth += smoothstep(0.62, 1.0, cos(ring)) * decay * (0.07+0.35*crosswind);
-        if source.dir_phase.z >= 2.0 {
-            let back = -dot(q,dir);
-            let side = vec2<f32>(dir.y, -dir.x);
-            let lat = dot(q, side);
-            let edge = abs(lat) - 0.65 - back * 0.32 + (chop-0.5)*0.55;
-            let mask = smoothstep(-1.0,0.0,back) * (1.0-smoothstep(1.0,6.8,back));
-            let wake = (1.0-smoothstep(0.03,0.57,abs(edge))) * mask;
-            slope += side*sign(lat)*wake*0.24;
-            froth += wake * (0.18 + 0.42*crosswind + 0.16*sin(back*5.0-t*7.0+phase))
-                + mask * (1.0-smoothstep(0.1,1.3,abs(lat))) * crosswind*0.32;
-        }
+        let side = vec2<f32>(dir.y, -dir.x);
+        let back = -dot(q, dir);
+        let lat = dot(q, side);
+        // A small, broken V trailing the stern. The underlying sea animation
+        // stays continuous, with no concentric rings around the hull.
+        let phase = source.dir_phase.z * 6.283;
+        let mask = smoothstep(0.16,0.94,back) * (1.0-smoothstep(1.1,4.35,back));
+        let edge = abs(lat) - 0.43 - back * 0.24 + (chop-0.5)*0.28;
+        let crest = (1.0-smoothstep(0.02,0.32,abs(edge))) * mask;
+        slope += side*sign(lat)*crest*0.095;
+        froth += crest*(0.12+0.22*crosswind+0.075*sin(back*5.0-t*6.0+phase))
+            + mask*(1.0-smoothstep(0.10,0.84,abs(lat)))*crosswind*0.14;
     }
     let n = normalize(vec3<f32>(slope.x, 1.0, slope.y));
     let ray = reflect(-view,n);

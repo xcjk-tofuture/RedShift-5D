@@ -180,9 +180,49 @@ struct GpuVoxelMesh {
     local_bounds: ([f32; 3], [f32; 3]),
 }
 
-/// Hard GPU VRAM budget for cached `INFANTRY_POSES/*` animation frames (128 MB).
-/// Prevents unbounded VRAM growth / `wgpu error: Out of Memory` during long matches.
-const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 128 * 1024 * 1024;
+// Overview frames include the prewarmed roster. Keep full-resolution meshes
+// on their own budget so the roster cannot evict close-ups on every frame.
+const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 192 * 1024 * 1024;
+const MAX_CLOSE_POSE_BYTES: usize = 128 * 1024 * 1024;
+const POSE_REUSE_FRAMES: u64 = 180;
+
+struct ClosePoseWorker {
+    requests: std::sync::mpsc::SyncSender<String>,
+    ready: std::sync::mpsc::Receiver<Vec<Option<PreparedVoxelMesh>>>,
+    pending: Option<String>,
+}
+
+impl ClosePoseWorker {
+    fn start(root: Option<std::path::PathBuf>) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = root;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Exactly one CPU job in flight. Dropping either end on asset-root
+            // change discards stale work. The worker never owns a GPU device.
+            let (requests, jobs) = std::sync::mpsc::sync_channel::<String>(1);
+            let (results, ready) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new().name("infantry-poses".into()).spawn(move || {
+                while let Ok(key) = jobs.recv() {
+                    let meshes = load_custom_vxl_from_disk(root.as_deref(), &key)
+                        .map(|(mut vxl, _)| vxl.limbs.iter_mut().map(|limb| {
+                            animal_remap(&key, limb);
+                            prepare_voxel_limb_mesh(limb, None, false)
+                        }).collect())
+                        .unwrap_or_default();
+                    if results.send(meshes).is_err() {
+                        break;
+                    }
+                }
+            }).ok()?;
+            Some(Self { requests, ready, pending: None })
+        }
+    }
+}
+
 /// Maximum newly disk-loaded infantry pose frames per render frame to prevent hitches.
 const MAX_NEW_POSE_LOADS_PER_FRAME: u32 = 2;
 
@@ -795,6 +835,9 @@ pub(crate) struct WaterView {
 
 impl WaterView {
     pub fn disturb(&mut self, pos: Vec3, heading: Vec3, size: f32, moving: bool, phase: f32) {
+        // No halo for stopped, docked or sinking ships. Do not consume
+        // a slot either: a crowded port must not evict a moving hull's wake.
+        if !moving { return; }
         let d2 = pos.distance_squared(Vec3::from_array([self.eye[0], self.eye[1], self.eye[2]]));
         if d2 > 72.0 * 72.0 {
             return;
@@ -818,7 +861,7 @@ impl WaterView {
         let dir = Vec3::new(heading.x, 0., heading.z).normalize_or(Vec3::X);
         self.waves[slot] = [
             pos.extend(size).to_array(),
-            [dir.x, dir.z, if moving { phase + 2.0 } else { phase }, d2],
+            [dir.x, dir.z, phase, d2],
         ];
     }
 }
@@ -1108,6 +1151,80 @@ pub(crate) fn marine_pose(id: &str, moving: bool, walk: u32, firing: i32, idle: 
     Some(format!("INFANTRY_POSES/SEA_{id}_{clip}_{frame:03}"))
 }
 
+/// Direct FPS driving bypasses a ship's normal locomotor. Retain the
+/// displacement for one simulation frame so extra render frames do not
+/// alternate between a wake and still water.
+#[derive(Default)]
+pub(crate) struct PilotWake {
+    sample: Option<(u64, u32, Vec3, Vec3)>,
+}
+
+impl PilotWake {
+    pub(crate) fn motion(&mut self, id: u64, frame: u32, pos: Vec3) -> Vec3 {
+        let delta = match self.sample {
+            Some((last, tick, _, dir)) if last == id && frame == tick => return dir,
+            Some((last, tick, prev, _)) if last == id && frame.wrapping_sub(tick) <= 5 => {
+                let d = Vec3::new(pos.x - prev.x, 0., pos.z - prev.z);
+                if d.length_squared() < 4.0 { d } else { Vec3::ZERO }
+            }
+            _ => Vec3::ZERO,
+        };
+        self.sample = Some((id, frame, pos, delta));
+        delta
+    }
+}
+
+/// ALL01UMD places the Golden Gate landmark in seven three-cell sections.
+/// Its eastern approach meets the middle lane at the first road cell beyond
+/// CASANF09. The VXL deck is at 128.35 local units, not at the model origin.
+pub(crate) fn golden_gate_origin(
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: &str,
+    rx: u16,
+    ry: u16,
+) -> Option<f32> {
+    let distance = match id {
+        "CASANF09" => 3,
+        "CASANF10" => 6,
+        "CASANF11" => 9,
+        "CASANF04" => 12,
+        "CASANF12" => 15,
+        "CASANF13" => 18,
+        "CASANF14" => 21,
+        _ => return None,
+    };
+    let grid = terrain?;
+    let center = ry.checked_add(2)?;
+    let bank = rx.checked_add(distance)?;
+    let road = grid.cell(bank, center)?;
+    let bed = grid.cell(bank - 1, center)?;
+    if road.slope_type != 0 || (road.level as i8) <= (bed.level as i8) {
+        return None;
+    }
+    Some(f32::from(road.level as i8) * ELEVATION_TO_WORLD + 0.004 - 128.35 * VXL_TO_WORLD_SCALE)
+}
+
+/// Use the simulation's descending Z coordinate. All pieces of a ship
+/// share a single pivot, independent of turret heading and local bounds.
+pub(crate) fn sinking_transform(pivot: Vec3, forward: Vec3, exact_z: i32, top: f32) -> Mat4 {
+    let z_scale = ELEVATION_TO_WORLD / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32;
+    let depth = (pivot.y - exact_z as f32 * z_scale).max(0.);
+    let progress = (depth / (400. * z_scale)).clamp(0., 1.);
+    let f = Vec3::new(forward.x, 0., forward.z).normalize_or(Vec3::X);
+    // Pitch down, then settle the stern. At the last retained frame even
+    // the tallest part must clear the surface before the object disappears.
+    let rock = (std::f32::consts::PI * progress).sin();
+    let tilt = Mat4::from_axis_angle(f.cross(Vec3::Y), -0.17 * rock)
+        * Mat4::from_axis_angle(f, 0.115 * rock * progress);
+    let height = if top.is_finite() {
+        (top - pivot.y).max(0.)
+    } else {
+        0.
+    };
+    let travel = depth + (height + 0.045 - 400. * z_scale).max(0.) * progress.powi(2);
+    Mat4::from_translation(pivot - Vec3::Y * travel) * tilt * Mat4::from_translation(-pivot)
+}
+
 /// A body on the ground is a separate AnimClass chosen by the simulation.
 /// Never infer one from a missing unit, a camera change, or a limbo transition.
 pub(crate) fn infantry_effect_pose(name: &str, frame: i32) -> Option<(String, f32)> {
@@ -1336,6 +1453,7 @@ pub struct World3DRenderer {
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
+    pub(crate) pilot_wake: PilotWake,
     voxel_meshes: HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
     custom_vxls: HashMap<String, Option<CustomVxlData>>,
     custom_splits: HashMap<String, Option<CustomSplitBuilding>>,
@@ -1353,6 +1471,8 @@ pub struct World3DRenderer {
     infantry_pose_sequences: Option<HashMap<(String, String), (String, u32)>>,
     pose_lru: HashMap<String, (u64, usize, usize)>,
     pose_vram_bytes: usize,
+    close_pose_bytes: usize,
+    close_worker: Option<ClosePoseWorker>,
     pose_loads_this_frame: u32,
     voxel_instance_buf: Option<(wgpu::Buffer, usize)>,
     billboard_instance_buf: Option<(wgpu::Buffer, usize)>,
@@ -2118,6 +2238,7 @@ impl World3DRenderer {
             hud_solid_pipeline,
             hud_additive_pipeline,
             terrain_cache: None,
+            pilot_wake: PilotWake::default(),
             voxel_meshes: HashMap::new(),
             custom_vxls: HashMap::new(),
             custom_splits: HashMap::new(),
@@ -2135,6 +2256,8 @@ impl World3DRenderer {
             infantry_pose_sequences: None,
             pose_lru: HashMap::new(),
             pose_vram_bytes: 0,
+            close_pose_bytes: 0,
+            close_worker: None,
             pose_loads_this_frame: 0,
             voxel_instance_buf: None,
             billboard_instance_buf: None,
@@ -2163,7 +2286,13 @@ impl World3DRenderer {
             self.custom_glbs.clear();
             self.viewmodels.clear();
             self.infantry_pose_sequences = None;
-            self.pose_lru.clear();
+            self.close_worker = None;
+            self.close_pose_bytes = 0;
+            for (key, (_, _, count)) in self.pose_lru.drain() {
+                for i in 0..count {
+                    self.voxel_meshes.remove(&VoxelMeshKey::new(&key, 0, 0, i));
+                }
+            }
             self.pose_vram_bytes = 0;
             self.unit_calibrations =
                 crate::render::unit_calibration::UnitCalibrationStore::load_from_root(
@@ -2172,29 +2301,76 @@ impl World3DRenderer {
         }
     }
 
+    /// Share HVA transforms and remap metadata with the ordinary mesh. Use
+    /// that pose at its original animation stage while the full mesh builds.
+    pub(crate) fn close_pose_mesh(&mut self, device: &wgpu::Device, key: &str) -> Option<String> {
+        if self.close_worker.is_none() {
+            self.close_worker = ClosePoseWorker::start(self.custom_assets_root.clone());
+        }
+        let worker = self.close_worker.as_mut()?;
+        if let Ok(meshes) = worker.ready.try_recv()
+            && let Some(id) = worker.pending.take()
+        {
+            let bytes = meshes.iter().flatten().map(PreparedVoxelMesh::bytes).sum::<usize>();
+            let count = meshes.len();
+            if bytes > 0 && self.close_pose_bytes + bytes <= MAX_CLOSE_POSE_BYTES {
+                for (i, mesh) in meshes.into_iter().enumerate() {
+                    self.voxel_meshes.insert(VoxelMeshKey::new(&id, 0, 0, i),
+                        mesh.map(|m| m.upload(device, None)));
+                }
+                self.close_pose_bytes += bytes;
+                self.pose_lru.insert(id, (self.frame_counter, bytes, count));
+            } else {
+                // Don't rebake a frame that won't fit on every pass through a loop.
+                self.pose_lru.insert(id, (self.frame_counter, 0, 0));
+            }
+        }
+        let near = format!("{key}#NEAR");
+        if let Some((last, bytes, _)) = self.pose_lru.get_mut(&near) {
+            if *bytes > 0 {
+                *last = self.frame_counter;
+                return Some(near);
+            }
+            if self.frame_counter.saturating_sub(*last) < POSE_REUSE_FRAMES
+                || self.close_pose_bytes > MAX_CLOSE_POSE_BYTES * 3 / 4
+            {
+                return None;
+            }
+        }
+        if worker.pending.is_none() && worker.requests.try_send(key.to_owned()).is_ok() {
+            worker.pending = Some(near);
+        }
+        None
+    }
+
     pub fn begin_3d_frame(&mut self) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.pose_loads_this_frame = 0;
         if self.pose_vram_bytes > MAX_INFANTRY_POSE_VRAM_BYTES {
-            self.evict_old_infantry_poses();
+            self.evict_old_infantry_poses(false);
+        }
+        if self.close_pose_bytes > MAX_CLOSE_POSE_BYTES * 3 / 4 && self.frame_counter % 30 == 0 {
+            self.evict_old_infantry_poses(true);
         }
     }
 
-    fn evict_old_infantry_poses(&mut self) {
-        let target_bytes = (MAX_INFANTRY_POSE_VRAM_BYTES * 3) / 4;
+    fn evict_old_infantry_poses(&mut self, near: bool) {
+        let (used, limit) = if near {
+            (&mut self.close_pose_bytes, MAX_CLOSE_POSE_BYTES * 3 / 4)
+        } else {
+            (&mut self.pose_vram_bytes, MAX_INFANTRY_POSE_VRAM_BYTES)
+        };
         let cur = self.frame_counter;
-        let mut candidates: Vec<(String, u64, usize, usize)> = self
-            .pose_lru
-            .iter()
-            .filter(|(k, (last_used, _, _))| {
-                !k.ends_with("/000") && !k.ends_with("_000") && cur.saturating_sub(*last_used) >= 90
-            })
-            .map(|(k, (last_used, bytes, limbs))| (k.clone(), *last_used, *bytes, *limbs))
+        let mut candidates: Vec<_> = self.pose_lru.iter()
+            .filter(|(k, (last, _, _))| k.ends_with("#NEAR") == near
+                && (!near || cur.saturating_sub(*last) >= POSE_REUSE_FRAMES))
+            .map(|(k, &(last, bytes, limbs))| (k.clone(), last, bytes, limbs))
             .collect();
-        candidates.sort_by_key(|c| c.1);
-        let mut evicted = 0usize;
+        // Evict the prewarmed frame only as a last resort on oversized packs.
+        candidates.sort_unstable_by_key(|(k, last, bytes, _)|
+            (*bytes != 0, k.ends_with("/000") || k.ends_with("_000"), *last));
         for (key, _, bytes, limb_count) in candidates {
-            if self.pose_vram_bytes <= target_bytes {
+            if *used <= limit {
                 break;
             }
             self.pose_lru.remove(&key);
@@ -2202,15 +2378,7 @@ impl World3DRenderer {
             for limb_idx in 0..limb_count {
                 self.voxel_meshes.remove(&VoxelMeshKey::new(&key, 0, 0, limb_idx));
             }
-            self.pose_vram_bytes = self.pose_vram_bytes.saturating_sub(bytes);
-            evicted += 1;
-        }
-        if evicted > 0 {
-            log::info!(
-                "Evicted {} unused infantry pose VXL meshes (pose VRAM now {:.1} MB)",
-                evicted,
-                self.pose_vram_bytes as f64 / (1024.0 * 1024.0),
-            );
+            *used = used.saturating_sub(bytes);
         }
     }
 
@@ -2234,6 +2402,7 @@ impl World3DRenderer {
 
     pub fn invalidate_map_cache(&mut self) {
         self.terrain_cache = None;
+        self.pilot_wake = PilotWake::default();
         self.custom_glbs.retain(|k, _| !k.starts_with("@DECK/"));
     }
 
@@ -3536,7 +3705,7 @@ impl World3DRenderer {
         } else {
             self.vm_last_rotor_secs = None;
         }
-        let is_missile_spawner = matches!(rig.as_str(), "V3" | "DRED" | "DREAD" | "BSUB");
+        let is_missile_spawner = matches!(rig.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB");
         // Ballistic missile decks (`V3`/`DRED`/`DREAD`/`BSUB`) stay rock-steady instead of
         // playing a pre-launch fire/kick animation clip on click.
         if inp.firing_age_secs >= 0.0 && !is_missile_spawner {
@@ -3680,7 +3849,7 @@ impl World3DRenderer {
                 .map(|&(_, idx)| idx);
             (prim, None)
         };
-        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes, inp.shot_parity);
+        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes, false);
         if let Some(m_idx) = prim_idx
             && let Some(mat) = world_mats.get(m_idx)
         {
@@ -4211,11 +4380,31 @@ fn build_terrain_mesh_buffers(
     Some((vbuf, ibuf, indices.len() as u32, water))
 }
 
+struct PreparedVoxelMesh {
+    vertices: Vec<VoxelVertex>,
+    indices: Vec<u32>,
+    twin_rail_tips: Option<[Vec3; 2]>,
+    local_bounds: ([f32; 3], [f32; 3]),
+    lod_source: Option<(Vec<u16>, [usize; 3], [f32; 3])>,
+}
+
 fn build_voxel_limb_mesh(
     device: &wgpu::Device,
     limb: &VxlLimb,
     max_voxel_dim: Option<usize>,
 ) -> Option<GpuVoxelMesh> {
+    let mut mesh = prepare_voxel_limb_mesh(limb, max_voxel_dim, true)?;
+    let lod1 = mesh.lod_source.take().and_then(|(grid, [x, y, z], [dx, dy, dz])| {
+        build_voxel_lod1_buffers(device, limb, &grid, x, y, z, dx, dy, dz)
+    });
+    Some(mesh.upload(device, lod1))
+}
+
+fn prepare_voxel_limb_mesh(
+    limb: &VxlLimb,
+    max_voxel_dim: Option<usize>,
+    allow_lod: bool,
+) -> Option<PreparedVoxelMesh> {
     let raw_sx = usize::from(limb.size_x);
     let raw_sy = usize::from(limb.size_y);
     let raw_sz = usize::from(limb.size_z);
@@ -4353,35 +4542,42 @@ fn build_voxel_limb_mesh(
             ],
         )
     };
-    let vbuf_bytes = std::mem::size_of_val(vertices.as_slice());
-    let ibuf_bytes = std::mem::size_of_val(indices.as_slice());
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("world_3d_voxel_vbuf"),
-        contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("world_3d_voxel_ibuf"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-    let lod1 = if ds_step == 1 {
-        build_voxel_lod1_buffers(device, limb, &grid, sx, sy, sz, scale_x, scale_y, scale_z)
-    } else {
-        None
-    };
-    let lod1_bytes = lod1
-        .as_ref()
-        .map_or(0, |l| (l.index_count as usize) * 4 + (l.index_count as usize / 6) * 4 * 32);
-    Some(GpuVoxelMesh {
-        vbuf,
-        ibuf,
-        index_count: indices.len() as u32,
-        gpu_bytes: vbuf_bytes + ibuf_bytes + lod1_bytes,
-        lod1,
-        twin_rail_tips,
-        local_bounds,
-    })
+    // Close inspection is limited to seven cells. Its mesh can never hit
+    // the fifteen-cell LOD switch, so don't retain its grid or build LOD1.
+    let lod_source = (allow_lod && ds_step == 1)
+        .then_some((grid, [sx, sy, sz], [scale_x, scale_y, scale_z]));
+    Some(PreparedVoxelMesh { vertices, indices, twin_rail_tips, local_bounds, lod_source })
+}
+
+impl PreparedVoxelMesh {
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.vertices.as_slice()) + std::mem::size_of_val(self.indices.as_slice())
+    }
+
+    fn upload(self, device: &wgpu::Device, lod1: Option<GpuVoxelBuffers>) -> GpuVoxelMesh {
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_voxel_vbuf"),
+            contents: bytemuck::cast_slice(&self.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_voxel_ibuf"),
+            contents: bytemuck::cast_slice(&self.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let lod1_bytes = lod1
+            .as_ref()
+            .map_or(0, |l| (l.index_count as usize) * 4 + (l.index_count as usize / 6) * 4 * 32);
+        GpuVoxelMesh {
+            vbuf,
+            ibuf,
+            index_count: self.indices.len() as u32,
+            gpu_bytes: self.bytes() + lod1_bytes,
+            lod1,
+            twin_rail_tips: self.twin_rail_tips,
+            local_bounds: self.local_bounds,
+        }
+    }
 }
 
 /// Greedy coplanar face merging across all 6 axis directions: adjacent exposed
@@ -6967,6 +7163,173 @@ mod tests {
                 );
             }
         }
+        if let Some(dir) = std::env::var_os("VERA_RENDER_NAVAL") {
+            use crate::rules::terrain_rules::LandType;
+            use std::io::Write;
+            let dir = std::path::PathBuf::from(dir);
+            let mut pixels =
+                std::io::BufWriter::new(std::fs::File::create(dir.join("vera-sinking.rgba")).unwrap());
+            let mut tiles = HashMap::new();
+            for sub in 0..10u8 {
+                let rgba = std::fs::read(dir.join(format!("vera-sf-{sub}.rgba"))).unwrap();
+                tiles.insert(
+                    TileKey {
+                        tile_id: 1174,
+                        sub_tile: sub,
+                        variant: 0,
+                    },
+                    crate::map::theater::TileImage {
+                        width: 60,
+                        height: 30,
+                        offset_x: 0,
+                        offset_y: 0,
+                        rgba,
+                        depth: vec![0; 1800],
+                    },
+                );
+            }
+            tiles.insert(
+                TileKey {
+                    tile_id: 0,
+                    sub_tile: 0,
+                    variant: 0,
+                },
+                crate::map::theater::TileImage {
+                    width: 60,
+                    height: 30,
+                    offset_x: 0,
+                    offset_y: 0,
+                    rgba: [124u8, 133, 84, 255].repeat(1800),
+                    depth: vec![0; 1800],
+                },
+            );
+            let local_atlas = crate::render::tile_atlas::build_atlas(device, queue, &batch, &tiles);
+            // Crop of ALL01UMD translated by (-54,-85). The end has two low
+            // outer corners and three level-four road lanes.
+            let bay = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                if x < 24 {
+                    c.land_type = LandType::Water as u8;
+                } else {
+                    c.level = 4;
+                }
+                if (24..26).contains(&x) && (14..19).contains(&z) {
+                    c.final_tile_index = 1174;
+                    c.final_sub_tile = ((z - 14) * 2 + x - 24) as u8;
+                    if c.final_sub_tile == 0 || c.final_sub_tile == 8 {
+                        c.level = 0;
+                    }
+                    if (15..18).contains(&z) {
+                        c.land_type = LandType::Road as u8;
+                    }
+                }
+                c
+            });
+            renderer.invalidate_map_cache();
+            renderer.prepare_viewmodel(device, queue, &batch, None);
+            renderer.set_custom_assets_root(Some(root.clone()));
+            renderer.ensure_terrain_mesh(device, &terrain, Some(&bay), None, &local_atlas);
+            let mut spans = Vec::new();
+            for (i, id) in [
+                "CASANF09", "CASANF10", "CASANF11", "CASANF04", "CASANF12", "CASANF13", "CASANF14",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 21 - 3 * i as u16;
+                let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+                let y = golden_gate_origin(Some(&bay), id, x, 14).unwrap();
+                assert!((y + 128.35 * VXL_TO_WORLD_SCALE - 4. * ELEVATION_TO_WORLD).abs() < 0.01);
+                for (idx, local) in limbs.into_iter().enumerate() {
+                    let model = Mat4::from_translation(Vec3::new(x as f32 + 1.5, y, 16.5))
+                        * vxl_to_world_basis()
+                        * local;
+                    spans.push((
+                        VoxelMeshKey::new(id, 0, 0, idx),
+                        VoxelInstanceGpu {
+                            model: model.to_cols_array_2d(),
+                            tint_alpha: [1.; 4],
+                            remap_and_pal: [0, 0x2200],
+                            slice_params: [1., 0., 1., 0.],
+                        },
+                    ));
+                }
+            }
+            renderer.set_custom_assets_root(Some(
+                std::env::var_os("VERA_RENDER_VEHICLE").unwrap().into(),
+            ));
+            let id = "DRED";
+            let (limbs, h, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let pivot = Vec3::new(16., 0., 23.);
+            let mut snapshots = Vec::new();
+            for frame in -4..=80 {
+                let mut ships = vec![];
+                let (eye, aim) = match frame {
+                    -4 => (Vec3::new(26.1, 3.5, 22.4), Vec3::new(23.8, 1.62, 16.5)),
+                    -3 => (Vec3::new(27.5, 2.32, 16.5), Vec3::new(21., 1.57, 16.5)),
+                    _ => (Vec3::new(16.45, 1.46, 26.6), Vec3::new(16., 0.32, 23.)),
+                };
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, aim, Vec3::Y);
+                cam.view_proj = vp.to_cols_array_2d();
+                cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                cam.water = Default::default();
+                cam.water.eye = eye.extend(1.).to_array();
+                cam.sky_params = [1.0 + (frame as f32).max(0.) / 15., 6., 1., 3.];
+                if frame >= -2 {
+                    cam.water.disturb(pivot, Vec3::X, 0.63, frame == -1, 0.28);
+                    let sink = sinking_transform(pivot, Vec3::X, -5 * frame.max(0), h);
+                    for (idx, local) in limbs.iter().enumerate() {
+                        let model =
+                            sink * Mat4::from_translation(pivot) * vxl_to_world_basis() * *local;
+                        ships.push((
+                            VoxelMeshKey::new(id, 0, 0, idx),
+                            VoxelInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha: [1.; 4],
+                                remap_and_pal: [1, 0x4000],
+                                slice_params: [0., -0.004, 0., 2.],
+                            },
+                        ));
+                    }
+                }
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    &color.create_view(&Default::default()),
+                    &depth.create_view(&Default::default()),
+                    [0, 0, size[0], size[1]],
+                    &cam,
+                    (aim, 22.),
+                    Some(&local_atlas),
+                    Some(&palettes),
+                    None,
+                    if frame < -2 { &spans } else { &ships },
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let read = gpu.read(&mut enc, &color);
+                let data = gpu.finish(enc, &[read], size).remove(0);
+                if frame >= 0 {
+                    pixels.write_all(&data).unwrap();
+                }
+                if matches!(frame, -4..=0 | 16 | 31 | 48 | 66 | 80) {
+                    snapshots.push(data);
+                }
+            }
+            pixels.flush().unwrap();
+            assert!(snapshots[2] == snapshots[4], "stopped hull made a wake");
+            assert!(snapshots[2] != snapshots[3], "moving hull missing wake");
+            frames.extend(snapshots);
+        }
         if let Some(output) = std::env::var_os("VERA_RENDER_PROBE") {
             std::fs::write(output, frames.concat()).unwrap();
         }
@@ -7015,6 +7378,33 @@ mod tests {
         }
         for i in 9..first_bridge {
             assert!(water_changes(8, i) > 500, "missing rig {}", rigs[i-9].0);
+        }
+    }
+
+    #[test]
+    fn wake_budget_and_sinking_follow_the_water_plane() {
+        let mut pilot = PilotWake::default();
+        assert_eq!(pilot.motion(7, 5, Vec3::X), Vec3::ZERO);
+        assert_eq!(pilot.motion(7, 6, Vec3::ZERO), -Vec3::X);
+        assert_eq!(pilot.motion(7, 6, Vec3::ZERO), -Vec3::X);
+        assert_eq!(pilot.motion(7, 7, Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(pilot.motion(8, 8, Vec3::Z), Vec3::ZERO);
+        let mut water = WaterView::default();
+        let y = 4.0 * ELEVATION_TO_WORLD;
+        let origin = Vec3::new(18.,y,16.);
+        water.disturb(origin,Vec3::X,0.55,false,0.0);
+        assert_eq!(water.params[2],0.);
+        water.disturb(origin,Vec3::X,0.55,true,0.0);
+        assert_eq!(water.params[2],1.);
+        let top=origin+Vec3::Y*1.85;
+        let mut last=f32::INFINITY;
+        for step in 0..=80 {
+            let m=sinking_transform(origin,Vec3::X,416-step*5,top.y);
+            let mid=m.transform_point3(origin);
+            assert!(mid.y < last);
+            assert!((mid.x-origin.x).abs()<0.001 && (mid.z-origin.z).abs()<0.001);
+            if step == 80 { assert!(m.transform_point3(top).y < y); }
+            last=mid.y;
         }
     }
 
@@ -7345,6 +7735,30 @@ mod tests {
             map.get(&("DOG".into(), "ACTION".into())),
             Some(&("dog_pre".into(), 10))
         );
+    }
+
+    #[test]
+    fn close_pose_keeps_adjacent_voxels_at_full_resolution_without_lod_grid() {
+        let limb = VxlLimb {
+            name: "BODY".into(),
+            size_x: 1, size_y: 1, size_z: 255,
+            scale: 1.0,
+            bounds: [0.0, 0.0, 0.0, 1.0, 1.0, 255.0],
+            transform: [0.0; 12],
+            normals_mode: 4,
+            voxels: vec![
+                VxlVoxel { x: 0, y: 0, z: 252, color_index: 40, normal_index: 1 },
+                VxlVoxel { x: 0, y: 0, z: 253, color_index: 41, normal_index: 1 },
+            ],
+            native_spans: None,
+        };
+        let near = prepare_voxel_limb_mesh(&limb, None, false).unwrap();
+        assert!(near.lod_source.is_none());
+        assert!(near.vertices.iter().any(|v| v.color_index == 41));
+        assert_eq!(near.local_bounds.1[2], 254.0);
+        let overview = prepare_voxel_limb_mesh(&limb, Some(80), true).unwrap();
+        assert!(overview.vertices.iter().all(|v| v.color_index == 40));
+        assert!(overview.bytes() < near.bytes());
     }
 
     #[test]

@@ -1846,7 +1846,7 @@ fn append_fps_crosshair(
     let is_kirov = unit_code == "ZEP";
     let is_missile = matches!(
         unit_code,
-        "DREAD" | "BSUB" | "V3" | "AEGIS" | "DEST" | "SUB" | "SQD" | "DLPH" | "FV" | "HTK"
+        "DREAD" | "DRED" | "VLAD" | "BSUB" | "V3" | "AEGIS" | "DEST" | "SUB" | "SQD" | "DLPH" | "FV" | "HTK"
     );
 
     // World laser / bomb-drop / melee range reticle on ground along the crosshair ray
@@ -2280,7 +2280,7 @@ fn append_fps_crosshair(
                     }
                     // Dreadnought / Boomer missile deck: each tube tracks its live
                     // docked spawner slot (`ReadyDocked`) without camera recoil kick.
-                    "DREAD" | "DRED" | "BSUB" => {
+                    "DREAD" | "DRED" | "VLAD" | "BSUB" => {
                         let (cur, max) = spawner_ammo.map_or((0, 0), |(c, m, _)| {
                             (c.max(0), m.max(0))
                         });
