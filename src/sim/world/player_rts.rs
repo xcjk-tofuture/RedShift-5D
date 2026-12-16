@@ -306,6 +306,8 @@ pub(crate) struct RtsEconomySupportPoint {
 #[derive(Clone)]
 pub(super) struct PlayerRts {
     owner: InternedId,
+    /// Campaign quick orders leave the base and support units under manual control.
+    tactical_only: bool,
     /// Selected AI skill tier (Novice / Standard / Pro). Defaults to `Pro`.
     tier: RtsAiTier,
     /// The last player-visible tactical mode. It drives both HUD state and how
@@ -370,7 +372,7 @@ impl Simulation {
     pub fn player_rts_delegated(&self) -> bool {
         self.player_rts
             .as_ref()
-            .is_some_and(|controller| self.delegable_rts_owner() == Some(controller.owner))
+            .is_some_and(|rts| !rts.tactical_only && self.delegable_rts_owner() == Some(rts.owner))
     }
 
     pub(crate) fn player_rts_owns(&self, owner: InternedId) -> bool {
@@ -481,7 +483,11 @@ impl Simulation {
 
     pub fn active_player_rts_directive(&self) -> Option<RtsDirective> {
         let rts = self.player_rts.as_ref()?;
-        let directive = rts.directive.unwrap_or(RtsDirective::Normal);
+        let directive = if rts.tactical_only {
+            rts.directive?
+        } else {
+            rts.directive.unwrap_or(RtsDirective::Normal)
+        };
         (self.delegable_rts_owner() == Some(rts.owner)
             && self.rts_directive_target_is_valid(rts.owner, directive))
         .then_some(directive)
@@ -537,16 +543,27 @@ impl Simulation {
             self.player_rts = None;
             return true;
         }
+        self.install_rts_controller(false)
+    }
+
+    /// Arm the campaign order bar without delegating the house. No tasks run
+    /// until an order (including its target, if needed) has been accepted.
+    pub fn enable_campaign_quick_orders(&mut self) -> bool {
+        self.session.game_mode() == ScenarioGameMode::Campaign && self.install_rts_controller(true)
+    }
+
+    fn install_rts_controller(&mut self, tactical_only: bool) -> bool {
         let Some(owner) = self.delegable_rts_owner() else {
             return false;
         };
         if self
             .player_rts
             .as_ref()
-            .is_none_or(|rts| rts.owner != owner)
+            .is_none_or(|rts| rts.owner != owner || rts.tactical_only != tactical_only)
         {
             self.player_rts = Some(PlayerRts {
                 owner,
+                tactical_only,
                 tier: self.player_rts_tier,
                 directive: None,
                 attack: None,
@@ -568,14 +585,11 @@ impl Simulation {
 
     /// Set the player-visible tactical mode and reset conflicting squad tasks.
     pub fn set_player_rts_directive(&mut self, directive: RtsDirective) -> bool {
-        let Some(owner) = self.delegable_rts_owner() else {
-            return false;
-        };
-        if !self.rts_directive_target_is_valid(owner, directive) {
+        if !self.player_rts_directive_admits(directive) {
             return false;
         }
         let is_campaign = self.session.game_mode() == ScenarioGameMode::Campaign;
-        let Some(controller) = self.player_rts.as_mut().filter(|rts| rts.owner == owner) else {
+        let Some(controller) = self.player_rts.as_mut() else {
             return false;
         };
         controller.directive = Some(directive);
@@ -689,14 +703,26 @@ impl Simulation {
         }
     }
 
+    fn player_rts_order_owner(&self) -> Option<InternedId> {
+        let rts = self.player_rts.as_ref()?;
+        if rts.tactical_only
+            && (self.session.game_mode() != ScenarioGameMode::Campaign
+                || self.session.input_locked()
+                || self.session.scenario_paused())
+        {
+            return None;
+        }
+        self.delegable_rts_owner().filter(|&owner| owner == rts.owner)
+    }
+
+    pub fn player_rts_orders_available(&self) -> bool {
+        self.player_rts_order_owner().is_some()
+    }
+
     /// Whether [`Self::set_player_rts_directive`] would take `directive` now.
     pub fn player_rts_directive_admits(&self, directive: RtsDirective) -> bool {
-        self.delegable_rts_owner().is_some_and(|owner| {
-            self.player_rts
-                .as_ref()
-                .is_some_and(|rts| rts.owner == owner)
-                && self.rts_directive_target_is_valid(owner, directive)
-        })
+        self.player_rts_order_owner()
+            .is_some_and(|owner| self.rts_directive_target_is_valid(owner, directive))
     }
 
     fn rts_directive_target_is_valid(&self, owner: InternedId, directive: RtsDirective) -> bool {
@@ -745,6 +771,15 @@ impl Simulation {
         effects: &mut FrameEffects<'_>,
         generated: &mut Vec<CommandEnvelope>,
     ) {
+        // Campaign scripts can lock input for a cinematic or reinforcement
+        // sequence. Do not issue new orders while that lock is held.
+        if self.player_rts.as_ref().is_some_and(|rts| {
+            rts.owner == owner
+                && rts.tactical_only
+                && (rts.directive.is_none() || !self.player_rts_orders_available())
+        }) {
+            return;
+        }
         let Some(mut rts) = self.player_rts.take_if(|rts| rts.owner == owner) else {
             return;
         };
@@ -769,7 +804,7 @@ impl Simulation {
                                 .entity_object_type(actor, rules)
                                 .is_some_and(|ty| ty.factory_type().is_some())
                     });
-            if has_campaign_base {
+            if !rts.tactical_only && has_campaign_base {
                 let mut stalls = rts.building_place_stalls;
                 let mut exp_mcv_seen = rts.expansion_mcv_seen;
                 self.delegated_production(
@@ -2726,7 +2761,16 @@ impl Simulation {
             _ => {}
         }
 
-        let units = self.rts_combat_units(rts.owner, rules);
+        let mut units = self.rts_combat_units(rts.owner, rules);
+        if rts.tactical_only {
+            // Engineers have a disarm weapon, but are still mission support.
+            units.retain(|u| {
+                self.team_script_vm.team_for_member(u.id).is_none()
+                    && self.substrate.entities.get(u.id)
+                        .and_then(|actor| self.entity_object_type(actor, rules))
+                        .is_some_and(|ty| !ty.engineer && !ty.agent && !ty.thief)
+            });
+        }
         let by_id: BTreeMap<u64, UnitFacts> = units.iter().map(|unit| (unit.id, *unit)).collect();
         rts.ordered.retain(|id, order| {
             if !self.order_actor_admits(*id) || self.fps_controlled_entity == Some(*id) {
@@ -3017,7 +3061,7 @@ impl Simulation {
             &mut deploy_orders,
         );
 
-        if rts.tier.use_support_tactics() {
+        if !rts.tactical_only && rts.tier.use_support_tactics() {
             self.delegated_fire_superweapons(rts.owner, rules, &units, &mut send);
         }
 
@@ -3044,6 +3088,23 @@ impl Simulation {
                     continue;
                 };
                 let facts = by_id.get(&unit);
+                // Only the combat roster can receive campaign quick orders.
+                // Keep mission engineers, miners, scripted teams and support
+                // operations under player/scenario control.
+                if rts.tactical_only
+                    && (facts.is_none()
+                        || matches!(
+                            queue[0].task,
+                            IssuedTask::Evacuate
+                                | IssuedTask::CaptureEngineer
+                                | IssuedTask::RetreatHarvester
+                                | IssuedTask::Grind
+                        ))
+                {
+                    queue.remove(0);
+                    progressed = true;
+                    continue;
+                }
                 if let Some(facts) = facts
                     && !matches!(queue[0].task, IssuedTask::Evacuate)
                     && !self.rts_may_retask(rts, facts)
@@ -8595,6 +8656,43 @@ mod tests {
         assert_eq!(production::credits_for_owner(&sim, "Americans"), 8000);
         sim.session.set_game_mode(ScenarioGameMode::Lan);
         assert!(!sim.set_player_rts_delegated(true));
+    }
+
+    #[test]
+    fn campaign_quick_orders_wait_for_a_valid_order_and_leave_the_base_manual() {
+        let (mut sim, rules, registry, player, _) = setup(SOLDIER_RULES);
+        assert!(!sim.enable_campaign_quick_orders());
+        sim.session.set_game_mode(ScenarioGameMode::Campaign);
+        assert!(sim.enable_campaign_quick_orders());
+        assert!(sim.player_rts_orders_available());
+        assert!(!sim.player_rts_delegated());
+        assert!(!sim.set_player_rts_directive(RtsDirective::RallyForce(None)));
+        assert_eq!(sim.active_player_rts_directive(), None);
+
+        let leader = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 20, 20);
+        let escort = spawn(&mut sim, &rules, &registry, "SOLDIER", "Americans", 6, 6);
+        sim.set_fps_controlled_entity(Some(leader));
+        let mut commands = Vec::new();
+        let mut fx = FrameEffects::default();
+        sim.update_player_rts(&rules, player, Some(&registry), &mut fx, &mut commands);
+        assert!(commands.is_empty());
+        assert!(sim.set_player_rts_directive(RtsDirective::RallyForce(None)));
+
+        sim.session.set_input_locked_for_test(true);
+        assert!(!sim.player_rts_orders_available());
+        assert!(!sim.set_player_rts_directive(RtsDirective::PlannedAttack));
+        sim.update_player_rts(&rules, player, Some(&registry), &mut fx, &mut commands);
+        assert!(commands.is_empty());
+        sim.session.set_input_locked_for_test(false);
+        sim.update_player_rts(&rules, player, Some(&registry), &mut fx, &mut commands);
+        assert!(!commands.is_empty());
+        assert!(commands.iter().all(|cmd| actor_of(&cmd.payload) == Some(escort)));
+        assert!(!sim.player_rts_owns(player));
+
+        assert!(sim.set_player_rts_delegated(true));
+        assert!(sim.player_rts_owns(player));
+        assert!(sim.set_player_rts_delegated(false));
+        assert!(!sim.player_rts_orders_available());
     }
 
     #[test]

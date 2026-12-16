@@ -96,7 +96,7 @@ pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool 
     ) else {
         return false;
     };
-    if !rts_delegated(state) || state.match_state.paused() {
+    if state.match_state.paused() {
         return false;
     }
     if !order_allowed_in_mode(order, play_mode(state).controls_unit()) {
@@ -192,6 +192,19 @@ pub(crate) fn rts_delegated(state: &AppState) -> bool {
         .sim_runtime
         .presentation()
         .is_some_and(|runtime| runtime.simulation.player_rts_delegated())
+}
+
+/// A campaign can accept squad orders while the player runs the base.
+/// Use the same gate for the HUD, Alt shortcuts and target confirmation.
+fn orders_available(state: &AppState) -> bool {
+    state.match_state.live_network.is_none()
+        && !state.match_state.match_diagnostics.is_replay_playback()
+        && !super::campaign_input::is_locked(state)
+        && state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .is_some_and(|runtime| runtime.simulation.player_rts_orders_available())
 }
 
 /// Orders drawn and clickable in the current play mode: all six while a unit
@@ -302,7 +315,7 @@ fn order_button_layout(
 }
 
 pub(crate) fn order_buttons(state: &AppState) -> Option<Vec<(AiOrder, [f32; 4])>> {
-    if state.match_state.match_presentation.in_game_menu.is_open() || !rts_delegated(state) {
+    if state.match_state.match_presentation.in_game_menu.is_open() || !orders_available(state) {
         return None;
     }
     let camera = &state.match_state.input.camera_3d;
@@ -435,7 +448,9 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
     if previous == mode {
         return true;
     }
-    if !set_rts_delegated(state, mode != PlayMode::Manual) {
+    let delegate_base = mode == PlayMode::Observer
+        || (mode == PlayMode::Cooperative && !is_campaign_scenario(state));
+    if !set_rts_delegated(state, mode, delegate_base) {
         return false;
     }
     state.match_state.input.control_mode.mode = mode;
@@ -460,6 +475,9 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
     camera_3d::apply_play_mode(state, previous);
     let msg = match mode {
         PlayMode::Manual => "已切换为手动 RTS 模式",
+        PlayMode::Cooperative if !delegate_base => {
+            "战役协作模式下按 Alt+1～6 指挥部队。基地由你管理，按 ESC 可开启 AI 托管。"
+        }
         PlayMode::Cooperative => "已切换为协作模式 (AI 代理管理 RTS，ESC 可自由开关与调等级)",
         PlayMode::Observer => "已切换为自动模式 (AI 全面托管，按 V/E 可附身单位实时观战，F5/右键切视角)",
     };
@@ -477,14 +495,14 @@ pub(crate) fn apply_campaign_default_mode(state: &mut AppState) {
         return;
     }
     let previous = play_mode(state);
-    if !set_rts_delegated(state, false) {
+    if !set_rts_delegated(state, PlayMode::Cooperative, false) {
         return;
     }
     state.match_state.input.control_mode.mode = PlayMode::Cooperative;
     camera_3d::apply_play_mode(state, previous);
     crate::app::input::messages::post_selection_navigation_text(
         state,
-        "战役默认协作模式（未开启 AI 代理，可在 ESC 菜单自由开启 RTS 代理与调整 AI 等级）",
+        "战役协作模式下按 Alt+1～6 指挥部队。基地由你管理，按 ESC 可开启 AI 托管。",
     );
 }
 
@@ -528,7 +546,7 @@ pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
         return false;
     }
     let next_delegated = !rts_delegated(state);
-    if set_rts_delegated(state, next_delegated) {
+    if set_rts_delegated(state, PlayMode::Cooperative, next_delegated) {
         let msg = if next_delegated {
             "已开启 AI 代理管理 RTS"
         } else {
@@ -541,13 +559,19 @@ pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
     }
 }
 
-fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
+fn set_rts_delegated(state: &mut AppState, mode: PlayMode, delegated: bool) -> bool {
+    let quick_orders = !delegated && mode == PlayMode::Cooperative && is_campaign_scenario(state);
     let accepted = state
         .match_state
         .sim_runtime
         .write_sim(SimWrite::Command)
         .is_some_and(|runtime| {
-            if runtime.simulation.set_player_rts_delegated(delegated) {
+            let installed = if quick_orders {
+                runtime.simulation.enable_campaign_quick_orders()
+            } else {
+                runtime.simulation.set_player_rts_delegated(delegated)
+            };
+            if installed {
                 runtime.simulation.clear_player_rts_directive();
                 true
             } else {
@@ -560,21 +584,18 @@ fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
         state.match_state.input.control_mode.pressed_hud = false;
         if delegated {
             state.match_state.input.cancel_building_placement();
-            if !state
-                .match_state
-                .match_diagnostics
-                .replay_excluded_by_rts_delegation
-            {
-                crate::app::match_runtime::sim_tick::close_replay_segment_for_new_timeline(state);
-                state
-                    .match_state
-                    .match_diagnostics
-                    .replay_excluded_by_rts_delegation = true;
-            }
+            exclude_rts_orders_from_replay(state);
         }
         state.platform.window.request_redraw();
     }
     accepted
+}
+
+fn exclude_rts_orders_from_replay(state: &mut AppState) {
+    if !state.match_state.match_diagnostics.replay_excluded_by_rts_delegation {
+        crate::app::match_runtime::sim_tick::close_replay_segment_for_new_timeline(state);
+        state.match_state.match_diagnostics.replay_excluded_by_rts_delegation = true;
+    }
 }
 
 fn admits_delegated_command(
@@ -649,7 +670,7 @@ fn is_cooperative_fps(state: &AppState) -> bool {
 }
 
 pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
-    if !modes_available(state) || !rts_delegated(state) {
+    if !orders_available(state) {
         return false;
     }
     if !order_allowed_in_mode(order, play_mode(state).controls_unit()) {
@@ -743,12 +764,16 @@ fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
 }
 
 fn apply_directive_with_msg(state: &mut AppState, directive: RtsDirective, text: &str) -> bool {
+    if !orders_available(state) {
+        return false;
+    }
     let accepted = state
         .match_state
         .sim_runtime
         .write_sim(SimWrite::Command)
         .is_some_and(|runtime| runtime.simulation.set_player_rts_directive(directive));
     if accepted {
+        exclude_rts_orders_from_replay(state);
         messages::post_selection_navigation_text(state, text);
         state.platform.window.request_redraw();
     }
