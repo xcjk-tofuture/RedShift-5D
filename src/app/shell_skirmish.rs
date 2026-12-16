@@ -477,6 +477,30 @@ impl App {
     /// the session, then slide the dialog out before the launch.
     pub(crate) fn start_game_from_shell(state: &mut AppState) {
         Self::note_skirmish_scenario(state);
+        // The local inspection map owns the whole roster. Ordinary opponent
+        // validation and generated forces would turn it into a live skirmish.
+        if let Some(map) = state.frontend.scenario_catalog.shell_maps()
+            .get(state.frontend.skirmish_shell_state.selected_map_idx)
+            && map.file_name.eq_ignore_ascii_case("unit-inspection.map")
+            && let Some(session) = crate::app::initialize::quickplay_launch_session(
+                map.file_name.clone(), &state.frontend.skirmish_modes)
+        {
+            Self::leave_shell_dialog(state, ShellSlideKind::Skirmish, move |state| {
+                Self::teardown_skirmish_shell(state);
+                state.frontend.shell_route = ShellRoute::Skirmish;
+                state.match_state.input.zoom_level = 1.0;
+                state.match_state.input.zoom_target = 1.0;
+                crate::app::frontend::skirmish_session::prepare_external_skirmish_countries(
+                    &mut state.process_assets, &session,
+                );
+                let seed = crate::app::match_bootstrap::read_match_seed(
+                    &mut crate::app::match_bootstrap::OrdinaryMatchSeedClock,
+                );
+                crate::app::loading::pump::begin_loading(state,
+                    crate::app::loading::pump::LoadingRequest::unverified_legacy_skirmish(session, seed));
+            });
+            return;
+        }
         match crate::ui::skirmish_shell::launch_session(
             &state.frontend.skirmish_shell_state,
             state.frontend.scenario_catalog.shell_maps(),
