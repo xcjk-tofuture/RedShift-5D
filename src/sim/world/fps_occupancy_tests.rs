@@ -1014,6 +1014,39 @@ fn fps_bullet_uses_synced_model_local_bounds() {
 }
 
 #[test]
+fn fps_walls_only_intercept_the_visible_panel_or_post() {
+    let cast = |z, y, mask| super::fps_wall_panel_t("GAWALL", mask, [-1., y, z], [2., 0., 0.]);
+    assert!(cast(0., 0.5, 5).is_some());
+    assert!(cast(0., 0.7, 5).is_none());
+    assert!(cast(0., 0.7, 3).is_some());
+    assert!(cast(0.47, 0.5, 3).is_none());
+    assert!(cast(-0.47, 0.5, 3).is_some());
+    assert!(cast(-0.47, 0.7, 3).is_none());
+}
+
+#[test]
+fn manual_ifv_rounds_do_not_retarget_the_picked_unit() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    let id = sim.spawn_object("FV", "Americans", 10, 16, 64, rules).unwrap();
+    let other = sim.spawn_object("HTNK", "Russians", 15, 19, 0, rules).unwrap();
+    let point = [15.5, 0.5, 16.5];
+    sim.set_fps_controlled_entity(Some(id));
+    sim.set_fps_aim_world_hint(Some(point));
+    sim.spawn_fps_bullet_with_target(
+        id, Some(other), [10.5, 0.5, 16.5], [1., 0., 0.], rules, [1.; 3], false,
+    ).unwrap();
+    assert_eq!(sim.fps_bullets.len(), 2);
+    for round in &sim.fps_bullets {
+        assert_eq!(round.target_id, None);
+        assert_eq!(round.target_pos, Some(point));
+    }
+}
+
+#[test]
 fn wall_interception_follows_the_selected_projectile_and_crossing_height() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
         return;

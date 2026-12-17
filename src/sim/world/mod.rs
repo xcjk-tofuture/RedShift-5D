@@ -726,23 +726,66 @@ pub enum FpsEmbarkedKind {
     Transport,
 }
 
-/// Wall height in world cells. Field-wall tops match push_field_wall_geometry;
-/// modular concrete walls use the straight panel or the higher corner post.
-fn fps_wall_height(name: &str, connections: u8) -> f32 {
-    let straight = matches!(connections & 15, 5 | 10);
-    match name {
-        "GAWALL" if straight => 0.621,
-        "NAWALL" | "NTWALL" if straight => 0.479,
-        "NAWALL" | "NTWALL" => 0.603,
-        "GAFWLL" | "YAWALL" | "YGWALL" if straight => 0.78,
-        "GAFWLL" | "YAWALL" | "YGWALL" => 0.88,
-        "GASAND" => 0.24,
-        "CAFNCB" | "CAFNCW" => 0.52,
-        "CYCL" | "CAKRMW" => 0.58,
-        "BARB" => 0.46,
-        "CAFNCP" => 0.82,
-        _ => 0.955,
+fn ray_seg_aabb_t(orig: [f32; 3], delta: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = 1.0_f32;
+    for i in 0..3 {
+        if delta[i].abs() < 1e-6 {
+            if orig[i] < bmin[i] || orig[i] > bmax[i] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / delta[i];
+            let mut t1 = (bmin[i] - orig[i]) * inv;
+            let mut t2 = (bmax[i] - orig[i]) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
     }
+    Some(tmin)
+}
+
+/// Local wall geometry in cell units. Half widths and heights follow the
+/// WALL_GA/NA/YA post, straight and half-panel model bounds. A cell's
+/// unconnected corners and the air over a panel aren't solid cover.
+fn fps_wall_panel_t(name: &str, data: u8, local: [f32; 3], delta: [f32; 3]) -> Option<f32> {
+    let mask = data & 15;
+    let straight = matches!(mask, 5 | 10);
+    let (post, post_h, depth, height) = match name {
+        "GAWALL" => (0.401, 0.955, 0.319, 0.621),
+        "NAWALL" | "NTWALL" => (0.397, 0.603, if straight { 0.326 } else { 0.248 }, 0.479),
+        "GAFWLL" | "YAWALL" | "YGWALL" => (0.345, 0.88,
+            if straight { 0.205 } else { 0.19 }, if straight { 0.78 } else { 0.535 }),
+        "GASAND" => (0.128, 0.24, 0.117, 0.24),
+        "CAFNCB" | "CAFNCW" => (0.045, 0.52, 0.04, 0.52),
+        "CYCL" => (0.04, 0.58, 0.03, 0.58),
+        "CAKRMW" => (0.132, 0.832, 0.10, 0.58),
+        "BARB" => (0.04, 0.46, 0.03, 0.46),
+        "CAFNCP" => (0.04, 0.82, 0.03, 0.82),
+        _ => (0.5, 0.955, 0.5, 0.955),
+    };
+    let field = post < 0.3;
+    let mut hit = None;
+    let mut panel = |x0, z0, x1, z1, h| {
+        if let Some(t) = ray_seg_aabb_t(local, delta, [x0, -0.04, z0], [x1, h, z1]) {
+            hit = Some(hit.map_or(t, |prev: f32| prev.min(t)));
+        }
+    };
+    if !straight || field {
+        panel(-post, -post, post, post, post_h);
+    }
+    let (mask, span) = if field && mask == 0 { (10, 0.41) } else { (mask, 0.5) };
+    if mask & 1 != 0 { panel(-depth, -span, depth, 0.0, height); }
+    if mask & 2 != 0 { panel(0.0, -depth, span, depth, height); }
+    if mask & 4 != 0 { panel(-depth, 0.0, depth, span, height); }
+    if mask & 8 != 0 { panel(-span, -depth, 0.0, depth, height); }
+    hit
 }
 
 /// Per-shot guidance parameters for a curving/climbing `FpsBullet`.
@@ -2208,6 +2251,90 @@ impl Simulation {
     /// magnetron is stepped or a bullet is spawned so both read the same value.
     pub fn set_fps_force_fire_held(&mut self, held: bool) {
         self.fps_force_fire_held = held;
+    }
+
+    /// Only designation and control weapons get an aim cone or a moving
+    /// target. Ordinary FPS weapons use the world point picked on the trigger.
+    pub fn fps_uses_target_lock(&self, id: u64, rules: &RuleSet) -> bool {
+        let Some(unit) = self.substrate.entities.get(id) else { return false };
+        let kind = self.interner.resolve(unit.type_ref());
+        match kind.to_ascii_uppercase().as_str() {
+            "BORIS" => return self.fps_boris_is_airstrike_mode(id),
+            "BSUB" => return self.fps_boomer_is_cruise_mode(id),
+            "SPY" | "TELE" | "V3" | "DRED" | "DREAD" | "VLAD" | "CARRIER" | "ZEP" => return true,
+            _ if unit.category() == EntityCategory::Aircraft => return true,
+            _ => {}
+        }
+        self.fps_aim_weapon(id, rules)
+            .and_then(|w| rules.weapon_warhead(w))
+            .is_some_and(|wh| wh.mind_control)
+    }
+
+    fn fps_aim_weapon<'r>(&self, id: u64, rules: &'r RuleSet) -> Option<&'r crate::rules::weapon_type::WeaponType> {
+        let unit = self.substrate.entities.get(id)?;
+        let obj = rules.object(self.interner.resolve(unit.type_ref()))?;
+        let slot = if obj.gunner {
+            unit.current_weapon_number().max(0) as usize
+        } else {
+            usize::from(unit.is_fully_deployed() && obj.weapon_at(1).is_some())
+        };
+        let elite = unit.veterancy.rank_kind() == crate::sim::combat::veterancy::VeterancyRank::Elite;
+        let weapon = if elite { obj.elite_weapon_at(slot) } else { None };
+        weapon.or_else(|| obj.weapon_at(slot)).and_then(|name| rules.weapon(name))
+    }
+
+    pub fn fps_aim_wall_t(&self, actor: u64, start: [f32; 3], delta: [f32; 3], rules: &RuleSet) -> Option<f32> {
+        let unit = self.substrate.entities.get(actor)?;
+        if self.fps_aim_weapon(actor, rules)
+            .and_then(|w| w.projectile.as_deref())
+            .and_then(|p| rules.projectile(p))
+            .is_some_and(|p| !p.subject_to_walls)
+        {
+            return None;
+        }
+        self.fps_wall_hit(start, delta, unit.owner(), rules, rules.overlay_registry()).map(|h| h.0)
+    }
+
+    /// Traverse the exact cells crossed by the segment in order, including
+    /// short corner crossings between terrain samples. Shared by aim and fire.
+    fn fps_wall_hit(
+        &self, start: [f32; 3], delta: [f32; 3], owner: InternedId,
+        rules: &RuleSet, registry: &crate::rules::overlay_types::OverlayTypeRegistry,
+    ) -> Option<(f32, (u16, u16))> {
+        let grid = self.overlay_grid.as_ref()?;
+        let terrain = self.resolved_terrain.as_ref()?;
+        let axis = |p: f32, d: f32| {
+            let cell = p.floor();
+            if d.abs() < 1e-6 {
+                return (cell as i32, 0, f32::INFINITY, f32::INFINITY);
+            }
+            let boundary = if d > 0.0 { cell + 1.0 } else { cell };
+            (cell as i32, d.signum() as i32, (boundary - p) / d, d.abs().recip())
+        };
+        let (mut x, sx, mut tx, dx) = axis(start[0], delta[0]);
+        let (mut z, sz, mut tz, dz) = axis(start[2], delta[2]);
+        let steps = (delta[0].abs() + delta[2].abs()).ceil().min(8192.0) as usize + 2;
+        for _ in 0..steps {
+            if let (Ok(rx), Ok(ry)) = (u16::try_from(x), u16::try_from(z))
+                && let cell = grid.cell(rx, ry)
+                && let Some(id) = cell.overlay_id
+                && registry.flags(id).is_some_and(|f| f.wall)
+                && !(rules.allied_wall_transparency && cell.wall_owner.is_some_and(|wall_owner|
+                    self.house_alliances.is_allied(&self.interner, owner, wall_owner)))
+                && let Some(ground) = terrain.cell(rx, ry)
+            {
+                let y = f32::from(ground.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD;
+                let local = [start[0] - x as f32 - 0.5, start[1] - y, start[2] - z as f32 - 0.5];
+                if let Some(t) = fps_wall_panel_t(registry.name(id).unwrap_or_default(), cell.overlay_data, local, delta) {
+                    return Some((t, (rx, ry)));
+                }
+            }
+            let next = tx.min(tz);
+            if next > 1.0 { break; }
+            if tx == next { x += sx; tx += dx; }
+            if tz == next { z += sz; tz += dz; }
+        }
+        None
     }
 
     /// Whether the FPS player selected Boris's airstrike designator with R.
@@ -4284,46 +4411,9 @@ impl Simulation {
         // Ospreys) ahead of the deck cannon; a surface Destroyer target falls
         // through to the ordinary cannon, while Carrier never conjures fake rounds.
         if raw_type_upper == "CARRIER" || raw_type_upper == "DEST" {
-            let resolved_underwater_sub = if raw_type_upper == "DEST" && target_id.is_none() {
-                resolved_aim.0.and_then(|(ax, ay)| {
-                    self.substrate.entities.values().find_map(|e| {
-                        let eid = e.stable_id();
-                        if eid == shooter_id
-                            || !e.lifecycle.object_alive()
-                            || e.lifecycle.in_limbo()
-                            || e.health.current() <= 0
-                            || e.death.is_dying()
-                        {
-                            return None;
-                        }
-                        if !force_fire
-                            && crate::sim::combat::combat_weapon::is_ally_by_object(
-                                Some(&self.house_alliances),
-                                &self.interner,
-                                shooter_owner,
-                                e.owner(),
-                            )
-                        {
-                            return None;
-                        }
-                        let obj = self.object_type(e.type_ref(), rules)?;
-                        let tname = self.interner.resolve(e.type_ref());
-                        let is_sub = obj.underwater
-                            || tname.eq_ignore_ascii_case("SUB")
-                            || tname.eq_ignore_ascii_case("BSUB")
-                            || tname.eq_ignore_ascii_case("SQD");
-                        if !is_sub {
-                            return None;
-                        }
-                        let dx = f32::from(e.position.rx()) - f32::from(ax);
-                        let dy = f32::from(e.position.ry()) - f32::from(ay);
-                        (dx.hypot(dy) <= 2.5).then_some(eid)
-                    })
-                })
-            } else {
-                None
-            };
-            let eff_target_id = target_id.or(resolved_underwater_sub);
+            // ASW needs a submarine under the reticle. Empty water must not
+            // pull a destroyer's shot onto a submarine several cells away.
+            let eff_target_id = target_id;
             let aim_underwater = eff_target_id
                 .and_then(|target| {
                     let entity = self.substrate.entities.get(target)?;
@@ -4452,6 +4542,13 @@ impl Simulation {
             weapon = Some(selected);
         }
 
+        // The hit ID was useful for weapon choice, C4, ASW and admission.
+        // Never use it to steer a manual round, its second barrel, an elite
+        // follow-up or a passenger toward an entity after the trigger.
+        // Explicit target-only callers have no camera point to preserve.
+        let target_id = target_id.filter(|_| {
+            aim_world_hint.is_none() || self.fps_uses_target_lock(shooter_id, rules)
+        });
         let is_repair = weapon.is_some_and(|w| w.damage < 0);
         let melee_kind = obj.and_then(|o| fps_specials_a::fps_melee_kind(o, &raw_type));
         let is_dog_bite = melee_kind == Some(fps_specials_a::FpsMeleeKind::DogBite);
@@ -5166,7 +5263,7 @@ impl Simulation {
                 || shot.projectile_name.contains("Seeker")
                 || shot.projectile_name.contains("Missile")
                 || pax_homing;
-            let launch_flare = if pax_homing { 0.60 } else { 0.0 };
+            let launch_flare = if pax_homing && aim_world_hint.is_none() { 0.60 } else { 0.0 };
             let warhead_id = self.interner.intern(&shot.warhead_name);
             self.fps_bullets.push(FpsBullet {
                 launch_port: None,
@@ -5199,7 +5296,7 @@ impl Simulation {
                 gravity: 0.0,
                 ticks_left: ticks,
                 max_range_sq: effective_range * effective_range,
-                target_id: if pax_homing {
+                target_id: if pax_homing && aim_world_hint.is_none() {
                     self.fps_open_topped_last_aim
                         .filter(|(hull, ..)| *hull == shooter_id)
                         .and_then(|(_, _, _, _, id)| id)
@@ -6981,31 +7078,6 @@ impl Simulation {
             return;
         }
 
-        fn ray_seg_aabb_t(orig: [f32; 3], delta: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> Option<f32> {
-            let mut tmin = 0.0_f32;
-            let mut tmax = 1.0_f32;
-            for i in 0..3 {
-                if delta[i].abs() < 1e-6 {
-                    if orig[i] < bmin[i] || orig[i] > bmax[i] {
-                        return None;
-                    }
-                } else {
-                    let inv = 1.0 / delta[i];
-                    let mut t1 = (bmin[i] - orig[i]) * inv;
-                    let mut t2 = (bmax[i] - orig[i]) * inv;
-                    if t1 > t2 {
-                        std::mem::swap(&mut t1, &mut t2);
-                    }
-                    tmin = tmin.max(t1);
-                    tmax = tmax.min(t2);
-                    if tmin > tmax {
-                        return None;
-                    }
-                }
-            }
-            Some(tmin)
-        }
-
         /// Rotate `vel` toward `target` by at most `turn_rad` this tick,
         /// holding `speed` constant. Missiles keep their cruise speed while
         /// their heading chases the target.
@@ -7158,12 +7230,19 @@ impl Simulation {
                 // Melee and synthetic rounds without a projectile still hit cover.
                 let check_walls = b.melee_kind.is_some() || is_torpedo
                     || rules.projectile(&b.projectile_name).is_none_or(|p| p.subject_to_walls);
-                let walls = self.overlay_grid.as_ref().filter(|_| check_walls);
                 let registry = overlay_registry.unwrap_or_else(|| rules.overlay_registry());
+                if check_walls && let Some((t, cell)) = self.fps_wall_hit(
+                    p0, delta, b.logical_shooter_owner, rules, registry,
+                ) {
+                    best_t = t;
+                    hit_terrain = true;
+                    hit_wall_cell = Some(cell);
+                }
                 let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
                 let steps = (delta_len * 3.0).ceil().clamp(16.0, 96.0) as usize;
                 for s in 1..=steps {
                     let t = s as f32 / steps as f32;
+                    if t >= best_t { break; }
                     let dist = delta_len * t;
                     let px = p0[0] + delta[0] * t;
                     let py = p0[1] + delta[1] * t;
@@ -7178,25 +7257,6 @@ impl Simulation {
                     let ry = pz.floor() as u16;
                     if let Some(cell) = terrain.cell(rx, ry) {
                         let ground_y = f32::from(cell.level as i8) * elev_scale;
-                        // Test the actual height of the shot. A near wall
-                        // cannot be skipped by the launcher's ground clearance.
-                        if let Some(overlay) = walls.map(|grid| grid.cell(rx, ry))
-                            && dist_from_start_sq >= 0.08 * 0.08
-                            && let Some(id) = overlay.overlay_id
-                            && registry.flags(id).is_some_and(|f| f.wall)
-                            && py <= ground_y + fps_wall_height(
-                                registry.name(id).unwrap_or_default(), overlay.overlay_data,
-                            )
-                            && !(rules.allied_wall_transparency
-                                && overlay.wall_owner.is_some_and(|owner| {
-                                    self.house_alliances.is_allied(&self.interner, owner, b.logical_shooter_owner)
-                                }))
-                        {
-                            best_t = t;
-                            hit_terrain = true;
-                            hit_wall_cell = Some((rx, ry));
-                            break;
-                        }
                         if !is_torpedo
                             && (b.is_explosive || b.vel[1] > 0.05)
                             && dist_from_start_sq < 0.90 * 0.90
@@ -7237,6 +7297,7 @@ impl Simulation {
                             b.melee_kind.is_none() && dist >= 0.35 && py <= ground_y + 0.04
                         };
                         if hits_ground {
+                            hit_wall_cell = None;
                             best_t = t;
                             hit_terrain = true;
                             hit_wall_cell = None;

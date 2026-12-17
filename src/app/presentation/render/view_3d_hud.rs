@@ -391,7 +391,10 @@ pub(super) fn append_3d_tactical_aids(
     let (fps_hijack_target, fps_aim_pick) = if fps_active {
         let (aim_x, aim_y) = camera_3d::fps_aim_screen_point(state);
         let hijack = camera_3d::find_hijack_target_under_reticle(state);
-        let pick = camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, fps_unit_id).or(hijack);
+        // E may offer a nearby friendly unit. That wider cone must never
+        // color the weapon reticle or put a target marker over that unit.
+        let pick = camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, fps_unit_id);
+        let pick = if fps_unit_id.is_none() { pick.or(hijack) } else { pick };
         (hijack, pick)
     } else {
         (None, None)
@@ -1669,7 +1672,8 @@ pub(super) fn append_3d_tactical_aids(
             && sim.network_local_fps_source().is_none_or(|source| {
                 sim.network_pilot_cooldown(source) == 0 && !cam_3d_hud.waiting_for_pilot()
             });
-        if let Some(pid) = pick
+        if (fps_unit_id.is_none() || camera_3d::fps_uses_target_lock(state))
+            && let Some(pid) = pick
             && let Some(anchor) = anchor_by_id.get(&pid)
         {
             let lock_col = match aim_is_enemy {

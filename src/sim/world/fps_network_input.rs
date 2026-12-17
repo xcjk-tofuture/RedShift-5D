@@ -225,9 +225,22 @@ impl Simulation {
                 | FpsInput::Special { target } => target,
                 _ => None,
             };
-            if target.is_some_and(|id| !world.network_aim_target(id, owner)) {
-                return false;
-            }
+            let invalid_target = target.is_some_and(|id| !world.network_aim_target(id, owner));
+            let input = if invalid_target {
+                // A unit may die or leave vision while a shot is in transit.
+                // Drop the stale reference, never look up its new position.
+                match input {
+                    FpsInput::Fire { point, force, .. }
+                        if !matches!(kind.as_str(), "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI")
+                            && !world.fps_uses_target_lock(actor, rules) =>
+                    {
+                        FpsInput::Fire { target: None, point, force }
+                    }
+                    _ => return false,
+                }
+            } else {
+                input
+            };
             match input {
                 FpsInput::Move { x, z, facing } => {
                     world.set_fps_direct_move(Some((x, z, facing)));
@@ -378,6 +391,7 @@ impl Simulation {
             raw.y as f32 / 256.,
         );
         let dest = target
+            .filter(|_| self.fps_uses_target_lock(actor, rules))
             .and_then(|id| self.fps_guidance_point(id, rules))
             .unwrap_or(aim);
         let mut direction = glam::Vec3::from_array(dest) - start;
