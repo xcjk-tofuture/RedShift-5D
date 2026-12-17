@@ -89,6 +89,33 @@ pub struct PathsConfig {
 }
 
 impl PathsConfig {
+    /// Keep one private VERA.INI per Windows LAN client. Maps and mods
+    /// remain shared; the machine config and the original profile stay put.
+    pub fn use_local_seat(&mut self, seat: u8) -> std::io::Result<()> {
+        if seat == 0 {
+            return Ok(());
+        }
+        let child = self.settings_dir.join(format!("LAN-Player-{}", seat + 1));
+        std::fs::create_dir_all(&child)?;
+        let original = self.settings_dir.join("VERA.INI");
+        let profile = child.join("VERA.INI");
+        if !profile.try_exists()? && original.is_file() {
+            let data = std::fs::read(original)?;
+            use std::io::Write;
+            std::fs::File::create_new(profile)?.write_all(&data)?;
+        }
+        self.settings_dir = child;
+        Ok(())
+    }
+
+    fn shared_game_files(&self) -> &Path {
+        let seat = crate::util::single_instance::local_seat();
+        if seat != 0 && self.settings_dir.ends_with(format!("LAN-Player-{}", seat + 1)) {
+            return self.settings_dir.parent().unwrap_or(&self.settings_dir);
+        }
+        &self.settings_dir
+    }
+
     /// VERA.INI and ancillary profile files belong to this writable root.
     pub fn settings_dir(&self) -> &Path {
         &self.settings_dir
@@ -102,7 +129,7 @@ impl PathsConfig {
     /// random-map dialog's files, so nothing is written into the retail
     /// installation (`map::source::keep_received_map`, `random_map_dir`).
     pub fn downloaded_maps_dir(&self) -> PathBuf {
-        self.settings_dir.join("Maps")
+        self.shared_game_files().join("Maps")
     }
 
     /// VERA's folder of mods, one subfolder each (docs/modding.md).
@@ -113,7 +140,7 @@ impl PathsConfig {
         if cfg!(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")) {
             return PathBuf::from(WEB_MODS_DIR);
         }
-        self.settings_dir.join("Mods")
+        self.shared_game_files().join("Mods")
     }
 
     /// The mod folder's name this launch asks for; `None` is the original game.

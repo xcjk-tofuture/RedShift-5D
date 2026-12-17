@@ -195,13 +195,35 @@ pub(crate) struct LanService {
 
 impl LanService {
     pub(crate) fn open() -> std::io::Result<Self> {
-        // IPv4 adaptation: limited broadcast on the OS-selected interface.
-        // Explicit interface/target selection remains a separate transport
-        // option; never reinterpret retail IPX DestNet/NetCard as IPv4 values.
-        Self::open_on(
-            UdpBindConfig::default(),
-            &[SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_LAN_PORT)],
-        )
+        let (bind, targets) = Self::local_endpoints(crate::util::single_instance::local_seat());
+        Self::open_on(bind, &targets)
+    }
+
+    /// The original window remains reachable on the physical LAN. Additional
+    /// players use loopback only. Every pair is separated by four ports so
+    /// the alternate endpoint (+2) never overlaps a different primary.
+    fn local_endpoints(seat: u8) -> (UdpBindConfig, Vec<SocketAddrV4>) {
+        let loopback = |slot: u8| SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            if slot == 0 { DEFAULT_LAN_PORT } else { 32130 + u16::from(slot) * 4 },
+        );
+        let mut targets = Vec::new();
+        let bind = if seat == 0 {
+            targets.push(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_LAN_PORT));
+            UdpBindConfig::default()
+        } else {
+            let primary = loopback(seat);
+            UdpBindConfig {
+                primary,
+                alternate: SocketAddrV4::new(Ipv4Addr::LOCALHOST, primary.port() + 2),
+            }
+        };
+        if cfg!(windows) {
+            targets.extend((0..crate::util::single_instance::LOCAL_CLIENTS)
+                .filter(|&slot| slot != seat)
+                .map(loopback));
+        }
+        (bind, targets)
     }
 
     /// The same physical service with explicit interfaces for two independent

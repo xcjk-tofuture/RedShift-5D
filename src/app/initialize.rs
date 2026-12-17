@@ -381,6 +381,11 @@ impl App {
                 Ok(config)
             });
         let mut game_config = startup_asset_or_error(game_config, &mut main_menu_shell_error);
+        let local_seat = crate::util::single_instance::local_seat();
+        if local_seat > 0 && let Some(config) = game_config.as_mut() {
+            config.paths.use_local_seat(local_seat)?;
+            log::info!("Local LAN window {} uses {}", local_seat + 1, config.paths.settings_dir().display());
+        }
         if let Some(config) = &game_config {
             crate::map::source::set_downloaded_maps_dir(config.paths.downloaded_maps_dir());
             crate::render::locomotor_visual::set_high_terrain_building_lift(
@@ -402,7 +407,10 @@ impl App {
         let profile_screen = crate::app::persistence::options_profile::player_launch_window_size(
             options_load.startup_shell_screen,
         );
-        let options_profile = options_load.retained_profile;
+        let mut options_profile = options_load.retained_profile;
+        if local_seat > 0 {
+            options_profile.full_screen = false;
+        }
         // RA2 mode holds for the whole launch, as the mod does: the `-ra2`
         // switch or the saved Options choice, before any archive or CSF opens.
         if let Some(config) = game_config.as_mut() {
@@ -498,6 +506,11 @@ impl App {
         // On Windows the window opens hidden and is shown, painted black, once
         // winit has sized and placed it (`black_window_background`).
         let show_when_placed = cfg!(windows) && window_visible;
+        let title = if local_seat > 0 {
+            format!("{title} [LAN {}]", local_seat + 1)
+        } else {
+            title.to_owned()
+        };
         let mut window_attrs: WindowAttributes = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(inner_size)
@@ -975,7 +988,7 @@ impl App {
                     crate::app::frontend::skirmish_session::skirmish_global_defaults(
                         &skirmish_shell_state,
                     );
-                let multiplayer_shell_runtime =
+                let mut multiplayer_shell_runtime =
                     crate::app::frontend::skirmish_session::MultiplayerShellRuntime::initialize(
                         frontend_seed.value,
                         &mut process_assets,
@@ -986,6 +999,10 @@ impl App {
                         startup_rules.as_ref(),
                         skirmish_defaults,
                     );
+                let local_seat = crate::util::single_instance::local_seat();
+                if local_seat > 0 {
+                    multiplayer_shell_runtime.set_lan_name(&format!("LocalP{}", local_seat + 1));
+                }
                 multiplayer_shell_runtime.hydrate_shell(
                     &mut skirmish_shell_state,
                     scenario_catalog.shell_maps(),

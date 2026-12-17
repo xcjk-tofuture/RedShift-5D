@@ -186,30 +186,18 @@ fn run_with(
         return Ok(print_exit(exit));
     }
 
-    // Native claims its single-instance gate before it creates a window: a
-    // second copy raises and restores the running one and exits, so the two
-    // never both write VERA.INI on quit. Capture modes are automation-only and
-    // are deliberately left ungated so parallel captures still run —
-    // VERA-internal exemption, native has no capture mode.
+    // Interactive Windows clients share game data but each owns its
+    // settings and UDP pair. Launchers and replay admission stay exclusive.
     let _instance_guard = match &launch_mode {
-        AppLaunchMode::Interactive(_) | AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_) => {
+        #[cfg(windows)]
+        AppLaunchMode::Interactive(_) => Some(crate::util::single_instance::acquire_interactive()?),
+        AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_) => {
             match crate::util::single_instance::acquire(crate::app::WINDOW_TITLE) {
                 crate::util::single_instance::SingleInstance::Acquired(guard) => Some(guard),
                 crate::util::single_instance::SingleInstance::AlreadyRunning => {
-                    if matches!(
-                        &launch_mode,
-                        AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_)
-                    ) {
-                        anyhow::bail!(
-                            "cannot start an external session or replay while another VERA20k instance is running"
-                        );
-                    }
-                    // Recorded gap: native also exits with a success status
-                    // here, so a live-smoke harness that only checks the exit
-                    // code reads "already running" as a clean run. Anything
-                    // asserting on a window must assert on the window.
-                    log::info!("VERA20k is already running — raised the existing window");
-                    return Ok(0);
+                    anyhow::bail!(
+                        "cannot start an external session or replay while another VERA20k instance is running"
+                    );
                 }
             }
         }

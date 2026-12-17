@@ -1,4 +1,4 @@
-//! Retail single-instance startup gate.
+//! Retail single-instance startup gate and isolated desktop LAN seats.
 //!
 //! Native `WinMain` creates a named mutex before it creates a window. When the
 //! name is already taken it raises and restores the window the first copy owns,
@@ -91,6 +91,42 @@ unsafe extern "system" {
     fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut core::ffi::c_void;
     fn SetForegroundWindow(window: *mut core::ffi::c_void) -> i32;
     fn ShowWindow(window: *mut core::ffi::c_void, command: i32) -> i32;
+}
+
+/// Match the LAN lobby's per-address participant limit. Seat zero uses
+/// the normal profile and retail ports. Capture runs never claim a seat.
+pub const LOCAL_CLIENTS: u8 = 8;
+static LOCAL_SEAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn local_seat() -> u8 {
+    LOCAL_SEAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub fn acquire_interactive() -> std::io::Result<InstanceGuard> {
+    for seat in 0..LOCAL_CLIENTS {
+        let label = if seat == 0 {
+            INSTANCE_MUTEX_NAME.to_owned()
+        } else {
+            format!("{INSTANCE_MUTEX_NAME}-LAN-{seat}")
+        };
+        let name = wide(&label);
+        // SAFETY: name is a live, nul-terminated UTF-16 buffer. The handle
+        // is owned by the guard and dropped even on a collision.
+        let (handle, status) = unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            (handle, GetLastError())
+        };
+        if handle.is_null() {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
+        let guard = InstanceGuard { handle };
+        if !another_copy_owns_gate(status) {
+            LOCAL_SEAT.store(seat, std::sync::atomic::Ordering::Relaxed);
+            return Ok(guard);
+        }
+    }
+    Err(std::io::Error::other("All eight local LAN windows are already open"))
 }
 
 /// Claim the startup gate, reproducing the native create/raise/bail sequence.

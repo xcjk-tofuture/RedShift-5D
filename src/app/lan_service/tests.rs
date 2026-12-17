@@ -1577,3 +1577,20 @@ fn loading_survivor_connections_handoff_the_original_majority_certificate() {
     assert_eq!(live.connections().peers().collect::<Vec<_>>(), [(1, third)]);
     assert_eq!(live.into_transport().primary_addr().unwrap(), address);
 }
+
+#[cfg(windows)]
+#[test]
+fn local_lan_windows_have_disjoint_ports_and_find_each_other() {
+    let mut ports = std::collections::BTreeSet::new();
+    for seat in 0..crate::util::single_instance::LOCAL_CLIENTS {
+        let (bind, peers) = super::LanService::local_endpoints(seat);
+        assert!(ports.insert(bind.primary.port()));
+        assert!(ports.insert(bind.alternate.port()));
+        assert_eq!(bind.primary.ip().is_loopback(), seat != 0);
+        for other in 0..crate::util::single_instance::LOCAL_CLIENTS {
+            let remote = super::LanService::local_endpoints(other).0;
+            let address = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, remote.primary.port());
+            assert_eq!(peers.contains(&address), seat != other);
+        }
+    }
+}

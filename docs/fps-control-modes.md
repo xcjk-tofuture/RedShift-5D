@@ -35,3 +35,40 @@ owns delegated RTS orders and runs them through the existing house production,
 placement, and unit command handlers. Following a unit is a camera operation.
 The delegation state is local to the match and starts in Manual after loading a save.
 The current replay format records the match up to its first RTS handoff to AI.
+
+## Multiplayer crews
+
+Use the same build on all clients. In a standard network Battle room, pick
+the same explicit start for players who should share one base. Separate
+starts keep separate Houses, including when both Houses join the same team.
+Use the existing team controls for alliances.
+
+The host clicks a seated player's name to choose the RTS operator or
+**AI 运营，全员 FPS**. The lowest seated row runs the base by default.
+A human operator can play alone or with up to four FPS pilots. An AI-operated
+House can have one to four pilots. For a computer with no pilots, add an
+ordinary AI opponent. Spectators never fill an operating seat.
+
+Click the host's name to edit hero settings before starting. The host can
+also type `/fps 125 20 5 10 150 200` in the room. The six numbers set damage
+percent, damage reduction percent, time between switches in seconds, death
+delay in seconds, firing rate percent and range percent. These are the defaults.
+All clients use the room values until the match ends.
+
+Pilots start in ghost view. Aim at a mobile unit of your own House and press
+`E`. The first accepted claim wins. `C` releases the unit and `F5` changes
+camera. The gold marker identifies a controlled hero. Releasing does not clear
+the switch timer. Death starts a new delay before the next claim. If the
+operator disconnects while pilots remain, the AI takes over the base.
+
+Standalone campaign, skirmish and dedicated cooperative campaign rooms retain
+their own seat and control rules.
+
+### Testing LAN on one Windows PC
+
+Start the same vera20k.exe again for each additional player, up to eight
+windows. The first client keeps the original LAN ports. Additional clients
+use loopback, start windowed, and get separate preferences and names such
+as LocalP2. Host the room in the first window and join from **Network** in
+the others. Pick the same start for an RTS player and their FPS teammates.
+Opening the executable twice does not require a second game installation.
