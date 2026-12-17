@@ -267,6 +267,7 @@ struct RtsThreat {
     rx: u16,
     ry: u16,
     airborne: bool,
+    infiltrator: bool,
     health: i32,
     /// `0` = high-priority base infiltrator (Engineer/Spy/Commando) or heavy
     /// bomber (Kirov/Disc); `1` = ordinary threat.
@@ -955,7 +956,12 @@ impl Simulation {
                         now_tick
                     }
                 };
-                let timed_out = now_tick.saturating_sub(first_tick) >= 450;
+                let timed_out = now_tick.saturating_sub(first_tick) >= 1800;
+                let deploy_pending = self
+                    .substrate
+                    .entities
+                    .get(mcv_id)
+                    .is_some_and(|actor| actor.seldom.mcv_deploy_pending.is_pending());
                 let conyard_cells: Vec<(u16, u16)> = self.houses[&owner]
                     .build_const_order()
                     .iter()
@@ -970,7 +976,7 @@ impl Simulation {
                 let target_ore = if timed_out {
                     None
                 } else {
-                    self.find_best_ore_target(owner, rules, 14, 55)
+                    self.find_best_ore_target(owner, rules, 14, 96)
                 };
                 let ore_deploy_cell = target_ore.and_then(|ore| {
                     self.find_nearby_deployable_mcv_cell(mcv_id, ore, yard, rules, registry)
@@ -995,7 +1001,9 @@ impl Simulation {
                     .get(mcv_id)
                     .and_then(|actor| actor.navigation.nav_com())
                     .is_some();
-                if arrived_at_expansion {
+                if deploy_pending {
+                    // MCV is rotating onto deploy facing; do not interrupt with Move.
+                } else if arrived_at_expansion {
                     let (has_movable_blocker, has_immovable_blocker) = self
                         .classify_mcv_site_blockers(
                             owner,
@@ -1025,7 +1033,7 @@ impl Simulation {
                         send(Command::DeployMcv { entity_id: mcv_id });
                     }
                 } else if !already_moving {
-                    if let Some(dest) = ore_deploy_cell.or(target_ore) {
+                    if let Some(dest) = ore_deploy_cell {
                         send(Command::Move {
                             entity_id: mcv_id,
                             target_rx: dest.0,
@@ -1042,6 +1050,12 @@ impl Simulation {
                             entity_id: mcv_id,
                             target_rx: tx,
                             target_ry: ty,
+                        });
+                    } else if let Some(ore) = target_ore {
+                        send(Command::Move {
+                            entity_id: mcv_id,
+                            target_rx: ore.0,
+                            target_ry: ore.1,
                         });
                     }
                 }
@@ -1185,10 +1199,38 @@ impl Simulation {
                             )
                         })
                 } else if is_defense_turret(rules, ty) || ty.grinding {
-                    // Place defenses and Yuri's Grinder near the forward perimeter
-                    // so mind-controlled enemies walk straight into the Grinder.
-                    self.find_fallback_building_site(owner, &owner_name, ty, rules, registry, true)
+                    // Place forward turrets & Yuri's Grinder on the perimeter, while
+                    // every 3rd turret anchors near the ConYard/War Factory core to
+                    // shred flanking Engineers and drops.
+                    let existing_defenses = self
+                        .substrate
+                        .entities
+                        .values_of_category(EntityCategory::Structure)
+                        .filter(|actor| {
+                            actor.owner() == owner
+                                && self.order_actor_admits(actor.stable_id())
+                                && self
+                                    .entity_object_type(actor, rules)
+                                    .is_some_and(|bty| is_defense_turret(rules, bty))
+                        })
+                        .count();
+                    let forward_perimeter = ty.grinding || existing_defenses % 2 == 0;
+                    self.find_fallback_building_site(
+                        owner,
+                        &owner_name,
+                        ty,
+                        rules,
+                        registry,
+                        forward_perimeter,
+                    )
                         .or_else(|| valid_site(primary_site).then_some(primary_site))
+                } else if (self.houses.get(&owner).is_some_and(|h| h.tracking().war_factories() >= 1)
+                    || is_tech_center(rules, ty)
+                    || ty.weapons_factory
+                    || ty.unit_repair)
+                    && valid_site(primary_site)
+                {
+                    Some(primary_site)
                 } else if let Some(creep_site) = ore_directed_site {
                     Some(creep_site)
                 } else if valid_site(primary_site) {
@@ -1306,10 +1348,22 @@ impl Simulation {
             .map(|ty| (-ty.power).max(0))
             .sum();
         let power_headroom = power_out - power_drain - queued_power_drain;
+        let (
+            infantry_count,
+            vehicle_count,
+            aircraft_count,
+            aa_count,
+            mobile_aa_count,
+            heavy_armor_count,
+            owned_type_counts,
+        ) = self.delegated_force_snapshot(owner, rules);
         let min_headroom = if bld_counts.tech_centers >= 1 {
             150
-        } else if bld_counts.radars >= 1 {
-            100
+        } else if bld_counts.radars >= 1
+            || refineries >= 2
+            || (bld_counts.power_plants == 1 && (heavy_armor_count >= 1 || vehicle_count >= 1))
+        {
+            105
         } else {
             50
         };
@@ -1595,7 +1649,7 @@ impl Simulation {
                 })
                 .filter_map(|actor| {
                     let ty = self.entity_object_type(actor, rules)?;
-                    if ty.construction_yard || is_refinery_building(rules, ty) || ty.power > 0 {
+                    if ty.construction_yard || is_refinery_building(rules, ty) {
                         return None;
                     }
                     let tier = if ty.weapons_factory && war_factories >= 2 {
@@ -1608,10 +1662,14 @@ impl Simulation {
                         && bld_counts.airfields >= 2
                     {
                         2
-                    } else if is_defense_turret(rules, ty) && bld_counts.defenses >= 3 {
+                    } else if ty.radar {
                         3
-                    } else if (ty.unit_repair || ty.grinding) && bld_counts.service_depots >= 1 {
+                    } else if is_defense_turret(rules, ty) && bld_counts.defenses >= 3 {
                         4
+                    } else if (ty.unit_repair || ty.grinding) && bld_counts.service_depots >= 1 {
+                        5
+                    } else if ty.power > 0 && bld_counts.power_plants >= 2 {
+                        6
                     } else {
                         return None;
                     };
@@ -1653,13 +1711,14 @@ impl Simulation {
                 if enemy_ty.is_some_and(is_transient_script_aircraft) {
                     continue;
                 }
-                if actor.category() == EntityCategory::Aircraft
+                if self.is_airborne_entity(actor, rules)
                     && enemy_ty.is_some_and(combat_type)
                 {
                     air_exists = true;
                 }
                 let pos = (actor.position.rx(), actor.position.ry());
                 if matches!(actor.category(), EntityCategory::Infantry | EntityCategory::Unit)
+                    && !self.is_airborne_entity(actor, rules)
                     && self.fog.is_cell_visible(owner, pos.0, pos.1)
                     && !self.fog.is_cell_gap_covered(owner, pos.0, pos.1)
                     && let Some(enemy) = enemy_ty
@@ -1687,12 +1746,24 @@ impl Simulation {
         // retail rules, or `Building` in minimal test rules. Put cheap ground
         // turrets down first, scale to Prism/Tesla/Psychic Towers post-Tech,
         // and mix 1 AA turret per 3 ground turrets (or when enemy air exists).
+        let aa_defense_cap = if bld_counts.tech_centers >= 1 && bld_counts.ground_defenses >= 4 {
+            3
+        } else if bld_counts.radars >= 1 || bld_counts.tech_centers >= 1 {
+            2
+        } else {
+            1
+        };
         let want_aa_defense = (bld_counts.tech_centers >= 1
-            && bld_counts.ground_defenses >= 3
-            && bld_counts.aa_defenses == 0)
+            && ((bld_counts.ground_defenses >= 3 && bld_counts.aa_defenses == 0)
+                || (bld_counts.ground_defenses >= 2 && bld_counts.aa_defenses < 2 && aa_defense_cap >= 2)))
             || (enemy_air_exists
                 && bld_counts.ground_defenses >= 1
-                && bld_counts.aa_defenses < (bld_counts.ground_defenses / 2).max(3));
+                && bld_counts.aa_defenses
+                    < if bld_counts.ground_defenses < 2 {
+                        1
+                    } else {
+                        aa_defense_cap
+                    });
         let defense_opt = choices
             .iter()
             .filter(eligible_defense_option)
@@ -1703,7 +1774,15 @@ impl Simulation {
                     ty.anti_armor_value > 0 || ty.anti_infantry_value > 0 || (ty.primary().is_some() && !aa);
                 let base_val = ty.anti_armor_value + ty.anti_air_value + ty.anti_infantry_value + 100;
                 let tech_heavy_turret = if bld_counts.tech_centers >= 1 && ground && option.cost >= 1000 {
-                    1500
+                    if bld_counts.ground_defenses >= 1
+                        && (war_factories >= 2
+                            || heavy_armor_count >= 4
+                            || enemy_near_base)
+                    {
+                        1500
+                    } else {
+                        -2000
+                    }
                 } else {
                     0
                 };
@@ -1734,25 +1813,30 @@ impl Simulation {
                 })
         });
 
-        let (
-            infantry_count,
-            vehicle_count,
-            aircraft_count,
-            aa_count,
-            mobile_aa_count,
-            heavy_armor_count,
-            owned_type_counts,
-        ) = self.delegated_force_snapshot(owner, rules);
         let combat_total = infantry_count + vehicle_count + aircraft_count;
+        let t3_armor_count: usize = owned_type_counts
+            .iter()
+            .filter_map(|(&tid, &cnt)| {
+                let ty = rules.object(self.interner.resolve(tid))?;
+                (matches!(ty.category, crate::rules::object_type::ObjectCategory::Vehicle)
+                    && delegated_combat_unit_eligible(rules, ty)
+                    && ty.strength >= 140
+                    && (ty.tech_level >= 6 || ty.cost >= 1000))
+                    .then_some(cnt)
+            })
+            .sum();
         // Guard critical miner/refinery recovery AND allow mid-game MCV
         // expansion to rich outer ore fields once 6+ combat vehicles stand.
         let effective_econ_reserve = if gatherers == 0
             || refineries == 0
             || (gatherers < refineries && vehicle_count >= 2)
+            || (economy_building_opt.is_some() && !enemy_near_base)
             || (vehicle_count >= 6
                 && bld_counts.tech_centers >= 1
+                && war_factories >= 2
+                && t3_armor_count >= 2
                 && !enemy_near_base
-                && economy_building_opt.is_none())
+                && economy_budget.is_some_and(|p| p.unit_choice.is_some()))
         {
             economy_reserve
         } else {
@@ -1762,11 +1846,13 @@ impl Simulation {
         // Fund the next income unit before parallel queues consume the balance.
         // Scale harvesters with War Factories in classic RA2 pro ratios:
         // 1 WF -> 3-4 miners, 2 WF -> 5 miners ("五牛两重"), 3 WF -> 6 miners ("六牛三重").
+        let midgame_scaled =
+            bld_counts.tech_centers >= 1 || heavy_armor_count >= 5 || conyard_count >= 2;
         let harvester_wanted = delegated_harvester_target(
             refineries,
             war_factories,
             vehicle_count,
-            enemy_near_base,
+            enemy_near_base && !midgame_scaled,
             uses_slave_miners,
         )
         .max(if conyard_count >= 2 {
@@ -1774,15 +1860,38 @@ impl Simulation {
         } else {
             0
         });
+        let target_base_miners = if war_factories >= 2 && heavy_armor_count >= 5 {
+            4
+        } else if refineries >= 2 && heavy_armor_count >= 5 {
+            3
+        } else {
+            refineries.max(2)
+        };
         let grow_income = gatherers < harvester_wanted
-            && (gatherers < refineries
-                || (vehicle_count >= 2 && !enemy_near_base)
-                || vehicle_count >= 5);
+            && (gatherers == 0
+                || ((gatherers < target_base_miners
+                    || (heavy_armor_count >= 6
+                        && (bld_counts.tech_centers == 0
+                            || t3_armor_count >= 2
+                            || war_factories >= 2))
+                    || spendable >= 2400)
+                    && ((war_factories >= 1
+                        && (refineries >= 2 || uses_slave_miners || money >= 3600)
+                        && (heavy_armor_count >= 3 || vehicle_count >= 4)
+                        && !enemy_near_base)
+                        || (refineries >= 2
+                            && (vehicle_count >= 5 || (gatherers < 3 && heavy_armor_count >= 3))))));
         let miner_reserve = if has_conyard
             && war_factories > 0
             && grow_income
-            && (gatherers < refineries.max(2)
-                || (uses_slave_miners && gatherers < 3 && vehicle_count >= 2 && !enemy_near_base)
+            && (gatherers == 0
+                || ((heavy_armor_count >= 3 || vehicle_count >= 4) && gatherers < refineries)
+                || (uses_slave_miners && gatherers < 3 && vehicle_count >= 3 && !enemy_near_base)
+                || (refineries >= 2 && gatherers < 3 && heavy_armor_count >= 3)
+                || (!enemy_near_base
+                    && war_factories >= 2
+                    && gatherers < 4
+                    && heavy_armor_count >= 5)
                 || (heavy_armor_count >= 6 && !enemy_near_base && spendable >= 900))
             && can_queue(self, ProductionCategory::Vehicle)
         {
@@ -1809,8 +1918,23 @@ impl Simulation {
         // 3) 2nd Power Plant -> 2nd Refinery -> Radar -> War Factory #2 -> Battle Lab;
         // 4) Post-Lab economy multipliers (Ore Purifier & Industrial Plant) ->
         //    Airfield -> 3rd War Factory ("六牛三重") / Superweapons (lean 2-3 refineries).
+        let econ_power_needed = if bld_counts.tech_centers >= 1
+            && gatherers >= 4
+            && t3_armor_count >= 2
+            && !enemy_near_base
+        {
+            ore_purifier_opt
+                .filter(|_| bld_counts.ore_purifiers == 0)
+                .or_else(|| industrial_plant_opt.filter(|_| bld_counts.industrial_plants == 0))
+                .and_then(|opt| rules.object(self.interner.resolve(opt.type_id)))
+                .is_some_and(|ty| ty.power < 0 && power_headroom < (-ty.power) + 30)
+        } else {
+            false
+        };
         let need_econ_tech = bld_counts.tech_centers >= 1
-            && heavy_armor_count >= 4
+            && war_factories >= 2
+            && heavy_armor_count >= 5
+            && !econ_power_needed
             && (!enemy_air_exists || aa_count >= 4)
             && ((bld_counts.ore_purifiers == 0 && ore_purifier_opt.is_some())
                 || (bld_counts.industrial_plants == 0 && industrial_plant_opt.is_some()));
@@ -1826,17 +1950,10 @@ impl Simulation {
         let desired_building = if building_slot_idle {
             let wf_usize = usize::try_from(war_factories.max(0)).unwrap_or(0);
             let ref_usize = usize::try_from(refineries.max(0)).unwrap_or(0);
-            if let Some(protected_bldg) = economy_building_opt && effective_econ_reserve > 0 {
-                if power_short
-                    && let Some(pwr) = power_opt
-                    && spendable.saturating_sub(pwr.cost) >= effective_econ_reserve
-                {
-                    Some(pwr)
-                } else {
-                    Some(protected_bldg)
-                }
-            } else if (power_short || bld_counts.power_plants == 0) && power_opt.is_some() {
+            if (power_short || bld_counts.power_plants == 0) && power_opt.is_some() {
                 power_opt
+            } else if let Some(protected_bldg) = economy_building_opt && effective_econ_reserve > 0 {
+                Some(protected_bldg)
             } else if refineries == 0 && refinery_opt.is_some() {
                 refinery_opt
             } else if bld_counts.barracks == 0 && barracks_opt.is_some() {
@@ -1845,48 +1962,80 @@ impl Simulation {
                 war_factory_opt
             } else if power_low_headroom && power_opt.is_some() {
                 power_opt
-            } else if refineries < 2 && refinery_opt.is_some() {
+            } else if refineries < 2
+                && (heavy_armor_count >= 3 || vehicle_count >= 4 || money >= 3600)
+                && refinery_opt.is_some()
+            {
                 refinery_opt
-            } else if bld_counts.radars == 0 && radar_opt.is_some() {
+            } else if bld_counts.radars == 0
+                && (heavy_armor_count >= 6
+                    || (heavy_armor_count >= 5 && !enemy_near_base)
+                    || money >= 3600)
+                && (gatherers >= 2 || money >= 3600)
+                && radar_opt.is_some()
+            {
                 radar_opt
             } else if bld_counts.service_depots == 0
+                && uses_slave_miners
                 && refineries >= 2
                 && (vehicle_count >= 3 || bld_counts.radars >= 1)
                 && service_depot_opt.is_some()
             {
-                // Build faction Service Depot / Yuri Grinder early: unlocks
-                // backup & expansion MCVs, repairs heavy tanks, and lets Yuri
-                // grind mind-controlled enemies for 100% cash refunds.
+                // Yuri Grinder refunds 100% cash from mind-controlled enemies.
                 service_depot_opt
             } else if need_tech_power && power_opt.is_some() {
                 power_opt
             } else if bld_counts.tech_centers == 0
-                && (gatherers >= 3 || (uses_slave_miners && gatherers >= 2))
-                && vehicle_count >= 2
-                && !enemy_near_base
+                && gatherers >= 2
+                && (heavy_armor_count >= 8
+                    || (heavy_armor_count >= 7 && !enemy_near_base)
+                    || (heavy_armor_count >= 5 && spendable >= 2000)
+                    || spendable >= 2600)
                 && tech_opt.is_some()
             {
-                // Unlock Battle Lab promptly once economy + initial armor stand
-                // so Tier-3 siege (Prism/Mirage/Apoc/Magnetron) and Ore Purifier /
-                // Industrial Plant + 2nd MCV come online fast.
+                // Unlock Battle Lab once economy + core armor line stand so
+                // Range-10 Prism/Siege armor (`SREF`/`MGTK`/`APOC`) arrives without starving base defense.
                 tech_opt
+            } else if refineries < 2
+                && (bld_counts.tech_centers >= 1 || tech_opt.is_none() || money >= 4200)
+                && (heavy_armor_count >= 3 || vehicle_count >= 4 || money >= 4200)
+                && refinery_opt.is_some()
+            {
+                refinery_opt
+            } else if war_factories < 2
+                && ((bld_counts.tech_centers >= 1 && (t3_armor_count >= 3 || spendable >= 2400))
+                    || spendable >= 3000)
+                && (heavy_armor_count >= 2 || vehicle_count >= 3 || spendable >= 2200)
+                && (!enemy_near_base || (bld_counts.tech_centers >= 1 && heavy_armor_count >= 6))
+                && gatherers >= 2
+                && war_factory_placeable_opt.is_some()
+            {
+                war_factory_placeable_opt
+            } else if bld_counts.service_depots == 0
+                && bld_counts.tech_centers >= 1
+                && refineries >= 2
+                && (t3_armor_count >= 1 || spendable >= 1800)
+                && (heavy_armor_count >= 5 || spendable >= 1000)
+                && service_depot_opt.is_some()
+            {
+                service_depot_opt
+            } else if econ_power_needed
+                && heavy_armor_count >= 5
+                && power_opt.is_some()
+            {
+                power_opt
             } else if bld_counts.tech_centers >= 1
                 && bld_counts.ore_purifiers == 0
+                && !econ_power_needed
                 && ore_purifier_opt.is_some()
             {
                 ore_purifier_opt
             } else if bld_counts.tech_centers >= 1
                 && bld_counts.industrial_plants == 0
+                && !econ_power_needed
                 && industrial_plant_opt.is_some()
             {
                 industrial_plant_opt
-            } else if war_factories < 2
-                && vehicle_count >= 3
-                && !enemy_near_base
-                && (gatherers >= 3 || (uses_slave_miners && gatherers >= 2))
-                && war_factory_placeable_opt.is_some()
-            {
-                war_factory_placeable_opt
             } else if refineries < max_refineries
                 && (conyard_count >= 2
                     || (uses_slave_miners && refineries < 3 && bld_counts.service_depots >= 1)
@@ -1894,9 +2043,17 @@ impl Simulation {
                 && refinery_opt.is_some()
             {
                 refinery_opt
-            } else if bld_counts.tech_centers == 0 && tech_opt.is_some() {
+            } else if bld_counts.tech_centers == 0
+                && (heavy_armor_count >= 4 || (heavy_armor_count >= 3 && !enemy_near_base))
+                && tech_opt.is_some()
+            {
                 tech_opt
-            } else if bld_counts.airfields == 0 && airfield_opt.is_some() {
+            } else if bld_counts.airfields == 0
+                && (bld_counts.tech_centers >= 1 || spendable >= 2600)
+                && heavy_armor_count >= 5
+                && !enemy_near_base
+                && airfield_opt.is_some()
+            {
                 airfield_opt
             } else if war_factories < wf_target
                 && gatherers >= 5 && vehicle_count >= 5 && !enemy_near_base
@@ -1933,10 +2090,44 @@ impl Simulation {
                     if !can_place_any_site(ty) {
                         return false;
                     }
-                    if is_refinery_building(rules, ty) && refineries >= max_refineries {
+                    if ty.power > 0
+                        && !power_short
+                        && !power_low_headroom
+                        && !need_tech_power
+                        && !econ_power_needed
+                        && power_headroom >= 120
+                    {
                         return false;
                     }
-                    if (ty.unit_repair || ty.grinding) && bld_counts.service_depots >= 1 {
+                    if is_refinery_building(rules, ty)
+                        && (refineries >= max_refineries
+                            || (refineries >= 1
+                                && bld_counts.tech_centers == 0
+                                && tech_opt.is_some()
+                                && money < 4200))
+                    {
+                        return false;
+                    }
+                    if (ty.unit_repair || ty.grinding)
+                        && (bld_counts.service_depots >= 1
+                            || (!ty.grinding && bld_counts.tech_centers == 0))
+                    {
+                        return false;
+                    }
+                    if ty.weapons_factory
+                        && war_factories >= 1
+                        && bld_counts.tech_centers == 0
+                        && spendable < 3200
+                    {
+                        return false;
+                    }
+                    if ty.radar && heavy_armor_count < 6 && spendable < 3600 {
+                        return false;
+                    }
+                    if is_tech_center(rules, ty)
+                        && (heavy_armor_count < 7 || enemy_near_base)
+                        && spendable < 3600
+                    {
                         return false;
                     }
                     if ty.ore_purifier && bld_counts.ore_purifiers >= 1 {
@@ -1962,36 +2153,36 @@ impl Simulation {
             None
         };
         let saving_for_radar_or_depot = ((bld_counts.radars == 0 && radar_opt.is_some())
-            || (bld_counts.radars >= 1
+            || (uses_slave_miners
+                && bld_counts.radars >= 1
                 && bld_counts.service_depots == 0
                 && service_depot_opt.is_some()))
             && war_factories >= 1
-            && refineries >= 2
-            && heavy_armor_count >= 3
-            && !enemy_near_base
+            && refineries >= 1
+            && gatherers >= 2
+            && (heavy_armor_count >= 6 || (heavy_armor_count >= 5 && !enemy_near_base))
             && spendable >= 350;
         let saving_for_tech = bld_counts.radars >= 1
             && bld_counts.tech_centers == 0
             && war_factories >= 1
             && tech_opt.is_some()
             && !need_tech_power
-            && !enemy_near_base
-            && (gatherers >= 3 || (uses_slave_miners && gatherers >= 2))
-            && vehicle_count >= 2
-            && spendable >= 700;
-        let saving_for_expansion = ((bld_counts.radars >= 1
-            && refineries >= 2
-            && war_factories < 2 && gatherers >= 3 && vehicle_count >= 4
-            && war_factory_placeable_opt.is_some())
-            || need_econ_tech
+            && gatherers >= 2
+            && (heavy_armor_count >= 7
+                || (heavy_armor_count >= 6 && !enemy_near_base && spendable >= 1100)
+                || (heavy_armor_count >= 5 && spendable >= 1400))
+            && spendable >= 400;
+        let saving_for_expansion = (need_econ_tech
             || (bld_counts.tech_centers >= 1
-                && spendable >= 900
-                && gatherers >= 5
+                && (t3_armor_count >= 3 || spendable >= 2400)
+                && spendable >= 750
+                && gatherers >= 2
                 && war_factories < wf_target
                 && war_factory_placeable_opt.is_some()))
-            && vehicle_count >= 4
-            && !enemy_near_base
-            && (spendable >= 600 || money >= 1200);
+            && (vehicle_count >= 3 || (bld_counts.tech_centers >= 1 && war_factories < 2))
+            && (!enemy_near_base
+                || (bld_counts.tech_centers >= 1 && heavy_armor_count >= 7))
+            && (spendable >= 750 || money >= 1400);
         let saving_for_second_refinery = refineries == 1
             && war_factories >= 1
             && gatherers >= 3
@@ -2071,12 +2262,12 @@ impl Simulation {
         // that actually destroy the enemy base instead of 14 passive turrets.
         let defense_cap = if bld_counts.tech_centers >= 1 {
             if enemy_air_exists { 8 } else { 6 }
-        } else if war_factories >= 1 && gatherers < 3 && !enemy_near_base {
-            2
-        } else if war_factories >= 1 {
+        } else if bld_counts.radars >= 1 {
             if enemy_air_exists { 5 } else { 4 }
+        } else if war_factories >= 1 {
+            3
         } else if early_rush_defense {
-            2
+            1
         } else {
             0
         };
@@ -2125,26 +2316,54 @@ impl Simulation {
                 .object(self.interner.resolve(def.type_id))
                 .map_or(0, |ty| (-ty.power).max(0));
             let pwr_safe = power_headroom >= pwr_drain + 25;
-            let urgent_aa_defense = want_aa_defense && enemy_air_exists && bld_counts.aa_defenses < 4;
-            let cash_floor = if enemy_near_base || urgent_aa_defense {
+            let urgent_aa_defense = want_aa_defense
+                && enemy_air_exists
+                && bld_counts.aa_defenses
+                    < if bld_counts.ground_defenses < 2 {
+                        1
+                    } else {
+                        aa_defense_cap
+                    };
+            let cash_floor = if urgent_aa_defense || (enemy_near_base && def.cost <= 800) {
                 0
-            } else if def.cost >= 1200 && bld_counts.tech_centers >= 1 && bld_counts.defenses < 5 && heavy_armor_count >= 5 {
+            } else if def.cost >= 1000
+                && (bld_counts.tech_centers == 0
+                    || (t3_armor_count < 1 && !enemy_near_base))
+                && bld_counts.defenses >= 2
+            {
+                // Wait for Battle Lab + first T3 siege unit before spending $1500 on Prism/Tesla towers,
+                // unless an enemy raid is already at our gates.
+                spendable.saturating_add(1)
+            } else if def.cost >= 1200
+                && bld_counts.radars >= 1
+                && bld_counts.defenses < 4
+                && heavy_armor_count >= 3
+            {
                 0
-            } else if def.cost >= 1200 && heavy_armor_count < 6 {
+            } else if def.cost >= 1200 && heavy_armor_count < 3 && !enemy_near_base {
                 spendable.saturating_add(1)
-            } else if def.cost >= 1000 && bld_counts.defenses >= 2 && heavy_armor_count < 5 {
+            } else if def.cost >= 1000 && bld_counts.defenses >= 2 && heavy_armor_count < 3 && !enemy_near_base {
                 spendable.saturating_add(1)
-            } else if def.cost >= 1000 {
+            } else if def.cost >= 1000 && bld_counts.ground_defenses >= 4 {
                 700
+            } else if def.cost >= 1000 {
+                0
             } else if bld_counts.tech_centers >= 1 && war_factories < 2 {
                 500
             } else {
                 0
             };
-            let defense_floor = if (enemy_near_base && bld_counts.defenses < 2)
-                || urgent_aa_defense
+            let defense_floor = if urgent_aa_defense
+                || (enemy_near_base && def.cost <= 800 && bld_counts.defenses < 4)
             {
                 effective_econ_reserve
+            } else if bld_counts.tech_centers >= 1
+                && (war_factories >= 2
+                    || t3_armor_count >= 1
+                    || (enemy_near_base && def.cost >= 1000))
+                && bld_counts.ground_defenses < 4
+            {
+                effective_econ_reserve.max(cash_floor)
             } else {
                 effective_econ_reserve.max(building_reserve).max(cash_floor)
             };
@@ -2154,7 +2373,14 @@ impl Simulation {
                         type_id: def.type_id,
                     });
                     spendable = spendable.saturating_sub(def.cost);
-                } else if urgent_aa_defense && spendable >= effective_econ_reserve + 300 {
+                } else if urgent_aa_defense
+                    || (bld_counts.tech_centers >= 1
+                        && (war_factories >= 2 || t3_armor_count >= 1)
+                        && bld_counts.ground_defenses < 3
+                        && def.cost >= 1000
+                        && heavy_armor_count >= 6
+                        && spendable >= 700)
+                {
                     defense_reserve = def.cost;
                 }
             }
@@ -2162,7 +2388,14 @@ impl Simulation {
 
         // Also protect replacement harvester cost ($1400) when a refinery has
         // lost its miner so buildings/defenses/infantry never starve economy recovery.
-        let urgent_miner_reserve = if war_factories > 0 && refineries > 0 && gatherers < refineries {
+        let urgent_miner_reserve = if war_factories > 0
+            && refineries > 0
+            && (gatherers < refineries
+                || (!enemy_near_base
+                    && war_factories >= 2
+                    && gatherers < 4
+                    && heavy_armor_count >= 5))
+        {
             1400
         } else {
             0
@@ -2195,7 +2428,7 @@ impl Simulation {
                     && bld_counts.tech_centers >= 1
                     && war_factories >= 2
                     && heavy_armor_count >= 5
-                    && vehicle_count >= 8
+                    && vehicle_count >= 6
                     && (has_outer_ore || spendable >= 5000),
             ),
             2 => (
@@ -2217,30 +2450,42 @@ impl Simulation {
         let expansion_mcv_eligible = has_conyard
             && conyard_count < 4
             && mcv_infra_ready
+            && (bld_counts.tech_centers == 0 || t3_armor_count >= 3 || spendable >= 3200)
             && !enemy_near_base
             && !has_mobile_mcv;
         let need_expansion_mcv = expansion_mcv_eligible && spendable >= mcv_cash_threshold;
+        let mcv_option_cost = choices
+            .iter()
+            .filter(|o| {
+                o.queue_category == ProductionCategory::Vehicle
+                    && o.enabled
+                    && !o.at_build_limit
+                    && rules
+                        .object(self.interner.resolve(o.type_id))
+                        .and_then(|ty| ty.deploys_into.as_deref())
+                        .and_then(|d| rules.object(d))
+                        .is_some_and(|d| d.build_const_eligible())
+            })
+            .map(|o| o.cost)
+            .min()
+            .unwrap_or(0);
         let expansion_mcv_reserve =
             if expansion_mcv_eligible && spendable >= (mcv_cash_threshold - 900).max(1500) {
-            choices
-                .iter()
-                .filter(|o| {
-                    o.queue_category == ProductionCategory::Vehicle
-                        && o.enabled
-                        && !o.at_build_limit
-                        && rules
-                            .object(self.interner.resolve(o.type_id))
-                            .and_then(|ty| ty.deploys_into.as_deref())
-                            .and_then(|d| rules.object(d))
-                            .is_some_and(|d| d.build_const_eligible())
-                })
-                .map(|o| o.cost)
-                .min()
-                .unwrap_or(0)
+                mcv_option_cost
+            } else {
+                0
+            };
+        let replacement_mcv_reserve = if need_replacement_mcv
+            && mcv_option_cost > 0
+            && (vehicle_count >= 3 || combat_total >= 8 || spendable >= 1200)
+        {
+            mcv_option_cost
         } else {
             0
         };
-        let base_reserve = base_reserve.max(expansion_mcv_reserve);
+        let base_reserve = base_reserve
+            .max(expansion_mcv_reserve)
+            .max(replacement_mcv_reserve);
         let need_extra_harvester = war_factories > 0
             && refineries > 0
             && gatherers < harvester_wanted
@@ -2249,7 +2494,11 @@ impl Simulation {
         // When a War Factory stands and is ready to produce, reserve up to one
         // desired combat vehicle's cost (or Tier-3 tank when Battle Lab is up) so
         // expensive specialty infantry do not drain tank credits.
-        let vehicle_reserve = if war_factories > 0 && can_queue(self, ProductionCategory::Vehicle) {
+        let vehicle_reserve = if war_factories > 0
+            && (can_queue(self, ProductionCategory::Vehicle)
+                || heavy_armor_count < 8
+                || (bld_counts.tech_centers > 0 && t3_armor_count < 3))
+        {
             let best_cost = choices
                 .iter()
                 .filter(|option| {
@@ -2388,32 +2637,53 @@ impl Simulation {
                     continue;
                 }
             }
+            let detector_cap = if bld_counts.radars >= 1 { 2 } else { 1 };
+            let need_detector = category == ProductionCategory::Infantry
+                && war_factories >= 1
+                && choices.iter().any(|o| {
+                    o.queue_category == ProductionCategory::Infantry
+                        && o.enabled
+                        && !o.at_build_limit
+                        && owned_type_counts.get(&o.type_id).copied().unwrap_or(0) < detector_cap
+                        && rules
+                            .object(self.interner.resolve(o.type_id))
+                            .is_some_and(|t| t.detect_disguise)
+                });
             if category == ProductionCategory::Infantry {
                 // Keep a lean, cost-effective infantry screen alongside armor
-                // without burning $4000+ on 25 GIs while War Factories need tanks.
+                // without burning cash on excess riflemen while War Factories need tanks.
                 let cap = if war_factories == 0 {
                     if enemy_near_base || spendable >= 3500 {
-                        10
-                    } else {
                         8
+                    } else {
+                        6
                     }
                 } else if spendable >= base_reserve + 2200 {
                     (vehicle_count + 6).clamp(10, 16)
                 } else {
-                    (vehicle_count + 4).clamp(8, 12)
+                    (vehicle_count + 4).clamp(6, 12)
                 };
                 let need_aa_infantry = enemy_air_exists && aa_count < 3 && bld_counts.aa_defenses == 0;
                 if infantry_count >= cap
                     && !need_aa_infantry
+                    && !need_detector
                     && !(enemy_near_base && combat_total < 14)
                 {
                     continue;
                 }
             }
+            let urgent_mobile_aa_needed = enemy_air_exists
+                && (mobile_aa_count == 0
+                    || (bld_counts.aa_defenses < 2 && mobile_aa_count < 2));
             let category_reserve = if category == ProductionCategory::Infantry && war_factories > 0
             {
-                if enemy_near_base && combat_total < 12 {
+                if enemy_near_base
+                    && combat_total < 12
+                    && (bld_counts.tech_centers == 0 || t3_armor_count >= 2 || basic_infantry_count < 4)
+                {
                     effective_econ_reserve.min(300)
+                } else if heavy_armor_count < 6 {
+                    base_reserve.max(vehicle_reserve).max(900)
                 } else {
                     base_reserve.max(vehicle_reserve)
                 }
@@ -2460,11 +2730,17 @@ impl Simulation {
             } else {
                 None
             };
+            let veh_desired_floor = if bld_counts.power_plants == 0 || refineries == 0 || power_short {
+                category_reserve
+            } else {
+                0
+            };
             if let Some(target_cost) = desired_vehicle_cost
                 && target_cost > spendable
-                && spendable >= category_reserve + (target_cost * 3 / 5)
-                && vehicle_count >= 5
-                && !enemy_near_base
+                && spendable >= veh_desired_floor + (target_cost / 3).min(450)
+                && !urgent_mobile_aa_needed
+                && ((heavy_armor_count >= 6 && !enemy_near_base)
+                    || (t3_armor_count < 3 && heavy_armor_count >= 4))
             {
                 continue;
             }
@@ -2474,7 +2750,7 @@ impl Simulation {
             let wait_for_mainline_tank = category == ProductionCategory::Vehicle
                 && !need_replacement_mcv
                 && !need_extra_harvester
-                && !(enemy_air_exists && mobile_aa_count < 2)
+                && !urgent_mobile_aa_needed
                 && heavy_armor_count < 8
                 && choices.iter().any(|option| {
                     option.queue_category == ProductionCategory::Vehicle
@@ -2486,7 +2762,7 @@ impl Simulation {
                         && rules
                             .object(self.interner.resolve(option.type_id))
                             .is_some_and(|ty| {
-                                delegated_combat_unit_eligible(rules, ty) && ty.strength >= 300
+                                delegated_combat_unit_eligible(rules, ty) && ty.strength >= 240
                             })
                 });
             if wait_for_mainline_tank {
@@ -2494,11 +2770,11 @@ impl Simulation {
             }
             let wait_for_t3_armor = category == ProductionCategory::Vehicle
                 && bld_counts.tech_centers > 0
-                && !(enemy_air_exists && mobile_aa_count < 5)
-                && spendable >= 1000
+                && !urgent_mobile_aa_needed
+                && spendable >= 650
                 && spendable < 1200
-                && vehicle_count >= 7
-                && !enemy_near_base;
+                && ((heavy_armor_count >= 6 && !enemy_near_base)
+                    || (t3_armor_count < 3 && heavy_armor_count >= 4));
             let choice = choices
                 .iter()
                 .filter(|option| {
@@ -2560,52 +2836,173 @@ impl Simulation {
                     // or an idle War Factory waiting to start a tank.
                     let missing_core_miner = war_factories > 0 && refineries > 0 && gatherers < refineries;
                     let wf_idle_needs_tank = war_factories > 0
-                        && can_queue(self, ProductionCategory::Vehicle)
+                        && (can_queue(self, ProductionCategory::Vehicle)
+                            || (basic_infantry_count >= 6 && heavy_armor_count < 9)
+                            || (basic_infantry_count >= 3 && heavy_armor_count < 6))
                         && (basic_infantry_count >= 6 || heavy_armor_count < 8)
-                        && !enemy_near_base;
+                        && (!enemy_near_base || heavy_armor_count < 6);
                     let core_infra_missing = power_short
                         || bld_counts.power_plants == 0
                         || refineries == 0
                         || missing_core_miner
                         || (war_factories == 0 && !enemy_near_base && spendable < 2400);
+                    let aa_veh_needed = enemy_air_exists
+                        && mobile_aa_count < 2
+                        && (ty.anti_air_value > 0 || weapon_capabilities(rules, ty).0);
+                    let aa_bld_floor = if aa_veh_needed { 0 } else { defense_reserve };
+                    let mcv_rebuild_floor = if is_wanted_mcv || aa_veh_needed {
+                        0
+                    } else {
+                        replacement_mcv_reserve
+                    };
                     let effective_reserve = if category == ProductionCategory::Vehicle {
-                        // NEVER starve an active War Factory behind $2000+ building
-                        // reserves while we have fewer than 4 heavy tanks! Once 4+
-                        // tanks stand and Battle Lab is waiting, protect tech lab
-                        // funding briefly; once 6+ tanks stand, cap vehicle reserve
-                        // at $1000 so expansion buildings + tanks flow together.
-                        if heavy_armor_count < 4 || enemy_near_base {
-                            urgent_miner_reserve
-                        } else if saving_for_tech && bld_counts.tech_centers == 0 {
-                            building_reserve.min(1800).max(urgent_miner_reserve)
-                        } else if heavy_armor_count < 6 {
-                            urgent_miner_reserve
+                        // NEVER drain credits on tanks while 0 Power or 0 Refineries
+                        // are waiting to rebuild, nor starve urgent Patriot/Flak AA
+                        // when Kirovs/Airships are actively bombing the base.
+                        if bld_counts.power_plants == 0 || refineries == 0 || power_short {
+                            base_reserve
+                        } else if bld_counts.tech_centers >= 1
+                            && war_factories < 2
+                            && t3_armor_count >= 3
+                            && heavy_armor_count >= 8
+                            && !enemy_near_base
+                            && war_factory_placeable_opt.is_some()
+                            && spendable >= 1100
+                        {
+                            building_reserve
+                                .min(1900)
+                                .max(urgent_miner_reserve)
+                                .max(aa_bld_floor)
+                                .max(mcv_rebuild_floor)
+                        } else if saving_for_tech
+                            && bld_counts.tech_centers == 0
+                            && (heavy_armor_count >= 8 || (heavy_armor_count >= 7 && spendable >= 1200))
+                        {
+                            building_reserve
+                                .min(1600)
+                                .max(urgent_miner_reserve)
+                                .max(aa_bld_floor)
+                                .max(mcv_rebuild_floor)
+                        } else if heavy_armor_count < 7 || enemy_near_base {
+                            urgent_miner_reserve.max(aa_bld_floor).max(mcv_rebuild_floor)
+                        } else if (saving_for_radar_or_depot && bld_counts.radars == 0)
+                            || (saving_for_tech && bld_counts.tech_centers == 0)
+                        {
+                            building_reserve
+                                .min(1200)
+                                .max(urgent_miner_reserve)
+                                .max(aa_bld_floor)
+                                .max(mcv_rebuild_floor)
+                        } else if heavy_armor_count < 8 {
+                            urgent_miner_reserve.max(aa_bld_floor).max(mcv_rebuild_floor)
                         } else {
-                            base_reserve.min(1000).max(urgent_miner_reserve)
+                            base_reserve
+                                .min(1000)
+                                .max(urgent_miner_reserve)
+                                .max(aa_bld_floor)
+                                .max(mcv_rebuild_floor)
                         }
+                    } else if category == ProductionCategory::Infantry
+                        && !is_basic_inf
+                        && !core_infra_missing
+                        && (ty.anti_air_value > 0 || weapon_capabilities(rules, ty).0)
+                        && option.cost <= 450
+                        && count_owned < 5
+                        && t3_armor_count >= 2
+                        && (enemy_air_exists || bld_counts.tech_centers >= 1)
+                    {
+                        effective_econ_reserve
+                            .min(400)
+                            .max(defense_reserve)
+                            .max(mcv_rebuild_floor)
                     } else if is_basic_inf
                         && !core_infra_missing
                         && basic_infantry_count < 16
                     {
-                        if enemy_near_base && combat_total < 14 {
-                            0
-                        } else if wf_idle_needs_tank {
-                            vehicle_reserve.max(effective_econ_reserve.min(900))
-                        } else if war_factories == 0 {
-                            effective_econ_reserve.min(400)
+                        let need_t3_armor_save = bld_counts.tech_centers >= 1
+                            && (t3_armor_count < 3
+                                || (heavy_armor_count < 6 && combat_total >= 8)
+                                || !enemy_near_base)
+                            && (basic_infantry_count >= 4 || heavy_armor_count >= 5);
+                        let tech_inf_floor = if need_t3_armor_save {
+                            vehicle_reserve.max(1200)
+                        } else if saving_for_expansion
+                            && bld_counts.tech_centers >= 1
+                            && war_factories < 2
+                            && t3_armor_count >= 1
+                            && heavy_armor_count >= 5
+                            && (!enemy_near_base || combat_total >= 10)
+                        {
+                            building_reserve
+                        } else if basic_infantry_count >= 10
+                            && ((saving_for_tech
+                                && bld_counts.tech_centers == 0
+                                && heavy_armor_count >= 7)
+                                || (saving_for_radar_or_depot
+                                    && bld_counts.radars == 0
+                                    && heavy_armor_count >= 6))
+                        {
+                            building_reserve.min(1800)
                         } else {
-                            effective_econ_reserve.min(500)
+                            0
+                        };
+                        let under_raid_tank_floor =
+                            if war_factories > 0 && (basic_infantry_count >= 3 || heavy_armor_count < 6) {
+                                vehicle_reserve
+                            } else {
+                                0
+                            };
+                        if enemy_near_base
+                            && combat_total < 8
+                            && defense_reserve == 0
+                            && !need_t3_armor_save
+                        {
+                            if war_factories > 0 && basic_infantry_count >= 2 && heavy_armor_count < 6 {
+                                vehicle_reserve
+                            } else {
+                                0
+                            }
+                        } else if enemy_near_base && combat_total < 14 {
+                            under_raid_tank_floor
+                                .max(defense_reserve)
+                                .max(mcv_rebuild_floor)
+                                .max(tech_inf_floor)
+                        } else if wf_idle_needs_tank {
+                            vehicle_reserve
+                                .max(effective_econ_reserve.min(900))
+                                .max(defense_reserve)
+                                .max(mcv_rebuild_floor)
+                                .max(tech_inf_floor)
+                        } else if war_factories == 0 {
+                            effective_econ_reserve
+                                .min(400)
+                                .max(defense_reserve)
+                                .max(mcv_rebuild_floor)
+                                .max(tech_inf_floor)
+                        } else {
+                            effective_econ_reserve
+                                .min(500)
+                                .max(defense_reserve)
+                                .max(mcv_rebuild_floor)
+                                .max(tech_inf_floor)
                         }
                     } else if missing_core_miner && category == ProductionCategory::Infantry {
-                        category_reserve.max(1400)
+                        category_reserve.max(1400).max(mcv_rebuild_floor)
                     } else {
-                        category_reserve
+                        category_reserve.max(mcv_rebuild_floor)
                     };
                     may_spend_reserved(
                         spendable,
                         option.cost,
                         effective_reserve,
-                        priority || recover_income || is_wanted_mcv,
+                        priority
+                            || recover_income
+                            || is_wanted_mcv
+                            || (category == ProductionCategory::Infantry
+                                && need_detector
+                                && ty.detect_disguise
+                                && !core_infra_missing
+                                && spendable >= 500),
                     )
                 })
                 .filter_map(|option| {
@@ -2616,14 +3013,45 @@ impl Simulation {
                     {
                         return Some((0_i32, -2_i32, -option.cost, option.cost, option.type_id));
                     }
-                    if wait_for_t3_armor && ty.tech_level < 6 && !ty.resource_gatherer {
+                    if wait_for_t3_armor
+                        && ty.tech_level < 6
+                        && !ty.resource_gatherer
+                        && !(enemy_air_exists
+                            && mobile_aa_count < 4
+                            && (ty.anti_air_value > 0 || weapon_capabilities(rules, ty).0))
+                    {
                         return None;
                     }
                     if need_extra_harvester && ty.resource_gatherer {
                         Some((0_i32, -1_i32, -option.cost, option.cost, option.type_id))
                     } else if category == ProductionCategory::Infantry && need_engineer && ty.engineer {
                         Some((0_i32, -1_i32, -option.cost, option.cost, option.type_id))
+                    } else if category == ProductionCategory::Infantry
+                        && ty.detect_disguise
+                        && war_factories >= 1
+                        && owned_type_counts.get(&option.type_id).copied().unwrap_or(0) < detector_cap
+                    {
+                        Some((0_i32, 0_i32, option.cost, option.cost, option.type_id))
                     } else if delegated_combat_unit_eligible(rules, ty) {
+                        if category == ProductionCategory::Vehicle
+                            && (!enemy_air_exists
+                                || mobile_aa_count
+                                    >= if bld_counts.aa_defenses >= 2 { 2 } else { 3 })
+                            && (ty.anti_air_value > 0 || weapon_capabilities(rules, ty).0)
+                            && ty.passengers > 0
+                            && ty.cost <= 650
+                            && choices.iter().any(|o| {
+                                o.queue_category == ProductionCategory::Vehicle
+                                    && o.enabled
+                                    && !o.at_build_limit
+                                    && o.cost >= 700
+                                    && rules
+                                        .object(self.interner.resolve(o.type_id))
+                                        .is_some_and(|t| delegated_combat_unit_eligible(rules, t) && t.strength >= 240)
+                            })
+                        {
+                            return None;
+                        }
                         let count_owned =
                             owned_type_counts.get(&option.type_id).copied().unwrap_or(0);
                         let score = strategic_army_score(
@@ -2844,6 +3272,13 @@ impl Simulation {
                             || actor.navigation.nav_com().is_some()
                     })
                 }
+                IssuedTask::RetreatHarvester => self.substrate.entities.get(*id).is_some_and(|actor| {
+                    actor.navigation.nav_com().is_some()
+                        && !matches!(
+                            actor.mission.effective().known(),
+                            Some(MissionType::Harvest | MissionType::Return | MissionType::Enter)
+                        )
+                }),
                 _ => true,
             }
         });
@@ -3010,12 +3445,42 @@ impl Simulation {
         };
         let threats =
             self.rts_threats(rts.owner, rules, &geometry, defense_zone, threat_radius, zone_radius);
+        let attack_launched_now = matches!(
+            rts.attack,
+            Some(AttackMode::Hunt { launched: true, .. } | AttackMode::Planned { launched: true, .. })
+        );
         rts.defenders.retain(|defender, threat| {
-            let urgent = threats
-                .iter()
-                .find(|candidate| candidate.id == *threat)
-                .map(|candidate| candidate.priority == 0);
+            let candidate = threats.iter().find(|c| c.id == *threat);
+            let within_leash = candidate.is_some_and(|c| {
+                if geometry.anchor == (0, 0) {
+                    return true;
+                }
+                let is_attack_vehicle = rts
+                    .squads
+                    .get(defender)
+                    .is_some_and(|a| a.role == SquadRole::Attack)
+                    && self
+                        .substrate
+                        .entities
+                        .get(*defender)
+                        .is_some_and(|e| e.category() == EntityCategory::Unit);
+                let max_d = match rts.squads.get(defender).map(|a| a.role) {
+                    Some(SquadRole::Patrol) => DEFEND_RADIUS + 14,
+                    Some(SquadRole::Attack)
+                        if !attack_launched_now
+                            && is_attack_vehicle
+                            && !c.airborne
+                            && !c.infiltrator =>
+                    {
+                        12
+                    }
+                    _ => DEFEND_RADIUS + 6,
+                };
+                squads::cell_distance(geometry.anchor, (c.rx, c.ry)) <= max_d
+            });
+            let urgent = candidate.map(|c| c.priority == 0);
             by_id.contains_key(defender)
+                && within_leash
                 && urgent.is_some_and(|is_urgent| {
                     is_urgent
                         || rts
@@ -3086,6 +3551,18 @@ impl Simulation {
         // itself engages nearby enemies, so drop the conflicting intercept.
         if let Some(AttackMode::Hunt { launched, .. }) = rts.attack {
             if launched {
+                // Keep home-side reinforcements (`Guard`/waiting behind the main wave)
+                // clearing urgent threats at home instead of driving past APOCs/Kirovs!
+                let home_stage_defenders: BTreeSet<u64> = defend
+                    .iter()
+                    .filter(|order| {
+                        attack_orders
+                            .iter()
+                            .any(|ao| ao.unit == order.unit && ao.task == IssuedTask::Attack && ao.objective.is_none())
+                    })
+                    .map(|order| order.unit)
+                    .collect();
+                attack_orders.retain(|order| !home_stage_defenders.contains(&order.unit));
                 let advancing: BTreeSet<_> = attack_orders.iter().map(|order| order.unit).collect();
                 defend.retain(|order| !advancing.contains(&order.unit));
                 rts.defenders.retain(|unit, _| !advancing.contains(unit));
@@ -3106,6 +3583,7 @@ impl Simulation {
         self.plan_gi_deploy(
             rts,
             &non_evac_units,
+            &threats,
             &[&defend, &guard, &attack_orders, &reserve_orders],
             &mut deploy_orders,
         );
@@ -3311,16 +3789,17 @@ impl Simulation {
         // at the front of `patrol` (before static base buildings), because
         // `SquadRole::Patrol` assigns `patrol[rank % patrol.len()]` in order.
         let support = self.rts_economy_support_points(owner, rules);
-        let mut miner_escorts: Vec<RtsEconomySupportPoint> = support
+        let miner_escorts: Vec<RtsEconomySupportPoint> = support
             .iter()
             .copied()
             .filter(|point| {
                 !point.refinery
                     && (point.needs_escort
                         || squads::cell_distance(anchor, (point.rx, point.ry)) >= 8)
-                    && squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 32
+                    && squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 64
             })
             .collect();
+        let mut miner_escorts = miner_escorts;
         miner_escorts.sort_by_key(|point| {
             (
                 !point.needs_escort,
@@ -3346,7 +3825,7 @@ impl Simulation {
         // responds immediately whenever raiders attack any harvester.
         for point in support
             .iter()
-            .filter(|point| squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 32)
+            .filter(|point| squads::cell_distance(anchor, (point.rx, point.ry)) <= DEFEND_RADIUS + 64)
         {
             push_unique(&mut defensive, (point.rx, point.ry));
         }
@@ -3453,6 +3932,17 @@ impl Simulation {
         threat_radius: u32,
         zone_radius: u32,
     ) -> Vec<RtsThreat> {
+        let harvester_cells: Vec<(u16, u16)> = self
+            .substrate
+            .entities
+            .values_of_category(EntityCategory::Unit)
+            .filter(|actor| {
+                actor.owner() == owner
+                    && actor.is_harvester()
+                    && self.order_actor_admits(actor.stable_id())
+            })
+            .map(|actor| (actor.position.rx(), actor.position.ry()))
+            .collect();
         let mut threats = Vec::new();
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
@@ -3483,10 +3973,18 @@ impl Simulation {
             if !self.map_cell_in_bounds((point.0 as i16, point.1 as i16)) {
                 continue;
             }
-            let airborne = actor.category() == EntityCategory::Aircraft;
+            let airborne = self.is_airborne_entity(actor, rules);
             let health = actor.health.current();
             let infiltrator = self.entity_object_type(actor, rules).is_some_and(|ty| {
-                ty.engineer || ty.agent || ty.thief || ty.ivan || ty.c4
+                ty.engineer
+                    || ty.agent
+                    || ty.thief
+                    || ty.ivan
+                    || ty.c4
+                    || (!ty.resource_gatherer
+                        && !ty.naval
+                        && actor.category() == EntityCategory::Unit
+                        && ty.passengers > 0)
             });
             let heavy_air = airborne && health >= 500;
             let effective_radius = if heavy_air {
@@ -3496,7 +3994,11 @@ impl Simulation {
             } else {
                 threat_radius
             };
-            let near_asset = squads::cell_distance(point, geometry.anchor) <= effective_radius
+            let raiding_harvester = harvester_cells
+                .iter()
+                .any(|&hpos| squads::cell_distance(point, hpos) <= 8);
+            let near_asset = raiding_harvester
+                || squads::cell_distance(point, geometry.anchor) <= effective_radius
                 || defense_zone
                     .is_some_and(|zone| squads::cell_distance(point, zone) <= zone_radius)
                 || geometry
@@ -3506,12 +4008,17 @@ impl Simulation {
             if !near_asset && !self.rts_threat_attacks_owner(actor, owner) {
                 continue;
             }
-            let priority = if infiltrator || heavy_air { 0 } else { 1 };
+            let priority = if infiltrator || heavy_air || raiding_harvester {
+                0
+            } else {
+                1
+            };
             threats.push(RtsThreat {
                 id,
                 rx: point.0,
                 ry: point.1,
                 airborne,
+                infiltrator,
                 health,
                 priority,
             });
@@ -3557,16 +4064,20 @@ impl Simulation {
             Some(AttackMode::Hunt { launched: true, .. } | AttackMode::Planned { launched: true, .. })
         );
         let anchor = self.rts_defense_anchor(rts.owner, units);
+        let air_threats_present = threats.iter().any(|t| t.airborne);
         for threat in threats {
             let threat_point = (threat.rx, threat.ry);
+            let few_threats_boost = if threats.len() <= 3 { 2 } else { 0 };
             let desired = if threat.priority == 0 && threat.airborne {
                 8
             } else if threat.priority == 0 {
-                (((i64::from(threat.health.max(1)) + 149) / 150)
-                    .clamp(3, (DEFENDERS_PER_THREAT + 2) as i64)) as usize
+                ((((i64::from(threat.health.max(1)) + 149) / 150)
+                    .clamp(3, (DEFENDERS_PER_THREAT + 2) as i64)) as usize)
+                    .saturating_add(few_threats_boost)
             } else {
-                ((i64::from(threat.health.max(1)) + 149) / 150)
-                    .clamp(1, DEFENDERS_PER_THREAT as i64) as usize
+                (((i64::from(threat.health.max(1)) + 149) / 150)
+                    .clamp(1, DEFENDERS_PER_THREAT as i64) as usize)
+                    .saturating_add(few_threats_boost)
             };
             let assigned = rts
                 .defenders
@@ -3576,11 +4087,40 @@ impl Simulation {
             if assigned >= desired {
                 continue;
             }
+            let threat_near_mc = self.substrate.entities.values().any(|other| {
+                other.owner() != rts.owner
+                    && self.order_actor_admits(other.stable_id())
+                    && !self
+                        .house_alliances
+                        .is_allied(&self.interner, rts.owner, other.owner())
+                    && matches!(
+                        other.category(),
+                        EntityCategory::Infantry | EntityCategory::Unit | EntityCategory::Structure
+                    )
+                    && squads::cell_distance(threat_point, (other.position.rx(), other.position.ry()))
+                        <= 18
+                    && self.entity_object_type(other, rules).is_some_and(|ety| {
+                        is_mind_controller(rules, ety) || ety.id.eq_ignore_ascii_case("YAPSYT")
+                    })
+            });
             let mut candidates: Vec<&UnitFacts> = units
                 .iter()
                 .filter(|unit| !rts.defenders.contains_key(&unit.id))
                 .filter(|unit| self.rts_can_engage(unit, threat))
                 .filter(|unit| {
+                    if !threat.airborne
+                        && air_threats_present
+                        && unit.anti_air
+                        && self
+                            .substrate
+                            .entities
+                            .get(unit.id)
+                            .and_then(|e| self.entity_object_type(e, rules))
+                            .is_some_and(|t| t.passengers > 0 && t.cost <= 650)
+                        && (anchor == (0, 0) || squads::cell_distance(anchor, threat_point) > 7)
+                    {
+                        return false;
+                    }
                     let Some(assignment) = rts.squads.get(&unit.id) else {
                         return false;
                     };
@@ -3595,33 +4135,86 @@ impl Simulation {
                                     DEFEND_RADIUS
                                 }
                         }),
-                        // Patrols answer home/perimeter threats without chasing raiders across the map; reserves answer freely.
+                        // Patrols guard our base perimeter and nearby harvesters
+                        // without draining tanks 25+ cells away into open crossfire.
                         SquadRole::Patrol => {
                             assignment.post.is_none_or(|post| {
-                                squads::cell_distance(post, threat_point) <= DEFEND_RADIUS + 4
+                                squads::cell_distance(post, threat_point) <= 14
                             }) || (anchor != (0, 0)
-                                && squads::cell_distance(anchor, threat_point) <= DEFEND_RADIUS + 8)
+                                && squads::cell_distance(anchor, threat_point)
+                                    <= DEFEND_RADIUS + if threat.priority == 0 { 4 } else { 0 })
                         }
                         SquadRole::Reserve => true,
                         SquadRole::Attack => {
-                            let urgent_home = threat.priority == 0
+                            let threat_dist = squads::cell_distance(anchor, threat_point);
+                            let threat_attacking_us = self
+                                .substrate
+                                .entities
+                                .get(threat.id)
+                                .is_some_and(|e| self.rts_threat_attacks_owner(e, rts.owner));
+                            let unit_is_mc_vulnerable_armor = threat_near_mc
+                                && self.substrate.entities.get(unit.id).is_some_and(|e| {
+                                    e.category() == EntityCategory::Unit
+                                        && self
+                                            .entity_object_type(e, rules)
+                                            .is_some_and(|uty| !uty.immune_to_psionics)
+                                });
+                            let is_vehicle_unit = self
+                                .substrate
+                                .entities
+                                .get(unit.id)
+                                .is_some_and(|e| e.category() == EntityCategory::Unit);
+                            let max_attack_defend = if unit_is_mc_vulnerable_armor {
+                                // Mind-controllable armor must not chase YURI/MIND past
+                                // the home turret perimeter (10 cells) before full attack launch.
+                                10
+                            } else if threat.infiltrator || (threat.airborne && unit.anti_air) {
+                                AREA_DEFENSE_ENGAGE_RADIUS + 2
+                            } else if is_vehicle_unit && !attack_launched {
+                                // Keep un-launched defense tanks inside the 12-cell home perimeter
+                                // (including north ore field) instead of getting baited to (57,62).
+                                12
+                            } else if threat_attacking_us || threat.priority == 0 {
+                                AREA_DEFENSE_ENGAGE_RADIUS
+                            } else {
+                                DEFEND_RADIUS
+                            };
+                            let urgent_home = ((threat.priority == 0 || threat_dist <= DEFEND_RADIUS)
                                 && anchor != (0, 0)
-                                && squads::cell_distance((unit.rx, unit.ry), anchor) <= 22
-                                && squads::cell_distance(anchor, threat_point) <= DEFEND_RADIUS + 10;
+                                && squads::cell_distance((unit.rx, unit.ry), anchor) <= 20
+                                && threat_dist <= max_attack_defend
+                                && rts.defenders.contains_key(&unit.id))
+                                || (threat.priority == 0
+                                    && anchor != (0, 0)
+                                    && squads::cell_distance((unit.rx, unit.ry), anchor) <= 22
+                                    && threat_dist <= max_attack_defend);
                             (!attack_launched || urgent_home)
                                 && anchor != (0, 0)
-                                && squads::cell_distance(anchor, threat_point)
-                                    <= if threat.priority == 0 {
-                                        DEFEND_RADIUS + 10
-                                    } else {
-                                        DEFEND_RADIUS + 8
-                                    }
+                                && threat_dist <= max_attack_defend
                         }
                     }
                 })
                 .collect();
             candidates.sort_by_key(|unit| {
+                let mc_safe_rank = if threat_near_mc {
+                    let is_safe = self
+                        .substrate
+                        .entities
+                        .get(unit.id)
+                        .and_then(|e| self.entity_object_type(e, rules))
+                        .is_some_and(|uty| {
+                            uty.immune_to_psionics
+                                || uty.detect_disguise
+                                || self.substrate.entities.get(unit.id).is_some_and(|a| {
+                                    a.category() == EntityCategory::Infantry
+                                })
+                        });
+                    if is_safe { 0_i32 } else { 1_i32 }
+                } else {
+                    0_i32
+                };
                 (
+                    mc_safe_rank,
                     squads::cell_distance((unit.rx, unit.ry), threat_point),
                     -unit.health.max(0),
                     -unit.damage.max(0),
@@ -3658,12 +4251,26 @@ impl Simulation {
                     }
                     continue;
                 }
+                if unit.deployed && squads::cell_distance((unit.rx, unit.ry), threat_point) > 5 {
+                    continue;
+                }
+                let actively_engaging = self.substrate.entities.get(unit.id).is_some_and(|e| {
+                    e.attack_target.target().is_some()
+                        || e.navigation.nav_com().is_some()
+                        || matches!(
+                            e.mission.effective().known(),
+                            Some(MissionType::Attack | MissionType::Hunt)
+                        )
+                });
+                let close_base_threat =
+                    anchor == (0, 0) || squads::cell_distance(anchor, threat_point) <= DEFEND_RADIUS;
                 if rts.ordered.get(&unit.id).copied()
                     == Some(IssuedOrder {
                         task: IssuedTask::Defend,
                         objective: Some(threat.id),
                         post: None,
                     })
+                    && (actively_engaging || !close_base_threat)
                 {
                     continue;
                 }
@@ -3743,12 +4350,23 @@ impl Simulation {
                     }
                     continue;
                 }
+                let actively_engaging = self.substrate.entities.get(unit.id).is_some_and(|e| {
+                    e.attack_target.target().is_some()
+                        || e.navigation.nav_com().is_some()
+                        || matches!(
+                            e.mission.effective().known(),
+                            Some(MissionType::Attack | MissionType::Hunt)
+                        )
+                });
+                let close_intercept =
+                    squads::cell_distance((unit.rx, unit.ry), (threat.rx, threat.ry)) <= INTERCEPT_RADIUS;
                 if rts.ordered.get(&unit.id).copied()
                     == Some(IssuedOrder {
                         task: IssuedTask::Intercept,
                         objective: Some(threat.id),
                         post: None,
                     })
+                    && (actively_engaging || !close_intercept)
                 {
                     continue;
                 }
@@ -3862,7 +4480,7 @@ impl Simulation {
                     .substrate
                     .entities
                     .get(target)
-                    .is_some_and(|actor| actor.category() == EntityCategory::Aircraft);
+                    .is_some_and(|actor| self.is_airborne_entity(actor, rules));
                 let objectives = if zone.is_some() {
                     self.rts_enemy_objectives(
                         rts.owner,
@@ -4106,7 +4724,7 @@ impl Simulation {
                 let min_wave = if war_factories >= 2 || has_tech {
                     10
                 } else if war_factories >= 1 {
-                    7
+                    11
                 } else {
                     AUTO_STRIKE_MIN
                 };
@@ -4183,6 +4801,14 @@ impl Simulation {
                 .get(id)
                 .is_some_and(|e| matches!(e.category(), EntityCategory::Unit | EntityCategory::Aircraft))
         };
+        let is_assault_armor = |id: u64| {
+            self.substrate.entities.get(id).is_some_and(|e| {
+                matches!(e.category(), EntityCategory::Unit | EntityCategory::Aircraft)
+                    && self
+                        .entity_object_type(e, rules)
+                        .is_none_or(|t| t.strength >= 240 || t.cost >= 700)
+            })
+        };
         let at_stage_count = attackers
             .iter()
             .filter(|u| squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
@@ -4191,14 +4817,25 @@ impl Simulation {
         // launch directly from that cluster instead of marching them back home
         // to `stage` only to turn around again.
         let staged_count = at_stage_count.max(pack_size);
-        let has_armor = allow_near_engage && attackers.iter().any(|u| is_mech(u.id));
+        let house_has_wf = self
+            .houses
+            .get(&rts.owner)
+            .is_some_and(|h| h.tracking().war_factories() > 0);
+        let house_has_undeployed_mcv = allow_near_engage
+            && self.houses.get(&rts.owner).is_some_and(|h| {
+                h.build_const_order().is_empty()
+                    && self.find_mobile_mcv_site(rts.owner, rules, false).is_some()
+            });
+        // Check house-wide armor/WF rather than only `attackers`, so assigning
+        // 1-2 tanks to HomeGuard/Patrol never causes naked infantry waves to launch!
+        let has_armor = allow_near_engage && (units.iter().any(|u| is_mech(u.id)) || house_has_wf);
         let at_stage_armor = attackers
             .iter()
-            .filter(|u| is_mech(u.id) && squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
+            .filter(|u| is_assault_armor(u.id) && squads::cell_distance((u.rx, u.ry), stage) <= STAGING_RADIUS)
             .count();
         let pack_armor = attackers
             .iter()
-            .filter(|u| is_mech(u.id) && squads::cell_distance((u.rx, u.ry), pack_center) <= 7)
+            .filter(|u| is_assault_armor(u.id) && squads::cell_distance((u.rx, u.ry), pack_center) <= 7)
             .count();
         let staged_armor = at_stage_armor.max(pack_armor);
         let nearest_enemy_dist = objectives
@@ -4240,10 +4877,15 @@ impl Simulation {
         };
         let base_under_heavy_raid = base_raid_weight >= 8;
         if launched {
-            let target_pos = target
+            let exact_target_pos = target
                 .and_then(|tid| objectives.iter().find(|obj| obj.id == tid))
                 .map(|obj| (obj.rx, obj.ry));
-            let target_alive = target_pos.is_some();
+            let target_alive = exact_target_pos.is_some();
+            // If the current target just died this pass, measure front progress
+            // against the next live objective so killing one unit never causes
+            // a 1-frame `front_units == 0` false retreat home.
+            let target_pos = exact_target_pos
+                .or_else(|| objectives.first().map(|obj| (obj.rx, obj.ry)));
             // Count how many attackers are genuinely pressing the enemy front.
             // Once a War-Factory wave is ground down below 3 front units, reset
             // `launched` so home reinforcements form the next full deathball
@@ -4260,7 +4902,7 @@ impl Simulation {
                     })
                     .count()
             });
-            let min_front = if min_wave >= 7 { 3 } else { 1 };
+            let min_front = if min_wave >= 10 { 3 } else { 1 };
             let front_already_sieging = front_units >= min_front;
             let depleted = attackers.is_empty()
                 || (!front_already_sieging
@@ -4278,29 +4920,35 @@ impl Simulation {
                 target = objectives.first().map(|obj| obj.id);
             }
         }
-        // Don't spend the starting army before the first replacement vehicles
-        // can roll out. Explicit orders and nearby interceptions remain available.
-        let opening = allow_near_engage && self.houses.get(&rts.owner).is_some_and(|h| {
-            !h.build_const_order().is_empty() && h.tracking().war_factories() == 0
-        });
-        let min_armor = if min_wave >= 10 {
+        // Don't spend the starting army before ConYard unpacks and our first
+        // War Factory rolls out replacement armor.
+        let opening = allow_near_engage
+            && (house_has_undeployed_mcv
+                || self.houses.get(&rts.owner).is_some_and(|h| {
+                    !h.build_const_order().is_empty() && h.tracking().war_factories() == 0
+                }));
+        let house_has_conyard = self
+            .houses
+            .get(&rts.owner)
+            .is_some_and(|h| !h.build_const_order().is_empty());
+        let min_armor = if min_wave >= 11 {
+            7
+        } else if min_wave >= 10 {
             6
-        } else if min_wave >= 7 {
-            4
+        } else if min_wave >= 7 || (has_armor && house_has_conyard) {
+            5
         } else {
             2
         };
         let large_army_ready = if has_armor {
-            staged_armor >= min_armor.max(5) && staged_count >= 8
+            (staged_armor >= min_armor.max(6) && staged_count >= 10) || staged_armor >= 8
         } else {
             attackers.len() >= 12 && staged_count >= 8
         };
         let wave_ready = large_army_ready
             || if has_armor {
                 staged_count >= min_wave
-                    && (staged_armor >= min_armor
-                        || staged_count >= 24
-                        || (min_wave <= AUTO_STRIKE_MIN && staged_count == attackers.len()))
+                    && (staged_armor >= min_armor || staged_count >= 24)
             } else {
                 staged_count >= min_wave
             };
@@ -4324,11 +4972,70 @@ impl Simulation {
                     .count();
                 nearby > (staged_count + staged_armor).saturating_mul(2)
             });
+        let (mut has_radar, mut has_tech_center) = (false, false);
+        if allow_near_engage {
+            for e in self
+                .substrate
+                .entities
+                .values_of_category(EntityCategory::Structure)
+            {
+                if e.owner() == rts.owner
+                    && self.order_actor_admits(e.stable_id())
+                    && let Some(ty) = self.entity_object_type(e, rules)
+                {
+                    if ty.radar || ty.id.eq_ignore_ascii_case("NAPSIS") {
+                        has_radar = true;
+                    }
+                    if is_tech_center(rules, ty) {
+                        has_tech_center = true;
+                    }
+                }
+            }
+        }
+        let staged_t3_armor = if has_tech_center {
+            attackers
+                .iter()
+                .filter(|u| {
+                    self.substrate.entities.get(u.id).is_some_and(|e| {
+                        e.category() == EntityCategory::Unit
+                            && self.entity_object_type(e, rules).is_some_and(|t| {
+                                delegated_combat_unit_eligible(rules, t)
+                                    && t.strength >= 140
+                                    && (t.tech_level >= 6 || t.cost >= 1000)
+                            })
+                    })
+                })
+                .count()
+        } else {
+            usize::MAX
+        };
+        let attack_armor_count = attackers
+            .iter()
+            .filter(|u| is_assault_armor(u.id))
+            .count();
+        // Once War Factory + ConYard/Radar/Battle Lab stand, wait for a genuine
+        // Tier-3 siege core (3+ SREF/MGTK/APOC/MIND backed by armor) instead of
+        // suiciding opening Tier-1 tanks into enemy YURI/NATBNK fortresses
+        // right before Tier-3 tech finishes (even if Radar gets sniped).
+        let wait_t3_launch = if has_tech_center {
+            ((house_has_wf
+                && (staged_t3_armor < 3 || attack_armor_count < 9)
+                && attack_armor_count < 16)
+                || (!house_has_wf && min_wave >= 10 && attack_armor_count < 14))
+                && !base_under_heavy_raid
+        } else {
+            ((has_radar || house_has_conyard) && house_has_wf
+                || (min_wave >= 10 && attack_armor_count < 14))
+                && attack_armor_count < 16
+                && !base_under_heavy_raid
+        };
         if !launched
-            && ((!opening && !outmatched && !base_under_heavy_raid && wave_ready && staged_cohesive)
-                || (allow_near_engage
-                    && nearest_enemy_dist <= NEAR_ENGAGE_RADIUS
-                    && !attackers.is_empty()))
+            && !opening
+            && !outmatched
+            && !wait_t3_launch
+            && !base_under_heavy_raid
+            && wave_ready
+            && staged_cohesive
             && let Some(first) = objectives.first()
         {
             launched = true;
@@ -4339,12 +5046,25 @@ impl Simulation {
             // Engage strictly from nearest-to-farthest perimeter threats so the
             // ball never skips nearby defenders to die marching into deep buildings.
             let first_dist = squads::cell_distance(pack_center, (first.rx, first.ry));
+            let first_near_home = anchor != (0, 0)
+                && squads::cell_distance(anchor, (first.rx, first.ry)) <= DEFEND_RADIUS;
             let keep_current = target
                 .and_then(|id| objectives.iter().find(|o| o.id == id))
                 .is_some_and(|cur| {
+                    let cur_outside_home = anchor == (0, 0)
+                        || squads::cell_distance(anchor, (cur.rx, cur.ry)) > DEFEND_RADIUS + 8;
+                    if first_near_home && cur_outside_home && !base_under_heavy_raid {
+                        return true;
+                    }
                     let cur_dist = squads::cell_distance(pack_center, (cur.rx, cur.ry));
+                    if cur.mobile && cur_dist > first_dist.saturating_add(6) {
+                        return false;
+                    }
+                    let first_near_cur =
+                        squads::cell_distance((cur.rx, cur.ry), (first.rx, first.ry)) <= 18;
                     cur.id == first.id
-                        || (cur.outer_threat && cur_dist <= first_dist.saturating_add(2))
+                        || (first_dist > 14
+                            && (!first_near_cur || cur_dist <= first_dist.saturating_add(4)))
                 });
             if !keep_current {
                 target = Some(first.id);
@@ -4361,7 +5081,7 @@ impl Simulation {
                 self.substrate
                     .entities
                     .get(id)
-                    .is_some_and(|e| e.category() == EntityCategory::Aircraft)
+                    .is_some_and(|e| self.is_airborne_entity(e, rules))
             };
             let lead_ground = attackers
                 .iter()
@@ -4375,7 +5095,11 @@ impl Simulation {
                 .iter()
                 .filter(|u| {
                     let up = (u.rx, u.ry);
-                    squads::cell_distance(up, stage) <= 14
+                    self.substrate
+                        .entities
+                        .get(u.id)
+                        .is_some_and(|e| e.category() == EntityCategory::Unit)
+                        && squads::cell_distance(up, stage) <= 14
                         && squads::cell_distance(up, obj_pos) > 24
                         && squads::cell_distance(up, pack_center) > 18
                 })
@@ -4433,12 +5157,19 @@ impl Simulation {
                 // Hold freshly built units at our home staging rally until a
                 // compact 4-unit reinforcement pack forms, instead of dripping
                 // single tanks across the map 1-by-1 into enemy turrets.
+                let home_raid_active = objectives.iter().any(|o| {
+                    squads::cell_distance((o.rx, o.ry), stage) <= 16
+                });
                 if min_wave >= 7
                     && !is_aircraft(unit.id)
-                    && home_reinforcement_count < 4
-                    && squads::cell_distance((unit.rx, unit.ry), stage) <= 14
-                    && squads::cell_distance((unit.rx, unit.ry), obj_pos) > 24
+                    && (home_reinforcement_count < 4 || home_raid_active)
+                    && squads::cell_distance((unit.rx, unit.ry), stage) <= 12
+                    && squads::cell_distance((unit.rx, unit.ry), obj_pos) > 26
                     && squads::cell_distance((unit.rx, unit.ry), pack_center) > 18
+                    && (home_raid_active
+                        || !objectives.iter().any(|o| {
+                            squads::cell_distance((unit.rx, unit.ry), (o.rx, o.ry)) <= 16
+                        }))
                 {
                     let slot = self.zone_spread_post(stage, (unit.id as usize) % 9, 1);
                     if rts.ordered.get(&unit.id).copied()
@@ -4632,12 +5363,64 @@ impl Simulation {
                     && pack_size >= 2
                     && !enemy_near_unit
                 {
+                    let siege_units: Vec<&UnitFacts> = attackers
+                        .iter()
+                        .copied()
+                        .filter(|other| {
+                            !is_aircraft(other.id)
+                                && self
+                                    .substrate
+                                    .entities
+                                    .get(other.id)
+                                    .and_then(|a| self.entity_object_type(a, rules))
+                                    .is_some_and(|t| {
+                                        t.strength <= 220 && t.cost >= 1000 && t.speed <= 5
+                                    })
+                        })
+                        .collect();
+                    let unit_is_slow_siege = self
+                        .substrate
+                        .entities
+                        .get(unit.id)
+                        .and_then(|a| self.entity_object_type(a, rules))
+                        .is_some_and(|t| t.strength <= 220 && t.cost >= 1000 && t.speed <= 5);
+                    let siege_outside_home = anchor == (0, 0)
+                        || siege_units.iter().any(|other| {
+                            squads::cell_distance(anchor, (other.rx, other.ry)) > 16
+                        });
+                    let unit_past_home = anchor != (0, 0)
+                        && squads::cell_distance(anchor, (unit.rx, unit.ry)) > 18;
+                    let local_siege_units: Vec<&UnitFacts> = siege_units
+                        .iter()
+                        .copied()
+                        .filter(|other| {
+                            squads::cell_distance((unit.rx, unit.ry), (other.rx, other.ry)) <= 28
+                                && !(unit_past_home
+                                    && siege_outside_home
+                                    && squads::cell_distance(anchor, (other.rx, other.ry)) <= 16)
+                        })
+                        .collect();
+                    let active_siege = if !local_siege_units.is_empty() {
+                        &local_siege_units
+                    } else {
+                        &siege_units
+                    };
+                    let escort_center = if !active_siege.is_empty() {
+                        let n = active_siege.len() as u64;
+                        let sx = active_siege.iter().map(|u| u64::from(u.rx)).sum::<u64>() / n;
+                        let sy = active_siege.iter().map(|u| u64::from(u.ry)).sum::<u64>() / n;
+                        (sx as u16, sy as u16)
+                    } else {
+                        pack_center
+                    };
                     let unit_pos = (unit.rx, unit.ry);
                     let obj_pos = (obj.rx, obj.ry);
                     let unit_dist_obj = squads::cell_distance(unit_pos, obj_pos);
-                    let pack_dist_obj = squads::cell_distance(pack_center, obj_pos);
-                    let unit_dist_pack = squads::cell_distance(unit_pos, pack_center);
-                    if pack_dist_obj >= 14 && unit_dist_obj >= 10 {
+                    let pack_dist_obj = squads::cell_distance(escort_center, obj_pos);
+                    let unit_dist_pack = squads::cell_distance(unit_pos, escort_center);
+                    let min_pack_dist = if !active_siege.is_empty() { 8 } else { 14 };
+                    let min_unit_dist = if !active_siege.is_empty() { 6 } else { 10 };
+                    if pack_dist_obj >= min_pack_dist && unit_dist_obj >= min_unit_dist {
                         let nearby_allies = attackers
                             .iter()
                             .filter(|other| {
@@ -4646,17 +5429,23 @@ impl Simulation {
                                     && squads::cell_distance(unit_pos, (other.rx, other.ry)) <= 5
                             })
                             .count();
-                        // Only pull back an isolated solo/duo vanguard that ran
-                        // 6..=12 cells ahead of the pack; NEVER yank a 3+ unit
-                        // armored spearhead backwards across the map to our base!
-                        let overextended_vanguard = nearby_allies <= 1
-                            && (6..=12).contains(&unit_dist_pack)
-                            && unit_dist_obj.saturating_add(3) < pack_dist_obj;
+                        // Keep fast armor escorting slow T3 siege (`SREF`) instead of
+                        // sprinting ahead into Psychic Towers; for homogeneous armor
+                        // waves, only pull back solo overextended striders.
+                        let overextended_vanguard = if !active_siege.is_empty() {
+                            !unit_is_slow_siege
+                                && unit_dist_pack >= 4
+                                && unit_dist_obj.saturating_add(3) < pack_dist_obj
+                        } else {
+                            nearby_allies == 0
+                                && (6..=12).contains(&unit_dist_pack)
+                                && unit_dist_obj.saturating_add(3) < pack_dist_obj
+                        };
                         let trailing_straggler =
-                            unit_dist_pack > 5 && unit_dist_obj >= pack_dist_obj;
+                            unit_dist_pack > 5 && unit_dist_obj >= pack_dist_obj.saturating_add(2);
                         if overextended_vanguard || trailing_straggler {
                             let regroup_cell = self.zone_spread_post(
-                                pack_center,
+                                escort_center,
                                 (unit.id as usize) % 9,
                                 1,
                             );
@@ -4722,17 +5511,17 @@ impl Simulation {
                         .get(unit.id)
                         .and_then(|a| a.navigation.nav_com())
                         .is_some();
-                    let already_advancing_near = matches!(
-                        rts.ordered.get(&unit.id),
-                        Some(IssuedOrder {
-                            task: IssuedTask::Attack,
-                            objective: Some(prev_obj),
-                            post: Some(prev_post),
-                        }) if (*prev_obj == obj.id
-                            && squads::cell_distance(*prev_post, advance_post) <= 3)
-                            || (still_moving
-                                && squads::cell_distance(*prev_post, advance_post) <= 4)
-                    );
+                    let already_advancing_near = still_moving
+                        && matches!(
+                            rts.ordered.get(&unit.id),
+                            Some(IssuedOrder {
+                                task: IssuedTask::Attack,
+                                objective: Some(prev_obj),
+                                post: Some(prev_post),
+                            }) if (*prev_obj == obj.id
+                                && squads::cell_distance(*prev_post, advance_post) <= 3)
+                                || squads::cell_distance(*prev_post, advance_post) <= 4
+                        );
                     if already_advancing_near {
                         continue;
                     }
@@ -4843,7 +5632,11 @@ impl Simulation {
                 let dx = i32::from(obj.rx) - i32::from(anchor.0);
                 let dy = i32::from(obj.ry) - i32::from(anchor.1);
                 let dist = dx.abs().max(dy.abs()).max(1);
-                let step = dist.min(6);
+                let step = if attackers.len() >= 6 {
+                    dist.min(3)
+                } else {
+                    dist.min(6)
+                };
                 let sx = i32::from(anchor.0) + (dx * step) / dist;
                 let sy = i32::from(anchor.1) + (dy * step) / dist;
                 if let (Ok(rx), Ok(ry)) = (i16::try_from(sx), i16::try_from(sy))
@@ -4918,13 +5711,13 @@ impl Simulation {
                     id,
                     rx: point.0,
                     ry: point.1,
-                    airborne: actor.category() == EntityCategory::Aircraft,
+                    airborne: self.is_airborne_entity(actor, rules),
                     mobile: actor.category() != EntityCategory::Structure,
                     outer_threat: false,
                 },
             ));
         }
-        let _focus_house = house_nearest
+        let focus_house = house_nearest
             .iter()
             .min_by_key(|&(&house, &dist)| (dist, house))
             .map(|(&house, _)| house);
@@ -4948,8 +5741,9 @@ impl Simulation {
                 !*harvester && *tier <= 4 && *dist <= front_dist.saturating_add(9);
             objective.outer_threat = near_intercept || (in_outer_belt && *tier <= 3);
         }
-        classified.sort_by_key(|(_enemy_house, harvester, objective, tier, dist)| {
+        classified.sort_by_key(|(enemy_house, harvester, objective, tier, dist)| {
             let unattackable_air = *tier >= 6;
+            let non_focus_far = *dist > 14 && focus_house.is_some_and(|fh| *enemy_house != fh);
             let effective_tier = if *harvester && *dist <= 4 { 2 } else { *tier };
             // Clear immediate frontline defenders/turrets within 8 cells first;
             // once inside the enemy base, group by 5-cell bands so the deathball
@@ -4958,6 +5752,7 @@ impl Simulation {
             (
                 unattackable_air,
                 objective.airborne,
+                non_focus_far,
                 dist_band,
                 effective_tier,
                 *dist,
@@ -4965,6 +5760,9 @@ impl Simulation {
                 objective.id,
             )
         });
+        if !group_has_aa {
+            classified.retain(|(_, _, _, tier, _)| *tier < 6);
+        }
         classified.truncate(MAX_ATTACK_OBJECTIVES);
         classified.into_iter().map(|(_, _, obj, _, _)| obj).collect()
     }
@@ -5325,8 +6123,35 @@ impl Simulation {
         }
         let tank_pos = (unit.rx, unit.ry);
         let inf_pos = (e_actor.position.rx(), e_actor.position.ry());
-        let max_dist = if unit_ty.speed >= 5 { 6 } else { 3 };
-        if squads::cell_distance(tank_pos, inf_pos) > max_dist {
+        let dist = squads::cell_distance(tank_pos, inf_pos);
+        let max_dist = if unit_ty.speed >= 5 { 4 } else { 3 };
+        if dist > max_dist {
+            return None;
+        }
+        // Never suicide-dive into ANY enemy tank screen, turret, or mind controller
+        // (including cross-faction allies in FFA/1v3) just to crush one infantryman.
+        let unit_owner = actor.owner();
+        let dangerous_escort_near = self.substrate.entities.values().any(|other| {
+            let oid = other.stable_id();
+            oid != target_id
+                && other.owner() != unit_owner
+                && self.order_actor_admits(oid)
+                && !self.house_alliances.is_allied(&self.interner, unit_owner, other.owner())
+                && self.houses.get(&other.owner()).is_none_or(|h| !h.is_defeated() && !h.multiplay_passive())
+                && matches!(
+                    other.category(),
+                    EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Structure
+                )
+                && squads::cell_distance(inf_pos, (other.position.rx(), other.position.ry())) <= 11
+                && self.entity_object_type(other, rules).is_some_and(|oty| {
+                    other.category() == EntityCategory::Unit
+                        || (other.category() == EntityCategory::Structure
+                            && (is_defense_turret(rules, oty)
+                                || other.passenger_role().occupants().count() > 0))
+                        || (is_mind_controller(rules, oty) && !unit_ty.immune_to_psionics)
+                })
+        });
+        if dangerous_escort_near && dist > 2 {
             return None;
         }
         if !self.is_passable_ground_cell(inf_pos) {
@@ -5402,6 +6227,38 @@ impl Simulation {
             if !self.is_passable_ground_cell((obj.rx, obj.ry)) {
                 continue;
             }
+            let mc_near = !unit_ty.immune_to_psionics
+                && objectives.iter().any(|o| {
+                    o.id != obj.id
+                        && !o.airborne
+                        && (squads::cell_distance((obj.rx, obj.ry), (o.rx, o.ry)) <= 10
+                            || squads::cell_distance(tank_pos, (o.rx, o.ry)) <= 10)
+                        && self
+                            .substrate
+                            .entities
+                            .get(o.id)
+                            .and_then(|oe| self.entity_object_type(oe, rules))
+                            .is_some_and(|t| is_mind_controller(rules, t))
+                });
+            if mc_near {
+                continue;
+            }
+            let escort_near = objectives.iter().any(|o| {
+                o.id != obj.id
+                    && !o.airborne
+                    && squads::cell_distance((obj.rx, obj.ry), (o.rx, o.ry)) <= 8
+                    && self.substrate.entities.get(o.id).is_some_and(|oe| {
+                        oe.category() == EntityCategory::Unit
+                            || (!o.mobile
+                                && self.entity_object_type(oe, rules).is_some_and(|t| {
+                                    is_defense_turret(rules, t)
+                                        || oe.passenger_role().occupants().count() > 0
+                                }))
+                    })
+            });
+            if escort_near && dist > 1 {
+                continue;
+            }
             if best.is_none_or(|(bd, _, _)| dist < bd) {
                 best = Some((dist, obj.id, (obj.rx, obj.ry)));
             }
@@ -5469,6 +6326,12 @@ impl Simulation {
             let Some(e_ty) = self.entity_object_type(e_actor, rules) else {
                 continue;
             };
+            let e_open_topped_loaded = obj.mobile
+                && e_ty.open_topped
+                && e_actor
+                    .passenger_role()
+                    .cargo()
+                    .is_some_and(|cargo| !cargo.passengers().is_empty());
             let e_is_garrisoned = !obj.mobile && e_actor.passenger_role().occupants().count() > 0;
             let e_is_turret = !obj.mobile && (is_defense_turret(rules, e_ty) || e_is_garrisoned);
             let e_is_mc = is_mind_controller(rules, e_ty) || e_ty.id.eq_ignore_ascii_case("YAPSYT");
@@ -5560,6 +6423,13 @@ impl Simulation {
                 4800
             } else if e_ty.id.eq_ignore_ascii_case("YAPSYT") {
                 4500
+            } else if e_open_topped_loaded {
+                // Loaded Battle Fortresses / open-topped IFVs shred armies while moving:
+                // focus-fire them down immediately!
+                4100
+            } else if e_ty.id.eq_ignore_ascii_case("DRON") {
+                // Terror Drones kill heavy tanks in seconds if not deleted first!
+                3800
             } else if obj.airborne {
                 if e_max >= 500 {
                     3600
@@ -5576,9 +6446,13 @@ impl Simulation {
                 {
                     2900
                 } else if e_is_garrisoned {
-                    // Enemy-occupied civilian building fires heavy garrison bursts:
-                    // clear it immediately instead of walking past it!
-                    2650
+                    // Enemy-occupied Battle Bunkers & civilian skyscrapers shred
+                    // approaching squads: prioritize cracking them with heavy fire.
+                    if unit_ty.cost >= 450 || unit.damage >= 40 || best_verses >= 0.75 {
+                        3400
+                    } else {
+                        2400
+                    }
                 } else {
                     1850
                 }
@@ -5672,6 +6546,16 @@ impl Simulation {
         Some(chosen)
     }
 
+    /// Whether `actor` is airborne (`EntityCategory::Aircraft`, hovering
+    /// `ConsideredAircraft` / `JumpJet` such as Kirov `ZEP`, `DISK`, `JUMPJET`,
+    /// or airborne `SCHP`). Grounded/deployed choppers are treated as ground.
+    fn is_airborne_entity(&self, actor: &GameEntity, rules: &RuleSet) -> bool {
+        actor.category() == EntityCategory::Aircraft
+            || self.entity_object_type(actor, rules).is_some_and(|ty| {
+                !actor.is_fully_deployed() && (ty.considered_aircraft || ty.jumpjet)
+            })
+    }
+
     fn classify_objective_threat(
         &self,
         rules: &RuleSet,
@@ -5681,12 +6565,22 @@ impl Simulation {
         let Some(actor) = self.substrate.entities.get(entity_id) else {
             return 5;
         };
-        let airborne = actor.category() == EntityCategory::Aircraft;
+        let airborne = self.is_airborne_entity(actor, rules);
         let ty = self.entity_object_type(actor, rules);
         let is_structure = actor.category() == EntityCategory::Structure;
+        let is_garrisoned_structure =
+            is_structure && actor.passenger_role().occupants().count() > 0;
+        let is_loaded_open_topped = !is_structure
+            && !airborne
+            && ty.is_some_and(|t| t.open_topped)
+            && actor
+                .passenger_role()
+                .cargo()
+                .is_some_and(|c| !c.passengers().is_empty());
         let is_defense = is_structure
-            && ty.is_some_and(|t| is_defense_turret(rules, t) || t.primary().is_some());
-        let is_armed = ty.is_some_and(combat_type) || is_defense;
+            && (is_garrisoned_structure
+                || ty.is_some_and(|t| is_defense_turret(rules, t) || t.primary().is_some()));
+        let is_armed = ty.is_some_and(combat_type) || is_defense || is_loaded_open_topped;
         if !actor.is_harvester() && !is_structure && !airborne && is_armed {
             0
         } else if is_defense {
@@ -6336,6 +7230,7 @@ impl Simulation {
         &self,
         rts: &PlayerRts,
         units: &[UnitFacts],
+        threats: &[RtsThreat],
         prior_queues: &[&[PlannedOrder]],
         orders: &mut Vec<PlannedOrder>,
     ) {
@@ -6354,25 +7249,67 @@ impl Simulation {
                         )
                 })
             });
-            let issued_this_pass = prior_queues
-                .iter()
-                .flat_map(|q| q.iter())
-                .any(|order| order.unit == unit.id);
+            let issued_attack_far = prior_queues.iter().any(|queue| {
+                queue.iter().any(|order| {
+                    order.unit == unit.id
+                        && matches!(
+                            order.command,
+                            Command::Attack { target_id, .. }
+                                if self.substrate.entities.get(target_id).is_none_or(|e| {
+                                    !self.order_actor_admits(target_id)
+                                        || squads::cell_distance(
+                                            (unit.rx, unit.ry),
+                                            (e.position.rx(), e.position.ry()),
+                                        ) > 5
+                                })
+                        )
+                })
+            });
+            let issued_non_guard_this_pass = prior_queues.iter().flat_map(|q| q.iter()).any(|order| {
+                order.unit == unit.id && !matches!(order.task, IssuedTask::Guard)
+            });
+            let defender_needs_close = rts.defenders.get(&unit.id).is_some_and(|&tid| {
+                self.substrate.entities.get(tid).is_none_or(|e| {
+                    !self.order_actor_admits(tid)
+                        || squads::cell_distance(
+                            (unit.rx, unit.ry),
+                            (e.position.rx(), e.position.ry()),
+                        ) > 5
+                })
+            });
+            let is_home_guard = rts
+                .squads
+                .get(&unit.id)
+                .is_some_and(|a| a.role == SquadRole::HomeGuard);
+            let out_of_range_battle = !is_home_guard
+                && !threats.iter().any(|t| {
+                    !t.airborne && squads::cell_distance((unit.rx, unit.ry), (t.rx, t.ry)) <= 5
+                })
+                && threats.iter().any(|t| {
+                    !t.airborne
+                        && (6..=20).contains(&squads::cell_distance((unit.rx, unit.ry), (t.rx, t.ry)))
+                });
             if unit.deployed {
                 let stalled_deployed_mover = moving_this_pass
+                    || issued_attack_far
+                    || defender_needs_close
+                    || out_of_range_battle
                     || matches!(
                         rts.ordered.get(&unit.id).map(|o| (o.task, o.post)),
                         Some((
                             IssuedTask::Evacuate
                                 | IssuedTask::Rally
                                 | IssuedTask::Occupy
-                                | IssuedTask::Intercept,
+                                | IssuedTask::Garrison
+                                | IssuedTask::RepairUnit
+                                | IssuedTask::Grind
+                                | IssuedTask::EnterBunker,
                             _,
                         ))
                     )
                     || match rts.ordered.get(&unit.id) {
                         Some(IssuedOrder {
-                            task: IssuedTask::Attack,
+                            task: IssuedTask::Attack | IssuedTask::Defend | IssuedTask::Intercept,
                             objective: Some(obj_id),
                             ..
                         }) => self
@@ -6384,13 +7321,13 @@ impl Simulation {
                                     || squads::cell_distance(
                                         (unit.rx, unit.ry),
                                         (e.position.rx(), e.position.ry()),
-                                    ) > 6
+                                    ) > 5
                             }),
                         Some(IssuedOrder {
-                            task: IssuedTask::Attack,
+                            task: IssuedTask::Attack | IssuedTask::Defend | IssuedTask::Intercept,
                             post: Some(post),
                             ..
-                        }) => squads::cell_distance((unit.rx, unit.ry), *post) > 6,
+                        }) => squads::cell_distance((unit.rx, unit.ry), *post) > 5,
                         _ => false,
                     };
                 if stalled_deployed_mover
@@ -6413,13 +7350,13 @@ impl Simulation {
                 }
                 continue;
             }
-            if moving_this_pass {
+            if moving_this_pass || issued_attack_far || defender_needs_close {
                 continue;
             }
             let in_attack_deploy_range = matches!(
                 rts.ordered.get(&unit.id),
                 Some(IssuedOrder {
-                    task: IssuedTask::Attack,
+                    task: IssuedTask::Attack | IssuedTask::Defend | IssuedTask::Intercept,
                     objective: Some(obj_id),
                     ..
                 }) if self.substrate.entities.get(*obj_id).is_some_and(|e| {
@@ -6427,19 +7364,38 @@ impl Simulation {
                         && squads::cell_distance(
                             (unit.rx, unit.ry),
                             (e.position.rx(), e.position.ry()),
-                        ) <= 6
+                        ) <= 5
                 })
             );
-            let holds_post = unit.idle_guard
-                || (!issued_this_pass
-                    && matches!(
-                        rts.ordered.get(&unit.id),
-                        Some(IssuedOrder {
-                            task: IssuedTask::Guard,
-                            post: Some(post),
-                            ..
-                        }) if squads::cell_distance((unit.rx, unit.ry), *post) <= 2
-                    ))
+            let ordered_mobile = matches!(
+                rts.ordered.get(&unit.id).map(|o| o.task),
+                Some(
+                    IssuedTask::Attack
+                        | IssuedTask::Defend
+                        | IssuedTask::Intercept
+                        | IssuedTask::Rally
+                        | IssuedTask::Occupy
+                        | IssuedTask::Evacuate
+                        | IssuedTask::Garrison
+                )
+            );
+            let approaching_ground_threat = threats.iter().any(|t| {
+                !t.airborne
+                    && (6..=16).contains(&squads::cell_distance((unit.rx, unit.ry), (t.rx, t.ry)))
+            });
+            let allow_guard_deploy =
+                !rts.defenders.contains_key(&unit.id) && !approaching_ground_threat;
+            let holds_post = (allow_guard_deploy
+                && ((unit.idle_guard && !issued_non_guard_this_pass && !ordered_mobile)
+                    || (!issued_non_guard_this_pass
+                        && matches!(
+                            rts.ordered.get(&unit.id),
+                            Some(IssuedOrder {
+                                task: IssuedTask::Guard,
+                                post: Some(post),
+                                ..
+                            }) if squads::cell_distance((unit.rx, unit.ry), *post) <= 2
+                        ))))
                 || in_attack_deploy_range;
             if holds_post
                 && rts.ordered.get(&unit.id).copied()
@@ -6603,7 +7559,7 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
     ) -> Option<(u16, u16)> {
         let lifted = crate::sim::build_site::LiftedUnit::read(self, mcv_id);
-        for radius in 1_i16..=8 {
+        for radius in 1_i16..=30 {
             for dy in -radius..=radius {
                 for dx in -radius..=radius {
                     if dx.abs().max(dy.abs()) != radius {
@@ -6764,7 +7720,7 @@ impl Simulation {
                     mobile_aa_count += 1;
                 }
             }
-            if is_vehicle && ty.strength >= 300 {
+            if is_vehicle && ty.strength >= 300 && !ty.considered_aircraft && !ty.jumpjet {
                 heavy_armor_count += 1;
             }
             *counts.entry(actor.type_ref()).or_insert(0) += 1;
@@ -7094,7 +8050,7 @@ impl Simulation {
         if own_blds.is_empty() {
             own_blds.push(base);
         }
-        let r = max_dist_from_base.min(64) as i32;
+        let r = max_dist_from_base.min(128) as i32;
         let min_x = (i32::from(base.0) - r).max(2) as u16;
         let max_x = (i32::from(base.0) + r).min(i32::from(grid.width().saturating_sub(2))) as u16;
         let min_y = (i32::from(base.1) - r).max(2) as u16;
@@ -7799,16 +8755,15 @@ impl Simulation {
         }
     }
 
-    /// Harvester territory watchdog: if a friendly harvester is currently inside
-    /// or navigating toward an ore cell in enemy territory (and not already
-    /// returning to a friendly refinery), redirect it to safe friendly/neutral
-    /// ore or pull it back to our nearest refinery.
+    /// Harvester territory & idle watchdog:
+    /// 1) Redirect any harvester in or heading toward hostile territory to safe
+    ///    ore or home refinery;
+    /// 2) Wake any idle / `WaitNoOre` harvester parked in Guard/AreaGuard and
+    ///    send it to rich outer ore (`MissionType::Harvest`);
+    /// 3) Pack up dry deployed Yuri Slave Miners (`YAREFN`) when outer ore waits.
     fn plan_harvester_safety(&self, rts: &PlayerRts, rules: &RuleSet) -> Vec<PlannedOrder> {
-        let Some(territory) =
-            crate::sim::miner::ore_scan::EnemyTerritoryAvoidance::for_owner(self, rts.owner)
-        else {
-            return Vec::new();
-        };
+        let territory =
+            crate::sim::miner::ore_scan::EnemyTerritoryAvoidance::for_owner(self, rts.owner);
         let mut safe_refineries: Vec<(u16, u16)> = self
             .substrate
             .entities
@@ -7829,7 +8784,8 @@ impl Simulation {
             .collect();
         safe_refineries.sort();
         let anchor = self.rts_defense_anchor(rts.owner, &[]);
-        let safe_ore = self.find_best_ore_target(rts.owner, rules, 0, 52);
+        let safe_ore = self.find_best_ore_target(rts.owner, rules, 0, 110);
+        let outer_ore = self.find_best_ore_target(rts.owner, rules, 18, 110);
 
         let mut orders = Vec::new();
         for actor in self.substrate.entities.values_of_category(EntityCategory::Unit) {
@@ -7849,48 +8805,127 @@ impl Simulation {
             }
             let pos = (actor.position.rx(), actor.position.ry());
             let nav_hostile = match actor.navigation.nav_com() {
-                Some(crate::sim::components::NavTargetRef::Cell { rx, ry }) => {
-                    territory.is_hostile_cell((rx, ry))
-                }
+                Some(crate::sim::components::NavTargetRef::Cell { rx, ry }) => territory
+                    .as_ref()
+                    .is_some_and(|t| t.is_hostile_cell((rx, ry))),
                 _ => false,
             };
-            if !nav_hostile && !territory.is_hostile_cell(pos) {
-                continue;
-            }
-            let fallback = safe_ore
-                .or_else(|| {
-                    safe_refineries
-                        .iter()
-                        .copied()
-                        .min_by_key(|&r| squads::cell_distance(pos, r))
-                })
-                .or_else(|| (anchor != (0, 0) && !territory.is_hostile_cell(anchor)).then_some(anchor));
-            let Some(dest) = fallback else {
-                continue;
-            };
-            if self.same_order(rts, id, IssuedTask::RetreatHarvester, None, Some(dest)) {
-                continue;
-            }
-            let command = if safe_ore == Some(dest) {
-                Command::clicked_mission(
-                    id,
-                    MissionType::Harvest,
-                    TargetKind::Cell(dest.0, dest.1),
-                )
-            } else {
-                Command::Move {
-                    entity_id: id,
-                    target_rx: dest.0,
-                    target_ry: dest.1,
+            let pos_hostile = territory.as_ref().is_some_and(|t| t.is_hostile_cell(pos));
+            if nav_hostile || pos_hostile {
+                let fallback = safe_ore
+                    .or_else(|| {
+                        safe_refineries
+                            .iter()
+                            .copied()
+                            .min_by_key(|&r| squads::cell_distance(pos, r))
+                    })
+                    .or_else(|| {
+                        (anchor != (0, 0)
+                            && territory.as_ref().is_none_or(|t| !t.is_hostile_cell(anchor)))
+                        .then_some(anchor)
+                    });
+                let Some(dest) = fallback else {
+                    continue;
+                };
+                if self.same_order(rts, id, IssuedTask::RetreatHarvester, None, Some(dest)) {
+                    continue;
                 }
-            };
-            orders.push(PlannedOrder {
-                unit: id,
-                task: IssuedTask::RetreatHarvester,
-                objective: None,
-                post: Some(dest),
-                command,
-            });
+                let command = if safe_ore == Some(dest) {
+                    Command::clicked_mission(
+                        id,
+                        MissionType::Harvest,
+                        TargetKind::Cell(dest.0, dest.1),
+                    )
+                } else {
+                    Command::Move {
+                        entity_id: id,
+                        target_rx: dest.0,
+                        target_ry: dest.1,
+                    }
+                };
+                orders.push(PlannedOrder {
+                    unit: id,
+                    task: IssuedTask::RetreatHarvester,
+                    objective: None,
+                    post: Some(dest),
+                    command,
+                });
+                continue;
+            }
+            let stalled_idle = actor.miner_state() == Some(MinerState::WaitNoOre)
+                || (actor.navigation.nav_com().is_none()
+                    && actor.mission.effective().known().is_some_and(|m| {
+                        matches!(m, MissionType::Guard | MissionType::AreaGuard)
+                    }));
+            if stalled_idle && let Some(ore) = safe_ore {
+                orders.push(PlannedOrder {
+                    unit: id,
+                    task: IssuedTask::RetreatHarvester,
+                    objective: None,
+                    post: Some(ore),
+                    command: Command::clicked_mission(
+                        id,
+                        MissionType::Harvest,
+                        TargetKind::Cell(ore.0, ore.1),
+                    ),
+                });
+            }
+        }
+        // Relocate depleted deployed Yuri Slave Miners (`YAREFN`) to unserved outer ore.
+        if let Some(outer) = outer_ore
+            && let Some(grid) = self.overlay_grid.as_ref()
+            && safe_refineries.len() >= 1
+        {
+            let overlay_reg = rules.overlay_registry();
+            for actor in self.substrate.entities.values_of_category(EntityCategory::Structure) {
+                let id = actor.stable_id();
+                if actor.owner() != rts.owner
+                    || !self.order_actor_admits(id)
+                    || actor.building_down()
+                    || actor.in_construction_bstate()
+                {
+                    continue;
+                }
+                let Some(ty) = self.entity_object_type(actor, rules) else {
+                    continue;
+                };
+                if ty.enslaves.is_none() || ty.undeploys_into.is_none() {
+                    continue;
+                }
+                let pos = (actor.position.rx(), actor.position.ry());
+                if squads::cell_distance(pos, outer) < 20 {
+                    continue;
+                }
+                let mut local_ore = false;
+                let min_x = pos.0.saturating_sub(14).max(1);
+                let max_x = (i32::from(pos.0) + 14).min(i32::from(grid.width().saturating_sub(2))) as u16;
+                let min_y = pos.1.saturating_sub(14).max(1);
+                let max_y = (i32::from(pos.1) + 14).min(i32::from(grid.height().saturating_sub(2))) as u16;
+                'ore_scan: for ry in min_y..=max_y {
+                    for rx in min_x..=max_x {
+                        if let Ok(Some(view)) = crate::sim::tiberium::tiberium_cell_view(
+                            grid,
+                            overlay_reg,
+                            &rules.tiberium_types,
+                            (rx, ry),
+                        ) && view.nominal_value > 0
+                        {
+                            local_ore = true;
+                            break 'ore_scan;
+                        }
+                    }
+                }
+                if !local_ore {
+                    orders.push(PlannedOrder {
+                        unit: id,
+                        task: IssuedTask::RetreatHarvester,
+                        objective: None,
+                        post: Some(outer),
+                        command: Command::DeployMcv { entity_id: id },
+                    });
+                    break;
+                }
+            }
         }
         orders.sort_by_key(|o| o.unit);
         orders
@@ -8352,7 +9387,7 @@ fn strategic_army_score(
     mobile_aa_count: usize,
     heavy_armor_count: usize,
     combat_total: usize,
-    vehicle_count: usize,
+    _vehicle_count: usize,
     enemy_air_exists: bool,
     tech_centers: usize,
     pressure: &BTreeMap<usize, i32>,
@@ -8368,14 +9403,15 @@ fn strategic_army_score(
     let is_light_aa_transport = is_vehicle && anti_air && ty.passengers > 0 && ty.cost <= 650;
     let need_mobile_aa = if enemy_air_exists {
         // Counter real enemy air (Kirovs/Harriers/Discs) without drowning out
-        // our main battle tank core with 5 empty Flak Tracks / IFVs.
-        let aa_cap = heavy_armor_count.max(2).min(5);
-        mobile_aa_count < aa_cap && count_owned < 4
+        // Tier-3 siege armor with 4-5 IFVs/Flak Tracks before Prism/Apoc arrive.
+        let aa_cap = if tech_centers > 0 && heavy_armor_count < 14 {
+            2
+        } else {
+            heavy_armor_count.max(2).min(4)
+        };
+        mobile_aa_count < aa_cap && count_owned < aa_cap
     } else {
-        vehicle_count >= 5
-            && mobile_aa_count == 0
-            && heavy_armor_count >= 5
-            && count_owned == 0
+        false
     };
     let aa_needed = if enemy_air_exists {
         aa_count < 5 || aa_count.saturating_mul(3) < combat_total.max(6)
@@ -8385,19 +9421,20 @@ fn strategic_army_score(
         aa_count < 2 && combat_total >= 6
     };
     let aa_bonus = if is_vehicle && anti_air && need_mobile_aa {
-        if enemy_air_exists {
-            if heavy_armor_count < 3 && is_light_aa_transport {
-                1200
-            } else {
-                3400
-            }
+        if enemy_air_exists && mobile_aa_count < 2 {
+            3800
+        } else if heavy_armor_count < 3 && is_light_aa_transport {
+            1200
         } else {
-            650
+            3400
         }
-    } else if is_light_aa_transport && !enemy_air_exists && count_owned >= 1 {
-        -1200
+    } else if is_light_aa_transport && !enemy_air_exists {
+        -1500
     } else if anti_air && aa_needed {
         if enemy_air_exists { 3000 } else { 550 }
+    } else if is_infantry && anti_air && ty.cost >= 250 && ty.cost <= 450 && count_owned < 4 && tech_centers > 0 {
+        // Deployed Guardian GIs / Flak Troopers shred Kirovs & Apocalypses at home.
+        1600
     } else if anti_air && !ground {
         -600
     } else if anti_air {
@@ -8441,8 +9478,8 @@ fn strategic_army_score(
     // keeping fragile long-range/support vehicles (`<= 220` HP) behind a 4+
     // tank frontline rather than relying on glass-cannon artillery alone.
     let fragile_siege = is_vehicle && ty.strength <= 220;
-    let siege_ready =
-        heavy_armor_count >= 4 && count_owned.saturating_mul(2) <= heavy_armor_count;
+    let siege_ready = heavy_armor_count >= 2
+        && (count_owned < 4 || count_owned.saturating_mul(2) <= heavy_armor_count.max(6));
     let is_specialty_tech = ty.tech_level >= 6 || ty.build_limit == 1;
     let tech_bonus = if tech_centers > 0 && is_specialty_tech && (ground || anti_air) {
         if is_infantry {
@@ -8498,10 +9535,26 @@ fn strategic_army_score(
     let range_bonus = if !is_infantry
         && tech_centers > 0
         && combat_total >= 4
+        && range_leptons >= 2304
+        && (!fragile_siege || siege_ready)
+    {
+        2600
+    } else if !is_infantry
+        && tech_centers > 0
+        && combat_total >= 4
         && range_leptons >= 2048
         && (!fragile_siege || siege_ready)
     {
         850
+    } else if !is_infantry
+        && tech_centers > 0
+        && ty.tech_level >= 6
+        && combat_total >= 4
+        && heavy_armor_count >= 4
+        && range_leptons >= 1792
+        && (!fragile_siege || siege_ready)
+    {
+        1850
     } else if range_leptons >= 1792 && !non_siege_inf {
         220
     } else {
@@ -8519,6 +9572,8 @@ fn strategic_army_score(
         380
     } else if is_infantry {
         220
+    } else if range_leptons >= 2304 && !is_infantry {
+        85
     } else {
         180
     };
@@ -10134,6 +11189,7 @@ mod tests {
             .iter()
             .filter(|(_, _, is_h)| !*is_h)
             .all(|(id, _, _)| sim.houses[id].is_defeated());
+        eprintln!("1v1 RESULT: human_defeated={human_defeated} enemy_defeated={enemy_defeated}");
         assert!(
             !human_defeated,
             "delegated Player AI should not be defeated by Hard AI on Arctic Circle"
@@ -10230,9 +11286,9 @@ mod tests {
         }
         eprintln!("{label} Active houses on {map_name}: {player_houses:?}");
 
-        for frame in 1..=30_000u32 {
+        for frame in 1..=60_000u32 {
             scenario.tick();
-            if frame % 3000 == 0 || frame == 1500 {
+            if frame % 1500 == 0 && (frame <= 30_000 || frame % 3000 == 0) {
                 let sim = scenario.sim();
                 eprintln!("=== {label} FRAME {frame} ===");
                 for (hid, hname, is_human) in &player_houses {
@@ -10251,8 +11307,13 @@ mod tests {
                     }
                     let (pout, pdrain) = sim.power_states.get(hid).map_or((0, 0), |p| (p.total_output(), p.total_drain()));
                     let credits = production::credits_for_owner(sim, hname);
+                    let dbg = if *is_human {
+                        format!(" {}", sim.player_rts_debug_summary(*hid))
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "  [{hname} human={is_human}] $={credits} pwr={pout}/{pdrain} defeated={} blds={blds:?} units={units:?}",
+                        "  [{hname} human={is_human}] $={credits} pwr={pout}/{pdrain} defeated={} blds={blds:?} units={units:?}{dbg}",
                         house.is_defeated()
                     );
                 }
@@ -10272,6 +11333,7 @@ mod tests {
             .iter()
             .filter(|(_, _, is_h)| !*is_h)
             .all(|(id, _, _)| sim.houses[id].is_defeated());
+        eprintln!("1v1 RESULT: human_defeated={human_defeated} enemy_defeated={enemy_defeated}");
         assert!(
             !human_defeated,
             "delegated Player AI should not be defeated by Hard AI on Arctic Circle"
