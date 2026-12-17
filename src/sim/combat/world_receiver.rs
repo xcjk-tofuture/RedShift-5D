@@ -752,6 +752,28 @@ pub(crate) fn apply_area_damage_excluding_allies_of(
     exclude_allies_of: Option<InternedId>,
     effects: &mut FrameEffects<'_>,
 ) -> AreaDamageApply {
+    apply_area_damage_filtered(
+        world, rules, overlay_registry, impact, damage, warhead, affects_tiberium,
+        origin, exclude_allies_of, None, effects,
+    )
+}
+
+/// A manual projectile already committed the primary hit through the
+/// single-target receiver. Do not damage that same entity again on splash.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_area_damage_filtered(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    impact: ProjectileCoord,
+    damage: i32,
+    warhead: &WarheadType,
+    affects_tiberium: bool,
+    origin: (u64, Option<InternedId>, InternedId),
+    exclude_allies_of: Option<InternedId>,
+    direct_hit: Option<u64>,
+    effects: &mut FrameEffects<'_>,
+) -> AreaDamageApply {
     let mut run = ReceiverRun::default().with_effects(effects);
     let mut pings = Vec::new();
     let (death, crit_active, area_result) = apply_area_damage_in_run_filtered(
@@ -766,6 +788,7 @@ pub(crate) fn apply_area_damage_excluding_allies_of(
         origin,
         None,
         exclude_allies_of,
+        direct_hit,
         &mut pings,
     );
     let navigation = run.finish();
@@ -851,6 +874,7 @@ pub(crate) fn apply_area_damage_in_run_with_target(
         origin,
         area_target,
         None,
+        None,
         pings,
     )
 }
@@ -868,6 +892,7 @@ fn apply_area_damage_in_run_filtered(
     origin: (u64, Option<InternedId>, InternedId),
     area_target: Option<u64>,
     exclude_allies_of: Option<InternedId>,
+    direct_hit: Option<u64>,
     pings: &mut Vec<UnderAttackEvent>,
 ) -> (DeathEffects, bool, AreaDamageResult) {
     let mut area = collect_area_at(
@@ -881,6 +906,11 @@ fn apply_area_damage_in_run_filtered(
         origin,
         run.effects(),
     );
+    if let Some(id) = direct_hit {
+        area.aoe.receivers.retain(|receiver| {
+            !matches!(receiver, combat_aoe::AreaDamageReceiver::Entity(event) if event.target_id == id)
+        });
+    }
     if let Some(shooter_owner) = exclude_allies_of {
         area.aoe.receivers.retain(|receiver| match receiver {
             combat_aoe::AreaDamageReceiver::Entity(event) => !world

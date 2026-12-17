@@ -131,6 +131,26 @@ fn jumpjet_air_pose(phase: f32, piloted: bool) -> (f32, Mat4) {
     (bob, Mat4::IDENTITY)
 }
 
+// The 1P camera can pitch independently of a tank's chassis. Traverse still
+// belongs to the turret. Elevate only an actual barrel about its breech, then
+// transform its calibrated outlet with the identical matrix used for drawing.
+fn first_person_barrel(turret_world: Mat4, look: Vec3, tip: Vec3) -> Mat4 {
+    let local = turret_world.inverse().transform_vector3(look).normalize_or_zero();
+    if local.x <= 0.0 || tip.x <= 0.0 {
+        return Mat4::IDENTITY;
+    }
+    let pivot = Vec3::Z * tip.z;
+    let mut elevation = local.z.atan2(local.x);
+    if elevation < 0.0 {
+        // Leave the end of the tube above the plane supporting this vehicle.
+        elevation = elevation.max(-((tip.z - 3.0) / tip.x).clamp(0.0, 1.0).asin());
+    }
+    let yaw = local.y.atan2(local.x);
+    let trim = if yaw.abs() <= 0.102 { yaw } else { 0.0 };
+    let rot = Mat4::from_rotation_z(trim) * Mat4::from_rotation_y(-elevation);
+    Mat4::from_translation(pivot) * rot * Mat4::from_translation(-pivot)
+}
+
 // Model-local outlet centers for stock models or pre-variant calibration files.
 fn ifv_turret_mount(id: &str, turret: i32) -> Option<(&'static str, [f32; 3])> {
     match (id, turret) {
@@ -1950,11 +1970,8 @@ pub(super) fn render_3d_tactical_pass(
                         || pilot_entity.infantry_sprite_pose().is_some_and(|(d, _)| matches!(d, 3 | 6 | 17 | 24 | 37));
                     vm_owned = Some((vm_key, team_rgb, vm_light, actor, moving));
                 }
-                // While preparing a shot, resolve the very same animated world mount
-                // as the third-person pass. The GLB supplies only the foreground flash.
-                if !infantry || !cam_state.arm_fire_pose || pilot_entity.stable_id() != entity.stable_id() {
-                    continue;
-                }
+                // In 1P the foreground rig owns the firing socket as well as the flash.
+                continue;
             }
             let cat = entity.category();
             let raw_type = interner.resolve(entity.type_ref());
@@ -4029,6 +4046,12 @@ pub(super) fn render_3d_tactical_pass(
                     let rotor_active = is_rotor_unit && !entity.is_fully_deployed();
                     let siege_chopper_rotor_phase = (drawn_upper == "SCHP" && rotor_active)
                         .then(|| (now_secs as f32 * 22.0) + eid_cur as f32);
+                    let barrel_tip = if is_fps_self_1p && is_fps_self_ctrl && cat == EntityCategory::Unit {
+                        world_3d.unit_muzzle_calibration(&drawn_upper)
+                            .or_else(|| world_3d.unit_muzzle_calibration(&raw_upper_vxl))
+                            .filter(|c| c.anchor.eq_ignore_ascii_case("barrel"))
+                            .map(|c| Vec3::from_array(c.primary))
+                    } else { None };
                     let mut push_part = |part: &VoxelPart,
                                          part_tag: u8,
                                          turret_index: i32,
@@ -4223,6 +4246,11 @@ pub(super) fn render_3d_tactical_pass(
                             push_part(t, 1, turret_index, turret_anchor, turret_pose, part_frame);
                         }
                         if let Some(b) = barrel_part {
+                            let turret_pose = if let Some(tip) = barrel_tip {
+                                turret_pose * first_person_barrel(
+                                    turret_anchor * turret_pose, view_proj.row(3).truncate(), tip,
+                                )
+                            } else { turret_pose };
                             let (rec_xy, rec_active) = entity.voxel_recoil();
                             let barrel_spin = if gat_firing {
                                 let spin_spd = match gat_stage {
@@ -5687,7 +5715,14 @@ pub(super) fn render_3d_tactical_pass(
                         let id = MissileTrailId::fps(b.shooter_id, b.start_pos, b.age_ticks, binary_frame);
                         let start = Vec3::from_array(b.start_pos);
                         let rear = p_world - m_dir * p_world.distance(start).min(0.07);
-                        world_3d.vfx.track_missile_trail(id, rear, binary_frame);
+                        if world_3d.vfx.track_missile_trail(id, rear, binary_frame)
+                            && b.age_ticks <= 1 && shooter_upper.as_deref() == Some("FV")
+                            && pname.eq_ignore_ascii_case("AAHeatSeeker2")
+                        {
+                            world_3d.vfx.spawn_weapon_muzzle_vfx(
+                                start, m_dir, WeaponVfxKind::Rocket, b.color, 0.75,
+                            );
+                        }
                     }
                 }
                 ProjectileVisKind::Bomb => {
@@ -7407,18 +7442,10 @@ pub(super) fn render_3d_tactical_pass(
         (None, None)
     };
     let aspect_vm = (viewport_rect[2] as f32 / viewport_rect[3].max(1) as f32).max(0.2);
-    let vm_proj = Mat4::perspective_rh(56.0_f32.to_radians(), aspect_vm, 0.04, 18.0);
-    let inv_vp_vm = view_proj.inverse();
-    let unproject_vm_pt = |vm_pos: Vec3| -> Vec3 {
-        let ndc = vm_proj.project_point3(vm_pos);
-        let p_near = inv_vp_vm.project_point3(Vec3::new(ndc.x, ndc.y, 0.0));
-        let p_far = inv_vp_vm.project_point3(Vec3::new(ndc.x, ndc.y, 0.9));
-        let dir = (p_far - p_near).normalize_or(cam_forward);
-        let depth = (-vm_pos.z * 0.96).clamp(0.75, 2.0);
-        p_near + dir * depth
-    };
-    let vm_muzzle_world = vm_muzzle_view.map(unproject_vm_pt);
-    let vm_muzzle_alt_world = vm_muzzle_alt_view.map(unproject_vm_pt);
+    let vm_proj = crate::render::world_3d::viewmodel_projection(aspect_vm);
+    let project_port = |p| camera_3d::viewmodel_port_world(p, _eye, view_proj, aspect_vm, f32::INFINITY);
+    let vm_muzzle_world = vm_muzzle_view.and_then(project_port);
+    let vm_muzzle_alt_world = vm_muzzle_alt_view.and_then(project_port);
     let mut vm_fx_verts: Vec<FxVertex3D> = Vec::new();
     let mut vm_magnet_target_world: Option<Vec3> = None;
     let mut dirty_sim_bounds: Vec<(u64, [f32; 3], [f32; 3])> = Vec::new();
@@ -7445,7 +7472,12 @@ pub(super) fn render_3d_tactical_pass(
         cam_3d.rendered_heading = fps_view_unit_id.map(|id|
             (id, cam_3d.fps_smooth_body_yaw, cam_3d.fps_smooth_aim_yaw));
         cam_3d.fps_vm_muzzle_third_world = None;
-        if let Some(fps_uid) = fps_view_unit_id
+        cam_3d.fps_local_ports = vm_muzzle_view.zip(vm_muzzle_world)
+            .map(|(first, _)| (first, vm_muzzle_alt_view));
+        if cam_3d.fps_local_ports.is_some() {
+            cam_3d.fps_vm_muzzle_world = vm_muzzle_world;
+            cam_3d.fps_vm_muzzle_alt_world = vm_muzzle_alt_world;
+        } else if let Some(fps_uid) = fps_view_unit_id
             && let Some(&(m1, m2, m3)) = unit_muzzle_tips.get(&fps_uid)
         {
             cam_3d.fps_vm_muzzle_third_world = m3;
@@ -7531,14 +7563,14 @@ pub(super) fn render_3d_tactical_pass(
             0.90,
             false,
         );
-    } else if let Some(mw) = vm_muzzle_world
+    } else if let Some(mw) = vm_muzzle_view
         && !crate::sim::world::fps_specials_a::contact_only(&state.match_state.input.camera_3d.fps_unit_type_upper)
         && !matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(), "CAOS" | "DLPH" | "ZEP" | "SPY")
     {
         let cam_3d = &state.match_state.input.camera_3d;
         let shot_age = now_secs - cam_3d.fps_last_shot_secs;
         let mw = if cam_3d.fps_shot_count.wrapping_sub(1) % 2 == 1 {
-            vm_muzzle_alt_world.unwrap_or(mw)
+            vm_muzzle_alt_view.unwrap_or(mw)
         } else { mw };
         if (0.0..0.075).contains(&shot_age) {
             let fade = 1.0 - (shot_age / 0.075) as f32;
@@ -7549,21 +7581,21 @@ pub(super) fn render_3d_tactical_pass(
             );
             if is_optical_1p {
                 push_star_flare(
-                    &mut fx_add_verts,
-                    mw + cam_forward * 0.05,
-                    0.18 * fade + 0.05,
-                    cam_right,
-                    cam_up,
+                    &mut vm_fx_verts,
+                    mw,
+                    0.095 * fade + 0.024,
+                    Vec3::X,
+                    Vec3::Y,
                     [0.62, 0.94, 1.0, 0.85 * fade],
                     roll,
                 );
             } else {
                 push_muzzle_star(
-                    &mut fx_add_verts,
-                    mw + cam_forward * 0.05,
-                    0.14 * fade + 0.04,
-                    cam_right,
-                    cam_up,
+                    &mut vm_fx_verts,
+                    mw,
+                    0.075 * fade + 0.018,
+                    Vec3::X,
+                    Vec3::Y,
                     [1.0, 0.84, 0.38, 0.85 * fade],
                     roll,
                     5.0,
@@ -7677,6 +7709,21 @@ mod tests {
             }
         }
         assert_ne!(jumpjet_air_pose(0.0, true).0, jumpjet_air_pose(0.35, true).0);
+    }
+
+    #[test]
+    fn first_person_tank_elevation_keeps_the_joint_fixed_and_the_outlet_above_ground() {
+        let basis = vxl_to_world_basis();
+        let tip = Vec3::new(33.03, -0.71, 12.94);
+        let pivot = Vec3::Z * tip.z;
+        for pitch in [-0.15_f32, 0.0, 0.6] {
+            let look = Vec3::new(pitch.cos(), pitch.sin(), 0.);
+            let pose = first_person_barrel(basis, look, tip);
+            assert!(pose.transform_point3(pivot).distance(pivot) < 1e-4);
+            assert!((basis * pose).transform_vector3(Vec3::X).normalize().dot(look) > 0.9999);
+        }
+        let low = first_person_barrel(basis, Vec3::new(0.4,-0.9,0.), tip);
+        assert!(low.transform_point3(tip).z > 2.99);
     }
 
     #[test]

@@ -199,6 +199,7 @@ impl Simulation {
             fps_firing_held: false,
             fps_force_fire_held: false,
             fps_bullets: Vec::new(),
+            fps_salvos: Vec::new(),
             fps_impact_events: Vec::new(),
             fps_impact_seq: 0,
             fps_damage_taken_events: Vec::new(),

@@ -693,6 +693,16 @@ pub struct FpsBullet {
     pub proximity_fuse: f32,
 }
 
+/// The second pair of a four-round FPS salvo stays off the map until it
+/// actually leaves the IFV rack. A single reload covers both pairs.
+#[derive(Debug, Clone)]
+struct FpsSalvo {
+    delay: u8,
+    center: glam::Vec3,
+    facing: u16,
+    rounds: [FpsBullet; 2],
+}
+
 impl FpsBullet {
     /// Psychic control keeps its hit feedback and the capture owner's link.
     /// It has no physical tracer, even when aimed at empty space.
@@ -709,6 +719,25 @@ pub enum FpsEmbarkedKind {
     Garrison,
     Bunker,
     Transport,
+}
+
+/// Wall height in world cells. Field-wall tops match push_field_wall_geometry;
+/// modular concrete walls use the straight panel or the higher corner post.
+fn fps_wall_height(name: &str, connections: u8) -> f32 {
+    let straight = matches!(connections & 15, 5 | 10);
+    match name {
+        "GAWALL" if straight => 0.621,
+        "NAWALL" | "NTWALL" if straight => 0.479,
+        "NAWALL" | "NTWALL" => 0.603,
+        "GAFWLL" | "YAWALL" | "YGWALL" if straight => 0.78,
+        "GAFWLL" | "YAWALL" | "YGWALL" => 0.88,
+        "GASAND" => 0.24,
+        "CAFNCB" | "CAFNCW" => 0.52,
+        "CYCL" | "CAKRMW" => 0.58,
+        "BARB" => 0.46,
+        "CAFNCP" => 0.82,
+        _ => 0.955,
+    }
 }
 
 /// Per-shot guidance parameters for a curving/climbing `FpsBullet`.
@@ -893,6 +922,8 @@ pub struct Simulation {
     /// Active physical 3D projectiles fired by the FPS-controlled entity (unhashed, non-serialized).
     #[serde(skip)]
     pub(crate) fps_bullets: Vec<FpsBullet>,
+    #[serde(skip)]
+    fps_salvos: Vec<FpsSalvo>,
     /// Pending 3D bullet impacts for presentation VFX, hitmarkers, and target hit flash.
     #[serde(skip)]
     pub(crate) fps_impact_events: Vec<FpsImpactEvent>,
@@ -970,7 +1001,7 @@ pub struct Simulation {
     /// `OpenTopped=yes` transport, allowing `step_fps_bullets` to dispatch
     /// newly-ready passengers converging on the reticle point.
     #[serde(skip)]
-    pub(crate) fps_open_topped_last_aim: Option<(u64, [f32; 3], [f32; 3], Option<[f32; 3]>)>,
+    pub(crate) fps_open_topped_last_aim: Option<(u64, [f32; 3], [f32; 3], Option<[f32; 3]>, Option<u64>)>,
     /// Factories, the enqueue stamp and the primary-factory flags.
     pub(crate) production: ProductionState,
     /// Live terrain objects and their cell, animation and spawner indexes.
@@ -4000,6 +4031,25 @@ impl Simulation {
         color: [f32; 3],
         is_beam: bool,
     ) -> Option<String> {
+        self.spawn_fps_bullet_with_ports(
+            shooter_id, target_id, origin_xyz, dir_xyz, rules, color, is_beam, None,
+        )
+    }
+
+    /// Both mounted points come from the same drawn pose. Ports only apply
+    /// to weapons with a paired rack, never to a replacement IFV turret.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_fps_bullet_with_ports(
+        &mut self,
+        shooter_id: u64,
+        target_id: Option<u64>,
+        origin_xyz: [f32; 3],
+        dir_xyz: [f32; 3],
+        rules: &RuleSet,
+        color: [f32; 3],
+        is_beam: bool,
+        paired_port: Option<[f32; 3]>,
+    ) -> Option<String> {
         // Unarmed / non-combatant hulls (MCV, Engineer, Spy, miner, deployed
         // refinery, empty BFRT) never invent a phantom round from the LMB.
         if !self.fps_entity_has_combat_weapon(shooter_id, rules)
@@ -4328,7 +4378,12 @@ impl Simulation {
                     .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
                     .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
                 } else if o.gunner {
-                    o.weapon_at(gunner_slot.max(0) as usize)
+                    let slot = gunner_slot.max(0) as usize;
+                    if vet_rank == crate::sim::combat::veterancy::VeterancyRank::Elite {
+                        o.elite_weapon_at(slot).or_else(|| o.weapon_at(slot))
+                    } else {
+                        o.weapon_at(slot)
+                    }
                         .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
                         .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
                 } else if bsub_torpedo_mode {
@@ -4400,7 +4455,7 @@ impl Simulation {
             // fires through its embarked passengers on their independent ROFs;
             // never invent a phantom 28-damage `SA` hull round.
             self.fps_open_topped_last_aim =
-                Some((shooter_id, bullet_origin_preview, dir, aim_world_hint));
+                Some((shooter_id, bullet_origin_preview, dir, aim_world_hint, target_id));
             let fired = self.spawn_open_topped_ready_passengers(
                 shooter_id,
                 bullet_origin_preview,
@@ -4634,7 +4689,7 @@ impl Simulation {
                 0.0_f32,
                 ticks,
                 effective_range_cells * effective_range_cells,
-                raw_dmg.max(95),
+                if bsub_torpedo_mode { raw_dmg } else { raw_dmg.max(95) },
                 cell_spread.max(0.75),
             )
         } else if raw_type_upper == "SCHP" && use_deployed_secondary {
@@ -4855,7 +4910,7 @@ impl Simulation {
         } else {
             origin_xyz
         };
-        self.fps_bullets.push(FpsBullet {
+        let mut primary = FpsBullet {
             shooter_id,
             shooter_house: Some(shooter_owner),
             shooter_owner,
@@ -4888,12 +4943,66 @@ impl Simulation {
             cruise_speed: homing_spec.map_or(0.0, |spec| spec.cruise_speed),
             age_ticks: 0,
             proximity_fuse: homing_spec.map_or(0.0, |spec| spec.proximity_fuse),
-        });
+        };
+        // Both Boomer tubes fire once per trigger at every rank. Only the
+        // elite empty IFV gets a second pair. CruiseLauncher uses its own pool.
+        let ifv_rack = raw_type_upper == "FV" && gunner_slot <= 0 && homing_shot;
+        let paired = bsub_torpedo_mode || ifv_rack;
+        let burst = weapon.map_or(1, |w| w.burst);
+        if paired && burst >= 2 {
+            let tip = glam::Vec3::from_array(bullet_origin);
+            let other = paired_port.map(glam::Vec3::from_array)
+                .filter(|p| p.is_finite() && (p.x - tip.x).hypot(p.z - tip.z) > 0.001)
+                .unwrap_or_else(|| {
+                    // Stock center spacing for callers without a rendered secondary point.
+                    let right = glam::Vec3::new(-dir[2], 0.0, dir[0]).normalize_or(glam::Vec3::Z);
+                    let span = if is_torpedo { -18.4 } else { 11.6 };
+                    tip + right * (span / (30.0 * std::f32::consts::SQRT_2))
+                });
+            let mut secondary = primary.clone();
+            secondary.start_pos = if is_torpedo {
+                self.fps_torpedo_at_surface(other.to_array())
+            } else {
+                other.to_array()
+            };
+            secondary.pos = secondary.start_pos;
+            let aim = target_id.and_then(|id| self.fps_guidance_point(id, rules))
+                .unwrap_or(resolved_aim.1);
+            for round in [&mut primary, &mut secondary] {
+                let mut offset = glam::Vec3::from_array(aim) - glam::Vec3::from_array(round.pos);
+                if is_torpedo {
+                    offset.y = 0.0;
+                }
+                let normal = offset.normalize_or(glam::Vec3::from_array(dir));
+                let speed = if is_torpedo { 1.15 } else { missile_speed };
+                let flare = if is_torpedo { 0.0 } else { vel[1] - dir[1] * missile_speed };
+                let launch = normal * speed + glam::Vec3::Y * flare;
+                round.vel = launch.to_array();
+                round.target_pos = Some(aim);
+                if !is_torpedo {
+                    round.cruise_speed = launch.length();
+                }
+            }
+            if ifv_rack && burst >= 4
+                && vet_rank == crate::sim::combat::veterancy::VeterancyRank::Elite
+                && let Some((center, facing)) = self.fps_rack_pose(&primary)
+            {
+                self.fps_salvos.push(FpsSalvo {
+                    delay: 2,
+                    center,
+                    facing,
+                    rounds: [primary.clone(), secondary.clone()],
+                });
+            }
+            self.fps_bullets.extend([primary, secondary]);
+        } else {
+            self.fps_bullets.push(primary);
+        }
         // `OpenTopped=yes` transports with a hull weapon also fire any ready
         // passengers on each passenger's own independent ROF cooldown.
         if obj.is_some_and(|object| object.open_topped) {
             self.fps_open_topped_last_aim =
-                Some((shooter_id, bullet_origin, dir, aim_world_hint));
+                Some((shooter_id, bullet_origin, dir, aim_world_hint, target_id));
             let _ = self.spawn_open_topped_ready_passengers(
                 shooter_id,
                 bullet_origin,
@@ -5048,7 +5157,13 @@ impl Simulation {
                 gravity: 0.0,
                 ticks_left: ticks,
                 max_range_sq: effective_range * effective_range,
-                target_id: None,
+                target_id: if pax_homing {
+                    self.fps_open_topped_last_aim
+                        .filter(|(hull, ..)| *hull == shooter_id)
+                        .and_then(|(_, _, _, _, id)| id)
+                } else {
+                    None
+                },
                 target_pos: Some(converge_pt),
                 homing_turn_rad: if pax_homing { 0.30 } else { 0.0 },
                 climb_ticks: if pax_homing { 3 } else { 0 },
@@ -6580,6 +6695,92 @@ impl Simulation {
         );
     }
 
+    // Aim inside the same live bounds used for swept hit testing below. A
+    // fixed infantry chest height lies completely above a dog or prone unit.
+    fn fps_guidance_point(&self, id: u64, rules: &RuleSet) -> Option<[f32; 3]> {
+        let e = self.substrate.entities.get(id).filter(|e| {
+            e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0
+        })?;
+        let loc = crate::sim::movement::ground_pose::object_location(e, self.resolved_terrain.as_ref());
+        let name = self.interner.resolve(e.type_ref());
+        let (x, z) = if e.category() == EntityCategory::Structure {
+            let (w, h) = rules.object(name).map_or((1, 1), |o| o.foundation.dimensions());
+            (f32::from(e.position.rx()) + f32::from(w) * 0.5,
+             f32::from(e.position.ry()) + f32::from(h) * 0.5)
+        } else {
+            (loc.x as f32 / 256.0, loc.y as f32 / 256.0)
+        };
+        let ground = self.resolved_terrain.as_ref()
+            .and_then(|t| t.cell(x.max(0.) as u16, z.max(0.) as u16))
+            .map_or(0.0, |c| f32::from(c.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD);
+        let y = (loc.z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32
+            * crate::map::terrain::ELEVATION_TO_WORLD).max(ground);
+        let mut center = glam::Vec3::new(x, y, z);
+        if let Some(&(min, max)) = self.fps_entity_local_bounds.get(&id) {
+            center += (glam::Vec3::from_array(min) + glam::Vec3::from_array(max)) * 0.5;
+        } else {
+            center.y += if matches!(name, "ADOG" | "DOG" | "YDOG" | "YADOG") {
+                0.19
+            } else if e.category() == EntityCategory::Infantry && e.air_spatial_bucket().is_some() {
+                0.0
+            } else {
+                0.45
+            };
+        }
+        center.y = center.y.max(ground + 0.06);
+        Some(center.to_array())
+    }
+
+    fn fps_rack_pose(&self, shot: &FpsBullet) -> Option<(glam::Vec3, u16)> {
+        let id = shot.shooter_id;
+        let hull = self.substrate.entities.get(id)?;
+        if !hull.is_live_on_map() || hull.owner() != shot.shooter_owner || hull.lift.swap_active()
+            || self.is_magnet_airborne(id)
+        {
+            return None;
+        }
+        if hull.current_weapon_number() > 0 {
+            return None;
+        }
+        let frame = self.session.binary_frame();
+        let facing = hull.barrel_facing.as_ref().unwrap_or(&hull.body_facing).current(frame);
+        let loc = crate::sim::movement::ground_pose::object_location(hull, self.resolved_terrain.as_ref());
+        Some((glam::Vec3::new(
+            loc.x as f32 / 256.0,
+            loc.z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32
+                * crate::map::terrain::ELEVATION_TO_WORLD,
+            loc.y as f32 / 256.0,
+        ), facing))
+    }
+
+    fn step_fps_salvos(&mut self, rules: &RuleSet) {
+        for salvo in &mut self.fps_salvos {
+            salvo.delay = salvo.delay.saturating_sub(1);
+        }
+        while let Some(i) = self.fps_salvos.iter().position(|s| s.delay == 0) {
+            let salvo = self.fps_salvos.remove(i);
+            let shot = &salvo.rounds[0];
+            let Some((center, facing)) = self.fps_rack_pose(shot) else { continue };
+            let delta = facing.wrapping_sub(salvo.facing) as i16;
+            let turn = glam::Quat::from_rotation_y(-(delta as f32) * std::f32::consts::TAU / 65536.0);
+            let live = shot.target_id.and_then(|id| self.fps_guidance_point(id, rules));
+            for mut round in salvo.rounds {
+                let origin = center + turn * (glam::Vec3::from_array(round.start_pos) - salvo.center);
+                round.start_pos = origin.to_array();
+                round.pos = round.start_pos;
+                if let Some(point) = live.or(round.target_pos) {
+                    let offset = glam::Vec3::from_array(point) - glam::Vec3::from_array(round.pos);
+                    let old = glam::Vec3::from_array(round.vel);
+                    if let Some(direction) = offset.try_normalize() {
+                        round.vel = (direction * old.length()).to_array();
+                    }
+                    round.target_pos = Some(point);
+                }
+                self.fps_bullets.push(round);
+            }
+        }
+    }
+
     /// Advance active FPS 3D projectiles, resolve exact ray-segment collisions against units,
     /// structures, and terrain, and apply authentic warhead/armor damage on impact.
     pub(super) fn step_fps_bullets(
@@ -6673,7 +6874,7 @@ impl Simulation {
             *cd > 0
         });
         if self.fps_firing_held
-            && let Some((tid, orig, d, aim_hint)) = self.fps_open_topped_last_aim
+            && let Some((tid, orig, d, aim_hint, _)) = self.fps_open_topped_last_aim
             && self.fps_controlled_entity == Some(tid)
         {
             let _ = self.spawn_open_topped_ready_passengers(
@@ -6691,6 +6892,7 @@ impl Simulation {
         self.step_fps_magnet_falling(rules, overlay_registry, effects);
         self.step_fps_special_unit_steps(rules, overlay_registry, effects);
         if self.fps_bullets.is_empty() {
+            self.step_fps_salvos(rules);
             return;
         }
 
@@ -6779,62 +6981,34 @@ impl Simulation {
             b.age_ticks = b.age_ticks.saturating_add(1);
             let mut tracked_target: Option<[f32; 3]> = None;
             let mut airburst = false;
+            let mut reached_aim = false;
             if b.homing_turn_rad > 0.0 || b.proximity_fuse > 0.0 {
-                let live_target = b.target_id.and_then(|tid| {
-                    self.substrate.entities.get(tid).and_then(|ent| {
-                        if !ent.lifecycle.object_alive()
-                            || ent.lifecycle.in_limbo()
-                            || ent.health.current() <= 0
-                        {
-                            return None;
-                        }
-                        let xy = crate::sim::movement::ground_pose::position_world_xy(
-                            &ent.position,
-                        );
-                        let z_lep = ent.position.exact_z_leptons().unwrap_or_else(|| {
-                            i32::from(ent.position.z() as i8)
-                                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
-                        });
-                        let y = (z_lep as f32
-                            / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
-                            * crate::map::terrain::ELEVATION_TO_WORLD
-                            + 0.45;
-                        Some([xy[0] as f32 / 256.0, y, xy[1] as f32 / 256.0])
-                    })
-                });
-                if b.target_id.is_some() && live_target.is_none() {
-                    // Keep steering at the last known point after a kill.
+                let live_target = b.target_id.and_then(|tid| self.fps_guidance_point(tid, rules));
+                if let Some(point) = live_target {
+                    b.target_pos = Some(point);
+                } else {
                     b.target_id = None;
                 }
-                tracked_target = live_target.or(b.target_pos);
-                if b.homing_turn_rad > 0.0
-                    && let Some(target) = tracked_target
-                    && b.age_ticks > b.climb_ticks
-                {
-                    let to_t = [
-                        target[0] - b.pos[0],
-                        target[1] - b.pos[1],
-                        target[2] - b.pos[2],
-                    ];
-                    let ahead = to_t[0] * b.vel[0] + to_t[1] * b.vel[1] + to_t[2] * b.vel[2];
-                    let dist = (to_t[0] * to_t[0] + to_t[1] * to_t[1] + to_t[2] * to_t[2]).sqrt();
-                    if b.target_id.is_some() || ahead > 0.0 || dist <= b.cruise_speed * 2.5 {
-                        let speed = if b.cruise_speed > 0.0 {
-                            b.cruise_speed
-                        } else {
-                            (b.vel[0] * b.vel[0]
-                                + b.vel[1] * b.vel[1]
-                                + b.vel[2] * b.vel[2])
-                            .sqrt()
-                            .max(0.5)
-                        };
-                        let eff_turn = if dist < speed * 3.0 {
-                            b.homing_turn_rad.max(1.35)
-                        } else {
-                            b.homing_turn_rad
-                        };
-                        steer_toward(&mut b.vel, b.pos, target, eff_turn, speed);
-                        b.cruise_speed = speed;
+                tracked_target = b.target_pos;
+                if b.homing_turn_rad > 0.0 && let Some(target) = tracked_target {
+                    let to_target = glam::Vec3::from_array(target) - glam::Vec3::from_array(b.pos);
+                    let distance = to_target.length();
+                    let speed = if b.cruise_speed > 0.0 {
+                        b.cruise_speed
+                    } else {
+                        glam::Vec3::from_array(b.vel).length().max(0.5)
+                    };
+                    // At terminal range a fixed turn circle can enclose the
+                    // whole target. Skip any remaining climb, clamp the last
+                    // segment to the moving center, and still sweep it against
+                    // terrain, walls and intervening objects in normal order.
+                    if distance <= speed {
+                        b.vel = to_target.to_array();
+                        reached_aim = true;
+                    } else if distance <= speed * 2.5 {
+                        b.vel = (to_target * (speed / distance)).to_array();
+                    } else if b.age_ticks > b.climb_ticks {
+                        steer_toward(&mut b.vel, b.pos, target, b.homing_turn_rad, speed);
                     }
                 }
             }
@@ -6894,6 +7068,13 @@ impl Simulation {
             if !b.is_sonic
                 && let Some(terrain) = self.resolved_terrain.as_ref()
             {
+                // Same projectile policy as the RTS obstacle walk (0x004CC360).
+                // PsychicControl, InvisibleHigh and guided AA rounds ignore walls.
+                // Melee and synthetic rounds without a projectile still hit cover.
+                let check_walls = b.melee_kind.is_some() || is_torpedo
+                    || rules.projectile(&b.projectile_name).is_none_or(|p| p.subject_to_walls);
+                let walls = self.overlay_grid.as_ref().filter(|_| check_walls);
+                let registry = overlay_registry.unwrap_or_else(|| rules.overlay_registry());
                 let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
                 let steps = (delta_len * 3.0).ceil().clamp(16.0, 96.0) as usize;
                 for s in 1..=steps {
@@ -6908,32 +7089,34 @@ impl Simulation {
                     let dist_from_start_sq = (px - b.start_pos[0]).powi(2)
                         + (py - b.start_pos[1]).powi(2)
                         + (pz - b.start_pos[2]).powi(2);
-                    // Rockets & explosive shells clear the launcher/muzzle before colliding with terrain/walls.
-                    if !is_torpedo
-                        && (b.is_explosive || b.vel[1] > 0.05)
-                        && dist_from_start_sq < 0.90 * 0.90
-                    {
-                        continue;
-                    }
                     let rx = px.floor() as u16;
                     let ry = pz.floor() as u16;
                     if let Some(cell) = terrain.cell(rx, ry) {
                         let ground_y = f32::from(cell.level as i8) * elev_scale;
-                        let has_wall = self
-                            .overlay_grid
-                            .as_ref()
-                            .zip(overlay_registry)
-                            .is_some_and(|(g, reg)| {
-                                g.cell(rx, ry)
-                                    .overlay_id
-                                    .and_then(|oid| reg.flags(oid))
-                                    .is_some_and(|f| f.wall)
-                            });
-                        if has_wall && dist >= 0.08 && py <= ground_y + 0.95 {
+                        // Test the actual height of the shot. A near wall
+                        // cannot be skipped by the launcher's ground clearance.
+                        if let Some(overlay) = walls.map(|grid| grid.cell(rx, ry))
+                            && dist_from_start_sq >= 0.08 * 0.08
+                            && let Some(id) = overlay.overlay_id
+                            && registry.flags(id).is_some_and(|f| f.wall)
+                            && py <= ground_y + fps_wall_height(
+                                registry.name(id).unwrap_or_default(), overlay.overlay_data,
+                            )
+                            && !(rules.allied_wall_transparency
+                                && overlay.wall_owner.is_some_and(|owner| {
+                                    self.house_alliances.is_allied(&self.interner, owner, b.logical_shooter_owner)
+                                }))
+                        {
                             best_t = t;
                             hit_terrain = true;
                             hit_wall_cell = Some((rx, ry));
                             break;
+                        }
+                        if !is_torpedo
+                            && (b.is_explosive || b.vel[1] > 0.05)
+                            && dist_from_start_sq < 0.90 * 0.90
+                        {
+                            continue;
                         }
                         // Tree foliage canopies let shots pass cleanly; only the narrow solid
                         // central trunk (or Ore Drill column) blocks gunfire and tank shells.
@@ -7160,6 +7343,11 @@ impl Simulation {
                 });
             }
 
+            // No physical target remains at a free-aim or lost-lock endpoint.
+            if reached_aim && !reached_max_range && best_t > 1.0 {
+                best_t = 1.0;
+                hit_terrain = true;
+            }
             // The flak fuse wins only when nothing solid was struck first:
             // detonate at the shell's current point against the locked entity
             // (or the air target point).
@@ -7456,7 +7644,7 @@ impl Simulation {
                         z_lep,
                     );
                     let exclude_owner = (!b.force_fire).then_some(effective_shooter_owner);
-                    let _ = crate::sim::combat::world_receiver::apply_area_damage_excluding_allies_of(
+                    let _ = crate::sim::combat::world_receiver::apply_area_damage_filtered(
                         self,
                         rules,
                         overlay_registry,
@@ -7466,6 +7654,7 @@ impl Simulation {
                         true,
                         (b.shooter_id, b.shooter_house, b.warhead_id),
                         exclude_owner,
+                        hit_entity_id,
                         effects,
                     );
                     for (eid, before_hp, epos) in pre_splash {
@@ -7880,6 +8069,8 @@ impl Simulation {
             self.fps_impact_events.drain(0..excess);
         }
         self.fps_bullets = surviving;
+        // Newborn rounds remain at their launch points until the next tick.
+        self.step_fps_salvos(rules);
     }
 
 }

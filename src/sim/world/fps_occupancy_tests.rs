@@ -160,6 +160,75 @@ fn fps_elite_tesla_hits_launch_two_real_fragments_from_the_victim() {
 }
 
 #[test]
+fn fps_racks_use_distinct_ports_and_elite_followup_without_an_extra_trigger() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    for kind in ["FV", "BSUB"] {
+        for elite in [false, true] {
+            let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+            sim.intern_rule_type_ids(rules);
+            sim.resolve_type_handles(rules);
+            if kind == "BSUB" {
+                for x in 10..=20 {
+                    set_fps_shore_cell(&mut sim, rules, x, 16, LandType::Water);
+                }
+            }
+            let id = sim.spawn_object(kind, "Americans", 10, 16, 64, rules).unwrap();
+            if elite {
+                sim.substrate.entities.get_mut(id).unwrap().veterancy.set_elite();
+            }
+            sim.set_fps_controlled_entity(Some(id));
+            sim.set_fps_aim_world_hint(Some([16.5, 0.2, 16.5]));
+            sim.spawn_fps_bullet_with_ports(
+                id, None, [10.5, 0.7, 16.3], [1.0, 0.0, 0.0], rules, [1.0; 3], false,
+                Some([10.5, 0.7, 16.7]),
+            ).unwrap();
+            assert_eq!(sim.fps_bullets.len(), 2, "{kind}");
+            assert_eq!(sim.fps_bullets[0].start_pos[2], 16.3);
+            assert_eq!(sim.fps_bullets[1].start_pos[2], 16.7);
+            assert!(sim.fps_bullets[0].vel[2] > 0. && sim.fps_bullets[1].vel[2] < 0.);
+            if kind == "FV" {
+                assert_eq!(sim.fps_bullets[0].damage, if elite { 116 } else { 25 });
+            }
+            for _ in 0..2 {
+                sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+            }
+            assert_eq!(sim.fps_bullets.len(), if kind == "FV" && elite { 4 } else { 2 }, "{kind} elite={elite}");
+            assert!(sim.fps_salvos.is_empty());
+        }
+    }
+}
+
+#[test]
+fn fps_missile_tracks_a_moving_low_hitbox_through_terminal_flight() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    let id = sim.spawn_object("FV", "Americans", 10, 16, 64, rules).unwrap();
+    let dog = sim.spawn_object("DOG", "Russians", 14, 16, 0, rules).unwrap();
+    let original_hp = sim.substrate.entities.get(dog).unwrap().health.current();
+    sim.update_fps_entity_local_bounds(&[(dog, [-0.15, 0.02, -0.15], [0.15, 0.21, 0.15])]);
+    sim.set_fps_controlled_entity(Some(id));
+    sim.spawn_fps_bullet_with_target(
+        id, Some(dog), [10.5, 0.7, 16.5], [1.0, 0.0, 0.0], rules, [1.0; 3], false,
+    ).unwrap();
+    for tick in 0..18 {
+        sim.substrate.entities.get_mut(dog).unwrap().position
+            .put_world_xy([14 * 256 + 128, 16 * 256 + 128 + tick * 20]);
+        sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+        if sim.fps_impact_events.iter().any(|ev| ev.target_id == Some(dog)) {
+            let damage: i32 = sim.fps_impact_events.iter()
+                .filter(|ev| ev.target_id == Some(dog)).map(|ev| ev.damage_dealt).sum();
+            assert_eq!(sim.substrate.entities.get(dog).unwrap().health.current(), original_hp - damage);
+            return;
+        }
+    }
+    panic!("locked missile failed to intersect the moving dog's bounds");
+}
+
+#[test]
 fn changing_pilots_keeps_each_submarines_own_reload() {
     let (mut sim, rules, _) = fps_shore_fixture();
     for x in 10..=11 {
@@ -942,6 +1011,46 @@ fn fps_bullet_uses_synced_model_local_bounds() {
         after_hp < before_hp,
         "FPS bullet aimed at upper model geometry (y=4.4) must hit synced tight model bounds"
     );
+}
+
+#[test]
+fn wall_interception_follows_the_selected_projectile_and_crossing_height() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let rules = &retail.rules;
+    let registry = rules.overlay_registry();
+    let wall_id = registry.id_for_name("GAWALL").expect("retail wall");
+    for (kind, height, blocked) in [
+        ("YURI", 0.4, false),
+        ("YURIPR", 0.4, false),
+        ("MIND", 0.4, false),
+        ("E1", 0.4, true),
+        ("E1", 1.7, false),
+    ] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+        sim.intern_rule_type_ids(rules);
+        sim.resolve_type_handles(rules);
+        let source = sim.spawn_object(kind, "Americans", 10, 10, 64, rules).unwrap();
+        let tank = sim.spawn_object("HTNK", "Russians", 13, 10, 0, rules).unwrap();
+        let mut grid = OverlayGrid::new(32, 32);
+        grid.place_overlay(11, 10, wall_id, 0);
+        sim.overlay_grid = Some(grid);
+        sim.set_fps_controlled_entity(Some(source));
+        sim.spawn_fps_bullet_with_target(
+            source, Some(tank), [10.5, height, 10.5], [1.0, (0.4 - height) / 3.0, 0.0],
+            rules, [1.0; 3], false,
+        ).expect("shot admitted");
+        for _ in 0..4 {
+            sim.step_fps_bullets(rules, Some(registry), &mut FrameEffects::default());
+        }
+        let impact = sim.fps_impact_events().last().expect("impact");
+        assert_eq!(impact.target_id, (!blocked).then_some(tank), "{kind} at {height}");
+        if kind != "E1" {
+            let target = sim.entities().get(tank).unwrap();
+            assert_eq!(target.seldom.mind_control.controller(), Some(source));
+        }
+    }
 }
 
 #[test]

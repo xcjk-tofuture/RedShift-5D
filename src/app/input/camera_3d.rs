@@ -228,6 +228,9 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_fp_near: f32,
     pub(crate) fps_fp_follow_pitch: bool,
     pub(crate) fps_vm_ads_t: f32,
+    // Foreground rigs render in a separate projection. Keep their local
+    // sockets through input so a turn or scope change cannot reuse an old ray.
+    pub(crate) fps_local_ports: Option<(Vec3, Option<Vec3>)>,
     pub(crate) fps_vm_muzzle_world: Option<Vec3>,
     pub(crate) fps_vm_muzzle_alt_world: Option<Vec3>,
     pub(crate) fps_vm_muzzle_third_world: Option<Vec3>,
@@ -328,6 +331,7 @@ impl Default for Camera3DState {
             fps_fp_near: 0.035,
             fps_fp_follow_pitch: true,
             fps_vm_ads_t: 0.0,
+            fps_local_ports: None,
             fps_vm_muzzle_world: None,
             fps_vm_muzzle_alt_world: None,
             fps_vm_muzzle_third_world: None,
@@ -354,6 +358,26 @@ fn shot_aligned(aim: f32, simulation: f32, rendered: f32) -> bool {
     let tolerance = std::f32::consts::PI / 32.0 + 0.003;
     shortest_angle_diff(simulation, aim).abs() <= tolerance
         && shortest_angle_diff(rendered, aim).abs() <= tolerance
+}
+
+/// Put the foreground socket at arm's reach on its exact screen ray.
+/// The rows of the world VP carry the horizontal and vertical focal scales,
+/// including ADS. Keeping the launch close avoids shooting through a wall
+/// just because the foreground GLB was authored at a larger scale.
+pub(crate) fn viewmodel_port_world(
+    view_pos: Vec3, eye: Vec3, vp: Mat4, aspect: f32, max_depth: f32,
+) -> Option<Vec3> {
+    if !view_pos.is_finite() || view_pos.z >= -0.04 {
+        return None;
+    }
+    let ndc = crate::render::world_3d::viewmodel_projection(aspect).project_point3(view_pos);
+    let x = vp.row(0).truncate();
+    let y = vp.row(1).truncate();
+    let forward = vp.row(3).truncate();
+    let ray = forward + x * (ndc.x / x.length_squared()) + y * (ndc.y / y.length_squared());
+    let depth = (-view_pos.z * 0.23).clamp(0.16, 0.42).min(max_depth.max(0.01));
+    let port = eye + ray * depth;
+    port.is_finite().then_some(port)
 }
 
 fn lerp_angle_rad(cur: f32, target: f32, alpha: f32) -> f32 {
@@ -1123,6 +1147,7 @@ pub(crate) fn possess_fps_unit(
     cam.fps_fp_anchor_turret = false;
     cam.fps_fp_turret_offset_vxl = 0.0;
     cam.fps_fp_clip_head_z = None;
+    cam.fps_local_ports = None;
     cam.fps_vm_muzzle_world = None;
     cam.fps_vm_muzzle_alt_world = None;
     cam.fps_vm_muzzle_third_world = None;
@@ -2248,8 +2273,13 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             })
         && (pt - ray_orig).dot(ray_dir) >= forward_clearance_t
     {
-        let dist = (pt - ray_orig).length().max(forward_clearance_t + 1.5);
-        ray_orig + ray_dir * dist
+        let depth = (pt - ray_orig).dot(ray_dir);
+        let minimum = if state.match_state.input.camera_3d.fps_third_person {
+            forward_clearance_t + 1.5
+        } else {
+            0.10
+        };
+        ray_orig + ray_dir * depth.max(minimum)
     } else if let Some((wx, wz, gy, hit_t)) = ray_intersect_terrain_or_cliff_plateau(
         state
             .match_state
@@ -2277,6 +2307,24 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
         fwd_ray_orig + ray_dir * 45.0
     };
 
+    let cam = &state.match_state.input.camera_3d;
+    let local_ports = cam.fps_local_ports.filter(|_| !cam.fps_third_person);
+    let world_socket = |p| viewmodel_port_world(
+        p, eye, vp_mat, vp[2] / vp[3].max(1.0), (aim_world_pt - eye).dot(ray_dir) * 0.75,
+    );
+    let ports = if let Some((first, other)) = local_ports {
+        world_socket(first).map(|main| (main, other.and_then(world_socket), None))
+    } else {
+        cam.fps_vm_muzzle_world.map(|p| (p, cam.fps_vm_muzzle_alt_world, cam.fps_vm_muzzle_third_world))
+    };
+    let mount = ports.map(|tips| crate::render::world_3d_fx::select_muzzle(tips, cam.fps_shot_count));
+    let paired_port = ports.and_then(|(first, second, third)| {
+        if third.is_some() || cam.fps_garrison_host_id.is_some() {
+            return None;
+        }
+        second.map(|alt| if cam.fps_shot_count % 2 == 0 { alt } else { first })
+            .filter(|p| p.is_finite()).map(|p| p.to_array())
+    });
     let (muzzle_world, turret_dir_opt, snap_turret_yaw) = {
         let cam = &state.match_state.input.camera_3d;
         let right = cam.flat_right();
@@ -2287,12 +2335,6 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             .presentation()
             .and_then(|v| v.simulation.resolved_terrain());
         let base_y = cam.fps_base_world_y.unwrap_or(0.0);
-        let mount = cam.fps_vm_muzzle_world.map(|first| {
-            crate::render::world_3d_fx::select_muzzle(
-                (first, cam.fps_vm_muzzle_alt_world, cam.fps_vm_muzzle_third_world),
-                cam.fps_shot_count,
-            )
-        });
         if let Some(p) = mount.filter(|p| p.is_finite() && cam.fps_garrison_host_id.is_none()) {
             (p, None, None)
         } else if cam.fps_third_person {
@@ -2499,7 +2541,7 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
         rt.simulation
             .set_fps_aim_world_hint(Some(aim_world_pt.to_array()));
         let count_before = rt.simulation.fps_bullets().len();
-        let rep = rt.simulation.spawn_fps_bullet_with_target(
+        let rep = rt.simulation.spawn_fps_bullet_with_ports(
             unit_id,
             aim_target_id,
             spawn_origin.to_array(),
@@ -2507,10 +2549,11 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             &rt.resources.rules,
             tracer_col,
             is_beam,
+            paired_port,
         );
         // Emit only after the simulation accepted a physical round. Its start
         // belongs to the firing frame, even if recoil moves the next frame.
-        if rep.is_some() && (third_person || (unit_cat != EntityCategory::Infantry
+        if rep.is_some() && local_ports.is_none() && (third_person || (unit_cat != EntityCategory::Infantry
             && state.match_state.input.camera_3d.fps_use_model_fp))
             && let Some(renderer) = state.renderer.world_3d_renderer.as_mut()
         {
@@ -2521,6 +2564,11 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
                     || b.is_electric || b.is_repair || b.is_mind_control(&rt.resources.rules)
                     || b.is_sonic || b.projectile_name == "TORP" || unit_type_upper == "ZEP"
                 {
+                    continue;
+                }
+                // The IFV's delayed elite pair is fired by the simulation.
+                // Draw both pairs at the first sample of each launch in the 3D pass.
+                if unit_type_upper == "FV" && b.projectile_name.eq_ignore_ascii_case("AAHeatSeeker2") {
                     continue;
                 }
                 let kind = if b.homing_turn_rad > 0.0 { WeaponVfxKind::Rocket }
@@ -3861,6 +3909,7 @@ pub(crate) fn toggle_fps_third_person(state: &mut AppState) {
         return;
     }
     cam.fps_third_person = !cam.fps_third_person;
+    cam.fps_local_ports = None;
     cam.fps_vm_muzzle_world = None;
     cam.fps_vm_muzzle_alt_world = None;
     cam.fps_vm_muzzle_third_world = None;
@@ -4133,8 +4182,7 @@ pub(super) fn pick_fps_crosshair_target(state: &AppState) -> (Option<u64>, Optio
     let Some((eye, view_proj, viewport)) = active_camera_state_and_vp(state) else {
         return (None, None);
     };
-    let cx = viewport[0] as f32 + viewport[2] as f32 * 0.5;
-    let cy = viewport[1] as f32 + viewport[3] as f32 * 0.5;
+    let (cx, cy) = fps_aim_screen_point(state);
     let cam = &state.match_state.input.camera_3d;
     let entity = pick_entity_id_under_ray(state, cx, cy, cam.fps_unit_id);
     let cell = (|| {
@@ -4606,6 +4654,27 @@ pub(crate) fn entity_in_screen_box(
 #[cfg(all(test, tests_app_input_a_c))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_person_ports_project_to_the_visible_tip_through_turns_and_zoom() {
+        for aspect in [4.0 / 3.0, 16.0 / 9.0, 2.3] {
+            for (yaw, pitch, fov) in [(0.0_f32, 0.0_f32, 62.0_f32), (2.6, -0.65, 26.0), (-1.8, 0.8, 62.0)] {
+                let eye = Vec3::new(145.5, 3.0, 99.4);
+                let forward = Vec3::new(yaw.cos() * pitch.cos(), pitch.sin(), yaw.sin() * pitch.cos());
+                let vp = Mat4::perspective_rh(fov.to_radians(), aspect, 0.10, 210.)
+                    * Mat4::look_at_rh(eye, eye + forward, Vec3::Y);
+                for tip in [Vec3::new(-0.228, -0.136, -0.926), Vec3::new(0.31, -0.18, -1.49)] {
+                    let p = viewmodel_port_world(tip, eye, vp, aspect, 0.4).unwrap();
+                    let q = crate::render::world_3d::viewmodel_projection(aspect).project_point3(tip);
+                    assert!((vp.project_point3(p) - q).truncate().length() < 0.001);
+                    assert!((p - eye).dot(forward) < 0.41);
+                    let aim = eye + forward * 10.;
+                    let ray = (aim - p).normalize();
+                    assert!(vp.project_point3(p + ray * p.distance(aim)).truncate().length() < 0.001);
+                }
+            }
+        }
+    }
 
     #[test]
     fn screen_ray_round_trips_with_world_projection_at_default_and_rotated_yaw() {

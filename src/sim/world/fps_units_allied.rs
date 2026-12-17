@@ -821,17 +821,9 @@ fn spy_interact(
         if unit_id == target_id || !sim.substrate.entities.get(target_id).is_some_and(entity_is_usable) {
             return FpsUnitActionOutcome::done("请选择另一名存活的步兵");
         }
-        // MakeupKit uses Range=-2. Use the spy's sight, not the building interaction radius.
-        let reach = sim.substrate.entities.get(unit_id)
-            .and_then(|e| sim.object_type(e.type_ref(), rules))
-            .map_or(4, |o| o.sight.clamp(4, 255));
-        if !within_reach(sim, rules, unit_id, target_id, (i64::from(reach) * 256).pow(2)) {
-            return FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("距离目标太远".to_string()),
-                ..FpsUnitActionOutcome::default()
-            };
-        }
+        // MakeupKit Range=-2 applies across the map. The camera already
+        // checks the viewer's fog when picking the infantryman. Only the
+        // building branch above requires physical proximity.
         // `InfantryClass::DisguiseAs @ 0x00522700`: the spy wears the
         // target infantryman's own disguise (or its type and owner).
         sim.disguise_as(unit_id, Some(target_id), true, rules);
@@ -3115,6 +3107,25 @@ Warhead=SA
         let refinery = spawn(&mut sim, &rules, "GAREFN", "Americans", 11, 12);
         sim.fps_handle_interact_f(spy, Some(refinery), None, false, &rules, Some(&registry),
             &mut FrameEffects::default());
+        assert!(!is_consumed(&sim, spy));
+    }
+
+    #[test]
+    fn spy_copies_distant_infantry_but_cannot_infiltrate_at_that_distance() {
+        let (mut sim, rules, registry) = scene();
+        let spy = spawn(&mut sim, &rules, "SPY", "Americans", 10, 10);
+        let foe = spawn(&mut sim, &rules, "GI", "Russians", 24, 19);
+        let refinery = spawn(&mut sim, &rules, "GAREFN", "Russians", 22, 22);
+        let act = |sim: &mut Simulation, tid| {
+            sim.fps_handle_interact_f(
+                spy, Some(tid), None, false, &rules, Some(&registry), &mut FrameEffects::default(),
+            )
+        };
+        assert!(act(&mut sim, foe).consumed);
+        let mask = sim.entities().get(spy).unwrap().seldom.disguise.as_ref().unwrap();
+        assert_eq!(mask.type_id(), Some(sim.entities().get(foe).unwrap().type_ref()));
+        assert_eq!(mask.house(), Some(sim.entities().get(foe).unwrap().owner()));
+        assert!(act(&mut sim, refinery).consumed);
         assert!(!is_consumed(&sim, spy));
     }
 

@@ -758,6 +758,7 @@ struct GpuTexturedMesh {
 }
 
 struct GlbNode {
+    right_mount: bool,
     mesh: Option<usize>,
     children: Vec<usize>,
     base_trans: Vec3,
@@ -798,6 +799,23 @@ struct GlbHierarchyMesh {
     /// Payload node indices with optional per-slot bay index (`Some(0)` left/first,
     /// `Some(1)` right/second, or `None` when shared across all bays).
     payload_nodes: Vec<(usize, Option<u8>)>,
+}
+
+pub(crate) fn viewmodel_projection(aspect: f32) -> Mat4 {
+    Mat4::perspective_rh(56.0_f32.to_radians(), aspect.max(0.2), 0.04, 18.0)
+}
+
+// In the eye-local pass, a line parallel to -Z converges to the centre
+// reticle. Rotate the weapon and its gripping hands together about the tip.
+// Authored lateral offsets, ADS, translation recoil and walking bob survive.
+fn sight_correction(socket: Mat4) -> Mat4 {
+    let axis = socket.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    if axis.z > -0.75 {
+        return Mat4::IDENTITY;
+    }
+    let pivot = socket.transform_point3(Vec3::ZERO);
+    let rot = glam::Quat::from_rotation_arc(axis, Vec3::NEG_Z);
+    Mat4::from_rotation_translation(rot, pivot - rot * pivot)
 }
 
 pub struct ViewmodelRenderInput<'a> {
@@ -3577,7 +3595,7 @@ impl World3DRenderer {
             && let Some(Some(vm)) = self.viewmodels.get(vm_key)
         {
             let aspect = (vw as f32 / vh.max(1) as f32).max(0.2);
-            let vm_proj = Mat4::perspective_rh(56.0_f32.to_radians(), aspect, 0.04, 18.0);
+            let vm_proj = viewmodel_projection(aspect);
             let mut vm_cam = *camera;
             vm_cam.combat = Default::default();
             vm_cam.view_proj = vm_proj.to_cols_array_2d();
@@ -3910,6 +3928,39 @@ impl World3DRenderer {
             eval_tree(r, root_parent, &vm.nodes, &trans, &rots, &scales, &mut world_mats);
         }
 
+        let pick_muzzle_pair = |list: &[(String, usize)]| -> (Option<usize>, Option<usize>) {
+            let find_pair = |a: &[&str], b: &[&str]| -> Option<(usize, usize)> {
+                let la = list.iter().find(|(n, _)| a.contains(&n.as_str())).map(|&(_, i)| i)?;
+                let lb = list.iter().find(|(n, _)| b.contains(&n.as_str())).map(|&(_, i)| i)?;
+                Some((la, lb))
+            };
+            if let Some((la, lb)) = find_pair(&["muzzle_l", "l_muzzle"], &["muzzle_r", "r_muzzle"])
+                .or_else(|| find_pair(&["emitter_l"], &["emitter_r"]))
+                .or_else(|| find_pair(&["launch_l"], &["launch_r"]))
+                .or_else(|| find_pair(&["emitter_0"], &["emitter_1"]))
+            {
+                return (Some(la), Some(lb));
+            }
+            let prim = list
+                .iter()
+                .find(|(n, _)| n == "muzzle")
+                .or_else(|| list.iter().find(|(n, _)| n.contains("muzzle")))
+                .or_else(|| list.iter().find(|(n, _)| n.contains("emitter")))
+                .or_else(|| list.iter().find(|(n, _)| n.contains("launch")))
+                .or_else(|| list.iter().find(|(n, _)| n.ends_with("_mount")))
+                .or_else(|| list.iter().find(|(n, _)| n == "sight"))
+                .map(|&(_, idx)| idx);
+            (prim, None)
+        };
+        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes);
+        if inp.infantry.is_some() && let Some(first) = prim_idx {
+            let left = sight_correction(world_mats[first]);
+            let right = alt_idx.map(|idx| sight_correction(world_mats[idx])).unwrap_or(left);
+            for (mat, node) in world_mats.iter_mut().zip(&vm.nodes) {
+                *mat = if node.right_mount { right } else { left } * *mat;
+            }
+        }
+
         let reloading_rocket_vm = (0.0..1.35).contains(&inp.firing_age_secs) && is_missile_spawner;
         for (node_idx, node) in vm.nodes.iter().enumerate() {
             if is_missile_spawner
@@ -3959,31 +4010,6 @@ impl World3DRenderer {
         }
 
         self.vm_sun_dir_view = inp.sun_dir_view;
-        let pick_muzzle_pair = |list: &[(String, usize)], parity: bool| -> (Option<usize>, Option<usize>) {
-            let find_pair = |a: &[&str], b: &[&str]| -> Option<(usize, usize)> {
-                let la = list.iter().find(|(n, _)| a.contains(&n.as_str())).map(|&(_, i)| i)?;
-                let lb = list.iter().find(|(n, _)| b.contains(&n.as_str())).map(|&(_, i)| i)?;
-                Some((la, lb))
-            };
-            if let Some((la, lb)) = find_pair(&["muzzle_l", "l_muzzle"], &["muzzle_r", "r_muzzle"])
-                .or_else(|| find_pair(&["emitter_l"], &["emitter_r"]))
-                .or_else(|| find_pair(&["launch_l"], &["launch_r"]))
-                .or_else(|| find_pair(&["emitter_0"], &["emitter_1"]))
-            {
-                return if parity { (Some(lb), Some(la)) } else { (Some(la), Some(lb)) };
-            }
-            let prim = list
-                .iter()
-                .find(|(n, _)| n == "muzzle")
-                .or_else(|| list.iter().find(|(n, _)| n.contains("muzzle")))
-                .or_else(|| list.iter().find(|(n, _)| n.contains("emitter")))
-                .or_else(|| list.iter().find(|(n, _)| n.contains("launch")))
-                .or_else(|| list.iter().find(|(n, _)| n.ends_with("_mount")))
-                .or_else(|| list.iter().find(|(n, _)| n == "sight"))
-                .map(|&(_, idx)| idx);
-            (prim, None)
-        };
-        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes, false);
         if let Some(m_idx) = prim_idx
             && let Some(mat) = world_mats.get(m_idx)
         {
@@ -6099,6 +6125,103 @@ impl InfantryLook {
     }
 }
 
+/// Original units of the generated first-person rigs. This gives a palm
+/// roughly eleven cells across while leaving the fingers distinguishable.
+const GRIP_CELL: f32 = 0.012;
+
+#[derive(Default)]
+struct GripPart {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+    team: bool,
+}
+
+/// Bake a hand or sleeve once in its own GLB node space. All materials share
+/// one grid so a wrist band cannot flicker against a coplanar sleeve. The
+/// grip pivot, animation channels, equipment and muzzle transforms stay intact.
+fn voxelize_grip(parts: &mut [GripPart]) -> Option<()> {
+    if parts.is_empty() || parts.len() > 255 {
+        return None;
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for vertex in parts.iter().flat_map(|p| &p.vertices) {
+        let pos = Vec3::from_array(vertex.pos);
+        if !pos.is_finite() {
+            return None;
+        }
+        min = min.min(pos);
+        max = max.max(pos);
+    }
+    let dims = ((max - min) / GRIP_CELL).ceil();
+    if dims.min_element() < 1.0 || dims.max_element() > 128.0 {
+        return None;
+    }
+    let origin = (min + max - dims * GRIP_CELL) * 0.5;
+    let [sx, sy, sz] = dims.to_array().map(|d| d as usize);
+    let mut grid = vec![0u16; sx * sy * sz];
+    // Sub-cell sampling catches the thin cuffs, knuckle pads and straps.
+    // Bound the work for malformed or oversized external replacements.
+    let mut remaining = 400_000usize;
+    for (slot, part) in parts.iter().enumerate() {
+        let position = |index: u32| {
+            let p = part.vertices.get(index as usize)?.pos;
+            Some((Vec3::from_array(p) - origin) / GRIP_CELL)
+        };
+        for triangle in part.indices.chunks_exact(3) {
+            let a = position(triangle[0])?;
+            let b = position(triangle[1])?;
+            let c = position(triangle[2])?;
+            let steps = |length: f32| (length * 2.5).ceil().max(1.0) as usize;
+            let rows = steps(a.distance(c).max(b.distance(c)));
+            for row in 0..=rows {
+                let t = row as f32 / rows as f32;
+                let lo = a.lerp(c, t);
+                let hi = b.lerp(c, t);
+                let cols = steps(lo.distance(hi));
+                remaining = remaining.checked_sub(cols + 1)?;
+                for col in 0..=cols {
+                    let p = lo.lerp(hi, col as f32 / cols as f32);
+                    let [x, y, z] = p.to_array().map(|v| v as usize);
+                    let index = (x.min(sx - 1) * sy + y.min(sy - 1)) * sz + z.min(sz - 1);
+                    let cell = &mut grid[index];
+                    if *cell == 0 || !parts[usize::from(*cell >> 8) - 1].team {
+                        *cell = ((slot + 1) as u16) << 8;
+                    }
+                }
+            }
+        }
+    }
+    let (faces, _) = build_greedy_voxel_geometry(&grid, [sx, sy, sz], [GRIP_CELL; 3], 0);
+    if faces.is_empty() {
+        return None;
+    }
+    for part in &mut *parts {
+        part.vertices.clear();
+        part.indices.clear();
+    }
+    for quad in faces.chunks_exact(4) {
+        let slot = quad[0].color_index as usize - 1;
+        let part = &mut parts[slot];
+        let corner = |i: usize| Vec3::from_array(quad[i].pos);
+        let normal = (corner(1) - corner(0))
+            .cross(corner(3) - corner(0))
+            .normalize()
+            .to_array();
+        let base = part.vertices.len() as u32;
+        for v in quad {
+            part.vertices.push(MeshVertex {
+                pos: (origin + Vec3::from_array(v.pos)).to_array(),
+                normal,
+                uv: [0.5; 2],
+            });
+        }
+        part.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Some(())
+}
+
 fn load_viewmodel_glb_from_disk(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -6244,7 +6367,10 @@ fn load_viewmodel_glb_from_disk(
             node.get("mesh").and_then(|m| m.as_u64()) == Some(mesh_idx as u64))
             .and_then(|n| n.get("name")?.as_str()).unwrap_or("").to_ascii_lowercase();
         let forearm = node.contains("forearm");
-        let hand = node.contains("hand_") || node.starts_with("arm_");
+        let hand = node.contains("hand_") || node.starts_with("arm_") || node == "arm";
+        let mut bake_grip = fitted_gloves && (forearm || hand);
+        let mut parts = Vec::new();
+        let mut surfaces = Vec::new();
         let mut prims_out = Vec::new();
         if let Some(prims) = mesh.get("primitives").and_then(|p| p.as_array()) {
             for prim in prims {
@@ -6374,28 +6500,40 @@ fn load_viewmodel_glb_from_disk(
                 if verts.is_empty() || indices.is_empty() {
                     continue;
                 }
+                bake_grip &= tex_bv_idx.is_none() && !is_blend;
                 let texture = batch.create_mipmapped_linear_texture_on_device(device, queue, &rgba, tw, th);
-                let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("world_3d_vm_vbuf"),
-                    contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("world_3d_vm_ibuf"),
-                    contents: bytemuck::cast_slice(&indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-                prims_out.push(GpuViewmodelPrimitive {
-                    vbuf,
-                    ibuf,
-                    index_count: indices.len() as u32,
-                    texture,
-                    is_team_color,
-                    material,
-                    is_blend,
-                    alpha,
-                });
+                parts.push(GripPart { vertices: verts, indices, team: is_team_color });
+                surfaces.push((texture, material, is_blend, alpha));
             }
+        }
+        if bake_grip {
+            // The original GLB remains usable if an unsupported mesh is encountered.
+            let _ = voxelize_grip(&mut parts);
+        }
+        for (part, (texture, material, is_blend, alpha)) in parts.into_iter().zip(surfaces) {
+            if part.indices.is_empty() {
+                continue;
+            }
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world_3d_vm_vbuf"),
+                contents: bytemuck::cast_slice(&part.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world_3d_vm_ibuf"),
+                contents: bytemuck::cast_slice(&part.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            prims_out.push(GpuViewmodelPrimitive {
+                vbuf,
+                ibuf,
+                index_count: part.indices.len() as u32,
+                texture,
+                is_team_color: part.team,
+                material,
+                is_blend,
+                alpha,
+            });
         }
         meshes.push(prims_out);
     }
@@ -6438,6 +6576,7 @@ fn load_viewmodel_glb_from_disk(
             };
             payload_nodes.push((n_idx, slot_opt));
         }
+        let right_mount = name_lc.starts_with("r_") || name_lc.ends_with("_r");
         if name_lc.contains("muzzle")
             || name_lc.contains("emitter")
             || name_lc.contains("launch")
@@ -6487,6 +6626,7 @@ fn load_viewmodel_glb_from_disk(
             (s, r, t)
         };
         nodes.push(GlbNode {
+            right_mount,
             mesh,
             children,
             base_trans,
@@ -6585,6 +6725,30 @@ mod tests {
     use super::*;
     use crate::assets::hva_file::HvaFile;
     use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn grip_keeps_the_team_patch_and_emits_flat_voxel_faces() {
+        let plate = |x: f32, team: bool| GripPart {
+            vertices: [[x, 0., 0.], [x + 0.028, 0., 0.012], [x, 0.048, 0.012]]
+                .map(|pos| MeshVertex { pos, normal: [0.; 3], uv: [0.; 2] }).to_vec(),
+            indices: vec![0, 1, 2],
+            team,
+        };
+        let mut parts = [plate(-0.016, true), plate(0.0, false)];
+        voxelize_grip(&mut parts).unwrap();
+        for part in &parts {
+            assert!(!part.indices.is_empty());
+            for v in &part.vertices {
+                let n = Vec3::from_array(v.normal);
+                assert!((n.abs().element_sum() - 1.0).abs() < 1e-6);
+                assert!((-0.0221..0.0341).contains(&v.pos[0]));
+            }
+        }
+        let mut invalid = [plate(0.0, false)];
+        invalid[0].indices[0] = 100;
+        assert!(voxelize_grip(&mut invalid).is_none());
+        assert_eq!(invalid[0].vertices.len(), 3);
+    }
 
     #[test]
     #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
@@ -7147,7 +7311,12 @@ mod tests {
                         let left = renderer.active_viewmodel_muzzle_view().unwrap();
                         let right = renderer.active_viewmodel_muzzle_alt_view().unwrap();
                         assert!(left.x * right.x < 0. && (left.x - right.x).abs() > 0.45);
-                        assert_eq!(left.x > 0., shot == 2);
+                        // Socket order stays stable. select_muzzle owns alternation.
+                        assert!(left.x < right.x);
+                        let picked = crate::render::world_3d_fx::select_muzzle(
+                            (left, Some(right), None), u32::from(shot == 2),
+                        );
+                        assert_eq!(picked.x > 0., shot == 2);
                     }
                     specimens.extend_from_slice(&draws);
                     aim = eye - Vec3::Z;

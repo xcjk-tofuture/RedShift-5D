@@ -1460,15 +1460,17 @@ impl Vfx3dState {
         });
     }
 
-    pub(crate) fn track_missile_trail(&mut self, id: MissileTrailId, rear: Vec3, frame: u32) {
+    /// True only on the first sample for this launch, independent of FPS.
+    pub(crate) fn track_missile_trail(&mut self, id: MissileTrailId, rear: Vec3, frame: u32) -> bool {
         if !rear.is_finite() {
-            return;
+            return false;
         }
         let points = self.missile_trails.entry(id).or_default();
+        let first = points.is_empty();
         if let Some(last) = points.back_mut() {
             if last.frame == frame {
                 last.pos = rear;
-                return;
+                return false;
             }
             // Never join a reappearing missile across a long visibility gap.
             // An embarked GGI round travels 3.6 cells per tick. A three-cell
@@ -1479,7 +1481,7 @@ impl Vfx3dState {
                 points.clear();
             } else if rear.distance_squared(last.pos) < 1e-6 {
                 last.frame = frame;
-                return;
+                return false;
             }
         }
         if points.len() == TRAIL_SAMPLES {
@@ -1490,6 +1492,7 @@ impl Vfx3dState {
             frame,
             time: self.last_time_secs.unwrap_or_default(),
         });
+        first
     }
 
     pub(crate) fn append_missile_trails(
@@ -2941,6 +2944,20 @@ mod tests {
             push_flak_streak(&mut out, Vec3::ZERO, Vec3::X * x, Vec3::X, aa, [Vec3::Z, Vec3::X, Vec3::Y]);
             assert!((out[0].pos[0] - tail).abs() < 1e-5);
             assert_eq!(out[0].color[2] == 1.0, aa);
+        }
+    }
+
+    #[test]
+    fn elite_ifv_flashes_once_for_each_port_in_both_pairs() {
+        let mut fx = Vfx3dState::default();
+        for frame in [5, 7] {
+            for side in [-0.14, 0.14] {
+                let p = Vec3::X * side;
+                let id = MissileTrailId::fps(4, p.to_array(), 0, frame);
+                assert!(fx.track_missile_trail(id, p, frame));
+                assert!(!fx.track_missile_trail(id, p, frame));
+                assert!(!fx.track_missile_trail(id, p + Vec3::Z, frame + 1));
+            }
         }
     }
 
