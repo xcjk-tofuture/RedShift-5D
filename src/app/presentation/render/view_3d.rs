@@ -161,6 +161,20 @@ fn ifv_turret_mount(id: &str, turret: i32) -> Option<(&'static str, [f32; 3])> {
     }
 }
 
+/// The viewmodel can use a different projection from the world. Its projected
+/// socket takes precedence over the hull only for this pilot's own weapon.
+fn pilot_launch_tip(
+    shooter: Option<u64>, pilot: Option<u64>, offset: Option<u8>, shot_count: u32,
+    ports: Option<crate::render::world_3d_fx::MuzzleTips>,
+) -> Option<Vec3> {
+    if shooter? != pilot? {
+        return None;
+    }
+    let shot = shot_count.saturating_sub(1).wrapping_add(u32::from(offset?));
+    let tip = crate::render::world_3d_fx::select_muzzle(ports?, shot);
+    tip.is_finite().then_some(tip)
+}
+
 // Spawned rockets are full aircraft models. Only small ordnance with the
 // native line-trail flag or a DRAGON / MEDUSA sprite gets a white ribbon.
 fn small_missile_trail(name: &str, image: Option<&str>, line: bool) -> bool {
@@ -1318,6 +1332,13 @@ pub(super) fn render_3d_tactical_pass(
     };
     let network = state.match_state.session_mode().is_network();
     let fps_mode_active = state.match_state.input.camera_3d.fps_active && !network;
+    // Delay geometry until the firing animation has supplied this frame's ports.
+    let mut pilot_impacts = Vec::new();
+    let pilot = fps_unit_id.filter(|id| {
+        let cam = &state.match_state.input.camera_3d;
+        cam.fps_active && !cam.fps_third_person && cam.fps_garrison_host_id.is_none()
+            && Some(*id) == fps_view_unit_id
+    });
     for (ev, extra_sound) in new_impacts {
         let from = Vec3::from_array(ev.start_pos);
         let to = Vec3::from_array(ev.hit_pos);
@@ -1349,10 +1370,17 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 WeaponVfxKind::Prism
             };
-            world_3d
-                .vfx
-                .spawn_weapon_shot_vfx(from, to, beam_kind, ev.color);
+            if pilot.is_some() && ev.shooter_id == pilot && ev.launch_port.is_some() {
+                pilot_impacts.push((ev, Some(beam_kind)));
+            } else {
+                world_3d.vfx.spawn_weapon_shot_vfx(from, to, beam_kind, ev.color);
+            }
         } else if to_visible {
+            if pilot.is_some() && ev.shooter_id == pilot && ev.launch_port.is_some()
+                && from_visible && !ev.is_beam && !ev.sonic && !ev.missile
+            {
+                pilot_impacts.push((ev, None));
+            }
             if ev.is_explosive {
                 let imp_kind = match fps_unit_vfx_kind {
                     WeaponVfxKind::Rocket
@@ -5669,117 +5697,7 @@ pub(super) fn render_3d_tactical_pass(
         }
         world_3d.vfx.prune_projectiles(&live_proj_ids);
 
-        // 3a. Live FPS-fired projectiles: real 3D missile darts / voxel rockets,
-        // falling bombs, flak tracers and short shell tracers. Beams, electric
-        // bolts and prism lasers keep their dedicated beam pass above and are
-        // skipped here so nothing is drawn twice.
-        for (idx, b) in sim.fps_bullets().iter().enumerate() {
-            hidden_3d_effect_ids.insert(crate::app::presentation::instances::fps_bullet_draw_id(idx));
-            if b.is_sonic || b.is_mind_control(&rt.resources.rules) || b.melee_kind.is_some() || b.is_beam || b.is_electric || b.is_prism {
-                continue;
-            }
-            let pname = b.projectile_name.as_str();
-            let p_world = Vec3::from_array(b.pos);
-            if network && !pos_fog_visible(p_world) {
-                continue;
-            }
-            let vel = Vec3::from_array(b.vel);
-            let m_dir = vel.normalize_or(Vec3::Y);
-            let ptype = rules.and_then(|r| r.projectile(pname));
-            let shooter_upper = frame
-                .object(b.shooter_id)
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                .or_else(|| {
-                    sim.entities()
-                        .get(b.shooter_id)
-                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                });
-            let vis_kind =
-                classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref());
-            match vis_kind {
-                ProjectileVisKind::Torpedo => {
-                    let tail = p_world - m_dir * 0.85;
-                    let tip = p_world + m_dir * 0.18;
-                    push_tapered_streak(
-                        &mut fx_add_verts,
-                        tail,
-                        tip,
-                        cam_forward,
-                        0.13,
-                        [0.46, 0.94, 1.0, 0.84],
-                    );
-                    if emit_smoke_tick {
-                        world_3d.vfx.spawn_projectile_trail_styled(
-                            p_world,
-                            vel,
-                            [0.76, 0.95, 1.0],
-                            false,
-                            SmokeStyle::WaterSplash,
-                        );
-                    }
-                }
-                ProjectileVisKind::Missile => {
-                    push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
-                        p_world, m_dir, now_secs as f32, 1.0, [0.72, 0.76, 0.78]);
-                    if small_missile_trail(&pname.to_ascii_uppercase(),
-                        ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
-                    {
-                        let id = MissileTrailId::fps(b.shooter_id, b.start_pos, b.age_ticks, binary_frame);
-                        let start = Vec3::from_array(b.start_pos);
-                        let rear = p_world - m_dir * p_world.distance(start).min(0.07);
-                        if world_3d.vfx.track_missile_trail(id, rear, binary_frame)
-                            && b.age_ticks <= 1 && shooter_upper.as_deref() == Some("FV")
-                            && pname.eq_ignore_ascii_case("AAHeatSeeker2")
-                        {
-                            world_3d.vfx.spawn_weapon_muzzle_vfx(
-                                start, m_dir, WeaponVfxKind::Rocket, b.color, 0.75,
-                            );
-                        }
-                    }
-                }
-                ProjectileVisKind::Bomb => {
-                    let heading = if shooter_upper.as_deref() == Some("ZEP") {
-                        frame.object(b.shooter_id).map(|e| {
-                            let step = (vxl_raster::voxel_facing_step_u16(e.pose.body) & 31) as u8;
-                            (basis * voxel_body_facing(step)).transform_vector3(Vec3::X).normalize_or(Vec3::X)
-                        }).unwrap_or(Vec3::X)
-                    } else { m_dir };
-                    push_falling_bomb_3d(&mut fx_solid_verts, p_world, heading, 0.95);
-                }
-                ProjectileVisKind::Flak => {
-                    let aa = shooter_upper.as_deref() == Some("HTK")
-                        && (ptype.is_some_and(|p| p.aa) || m_dir.y > 0.08);
-                    push_flak_streak(
-                        &mut fx_add_verts, Vec3::from_array(b.start_pos),
-                        p_world, m_dir, aa, [cam_forward, cam_right, cam_up],
-                    );
-                }
-                ProjectileVisKind::Shell => {
-                    // Ordinary bullet / cannon round: a crisp tapered direction-aligned tracer streak.
-                    let len = if b.is_explosive { 0.48 } else { 0.36 };
-                    let tail = p_world - m_dir * p_world.distance(Vec3::from_array(b.start_pos)).min(len);
-                    let tip = p_world + m_dir * 0.06;
-                    push_tapered_streak(
-                        &mut fx_add_verts,
-                        tail,
-                        tip,
-                        cam_forward,
-                        if b.is_explosive { 0.032 } else { 0.019 },
-                        [b.color[0], b.color[1], b.color[2], 0.96],
-                    );
-                    push_glow_disc(
-                        &mut fx_add_verts,
-                        p_world,
-                        0.085,
-                        cam_right,
-                        cam_up,
-                        [1.0, 0.94, 0.72, 0.82],
-                    );
-                }
-            }
-        }
-
-        // 3b. World / AI FireEvents (instant/hitscan bullets, MGs, fast shells, Tesla/Prism/AA)
+        // 3a. World / AI FireEvents (instant/hitscan bullets, MGs, fast shells, Tesla/Prism/AA)
         for ev in &pending_fire_events {
             if Some(ev.attacker_id) == fps_unit_id && directly_controlled {
                 continue;
@@ -6106,6 +6024,269 @@ pub(super) fn render_3d_tactical_pass(
             )
         })
     };
+    let vm_input = if state.match_state.input.camera_3d.fps_active
+        && !state.match_state.input.camera_3d.fps_third_person
+        && (!state.match_state.input.camera_3d.fps_use_model_fp || !fps_self_rendered_3d)
+        && !(state.match_state.input.camera_3d.fps_ads_held
+            && state.match_state.input.camera_3d.is_sniper_unit())
+    {
+        vm_owned.as_ref().map(|(vm_key, team_rgb, light_tint, actor, moving)| {
+            let sprinting = state
+                .match_state
+                .input
+                .keys_held
+                .contains(&winit::keyboard::KeyCode::ShiftLeft)
+                || state
+                    .match_state
+                    .input
+                    .keys_held
+                    .contains(&winit::keyboard::KeyCode::ShiftRight);
+            let cam_3d = &state.match_state.input.camera_3d;
+            let fire_age = (now_secs - cam_3d.fps_last_shot_secs) as f32;
+            let firing_age_secs = if (0.0..2.0).contains(&fire_age) {
+                fire_age
+            } else {
+                -1.0
+            };
+            let sun_world = Vec3::new(sun_dir[0], sun_dir[1], sun_dir[2]).normalize();
+            let sun_dir_view = Vec3::new(
+                sun_world.dot(cam_right),
+                sun_world.dot(cam_up),
+                sun_world.dot(cam_forward),
+            )
+            .normalize_or(Vec3::new(0.35, 0.85, 0.38));
+            let gat_rotor_speed = cam_3d
+                .fps_unit_id
+                .and_then(|uid| {
+                    let rt = state.match_state.sim_runtime.presentation()?;
+                    let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
+                    let obj = rt
+                        .resources
+                        .rules
+                        .object(rt.simulation.interner().resolve(ent.type_ref()))?;
+                    if !obj.is_gattling {
+                        return None;
+                    }
+                    let st = ent.gattling_stage();
+                    let elite = ent.veterancy.rank_kind()
+                        == crate::sim::combat::veterancy::VeterancyRank::Elite;
+                    let cap = obj.gattling_stages.threshold(2, elite).max(1) as f32;
+                    let heat = (ent.gattling_value() as f32 / cap).clamp(0.0, 1.25);
+                    let active_boost =
+                        if (0.0..0.32).contains(&fire_age) || cam_3d.fps_firing_held {
+                            1.0 + heat * 4.5 + (f32::from(st)) * 1.1
+                        } else {
+                            0.45 + heat * 2.5
+                        };
+                    Some(active_boost)
+                })
+                .unwrap_or(1.0);
+            let payload_ready_mask = if matches!(
+                vm_key.as_str(),
+                "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB"
+            ) {
+                cam_3d.fps_unit_id.and_then(|uid| {
+                    let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
+                    let sm = ent.spawn_manager.as_ref()?;
+                    Some(sm.ready_mask())
+                })
+            } else {
+                None
+            };
+            let steady_missile_vm = matches!(
+                vm_key.as_str(),
+                "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB"
+            );
+            crate::render::world_3d::ViewmodelRenderInput {
+                type_key: vm_key.as_str(),
+                infantry: actor.as_deref(),
+                team_rgb: *team_rgb,
+                light_tint: *light_tint,
+                moving: cam_3d.fps_was_moving_keys || (actor.is_some() && *moving),
+                sprinting,
+                firing_age_secs,
+                shot_parity: (cam_3d.fps_shot_count.wrapping_sub(1) & 1) == 1,
+                ads_t: if cam_3d.is_sniper_unit() {
+                    0.0
+                } else {
+                    cam_3d.fps_vm_ads_t
+                },
+                time_secs: now_secs as f32,
+                rotor_speed: gat_rotor_speed,
+                sway_offset: if steady_missile_vm {
+                    [0.0, 0.0]
+                } else {
+                    [
+                        (-cam_3d.fps_smooth_turn_bank * 0.045).clamp(-0.02, 0.02),
+                        0.0,
+                    ]
+                },
+                sun_dir_view,
+                payload_ready_mask,
+            }
+        })
+    } else {
+        None
+    };
+    world_3d.prepare_viewmodel(device, queue, batch_renderer, vm_input.as_ref());
+    let vm_muzzle_view = world_3d.active_viewmodel_muzzle_view();
+    let vm_muzzle_alt_view = world_3d.active_viewmodel_muzzle_alt_view();
+    let aspect_vm = (viewport_rect[2] as f32 / viewport_rect[3].max(1) as f32).max(0.2);
+    let vm_proj = crate::render::world_3d::viewmodel_projection(aspect_vm);
+    let project_port = |p| camera_3d::viewmodel_port_world(p, _eye, view_proj, aspect_vm, f32::INFINITY);
+    let vm_muzzle_world = vm_muzzle_view.and_then(project_port);
+    let vm_muzzle_alt_world = vm_muzzle_alt_view.and_then(project_port);
+
+    let pilot_ports = vm_muzzle_world.map(|p| (p, vm_muzzle_alt_world, None))
+        .or_else(|| unit_muzzle_tips.get(&pilot?).copied());
+    let launch_tip = |shooter, offset| {
+        pilot_launch_tip(shooter, pilot, offset, cam_state.fps_shot_count, pilot_ports)
+    };
+    for (ev, beam) in pilot_impacts {
+        let tip = launch_tip(ev.shooter_id, ev.launch_port);
+        let to = Vec3::from_array(ev.hit_pos);
+        if let Some(kind) = beam {
+            let from = tip.unwrap_or_else(|| Vec3::from_array(ev.start_pos));
+            world_3d.vfx.spawn_weapon_shot_vfx(from, to, kind, ev.color);
+        } else if let Some(from) = tip {
+            world_3d.vfx.fps_launch_streak(from, to, ev.color);
+        }
+    }
+
+    if let (Some(rt), Some(frame)) = (sim_pres, state.match_state.sim_runtime.frame()) {
+        let sim = &rt.simulation;
+        let interner = sim.interner();
+        let binary_frame = sim.session().binary_frame();
+        world_3d.vfx.prune_fps_launches(binary_frame);
+        // 3b. Live FPS-fired projectiles: real 3D missile darts / voxel rockets,
+        // falling bombs, flak tracers and short shell tracers. Beams, electric
+        // bolts and prism lasers keep their dedicated beam pass above and are
+        // skipped here so nothing is drawn twice.
+        for (idx, b) in sim.fps_bullets().iter().enumerate() {
+            hidden_3d_effect_ids.insert(crate::app::presentation::instances::fps_bullet_draw_id(idx));
+            if b.is_sonic || b.is_mind_control(&rt.resources.rules) || b.melee_kind.is_some() || b.is_beam || b.is_electric || b.is_prism {
+                continue;
+            }
+            let pname = b.projectile_name.as_str();
+            let p_world = Vec3::from_array(b.pos);
+            if network && !beam_fog_visible(p_world) {
+                continue;
+            }
+            // Keep authoritative world positions for collision, visibility and
+            // flight after launch. The initial segment alone uses a local socket.
+            let id = MissileTrailId::fps(b.shooter_id, b.start_pos, b.age_ticks, binary_frame);
+            let launch = launch_tip(Some(b.shooter_id), b.launch_port)
+                .filter(|_| b.age_ticks <= 1)
+                .map(|tip| world_3d.vfx.fps_launch_sample(id, tip, b.age_ticks));
+            let start = launch.map_or_else(|| Vec3::from_array(b.start_pos), |(tip, _)| tip);
+            let p_world = if b.age_ticks == 0 { start } else { p_world };
+            let vel = Vec3::from_array(b.vel);
+            let m_dir = if launch.is_some() && b.age_ticks == 1 {
+                (p_world - start).normalize_or(vel.normalize_or(Vec3::Y))
+            } else {
+                vel.normalize_or(Vec3::Y)
+            };
+            let ptype = rules.and_then(|r| r.projectile(pname));
+            let shooter_upper = frame
+                .object(b.shooter_id)
+                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
+                .or_else(|| {
+                    sim.entities()
+                        .get(b.shooter_id)
+                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
+                });
+            let vis_kind =
+                classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref());
+            if let Some((tip, true)) = launch
+                && matches!(vis_kind, ProjectileVisKind::Shell | ProjectileVisKind::Flak)
+            {
+                world_3d.vfx.fps_launch_streak(tip, p_world, b.color);
+            }
+            match vis_kind {
+                ProjectileVisKind::Torpedo => {
+                    let tail = p_world - m_dir * 0.85;
+                    let tip = p_world + m_dir * 0.18;
+                    push_tapered_streak(
+                        &mut fx_add_verts,
+                        tail,
+                        tip,
+                        cam_forward,
+                        0.13,
+                        [0.46, 0.94, 1.0, 0.84],
+                    );
+                    if emit_smoke_tick {
+                        world_3d.vfx.spawn_projectile_trail_styled(
+                            p_world,
+                            vel,
+                            [0.76, 0.95, 1.0],
+                            false,
+                            SmokeStyle::WaterSplash,
+                        );
+                    }
+                }
+                ProjectileVisKind::Missile => {
+                    push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
+                        p_world, m_dir, now_secs as f32, 1.0, [0.72, 0.76, 0.78]);
+                    if small_missile_trail(&pname.to_ascii_uppercase(),
+                        ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
+                    {
+                        let seeded = launch.is_some_and(|(_, first)| first)
+                            && world_3d.vfx.track_missile_trail(id, start, binary_frame.wrapping_sub(1));
+                        let rear = p_world - m_dir * p_world.distance(start).min(0.07);
+                        let fresh = world_3d.vfx.track_missile_trail(id, rear, binary_frame);
+                        if (seeded || fresh)
+                            && b.age_ticks <= 1 && shooter_upper.as_deref() == Some("FV")
+                            && pname.eq_ignore_ascii_case("AAHeatSeeker2")
+                        {
+                            world_3d.vfx.spawn_weapon_muzzle_vfx(
+                                start, m_dir, WeaponVfxKind::Rocket, b.color, 0.75,
+                            );
+                        }
+                    }
+                }
+                ProjectileVisKind::Bomb => {
+                    let heading = if shooter_upper.as_deref() == Some("ZEP") {
+                        frame.object(b.shooter_id).map(|e| {
+                            let step = (vxl_raster::voxel_facing_step_u16(e.pose.body) & 31) as u8;
+                            (basis * voxel_body_facing(step)).transform_vector3(Vec3::X).normalize_or(Vec3::X)
+                        }).unwrap_or(Vec3::X)
+                    } else { m_dir };
+                    push_falling_bomb_3d(&mut fx_solid_verts, p_world, heading, 0.95);
+                }
+                ProjectileVisKind::Flak => {
+                    let aa = shooter_upper.as_deref() == Some("HTK")
+                        && (ptype.is_some_and(|p| p.aa) || m_dir.y > 0.08);
+                    push_flak_streak(
+                        &mut fx_add_verts, start,
+                        p_world, m_dir, aa, [cam_forward, cam_right, cam_up],
+                    );
+                }
+                ProjectileVisKind::Shell => {
+                    // Ordinary bullet / cannon round: a crisp tapered direction-aligned tracer streak.
+                    let len = if b.is_explosive { 0.48 } else { 0.36 };
+                    let tail = p_world - m_dir * p_world.distance(start).min(len);
+                    let tip = p_world + m_dir * 0.06;
+                    push_tapered_streak(
+                        &mut fx_add_verts,
+                        tail,
+                        tip,
+                        cam_forward,
+                        if b.is_explosive { 0.032 } else { 0.019 },
+                        [b.color[0], b.color[1], b.color[2], 0.96],
+                    );
+                    push_glow_disc(
+                        &mut fx_add_verts,
+                        p_world,
+                        0.085,
+                        cam_right,
+                        cam_up,
+                        [1.0, 0.94, 0.72, 0.82],
+                    );
+                }
+            }
+        }
+
+    }
     world_3d.vfx.combat_lights(&mut cam_uniform.combat, shadow_focus.0, &beam_fog_visible);
     // Match the fire event's exact source. A nearby soldier's tip is never
     // a proxy for an unrelated beam, especially in packed formations.
@@ -7335,129 +7516,6 @@ pub(super) fn render_3d_tactical_pass(
             anchor
         })
         .collect();
-    let vm_input = if state.match_state.input.camera_3d.fps_active
-        && !state.match_state.input.camera_3d.fps_third_person
-        && (!state.match_state.input.camera_3d.fps_use_model_fp || !fps_self_rendered_3d)
-        && !(state.match_state.input.camera_3d.fps_ads_held
-            && state.match_state.input.camera_3d.is_sniper_unit())
-    {
-        vm_owned.as_ref().map(|(vm_key, team_rgb, light_tint, actor, moving)| {
-            let sprinting = state
-                .match_state
-                .input
-                .keys_held
-                .contains(&winit::keyboard::KeyCode::ShiftLeft)
-                || state
-                    .match_state
-                    .input
-                    .keys_held
-                    .contains(&winit::keyboard::KeyCode::ShiftRight);
-            let cam_3d = &state.match_state.input.camera_3d;
-            let fire_age = (now_secs - cam_3d.fps_last_shot_secs) as f32;
-            let firing_age_secs = if (0.0..2.0).contains(&fire_age) {
-                fire_age
-            } else {
-                -1.0
-            };
-            let sun_world = Vec3::new(sun_dir[0], sun_dir[1], sun_dir[2]).normalize();
-            let sun_dir_view = Vec3::new(
-                sun_world.dot(cam_right),
-                sun_world.dot(cam_up),
-                sun_world.dot(cam_forward),
-            )
-            .normalize_or(Vec3::new(0.35, 0.85, 0.38));
-            let gat_rotor_speed = cam_3d
-                .fps_unit_id
-                .and_then(|uid| {
-                    let rt = state.match_state.sim_runtime.presentation()?;
-                    let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
-                    let obj = rt
-                        .resources
-                        .rules
-                        .object(rt.simulation.interner().resolve(ent.type_ref()))?;
-                    if !obj.is_gattling {
-                        return None;
-                    }
-                    let st = ent.gattling_stage();
-                    let elite = ent.veterancy.rank_kind()
-                        == crate::sim::combat::veterancy::VeterancyRank::Elite;
-                    let cap = obj.gattling_stages.threshold(2, elite).max(1) as f32;
-                    let heat = (ent.gattling_value() as f32 / cap).clamp(0.0, 1.25);
-                    let active_boost =
-                        if (0.0..0.32).contains(&fire_age) || cam_3d.fps_firing_held {
-                            1.0 + heat * 4.5 + (f32::from(st)) * 1.1
-                        } else {
-                            0.45 + heat * 2.5
-                        };
-                    Some(active_boost)
-                })
-                .unwrap_or(1.0);
-            let payload_ready_mask = if matches!(
-                vm_key.as_str(),
-                "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB"
-            ) {
-                cam_3d.fps_unit_id.and_then(|uid| {
-                    let ent = state.match_state.sim_runtime.frame()?.object(uid)?;
-                    let sm = ent.spawn_manager.as_ref()?;
-                    Some(sm.ready_mask())
-                })
-            } else {
-                None
-            };
-            let steady_missile_vm = matches!(
-                vm_key.as_str(),
-                "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB"
-            );
-            crate::render::world_3d::ViewmodelRenderInput {
-                type_key: vm_key.as_str(),
-                infantry: actor.as_deref(),
-                team_rgb: *team_rgb,
-                light_tint: *light_tint,
-                moving: cam_3d.fps_was_moving_keys || (actor.is_some() && *moving),
-                sprinting,
-                firing_age_secs,
-                shot_parity: (cam_3d.fps_shot_count.wrapping_sub(1) & 1) == 1,
-                ads_t: if cam_3d.is_sniper_unit() {
-                    0.0
-                } else {
-                    cam_3d.fps_vm_ads_t
-                },
-                time_secs: now_secs as f32,
-                rotor_speed: gat_rotor_speed,
-                sway_offset: if steady_missile_vm {
-                    [0.0, 0.0]
-                } else {
-                    [
-                        (-cam_3d.fps_smooth_turn_bank * 0.045).clamp(-0.02, 0.02),
-                        0.0,
-                    ]
-                },
-                sun_dir_view,
-                payload_ready_mask,
-            }
-        })
-    } else {
-        None
-    };
-    let (vm_muzzle_view, vm_muzzle_alt_view) = if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-        world_3d.prepare_viewmodel(
-            &state.renderer.gpu.device,
-            &state.renderer.gpu.queue,
-            &state.renderer.batch_renderer,
-            vm_input.as_ref(),
-        );
-        (
-            world_3d.active_viewmodel_muzzle_view(),
-            world_3d.active_viewmodel_muzzle_alt_view(),
-        )
-    } else {
-        (None, None)
-    };
-    let aspect_vm = (viewport_rect[2] as f32 / viewport_rect[3].max(1) as f32).max(0.2);
-    let vm_proj = crate::render::world_3d::viewmodel_projection(aspect_vm);
-    let project_port = |p| camera_3d::viewmodel_port_world(p, _eye, view_proj, aspect_vm, f32::INFINITY);
-    let vm_muzzle_world = vm_muzzle_view.and_then(project_port);
-    let vm_muzzle_alt_world = vm_muzzle_alt_view.and_then(project_port);
     let mut vm_fx_verts: Vec<FxVertex3D> = Vec::new();
     let mut vm_magnet_target_world: Option<Vec3> = None;
     let mut dirty_sim_bounds: Vec<(u64, [f32; 3], [f32; 3])> = Vec::new();
@@ -7721,6 +7779,18 @@ mod tests {
             }
         }
         assert_ne!(jumpjet_air_pose(0.0, true).0, jumpjet_air_pose(0.35, true).0);
+    }
+
+    #[test]
+    fn pilot_tip_tracks_the_fired_barrel_without_redirecting_passengers_or_other_players() {
+        let ports = Some((Vec3::X, Some(Vec3::Y), Some(Vec3::Z)));
+        let tip = |shooter, port, count| pilot_launch_tip(Some(shooter), Some(8), port, count, ports);
+        assert_eq!(tip(8, Some(0), 1), Some(Vec3::X));
+        assert_eq!(tip(8, Some(1), 1), Some(Vec3::Y));
+        assert_eq!(tip(8, Some(0), 3), Some(Vec3::Z));
+        assert_eq!(tip(9, Some(0), 1), None);
+        assert_eq!(tip(8, None, 1), None);
+        assert_eq!(pilot_launch_tip(Some(8), None, Some(0), 1, ports), None);
     }
 
     #[test]

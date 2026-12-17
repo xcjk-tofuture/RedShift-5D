@@ -4374,6 +4374,7 @@ Warhead=SA
         // Shooting at empty air well above head (rock_world_y + 0.65) must miss,
         // while shooting through the body center (rock_world_y) must connect.
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
+            launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),
             shooter_owner: americans,
@@ -4417,6 +4418,7 @@ Warhead=SA
         );
 
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
+            launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),
             shooter_owner: americans,

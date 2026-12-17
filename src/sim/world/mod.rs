@@ -645,6 +645,9 @@ fn fps_sonic_intersection(
 /// Live 3D projectile fired in standalone FPS mode (unhashed, non-serialized).
 #[derive(Debug, Clone)]
 pub struct FpsBullet {
+    /// Presentation only. Offset from the trigger's active barrel. Passengers
+    /// and non-gun attacks must retain their own world coordinates.
+    pub launch_port: Option<u8>,
     pub shooter_id: u64,
     pub shooter_house: Option<InternedId>,
     pub shooter_owner: InternedId,
@@ -816,6 +819,8 @@ pub(crate) struct FpsAircraftRtbState {
 /// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
 #[derive(Debug, Clone, Copy)]
 pub struct FpsImpactEvent {
+    /// Only direct rounds resolved on the first step need a launch segment.
+    pub launch_port: Option<u8>,
     /// Presentation only. A shared battlefield does not share pilot scores.
     pub shooter_id: Option<u64>,
     pub contact_only: bool,
@@ -3806,6 +3811,7 @@ impl Simulation {
                     );
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        launch_port: None,
                         shooter_id: self.fps_controlled_entity,
                         contact_only: false,
                         secondary_hit: false,
@@ -4943,6 +4949,8 @@ impl Simulation {
             origin_xyz
         };
         let mut primary = FpsBullet {
+            launch_port: (!is_melee && !is_repair && !is_kirov && !is_beag_bomb
+                && !is_ballistic_missile && !is_torpedo).then_some(0),
             shooter_id,
             shooter_house: Some(shooter_owner),
             shooter_owner,
@@ -4992,6 +5000,7 @@ impl Simulation {
                     tip + right * (span / (30.0 * std::f32::consts::SQRT_2))
                 });
             let mut secondary = primary.clone();
+            secondary.launch_port = primary.launch_port.map(|_| 1);
             secondary.start_pos = if is_torpedo {
                 self.fps_torpedo_at_surface(other.to_array())
             } else {
@@ -5160,6 +5169,7 @@ impl Simulation {
             let launch_flare = if pax_homing { 0.60 } else { 0.0 };
             let warhead_id = self.interner.intern(&shot.warhead_name);
             self.fps_bullets.push(FpsBullet {
+                launch_port: None,
                 shooter_id,
                 shooter_house: Some(shooter_owner),
                 shooter_owner,
@@ -5400,6 +5410,7 @@ impl Simulation {
             let launch_flare = if pax_homing { 0.60 } else { 0.0 };
             let warhead_id = self.interner.intern(&shot.warhead_name);
             queued_bullets.push(FpsBullet {
+                launch_port: None,
                 shooter_id: transport_id,
                 shooter_house: Some(shooter_owner),
                 shooter_owner,
@@ -5678,6 +5689,7 @@ impl Simulation {
             target_id.map_or((0, 0), |id| self.fps_target_meta(id, rules));
         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
         self.fps_impact_events.push(FpsImpactEvent {
+            launch_port: None,
             shooter_id: self.fps_controlled_entity,
             contact_only: false,
             secondary_hit: false,
@@ -6044,6 +6056,7 @@ impl Simulation {
                 let (t_val, t_kind) = self.fps_target_meta(tid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    launch_port: None,
                     shooter_id: self.fps_controlled_entity,
                     contact_only: false,
                     secondary_hit: false,
@@ -6423,6 +6436,7 @@ impl Simulation {
                 let (fid_val, fid_kind) = self.fps_target_meta(fid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    launch_port: None,
                     shooter_id: self.fps_controlled_entity,
                     contact_only: false,
                     secondary_hit: false,
@@ -6482,6 +6496,7 @@ impl Simulation {
                     let (under_val, under_kind) = self.fps_target_meta(*under_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        launch_port: None,
                         shooter_id: self.fps_controlled_entity,
                         contact_only: false,
                         secondary_hit: false,
@@ -6532,6 +6547,7 @@ impl Simulation {
                     let (bld_val, bld_kind) = self.fps_target_meta(bld_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        launch_port: None,
                         shooter_id: self.fps_controlled_entity,
                         contact_only: false,
                         secondary_hit: false,
@@ -7392,6 +7408,7 @@ impl Simulation {
                     .map_or(0, |e| e.health.current().max(0));
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    launch_port: None,
                     shooter_id: Some(b.shooter_id),
                     contact_only: false,
                     secondary_hit: true,
@@ -7741,6 +7758,7 @@ impl Simulation {
                             let (s_val, s_kind) = self.fps_target_meta(eid, rules);
                             self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                             self.fps_impact_events.push(FpsImpactEvent {
+                                launch_port: None,
                                 shooter_id: Some(b.shooter_id),
                                 contact_only: b.melee_kind.is_some(),
                                 secondary_hit: true,
@@ -7931,6 +7949,7 @@ impl Simulation {
 
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    launch_port: b.launch_port.filter(|_| b.age_ticks <= 1),
                     shooter_id: Some(b.shooter_id),
                     contact_only: b.melee_kind.is_some(),
                     secondary_hit: mind_control,
@@ -8038,6 +8057,7 @@ impl Simulation {
                         ));
                         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                         self.fps_impact_events.push(FpsImpactEvent {
+                            launch_port: None,
                             shooter_id: Some(b.shooter_id),
                             contact_only: false,
                             secondary_hit: false,
@@ -8116,6 +8136,7 @@ impl Simulation {
                     }
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        launch_port: b.launch_port.filter(|_| b.age_ticks <= 1),
                         shooter_id: Some(b.shooter_id),
                         contact_only: b.melee_kind.is_some(),
                         secondary_hit: mind_control,

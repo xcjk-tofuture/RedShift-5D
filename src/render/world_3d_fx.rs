@@ -119,6 +119,7 @@ fn uses_tracer(kind: WeaponVfxKind) -> bool {
 }
 
 struct FpsShotEffect {
+    launch_only: bool,
     from: Vec3,
     to: Vec3,
     color: [f32; 3],
@@ -332,6 +333,9 @@ pub struct Vfx3dState {
     debris: Vec<DebrisChunk>,
     smoke: Vec<SmokePuff>,
     fps_shots: Vec<FpsShotEffect>,
+    // Freeze the firing pose on the first visible sample. Never drag a
+    // launched projectile around as the pilot turns or the gun recoils.
+    fps_launches: HashMap<MissileTrailId, (Vec3, bool)>,
     rng_seed: u64,
 }
 
@@ -357,6 +361,7 @@ impl Default for Vfx3dState {
             debris: Vec::new(),
             smoke: Vec::new(),
             fps_shots: Vec::new(),
+            fps_launches: HashMap::new(),
             rng_seed: 0x5EED_3D7F_A2B1_C903,
         }
     }
@@ -1241,6 +1246,7 @@ impl Vfx3dState {
             WeaponVfxKind::Rocket | WeaponVfxKind::Torpedo | WeaponVfxKind::Chaos => 0.18,
         };
         self.fps_shots.push(FpsShotEffect {
+            launch_only: false,
             from,
             to,
             color,
@@ -1253,6 +1259,28 @@ impl Vfx3dState {
         if !uses_tracer(kind) {
             self.spawn_weapon_impact_vfx(to, kind, color, false);
         }
+    }
+
+    pub(crate) fn prune_fps_launches(&mut self, frame: u32) {
+        self.fps_launches.retain(|key, _| {
+            matches!(key, MissileTrailId::Fps(_, _, born) if frame.wrapping_sub(*born) <= 1)
+        });
+    }
+
+    pub(crate) fn fps_launch_sample(&mut self, id: MissileTrailId, tip: Vec3, age: u16) -> (Vec3, bool) {
+        let (origin, emitted) = self.fps_launches.entry(id).or_insert((tip, false));
+        let first_step = age == 1 && !*emitted;
+        *emitted |= first_step;
+        (*origin, first_step)
+    }
+
+    /// Bridge the first simulation step, including rounds already resolved
+    /// before draw. The viewmodel and hit event already own flash and impact.
+    pub(crate) fn fps_launch_streak(&mut self, from: Vec3, to: Vec3, color: [f32; 3]) {
+        self.fps_shots.push(FpsShotEffect {
+            launch_only: true, from, to, color, kind: WeaponVfxKind::SmallArms,
+            age: 0.0, duration: 0.055,
+        });
     }
 
     pub fn sync_seen_anims(&mut self, active_anim_ids: &HashSet<u64>) {
@@ -1941,6 +1969,11 @@ impl Vfx3dState {
         for shot in &self.fps_shots {
             let t = (shot.age / shot.duration).clamp(0.0, 1.0);
             let alpha = (1.0 - t).powf(1.25);
+            if shot.launch_only {
+                push_tapered_streak(add_out, shot.from.lerp(shot.to, t), shot.to,
+                    cam_fwd, 0.007, [shot.color[0], shot.color[1], shot.color[2], alpha * 0.85]);
+                continue;
+            }
             match shot.kind {
                 WeaponVfxKind::Tesla => {
                     let phase = (shot.age * 38.0) as i32;
