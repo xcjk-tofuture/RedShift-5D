@@ -1190,6 +1190,7 @@ fn eligible_passenger(
         return false;
     };
     if !entity_is_usable(passenger)
+        || sim.is_network_hero(passenger_id)
         || passenger.passenger_role().is_inside_transport()
         || passenger.passenger_role().is_transport()
     {

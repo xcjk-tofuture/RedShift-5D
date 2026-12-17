@@ -172,8 +172,27 @@ pub(crate) fn order_visual(
     }
 }
 
+pub(crate) fn network_crew(state: &AppState) -> bool {
+    state.match_state.session_mode().is_network()
+        && state.match_state.sim_runtime.presentation()
+            .is_some_and(|rt| rt.simulation.network_crew_active())
+}
+
+pub(crate) fn pilot_source(state: &AppState) -> Option<i8> {
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return None;
+    }
+    state.match_state.sim_runtime.presentation()?.simulation.network_local_fps_source()
+}
+
 pub(crate) fn play_mode(state: &AppState) -> PlayMode {
-    state.match_state.input.control_mode.mode
+    if network_crew(state) {
+        PlayMode::Cooperative
+    } else {
+        state.match_state.input.control_mode.mode
+    }
 }
 
 pub(crate) fn modes_available(state: &AppState) -> bool {
@@ -637,12 +656,29 @@ pub(crate) fn is_campaign_scenario(state: &AppState) -> bool {
 /// In Campaign Cooperative mode, the player can still issue RTS commands directly
 /// without losing AI assistance.
 pub(crate) fn rts_blocks_player_commands(state: &AppState) -> bool {
-    rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit())
+    pilot_source(state).is_some()
+        || (rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit()))
+}
+
+fn pilot_command(payload: &Command) -> bool {
+    use crate::sim::command::{VERA_FPS_INPUT_OPCODE, VERA_FPS_POSSESS_OPCODE};
+    match payload {
+        Command::ExitMatch | Command::OpenOptions => true,
+        Command::SynchronizedRecord { record } => {
+            matches!(record.opcode(), VERA_FPS_POSSESS_OPCODE | VERA_FPS_INPUT_OPCODE)
+        }
+        _ => false,
+    }
 }
 
 /// Keep player RTS commands on the existing issue path. Local selection and
 /// match controls stay usable while the AI is managing the house.
 pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
+    if pilot_source(state).is_some() {
+        // Pilots send only their authenticated input and ordinary menu actions.
+        // The receiving simulation checks this boundary again for every peer.
+        return pilot_command(payload);
+    }
     if !rts_blocks_player_commands(state) {
         return true;
     }
@@ -1205,6 +1241,16 @@ mod tests {
             resolve_hud_button_click(None, AiOrder::RallyForce),
             HudClickAction::IssueOrder(AiOrder::RallyForce)
         );
+    }
+
+    #[test]
+    fn pilot_can_release_but_cannot_issue_base_or_squad_commands() {
+        let release = crate::sim::command::FpsPossessRecord { entity_id: 0, house_id: 0, frame: 0 };
+        assert!(pilot_command(&Command::SynchronizedRecord { record: release.encode().unwrap() }));
+        assert!(pilot_command(&Command::ExitMatch));
+        assert!(!pilot_command(&Command::Stop { entity_id: 12 }));
+        assert!(!pilot_command(&Command::SellBuilding { entity_id: 12 }));
+        assert!(!pilot_command(&Command::Destruct));
     }
 
     #[test]

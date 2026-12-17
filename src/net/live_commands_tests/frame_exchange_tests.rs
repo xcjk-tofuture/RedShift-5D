@@ -1066,6 +1066,56 @@ fn advance_shared_house_pair(
 }
 
 #[test]
+fn shared_crew_udp_accepts_only_the_pilots_claim_and_releases_on_all_peers() {
+    use crate::sim::command::FpsInput;
+    use crate::skirmish_launch::LaunchStartPosition;
+    let (a_live, b_live) = pair(73);
+    let boundaries = [Boundary::new(a_live), Boundary::new(b_live)];
+    let (a, rules, actor) = stop_scene();
+    let (b, _, _) = stop_scene();
+    let mut worlds = [a, b];
+    let mut launch = crate::headless_scenario::battle_session("crew.map", &[]);
+    launch.humans[0].name = "Alpha".into();
+    launch.humans[0].slot.start_position = LaunchStartPosition::Position(0);
+    let mut pilot = launch.humans[0].clone();
+    pilot.raw_slot_index = Some(1);
+    pilot.slot.color_index = 1;
+    pilot.name = "Bravo".into();
+    launch.humans.push(pilot);
+    for (source, sim) in (0..).zip(&mut worlds) {
+        let alpha = sim.interner.get("Alpha").unwrap();
+        sim.session.install_shared_house_sources(vec![0, 0], Some(source));
+        sim.session.set_current_house_for_test(Some(alpha));
+        let slots = crate::sim::scenario_bootstrap::normalized_launch_slots(&launch);
+        sim.install_network_crew(&launch, &slots);
+        assert_eq!(sim.network_local_fps_source(), (source == 1).then_some(1));
+    }
+    let alpha = worlds[1].interner.get("Alpha").unwrap();
+    let claim = worlds[1].encode_fps_possess_record(alpha, Some(actor)).unwrap();
+    assert_eq!(claim.house_id(), 1);
+    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(claim, 0)));
+    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 0..=15);
+    for world in &worlds {
+        assert!(world.is_network_hero(actor));
+        assert_eq!(world.network_pilot_actor(1), Some(actor));
+        assert_eq!(world.network_pilot_actor(0), None);
+    }
+    let movement = FpsInput::Move { x: 1.0, z: 0.0, facing: 16384 };
+    assert!(worlds[0].encode_fps_input_record(alpha, actor, movement).is_none());
+    let input = worlds[1].encode_fps_input_record(alpha, actor, movement).unwrap();
+    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(input, 16)));
+    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 16..=34);
+    assert!(worlds.iter().all(|sim| sim.fps_is_walking(actor)));
+    let release = worlds[1].encode_fps_possess_record(alpha, None).unwrap();
+    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(release, 35)));
+    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 35..=50);
+    for world in &worlds {
+        assert!(!world.is_network_hero(actor));
+        assert!(world.network_pilot_cooldown(1) > 0);
+    }
+}
+
+#[test]
 fn shared_house_udp_keeps_each_sources_third_party_scope() {
     use crate::sim::command::{
         ARCHIVE_OPCODE, ArchiveRecord, Command, IDLE_OPCODE, MEGAMISSION_OPCODE, MegaMissionOrder,

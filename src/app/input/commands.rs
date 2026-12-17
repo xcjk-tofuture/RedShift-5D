@@ -1064,6 +1064,23 @@ pub(crate) fn roundtrip_ordinary_local_megamission(
     }
 }
 
+/// Encode local intent under the same source as possession. The simulation
+/// derives the weapon, muzzle, ranges and resource costs on every machine.
+pub(super) fn schedule_fps_input(
+    state: &mut AppState,
+    actor: u64,
+    input: crate::sim::command::FpsInput,
+) -> Option<u64> {
+    let source = super::control_modes::pilot_source(state)?;
+    let owner = preferred_command_owner(state)?;
+    let sim = &state.match_state.sim_runtime.runtime()?.simulation;
+    if sim.network_pilot_actor(source) != Some(actor) {
+        return None;
+    }
+    let record = sim.encode_fps_input_record(sim.interner().get(&owner)?, actor, input)?;
+    try_schedule_command(state, &owner, Command::SynchronizedRecord { record })
+}
+
 /// Queue a synchronized FPS unit possession/release record (`0` releases).
 pub(crate) fn schedule_fps_possess(
     state: &mut AppState,

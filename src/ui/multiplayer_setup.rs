@@ -56,6 +56,16 @@ const ROOM_ROW_COMBOS: u16 = 0x7000;
 /// guest to the spectators, or a spectator into a free seat.
 pub(crate) const MOVE_TO_SPECTATORS: i32 = 8;
 pub(crate) const GIVE_SEAT: i32 = 9;
+/// Host-only actions on occupied player rows; never network vacancy codes.
+pub(crate) const CREW_OPERATOR: i32 = 10;
+pub(crate) const CREW_AI: i32 = 11;
+pub(crate) const CREW_DAMAGE: i32 = 12;
+pub(crate) const CREW_ARMOR: i32 = 13;
+pub(crate) const CREW_SWITCH: i32 = 14;
+pub(crate) const CREW_DEATH: i32 = 15;
+pub(crate) const CREW_ROF: i32 = 16;
+pub(crate) const CREW_RANGE: i32 = 17;
+pub(crate) const CREW_DEFAULTS: i32 = 18;
 /// VERA-only header rows ([`SetupHeader`]): each one's Join (or Watch)
 /// button and the host's Add AI list, by the row on the page.
 const TEAM_JOIN: u16 = 0x7140;

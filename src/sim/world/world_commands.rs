@@ -279,6 +279,20 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
+        if self.network_crew_active() {
+            if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd) {
+                return false;
+            }
+            if let Command::SynchronizedRecord { record } = cmd
+                && matches!(record.opcode(),
+                    crate::sim::command::VERA_FPS_INPUT_OPCODE | crate::sim::command::VERA_FPS_POSSESS_OPCODE)
+                && (sender != Some(record.house_id())
+                    || !self.network_fps_source(record.house_id())
+                    || self.command_sender_owner(record.house_id()) != self.interner.get(command_owner))
+            {
+                return false;
+            }
+        }
         let fps_unit = self.local_fps_controlled_entity();
         if let Some(id) = fps_unit
             && matches!(cmd, Command::PlanningRecord { record }
@@ -481,6 +495,11 @@ impl Simulation {
                         frame_effects,
                     );
                 }
+                if let Some((actor, input)) = crate::sim::command::FpsInput::decode(record) {
+                    return self.apply_network_input(
+                        record.house_id(), actor, input, rules, overlay_registry, frame_effects,
+                    );
+                }
                 if let Some(event) = crate::sim::command::FpsPossessRecord::decode(record) {
                     let Some(owner) = self.interner.get(command_owner) else {
                         return false;
@@ -495,6 +514,22 @@ impl Simulation {
                         return false;
                     };
                     let entity_id = (event.entity_id != 0).then_some(event.entity_id);
+                    if self.network_crew_active() {
+                        let previous = self.network_pilot_actor(source);
+                        let accepted = self.apply_network_possession(source, owner, entity_id);
+                        if accepted && entity_id != previous && let Some(id) = entity_id {
+                            // Stop through the class setter before the pilot's first input.
+                            // A failed or repeated request must not interrupt an order.
+                            self.assign_null_destination(id, rules, overlay_registry, frame_effects);
+                            let _ = self.assign_target_represented(id, None, rules, frame_effects);
+                            if let Some(e) = self.substrate.entities.get_mut(id) {
+                                e.navigation.clear_nav_list();
+                                e.navigation.stop_moving();
+                                e.navigation.store_nav_com(None);
+                            }
+                        }
+                        return accepted;
+                    }
                     if let Some(id) = entity_id {
                         let Some(ent) = self.substrate.entities.get(id) else {
                             return false;
@@ -1147,6 +1182,7 @@ impl Simulation {
                 // event, before later records may choose another publisher.
                 if let Some(sender) = sender {
                     self.session.retire_network_command_source(sender);
+                    self.retire_crew_source(sender);
                 }
                 if house_left && self.other_undefeated_humans(owner) == 0 {
                     self.flag_house_to_die(owner);
@@ -1237,6 +1273,7 @@ impl Simulation {
                 // REMOVEPLAYER is synchronized source loss, distinct from
                 // DESTRUCT/defeat: a connected WOL observer remains a publisher.
                 self.session.retire_network_command_source(source);
+                self.retire_crew_source(source);
                 true
             }
             // Event4C6ED2 resolves Techno and detaches planning6386E0 above,

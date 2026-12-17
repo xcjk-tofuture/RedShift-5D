@@ -34,7 +34,7 @@ impl Simulation {
         mission: MissionId,
         rules: &RuleSet,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         let now = self.session.binary_frame();
@@ -45,7 +45,7 @@ impl Simulation {
     /// `vt+0x200` then `vt+0x1EC`: the queued mission commences at once when
     /// the member is ready for it.
     pub(super) fn team_member_commence(&mut self, id: u64, rules: &RuleSet) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         if self.mission_ready_to_commence(id, rules) {
@@ -57,7 +57,7 @@ impl Simulation {
     /// `vt+0x3C8` `Assign_Target(NULL)`: `TechnoClass::Assign_Target @
     /// 0x006FCDB0`, Infantry's `0x0051B1F0`.
     pub(super) fn team_member_clear_target(&mut self, id: u64, rules: &RuleSet) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         let _ = self.assign_target_represented(id, None, rules, &mut FrameEffects::default());
@@ -71,7 +71,7 @@ impl Simulation {
         rules: &RuleSet,
         frame_effects: &mut FrameEffects<'_>,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         let _ =
@@ -87,7 +87,7 @@ impl Simulation {
         rules: &RuleSet,
         frame_effects: &mut FrameEffects<'_>,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         let requested = target.map(|target| match target {

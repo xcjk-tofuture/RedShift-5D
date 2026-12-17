@@ -326,7 +326,8 @@ impl MatchSession {
         }
         let launch = self.editable_network_setup()?;
         for human in &mut launch.humans {
-            if human.raw_slot_index.is_some_and(|row| row >= seats) {
+            if let Some(row) = human.raw_slot_index.filter(|&row| row >= seats) {
+                launch.options.host_rules.coop.clear_row(row);
                 human.set_observer(true);
             }
         }

@@ -407,10 +407,18 @@ impl Simulation {
                 // refresh. The live pass commits each object's AI, movement
                 // and lifecycle effects before advancing its cursor; later
                 // steps need only these outcomes.
+                if self.network_crew_active() {
+                    self.execute_crew_orders(rules, overlay_registry, effects);
+                }
                 let object_pass =
                     self.advance_live_object_pass(rules, overlay_registry, effects)?;
-                self.step_fps_direct_control_with_effects(Some(rules), overlay_registry, effects);
-                self.step_fps_bullets(rules, overlay_registry, effects);
+                if self.network_crew_active() {
+                    self.prune_network_possessions();
+                    self.step_network_drivers(rules, overlay_registry, effects);
+                } else {
+                    self.step_fps_direct_control_with_effects(Some(rules), overlay_registry, effects);
+                    self.step_fps_bullets(rules, overlay_registry, effects);
+                }
                 frame.ownership_changed |= object_pass.ownership_changed();
                 inputs.tube_turns = object_pass.tube_turns;
                 frame.spawned_entities |= std::mem::take(&mut self.mission_spawned_entities);
@@ -775,6 +783,9 @@ impl Simulation {
         // frame N. Stored-start timer consumers therefore capture N, and the
         // next admitted advance begins on N+1. Host-provided milliseconds are
         // retained for diagnostics only and never determine the frame.
+        if self.network_crew_active() {
+            self.prune_network_possessions();
+        }
         self.session.commit_native_frame(tick_ms);
         self.enter_frame_step(FrameStep::FrameCommit);
         #[cfg(any(test, feature = "test-support"))]

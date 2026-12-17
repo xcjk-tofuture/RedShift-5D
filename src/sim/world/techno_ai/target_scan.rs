@@ -265,7 +265,7 @@ pub(crate) fn scan(
     ctx: &mut ObjectAiCtx<'_>,
     scan_coord: Option<[i32; 3]>,
 ) -> bool {
-    if sim.fps_controlled_entity == Some(id) || !sim.substrate.entities.contains(id) {
+    if sim.directly_piloted(id) || !sim.substrate.entities.contains(id) {
         return false;
     }
     retaliate_and_scan(
@@ -298,7 +298,7 @@ pub(super) fn passive_acquire_step(
     rules: &RuleSet,
     ctx: &mut ObjectAiCtx<'_>,
 ) {
-    if sim.fps_controlled_entity == Some(id) {
+    if sim.directly_piloted(id) {
         return;
     }
     let Some(entity) = sim.substrate.entities.get(id) else {
@@ -360,7 +360,7 @@ pub(in crate::sim::world) fn passive_block_acts(
     id: u64,
     rules: &RuleSet,
 ) -> bool {
-    if sim.fps_controlled_entity == Some(id) {
+    if sim.directly_piloted(id) {
         return false;
     }
     let Some(entity) = sim.substrate.entities.get(id) else {
@@ -439,7 +439,7 @@ pub(super) fn passive_acquire_gate(
     rules: &RuleSet,
     mission: MissionType,
 ) -> bool {
-    if sim.fps_controlled_entity == Some(id) {
+    if sim.directly_piloted(id) {
         return false;
     }
     let Some(entity) = sim.substrate.entities.get(id) else {

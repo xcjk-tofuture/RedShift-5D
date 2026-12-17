@@ -187,6 +187,8 @@ impl Simulation {
             interner: crate::sim::intern::StringInterner::new(),
             type_tech_levels: TypeTechLevels::default(),
             rule_handles: None,
+            crew: Default::default(),
+            network_drivers: Default::default(),
             player_rts: None,
             player_rts_tier: super::RtsAiTier::Pro,
             fps_controlled_entity: None,

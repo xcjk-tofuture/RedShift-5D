@@ -73,14 +73,26 @@ pub(crate) fn player_help(state: &AppState, view: &SetupView, control: u16) -> O
     let (SetupColumn::Player, row) = SetupColumn::decode(control)? else {
         return None;
     };
-    let badge = view.row_icons.get(row)?.as_ref()?.badge?;
+    let badge = view.row_icons.get(row)?.as_ref()?.badge;
     let row = view.combo(control)?.row;
     let launch = state.match_state.session.network_setup()?;
     let human = launch
         .humans
         .iter()
         .find(|human| human.raw_slot_index == Some(row))?;
-    crate::app::shell_wol::lobby::badge_help(state, &human.name, badge)
+    if !human.is_observer() && state.match_state.session.campaign_room().is_none() {
+        let rules = launch.options.host_rules.coop;
+        return Some(format!(
+            "同出生点最多 4 名 FPS。伤害 {}% 减伤 {}% 射速 {}% 射程 {}% 换人 {}秒 阵亡 {}秒。房主点玩家名设置。",
+            rules.damage_percent,
+            rules.armor_percent,
+            rules.rof_percent,
+            rules.range_percent,
+            rules.switch_seconds,
+            rules.death_seconds,
+        ));
+    }
+    crate::app::shell_wol::lobby::badge_help(state, &human.name, badge?)
 }
 
 /// Whether the local player could press Accept (`SetupView::accept_enabled`).
@@ -343,6 +355,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         host,
         &stock_mode_label,
     );
+    let crew = (!campaign).then(|| launch.network_crew());
     let mut row_icons = std::array::from_fn(|_| None);
     let mut headers = std::array::from_fn(|_| None);
     for visible_row in 0..rows {
@@ -503,6 +516,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     "VERA:QueuedName",
                     &[("place", &place), ("name", &human.name)],
                 ),
+                None if !observer && !campaign => {
+                    let role = match crew
+                        .as_ref()
+                        .and_then(|c| c.as_ref().ok())
+                        .and_then(|c| c.get(index))
+                    {
+                        Some((_, _, true)) => "AI+FPS",
+                        Some((_, true, _)) => "FPS",
+                        Some(_) => "RTS",
+                        None => "?",
+                    };
+                    format!("[{role}] {}", human.name)
+                }
                 None => human.name.clone(),
             })
             .unwrap_or_else(|| {
@@ -623,6 +649,40 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 }
             }
         }
+        if host && !campaign && human.is_some() && !observer {
+            let mut add = |value, text| {
+                players.push(SetupChoice {
+                    value,
+                    text,
+                    swatch: None,
+                    greyed: false,
+                })
+            };
+            add(CREW_OPERATOR, "由该玩家运营 RTS".to_owned());
+            add(CREW_AI, "AI 运营，全员 FPS".to_owned());
+        }
+        if host && !campaign && is_local {
+            let coop = launch.options.host_rules.coop;
+            for (value, text) in [
+                (CREW_DAMAGE, format!("FPS 伤害 {}% ↻", coop.damage_percent)),
+                (CREW_ARMOR, format!("FPS 减伤 {}% ↻", coop.armor_percent)),
+                (CREW_ROF, format!("FPS 射速 {}% ↻", coop.rof_percent)),
+                (CREW_RANGE, format!("FPS 射程 {}% ↻", coop.range_percent)),
+                (
+                    CREW_SWITCH,
+                    format!("换人冷却 {} 秒 ↻", coop.switch_seconds),
+                ),
+                (CREW_DEATH, format!("阵亡冷却 {} 秒 ↻", coop.death_seconds)),
+                (CREW_DEFAULTS, "恢复 FPS 默认加成与冷却".to_owned()),
+            ] {
+                players.push(SetupChoice {
+                    value,
+                    text,
+                    swatch: None,
+                    greyed: false,
+                });
+            }
+        }
         let selected = players.iter().position(|item| item.value == slot_value);
         combos.push(SetupCombo {
             id: SetupColumn::Player.control(visible_row),
@@ -630,8 +690,12 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             enabled: host || is_local,
             visible,
             selected,
+            list_w: if host && !campaign && human.is_some() {
+                210
+            } else {
+                0
+            },
             choices: players,
-            list_w: 0,
         });
         if campaign {
             if let Some((_, human)) = human.filter(|(_, human)| !human.is_observer()) {

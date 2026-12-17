@@ -280,8 +280,16 @@ impl Simulation {
         let Some(kind) = admitted else {
             return Ok(LocomotorProcess::default());
         };
-        if self.fps_controlled_entity == Some(stable_id)
-            && matches!(kind, LocomotorKind::Fly | LocomotorKind::Jumpjet)
+        // FootClass::AI (0x004DA877) can still advance a paid ground path
+        // after Stop. Network pilots already integrate their input once in
+        // LogicVector. Do not apply an old Walk/Drive step on top of WASD.
+        // Hover keeps its own height cycle and borrowed locomotors still run.
+        let piloted_air = self.directly_piloted(stable_id)
+            && matches!(kind, LocomotorKind::Fly | LocomotorKind::Jumpjet);
+        let piloted_ground = self.is_network_hero(stable_id)
+            && matches!(kind, LocomotorKind::Walk | LocomotorKind::Drive
+                | LocomotorKind::Ship | LocomotorKind::Mech);
+        if (piloted_ground || piloted_air)
             && self.substrate.entities.get(stable_id).is_some_and(|e| {
                 e.health.current() > 0
                     && !e.lift.swap_active()
@@ -1072,7 +1080,7 @@ impl Simulation {
         }
         let _building_area = was_structure
             .then(|| crate::sim::frame_profile::area(crate::sim::frame_profile::phase::BUILDINGS));
-        let saved_fps_pose = (sim.fps_controlled_entity == Some(stable_id)).then(|| {
+        let saved_fps_pose = (sim.directly_piloted(stable_id)).then(|| {
             sim.substrate
                 .entities
                 .get(stable_id)

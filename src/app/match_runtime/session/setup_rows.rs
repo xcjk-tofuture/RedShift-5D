@@ -476,6 +476,7 @@ impl MatchSession {
         {
             let human = launch.humans[index].clone();
             launch.humans[index].raw_slot_index = None;
+            launch.options.host_rules.coop.clear_row(row);
             Some(human)
         } else {
             None

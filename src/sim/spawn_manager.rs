@@ -575,6 +575,8 @@ trait SpawnHost {
     fn owner_locomotor_swap(&self) -> bool;
     /// The owner type's `MissileSpawn=` (`+0xD68`, `0x006B7392`).
     fn owner_missile_spawn(&self) -> bool;
+    /// VERA-only: a piloted launcher can replenish its spent rocket faster.
+    fn missile_regen_frames(&self, base: i32) -> i32 { base }
     /// `Burst=` of the owner's GetWeapon(0) (vt+0x3F8), `None` without a
     /// WeaponType (`0x006B73DC..0x006B73E2`).
     fn owner_weapon_burst(&self) -> Option<i32>;
@@ -925,8 +927,9 @@ fn pointer_expired(host: &mut impl SpawnHost, expired: u64) {
         if host.child_health(expired) > 0 && !host.child_tracked(expired) && !missile {
             return;
         }
+        let base = manager.regen_rate as i32;
+        let regen = if missile { host.missile_regen_frames(base) } else { base };
         let manager = host.manager();
-        let regen = manager.regen_rate as i32;
         let slot = &mut manager.slots[index];
         slot.spawn = None;
         slot.state = SpawnSlotState::Regenerating;
@@ -1407,6 +1410,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
 
     fn owner_missile_spawn(&self) -> bool {
         self.owner_type().is_some_and(|kind| kind.missile_spawn)
+    }
+
+    fn missile_regen_frames(&self, base: i32) -> i32 {
+        if base > 0 && self.sim.is_network_hero(self.owner_id) {
+            ((base as f32 / self.sim.fps_rof_mult()).round() as i32).max(1)
+        } else {
+            base
+        }
     }
 
     fn owner_weapon_burst(&self) -> Option<i32> {

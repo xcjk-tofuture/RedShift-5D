@@ -258,7 +258,11 @@ pub(crate) fn starts_needed(
     shared: bool,
     flavor: SetupFlavor,
 ) -> i32 {
-    let people = launch.humans.iter().filter(|human| !human.is_observer());
+    // Explicitly shared starts consume one map position even with Teams Off.
+    let people = launch
+        .humans_with_house_leaders()
+        .filter(|(index, human, leader)| index == leader && !human.is_observer())
+        .map(|(_, human, _)| human);
     if !shared {
         let ai = match flavor {
             SetupFlavor::Wol => launch.opponents.len() as i32,

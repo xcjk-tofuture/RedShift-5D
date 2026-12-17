@@ -99,7 +99,7 @@ pub struct FpsVirusCloud {
 pub struct FpsSovYuriModeState {
     pub boris_mode: BTreeMap<u64, FpsBorisWeaponMode>,
     // Latest valid follow-up only, with the original force-fire choice.
-    pending_boris: BTreeMap<u64, (u64, bool)>,
+    pub(super) pending_boris: BTreeMap<u64, (u64, bool)>,
     pub boomer_mode: BTreeMap<u64, FpsBoomerWeaponMode>,
     pub mastermind_overload_tick: BTreeMap<u64, u32>,
     pub disk_hover_tick: BTreeMap<u64, u32>,

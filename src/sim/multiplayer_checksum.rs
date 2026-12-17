@@ -251,6 +251,10 @@ impl Simulation {
         }
         self.trigger_runtime
             .fold_match_checksum(self.session.binary_frame() as i32, &mut checksum);
+        if let Some(crew) = self.crew_checksum() {
+            checksum.fold_value(crew as u32);
+            checksum.fold_value((crew >> 32) as u32);
+        }
         Ok(MultiplayerChecksumFrame {
             value: checksum.value(),
             ..frame

@@ -462,8 +462,15 @@ pub(crate) fn post_network_match_welcome(state: &mut AppState) {
     } else {
         player_names.join(", ")
     };
-    let text = crate::i18n::tr_fill("VERA:MultiplayerMatchReady", &[("players", &players)]);
+    let text = if state.match_state.sim_runtime.presentation()
+        .is_some_and(|rt| rt.simulation.network_crew_active())
+    {
+        format!("协作对战 · {players}")
+    } else {
+        crate::i18n::tr_fill("VERA:MultiplayerMatchReady", &[("players", &players)])
+    };
     crate::app::input::messages::post_relay_notice(state, &text);
+    crate::app::input::camera_3d::start_network_camera(state);
 }
 
 /// Drain synchronized FPS possession events and announce them in multiplayer chat notices.

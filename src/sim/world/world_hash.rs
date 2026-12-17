@@ -304,6 +304,7 @@ impl Simulation {
         self.session.tick().hash(hasher);
         self.session.binary_frame().hash(hasher);
         self.planning.hash_state(hasher);
+        self.hash_network_crew(hasher);
         self.hash_ion_blasts(hasher);
         #[cfg(feature = "phobos")]
         self.warhead_anim_runtime.hash_state(hasher);

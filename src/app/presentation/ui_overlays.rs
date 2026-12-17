@@ -2321,7 +2321,9 @@ pub(crate) fn techno_extras_for_parent(
             });
         strip.rank_insignia = strip.rank.is_some().then_some(insignia).flatten();
     }
-    let widened = health_strip_widened(
+    let pilot_badge = sim.is_network_hero(entity.stable_id())
+        && !disguised && character != 5;
+    let widened = pilot_badge || health_strip_widened(
         sim,
         entity,
         health_bars,
@@ -2514,6 +2516,20 @@ pub(crate) fn techno_extras_for_parent(
     } else {
         green_frame
     };
+    // A gold double chevron belongs to the health strip. It inherits the
+    // same visibility, clipping and zoom as the parent, and never replaces rank.
+    if pilot_badge {
+        for row in [0., 5.] {
+            for column in -2_i32..=2 {
+                let dy = (column.abs() * 2) as f32;
+                strip.fills.extend(instance(
+                    shape, yellow_frame,
+                    (sx + (column * 2) as f32, sy + delta - 39. + row + dy),
+                    0.0005,
+                ));
+            }
+        }
+    }
     strip.fills.reserve(filled as usize);
     for index in 0..filled {
         strip.fills.extend(instance(

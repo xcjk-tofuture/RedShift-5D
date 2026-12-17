@@ -39,8 +39,8 @@ fn kicks_guest(state: &AppState, action: &SetupAction) -> bool {
     let SetupAction::Select { control, value } = *action else {
         return false;
     };
-    // 0 keeps the guest; the other two move it.
-    !matches!(value, 0 | MOVE_TO_SPECTATORS | GIVE_SEAT)
+    // Only the vacancy and AI items are kicks. Crew actions stay locked during GO.
+    matches!(value, 2..=7)
         && matches!(SetupColumn::decode(control), Some((SetupColumn::Player, _)))
         && super::view(state)
             .and_then(|view| view.combo(control).map(|combo| combo.row))
@@ -128,6 +128,14 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
         SetupAction::Select { control, value } => select(state, control, value),
         SetupAction::Join { control } => join(state, control),
         SetupAction::DropRow { row, group } => drop_row(state, row, group),
+        SetupAction::Chat(text)
+            if String::from_utf16_lossy(&text)
+                .split_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("/fps")) =>
+        {
+            crew_command(state, &String::from_utf16_lossy(&text))
+        }
         SetupAction::Chat(text) if dialog.wol() => {
             super::wol::chat(state, text);
             Ok(())
@@ -209,6 +217,156 @@ pub(super) fn queue(state: &mut AppState, request: NetworkSetupRequest) {
     }
 }
 
+fn publish_crew(
+    state: &mut AppState,
+    crew: crate::skirmish_launch::CoopOptions,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        state.match_state.session.host()
+            && state.match_state.session.campaign_room().is_none()
+            && !super::start_phase(state).in_progress()
+            && state
+                .frontend
+                .network_setup_protocol
+                .as_ref()
+                .is_some_and(|p| !p.locked),
+        "crew settings are host only before GO"
+    );
+    if let Err(reason) = crew.validate() {
+        super::room_notice(state, &reason);
+        return Ok(());
+    }
+    let mut options = state
+        .match_state
+        .session
+        .network_setup()
+        .context("no setup")?
+        .options
+        .clone();
+    options.host_rules.coop = crew;
+    state.match_state.session.set_network_options(options)?;
+    host_option_edited(state)?;
+    queue(state, NetworkSetupRequest::PublishOptions);
+    super::room_notice(
+        state,
+        &format!(
+            "FPS 伤害 {}% 减伤 {}% 换人 {}秒 阵亡 {}秒 射速 {}% 射程 {}%",
+            crew.damage_percent,
+            crew.armor_percent,
+            crew.switch_seconds,
+            crew.death_seconds,
+            crew.rof_percent,
+            crew.range_percent,
+        ),
+    );
+    Ok(())
+}
+
+fn edit_crew(state: &mut AppState, row: u8, value: i32) -> anyhow::Result<()> {
+    let launch = state
+        .match_state
+        .session
+        .network_setup()
+        .context("no setup")?;
+    let mut crew = launch.options.host_rules.coop;
+    let next = |n: u16, choices: &[u16]| {
+        choices
+            .iter()
+            .copied()
+            .find(|&v| v > n)
+            .unwrap_or(choices[0])
+    };
+    match value {
+        CREW_OPERATOR | CREW_AI => {
+            let group = launch.crew_members(row);
+            anyhow::ensure!(group != 0, "expected seated player");
+            if value == CREW_AI && group.count_ones() > 4 {
+                super::room_notice(state, "AI 运营最多带 4 名 FPS 玩家，请先调整出生点。");
+                return Ok(());
+            }
+            crew.ai_rows &= !group;
+            crew.operator_rows &= !group;
+            if value == CREW_AI {
+                crew.ai_rows |= 1 << row;
+            } else {
+                crew.operator_rows |= 1 << row;
+            }
+        }
+        CREW_DAMAGE => {
+            crew.damage_percent = next(
+                crew.damage_percent,
+                &[100, 110, 125, 150, 175, 200, 250, 300],
+            )
+        }
+        CREW_ARMOR => {
+            crew.armor_percent = next(crew.armor_percent, &[0, 10, 20, 25, 30, 40, 50, 60, 75])
+        }
+        CREW_SWITCH => {
+            crew.switch_seconds = next(crew.switch_seconds, &[0, 2, 5, 10, 15, 20, 30, 60, 120])
+        }
+        CREW_DEATH => {
+            crew.death_seconds = next(crew.death_seconds, &[0, 5, 10, 15, 20, 30, 45, 60, 90, 120])
+        }
+        CREW_ROF => crew.rof_percent = next(crew.rof_percent, &[100, 125, 150, 175, 200, 250, 300]),
+        CREW_RANGE => {
+            crew.range_percent = next(crew.range_percent, &[100, 125, 150, 175, 200, 250, 300])
+        }
+        CREW_DEFAULTS => {
+            crew = crate::skirmish_launch::CoopOptions {
+                ai_rows: crew.ai_rows,
+                operator_rows: crew.operator_rows,
+                ..Default::default()
+            }
+        }
+        _ => anyhow::bail!("unknown crew setting"),
+    }
+    publish_crew(state, crew)
+}
+
+fn crew_command(state: &mut AppState, text: &str) -> anyhow::Result<()> {
+    let session = &state.match_state.session;
+    if !session.host()
+        || session.campaign_room().is_some()
+        || super::start_phase(state).in_progress()
+    {
+        super::room_notice(state, "只有普通联机房间的房主能在开局前调整 FPS 设置。");
+        return Ok(());
+    }
+    let mut crew = session
+        .network_setup()
+        .context("no setup")?
+        .options
+        .host_rules
+        .coop;
+    let fields = text
+        .split_whitespace()
+        .skip(1)
+        .map(str::parse::<u16>)
+        .collect::<Result<Vec<_>, _>>();
+    match fields.as_deref() {
+        Ok([damage, armor, switch, death, extra @ ..]) if extra.len() <= 2 => {
+            crew.damage_percent = *damage;
+            crew.armor_percent = *armor;
+            crew.switch_seconds = *switch;
+            crew.death_seconds = *death;
+            if let Some(rof) = extra.first() {
+                crew.rof_percent = *rof;
+            }
+            if let Some(range) = extra.get(1) {
+                crew.range_percent = *range;
+            }
+        }
+        _ => {
+            super::room_notice(
+                state,
+                "房主输入 /fps 125 20 5 10 150 200 依次设置伤害%、减伤%、换人秒数、阵亡秒数、射速%、射程%。后两项可省略。",
+            );
+            return Ok(());
+        }
+    }
+    publish_crew(state, crew)
+}
+
 fn toggle(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "disabled checkbox");
@@ -223,9 +381,7 @@ fn toggle(state: &mut AppState, control: u16) -> anyhow::Result<()> {
         0x54E => {
             crate::skirmish_launch::click_short_game(&mut options.short_game, &mut options.bases)
         }
-        BASES => {
-            crate::skirmish_launch::click_bases(&mut options.bases, &mut options.short_game)
-        }
+        BASES => crate::skirmish_launch::click_bases(&mut options.bases, &mut options.short_game),
         // C2's other hidden session checkboxes: Multi-Engineer (0x78FB2B),
         // Harvester Truce (0x78FBBB) and Fog of War (0x78FC07).
         MULTI_ENGINEER => options.multi_engineer = !options.multi_engineer,
@@ -398,6 +554,9 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
     let (column, _) =
         SetupColumn::decode(control).ok_or_else(|| anyhow::anyhow!("unknown setup combo"))?;
     let row = usize::from(combo.row);
+    if column == SetupColumn::Player && (CREW_OPERATOR..=CREW_DEFAULTS).contains(&value) {
+        return edit_crew(state, combo.row, value);
+    }
     // VERA's host moves a guest as the guest's own choices would: into a
     // seat or to the spectators from its Player list; its side, colour,
     // start and team from the rest of its row, below.
@@ -742,6 +901,7 @@ pub(super) fn try_commit_start(state: &mut AppState, agreed_seed: u32) -> anyhow
     if campaign.is_none()
         && let Some(launch) = state.match_state.session.network_setup()
     {
+        launch.network_crew().map_err(anyhow::Error::msg)?;
         state
             .frontend
             .multiplayer_shell_runtime

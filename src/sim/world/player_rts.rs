@@ -99,7 +99,7 @@ const MAX_ATTACK_OBJECTIVES: usize = 32;
 /// A following unit re-issues its move once the escorted unit moves this far.
 const FOLLOW_REISSUE_CELLS: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RtsTarget {
     Entity(u64),
     Cell { rx: u16, ry: u16 },
@@ -167,7 +167,7 @@ impl RtsAiTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RtsDirective {
     /// Alt+1: 正常 — AI 自主发展、常规留守与分波进攻。
     Normal,
@@ -202,7 +202,7 @@ pub fn player_rts_zone_radii(directive: RtsDirective) -> Option<(f32, f32)> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AttackMode {
     /// Normal: stage a small strike group before pushing exposed enemy targets.
     Hunt { launched: bool, target: Option<u64> },
@@ -212,7 +212,7 @@ enum AttackMode {
     Planned { launched: bool, target: Option<u64> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ReserveMode {
     /// ActiveDefense: intercept anything inside the widened alert ring, then
     /// hold the approach chokes.
@@ -223,7 +223,7 @@ enum ReserveMode {
     RallyForce(Option<u64>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum IssuedTask {
     Evacuate,
     RetreatHarvester,
@@ -243,7 +243,7 @@ enum IssuedTask {
     Rally,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct IssuedOrder {
     task: IssuedTask,
     objective: Option<u64>,
@@ -343,6 +343,54 @@ pub(super) struct PlayerRts {
     manual_claims: BTreeSet<u64>,
 }
 
+impl PlayerRts {
+    pub(super) fn hash_network_operator(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.next_visit.hash(state);
+        self.building_place_stalls.hash(state);
+        self.expansion_mcv_seen.hash(state);
+        self.defenders.hash(state);
+        self.attack.hash(state);
+        self.reserve.hash(state);
+        self.defend.hash(state);
+        self.explicit.hash(state);
+        self.directive.hash(state);
+        self.ordered.hash(state);
+        for (actor, assignment) in &self.squads {
+            actor.hash(state);
+            (assignment.role as u8).hash(state);
+            assignment.post.hash(state);
+        }
+        self.precision_last_known.hash(state);
+        self.manual_claims.hash(state);
+    }
+
+    pub(super) fn network_operator(owner: InternedId) -> Self {
+        Self::new(owner, false, RtsAiTier::Pro, 0)
+    }
+
+    fn new(owner: InternedId, tactical_only: bool, tier: RtsAiTier, next_visit: u64) -> Self {
+        Self {
+            owner,
+            tactical_only,
+            tier,
+            directive: None,
+            attack: None,
+            defend: false,
+            reserve: None,
+            squads: BTreeMap::new(),
+            defenders: BTreeMap::new(),
+            ordered: BTreeMap::new(),
+            precision_last_known: None,
+            explicit: false,
+            next_visit,
+            building_place_stalls: [0, 0],
+            expansion_mcv_seen: None,
+            manual_claims: BTreeSet::new(),
+        }
+    }
+}
+
 impl Simulation {
     fn delegable_rts_owner(&self) -> Option<InternedId> {
         if !matches!(
@@ -376,7 +424,7 @@ impl Simulation {
     }
 
     pub(crate) fn player_rts_owns(&self, owner: InternedId) -> bool {
-        self.player_rts_delegated()
+        self.network_ai_operator(owner) || self.player_rts_delegated()
             && self
                 .player_rts
                 .as_ref()
@@ -561,24 +609,7 @@ impl Simulation {
             .as_ref()
             .is_none_or(|rts| rts.owner != owner || rts.tactical_only != tactical_only)
         {
-            self.player_rts = Some(PlayerRts {
-                owner,
-                tactical_only,
-                tier: self.player_rts_tier,
-                directive: None,
-                attack: None,
-                defend: false,
-                reserve: None,
-                squads: BTreeMap::new(),
-                defenders: BTreeMap::new(),
-                ordered: BTreeMap::new(),
-                precision_last_known: None,
-                explicit: false,
-                next_visit: self.session.tick(),
-                building_place_stalls: [0, 0],
-                expansion_mcv_seen: None,
-                manual_claims: BTreeSet::new(),
-            });
+            self.player_rts = Some(PlayerRts::new(owner, tactical_only, self.player_rts_tier, self.session.tick()));
         }
         true
     }
@@ -780,13 +811,25 @@ impl Simulation {
         }) {
             return;
         }
-        let Some(mut rts) = self.player_rts.take_if(|rts| rts.owner == owner) else {
+        let network = self.network_ai_operator(owner);
+        let Some(mut rts) = (if network {
+            self.crew.operators.remove(&owner)
+        } else {
+            self.player_rts.take_if(|rts| rts.owner == owner)
+        }) else {
             return;
         };
-        if self.delegable_rts_owner() != Some(owner) {
+        if network {
+            if !self.houses.get(&owner).is_some_and(|h| !h.is_defeated() && !h.has_lost() && !h.is_to_die()) {
+                self.crew.operators.insert(owner, rts);
+                return;
+            }
+        } else if self.delegable_rts_owner() != Some(owner) {
             return;
         }
         let now = self.session.tick();
+        let before = generated.len();
+        self.crew.planning_for = network.then_some(owner);
         if rts.next_visit <= now {
             rts.next_visit = now.saturating_add(rts.tier.pass_frames());
             let execute = now.saturating_add(1);
@@ -821,7 +864,13 @@ impl Simulation {
             }
             self.delegated_combat(&mut rts, rules, &mut send);
         }
-        self.player_rts = Some(rts);
+        if network {
+            self.crew.planning_for = None;
+            self.crew.orders.extend(generated.drain(before..));
+            self.crew.operators.insert(owner, rts);
+        } else {
+            self.player_rts = Some(rts);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2773,7 +2822,7 @@ impl Simulation {
         }
         let by_id: BTreeMap<u64, UnitFacts> = units.iter().map(|unit| (unit.id, *unit)).collect();
         rts.ordered.retain(|id, order| {
-            if !self.order_actor_admits(*id) || self.fps_controlled_entity == Some(*id) {
+            if !self.order_actor_admits(*id) || self.directly_piloted(*id) {
                 return false;
             }
             // Release tanks/units back into active combat as soon as depot
@@ -2799,7 +2848,7 @@ impl Simulation {
             }
         });
         rts.manual_claims.retain(|id| {
-            self.order_actor_admits(*id) && self.fps_controlled_entity != Some(*id)
+            self.order_actor_admits(*id) && !self.directly_piloted(*id)
         });
 
         let pending_mcv = self.pending_deploy_mcv_site(rts.owner, rules).or_else(|| {
@@ -2826,7 +2875,7 @@ impl Simulation {
                     let id = actor.stable_id();
                     if id == mcv_id
                         || actor.owner() != rts.owner
-                        || self.fps_controlled_entity == Some(id)
+                        || self.directly_piloted(id)
                         || !self.order_actor_admits(id)
                         || !matches!(
                             actor.category(),
@@ -3162,7 +3211,7 @@ impl Simulation {
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
             if actor.owner() != owner
-                || self.fps_controlled_entity == Some(id)
+                || self.directly_piloted(id)
                 || !matches!(
                     actor.category(),
                     EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
@@ -6466,7 +6515,7 @@ impl Simulation {
             let id = actor.stable_id();
             if actor.owner() != owner
                 || !self.order_actor_admits(id)
-                || self.fps_controlled_entity == Some(id)
+                || self.directly_piloted(id)
             {
                 continue;
             }
@@ -6530,7 +6579,7 @@ impl Simulation {
                     }
                     if let Some(actor) = self.substrate.entities.get(id)
                         && actor.owner() == owner
-                        && self.fps_controlled_entity != Some(id)
+                        && !self.directly_piloted(id)
                         && self.order_actor_admits(id)
                         && matches!(
                             actor.category(),
@@ -7188,7 +7237,7 @@ impl Simulation {
                 let id = actor.stable_id();
                 if actor.owner() != rts.owner
                     || !self.order_actor_admits(id)
-                    || self.fps_controlled_entity == Some(id)
+                    || self.directly_piloted(id)
                     || rts.manual_claims.contains(&id)
                 {
                     return None;
@@ -7788,7 +7837,7 @@ impl Simulation {
             if actor.owner() != rts.owner
                 || !actor.is_harvester()
                 || !self.order_actor_admits(id)
-                || self.fps_controlled_entity == Some(id)
+                || self.directly_piloted(id)
                 || rts.manual_claims.contains(&id)
             {
                 continue;
@@ -7883,7 +7932,7 @@ impl Simulation {
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
             if actor.owner() != rts.owner
-                || self.fps_controlled_entity == Some(id)
+                || self.directly_piloted(id)
                 || rts.manual_claims.contains(&id)
                 || !matches!(
                     actor.category(),

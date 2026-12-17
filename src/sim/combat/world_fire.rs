@@ -657,7 +657,7 @@ fn unit_fire_tail(
     rules: &RuleSet,
     effects: &mut FrameEffects<'_>,
 ) {
-    if world.fps_controlled_entity != Some(id) && unit_reaches_fire_update(world, id) {
+    if !world.directly_piloted(id) && unit_reaches_fire_update(world, id) {
         world.unit_fire_update_tail(
             id,
             fire_error.map_or(
@@ -668,7 +668,7 @@ fn unit_fire_tail(
             effects,
         );
     }
-    if world.fps_controlled_entity != Some(id)
+    if !world.directly_piloted(id)
         && let Some(entity) = world.substrate.entities.get(id)
     {
         let binary_frame = world.session.binary_frame();
@@ -2909,7 +2909,7 @@ pub(crate) fn visit_fire(
     if matches!(
         visit,
         FireVisit::UnitTarget(id) | FireVisit::InfantryTarget(id)
-            if world.fps_controlled_entity == Some(id)
+            if world.directly_piloted(id)
     ) {
         return;
     }

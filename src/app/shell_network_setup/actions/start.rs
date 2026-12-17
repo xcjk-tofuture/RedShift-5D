@@ -38,6 +38,10 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no setup"))?
         .clone();
+    if let Err(reason) = launch.network_crew() {
+        super::super::room_notice(state, &reason);
+        return Ok(());
+    }
     let humans = launch
         .humans
         .iter()
@@ -219,6 +223,14 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("mode callback retains setup")
         .clone();
+    // Team Starts can merge automatic seats. Check the final House map
+    // before GO, and publish an invalid seating so the host can fix it.
+    if let Err(reason) = launch.network_crew() {
+        super::super::room_notice(state, &reason);
+        host_option_edited(state)?;
+        queue(state, NetworkSetupRequest::PublishOptions);
+        return Ok(());
+    }
     let banned =
         crate::app::shell_network_setup::bans::banned_countries(state, launch.options.bans);
     let resolved = state

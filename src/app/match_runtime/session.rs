@@ -957,6 +957,9 @@ impl MatchSession {
             "remote removal requires a remote participant"
         );
         let removed = launch.humans.remove(index);
+        if let Some(row) = removed.raw_slot_index {
+            launch.options.host_rules.coop.clear_row(row);
+        }
         endpoints.remove(&removed.name);
         launch.options.queue.retain(|name| *name != removed.name);
         admission.remove(index);

@@ -49,6 +49,8 @@ mod frame_channel;
 mod frame_effects;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod fps_occupancy_tests;
+mod network_crew;
+pub(crate) mod fps_network_input;
 pub mod fps_specials_a;
 pub mod fps_specials_b;
 mod fps_terrain;
@@ -814,6 +816,8 @@ pub(crate) struct FpsAircraftRtbState {
 /// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
 #[derive(Debug, Clone, Copy)]
 pub struct FpsImpactEvent {
+    /// Presentation only. A shared battlefield does not share pilot scores.
+    pub shooter_id: Option<u64>,
     pub contact_only: bool,
     pub secondary_hit: bool,
     pub missile: bool,
@@ -883,6 +887,11 @@ pub struct Simulation {
     #[serde(skip)]
     rule_handles: Option<crate::sim::type_handle_table::ResolvedRuleHandles>,
 
+    // A multiplayer match reconstructs these from its agreed roster and input stream.
+    #[serde(skip)]
+    crew: network_crew::NetworkCrew,
+    #[serde(skip)]
+    pub(crate) network_drivers: fps_network_input::NetworkDrivers,
     /// Local skirmish controller assignment, reset with direct input on load.
     #[serde(skip)]
     player_rts: Option<player_rts::PlayerRts>,
@@ -1920,11 +1929,25 @@ impl Simulation {
     }
 
     pub fn fps_rof_mult(&self) -> f32 {
-        (f32::from(self.fps_rof_percent.clamp(25, 1000)) / 100.0).max(0.25)
+        let percent = self.network_hero_settings()
+            .map_or(self.fps_rof_percent, |opts| opts.rof_percent);
+        f32::from(percent.clamp(25, 1000)) / 100.0
     }
 
     pub fn fps_range_mult(&self) -> f32 {
-        (f32::from(self.fps_range_percent.clamp(50, 1000)) / 100.0).max(0.5)
+        let percent = self.network_hero_settings()
+            .map_or(self.fps_range_percent, |opts| opts.range_percent);
+        f32::from(percent.clamp(50, 1000)) / 100.0
+    }
+
+    /// Fixed input gates are separate from a weapon's ordinary ROF
+    /// and from the gap between rounds on a shared launcher.
+    fn fps_network_gate(&self, ticks: u16) -> u16 {
+        if self.network_crew_active() {
+            ((f32::from(ticks) / self.fps_rof_mult()).round() as u16).max(1)
+        } else {
+            ticks
+        }
     }
 
     pub fn fps_magnet_held(&self) -> Option<u64> {
@@ -1933,6 +1956,7 @@ impl Simulation {
 
     pub fn is_magnet_airborne(&self, id: u64) -> bool {
         self.fps_magnet_held == Some(id) || self.fps_magnet_falling.contains(&id)
+            || self.network_drivers.holding(id)
     }
 
     fn clear_fps_magnet_wave_for(&mut self, caster_id: u64) {
@@ -2071,6 +2095,10 @@ impl Simulation {
     /// Sync tight entity-local 3D model AABB offsets `(min_off, max_off)` from 3D presentation
     /// so FPS ray/bullet hit detection binds directly to actual rendered solid model content.
     pub fn update_fps_entity_local_bounds(&mut self, updates: &[(u64, [f32; 3], [f32; 3])]) {
+        // Per-view meshes, LOD and local calibration are never lockstep input.
+        if self.network_crew_active() {
+            return;
+        }
         for &(eid, bmin, bmax) in updates {
             self.fps_entity_local_bounds.insert(eid, (bmin, bmax));
         }
@@ -2747,10 +2775,12 @@ impl Simulation {
     /// Advance the FPS-controlled entity along its WASD velocity vector using authentic RA2
     /// unit speeds, vehicle hull/turret steering, wall collision, and playfield air-wall bounds.
     pub fn fps_is_walking(&self, entity_id: u64) -> bool {
-        self.fps_controlled_entity == Some(entity_id)
-            && self
-                .fps_direct_move
-                .is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
+        let motion = if self.fps_controlled_entity == Some(entity_id) {
+            self.fps_direct_move
+        } else {
+            self.network_drivers.motion(entity_id)
+        };
+        motion.is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
             && !self
                 .substrate
                 .entities
@@ -3776,6 +3806,7 @@ impl Simulation {
                     );
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        shooter_id: self.fps_controlled_entity,
                         contact_only: false,
                         secondary_hit: false,
                         missile: false,
@@ -4163,8 +4194,9 @@ impl Simulation {
         }
         if raw_type_upper == "CAOS" {
             fps_units_sov_yuri::fps_chaos_drone_gas(self, shooter_id, force_fire, rules);
-            self.fps_fire_cooldown_ticks = obj.and_then(|o| o.primary()).and_then(|name| rules.weapon(name))
+            let ticks = obj.and_then(|o| o.primary()).and_then(|name| rules.weapon(name))
                 .map_or(45, |w| w.rof.clamp(1, 240) as u16);
+            self.fps_fire_cooldown_ticks = self.fps_network_gate(ticks);
             return Some(String::new());
         }
         let resolved_aim = if target_id.is_none() {
@@ -4236,7 +4268,7 @@ impl Simulation {
             );
             self.fps_sov_yuri_state = sov_state;
             if let Some(outcome) = boris.filter(|outcome| outcome.consumed) {
-                self.fps_fire_cooldown_ticks = 3;
+                self.fps_fire_cooldown_ticks = self.fps_network_gate(3);
                 self.fps_fire_feedback = outcome.message;
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
                 return Some(String::new());
@@ -4311,7 +4343,7 @@ impl Simulation {
                 &mut FrameEffects::default(),
             ) && outcome.consumed
             {
-                self.fps_fire_cooldown_ticks = 30;
+                self.fps_fire_cooldown_ticks = self.fps_network_gate(30);
                 self.fps_fire_feedback = None;
                 self.emit_fps_special_feedback(outcome.tracer, eff_target_id, rules);
                 return Some(String::new());
@@ -4337,7 +4369,7 @@ impl Simulation {
             self.fps_sov_yuri_state = sov_state;
             let manager_handled = volley.is_some();
             if let Some(outcome) = volley.filter(|outcome| outcome.consumed) {
-                self.fps_fire_cooldown_ticks = 30;
+                self.fps_fire_cooldown_ticks = self.fps_network_gate(30);
                 // The launched rockets and the reticle hitmarker are the
                 // feedback; never nag about reload state or "stop moving".
                 self.fps_fire_feedback = None;
@@ -4886,7 +4918,7 @@ impl Simulation {
             None
         };
         let logical_shooter_owner = if self.fps_controlled_entity == Some(shooter_id) {
-            self.session.current_house().unwrap_or(shooter_owner)
+            self.fps_damage_owner(shooter_owner)
         } else {
             shooter_owner
         };
@@ -5033,7 +5065,7 @@ impl Simulation {
         };
         let shooter_owner = transport.owner();
         let logical_shooter_owner = if self.fps_controlled_entity == Some(shooter_id) {
-            self.session.current_house().unwrap_or(shooter_owner)
+            self.fps_damage_owner(shooter_owner)
         } else {
             shooter_owner
         };
@@ -5205,7 +5237,7 @@ impl Simulation {
             return;
         }
         let shooter_owner = transport.owner();
-        let logical_shooter_owner = self.session.current_house().unwrap_or(shooter_owner);
+        let logical_shooter_owner = self.fps_damage_owner(shooter_owner);
         let t_loc = crate::sim::movement::ground_pose::object_location(
             transport,
             self.resolved_terrain.as_ref(),
@@ -5646,6 +5678,7 @@ impl Simulation {
             target_id.map_or((0, 0), |id| self.fps_target_meta(id, rules));
         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
         self.fps_impact_events.push(FpsImpactEvent {
+            shooter_id: self.fps_controlled_entity,
             contact_only: false,
             secondary_hit: false,
             missile: false,
@@ -5902,7 +5935,7 @@ impl Simulation {
         // Default: the magnet beam never targets the caster's own side unless
         // Ctrl force-fires. An already-held ally is released instead.
         let effective_caster_owner = if self.fps_controlled_entity == Some(caster_id) {
-            self.session.current_house().unwrap_or(caster_owner)
+            self.fps_damage_owner(caster_owner)
         } else {
             caster_owner
         };
@@ -5997,8 +6030,8 @@ impl Simulation {
                     });
                 let dmg_dealt = (t_before_hp - after_hp).max(0);
                 let killed = t_before_hp > 0 && !after_alive;
-                let effective_caster_owner = if self.fps_controlled_entity == Some(caster_id) {
-                    self.session.current_house().unwrap_or(caster_owner)
+                let effective_caster_owner = if !self.network_crew_active() && self.fps_controlled_entity == Some(caster_id) {
+                    self.fps_damage_owner(caster_owner)
                 } else {
                     caster_owner
                 };
@@ -6011,6 +6044,7 @@ impl Simulation {
                 let (t_val, t_kind) = self.fps_target_meta(tid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    shooter_id: self.fps_controlled_entity,
                     contact_only: false,
                     secondary_hit: false,
                     missile: false,
@@ -6389,6 +6423,7 @@ impl Simulation {
                 let (fid_val, fid_kind) = self.fps_target_meta(fid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    shooter_id: self.fps_controlled_entity,
                     contact_only: false,
                     secondary_hit: false,
                     missile: false,
@@ -6447,6 +6482,7 @@ impl Simulation {
                     let (under_val, under_kind) = self.fps_target_meta(*under_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        shooter_id: self.fps_controlled_entity,
                         contact_only: false,
                         secondary_hit: false,
                         missile: false,
@@ -6496,6 +6532,7 @@ impl Simulation {
                     let (bld_val, bld_kind) = self.fps_target_meta(bld_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        shooter_id: self.fps_controlled_entity,
                         contact_only: false,
                         secondary_hit: false,
                         missile: false,
@@ -6528,7 +6565,7 @@ impl Simulation {
     /// Per-tick FPS steps that belong to individual Allied/Soviet/Yuri units:
     /// Mirage camouflage, driven-vehicle crush, virus clouds, Mastermind
     /// overload and Flying Disc hover. All are no-ops for other pilots.
-    fn step_fps_special_unit_steps(
+    fn step_fps_world_effects(
         &mut self,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
@@ -6546,6 +6583,14 @@ impl Simulation {
         );
         self.fps_sov_yuri_state = state;
         fps_units_sov_yuri::fps_step_all_boris_airstrike_ranges(self, rules, effects);
+    }
+
+    fn step_fps_special_unit_steps(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
         let Some(pilot) = self.fps_controlled_entity else {
             return;
         };
@@ -6789,6 +6834,17 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
+        self.step_fps_driver(rules, overlay_registry, effects, true);
+        self.step_fps_projectiles(rules, overlay_registry, effects);
+    }
+
+    fn step_fps_driver(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+        step_world: bool,
+    ) {
         if let Some(fire_uid) = self.fps_pending_infantry_fire.take()
             && let Some(ent) = self.substrate.entities.get(fire_uid)
             && ent.category() == EntityCategory::Infantry
@@ -6869,10 +6925,12 @@ impl Simulation {
             }
         }
         self.fps_fire_cooldown_ticks = self.fps_fire_cooldown_ticks.saturating_sub(1);
-        self.fps_passenger_cooldowns.retain(|_, cd| {
-            *cd = cd.saturating_sub(1);
-            *cd > 0
-        });
+        if step_world {
+            self.fps_passenger_cooldowns.retain(|_, cd| {
+                *cd = cd.saturating_sub(1);
+                *cd > 0
+            });
+        }
         if self.fps_firing_held
             && let Some((tid, orig, d, aim_hint, _)) = self.fps_open_topped_last_aim
             && self.fps_controlled_entity == Some(tid)
@@ -6889,8 +6947,19 @@ impl Simulation {
         self.fps_magnet_cooldown = self.fps_magnet_cooldown.saturating_sub(1);
         self.step_fps_deployed_infantry(rules, overlay_registry, effects);
         self.step_fps_magnetron(rules, overlay_registry, effects);
-        self.step_fps_magnet_falling(rules, overlay_registry, effects);
+        if step_world {
+            self.step_fps_magnet_falling(rules, overlay_registry, effects);
+            self.step_fps_world_effects(rules, overlay_registry, effects);
+        }
         self.step_fps_special_unit_steps(rules, overlay_registry, effects);
+    }
+
+    fn step_fps_projectiles(
+        &mut self,
+        rules: &RuleSet,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
         if self.fps_bullets.is_empty() {
             self.step_fps_salvos(rules);
             return;
@@ -7323,6 +7392,7 @@ impl Simulation {
                     .map_or(0, |e| e.health.current().max(0));
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    shooter_id: Some(b.shooter_id),
                     contact_only: false,
                     secondary_hit: true,
                     missile: false,
@@ -7671,6 +7741,7 @@ impl Simulation {
                             let (s_val, s_kind) = self.fps_target_meta(eid, rules);
                             self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                             self.fps_impact_events.push(FpsImpactEvent {
+                                shooter_id: Some(b.shooter_id),
                                 contact_only: b.melee_kind.is_some(),
                                 secondary_hit: true,
                                 missile: b.homing_turn_rad > 0.0 && !b.projectile_name.eq_ignore_ascii_case("TORP"),
@@ -7860,6 +7931,7 @@ impl Simulation {
 
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    shooter_id: Some(b.shooter_id),
                     contact_only: b.melee_kind.is_some(),
                     secondary_hit: mind_control,
                     missile: b.homing_turn_rad > 0.0 && !b.projectile_name.eq_ignore_ascii_case("TORP"),
@@ -7966,6 +8038,7 @@ impl Simulation {
                         ));
                         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                         self.fps_impact_events.push(FpsImpactEvent {
+                            shooter_id: Some(b.shooter_id),
                             contact_only: false,
                             secondary_hit: false,
                             missile: false,
@@ -8043,6 +8116,7 @@ impl Simulation {
                     }
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        shooter_id: Some(b.shooter_id),
                         contact_only: b.melee_kind.is_some(),
                         secondary_hit: mind_control,
                         missile: b.homing_turn_rad > 0.0 && !b.projectile_name.eq_ignore_ascii_case("TORP"),

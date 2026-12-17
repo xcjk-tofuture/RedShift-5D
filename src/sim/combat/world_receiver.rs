@@ -1474,6 +1474,18 @@ fn commit_entity(
         scenario_no_damage,
         sound_enabled,
     } = frame;
+    // Scale the incoming packet once, before the normal armor / distance
+    // path. Scripted kills, shared damage writebacks and healing stay intact.
+    let mut scaled;
+    let event = if world.network_crew_active() && event.damage > 0
+        && !event.receiver_flags.ignore_defenses && event.damage_writeback.is_none()
+    {
+        scaled = *event;
+        scaled.damage = world.network_hero_damage(event.attacker_id, event.target_id, event.damage);
+        &scaled
+    } else {
+        event
+    };
     let mut caller_damage =
         super::receiver_call::ReceiverDamage::new(event.damage, event.damage_writeback);
     'receiver: {

@@ -1201,7 +1201,11 @@ pub(super) fn render_3d_tactical_pass(
                 } else {
                     pos - seg
                 };
-                live.push((tail, pos, b.color));
+                if !rt.simulation.network_crew_active() {
+                    // In multiplayer the synchronized impact emits the beam
+                    // after both endpoints pass the viewer's fog checks.
+                    live.push((tail, pos, b.color));
+                }
             }
             for ev in rt.simulation.fps_impact_events() {
                 if ev.seq > last_seq {
@@ -1312,12 +1316,16 @@ pub(super) fn render_3d_tactical_pass(
             sim.session().game_options().fog_of_war,
         )
     };
-    let fps_mode_active = state.match_state.input.camera_3d.fps_active;
+    let network = state.match_state.session_mode().is_network();
+    let fps_mode_active = state.match_state.input.camera_3d.fps_active && !network;
     for (ev, extra_sound) in new_impacts {
         let from = Vec3::from_array(ev.start_pos);
         let to = Vec3::from_array(ev.hit_pos);
         let to_visible = impact_fog_visible(&state.match_state.sim_runtime, to) || fps_mode_active;
-        let from_visible = to_visible || impact_fog_visible(&state.match_state.sim_runtime, from);
+        if network && !to_visible {
+            continue;
+        }
+        let from_visible = (!network && to_visible) || impact_fog_visible(&state.match_state.sim_runtime, from);
         let is_magnet_impact =
             ev.is_beam && ev.color[0] > 0.72 && ev.color[1] < 0.36 && ev.color[2] > 0.85;
         if ev.contact_only || ev.secondary_hit {
@@ -1368,7 +1376,8 @@ pub(super) fn render_3d_tactical_pass(
                     .spawn_weapon_impact_vfx(to, fps_unit_vfx_kind, ev.color, ev.killed);
             }
         }
-        if ev.hit_enemy {
+        let own_hit = !network || (fps_unit_id.is_some() && ev.shooter_id == fps_unit_id);
+        if ev.hit_enemy && own_hit {
             if let Some(tid) = ev.target_id {
                 fps_hit_this_frame.insert(tid);
                 if to_visible {
@@ -5671,6 +5680,9 @@ pub(super) fn render_3d_tactical_pass(
             }
             let pname = b.projectile_name.as_str();
             let p_world = Vec3::from_array(b.pos);
+            if network && !pos_fog_visible(p_world) {
+                continue;
+            }
             let vel = Vec3::from_array(b.vel);
             let m_dir = vel.normalize_or(Vec3::Y);
             let ptype = rules.and_then(|r| r.projectile(pname));
@@ -7497,7 +7509,7 @@ pub(super) fn render_3d_tactical_pass(
             vm_magnet_target_world = cam_3d.fps_magnet_target_world;
         }
     }
-    if !dirty_sim_bounds.is_empty()
+    if !dirty_sim_bounds.is_empty() && !state.match_state.session_mode().is_network()
         && let Some(rt) = state
             .match_state
             .sim_runtime

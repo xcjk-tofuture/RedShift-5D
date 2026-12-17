@@ -12,6 +12,20 @@ use crate::sim::intern::InternedId;
 use crate::sim::world::Simulation;
 
 impl Simulation {
+    // Possession is not authority over the whole base. Offline AI orders
+    // have no human sender and go through the ordinary actor checks.
+    pub(super) fn pilot_command(cmd: &Command) -> bool {
+        match cmd {
+            Command::SynchronizedRecord { record } => matches!(record.opcode(),
+                crate::sim::command::VERA_FPS_POSSESS_OPCODE
+                | crate::sim::command::VERA_FPS_INPUT_OPCODE),
+            Command::ExitMatch | Command::OpenOptions | Command::SetLatencyFudge { .. }
+            | Command::RemovePlayer { .. } | Command::Select { .. } | Command::MoveFlash { .. }
+            | Command::AssignControlGroup { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Direct owner comparison for component fixtures.
     #[cfg(test)]
     pub(crate) fn entity_owned_by_id(&self, command_owner: &str, stable_id: u64) -> bool {
@@ -122,6 +136,12 @@ impl Simulation {
         command: &Command,
         rules: &RuleSet,
     ) -> bool {
+        if self.network_crew_active()
+            && self.network_local_fps_source().is_some()
+            && !Self::pilot_command(command)
+        {
+            return false;
+        }
         if !self.session.has_custom_control_grants()
             || matches!(
                 command,
@@ -228,7 +248,7 @@ impl Simulation {
                 })
         };
         let actor_refused = |actor, capability| {
-            self.substrate
+            self.is_network_hero(actor) || self.substrate
                 .entities
                 .get(actor)
                 .is_some_and(|entity| house_refused(entity.owner(), capability))
@@ -402,7 +422,8 @@ impl Simulation {
             | crate::sim::command::VERA_PAID_SUPER_OPCODE
             | crate::sim::command::VERA_CYCLE_PRODUCER_OPCODE
             | SpecialPlaceRecord::OPCODE => CommandSubject::Primary(FullControl),
-            crate::sim::command::VERA_FPS_POSSESS_OPCODE => {
+            crate::sim::command::VERA_FPS_POSSESS_OPCODE
+            | crate::sim::command::VERA_FPS_INPUT_OPCODE => {
                 CommandSubject::Primary(PrimaryHouse)
             }
             // Only decoded receivers above may execute synchronized records.
@@ -419,7 +440,7 @@ impl Simulation {
         id: u64,
         capability: CommandCapability,
     ) -> bool {
-        self.substrate.entities.get(id).is_some_and(|entity| {
+        self.is_network_hero(id) || self.substrate.entities.get(id).is_some_and(|entity| {
             !self.command_house_allowed(command_owner, granted_source, entity.owner(), capability)
         })
     }

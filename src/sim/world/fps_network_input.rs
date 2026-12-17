@@ -1,0 +1,584 @@
+//! Lockstep FPS input: each controller has independent weapon & driving state.
+//! World effects and bullets remain in the shared world and step once per tick.
+use super::{FpsAircraftRtbState, FpsBullet, FrameEffects, Simulation};
+use crate::rules::{overlay_types::OverlayTypeRegistry, ruleset::RuleSet};
+use crate::sim::{command::FpsInput, intern::InternedId};
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+type Motion = (f32, f32, u16);
+type Aim = (u64, [f32; 3], [f32; 3], Option<[f32; 3]>, Option<u64>);
+
+#[derive(Clone, Default)]
+pub(crate) struct NetworkDrivers(BTreeMap<i8, Driver>);
+
+#[derive(Clone, Default)]
+struct Driver {
+    actor: u64,
+    motion: Option<Motion>,
+    firing: bool,
+    force: bool,
+    cooldown: u16,
+    fire_frame: Option<u32>,
+    teleport_at: u64,
+    infantry_fire: Option<u64>,
+    landed: bool,
+    rtb: Option<FpsAircraftRtbState>,
+    miner: Option<(u64, u64)>,
+    magnet: Option<(u64, Option<u64>, [f32; 3])>,
+    held: Option<u64>,
+    magnet_cd: u8,
+    passengers: Option<Aim>,
+    recent: Option<(u64, u64)>,
+}
+
+impl NetworkDrivers {
+    pub(super) fn motion(&self, actor: u64) -> Option<Motion> {
+        self.0.values().find(|d| d.actor == actor)?.motion
+    }
+
+    pub(super) fn holding(&self, actor: u64) -> bool {
+        self.0.values().any(|d| d.held == Some(actor))
+    }
+}
+
+impl Driver {
+    // Scope only the pilot-specific scratch slots of the existing direct-control
+    // adapters. No client view, network source mapping or command queue changes.
+    fn swap(&mut self, world: &mut Simulation) {
+        use std::mem::swap;
+        swap(&mut self.motion, &mut world.fps_direct_move);
+        swap(&mut self.firing, &mut world.fps_firing_held);
+        swap(&mut self.force, &mut world.fps_force_fire_held);
+        swap(&mut self.cooldown, &mut world.fps_fire_cooldown_ticks);
+        swap(
+            &mut self.infantry_fire,
+            &mut world.fps_pending_infantry_fire,
+        );
+        swap(&mut self.landed, &mut world.fps_air_landed);
+        swap(&mut self.rtb, &mut world.fps_aircraft_rtb);
+        swap(&mut self.miner, &mut world.fps_miner_auto_return);
+        swap(&mut self.magnet, &mut world.fps_magnet_beam);
+        swap(&mut self.held, &mut world.fps_magnet_held);
+        swap(&mut self.magnet_cd, &mut world.fps_magnet_cooldown);
+        swap(&mut self.passengers, &mut world.fps_open_topped_last_aim);
+        swap(&mut self.recent, &mut world.fps_recent_target);
+    }
+}
+
+impl Simulation {
+    pub fn network_pilot_fire_frame(&self, source: i8) -> Option<u32> {
+        self.network_drivers.0.get(&source)?.fire_frame
+    }
+
+    pub fn network_pilot_air_landed(&self, source: i8) -> bool {
+        self.network_drivers
+            .0
+            .get(&source)
+            .is_some_and(|d| d.landed)
+    }
+
+    pub(super) fn fps_damage_owner(&self, owner: InternedId) -> InternedId {
+        if self.network_crew_active() {
+            owner
+        } else {
+            self.session.current_house().unwrap_or(owner)
+        }
+    }
+
+    pub(super) fn retire_network_driver(&mut self, source: i8) {
+        if let Some(mut driver) = self.network_drivers.0.remove(&source) {
+            if driver.cooldown > 0 {
+                self.fps_parked_reloads.insert(
+                    driver.actor,
+                    self.session
+                        .binary_frame()
+                        .saturating_add(u32::from(driver.cooldown)),
+                );
+            }
+            if driver.magnet.is_some() || driver.held.is_some() {
+                driver.swap(self);
+                self.set_fps_magnet_beam(None);
+                driver.swap(self);
+            }
+            self.restore_rts_unit_control(driver.actor);
+        }
+    }
+
+    fn with_driver(
+        &mut self,
+        source: i8,
+        actor: u64,
+        run: impl FnOnce(&mut Self, &mut Driver) -> bool,
+    ) -> bool {
+        if !self.network_crew_active()
+            || !self.network_fps_source(source)
+            || self.network_pilot_actor(source) != Some(actor)
+        {
+            return false;
+        }
+        let Some(owner) = self.command_sender_owner(source) else {
+            return false;
+        };
+        if !self
+            .substrate
+            .entities
+            .get(actor)
+            .is_some_and(|e| e.owner() == owner && e.is_live_on_map() && !e.death.is_dying())
+        {
+            return false;
+        }
+        let mut driver = self.network_drivers.0.remove(&source).unwrap_or_else(|| {
+            let now = self.session.binary_frame();
+            let cooldown = self
+                .fps_parked_reloads
+                .remove(&actor)
+                .map_or(0, |end| end.saturating_sub(now) as u16);
+            Driver {
+                actor,
+                cooldown,
+                ..Driver::default()
+            }
+        });
+        debug_assert_eq!(driver.actor, actor);
+        self.fps_controlled_entity = Some(actor);
+        self.fps_viewer_house = Some(owner);
+        driver.swap(self);
+        let accepted = run(self, &mut driver);
+        driver.swap(self);
+        self.fps_controlled_entity = None;
+        self.fps_viewer_house = None;
+        self.fps_aim_world_hint = None;
+        self.fps_fire_feedback = None;
+        self.network_drivers.0.insert(source, driver);
+        accepted
+    }
+
+    pub(super) fn step_network_drivers(
+        &mut self,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let now = self.session.binary_frame();
+        self.fps_parked_reloads.retain(|_, end| *end > now);
+        // Do not multiply timers or projectile speed by the number of pilots.
+        // The source map is ordered, independent of who runs this client.
+        let pilots: Vec<_> = self
+            .fps_possessed_peers
+            .iter()
+            .map(|(&s, &id)| (s, id))
+            .collect();
+        for (source, actor) in pilots {
+            self.with_driver(source, actor, |world, _| {
+                world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
+                world.step_fps_driver(rules, registry, effects, false);
+                world.reveal_fps_surroundings_with_rules(Some(rules));
+                true
+            });
+        }
+        self.step_fps_bullets(rules, registry, effects);
+    }
+
+    fn network_aim_target(&self, id: u64, owner: InternedId) -> bool {
+        let Some(e) = self
+            .substrate
+            .entities
+            .get(id)
+            .filter(|e| e.is_live_on_map())
+        else {
+            return false;
+        };
+        if e.owner() == owner {
+            return true;
+        }
+        let (x, y) = (e.position.rx(), e.position.ry());
+        let opts = self.session.game_options();
+        let visible = if opts.fog_of_war {
+            self.fog.is_cell_visible(owner, x, y)
+        } else {
+            !opts.shroud || self.fog.is_cell_revealed(owner, x, y)
+        };
+        visible
+            && !self.fog.is_cell_gap_covered(owner, x, y)
+            && e.cloak.as_deref().is_none_or(|c| c.state() != 2)
+    }
+
+    pub(super) fn apply_network_input(
+        &mut self,
+        source: i8,
+        actor: u64,
+        input: FpsInput,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        self.with_driver(source, actor, |world, driver| {
+            let Some(unit) = world.substrate.entities.get(actor) else {
+                return false;
+            };
+            let owner = unit.owner();
+            let kind = world.interner.resolve(unit.type_ref()).to_ascii_uppercase();
+            let target = match input {
+                FpsInput::Fire { target, .. }
+                | FpsInput::Interact { target, .. }
+                | FpsInput::Special { target } => target,
+                _ => None,
+            };
+            if target.is_some_and(|id| !world.network_aim_target(id, owner)) {
+                return false;
+            }
+            match input {
+                FpsInput::Move { x, z, facing } => {
+                    world.set_fps_direct_move(Some((x, z, facing)));
+                    true
+                }
+                FpsInput::Fire {
+                    target,
+                    point,
+                    force,
+                } => {
+                    if matches!(
+                        kind.as_str(),
+                        "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI"
+                    ) {
+                        return super::fps_units_allied::fps_engineer_disarm(
+                            world, actor, target, rules,
+                        )
+                        .is_some();
+                    }
+                    if kind == "SPY" {
+                        if !target
+                            .and_then(|id| world.substrate.entities.get(id))
+                            .is_some_and(|e| {
+                                e.category() == crate::map::entities::EntityCategory::Infantry
+                            })
+                        {
+                            return false;
+                        }
+                        return world
+                            .fps_handle_interact_f(
+                                actor, target, None, false, rules, registry, effects,
+                            )
+                            .consumed;
+                    }
+                    world.fps_firing_held = true;
+                    world.fps_force_fire_held = force;
+                    if kind == "TELE" {
+                        world.set_fps_magnet_beam(Some((actor, target, point)));
+                        return true;
+                    }
+                    if world.network_fire(actor, target, point, rules) {
+                        driver.fire_frame = Some(world.session.binary_frame());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                FpsInput::Interact {
+                    target,
+                    cell,
+                    force,
+                } => {
+                    if cell.is_some_and(|(x, y)| {
+                        x >= world.session.map_width() || y >= world.session.map_height()
+                    }) {
+                        return false;
+                    }
+                    // A passenger pickup must never take away another player's actor.
+                    if target.is_some_and(|id| world.is_network_hero(id))
+                        && rules.object(&kind).is_some_and(|t| t.passengers > 0)
+                    {
+                        return false;
+                    }
+                    let result = world.fps_handle_interact_f(
+                        actor, target, cell, force, rules, registry, effects,
+                    );
+                    if !result.consumed && kind == "SCHP" {
+                        world.set_fps_air_landed(!world.fps_air_landed);
+                        return true;
+                    }
+                    result.consumed
+                }
+                FpsInput::Deploy => world.toggle_fps_deploy(rules, registry).is_ok(),
+                FpsInput::Special { target } => {
+                    world
+                        .fps_handle_special_r(actor, target, rules, registry, effects)
+                        .consumed
+                }
+                FpsInput::ReleaseFire => {
+                    world.fps_firing_held = false;
+                    world.fps_force_fire_held = false;
+                    world.set_fps_magnet_beam(None);
+                    true
+                }
+                FpsInput::Teleport { point } => {
+                    if world.session.tick() < driver.teleport_at {
+                        return false;
+                    }
+                    let delta = (point[0] - f32::from(unit.position.rx()))
+                        .hypot(point[2] - f32::from(unit.position.ry()));
+                    if world
+                        .fps_chrono_teleport_to(actor, point[0], point[2], rules, effects)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let seconds = super::fps_specials_b::fps_chrono_walk_cooldown_secs(delta);
+                    driver.teleport_at = world
+                        .session
+                        .tick()
+                        .saturating_add((seconds * 15.).ceil() as u64);
+                    true
+                }
+            }
+        })
+    }
+
+    /// Reconstruct the muzzle from canonical map coordinates and Rules FLH.
+    /// No camera-specific offset or packet-supplied ray origin enters physics.
+    fn network_fire(
+        &mut self,
+        actor: u64,
+        target: Option<u64>,
+        aim: [f32; 3],
+        rules: &RuleSet,
+    ) -> bool {
+        let Some(unit) = self.substrate.entities.get(actor) else {
+            return false;
+        };
+        let kind = self.interner.resolve(unit.type_ref());
+        let Some(obj) = rules.object(kind) else {
+            return false;
+        };
+        let index = if obj.gunner {
+            unit.current_weapon_number().max(0)
+        } else {
+            i32::from(unit.is_fully_deployed() && obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY).is_some())
+        };
+        let raw = crate::sim::combat::fire_coord::fire_coordinate(
+            self,
+            rules,
+            &crate::sim::combat::fire_coord::FireSource::of_entity(unit),
+            obj,
+            index,
+            0,
+            crate::rules::flh::Flh::default(),
+        )
+        .coord;
+        let location = crate::sim::movement::ground_pose::object_location(
+            unit,
+            self.resolved_terrain.as_ref(),
+        );
+        let elevation = crate::map::terrain::ELEVATION_TO_WORLD
+            / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32;
+        let start = glam::Vec3::new(
+            raw.x as f32 / 256.,
+            (raw.z as f32 * elevation).max(location.z as f32 * elevation + 0.15),
+            raw.y as f32 / 256.,
+        );
+        let dest = target
+            .and_then(|id| self.fps_guidance_point(id, rules))
+            .unwrap_or(aim);
+        let mut direction = glam::Vec3::from_array(dest) - start;
+        if kind == "ZEP" {
+            direction = glam::Vec3::NEG_Y;
+        }
+        let Some(direction) = direction.try_normalize() else {
+            return false;
+        };
+        self.set_fps_aim_world_hint(Some(dest));
+        self.spawn_fps_bullet_with_target(
+            actor,
+            target,
+            start.to_array(),
+            direction.to_array(),
+            rules,
+            [1., 0.85, 0.45],
+            false,
+        )
+        .is_some()
+    }
+}
+
+fn xyz(v: [f32; 3]) -> [u32; 3] {
+    v.map(f32::to_bits)
+}
+
+fn hash_round(b: &FpsBullet, h: &mut impl Hasher) {
+    (
+        b.shooter_id,
+        b.shooter_house,
+        b.shooter_owner,
+        b.logical_shooter_owner,
+        xyz(b.start_pos),
+        xyz(b.pos),
+        xyz(b.vel),
+        &b.projectile_name,
+        b.damage,
+        b.warhead_id,
+        &b.warhead_name,
+    )
+        .hash(h);
+    (
+        b.is_beam,
+        b.is_sonic,
+        b.is_electric,
+        b.is_prism,
+        b.is_dog_bite,
+        b.melee_kind.map(|m| m as u8),
+        b.is_repair,
+        b.is_explosive,
+        b.force_fire,
+    )
+        .hash(h);
+    (
+        b.cell_spread.to_bits(),
+        b.gravity.to_bits(),
+        b.ticks_left,
+        b.max_range_sq.to_bits(),
+        b.target_id,
+        b.target_pos.map(xyz),
+        b.homing_turn_rad.to_bits(),
+        b.climb_ticks,
+        b.cruise_speed.to_bits(),
+        b.age_ticks,
+        b.proximity_fuse.to_bits(),
+    )
+        .hash(h);
+}
+
+impl Simulation {
+    // All keys in the following maps are simulation IDs or wire source slots.
+    // Presentation-only impact queues and client view state stay out.
+    pub(super) fn network_inputs_hash(&self) -> u64 {
+        let mut h = crate::util::state_hasher::StateHasher::new();
+        for (&source, d) in &self.network_drivers.0 {
+            (
+                source,
+                d.actor,
+                d.motion.map(|(x, z, f)| (x.to_bits(), z.to_bits(), f)),
+                d.firing,
+                d.force,
+                d.cooldown,
+                d.teleport_at,
+                d.infantry_fire,
+                d.landed,
+                d.miner,
+            )
+                .hash(&mut h);
+            d.rtb
+                .map(|r| {
+                    (
+                        r.aircraft_id,
+                        r.airfield_id,
+                        r.target_cell,
+                        r.target_xy,
+                        r.reload_cooldown_ticks,
+                        r.reload_interval_ticks,
+                    )
+                })
+                .hash(&mut h);
+            d.magnet.map(|(c, t, p)| (c, t, xyz(p))).hash(&mut h);
+            (d.held, d.magnet_cd, d.recent).hash(&mut h);
+            d.passengers
+                .map(|(a, b, c, d, e)| (a, xyz(b), xyz(c), d.map(xyz), e))
+                .hash(&mut h);
+        }
+        self.fps_parked_reloads.hash(&mut h);
+        self.fps_magnet_falling.hash(&mut h);
+        self.fps_magnet_casters.hash(&mut h);
+        self.fps_passenger_cooldowns.hash(&mut h);
+        let state = &self.fps_sov_yuri_state;
+        for (id, m) in &state.boris_mode {
+            (*id, *m as u8).hash(&mut h);
+        }
+        for (id, m) in &state.boomer_mode {
+            (*id, *m as u8).hash(&mut h);
+        }
+        state.pending_boris.hash(&mut h);
+        state.mastermind_overload_tick.hash(&mut h);
+        state.disk_hover_tick.hash(&mut h);
+        for v in &state.virus_clouds {
+            (
+                v.owner,
+                v.owner_id,
+                v.rx,
+                v.ry,
+                v.damage,
+                v.radius_cells.to_bits(),
+                v.ticks_left,
+                v.tick_interval,
+                v.tick_accum,
+                v.force_fire,
+                v.warhead,
+            )
+                .hash(&mut h);
+        }
+        (self.fps_bullets.len() as u64, self.fps_salvos.len() as u64).hash(&mut h);
+        for b in &self.fps_bullets {
+            hash_round(b, &mut h);
+        }
+        for s in &self.fps_salvos {
+            (s.delay, s.facing, xyz(s.center.to_array())).hash(&mut h);
+            for b in &s.rounds {
+                hash_round(b, &mut h);
+            }
+        }
+        h.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sim::command::FpsInput;
+    #[test]
+    fn pilot_input_roundtrip_and_canonical_payload() {
+        let target = Some(1u64 << 39);
+        let point = [12.25, 1.5, 400.125];
+        for input in [
+            FpsInput::Move {
+                x: -0.5,
+                z: 0.5,
+                facing: 0xface,
+            },
+            FpsInput::Fire {
+                target,
+                point,
+                force: true,
+            },
+            FpsInput::Interact {
+                target,
+                cell: Some((400, 503)),
+                force: false,
+            },
+            FpsInput::Deploy,
+            FpsInput::Special { target },
+            FpsInput::ReleaseFire,
+            FpsInput::Teleport { point },
+        ] {
+            let mut record = input.encode(7, 913, 129).unwrap();
+            assert_eq!(FpsInput::decode(&record), Some((129, input)));
+            record.payload_mut()[1] |= 0x80;
+            assert!(FpsInput::decode(&record).is_none());
+        }
+        assert!(
+            FpsInput::Move {
+                x: 1.,
+                z: 1.,
+                facing: 1
+            }
+            .encode(7, 99, 1)
+            .is_none()
+        );
+        assert!(
+            FpsInput::Fire {
+                target,
+                point: [f32::NAN; 3],
+                force: false
+            }
+            .encode(7, 99, 1)
+            .is_none()
+        );
+    }
+}

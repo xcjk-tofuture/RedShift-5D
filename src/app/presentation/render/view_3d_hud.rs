@@ -543,6 +543,11 @@ pub(super) fn append_3d_tactical_aids(
         .into_iter()
         .filter_map(|(opt_source, eid)| {
             let ent = frame.object(eid)?;
+            if sim.network_crew_active() && (ent.seen.disguised_to_observer
+                || ent.seen.disguise_hides_house || ent.seen.visual_character == 5)
+            {
+                return None;
+            }
             let raw = interner.resolve(ent.type_ref());
             let unit_name = rules
                 .object(raw)
@@ -573,7 +578,8 @@ pub(super) fn append_3d_tactical_aids(
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_else(|| crate::app::presentation::house_ui::house_ui_name(state, ent.owner()).unwrap_or_else(|| interner.resolve(ent.owner()).to_owned()));
-            Some((eid, format!("{player_name} · {unit_name}")))
+            let tag = if sim.is_network_hero(eid) { "★ " } else { "" };
+            Some((eid, format!("{tag}{player_name} · {unit_name}")))
         })
         .collect();
     for entity in frame.objects() {
@@ -1659,7 +1665,10 @@ pub(super) fn append_3d_tactical_aids(
                     .unwrap_or(false)
             })
         });
-        let aim_is_hijackable = hijack_target.is_some();
+        let aim_is_hijackable = hijack_target.is_some()
+            && sim.network_local_fps_source().is_none_or(|source| {
+                sim.network_pilot_cooldown(source) == 0 && !cam_3d_hud.waiting_for_pilot()
+            });
         if let Some(pid) = pick
             && let Some(anchor) = anchor_by_id.get(&pid)
         {
@@ -1932,6 +1941,37 @@ fn append_fps_crosshair(
             col,
         );
     };
+
+    if let Some(rt) = state.match_state.sim_runtime.presentation()
+        && let Some(source) = rt.simulation.network_local_fps_source()
+        && let Some(settings) = rt.simulation.network_hero_settings()
+    {
+        let remaining = rt.simulation.network_pilot_cooldown(source);
+        let ghost = cam_3d.fps_unit_id.is_none();
+        let label = if cam_3d.waiting_for_pilot() {
+            "FPS   SYNC".to_owned()
+        } else if remaining > 0 {
+            let action = if ghost { "GHOST   RESPAWN" } else { "HERO   SWITCH" };
+            format!("{action}   {}S", remaining.div_ceil(15))
+        } else if ghost {
+            "GHOST   E   POSSESS".to_owned()
+        } else {
+            format!("HERO   DMG {}%   ARM {}%", settings.damage_percent, settings.armor_percent)
+        };
+        let y = viewport_rect[1] as f32 + 27.0;
+        let pixel = if viewport_rect[2] >= 1152 { 3.0 } else { 2.0 };
+        let half = 2.0 * pixel * label.len() as f32 + 12.0;
+        let color = if ghost { [0.4, 0.92, 1., 1.] } else { [1., 0.86, 0.24, 1.] };
+        push_hud_rect(fx_solid_verts, mid_x - half, y - 14., mid_x + half, y + 14.,
+            0.035, [0.03, 0.06, 0.10, 0.90]);
+        push_hud_text(fx_solid_verts, fx_add_verts, &label, mid_x, y, pixel, color);
+        if remaining > 0 {
+            let duration = if ghost { settings.death_seconds } else { settings.switch_seconds };
+            let progress = 1.0 - (remaining as f32 / (f32::from(duration) * 15.).max(1.)).clamp(0., 1.);
+            push_hud_rect(fx_solid_verts, mid_x - half, y + 13., mid_x - half + 2. * half * progress,
+                y + 15., 0.028, color);
+        }
+    }
 
     let push_hud_quad = |verts: &mut Vec<FxVertex3D>,
                          x0: f32,
@@ -4195,6 +4235,7 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
         '*' => [0b101, 0b010, 0b111, 0b010, 0b101],
         '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
         _ => [0b000; 5],
     }
 }
