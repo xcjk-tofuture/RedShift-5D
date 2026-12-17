@@ -54,6 +54,7 @@ pub(crate) mod fps_network_input;
 pub mod fps_specials_a;
 pub mod fps_specials_b;
 mod fps_terrain;
+pub use fps_terrain::{CoverGrid, CoverPart, FpsCover};
 pub mod fps_units_allied;
 pub mod fps_units_sov_yuri;
 mod idle_sleep;
@@ -751,6 +752,26 @@ fn ray_seg_aabb_t(orig: [f32; 3], delta: [f32; 3], bmin: [f32; 3], bmax: [f32; 3
     Some(tmin)
 }
 
+/// Map light sources (e.g. SOV09U's INGALITE) have health and a foundation
+/// but no physical body. Do not use Selectable or Insignificant here: pipes,
+/// fences and other visible props must still intercept a shot.
+pub fn fps_hidden_object(kind: &ObjectType, category: EntityCategory) -> bool {
+    kind.invisible || (category == EntityCategory::Structure && kind.invisible_in_game)
+}
+
+/// Shared fallback before the first mesh frame and in lockstep. Construction
+/// pipes are low cover (CAMISC05.vxl top 18.1 VXL units), not a full wall.
+pub fn fps_structure_extents(name: &str, width: u16, height: u16, art_height: f32) -> [f32; 3] {
+    if name.eq_ignore_ascii_case("CAMISC05") && width == 1 && height == 1 {
+        return [0.50, 0.427, 0.499];
+    }
+    [
+        (f32::from(width.max(1)) * 0.48).max(0.45),
+        art_height.max((f32::from(width.max(height).max(1)) * 0.62).clamp(0.85, 3.2)),
+        (f32::from(height.max(1)) * 0.48).max(0.45),
+    ]
+}
+
 /// Local wall geometry in cell units. Half widths and heights follow the
 /// WALL_GA/NA/YA post, straight and half-panel model bounds. A cell's
 /// unconnected corners and the air over a panel aren't solid cover.
@@ -1045,6 +1066,9 @@ pub struct Simulation {
     /// anchor `(cx, base_y, cz)` synced from `view_3d.rs` so FPS bullets hit real solid geometry.
     #[serde(skip)]
     pub(crate) fps_entity_local_bounds: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
+    /// Static meshes shared with the last local firing pose, never lockstep state.
+    #[serde(skip)]
+    pub(crate) fps_cover: std::sync::Arc<FpsCover>,
     /// Soviet/Yuri per-unit FPS mode state (Boris/Boomer weapon toggles, virus
     /// clouds, Mastermind overload and Flying Disc hover timers).
     #[serde(skip)]
@@ -2140,6 +2164,12 @@ impl Simulation {
         out
     }
 
+    pub fn set_fps_cover(&mut self, cover: std::sync::Arc<FpsCover>) {
+        if !self.session.game_mode().is_network() {
+            self.fps_cover = cover;
+        }
+    }
+
     /// Sync tight entity-local 3D model AABB offsets `(min_off, max_off)` from 3D presentation
     /// so FPS ray/bullet hit detection binds directly to actual rendered solid model content.
     pub fn update_fps_entity_local_bounds(&mut self, updates: &[(u64, [f32; 3], [f32; 3])]) {
@@ -2283,6 +2313,19 @@ impl Simulation {
         weapon.or_else(|| obj.weapon_at(slot)).and_then(|name| rules.weapon(name))
     }
 
+    /// Choose the same side of an alliance for convergence as for the swept
+    /// projectile. A possessed campaign soldier can belong to an allied house.
+    pub fn fps_shot_owner_filter(
+        &self, actor: u64, force: bool, rules: &RuleSet,
+    ) -> Option<(InternedId, bool)> {
+        let unit = self.substrate.entities.get(actor)?;
+        let repair = self.fps_aim_weapon(actor, rules).is_some_and(|w| w.damage < 0);
+        if !repair && force {
+            return None;
+        }
+        Some((self.fps_damage_owner(unit.owner()), repair))
+    }
+
     pub fn fps_aim_wall_t(&self, actor: u64, start: [f32; 3], delta: [f32; 3], rules: &RuleSet) -> Option<f32> {
         let unit = self.substrate.entities.get(actor)?;
         if self.fps_aim_weapon(actor, rules)
@@ -2292,7 +2335,8 @@ impl Simulation {
         {
             return None;
         }
-        self.fps_wall_hit(start, delta, unit.owner(), rules, rules.overlay_registry()).map(|h| h.0)
+        self.fps_wall_hit(start, delta, self.fps_damage_owner(unit.owner()), rules, rules.overlay_registry())
+            .map(|h| h.0)
     }
 
     /// Traverse the exact cells crossed by the segment in order, including
@@ -7160,7 +7204,13 @@ impl Simulation {
                     // segment to the moving center, and still sweep it against
                     // terrain, walls and intervening objects in normal order.
                     if distance <= speed {
-                        b.vel = to_target.to_array();
+                        // The camera stores the first face, not the object center.
+                        // Float rounding (or a network coordinate quantized to 1/256
+                        // cell) can leave a missile just outside it. Sweep one extra
+                        // lepton along the incoming line, still clipped to weapon
+                        // range. This cannot pull a sideways miss onto a target.
+                        let forward = to_target.normalize_or_zero();
+                        b.vel = (to_target + forward * (1.0 / 256.0)).to_array();
                         reached_aim = true;
                     } else if distance <= speed * 2.5 {
                         b.vel = (to_target * (speed / distance)).to_array();
@@ -7297,7 +7347,6 @@ impl Simulation {
                             b.melee_kind.is_none() && dist >= 0.35 && py <= ground_y + 0.04
                         };
                         if hits_ground {
-                            hit_wall_cell = None;
                             best_t = t;
                             hit_terrain = true;
                             hit_wall_cell = None;
@@ -7338,6 +7387,9 @@ impl Simulation {
                 }
                 let raw_name = self.interner.resolve(ent.type_ref());
                 let obj = rules.object(raw_name);
+                if obj.is_some_and(|kind| fps_hidden_object(kind, cat)) {
+                    continue;
+                }
                 let (fw, fh) = if cat == EntityCategory::Structure {
                     obj.map_or((1, 1), |o| o.foundation.dimensions())
                 } else {
@@ -7393,11 +7445,7 @@ impl Simulation {
                                 .art()
                                 .get(raw_name)
                                 .map_or(0.0_f32, |a| a.height as f32 * 0.42);
-                            (
-                                (f32::from(fw.max(1)) * 0.48).max(0.45),
-                                art_h.max((f32::from(fw.max(fh).max(1)) * 0.62).clamp(0.85, 3.2)),
-                                (f32::from(fh.max(1)) * 0.48).max(0.45),
-                            )
+                            fps_structure_extents(raw_name, fw, fh, art_h).into()
                         }
                         EntityCategory::Infantry => (0.34, 0.92, 0.34),
                         EntityCategory::Aircraft => (0.72, 0.78, 0.72),
@@ -7429,9 +7477,14 @@ impl Simulation {
                         ([cx - hx, base_y - 0.06, cz - hz], [cx + hx, base_y + h, cz + hz])
                     }
                 };
-                if let Some(t) = ray_seg_aabb_t(p0, delta, bmin, bmax)
-                    && t < best_t
+                if let Some(box_t) = ray_seg_aabb_t(p0, delta, bmin, bmax)
+                    && box_t < best_t
                 {
+                    let Some(t) = self.fps_cover.refine(
+                        eid, glam::Vec3::from_array(p0), glam::Vec3::from_array(delta),
+                        best_t.min(1.0), box_t, Some(glam::Vec3::new(cx, base_y, cz)),
+                    ) else { continue };
+                    if t >= best_t { continue; }
                     best_t = t;
                     hit_entity_id = Some(eid);
                     hit_terrain = false;
@@ -7493,7 +7546,10 @@ impl Simulation {
 
             // No physical target remains at a free-aim or lost-lock endpoint.
             if reached_aim && !reached_max_range && best_t > 1.0 {
-                best_t = 1.0;
+                // No surface crossed: keep the commanded detonation point.
+                best_t = if delta_len > 0.0 {
+                    (1.0 - (1.0 / 256.0) / delta_len).max(0.0)
+                } else { 0.0 };
                 hit_terrain = true;
             }
             // The flak fuse wins only when nothing solid was struck first:
@@ -8049,7 +8105,10 @@ impl Simulation {
                         {
                             continue;
                         }
-                        if self.houses.get(&owner).is_some_and(|h| h.multiplay_passive()) {
+                        if self.houses.get(&owner).is_some_and(|h| h.multiplay_passive())
+                            || self.object_type(ent.type_ref(), rules)
+                                .is_some_and(|kind| fps_hidden_object(kind, ent.category()))
+                        {
                             continue;
                         }
                         let cx = f32::from(ent.position.rx()) + ent.position.sub_x().to_num::<f32>() / 256.0;

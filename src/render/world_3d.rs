@@ -171,6 +171,7 @@ struct GpuVoxelBuffers {
 }
 
 struct GpuVoxelMesh {
+    cover: Option<crate::sim::world::CoverGrid>,
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
@@ -3071,6 +3072,10 @@ impl World3DRenderer {
             .and_then(|entry| entry.as_ref().map(|m| m.local_bounds))
     }
 
+    pub(crate) fn cover_part(&self, key: &VoxelMeshKey, pose: Mat4) -> Option<crate::sim::world::CoverPart> {
+        self.voxel_meshes.get(key)?.as_ref()?.cover.as_ref()?.part(pose)
+    }
+
     pub fn voxel_limb_twin_rail_tips(&self, key: &VoxelMeshKey) -> Option<[Vec3; 2]> {
         self.voxel_meshes
             .get(key)
@@ -4554,10 +4559,16 @@ fn build_voxel_limb_mesh(
     max_voxel_dim: Option<usize>,
 ) -> Option<GpuVoxelMesh> {
     let mut mesh = prepare_voxel_limb_mesh(limb, max_voxel_dim, true)?;
+    // Retain only occupancy from the full-size model, not the grid of
+    // material/normal indices. Per-frame infantry poses never need this.
+    let cover = mesh.lod_source.as_ref().filter(|_| max_voxel_dim.is_none())
+        .and_then(|(grid, size, scale)| crate::sim::world::CoverGrid::new(grid, *size, *scale));
     let lod1 = mesh.lod_source.take().and_then(|(grid, [x, y, z], [dx, dy, dz])| {
         build_voxel_lod1_buffers(device, limb, &grid, x, y, z, dx, dy, dz)
     });
-    Some(mesh.upload(device, lod1))
+    let mut mesh = mesh.upload(device, lod1);
+    mesh.cover = cover;
+    Some(mesh)
 }
 
 fn prepare_voxel_limb_mesh(
@@ -4729,6 +4740,7 @@ impl PreparedVoxelMesh {
             .as_ref()
             .map_or(0, |l| (l.index_count as usize) * 4 + (l.index_count as usize / 6) * 4 * 32);
         GpuVoxelMesh {
+            cover: None,
             vbuf,
             ibuf,
             index_count: self.indices.len() as u32,

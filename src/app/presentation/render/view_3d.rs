@@ -1776,6 +1776,7 @@ pub(super) fn render_3d_tactical_pass(
     let mut wake_sprites = HashMap::new();
     let mut unit_muzzle_tips: HashMap<u64, crate::render::world_3d_fx::MuzzleTips> = HashMap::new();
     let mut rendered_entity_bounds: Vec<(u64, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
+    let mut fps_cover = crate::sim::world::FpsCover::default();
     let expand_aabb_xform =
         |bmin: &mut Vec3, bmax: &mut Vec3, m: Mat4, lmin: [f32; 3], lmax: [f32; 3]| {
             for &x in &[lmin[0], lmax[0]] {
@@ -2114,6 +2115,9 @@ pub(super) fn render_3d_tactical_pass(
             };
 
             let object_type = rules.and_then(|r| r.object(raw_type));
+            if object_type.is_some_and(|kind| crate::sim::world::fps_hidden_object(kind, cat)) {
+                continue;
+            }
             let is_passive = sim
                 .houses()
                 .get(&entity.owner())
@@ -4867,6 +4871,17 @@ pub(super) fn render_3d_tactical_pass(
                     let wmin = mid - half;
                     let wmax = mid + half;
                     let anchor_p = Vec3::new(entity_cx, entity_world_y, entity_cz);
+                    // Keep the same transformed body, turret and rotating
+                    // attachments for the reticle and the actual round.
+                    if !network && cam_state.fps_active && !is_fps_self_view
+                        && matches!(cat, EntityCategory::Structure | EntityCategory::Unit | EntityCategory::Aircraft)
+                        && first_voxel < voxel_draws.len() && first_mesh == mesh_draws.len()
+                        && let Some(parts) = voxel_draws[first_voxel..].iter()
+                            .map(|(key, instance)| world_3d.cover_part(key, Mat4::from_cols_array_2d(&instance.model)))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        fps_cover.insert(entity.stable_id(), anchor_p, parts);
+                    }
                     rendered_entity_bounds.push((
                         entity.stable_id(),
                         wmin.to_array(),
@@ -7521,6 +7536,7 @@ pub(super) fn render_3d_tactical_pass(
     let mut dirty_sim_bounds: Vec<(u64, [f32; 3], [f32; 3])> = Vec::new();
     {
         let cam_3d = &mut state.match_state.input.camera_3d;
+        cam_3d.fps_cover = std::sync::Arc::new(fps_cover);
         cam_3d.entity_world_bounds.clear();
         for &(eid, wmin, wmax, lmin, lmax) in &rendered_entity_bounds {
             cam_3d.entity_world_bounds.insert(eid, (wmin, wmax));

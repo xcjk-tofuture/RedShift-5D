@@ -1014,6 +1014,66 @@ fn fps_bullet_uses_synced_model_local_bounds() {
 }
 
 #[test]
+fn sniper_passes_sov09u_light_but_not_solid_cover() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    // SOV09U offset by (-73, -21). The lamp stands in front of the GIs.
+    for (cover, blocked) in [("INGALITE", false), ("GAPOWR", true)] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+        sim.intern_rule_type_ids(rules);
+        sim.resolve_type_handles(rules);
+        let sniper = sim.spawn_object("SNIPE", "Americans", 10, 10, 64, rules).unwrap();
+        let obstacle = sim.spawn_object(cover, "Russians", 12, 13, 0, rules).unwrap();
+        let gi = sim.spawn_object("E1", "Russians", 14, 17, 0, rules).unwrap();
+        let xy = crate::sim::movement::ground_pose::position_world_xy(
+            &sim.entities().get(gi).unwrap().position,
+        );
+        let point = [xy[0] as f32 / 256.0, 0.45, xy[1] as f32 / 256.0];
+        sim.set_fps_controlled_entity(Some(sniper));
+        sim.set_fps_combat_scales(150, 800);
+        sim.set_fps_aim_world_hint(Some(point));
+        sim.spawn_fps_bullet_with_target(
+            sniper, Some(gi), [10.5, 0.56, 10.5], [point[0] - 10.5, -0.11, point[2] - 10.5],
+            rules, [1.; 3], false,
+        ).unwrap();
+        sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+        let hit = sim.fps_impact_events().last().unwrap();
+        assert_eq!(hit.target_id, Some(if blocked { obstacle } else { gi }), "{cover}");
+        if !blocked { assert!(hit.damage_dealt > 0); }
+    }
+}
+
+#[test]
+fn ifv_hits_the_wall_face_at_each_height_despite_endpoint_rounding() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    for y in [0.25, 1.4, 2.8] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+        sim.intern_rule_type_ids(rules);
+        sim.resolve_type_handles(rules);
+        let fv = sim.spawn_object("FV", "Americans", 10, 10, 0, rules).unwrap();
+        let lab = sim.spawn_object("GATECH", "Russians", 15, 10, 0, rules).unwrap();
+        let (w, h) = rules.object("GATECH").unwrap().foundation.dimensions();
+        let z = 10.0 + f32::from(h) * 0.5;
+        let face = 15.0 + f32::from(w) * 0.5 - 1.5;
+        sim.update_fps_entity_local_bounds(&[(lab, [-1.5, 0., -1.], [1.5, 3.8, 1.])]);
+        sim.set_fps_controlled_entity(Some(fv));
+        sim.set_fps_combat_scales(150, 800);
+        sim.set_fps_aim_world_hint(Some([face - 0.00001, y, z]));
+        sim.spawn_fps_bullet_with_target(
+            fv, Some(lab), [10.5, 0.8, z], [face - 10.5, y - 0.8, 0.], rules, [1.; 3], false,
+        ).unwrap();
+        for _ in 0..40 {
+            sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+            if sim.fps_bullets().is_empty() { break; }
+        }
+        assert!(sim.fps_impact_events().iter().any(|hit|
+            hit.target_id == Some(lab) && hit.damage_dealt > 0 && !hit.secondary_hit
+        ), "missile failed at height {y}");
+    }
+}
+
+#[test]
 fn fps_walls_only_intercept_the_visible_panel_or_post() {
     let cast = |z, y, mask| super::fps_wall_panel_t("GAWALL", mask, [-1., y, z], [2., 0., 0.]);
     assert!(cast(0., 0.5, 5).is_some());

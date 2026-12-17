@@ -250,6 +250,7 @@ pub(crate) struct Camera3DState {
     network_shot_seen: Option<u32>,
     /// Live tight world-space solid AABBs `(min, max)` computed from rendered 3D models (VXL/GLB/SHP).
     pub(crate) entity_world_bounds: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
+    pub(crate) fps_cover: std::sync::Arc<crate::sim::world::FpsCover>,
     /// Cached entity-local AABB offsets `(min_off, max_off)` synced to `Simulation` for FPS bullets.
     pub(crate) entity_local_bounds: std::collections::HashMap<u64, ([f32; 3], [f32; 3])>,
 }
@@ -354,6 +355,7 @@ impl Default for Camera3DState {
             network_fire_frame: None,
             network_shot_seen: None,
             entity_world_bounds: std::collections::HashMap::new(),
+            fps_cover: Default::default(),
             entity_local_bounds: std::collections::HashMap::new(),
         }
     }
@@ -2210,7 +2212,7 @@ fn crosshair_point(state: &AppState, ray_orig: Vec3, ray_dir: Vec3) -> (Option<u
     let exclude = cam.fps_garrison_host_id.or(cam.fps_unit_id);
     let lock = fps_uses_target_lock(state);
     let limit = shot_obstruction(state, ray_orig, ray_dir, lock);
-    if let Some((id, _, _, depth)) = pick_entity_along_ray(state, ray_orig, ray_dir, exclude, lock, limit) {
+    if let Some((id, _, _, depth)) = pick_entity_along_ray(state, ray_orig, ray_dir, exclude, lock, limit, true) {
         if lock && let Some(ent) = state.match_state.sim_runtime.frame().and_then(|f| f.object(id)) {
             let (min, max) = entity_world_aabb_for_id(
                 state, id, ent.category(), &ent.position, ent.type_ref(),
@@ -2757,6 +2759,7 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
     {
         rt.simulation.set_fps_force_fire_held(ctrl_held);
+        rt.simulation.set_fps_cover(state.match_state.input.camera_3d.fps_cover.clone());
         rt.simulation
             .set_fps_aim_world_hint(Some(aim_world_pt.to_array()));
         let count_before = rt.simulation.fps_bullets().len();
@@ -4593,20 +4596,10 @@ fn entity_3d_bounds_for_pos(
         .max(ground_y);
     let (hx, h, hz) = match cat {
         EntityCategory::Structure => {
-            let art_h = state
-                .match_state
-                .sim_runtime
-                .presentation()
-                .and_then(|v| {
-                    let name = v.simulation.interner().resolve(type_ref);
-                    rules.and_then(|r| r.art().get(name)).map(|a| a.height as f32 * 0.42)
-                })
-                .unwrap_or(0.0);
-            (
-                (fw.max(1) as f32 * 0.48).max(0.45),
-                art_h.max(((fw.max(fh).max(1) as f32) * 0.62).clamp(0.85, 3.2)),
-                (fh.max(1) as f32 * 0.48).max(0.45),
-            )
+            let name = state.match_state.sim_runtime.presentation()
+                .map_or("", |v| v.simulation.interner().resolve(type_ref));
+            let art_h = rules.and_then(|r| r.art().get(name)).map_or(0.0, |a| a.height as f32 * 0.42);
+            crate::sim::world::fps_structure_extents(name, fw, fh, art_h).into()
         }
         EntityCategory::Infantry => (0.34, 0.92, 0.34),
         EntityCategory::Aircraft => (0.72, 0.78, 0.72),
@@ -4704,11 +4697,12 @@ fn pick_entity_ray_hit(
     let cam = &state.match_state.input.camera_3d;
     let lock = cam.fps_unit_id.is_none() || fps_uses_target_lock(state);
     let limit = shot_obstruction(state, orig, dir, lock);
-    pick_entity_along_ray(state, orig, dir, exclude_id, lock, limit).map(|(id, x, y, _)| (id, x, y))
+    pick_entity_along_ray(state, orig, dir, exclude_id, lock, limit, false).map(|(id, x, y, _)| (id, x, y))
 }
 
 fn pick_entity_along_ray(
     state: &AppState, orig: Vec3, dir: Vec3, exclude_id: Option<u64>, lock: bool, terrain_t: f32,
+    weapon_ray: bool,
 ) -> Option<(u64, f32, f32, f32)> {
     let rt = state.match_state.sim_runtime.presentation()?;
     let frame = state.match_state.sim_runtime.frame()?;
@@ -4728,6 +4722,14 @@ fn pick_entity_along_ray(
     let mut best_t = f32::INFINITY;
     let mut best_hit: Option<(u64, f32, f32)> = None;
     let mut best_soft: Option<(bool, f32, f32, u64, f32, f32)> = None;
+    // Keep interaction, boarding and possession picks independent of damage.
+    let side_filter = if weapon_ray && !lock {
+        let held = &state.match_state.input.keys_held;
+        let force = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
+        cam.fps_unit_id.and_then(|id| sim.fps_shot_owner_filter(id, force, &rt.resources.rules))
+    } else {
+        None
+    };
     let shooter_owner = cam
         .fps_unit_id
         .and_then(|uid| frame.object(uid).map(|e| e.owner()));
@@ -4735,7 +4737,9 @@ fn pick_entity_along_ray(
         if !entity.is_object_alive() || entity.in_limbo() {
             continue;
         }
-        if Some(entity.stable_id()) == exclude_id {
+        if Some(entity.stable_id()) == exclude_id
+            || entity.place.structure.is_some_and(|art| art.invisible_in_game)
+        {
             continue;
         }
         let fog_ok = sandbox
@@ -4766,10 +4770,27 @@ fn pick_entity_along_ray(
             0.65
         };
         let max_t = best_t.min(terrain_t + terrain_margin);
-        if let Some(t) = ray_aabb_t(orig, dir, bmin, bmax)
-            && t >= min_pick_t
-            && t <= max_t
+        if let Some(box_t) = ray_aabb_t(orig, dir, bmin, bmax)
+            && box_t <= max_t
         {
+            let t = if lock {
+                box_t
+            } else {
+                let Some(hit) = cam.fps_cover.refine(entity.stable_id(), orig, dir, max_t, box_t, None)
+                    else { continue };
+                hit
+            };
+            if t < min_pick_t { continue; }
+            if side_filter.is_some_and(|(owner, repair)| {
+                let allied = crate::sim::combat::combat_weapon::is_ally_by_object(
+                    Some(sim.house_alliances()), sim.interner(), owner, entity.owner(),
+                );
+                allied != repair
+            }) || rt.resources.rules.object(sim.interner().resolve(entity.type_ref()))
+                .is_some_and(|kind| crate::sim::world::fps_hidden_object(kind, entity.category()))
+            {
+                continue;
+            }
             best_t = t;
             let [cx, cy] = entity.place.center_xy;
             let (wx, wy) =
@@ -4793,7 +4814,10 @@ fn pick_entity_along_ray(
                 let miss = (closest - ray_pt).length();
                 let max_pad = (0.38 + 0.018 * proj).clamp(0.38, 1.20);
                 let ang_miss = miss / proj.max(1.0);
-                if miss <= max_pad && ang_miss <= 0.045 {
+                if miss <= max_pad && ang_miss <= 0.045
+                    && !rt.resources.rules.object(sim.interner().resolve(entity.type_ref()))
+                        .is_some_and(|kind| crate::sim::world::fps_hidden_object(kind, entity.category()))
+                {
                     let is_enemy = shooter_owner.is_some_and(|so| {
                         !crate::sim::combat::combat_weapon::is_ally_by_object(
                             Some(sim.house_alliances()),
@@ -4827,6 +4851,14 @@ fn pick_entity_along_ray(
     }
     best_hit.map(|(id, x, y)| (id, x, y, best_t))
         .or_else(|| best_soft.map(|(_, _, depth, id, x, y)| (id, x, y, depth)))
+}
+
+/// The firing reticle must not turn red/yellow for an object its shot skips.
+pub(crate) fn fps_weapon_pick(state: &AppState) -> Option<u64> {
+    let (eye, matrix, vp) = active_camera_state_and_vp(state)?;
+    let (x, y) = fps_aim_screen_point(state);
+    let (origin, direction) = screen_ray_from_vp(eye, matrix, vp, x, y)?;
+    crosshair_point(state, origin, direction).0
 }
 
 /// Returns `(target_world_xyz, locked_on_entity, within_weapon_range)` for the

@@ -222,6 +222,7 @@ impl Simulation {
             fps_magnet_casters: BTreeMap::new(),
             fps_magnet_cooldown: 0,
             fps_entity_local_bounds: std::collections::HashMap::new(),
+            fps_cover: Default::default(),
             fps_sov_yuri_state: crate::sim::world::fps_units_sov_yuri::FpsSovYuriModeState::default(),
             fps_passenger_cooldowns: BTreeMap::new(),
             fps_open_topped_last_aim: None,

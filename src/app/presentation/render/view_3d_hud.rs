@@ -393,8 +393,15 @@ pub(super) fn append_3d_tactical_aids(
         let hijack = camera_3d::find_hijack_target_under_reticle(state);
         // E may offer a nearby friendly unit. That wider cone must never
         // color the weapon reticle or put a target marker over that unit.
-        let pick = camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, fps_unit_id);
-        let pick = if fps_unit_id.is_none() { pick.or(hijack) } else { pick };
+        let pick = if fps_unit_id.is_none() {
+            camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, None).or(hijack)
+        } else if matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(),
+            "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI" | "SPY")
+        {
+            camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, fps_unit_id)
+        } else {
+            camera_3d::fps_weapon_pick(state)
+        };
         (hijack, pick)
     } else {
         (None, None)
