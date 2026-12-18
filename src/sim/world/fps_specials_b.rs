@@ -2048,6 +2048,35 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
     }
 
     #[test]
+    fn yuri_ifv_fires_its_equipped_area_weapon_at_the_hull_without_a_reticle_round() {
+        let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+            return;
+        };
+        let rules = &retail.rules;
+        for (rider, weapon) in [("YURI", "CRMindControl"), ("YURIPR", "CRSuperMindBlast")] {
+            let mut sim = scene(rules);
+            let id = spawn(&mut sim, rules, "FV", "Americans", 10, 10);
+            let obj = rules.object("FV").unwrap();
+            let mode = rules.object(rider).unwrap().ifv_mode;
+            sim.substrate.entities.get_mut(id).unwrap().set_gunner_weapon(mode, obj, rules.ares());
+            assert!(sim.fps_gunner_psi_pulse(id, rules));
+            sim.set_fps_aim_world_hint(Some([20.5, 0., 10.5]));
+            let shot = sim.spawn_fps_bullet_with_target(
+                id, None, [10.5, 0.3, 10.5], [1., 0., 0.], rules, [1.; 3], false,
+            );
+            assert_eq!(shot.as_deref(), Some(""));
+            assert!(sim.fps_bullets().is_empty());
+            let events = sim.fire_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(sim.interner.resolve(events[0].weapon_id), weapon);
+            assert_eq!(events[0].target, TargetKind::Cell(10, 10));
+            assert!(sim.fps_fire_cooldown_ticks > 0);
+            sim.substrate.entities.get_mut(id).unwrap().set_gunner_weapon(0, obj, rules.ares());
+            assert!(!sim.fps_gunner_psi_pulse(id, rules));
+        }
+    }
+
+    #[test]
     fn open_topped_passengers_emit_ground_and_aa_shots() {
         let rules = rules();
         let mut sim = scene(&rules);

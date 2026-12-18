@@ -2306,6 +2306,16 @@ impl Simulation {
             .is_some_and(|wh| wh.mind_control)
     }
 
+    /// The active IFV passenger selects the gunner slot. Retail CRMindControl
+    /// and CRSuperMindBlast are psychic area weapons, despite their names.
+    pub fn fps_gunner_psi_pulse(&self, id: u64, rules: &RuleSet) -> bool {
+        self.substrate.entities.get(id)
+            .and_then(|unit| self.object_type(unit.type_ref(), rules))
+            .is_some_and(|obj| obj.gunner)
+            && self.fps_aim_weapon(id, rules).is_some_and(|weapon|
+                weapon.area_fire && rules.weapon_warhead(weapon).is_some_and(|wh| wh.psychic_damage))
+    }
+
     fn fps_aim_weapon<'r>(&self, id: u64, rules: &'r RuleSet) -> Option<&'r crate::rules::weapon_type::WeaponType> {
         let unit = self.substrate.entities.get(id)?;
         let obj = rules.object(self.interner.resolve(unit.type_ref()))?;
@@ -4378,6 +4388,35 @@ impl Simulation {
         // 28-damage SA round.
         if cat == EntityCategory::Structure {
             return None;
+        }
+        if is_gunner_unit && self.fps_gunner_psi_pulse(shooter_id, rules) {
+            // FireAt already resolves AreaFire to the firer's cell and owns
+            // the projectile, armor falloff, allies, Report and RING1. Do not
+            // also spawn a crosshair bullet or return a second sound.
+            let (x, y) = self.own_map_cell(shooter_id)?;
+            let before = self.fire_events().len();
+            self.commit_fire_visit(
+                crate::sim::combat::world_fire::FireVisit::Direct {
+                    id: shooter_id,
+                    target: crate::sim::combat::TargetKind::Cell(x, y),
+                    weapon_index: gunner_slot,
+                },
+                rules,
+                Some(rules.overlay_registry()),
+                &mut FrameEffects::default(),
+            );
+            if !self.fire_events()[before..].iter().any(|ev| ev.attacker_id == shooter_id) {
+                return None;
+            }
+            let now = self.session.binary_frame() as i32;
+            let rate = self.fps_rof_mult();
+            if let Some(unit) = self.substrate.entities.get_mut(shooter_id) {
+                let remaining = unit.seldom.rearm_timer.remaining(now);
+                let ticks = ((remaining as f32 / rate).round() as i32).max(1);
+                unit.rearm_after_fire(now, ticks);
+                self.fps_fire_cooldown_ticks = ticks.min(i32::from(u16::MAX)) as u16;
+            }
+            return Some(String::new());
         }
         let fps_admission = fps_specials_a::fps_fire_admission(self, shooter_id, target_id, rules);
         if !matches!(

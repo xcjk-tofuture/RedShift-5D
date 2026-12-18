@@ -5505,7 +5505,7 @@ pub(super) fn render_3d_tactical_pass(
                 .map(|id| interner.resolve(id).to_ascii_uppercase());
             // Electric shrapnel has its own bolt from the struck unit.
             // Do not shift these invisible projectiles to the firer's muzzle.
-            if matches!(proj_type.as_deref(), Some("ELECTRICBOUNCE" | "SMALLTESLAP")) {
+            if matches!(proj_type.as_deref(), Some("ELECTRICBOUNCE" | "SMALLTESLAP" | "PSYCHIC")) {
                 continue;
             }
             if proj_type.as_deref().is_some_and(|n| n.contains("NUKE")) {
@@ -5744,6 +5744,31 @@ pub(super) fn render_3d_tactical_pass(
 
         // 3a. World / AI FireEvents (instant/hitscan bullets, MGs, fast shells, Tesla/Prism/AA)
         for ev in &pending_fire_events {
+            // A gunner pulse has no FPS tracer. Its single native FireAt
+            // event drives the rings even for the local 1P/3P owner.
+            let event_weapon = rules.and_then(|r| r.weapon(interner.resolve(ev.weapon_id)));
+            if let Some(wh) = event_weapon.filter(|weapon| weapon.area_fire)
+                .and_then(|weapon| rules.and_then(|r| r.weapon_warhead(weapon)))
+                .filter(|wh| wh.psychic_damage)
+                && frame.object(ev.attacker_id).is_some_and(|actor|
+                    rules.and_then(|r| r.object(interner.resolve(actor.type_ref()))).is_some_and(|obj| obj.gunner))
+            {
+                // AreaFire stores the cell at emission. Muzzle FLH can be
+                // ahead of the hull and the vehicle may since have moved.
+                let crate::sim::combat::TargetKind::Cell(rx, ry) = ev.target else { continue };
+                let x = f32::from(rx) + 0.5;
+                let z = f32::from(ry) + 0.5;
+                let ground = sample_terrain_world_y(live_terrain, x, z);
+                let y = frame.object(ev.attacker_id).filter(|actor| actor.on_bridge())
+                    .and_then(|actor| actor.position.exact_z_leptons())
+                    .map_or(ground, |h| (h as f32 * ELEVATION_TO_WORLD
+                        / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32).max(ground));
+                let p = Vec3::new(x, y, z);
+                if pos_fog_visible(p) {
+                    world_3d.vfx.spawn_psi_pulse(p, wh.cell_spread_f64 as f32);
+                }
+                continue;
+            }
             if Some(ev.attacker_id) == fps_unit_id && directly_controlled {
                 continue;
             }
@@ -5773,7 +5798,6 @@ pub(super) fn render_3d_tactical_pass(
             {
                 continue;
             }
-            let event_weapon = rules.and_then(|r| r.weapon(interner.resolve(ev.weapon_id)));
             if let Some(wh) = event_weapon.and_then(|w| rules.and_then(|r| r.weapon_warhead(w))) {
                 if wh.mind_control || wh.bomb_disarm { continue; }
                 let pulse = interner.resolve(ev.weapon_id);
@@ -7692,6 +7716,8 @@ pub(super) fn render_3d_tactical_pass(
             false,
         );
     } else if let Some(mw) = vm_muzzle_view
+        && !fps_view_unit_id.is_some_and(|id| state.match_state.sim_runtime.presentation()
+            .is_some_and(|rt| rt.simulation.fps_gunner_psi_pulse(id, &rt.resources.rules)))
         && !crate::sim::world::fps_specials_a::contact_only(&state.match_state.input.camera_3d.fps_unit_type_upper)
         && !matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(), "CAOS" | "DLPH" | "ZEP" | "SPY")
     {

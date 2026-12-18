@@ -4100,7 +4100,10 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             let turret_ready = !cam.fps_unit_type_upper.eq_ignore_ascii_case("FV")
                 || state.match_state.sim_runtime.frame().and_then(|f| f.object(fps_id))
                     .is_some_and(|e| Some(e.current_turret_index()) == cam.muzzle_turret_index);
-            let aligned = turret_ready && {
+            let pulse = fire_held && cam.fps_unit_type_upper == "FV"
+                && state.match_state.sim_runtime.presentation().is_some_and(|rt|
+                    rt.simulation.fps_gunner_psi_pulse(fps_id, &rt.resources.rules));
+            let aligned = pulse || turret_ready && {
                 // Deck launchers, dropped ordnance and area effects have no trainable barrel.
                 let fixed = matches!(cam.fps_unit_type_upper.as_str(),
                     "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "AEGIS" | "ZEP"
