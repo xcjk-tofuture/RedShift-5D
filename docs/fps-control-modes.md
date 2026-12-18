@@ -38,37 +38,43 @@ The current replay format records the match up to its first RTS handoff to AI.
 
 ## Multiplayer crews
 
-Use the same build on all clients. In a standard network Battle room, pick
-the same explicit start for players who should share one base. Separate
-starts keep separate Houses, including when both Houses join the same team.
-Use the existing team controls for alliances.
+Run the same build on every client. Each House in a network Battle has one
+RTS operator and up to four FPS pilots. Use the team controls for alliances.
+Allies can keep separate bases.
 
-The host clicks a seated player's name to choose the RTS operator or
-**AI 运营，全员 FPS**. The lowest seated row runs the base by default.
-A human operator can play alone or with up to four FPS pilots. An AI-operated
-House can have one to four pilots. For a computer with no pilots, add an
-ordinary AI opponent. Spectators never fill an operating seat.
+* To play RTS, keep your operator row. Click **+ 加入 FPS** under another
+  operator to join that base as a pilot.
+* For two pilots against a Brutal computer, have the host choose **电脑运营，全员 FPS**
+  on their own name. The second player joins under that same computer operator.
+  Add the Brutal computer in the opposing group. Both pilots can keep Random starts.
+* The FPS rows inherit the operator's nation, start, color and alliance.
+  To leave a group, choose **退出小队，独立运营 RTS** from the name menu when
+  the map has a start available. A player who joins an existing computer
+  takes its base under the crew AI. Independent opponents keep their difficulty.
+* The host can change six settings in the bottom panel before starting.
+  The room command `/fps 125 20 5 10 150 200` sets the defaults in order of
+  damage percent, damage reduction percent, switch delay in seconds,
+  respawn delay in seconds, fire rate percent and range percent.
 
-Click the host's name to edit hero settings before starting. The host can
-also type `/fps 125 20 5 10 150 200` in the room. The six numbers set damage
-percent, damage reduction percent, time between switches in seconds, death
-delay in seconds, firing rate percent and range percent. These are the defaults.
-All clients use the room values until the match ends.
+Pilots start in ghost view. Move with WASD, change height with Space and C,
+turn with the mouse and zoom with the wheel. The bottom-left portrait shows
+the exact unit that E or left click will request. M toggles the radar and card.
+The first accepted claim wins. A gold marker identifies an occupied hero.
 
-Pilots start in ghost view. Aim at a mobile unit of your own House and press
-`E`. The first accepted claim wins. `C` releases the unit and `F5` changes
-camera. The gold marker identifies a controlled hero. Releasing does not clear
-the switch timer. Death starts a new delay before the next claim. If the
-operator disconnects while pilots remain, the AI takes over the base.
+F3 toggles the read-only 2D tactical map. Use the arrows to pan and the wheel
+to zoom. Team visibility remains in force. Opening the map stops movement
+and fire and keeps your unit occupied. F5 changes the attached camera, G
+deploys or packs up, and C releases the unit. Releasing does not clear the
+switch cooldown. If the operator leaves while pilots remain, AI takes over.
 
-Standalone campaign, skirmish and dedicated cooperative campaign rooms retain
-their own seat and control rules.
+LAN Battles with pilots send inputs every simulation frame, with an initial
+three-frame lead that can adapt to network conditions. RTS-only LAN games,
+online relay timing and authored cooperative campaigns retain their clocks.
 
 ### Testing LAN on one Windows PC
 
-Start the same vera20k.exe again for each additional player, up to eight
+Launch the same vera20k.exe again for each additional player, up to eight
 windows. The first client keeps the original LAN ports. Additional clients
-use loopback, start windowed, and get separate preferences and names such
-as LocalP2. Host the room in the first window and join from **Network** in
-the others. Pick the same start for an RTS player and their FPS teammates.
-Opening the executable twice does not require a second game installation.
+use loopback and start windowed with separate preferences and names such
+as LocalP2. Host the room in the first window and join from Network in the
+others. No second game installation is needed.

@@ -191,6 +191,17 @@ impl MatchSession {
         }
     }
 
+    /// Both endpoints derive the same initial LAN clock from the agreed
+    /// roster. Watchers, authored campaigns and RTS-only games keep their
+    /// native clock. The lobby and the live certificate must agree on this.
+    pub(crate) fn lan_has_pilots(&self) -> bool {
+        self.network_mode() == Some(SessionMode::Lan)
+            && self.campaign_room().is_none()
+            && self.network_setup().is_some_and(|launch| {
+                launch.network_crew().is_ok_and(|rows| rows.iter().any(|&(_, fps, _)| fps))
+            })
+    }
+
     /// Accept the final local response-time observations at host5DD48D or
     /// guest5DD2CD. The received host GO budget is not the guest's final timing.
     pub(crate) fn prepare_network_timing(
@@ -198,6 +209,7 @@ impl MatchSession {
         protocol: i32,
         response_time: impl FnMut() -> u32,
     ) -> anyhow::Result<()> {
+        let pilots = self.lan_has_pilots();
         let network = self
             .network
             .as_mut()
@@ -206,10 +218,13 @@ impl MatchSession {
             !matches!(network.phase, NetworkPhase::Frozen { .. }),
             "accepted start is immutable"
         );
-        network.max_ahead_frames = Some(crate::net::lockstep::initial_multiplayer_max_ahead(
-            protocol,
-            response_time,
-        ));
+        network.max_ahead_frames = Some(if pilots {
+            // Adaptive LAN timing retains a three-send minimum. One send per
+            // frame gives a three-frame input window, including on loopback.
+            3
+        } else {
+            crate::net::lockstep::initial_multiplayer_max_ahead(protocol, response_time)
+        });
         self.latency_fudge = 0;
         Ok(())
     }

@@ -2491,6 +2491,9 @@ pub(super) fn render_3d_tactical_pass(
                     ),
                     None => (false, false, false),
                 };
+                let pilot_infantry = network && cat == EntityCategory::Infantry && sim.is_network_hero(entity.stable_id());
+                let inf_moving = inf_moving || (pilot_infantry && !inf_deployed_pose
+                    && entity.place.moving == Some(true));
                 let inf_firing = inf_firing || (cat == EntityCategory::Infantry && is_fps_self_ctrl
                     && cam_state.arm_fire_pose && !inf_deployed_pose && !inf_prone);
                 let is_jumpjet_inf = cat == EntityCategory::Infantry
@@ -2608,7 +2611,8 @@ pub(super) fn render_3d_tactical_pass(
                         if inf_firing { 22 } else if inf_moving { 17 } else { 16 }
                     } else if is_fps_self_ctrl && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
                         4
-                    } else if is_fps_self_ctrl && inf_moving && !matches!(doing, 3 | 6 | 37) {
+                    } else if (is_fps_self_ctrl || pilot_infantry) && inf_moving && !inf_firing
+                        && !matches!(doing, 3 | 6 | 37) {
                         3
                     } else {
                         doing

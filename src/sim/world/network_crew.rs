@@ -189,6 +189,21 @@ impl Simulation {
         }
     }
 
+    /// Shared by the ghost preview and the authoritative claim. A cooldown
+    /// delays the claim, but a pilot can still inspect a potential next unit.
+    pub fn network_pilot_candidate(&self, source: i8, id: u64) -> bool {
+        let Some(seat) = self.crew.seats.get(&source) else { return false };
+        seat.pilot && !seat.retired && !self.is_network_hero(id)
+            && self.substrate.entities.get(id).is_some_and(|unit| {
+                unit.owner() == seat.owner
+                    && unit.category() != crate::map::entities::EntityCategory::Structure
+                    && unit.is_live_on_map()
+                    && !unit.death.is_dying()
+                    && unit.seldom.spawn_owner_id.owner().is_none()
+                    && !unit.lift.swap_active()
+            })
+    }
+
     pub(super) fn apply_network_possession(
         &mut self,
         source: i8,
@@ -214,19 +229,7 @@ impl Simulation {
             self.release_pilot(source, false);
             return true;
         };
-        if self.network_pilot_cooldown(source) > 0 || self.is_network_hero(id) {
-            return false;
-        }
-        let Some(unit) = self.substrate.entities.get(id) else {
-            return false;
-        };
-        if unit.owner() != owner
-            || unit.category() == crate::map::entities::EntityCategory::Structure
-            || !unit.is_live_on_map()
-            || unit.death.is_dying()
-            || unit.seldom.spawn_owner_id.owner().is_some()
-            || unit.lift.swap_active()
-        {
+        if self.network_pilot_cooldown(source) > 0 || !self.network_pilot_candidate(source, id) {
             return false;
         }
         if let Some(previous) = current {
@@ -375,9 +378,14 @@ mod tests {
         let enemy = world
             .spawn_object("SOLDIER", other, 17, 15, 0, &rules)
             .unwrap();
+        assert!(!world.network_pilot_candidate(0, a));
+        assert!(!world.network_pilot_candidate(1, enemy));
+        assert!(world.network_pilot_candidate(1, a));
         assert!(!world.apply_network_possession(0, owner, Some(a)));
         assert!(!world.apply_network_possession(1, owner, Some(enemy)));
         assert!(world.apply_network_possession(1, owner, Some(a)));
+        assert!(!world.network_pilot_candidate(2, a));
+        assert!(world.network_pilot_candidate(1, b));
         assert!(!world.apply_network_possession(2, owner, Some(a)));
         assert_eq!(world.network_hero_damage(a, enemy, 100), 125);
         assert_eq!(world.network_hero_damage(enemy, a, 100), 80);

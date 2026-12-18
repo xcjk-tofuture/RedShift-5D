@@ -85,6 +85,18 @@ pub(crate) fn in_game_key_edge(
     if locked && is_escape {
         resolution = hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::Options);
     }
+    // A network pilot cannot form RTS plans or run TypeSelect. Preserve
+    // the map and deploy keys even when those commands are rebound to F3/G.
+    if edge.state.is_pressed() && !locked && !paused_at_event
+        && (edge.physical == KeyCode::F3
+            || (edge.physical == KeyCode::KeyG && state.match_state.input.camera_3d.fps_active))
+        && crate::app::input::control_modes::pilot_source(state).is_some()
+    {
+        if !edge.repeat {
+            crate::app::input::dispatch::handle_hotkey_pressed(state, resolution, edge.physical);
+        }
+        return;
+    }
     // VERA ferry: while its drop click is armed, the Planning Mode key marks
     // the clicks that add waypoints and does not open Planning Mode.
     if state.match_state.input.ferry.armed()

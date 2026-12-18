@@ -176,6 +176,8 @@ struct Answers {
     is_power_plant_enhancer_active: bool,
     emp_remaining: i32,
     fps_has_combat_weapon: bool,
+    pilot_candidate: bool,
+    pilot_lock: bool,
     fps_has_chrono_jump: bool,
     fps_robot_operational: bool,
     ammo: Option<(i32, i32)>,
@@ -230,6 +232,11 @@ impl Answers {
             is_power_plant_enhancer_active: entity.is_power_plant_enhancer_active(),
             emp_remaining: entity.emp_remaining(),
             fps_has_combat_weapon: at.sim.fps_entity_has_combat_weapon(id, rules),
+            // Lent frames deliberately omit the entity store. Capture these
+            // answers before lending so eligibility cannot blink between ticks.
+            pilot_candidate: at.sim.network_local_fps_source()
+                .is_some_and(|source| at.sim.network_pilot_candidate(source, id)),
+            pilot_lock: at.sim.is_network_hero(id) && at.sim.fps_uses_target_lock(id, rules),
             fps_has_chrono_jump: crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
                 at.sim, id, rules,
             ),
@@ -887,6 +894,14 @@ impl ObjectRecord {
 
     pub(crate) fn emp_remaining(&self) -> i32 {
         self.answers.emp_remaining
+    }
+
+    pub(crate) fn pilot_candidate(&self) -> bool {
+        self.answers.pilot_candidate
+    }
+
+    pub(crate) fn pilot_lock(&self) -> bool {
+        self.answers.pilot_lock
     }
 
     pub(crate) fn fps_has_combat_weapon(&self) -> bool {

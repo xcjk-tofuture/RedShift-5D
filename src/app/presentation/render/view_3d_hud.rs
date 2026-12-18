@@ -390,10 +390,17 @@ pub(super) fn append_3d_tactical_aids(
         .is_selected_action_active(sim.session().binary_frame());
     let (fps_hijack_target, fps_aim_pick) = if fps_active {
         let (aim_x, aim_y) = camera_3d::fps_aim_screen_point(state);
-        let hijack = camera_3d::find_hijack_target_under_reticle(state);
+        let ghost_pilot = fps_unit_id.is_none() && sim.network_local_fps_source().is_some();
+        let hijack = if ghost_pilot {
+            state.match_state.input.camera_3d.ghost_target.map(|(id, _)| id)
+        } else {
+            camera_3d::find_hijack_target_under_reticle(state)
+        };
         // E may offer a nearby friendly unit. That wider cone must never
         // color the weapon reticle or put a target marker over that unit.
-        let pick = if fps_unit_id.is_none() {
+        let pick = if ghost_pilot {
+            hijack
+        } else if fps_unit_id.is_none() {
             camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, None).or(hijack)
         } else if matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(),
             "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI" | "SPY")
@@ -1751,6 +1758,45 @@ pub(super) fn append_3d_tactical_aids(
             hud_solid_verts,
             hud_add_verts,
         );
+        if fps_unit_id.is_none() && cam_3d_hud.fps_hud_radar_visible
+            && let Some((uid, aimed)) = cam_3d_hud.ghost_target
+            && let Some(ent) = frame.object(uid)
+        {
+            let lay = camera_3d::fps_pip_hud_layout(viewport_rect);
+            let raw = interner.resolve(ent.type_ref());
+            let obj = rules.object(raw);
+            let name = obj.map(|o| crate::assets::csf_file::type_ui_name(o.ui_name.as_deref(), csf_opt))
+                .filter(|name| !name.is_empty()).unwrap_or_else(|| raw.to_owned());
+            let health = (ent.health.current() as f32 / obj.map_or(1, |o| o.strength.max(1)) as f32)
+                .clamp(0., 1.);
+            let accent = if aim_is_hijackable { [0.38, 1., 0.72, 1.] } else { [1., 0.76, 0.3, 1.] };
+            let x = (lay.st_x0 + lay.st_x1) * 0.5;
+            let y = lay.card_y0 + (lay.card_y1 - lay.card_y0) * 0.35;
+            let s = lay.scale;
+            screen_hud.rect(hud_solid_verts, lay.ic_x0, lay.card_y0, lay.st_x1, lay.card_y1,
+                0.060, [0.025, 0.055, 0.075, 0.97]);
+            screen_hud.rect(hud_add_verts, lay.ic_x0, lay.card_y0, lay.st_x1, lay.card_y0 + 2.,
+                0.012, accent);
+            let label = if bit_font.compute_text_rect(&name, [0, 0], 0x149, [4, 2])[2] as f32
+                <= lay.st_x1 - lay.st_x0 { name.as_str() } else { raw };
+            push_2d_status_box(badges, ent, label, x, y);
+            if presentation.sidebar_cameo_atlas.as_ref()
+                .is_none_or(|atlas| atlas.cameo(raw, false).is_none())
+            {
+                screen_hud.text(hud_solid_verts, hud_add_verts, raw, (lay.ic_x0 + lay.ic_x1) * 0.5,
+                    (lay.card_y0 + lay.card_y1) * 0.5, (1.55 * s).max(1.), 0.02, 0.01, accent);
+            }
+            let hint = if cam_3d_hud.waiting_for_pilot() { "SYNC" }
+                else if !aim_is_hijackable { "WAIT" }
+                else if aimed { "E  POSSESS" } else { "E  NEAREST" };
+            screen_hud.text(hud_solid_verts, hud_add_verts, hint, x, lay.card_y1 - (17. * s).max(14.),
+                (1.7 * s).max(1.25), 0.02, 0.01, accent);
+            screen_hud.rect(hud_solid_verts, lay.hp_bar_x0, lay.card_y1 - 7.,
+                lay.hp_bar_x1, lay.card_y1 - 3., 0.02, [0.17, 0.18, 0.22, 1.]);
+            screen_hud.rect(hud_solid_verts, lay.hp_bar_x0, lay.card_y1 - 7.,
+                lay.hp_bar_x0 + health * (lay.hp_bar_x1 - lay.hp_bar_x0),
+                lay.card_y1 - 3., 0.01, accent);
+        }
         if let Some(uid) = fps_unit_id
             && let Some(ent) = frame.object(uid)
         {
@@ -3689,7 +3735,7 @@ fn append_fps_crosshair(
                         }
                     }
                 }
-            } else {
+            } else if cam_3d.ghost_target.is_none() {
                 // Ghost Free-Roam banner above radar
                 push_hud_rect(fx_solid_verts, rad_x0, card_y1 - 30.0 * s, rad_x0 + 116.0 * s, card_y1, 0.060, [0.04, 0.05, 0.07, 0.90]);
                 push_hud_text(

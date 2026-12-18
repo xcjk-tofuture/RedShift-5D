@@ -895,6 +895,7 @@ impl FpsPossessRecord {
 pub enum FpsInput {
     Move { x: f32, z: f32, facing: u16 },
     Fire { target: Option<u64>, point: [f32; 3], force: bool },
+    HoldFire { target: Option<u64>, point: [f32; 3], force: bool },
     Interact { target: Option<u64>, cell: Option<(u16, u16)>, force: bool },
     Deploy,
     Special { target: Option<u64> },
@@ -924,6 +925,7 @@ impl FpsInput {
                 (0, 0, None, [(x * 4096.).round() as i32, (z * 4096.).round() as i32, i32::from(facing)])
             }
             Self::Fire { target, point, force } => (1, force as u8, target, point_bytes(point)?),
+            Self::HoldFire { target, point, force } => (7, force as u8, target, point_bytes(point)?),
             Self::Interact { target, cell, force } => {
                 let (x, y) = cell.unwrap_or_default();
                 (2, force as u8 | ((cell.is_some() as u8) << 1), target, [x.into(), y.into(), 0])
@@ -974,6 +976,7 @@ impl FpsInput {
             4 => Self::Special { target },
             5 => Self::ReleaseFire,
             6 => Self::Teleport { point },
+            7 => Self::HoldFire { target, point, force },
             _ => return None,
         };
         // Reject unused flag bits, oversized input and noncanonical padding.

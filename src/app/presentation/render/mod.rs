@@ -623,6 +623,7 @@ pub(crate) fn render_game(
     let sidebar = build_instances::build_sidebar_instances(state);
     let after_sidebar = render_started.map(|_| Instant::now());
 
+    crate::app::input::camera_3d::refresh_ghost_target(state);
     // Phase 6: Upload all instances to GPU buffer pool.
     let rendered_verdict = upload_to_gpu(state, encoder, &world, &debug, &ui, &sidebar);
     let after_upload = render_started.map(|_| Instant::now());
@@ -1330,7 +1331,8 @@ fn upload_to_gpu(
         let rad_h = lay.rad_h;
         let pip_x = ui_camera[0] + lay.rad_x0;
         let pip_y = ui_camera[1] + lay.rad_y0;
-        if let Some(uid) = state.match_state.input.camera_3d.fps_unit_id
+        let cam = &state.match_state.input.camera_3d;
+        if let Some(uid) = cam.fps_unit_id.or_else(|| cam.ghost_target.map(|(id, _)| id))
             && let (Some(rt), Some(frame), Some(atlas)) = (
                 state.match_state.sim_runtime.presentation(),
                 state.match_state.sim_runtime.frame(),

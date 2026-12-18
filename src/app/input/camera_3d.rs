@@ -164,6 +164,11 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_eye_offset_y: f32,
     pub(crate) fps_base_world_y: Option<f32>,
     pub(crate) fps_ghost_y_offset: f32,
+    ghost_fov: f32,
+    /// Read-only 2D map leaves the synchronized unit claim intact.
+    pilot_map: bool,
+    /// Candidate on the last presented ghost card, plus whether it was aimed.
+    pub(crate) ghost_target: Option<(u64, bool)>,
     pub(crate) fps_free_cursor_look: bool,
     pub(crate) fps_third_person: bool,
     pub(crate) fps_ads_held: bool,
@@ -283,6 +288,9 @@ impl Default for Camera3DState {
             fps_eye_offset_y: 0.65,
             fps_base_world_y: None,
             fps_ghost_y_offset: 0.0,
+            ghost_fov: 62.0,
+            pilot_map: false,
+            ghost_target: None,
             fps_free_cursor_look: true,
             fps_third_person: false,
             fps_ads_held: false,
@@ -414,6 +422,17 @@ impl Camera3DState {
         (sc_w, sc_h)
     }
 
+    fn zoom_ghost(&mut self, lines: f32) {
+        if lines.is_finite() && self.fps_active && self.fps_unit_id.is_none() {
+            self.ghost_fov = (self.ghost_fov * 0.88_f32.powf(lines)).clamp(18.0, 92.0);
+        }
+    }
+
+    fn turn_pitch(&mut self, delta: f32) {
+        let min = if self.fps_unit_id.is_none() { -1.48 } else { -0.78 };
+        self.fps_pitch = (self.fps_pitch + delta).clamp(min, 0.92);
+    }
+
     pub(crate) fn reset_angles(&mut self) {
         self.yaw = DEFAULT_YAW;
         self.pitch = DEFAULT_PITCH;
@@ -429,6 +448,9 @@ impl Camera3DState {
         self.fps_unit_owner = None;
         self.fps_base_world_y = None;
         self.fps_ghost_y_offset = 0.0;
+        self.ghost_fov = 62.0;
+        self.pilot_map = false;
+        self.ghost_target = None;
         self.fps_was_moving_keys = false;
         self.fps_deploy_successor = None;
         self.fps_c4_order_target = None;
@@ -602,7 +624,9 @@ impl Camera3DState {
             };
             let look_at = eye + look_dir;
             let view = Mat4::look_at_rh(eye, look_at, Vec3::Y);
-            let fov_deg = if self.fps_ads_held {
+            let fov_deg = if self.fps_unit_id.is_none() && !self.fps_ads_held {
+                self.ghost_fov
+            } else if self.fps_ads_held {
                 if self.is_sniper_unit() {
                     14.0_f32
                 } else {
@@ -655,13 +679,65 @@ impl Camera3DState {
     }
 }
 
+/// The pilot keeps the same network seat and hero on the map. Only the
+/// camera is parked; stop any repeating orders before relinquishing input.
+fn toggle_pilot_map(state: &mut AppState, source: i8) {
+    let entering = !state.match_state.input.camera_3d.pilot_map;
+    if entering {
+        if let Some(actor) = state.match_state.sim_runtime.presentation()
+            .and_then(|rt| rt.simulation.network_pilot_actor(source))
+        {
+            let cam = &state.match_state.input.camera_3d;
+            let facing = cam.last_sent_direct_move
+                .map_or_else(|| world_yaw_to_ra2_facing(cam.fps_yaw), |(_, _, facing)| facing);
+            let stop = FpsInput::Move { x: 0., z: 0., facing };
+            if schedule_fps_input(state, actor, stop).is_none()
+                || schedule_fps_input(state, actor, FpsInput::ReleaseFire).is_none()
+            {
+                return;
+            }
+        }
+        sync_2d_camera_to_target(state);
+    }
+    let centre = crate::app::input::camera::tactical_centre_cell(state);
+    let input = &mut state.match_state.input;
+    input.tactical_mouse.cancel_mouse_drag();
+    input.tactical_mouse.release();
+    input.follow_target = None;
+    let cam = &mut input.camera_3d;
+    cam.clear_drag();
+    cam.last_sent_direct_move = None;
+    cam.fps_was_moving_keys = false;
+    cam.ghost_target = None;
+    cam.last_step_secs = None;
+    cam.pilot_map = entering;
+    cam.enabled = !entering;
+    cam.fps_active = !entering;
+    cam.fps_free_cursor_look = !entering;
+    cam.fog_enabled = true;
+    cam.rts_view_locked = false;
+    if !entering {
+        // A ghost resumes over the inspected area. A live pilot follows
+        // its original actor, or reconciles death/transfer on the next tick.
+        if cam.fps_unit_id.is_none() {
+            cam.target_cell = [f32::from(centre.0) + 0.5, f32::from(centre.1) + 0.5];
+        }
+    } else {
+        crate::app::input::messages::post_selection_navigation_text(
+            state, "战术观察 · 方向键平移，滚轮缩放，F3 返回战场",
+        );
+    }
+    crate::app::input::cursor::reassert_cursor_confinement(state);
+    state.platform.window.request_redraw();
+}
+
 /// Toggle 3D mode (`F3`) on or off, synchronizing camera focus cleanly between 2D and 3D.
 pub(crate) fn toggle_3d_mode(state: &mut AppState) {
     let enabling = !state.match_state.input.camera_3d.enabled;
-    if !enabling && pilot_source(state).is_some() {
-        crate::app::input::messages::post_selection_navigation_text(
-            state, "联机 FPS 席按 F5 切换视角，按 C 返回灵魂形态",
-        );
+    if (!enabling || state.match_state.input.camera_3d.pilot_map)
+        && let Some(source) = pilot_source(state)
+    {
+        toggle_pilot_map(state, source);
         return;
     }
     if enabling {
@@ -962,8 +1038,8 @@ fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
     if sim.session().game_mode().is_network() {
         return sim.network_local_fps_source().is_some_and(|source| {
             sim.session().current_house() == Some(ent.owner())
-                && (!sim.is_network_hero(ent.stable_id())
-                    || sim.network_pilot_actor(source) == Some(ent.stable_id()))
+                && (sim.network_pilot_actor(source) == Some(ent.stable_id())
+                    || ent.pilot_candidate())
         });
     }
     sim.house_is_friendly_possessable(sim.fps_viewer_house_id(), ent.owner())
@@ -1165,7 +1241,7 @@ pub(crate) fn start_network_camera(state: &mut AppState) {
         cam.fps_free_cursor_look = true;
         cam.clear_drag();
         crate::app::input::cursor::reassert_cursor_confinement(state);
-        "联机协作 · FPS 席。瞄准本方单位按 E 附身，C 脱离，F5 切换视角。"
+        "FPS 席 · E 附身，C 脱离，F3 战术地图，F5 人称，灵魂视角滚轮缩放。"
     } else {
         "联机协作 · RTS 运营席。金色标记表示由 FPS 队友操控的英雄。"
     };
@@ -1228,7 +1304,13 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
         cam.fps_magnet_active = false;
         cam.fps_magnet_target_world = None;
         cam.fps_last_shot_secs = -10.0;
-        cam.fps_ghost_y_offset = 1.0;
+        cam.fps_ghost_y_offset = 1.8;
+        cam.ghost_target = None;
+        if actor.is_none() {
+            cam.fps_pitch = -0.35;
+            cam.fps_unit_type_upper.clear();
+            cam.fps_free_cursor_look = true;
+        }
         if let Some(id) = actor {
             // A newly committed transfer may be one draw ahead of its
             // presentation frame. Retry the attachment on the next frame.
@@ -1310,6 +1392,8 @@ pub(crate) fn possess_fps_unit(
     cam.rts_view_locked = false;
     cam.fps_active = true;
     cam.fps_unit_id = Some(unit_id);
+    cam.ghost_target = None;
+    cam.fps_pitch = cam.fps_pitch.clamp(-0.78, 0.92);
     cam.fps_unit_owner = Some(owner.clone());
     cam.fps_eye_offset_y = fps_eye_height_for_category(cat);
     cam.fps_ghost_y_offset = 0.0;
@@ -1403,7 +1487,9 @@ pub(super) fn apply_play_mode(state: &mut AppState, previous: PlayMode) {
 /// or starts in Ghost Free-Roam if no mobile units exist yet.
 pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
     if state.match_state.session_mode().is_network() {
-        if pilot_source(state).is_none() {
+        if state.match_state.input.camera_3d.pilot_map {
+            toggle_3d_mode(state);
+        } else if pilot_source(state).is_none() {
             crate::app::input::messages::post_selection_navigation_text(state, "仅联机 FPS 席可以附身");
         } else if state.match_state.input.camera_3d.fps_unit_id.is_some() {
             eject_to_fps_ghost(state);
@@ -1474,28 +1560,44 @@ pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
 
 /// Find the best hijackable mobile unit currently under or near the center reticle cone.
 pub(crate) fn find_hijack_target_under_reticle(state: &AppState) -> Option<u64> {
-    let current_id = state.match_state.input.camera_3d.fps_unit_id;
+    resolve_pilot_target(state, false).map(|(id, _)| id)
+}
+
+/// Test the aimed unit first. If no direct hit is eligible, gather the best
+/// cone pick and nearest fallback together so a ghost never needs to rescan
+/// the entire battlefield to resolve the portrait or a click.
+fn resolve_pilot_target(state: &AppState, nearest: bool) -> Option<(u64, bool)> {
+    let cam = &state.match_state.input.camera_3d;
+    let current_id = cam.fps_unit_id;
     let (aim_x, aim_y) = fps_aim_screen_point(state);
-    if let Some(pid) = pick_entity_id_under_ray(state, aim_x, aim_y, current_id).filter(|&pid| {
-        state
-            .match_state
-            .sim_runtime
-            .frame()
-            .and_then(|f| f.object(pid))
-            .is_some_and(|ent| can_attach_to_unit(state, ent))
-    }) {
-        return Some(pid);
+    let frame = state.match_state.sim_runtime.frame()?;
+    let rt = state.match_state.sim_runtime.presentation()?;
+    let sim = &rt.simulation;
+    let picked = pick_entity_id_under_ray(state, aim_x, aim_y, current_id)
+        .and_then(|id| frame.object(id));
+    if let Some(ent) = picked && can_attach_to_unit(state, ent) {
+        return Some((ent.stable_id(), true));
     }
+    let allow_nearest = nearest && !picked.is_some_and(is_valid_fps_entity);
     let (eye, vp_mat, vp) = active_camera_state_and_vp(state)?;
     let (orig, dir) = screen_ray_from_vp(eye, vp_mat, vp, aim_x, aim_y)?;
-    let frame = state.match_state.sim_runtime.frame()?;
     let mut best: Option<(u64, f32)> = None;
+    let mut fallback: Option<(u64, (bool, bool, f32))> = None;
     for ent in frame.objects() {
         let id = ent.stable_id();
-        if Some(id) == current_id || !can_attach_to_unit(state, ent) {
+        if Some(id) == current_id || (nearest && Some(ent.owner()) != sim.session().current_house())
+            || !can_attach_to_unit(state, ent)
+        {
             continue;
         }
         let (base, ext) = entity_3d_bounds_for_pos(state, ent.category(), &ent.position, ent.type_ref());
+        if allow_nearest {
+            let d2 = (base.x - cam.target_cell[0]).powi(2) + (base.z - cam.target_cell[1]).powi(2);
+            let order = (d2 > 30.0 * 30.0, !is_preferred_auto_fps_entity(sim, ent), d2);
+            if fallback.is_none_or(|(_, previous)| order < previous) {
+                fallback = Some((id, order));
+            }
+        }
         let center = Vec3::new(base.x, base.y + ext.y * 0.45, base.z);
         let to_ent = center - orig;
         let dist = to_ent.length();
@@ -1504,14 +1606,24 @@ pub(crate) fn find_hijack_target_under_reticle(state: &AppState) -> Option<u64> 
         }
         let cos_ang = (to_ent / dist).dot(dir);
         if cos_ang >= 0.975 {
-            // Prefer smallest angular error, slightly weighted toward closer units
             let score = (1.0 - cos_ang) * (1.0 + dist * 0.04);
             if best.is_none_or(|(_, bscore)| score < bscore) {
                 best = Some((id, score));
             }
         }
     }
-    best.map(|(id, _)| id)
+    best.map(|(id, _)| (id, true)).or_else(|| fallback.map(|(id, _)| (id, false)))
+}
+
+/// The portrait, HUD, click and E use the same ID until the next draw.
+pub(crate) fn refresh_ghost_target(state: &mut AppState) {
+    let cam = &state.match_state.input.camera_3d;
+    let candidate = if cam.enabled && cam.fps_active && cam.fps_unit_id.is_none()
+        && pilot_source(state).is_some()
+    {
+        resolve_pilot_target(state, true)
+    } else { None };
+    state.match_state.input.camera_3d.ghost_target = candidate;
 }
 
 /// Possess or respawn into a friendly unit under the reticle, or fall back to
@@ -1522,6 +1634,14 @@ pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
         return false;
     }
     let current_id = state.match_state.input.camera_3d.fps_unit_id;
+    if current_id.is_none() && pilot_source(state).is_some() {
+        // The unit displayed on the last frame owns E. If a teammate
+        // claimed it in the meantime, never substitute a different actor.
+        let Some((id, aimed)) = state.match_state.input.camera_3d.ghost_target else {
+            return false;
+        };
+        return possess_fps_unit(state, id, !aimed, true);
+    }
     let aimed = find_hijack_target_under_reticle(state);
     if aimed.is_none() && (current_id.is_some() || network_crew(state)) {
         let (aim_x, aim_y) = fps_aim_screen_point(state);
@@ -2038,7 +2158,7 @@ pub(crate) fn handle_fps_raw_motion(state: &mut AppState, dx: f32, dy: f32) {
         0.0034
     };
     cam.fps_yaw = (cam.fps_yaw + dx * sens).rem_euclid(TAU);
-    cam.fps_pitch = (cam.fps_pitch - dy * sens).clamp(-0.78, 0.92);
+    cam.turn_pitch(-dy * sens);
     cam.fps_last_mouselook_secs = cam.last_step_secs.unwrap_or(0.0);
     state.platform.window.request_redraw();
 }
@@ -2183,7 +2303,12 @@ pub(crate) fn fps_uses_target_lock(state: &AppState) -> bool {
     let cam = &state.match_state.input.camera_3d;
     cam.fps_active && cam.fps_unit_id.is_some_and(|id| {
         state.match_state.sim_runtime.presentation().is_some_and(|rt| {
-            rt.simulation.fps_uses_target_lock(id, &rt.resources.rules)
+            if rt.simulation.is_network_hero(id) {
+                state.match_state.sim_runtime.frame().and_then(|f| f.object(id))
+                    .is_some_and(|e| e.pilot_lock())
+            } else {
+                rt.simulation.fps_uses_target_lock(id, &rt.resources.rules)
+            }
         })
     })
 }
@@ -2356,8 +2481,13 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
     }
     let (aim_target_id, aim_world_pt) = crosshair_point(state, ray_orig, ray_dir);
     if state.match_state.session_mode().is_network() {
-        let input = FpsInput::Fire {
-            target: aim_target_id, point: aim_world_pt.to_array(), force: ctrl_held,
+        let held = state.match_state.input.camera_3d.fps_firing_held
+            || state.match_state.input.keys_held.contains(&KeyCode::Space);
+        let point = aim_world_pt.to_array();
+        let input = if held {
+            FpsInput::HoldFire { target: aim_target_id, point, force: ctrl_held }
+        } else {
+            FpsInput::Fire { target: aim_target_id, point, force: ctrl_held }
         };
         if schedule_fps_input(state, unit_id, input).is_none() {
             return false;
@@ -2876,6 +3006,20 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             .keys_held
             .contains(&KeyCode::ControlRight);
 
+    // During a threaded tick the presentation world has no entity store.
+    // Defer classification to the synchronized owner instead of dropping G.
+    if state.match_state.session_mode().is_network() {
+        let sent = schedule_fps_input(state, unit_id, FpsInput::Deploy).is_some();
+        if sent {
+            let cam = &mut state.match_state.input.camera_3d;
+            cam.last_sent_direct_move = None;
+            cam.pending_trigger = None;
+            cam.arm_fire_pose = false;
+            cam.fire_pose_drawn = false;
+        }
+        return sent;
+    }
+
     // Classify the G action from rules: ChronoTeleport / InfantryDeploy /
     // UnitDeployFire, plus the stream-A `SMIN` <-> refinery conversion whose
     // successor has a new stable id.
@@ -2934,9 +3078,6 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
         }
         // Chrono Miner G: manual dump only when beside a friendly refinery
         // (distinct from R automatic return-home). Falls through to deploy handler.
-    }
-    if state.match_state.session_mode().is_network() {
-        return schedule_fps_input(state, unit_id, FpsInput::Deploy).is_some();
     }
     let is_manual_harvester_g = (chrono_miner || raw_upper == "HARV") && successor.is_none();
 
@@ -3504,7 +3645,7 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     if cam.orbit_dragging {
         if cam.fps_active {
             cam.fps_yaw = (cam.fps_yaw + dx * 0.0048).rem_euclid(TAU);
-            cam.fps_pitch = (cam.fps_pitch - dy * 0.0042).clamp(-0.78, 0.92);
+            cam.turn_pitch(-dy * 0.0042);
         } else {
             cam.yaw = (cam.yaw + dx * ORBIT_SENSITIVITY).rem_euclid(TAU);
             cam.pitch = (cam.pitch + dy * ORBIT_SENSITIVITY).clamp(MIN_PITCH, MAX_PITCH);
@@ -3527,9 +3668,18 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
 /// Zoom orbit distance in 3D tactical mode. FPS keeps the attached unit on the wheel.
 pub(crate) fn handle_mouse_wheel(state: &mut AppState, lines: f32) -> bool {
     if !state.match_state.input.camera_3d.enabled {
+        if state.match_state.input.camera_3d.pilot_map
+            && crate::app::input::camera::cursor_over_battlefield(state)
+        {
+            crate::app::input::camera::cycle_view_distance(state, lines);
+            return true;
+        }
         return false;
     }
     if state.match_state.input.camera_3d.fps_active {
+        let cam = &mut state.match_state.input.camera_3d;
+        cam.zoom_ghost(lines);
+        state.platform.window.request_redraw();
         return true;
     }
     if !crate::app::input::camera::cursor_over_battlefield(state) {
@@ -3914,13 +4064,16 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             let pose_ready = !cam.arm_fire_pose || cam.fire_pose_drawn;
             let is_magnetron = cam.fps_unit_type_upper == "TELE";
             if network_fire {
-                // Send intent on the simulation clock rather than once per draw.
-                // Recoil and muzzle flashes wait for an admitted shot.
+                // Renew held intent on the simulation clock. Stop the old ray
+                // while turning; the next volley needs a confirmed heading.
+                if fire_held && !aligned && !is_magnetron {
+                    sync_sim_fps_firing_held(state, false);
+                }
                 if fire_held && aligned && pose_ready
                     && let Some(frame) = state.match_state.sim_runtime.presentation()
                         .map(|rt| rt.simulation.session().binary_frame())
                     && state.match_state.input.camera_3d.network_fire_frame
-                        .is_none_or(|last| frame.wrapping_sub(last) >= 2)
+                        .is_none_or(|last| last != frame && (tapped || frame.wrapping_sub(last) >= 2))
                     && fire_aligned_shot(state)
                 {
                     state.match_state.input.camera_3d.pending_trigger = None;
@@ -5032,6 +5185,35 @@ mod tests {
             center_dir.dot(expected_dir) > 0.999,
             "center_dir={center_dir:?}, expected={expected_dir:?}"
         );
+    }
+
+    #[test]
+    fn ghost_zoom_preserves_center_ray_and_does_not_affect_the_hero() {
+        let mut cam = Camera3DState::default();
+        cam.enabled = true;
+        cam.fps_active = true;
+        cam.target_cell = [60.5, 42.5];
+        cam.fps_ghost_y_offset = 4.0;
+        cam.turn_pitch(-2.);
+        assert_eq!(cam.fps_pitch, -1.48);
+        let (eye, _, _, wide) = cam.matrices(16. / 9., 0.);
+        cam.zoom_ghost(20.);
+        let (same_eye, _, _, near) = cam.matrices(16. / 9., 0.);
+        assert_eq!(eye, same_eye);
+        assert_eq!(wide.row(3), near.row(3));
+        assert!(wide.row(0).truncate().length() < near.row(0).truncate().length());
+        cam.zoom_ghost(-200.);
+        assert_eq!(cam.ghost_fov, 92.);
+        cam.fps_unit_id = Some(12);
+        cam.zoom_ghost(20.);
+        cam.turn_pitch(0.);
+        assert_eq!(cam.fps_pitch, -0.78);
+        assert_eq!(cam.ghost_fov, 92.);
+        cam.ghost_target = Some((12, true));
+        cam.pilot_map = true;
+        cam.reset_for_world_start();
+        assert_eq!(cam.ghost_fov, 62.);
+        assert!(cam.ghost_target.is_none() && !cam.pilot_map);
     }
 
     #[test]

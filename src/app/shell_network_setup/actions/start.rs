@@ -175,21 +175,6 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("validated setup")
         .clone();
-    if !wol {
-        crate::app::lan_service::prepare_host_timing(state)?;
-    }
-    let max_ahead_frames = if wol {
-        // Start Game Now derives WOL timing after OnGameStart.
-        None
-    } else {
-        Some(
-            state
-                .match_state
-                .session
-                .network_max_ahead_frames()
-                .ok_or_else(|| anyhow::anyhow!("host start has no admitted LAN protocol timing"))?,
-        )
-    };
     // mode+68 before the sole 69B8C0 assignment owner (BC 5DD3BD, C2
     // 0x790B38). The callback's declared-count write can survive a false
     // result while existing AI rows remain, so commit its two effects
@@ -241,6 +226,23 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .match_state
         .session
         .accept_network_assignments(resolved)?;
+    // Team Starts can still coalesce seats. Agree timing only after that
+    // assignment, on the same final roster the guests will receive.
+    if !wol {
+        crate::app::lan_service::prepare_host_timing(state)?;
+    }
+    let max_ahead_frames = if wol {
+        // Start Game Now derives WOL timing after OnGameStart.
+        None
+    } else {
+        Some(
+            state
+                .match_state
+                .session
+                .network_max_ahead_frames()
+                .ok_or_else(|| anyhow::anyhow!("host start has no admitted LAN protocol timing"))?,
+        )
+    };
     if wol {
         // C2: slot names 77DB90 before options 5E32D0(1,1).
         queue(state, NetworkSetupRequest::PublishRoster);

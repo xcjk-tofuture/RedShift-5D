@@ -19,7 +19,12 @@ struct Driver {
     firing: bool,
     force: bool,
     cooldown: u16,
+    /// Deployment persists across idle/locomotor callbacks until another G.
+    infantry_deployed: bool,
     fire_frame: Option<u32>,
+    // Refreshing aim and pulling the trigger are separate from weapon ROF.
+    // A lost focus/release cannot cause a pilot to keep firing indefinitely.
+    repeat: Option<(Option<u64>, [f32; 3], u32)>,
     teleport_at: u64,
     infantry_fire: Option<u64>,
     landed: bool,
@@ -137,6 +142,8 @@ impl Simulation {
             Driver {
                 actor,
                 cooldown,
+                infantry_deployed: self.substrate.entities.get(actor).is_some_and(|e|
+                    e.category() == crate::map::entities::EntityCategory::Infantry && e.is_deployed()),
                 ..Driver::default()
             }
         });
@@ -170,9 +177,30 @@ impl Simulation {
             .map(|(&s, &id)| (s, id))
             .collect();
         for (source, actor) in pilots {
-            self.with_driver(source, actor, |world, _| {
+            self.with_driver(source, actor, |world, driver| {
+                if driver.infantry_deployed && world.substrate.entities.get(actor).is_some_and(|e| {
+                    !e.is_deployed() && !e.lift.swap_active() && !e.is_falling_down()
+                        && e.infantry_sprite_pose().is_some_and(|(pose, _)| matches!(pose, -1..=4 | 6 | 8..=10))
+                }) {
+                    let _ = world.infantry_do_action(actor, 28, true, rules, effects);
+                }
                 world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
                 world.step_fps_driver(rules, registry, effects, false);
+                if let Some((target, point, refreshed)) = driver.repeat {
+                    if now.wrapping_sub(refreshed) > 5 || !world.fps_firing_held {
+                        driver.repeat = None;
+                        world.fps_firing_held = false;
+                        world.fps_force_fire_held = false;
+                    } else if world.fps_fire_cooldown_ticks == 0 && driver.fire_frame != Some(now) {
+                        let visible = target.filter(|&id| world.fps_viewer_house
+                            .is_some_and(|owner| world.network_aim_target(id, owner)));
+                        if (target == visible || !world.fps_uses_target_lock(actor, rules))
+                            && world.network_fire(actor, visible, point, rules)
+                        {
+                            driver.fire_frame = Some(now);
+                        }
+                    }
+                }
                 world.reveal_fps_surroundings_with_rules(Some(rules));
                 true
             });
@@ -219,8 +247,9 @@ impl Simulation {
             };
             let owner = unit.owner();
             let kind = world.interner.resolve(unit.type_ref()).to_ascii_uppercase();
+            let continuous = matches!(input, FpsInput::HoldFire { .. });
             let target = match input {
-                FpsInput::Fire { target, .. }
+                FpsInput::Fire { target, .. } | FpsInput::HoldFire { target, .. }
                 | FpsInput::Interact { target, .. }
                 | FpsInput::Special { target } => target,
                 _ => None,
@@ -230,7 +259,7 @@ impl Simulation {
                 // A unit may die or leave vision while a shot is in transit.
                 // Drop the stale reference, never look up its new position.
                 match input {
-                    FpsInput::Fire { point, force, .. }
+                    FpsInput::Fire { point, force, .. } | FpsInput::HoldFire { point, force, .. }
                         if !matches!(kind.as_str(), "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI")
                             && !world.fps_uses_target_lock(actor, rules) =>
                     {
@@ -246,11 +275,7 @@ impl Simulation {
                     world.set_fps_direct_move(Some((x, z, facing)));
                     true
                 }
-                FpsInput::Fire {
-                    target,
-                    point,
-                    force,
-                } => {
+                FpsInput::Fire { target, point, force } | FpsInput::HoldFire { target, point, force } => {
                     if matches!(
                         kind.as_str(),
                         "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI"
@@ -279,6 +304,11 @@ impl Simulation {
                     world.fps_force_fire_held = force;
                     if kind == "TELE" {
                         world.set_fps_magnet_beam(Some((actor, target, point)));
+                        return true;
+                    }
+                    driver.repeat = (continuous && !world.fps_uses_target_lock(actor, rules))
+                        .then_some((target, point, world.session.binary_frame()));
+                    if world.fps_fire_cooldown_ticks > 0 && continuous {
                         return true;
                     }
                     if world.network_fire(actor, target, point, rules) {
@@ -313,13 +343,36 @@ impl Simulation {
                     }
                     result.consumed
                 }
-                FpsInput::Deploy => world.toggle_fps_deploy(rules, registry).is_ok(),
+                FpsInput::Deploy => {
+                    driver.repeat = None;
+                    world.fps_firing_held = false;
+                    world.fps_force_fire_held = false;
+                    match kind.as_str() {
+                        "YURI" | "YURIPR" => {
+                            super::fps_units_sov_yuri::fps_yuri_psi_shockwave(
+                                world, actor, false, rules, registry, effects,
+                            );
+                            true
+                        }
+                        "CAOS" => {
+                            super::fps_units_sov_yuri::fps_chaos_drone_gas(world, actor, false, rules);
+                            true
+                        }
+                        _ => {
+                            let infantry = unit.category() == crate::map::entities::EntityCategory::Infantry;
+                            let Ok(deployed) = world.toggle_fps_deploy(rules, registry) else { return false; };
+                            driver.infantry_deployed = infantry && deployed;
+                            true
+                        }
+                    }
+                }
                 FpsInput::Special { target } => {
                     world
                         .fps_handle_special_r(actor, target, rules, registry, effects)
                         .consumed
                 }
                 FpsInput::ReleaseFire => {
+                    driver.repeat = None;
                     world.fps_firing_held = false;
                     world.fps_force_fire_held = false;
                     world.set_fps_magnet_beam(None);
@@ -367,7 +420,7 @@ impl Simulation {
         let index = if obj.gunner {
             unit.current_weapon_number().max(0)
         } else {
-            i32::from(unit.is_fully_deployed() && obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY).is_some())
+            i32::from(unit.is_deployed() && obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY).is_some())
         };
         let raw = crate::sim::combat::fire_coord::fire_coordinate(
             self,
@@ -475,12 +528,14 @@ impl Simulation {
                 d.firing,
                 d.force,
                 d.cooldown,
+                d.infantry_deployed,
                 d.teleport_at,
                 d.infantry_fire,
                 d.landed,
                 d.miner,
             )
                 .hash(&mut h);
+            d.repeat.map(|(target, point, frame)| (target, xyz(point), frame)).hash(&mut h);
             d.rtb
                 .map(|r| {
                     (
@@ -567,6 +622,7 @@ mod tests {
                 force: false,
             },
             FpsInput::Deploy,
+            FpsInput::HoldFire { target, point, force: false },
             FpsInput::Special { target },
             FpsInput::ReleaseFire,
             FpsInput::Teleport { point },
