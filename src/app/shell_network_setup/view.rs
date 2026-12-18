@@ -114,14 +114,16 @@ pub(crate) fn player_help(state: &AppState, view: &SetupView, control: u16) -> O
 /// Whether the local player could press Accept (`SetupView::accept_enabled`).
 pub(super) fn accept_enabled(state: &AppState) -> bool {
     let session = &state.match_state.session;
-    state
-        .frontend
-        .network_setup_protocol
-        .as_ref()
-        .is_some_and(|protocol| protocol.accept_eligible)
-        && session
-            .network_setup()
-            .is_some_and(|launch| !session.network_player_ready(launch.local_player_index))
+    let Some(launch) = session.network_setup() else { return false };
+    let Some(protocol) = state.frontend.network_setup_protocol.as_ref() else { return false };
+    let index = launch.local_player_index;
+    if super::dialog(state).manual_ready() {
+        return !session.host() && !protocol.locked
+            && (session.network_player_ready(index)
+                || (protocol.accept_eligible && protocol.transfer_progress.is_none()
+                    && session.network_map_status(index) == Some(1)));
+    }
+    protocol.accept_eligible && !session.network_player_ready(index)
         && crate::app::shell_wol::local_choices_agreed(state)
 }
 
@@ -444,6 +446,10 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     let crew = (!campaign).then(|| launch.network_crew());
     let show_crews = dialog.modern && !campaign && !cooperative;
     let mut crew_rows = [None; MODERN_SETUP_ROWS];
+    let mut lan_status = [None; MODERN_SETUP_ROWS];
+    let lan_host = if dialog.manual_ready() && !host {
+        crate::app::lan_service::admitted_host_room(state).map(|(name, _)| name)
+    } else { None };
     let mut row_icons = std::array::from_fn(|_| None);
     let mut headers = std::array::from_fn(|_| None);
     for visible_row in 0..rows {
@@ -590,8 +596,14 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         // Player combo.
         let adding = Some(row) == add_slot;
         let bare = several && human.is_none() && ai.is_none();
-        // VERA's room accepts for its guest (`service::auto_accept`), so the
-        // guest's row stays open: the host's next options take it back.
+        if dialog.manual_ready() && !virtual_ai && let Some((index, player)) = human {
+            let owner = if host { is_local } else {
+                lan_host.as_ref().map_or(row == 0, |name| name.eq_ignore_ascii_case(&player.name))
+            };
+            lan_status[visible_row] = Some(if owner { "房主" }
+                else if session.network_player_ready(index) { "已准备" } else { "未准备" });
+        }
+        // Modern rooms allow edits. A new LAN revision withdraws prior votes.
         let accepted = !dialog.modern && session.network_player_ready(launch.local_player_index);
         let role = human.and_then(|(index, _)| crew.as_ref()?.as_ref().ok()?.get(index)).copied();
         let leader = launch.crew_leader_row(row).unwrap_or(row);
@@ -1222,6 +1234,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         short_game_locked: host && dialog.wol() && room.tournament_or_clan(),
         team_header: !no_team_lists,
         accept_enabled: accept_enabled(state),
+        lan_status,
         start_requested: protocol.start_requested
             && !session.network_player_ready(launch.local_player_index),
         combos,

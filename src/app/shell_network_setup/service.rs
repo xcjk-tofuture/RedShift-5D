@@ -336,6 +336,11 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             result?;
         }
         NetworkSetupEvent::PlayerReady { index, accepted } => {
+            if super::dialog(state).manual_ready()
+                && state.match_state.session.network_player_ready(index) != accepted
+            {
+                log::info!("LAN readiness: player={index} ready={accepted}");
+            }
             state
                 .match_state
                 .session
@@ -1338,7 +1343,7 @@ pub(crate) fn invalidate_network_agreement(state: &mut AppState) -> anyhow::Resu
     Ok(())
 }
 
-fn invalidate_local_acceptance(state: &mut AppState) -> anyhow::Result<()> {
+pub(super) fn invalidate_local_acceptance(state: &mut AppState) -> anyhow::Result<()> {
     let index = state
         .match_state
         .session
@@ -1415,13 +1420,13 @@ pub(crate) fn poll(state: &mut AppState) -> Option<Instant> {
     go.into_iter().chain(direct).min()
 }
 
-/// VERA's game room (`SetupDialog::modern`) presses Accept for a guest
-/// whenever the player could, so nobody readies up by hand: after joining,
-/// after every host change, and for the final settings Start publishes.
+/// Online rooms require an automatic acknowledgement on every revision,
+/// including the final assignment at Start. LAN guests opt in explicitly.
 /// Quick Match and external launches have no setup dialog.
 fn auto_accept(state: &mut AppState) {
     let dialog = super::dialog(state);
     if !dialog.modern
+        || !dialog.wol()
         || dialog.host
         || super::quick_match(state)
         || super::external(state)

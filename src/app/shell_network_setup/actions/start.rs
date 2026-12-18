@@ -28,6 +28,15 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
     if super::super::start_phase(state).in_progress() {
         return Ok(());
     }
+    if dialog.manual_ready()
+        && (state.frontend.network_setup_protocol.as_ref().is_some_and(|protocol|
+            protocol.requests.iter().any(|r| matches!(r, NetworkSetupRequest::PublishOptions)))
+            || state.match_state.lan_service.as_ref().is_some_and(|lan| lan.pending_options_revision()))
+    {
+        // Never start on votes for a previous revision during backpressure.
+        super::super::room_notice(state, "正在同步房间设置，请等待玩家重新准备。");
+        return Ok(());
+    }
     if state.match_state.session.campaign_room().is_some() {
         return request_campaign_start(state);
     }

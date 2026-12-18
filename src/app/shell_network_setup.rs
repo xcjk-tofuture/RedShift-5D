@@ -569,6 +569,9 @@ fn crew_editable(state: &AppState) -> bool {
 
 fn request_crew_join(state: &mut AppState, leader: u8) -> anyhow::Result<()> {
     if !state.match_state.session.host() && crew_editable(state) {
+        if dialog(state).manual_ready() {
+            service::invalidate_local_acceptance(state)?;
+        }
         actions::queue(state, NetworkSetupRequest::CrewJoin(leader));
     }
     Ok(())
@@ -584,6 +587,9 @@ fn request_crew_difficulty(
     if state.match_state.session.host() {
         actions::publish_crew(state, coop)?;
     } else {
+        if dialog(state).manual_ready() {
+            service::invalidate_local_acceptance(state)?;
+        }
         actions::queue(state, NetworkSetupRequest::CrewDifficulty(leader, difficulty));
     }
     Ok(())
@@ -772,8 +778,8 @@ pub(crate) fn dialog(state: &AppState) -> SetupDialog {
     setup_dialog(state, state.match_state.session.host(), flavor)
 }
 
-/// The setup dialog this process presents. Only native diagnostics keep the
-/// guest's Accept and the WOL Page buttons (`SetupDialog::modern`).
+/// The modern LAN room turns Accept into a Ready toggle. The modern
+/// online room leaves readiness to the service and omits the Page button.
 pub(crate) fn setup_dialog(state: &AppState, host: bool, flavor: SetupFlavor) -> SetupDialog {
     let modern = match flavor {
         SetupFlavor::Wol => state

@@ -375,6 +375,7 @@ pub(super) struct LiveLanCapture {
     /// The guest watched from a spectator row (`switch_sides`).
     guest_watched: bool,
     rematch_ready_since: Option<std::time::Instant>,
+    ready_test_phase: Option<(bool, std::time::Instant)>,
     /// The guest's Side list steps: Observer asked, a side asked, playing.
     sides: u8,
     cooperative: Option<cooperative::CooperativeRun>,
@@ -453,6 +454,7 @@ impl LiveLanCapture {
             last_wait: None,
             guest_watched: false,
             rematch_ready_since: None,
+            ready_test_phase: None,
             sides: 0,
             cooperative: target.live_cooperative().then(|| {
                 cooperative::CooperativeRun::new(
@@ -721,8 +723,8 @@ impl LiveLanCapture {
         Ok(())
     }
 
-    /// A guest's game accepts by itself, so readiness no longer says the guest
-    /// has made its choices. The host's Start also waits for the choices this
+    /// An online guest accepts automatically, and a LAN vote can precede
+    /// a later edit. The host's Start also waits for the choices this
     /// run makes: battle runs pick Americans for every player, and a run that
     /// fixes starts gives every process its own `--online-start`.
     fn choices_made(&self, state: &AppState, fixed_starts: bool) -> bool {
@@ -1107,12 +1109,43 @@ impl LiveLanCapture {
             Phase::GuestSetup
                 if rendered == PresentedShell::NetworkSetup && setup_settled(state, false) =>
             {
-                // The guest's game accepts the received options and map by
-                // itself, and again after each host change, so the run stays
-                // in editable setup until the host starts.
                 self.select_country(state)?;
                 self.select_start(state, self.isolation_start())?;
                 self.switch_sides(state, frame)?;
+                // Use the same visible Ready button as a LAN player, once
+                // per revision and again after returning from a match.
+                let view = setup::view(state).context("LAN guest ready view")?;
+                let session = &state.match_state.session;
+                let index = session.network_setup().context("LAN guest setup")?.local_player_index;
+                let accept = crate::ui::multiplayer_setup::ACCEPT;
+                if view.dialog.manual_ready() && view.enabled(accept) {
+                    let ready = session.network_player_ready(index);
+                    // Separate the votes so they travel over UDP instead of
+                    // coalescing in the local outbound queue in one frame.
+                    if self.target == LanTarget::LiveGuest {
+                        match self.ready_test_phase {
+                            None if !ready => {
+                                setup_button(state, accept)?;
+                                ensure!(state.match_state.session.network_player_ready(index), "Ready did not register");
+                                self.ready_test_phase = Some((true, std::time::Instant::now()));
+                                return Ok(());
+                            }
+                            Some((_, when)) if when.elapsed() < std::time::Duration::from_millis(350) => return Ok(()),
+                            Some((true, _)) if ready => {
+                                setup_button(state, accept)?;
+                                ensure!(!state.match_state.session.network_player_ready(index), "Cancel Ready did not register");
+                                self.ready_test_phase = Some((false, std::time::Instant::now()));
+                                self.event(frame, "guest readied and cancelled through the room button");
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ready { return Ok(()); }
+                    setup_button(state, accept)?;
+                    ensure!(state.match_state.session.network_player_ready(index), "Ready did not register");
+                    self.event(frame, "guest pressed Ready for this room revision");
+                }
             }
             Phase::Loading | Phase::GuestSetup if state.frontend.screen == GameScreen::InGame => {
                 ensure!(

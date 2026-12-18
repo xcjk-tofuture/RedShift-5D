@@ -432,6 +432,14 @@ impl LanService {
             && proof.version == super::shell_network_setup::agreement::version()
     }
 
+    /// A changed room may be waiting for the previous map or options
+    /// fragments to drain. Ready votes still name the previous revision.
+    pub(crate) fn pending_options_revision(&self) -> bool {
+        self.deferred_setup.iter().any(|request| {
+            matches!(request, super::shell_network_setup::NetworkSetupRequest::PublishOptions)
+        })
+    }
+
     pub(super) fn queued_setup_count(&self) -> usize {
         self.pending_setup.len()
             + self

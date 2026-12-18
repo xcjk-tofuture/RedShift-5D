@@ -562,8 +562,8 @@ pub(crate) enum SetupFlavor {
 pub(crate) struct SetupDialog {
     pub(crate) host: bool,
     pub(crate) flavor: SetupFlavor,
-    /// VERA's game room: a guest's game accepts the host's settings by
-    /// itself, so BD and C9 have no Accept button, and C2 and C9 have no
+    /// LAN guests can ready and withdraw. Online guests still acknowledge
+    /// every options revision automatically. C2 and C9 have no
     /// Page (chat's `TXT_PAGE_COMMAND` still pages). Speed, credits, units
     /// and the checkboxes move into a Game Options popup, and the roster
     /// lists its players as small plain rows in two columns
@@ -583,6 +583,9 @@ impl SetupDialog {
             (SetupFlavor::Wol, false) if self.modern => &MODERN_WOL_GUEST_PAGE,
             (SetupFlavor::Wol, false) => &WOL_GUEST_PAGE,
         }
+    }
+    pub(crate) const fn manual_ready(self) -> bool {
+        self.modern && !self.wol()
     }
     pub(crate) const fn wol(self) -> bool {
         matches!(self.flavor, SetupFlavor::Wol)
@@ -649,9 +652,8 @@ pub(crate) const WOL_GUEST_PAGE: MenuPageSpec = MenuPageSpec {
     ],
     back: WOL_BACK,
 };
-/// VERA's game room ([`SetupDialog::modern`]): Game Options takes a guest's
-/// Accept place and a host's Choose Map place, and Choose Map moves down a
-/// place, to C2's Page place on WOL.
+/// LAN guests have Ready above Game Options. Online guests have Game
+/// Options and Lobby. Hosts keep Start above Game Options and Choose Map.
 const GAME_OPTIONS_BUTTON: MenuPageButtonSpec =
     MenuPageButtonSpec::new(GAME_OPTIONS, 0, "GUI:GameOptions", "");
 const MODERN_HOST_PAGE: MenuPageSpec = MenuPageSpec {
@@ -663,7 +665,10 @@ const MODERN_HOST_PAGE: MenuPageSpec = MenuPageSpec {
     ..HOST_PAGE
 };
 const MODERN_GUEST_PAGE: MenuPageSpec = MenuPageSpec {
-    stacked: &[GAME_OPTIONS_BUTTON.at(GUEST_PAGE.stacked[0].dlu_top)],
+    stacked: &[
+        GUEST_PAGE.stacked[0],
+        GAME_OPTIONS_BUTTON.at(GUEST_PAGE.stacked[0].dlu_top + 29),
+    ],
     ..GUEST_PAGE
 };
 const LOBBY_BUTTON: MenuPageButtonSpec = MenuPageButtonSpec::new(LOBBY, 0, "VERA:Lobby", "");
@@ -946,6 +951,9 @@ pub(crate) struct SetupView {
     /// The team header `0x794`; hidden in a clan room.
     pub(crate) team_header: bool,
     pub(crate) accept_enabled: bool,
+    /// A human's status at the right of a modern LAN row. Virtual AI
+    /// operators share a row index with a human but have no vote.
+    pub(crate) lan_status: [Option<&'static str>; MODERN_SETUP_ROWS],
     pub(crate) start_requested: bool,
     pub(crate) combos: Vec<SetupCombo>,
     pub(crate) trackbars: Vec<SetupTrackbar>,
@@ -2664,6 +2672,7 @@ mod tests {
             short_game_locked: false,
             team_header: true,
             accept_enabled: false,
+            lan_status: [None; MODERN_SETUP_ROWS],
             start_requested: false,
             combos: Vec::new(),
             trackbars: Vec::new(),
@@ -3120,8 +3129,8 @@ mod tests {
         assert_eq!(view.drop_group(2, 2), None);
     }
 
-    /// VERA's game room trades a guest's Accept for Game Options in its
-    /// place; a host's Game Options takes Choose Map's place over Choose Map,
+    /// Only the online guest trades Accept for Game Options in its place.
+    /// A host's Game Options takes Choose Map's place over Choose Map,
     /// which moves a place down, into C2's Page place. The other buttons keep
     /// their places, an online room has its Lobby a place under them, and
     /// native diagnostics keep all.
@@ -3139,9 +3148,14 @@ mod tests {
             let mut native = buttons(false, flavor, false);
             let accept = native.remove(&ACCEPT).unwrap();
             native.remove(&PAGE);
-            native.insert(GAME_OPTIONS, accept);
             if flavor == SetupFlavor::Wol {
+                native.insert(GAME_OPTIONS, accept);
                 native.insert(LOBBY, accept.translate(0, accept.h));
+            } else {
+                let start = buttons(true, flavor, false);
+                let step = start[&CHOOSE_MAP].y - start[&START].y;
+                native.insert(ACCEPT, accept);
+                native.insert(GAME_OPTIONS, accept.translate(0, step));
             }
             assert_eq!(buttons(false, flavor, true), native, "{flavor:?} guest");
 

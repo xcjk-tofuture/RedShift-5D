@@ -18,6 +18,12 @@ relays when they are far apart. Relay admission handles client source-address ch
 the relay orders modern online commands while clients retain simulation authority. Matches are between
 VERA20k clients; legacy IPX and gamemd wire compatibility are not supported.
 
+In modern LAN rooms each guest clicks **准备** when their map is ready.
+Click **取消准备** to withdraw. The host starts after all guests have
+confirmed the current room settings. A new settings revision or a rematch
+requires a fresh vote. The existing A1/A0 packets carry the decision.
+Online rooms retain the service's automatic revision acknowledgements.
+
 ## Current production path
 
 The Network menu enters the LAN lobby. The physical service handles discovery,

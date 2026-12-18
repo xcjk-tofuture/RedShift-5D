@@ -470,7 +470,7 @@ pub(crate) fn render_multiplayer_setup(
                             SHELL_CONTROL_TEXT_DEPTH, 0.85,
                         ));
                     }
-                    CrewRow::Pilot => {
+                    CrewRow::Pilot if !view.dialog.manual_ready() => {
                         let ready = view.row_icons[row].as_ref().is_some_and(|icon| icon.accepted);
                         let status = RectPx::new(cells[2].x, band.y, band.x + band.w - cells[2].x, band.h);
                         texts.push(sized(
@@ -480,9 +480,28 @@ pub(crate) fn render_multiplayer_setup(
                             SHELL_CONTROL_TEXT_DEPTH, 0.86,
                         ));
                     }
-                    CrewRow::Operator => {}
+                    CrewRow::Operator | CrewRow::Pilot => {}
                 }
             }
+        }
+        for (row, status) in view.lan_status.iter().enumerate() {
+            let Some(status) = *status else { continue };
+            let band = layout.roster_rows[row];
+            let cells = &layout.combos[row];
+            let left = if view.campaign || matches!(view.crew_rows[row], Some(CrewRow::Pilot)) {
+                cells[2].x
+            } else {
+                let last = cells[if view.team_header { 4 } else { 3 }];
+                last.x + last.w
+            };
+            let width = (band.x + band.w - left).max(1);
+            let fit = width as f32 / (font.text_width(status).max(1) as f32 * scale.factor());
+            texts.push(sized(
+                status, RectPx::new(left, band.y, width, band.h),
+                ShellAlign::V_CENTER | ShellAlign::H_CENTER,
+                if status == "未准备" { SHELL_LABEL_TEXT_RGB } else { ROOM_TEXT_RGB },
+                SHELL_CONTROL_TEXT_DEPTH, fit.min(0.86),
+            ));
         }
         // VERA's roster marks the local player's row with a dark band.
         if layout.roster {
@@ -1105,6 +1124,21 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
         );
     }
     if let Some(spec) = view.page().button(id) {
+        if view.dialog.manual_ready() && matches!(id, ACCEPT | START) {
+            let session = &state.match_state.session;
+            let launch = session.network_setup()?;
+            if id == ACCEPT {
+                return Some(if session.network_player_ready(launch.local_player_index) {
+                    "取消准备"
+                } else { "准备" }.to_owned());
+            }
+            let waiting = (0..launch.humans.len())
+                .filter(|&i| i != launch.local_player_index && !session.network_player_ready(i))
+                .count();
+            if waiting > 0 && !view.locked {
+                return Some(format!("等待准备 ({waiting})"));
+            }
+        }
         let key = spec.csf_key;
         let label = view.dialog.button_label(id);
         return Some(label.map_or_else(|| state.csf_label(key, key), crate::i18n::tr));

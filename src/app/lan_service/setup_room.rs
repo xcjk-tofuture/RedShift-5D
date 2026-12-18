@@ -328,9 +328,9 @@ fn setup_request(
                         .session
                         .network_player_ready(launch.local_player_index)
                 });
-            if *ready && !accepted {
-                // A late peer's retained full-options application can retract
-                // local acceptance while an older A1 waits in this FIFO.
+            if *ready != accepted {
+                // A revision or a newer click can supersede either A1 or
+                // A0 while an earlier request waits in this FIFO.
                 return Ok(true);
             }
             short_options(state, if *ready { "A1" } else { "A0" })?

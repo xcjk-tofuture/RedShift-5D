@@ -772,6 +772,9 @@ fn commit_row(
         queue(state, NetworkSetupRequest::PublishOptions);
         return Ok(());
     }
+    if super::dialog(state).manual_ready() {
+        super::service::invalidate_local_acceptance(state)?;
+    }
     if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         // The host's answer may put the guest here (`service::tell_moved`).
         protocol.asked_place = Some((slot.team, observer));
@@ -948,14 +951,15 @@ pub(super) fn accept(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("view has setup")
         .local_player_index;
-    state
-        .match_state
-        .session
-        .set_network_player_ready(index, true)?;
+    let ready = !current.dialog.manual_ready() || !state.match_state.session.network_player_ready(index);
+    state.match_state.session.set_network_player_ready(index, ready)?;
     if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.start_requested = false;
+        if current.dialog.manual_ready() {
+            protocol.requests.retain(|r| !matches!(r, NetworkSetupRequest::Ready(_)));
+        }
     }
-    queue(state, NetworkSetupRequest::Ready(true));
+    queue(state, NetworkSetupRequest::Ready(ready));
     Ok(())
 }
 
