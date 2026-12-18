@@ -4367,10 +4367,33 @@ fn clamp_target_to_map(state: &mut AppState) {
         let w = f32::from(terrain.width()).max(1.0);
         let h = f32::from(terrain.height()).max(1.0);
         let target = state.match_state.input.camera_3d.target_cell;
-        Some([
+        let mut point = [
             target[0].clamp(0.0, (w - 0.01).max(0.0)),
             target[1].clamp(0.0, (h - 0.01).max(0.0)),
-        ])
+        ];
+        // Clamp free-camera focus in rotated LocalSize space. Projecting
+        // onto an edge lets a diagonal drag slide along it. A cell centre
+        // adds one to x+z. Re-sample after crossing a height discontinuity.
+        if let Some(b) = pres.simulation.playfield_bounds()
+            && b.off_104 > 0 && b.off_108 > 0
+        {
+            let low = b.base as f32 + 2.0 * b.off_100 as f32;
+            let high = low + 2.0 * (b.off_108 as f32 + 1.0);
+            let left = 2.0 * b.off_fc as f32 - b.base as f32;
+            let right = left + 2.0 * b.off_104 as f32;
+            let side = (point[0] - point[1]).clamp(left + 1.0, right - 1.0);
+            for _ in 0..3 {
+                let level = terrain.cell(point[0] as u16, point[1] as u16)
+                    .map_or(0.0, |c| f32::from(c.level as i8));
+                let sum = (point[0] + point[1]).clamp(low + level + 2.0, high + level + 0.5);
+                let next = [(sum + side) * 0.5, (sum - side) * 0.5];
+                if next == point { break; }
+                point = next;
+            }
+            point[0] = point[0].clamp(0.0, w - 0.01);
+            point[1] = point[1].clamp(0.0, h - 0.01);
+        }
+        Some(point)
     } else {
         None
     };

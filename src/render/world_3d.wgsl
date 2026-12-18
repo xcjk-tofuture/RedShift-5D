@@ -21,7 +21,7 @@ struct Camera3DUniform {
     camera_up: vec4<f32>,
     sun_dir: vec4<f32>,
     params: vec4<f32>, // x = terrain_ambient, y = terrain_diffuse, z = voxel_ambient, w = voxel_diffuse
-    fog_info: vec4<f32>, // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = first-person GLB pass
+    fog_info: vec4<f32>, // x = map_w, y = map_h, z = 0 off, 1 fog + bounds, -1 bounds only, w = first-person GLB pass
     sky_params: vec4<f32>, // time, style, map ambient, theater
     light_count: vec4<u32>,
     lights: array<CombatLight,12>,
@@ -147,16 +147,68 @@ fn sky_radiance(ray: vec3<f32>) -> vec3<f32> {
     return clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn sample_fog_factor(world_xz: vec2<f32>) -> f32 {
-    if cam.fog_info.z < 0.5 {
-        return 1.0;
-    }
-    let uv = clamp(world_xz / max(cam.fog_info.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-    let raw = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0).r;
-    if raw < 0.5 {
-        return smoothstep(0.24, 0.42, raw) * 0.44;
-    }
-    return mix(0.44, 1.0, (raw - 0.5) * 2.0);
+// The filtered layer never grants vision. An unexplored texel always
+// hides its material, a gap generator can still black out one single cell,
+// and out-of-bounds pixels expose only the already rendered sky.
+fn vision_cell(p: vec2<f32>) -> vec4<f32> {
+    if cam.fog_info.z == 0.0 { return vec4<f32>(1.0); }
+    if any(p < vec2<f32>(0.0)) || any(p >= cam.fog_info.xy) { return vec4<f32>(0.0); }
+    let cell = textureLoad(t_fog_map, vec2<i32>(p), 0);
+    if cam.fog_info.z < 0.0 { return vec4<f32>(cell.aa, cell.ba); }
+    return cell;
+}
+
+// x = visibility, y = exploration, z = distance into the map, w = opacity.
+fn field_at(p: vec2<f32>) -> vec4<f32> {
+    if cam.fog_info.z == 0.0 { return vec4<f32>(1.0); }
+    let cell = vision_cell(p);
+    if cell.a < 0.5 { return vec4<f32>(0.0); }
+    let step_uv = 1.0 / cam.fog_info.xy;
+    let uv = p * step_uv;
+    let mid = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0);
+    let edge = smoothstep(0.12, 1.0, mid.b);
+    let opacity = smoothstep(0.10, 0.52, mid.b);
+    if cam.fog_info.z < 0.0 { return vec4<f32>(1.0, 1.0, edge, opacity); }
+    if cell.g < 0.5 { return vec4<f32>(0.0, 0.0, edge, opacity); }
+
+    // Four bilinear taps cover an approximately 3x3 Gaussian kernel.
+    // Blend the core back in to leave isolated vision sources readable.
+    let d = step_uv * vec2<f32>(0.68, 0.68);
+    let corners = textureSampleLevel(t_fog_map, s_fog_map, uv + d, 0.0).rg
+        + textureSampleLevel(t_fog_map, s_fog_map, uv - d, 0.0).rg
+        + textureSampleLevel(t_fog_map, s_fog_map, uv + vec2<f32>(d.x,-d.y), 0.0).rg
+        + textureSampleLevel(t_fog_map, s_fog_map, uv + vec2<f32>(-d.x,d.y), 0.0).rg;
+    let coverage = 0.48 * mid.rg + 0.13 * corners;
+    let known = smoothstep(0.48, 0.91, coverage.y);
+    let clear = smoothstep(0.12, 0.94, coverage.x);
+    return vec4<f32>(clear, known, edge, opacity);
+}
+
+fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
+    if min(min(field.x, field.y), field.z) >= 0.999 { return rgb; }
+    let day = smoothstep(0.22, 1.0, cam.sky_params.z);
+    let snow = cam.sky_params.w == 1.0;
+    let desert = cam.sky_params.w == 2.0;
+    let lunar = cam.sky_params.w == 4.0;
+    let time = cam.sky_params.x;
+    let bank = sky_noise(p * 0.19 + vec2<f32>(0.014, -0.009) * time);
+    let dark = mix(vec3<f32>(0.020,0.034,0.061), vec3<f32>(0.065,0.090,0.138), bank);
+    let grey = dot(rgb, vec3<f32>(0.26,0.64,0.10));
+    let memory = mix(vec3<f32>(grey), rgb, 0.52) * vec3<f32>(0.41,0.47,0.56)
+        + dark * 0.63;
+    let local = mix(dark, mix(memory, rgb, field.x), field.y);
+    var haze = mix(vec3<f32>(0.16,0.22,0.33), vec3<f32>(0.64,0.71,0.76), day);
+    if snow { haze = mix(haze, vec3<f32>(0.79,0.86,0.92), day); }
+    if desert { haze = mix(haze, vec3<f32>(0.86,0.72,0.55), day); }
+    if lunar { haze = vec3<f32>(0.05,0.06,0.13); }
+    return mix(haze * (0.90 + bank * 0.10), local, field.z);
+}
+
+// World VFX use exact visibility. The HUD and the held weapon have their
+// own camera with the fog field disabled.
+fn effect_visibility(p: vec2<f32>) -> f32 {
+    let cell = vision_cell(p);
+    return cell.r * cell.a * smoothstep(0.10, 0.56, cell.b);
 }
 
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
@@ -590,7 +642,9 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
         styled = water.color;
         n = water.normal;
     }
-    let fog = sample_fog_factor(in.world_xz);
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 { discard; }
+    let fog = field.x * field.y;
     // Only the ground receives the silhouette. The models retain their own palette shading.
     let sc = in.sun_clip;
     let edge = max(abs(sc.x),abs(sc.y));
@@ -608,8 +662,8 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     }
     let ground = styled * (vec3<f32>(1.0) - vec3<f32>(0.32,0.29,0.23) * occlusion);
     let lit_ground = combat_light(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), n, ground, 2u, fog);
-    let encoded = clamp(lit_ground * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(encoded), 1.0);
+    let encoded = clamp(mist_color(in.world_xz, lit_ground, field), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_decode(encoded), field.w);
 }
 
 // ===========================================================================
@@ -777,8 +831,10 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             lit = mix(lit, scan_col * 1.45, flash * 0.88);
         }
     }
-    let fog = sample_fog_factor(in.world_pos.xz);
-    lit = combat_light(in.world_pos,n,lit,kind,fog) * fog;
+    let field = field_at(in.world_pos.xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    lit = mist_color(in.world_pos.xz, combat_light(in.world_pos,n,lit,kind,field.x * field.y), field);
+    alpha *= field.w;
     return vec4<f32>(srgb_decode(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
 }
 
@@ -878,9 +934,10 @@ fn fs_billboard(in: BillboardVertexOut) -> @location(0) vec4<f32> {
     if encoded.r < 0.05 && encoded.g < 0.05 && encoded.b > 0.78 {
         discard;
     }
-    let fog = sample_fog_factor(in.world_xz);
-    let lit = clamp(encoded.rgb * in.tint_alpha.rgb * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), encoded.a * in.tint_alpha.a);
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    let lit = clamp(mist_color(in.world_xz, encoded.rgb * in.tint_alpha.rgb, field), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_decode(lit), encoded.a * in.tint_alpha.a * field.w);
 }
 
 // ===========================================================================
@@ -1076,13 +1133,14 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
             false,
         );
     }
-    let fog = sample_fog_factor(in.world_xz);
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
     let bridge_kind = select(2u,4u,part == 4u || part == 8u);
     let kind = select(surface_kind(in.material_id,base_rgb,paint_coverage > 0.1,tex.a),bridge_kind,bridge);
     styled = material_response(styled,base_rgb*in.tint_alpha.rgb,n,kind);
     let pos = vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y);
-    let lit = clamp(combat_light(pos,n,styled,kind,fog) * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), select(tex.a,1.0,bridge) * in.tint_alpha.a);
+    let lit = mist_color(in.world_xz, combat_light(pos,n,styled,kind,field.x * field.y), field);
+    return vec4<f32>(srgb_decode(clamp(lit,vec3<f32>(0.),vec3<f32>(1.))), select(tex.a,1.0,bridge) * in.tint_alpha.a * field.w);
 }
 
 // ============================================================================
@@ -1101,6 +1159,7 @@ struct FxVertexOut {
     @location(0) world_normal: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) world_xz: vec2<f32>,
 };
 
 @vertex
@@ -1108,6 +1167,7 @@ fn vs_fx(in: FxVertexIn) -> FxVertexOut {
     var out: FxVertexOut;
     out.clip_pos = cam.view_proj * vec4<f32>(in.pos, 1.0);
     out.world_normal = in.normal;
+    out.world_xz = in.pos.xz;
     out.color = in.color;
     out.uv = in.uv;
     return out;
@@ -1218,6 +1278,7 @@ fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
     } else {
         // Screen-aligned HUD / cockpit / reticle quads (uv.y < -9.0): pure flat additive color.
     }
+    alpha *= effect_visibility(in.world_xz);
     if alpha < 0.01 {
         discard;
     }
@@ -1313,6 +1374,7 @@ fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
         alpha = alpha * mask;
     }
 
+    alpha *= effect_visibility(in.world_xz);
     if alpha < 0.015 {
         discard;
     }
@@ -1327,14 +1389,16 @@ fn fs_fx_solid(in: FxVertexOut) -> @location(0) vec4<f32> {
     let shade = select(cam.params.z + cam.params.w * ndotl,
         0.84 + 0.16 * abs(dot(n, normalize(cam.sun_dir.xyz))), in.uv.y < -10.5);
     let lit = clamp(in.color.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), in.color.a);
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    return vec4<f32>(srgb_decode(mist_color(in.world_xz, lit, field)), in.color.a * field.w);
 }
 
 
 // Alpha-tested casters use the same transforms as the main view.
 @fragment
 fn fs_shadow_voxel(in: VoxelVertexOut) {
-    if in.tint_alpha.a < 0.55 { discard; }
+    if in.tint_alpha.a < 0.55 || effect_visibility(in.world_pos.xz) < 0.5 { discard; }
     let slice = in.slice_params;
     if abs(slice.w - 2.0) < 0.25 && in.world_pos.y < slice.y { discard; }
     if abs(slice.w) > 0.5 && abs(slice.w) < 1.5
@@ -1347,5 +1411,5 @@ fn fs_shadow_mesh(in: MeshVertexOut) {
     let alpha = textureSample(t_terrain, s_terrain, select(in.uv,bridge_uv(in),bridge)).a;
     let part = u32(max(0.,round(in.uv.x)));
     let deck = part == 1u || part == 6u || part == 7u || part == 9u || part == 10u;
-    if (!bridge || deck) && alpha * in.tint_alpha.a < 0.55 { discard; }
+    if effect_visibility(in.world_xz) < 0.5 || ((!bridge || deck) && alpha * in.tint_alpha.a < 0.55) { discard; }
 }

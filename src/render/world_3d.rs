@@ -78,7 +78,7 @@ pub struct Camera3DUniform {
     pub camera_up: [f32; 4],
     pub sun_dir: [f32; 4],
     pub params: [f32; 4],
-    pub fog_info: [f32; 4], // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = unused
+    pub fog_info: [f32; 4], // x = map_w, y = map_h, z = 0 off, 1 fog + bounds, -1 bounds only, w = viewmodel
     pub sky_params: [f32; 4], // x = time_secs
     pub(crate) combat: super::world_3d_fx::CombatLights,
     pub(crate) water: WaterView,
@@ -1565,6 +1565,8 @@ pub struct World3DRenderer {
     fog_sampler: wgpu::Sampler,
     fog_tex_dims: (u32, u32),
     fog_bytes: Vec<u8>,
+    fog_cells: Vec<(u16, u16)>,
+    fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u64)>,
     terrain_pipeline: wgpu::RenderPipeline,
     skybox_pipeline: wgpu::RenderPipeline,
     voxel_pipeline: wgpu::RenderPipeline,
@@ -1613,6 +1615,22 @@ pub struct World3DRenderer {
     unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
     frame_counter: u64,
+}
+
+/// Two-pass city-block distance. The playable diamond's diagonal edges
+/// reach full opacity about four world cells inland.
+fn feather_playfield(bytes: &mut [u8], width: usize) {
+    let row = 4 * width;
+    for i in (2..bytes.len()).step_by(4) {
+        let left = if i % row >= 4 { bytes[i - 4] } else { 0 };
+        let up = if i >= row { bytes[i - row] } else { 0 };
+        bytes[i] = bytes[i].min(left.min(up).saturating_add(44));
+    }
+    for i in (2..bytes.len()).step_by(4).rev() {
+        let right = if i % row + 4 < row { bytes[i + 4] } else { 0 };
+        let down = if i + row < bytes.len() { bytes[i + row] } else { 0 };
+        bytes[i] = bytes[i].min(right.min(down).saturating_add(44));
+    }
 }
 
 impl World3DRenderer {
@@ -1707,7 +1725,7 @@ impl World3DRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -2351,6 +2369,8 @@ impl World3DRenderer {
             fog_sampler,
             fog_tex_dims: (1, 1),
             fog_bytes: Vec::new(),
+            fog_cells: Vec::new(),
+            fog_shape: None,
             terrain_pipeline,
             skybox_pipeline,
             voxel_pipeline,
@@ -2542,6 +2562,7 @@ impl World3DRenderer {
 
     pub fn invalidate_map_cache(&mut self) {
         self.terrain_cache = None;
+        self.fog_shape = None;
         self.pilot_wake = PilotWake::default();
         if let Some(gaits) = &mut self.drone_gaits {
             gaits.clear();
@@ -2645,17 +2666,15 @@ impl World3DRenderer {
         queue: &wgpu::Queue,
         fog: Option<&crate::sim::vision::FogState>,
         viewer: Option<crate::sim::intern::InternedId>,
-        width: u16,
-        height: u16,
+        terrain: Option<&ResolvedTerrainGrid>,
+        bounds: Option<crate::map::playfield::PlayfieldBounds>,
         fog_enabled: bool,
         fog_of_war: bool,
     ) -> [f32; 4] {
-        if !fog_enabled || width == 0 || height == 0 {
-            return [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
-        }
-        let (Some(fog), Some(viewer_id)) = (fog, viewer) else {
-            return [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
-        };
+        let Some(terrain) = terrain else { return [1., 1., 0., 0.] };
+        let (width, height) = (terrain.width(), terrain.height());
+        if width == 0 || height == 0 { return [1., 1., 0., 0.]; }
+        let vision = fog.zip(viewer).filter(|_| fog_enabled);
         let w = u32::from(width);
         let h = u32::from(height);
         if self.fog_tex_dims != (w, h) {
@@ -2669,7 +2688,7 @@ impl World3DRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -2712,26 +2731,57 @@ impl World3DRenderer {
                     },
                 ],
             });
+            self.shadows.caster = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sun caster camera"),
+                layout: &self.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.shadows.camera.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.fog_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.fog_sampler) },
+                ],
+            });
             self.fog_tex_dims = (w, h);
+            self.fog_shape = None;
         }
-        let need = (w * h) as usize;
-        self.fog_bytes.resize(need, 0);
-        for ry in 0..height {
-            let row_off = usize::from(ry) * usize::from(width);
-            for rx in 0..width {
-                let gap_dark = fog.is_cell_gap_covered(viewer_id, rx, ry);
-                let visible = !gap_dark && fog.is_cell_visible(viewer_id, rx, ry);
-                let revealed = !gap_dark && fog.is_cell_revealed(viewer_id, rx, ry);
-                let val = if visible || (!fog_of_war && revealed) {
-                    255_u8
-                } else if revealed {
-                    128_u8
-                } else {
-                    0_u8
-                };
-                self.fog_bytes[row_off + usize::from(rx)] = val;
+        // R/G are live visibility and exploration. B stores the distance
+        // to the boundary, A is the exact playable cell mask.
+        let shape = (bounds, self.terrain_cache.as_ref().map_or(0, |cache| cache.frame_built));
+        let stride = usize::from(width);
+        let mut changed = self.fog_shape != Some(shape);
+        if changed {
+            self.fog_shape = Some(shape);
+            self.fog_bytes.resize(stride * usize::from(height) * 4, 0);
+            self.fog_bytes.fill(0);
+            self.fog_cells.clear();
+            for cell in terrain.iter() {
+                let (x, z) = (cell.rx, cell.ry);
+                if bounds.is_some_and(|b| !b.contains_height_aware_packed(
+                    i32::from(x), i32::from(z), cell.level as i8, cell.slope_type,
+                )) {
+                    continue;
+                }
+                let at = 4 * (usize::from(z) * stride + usize::from(x));
+                self.fog_bytes[at + 2..at + 4].fill(255);
+                self.fog_cells.push((x, z));
+            }
+            feather_playfield(&mut self.fog_bytes, stride);
+        }
+        if let Some((fog, viewer_id)) = vision {
+            for &(x, z) in &self.fog_cells {
+                let at = 4 * (usize::from(z) * stride + usize::from(x));
+                let gap = fog.is_cell_gap_covered(viewer_id, x, z);
+                let seen = !gap && fog.is_cell_visible(viewer_id, x, z);
+                let known = seen || (!gap && fog.is_cell_revealed(viewer_id, x, z));
+                let visible = seen || (!fog_of_war && known);
+                let rg = [u8::from(visible) * 255, u8::from(known) * 255];
+                if self.fog_bytes[at..at + 2] != rg {
+                    self.fog_bytes[at..at + 2].copy_from_slice(&rg);
+                    changed = true;
+                }
             }
         }
+        let info = [w as f32, h as f32, if vision.is_some() { 1.0 } else { -1.0 }, 0.0];
+        if !changed { return info; }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.fog_texture,
@@ -2742,7 +2792,7 @@ impl World3DRenderer {
             &self.fog_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w),
+                bytes_per_row: Some(w * 4),
                 rows_per_image: Some(h),
             },
             wgpu::Extent3d {
@@ -2751,7 +2801,7 @@ impl World3DRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        [w as f32, h as f32, 1.0, 0.0]
+        info
     }
 
     pub(crate) fn bridge_panel(
@@ -6737,6 +6787,27 @@ mod tests {
     use super::*;
     use crate::assets::hva_file::HvaFile;
     use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn board_fade_is_symmetric_and_never_changes_visibility() {
+        let mut field = [0u8; 17 * 17 * 4];
+        for (i, cell) in field.chunks_exact_mut(4).enumerate() {
+            let inside = (i % 17).abs_diff(8) + (i / 17).abs_diff(8) <= 7;
+            cell.copy_from_slice(&[57, 121, 255 * u8::from(inside), 255 * u8::from(inside)]);
+        }
+        feather_playfield(&mut field, 17);
+        let at = |x, z| field[(z * 17 + x) * 4 + 2];
+        for (i, cell) in field.chunks_exact(4).enumerate() {
+            let (x, z) = (i % 17, i / 17);
+            assert_eq!(&cell[0..2], &[57, 121]);
+            assert_eq!(at(x, z), at(16 - x, 16 - z));
+            assert_eq!(at(x, z), at(z, x));
+            assert_eq!(cell[3] == 0, at(x, z) == 0);
+        }
+        assert_eq!(at(8, 8), 255);
+        assert_eq!(at(1, 8), 44);
+        assert_eq!(at(2, 8), 88);
+    }
 
     #[test]
     fn grip_keeps_the_team_patch_and_emits_flat_voxel_faces() {

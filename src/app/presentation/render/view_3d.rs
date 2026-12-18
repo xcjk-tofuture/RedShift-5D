@@ -915,6 +915,10 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
                 continue;
             }
             let cat = entity.category();
+            let structure = cat == EntityCategory::Structure;
+            if rules.object(raw_type).is_some_and(|o| o.invisible || (structure && o.invisible_in_game)) {
+                continue;
+            }
             if cat == EntityCategory::Infantry {
                 if let Some(pose_key) = world_3d.resolve_infantry_pose_key(&upper, 0, 0, 1, 0) {
                     if world_3d.custom_vxl_limbs_at_frame(device, &pose_key, 0).is_some() {
@@ -929,16 +933,21 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
                     .is_some()
                 {
                     warmed_meshes += 1;
+                    // The building draw path selects exactly one replacement.
+                    // Skip lower-priority fallbacks and their disk/GPU work.
+                    if structure { continue; }
                 }
-                if cat == EntityCategory::Structure
+                if structure
                     && world_3d
                         .custom_split_building_parts(device, &upper, 0)
                         .is_some()
                 {
                     warmed_meshes += 1;
+                    continue;
                 }
                 if world_3d.custom_vxl_limbs_at_frame(device, &upper, 0).is_some() {
                     warmed_meshes += 1;
+                    if structure { continue; }
                 }
                 if let Some(atlas) = unit_atlas {
                     let voxel_id = voxel_image_id(raw_type, Some(rules));
@@ -1661,14 +1670,18 @@ pub(super) fn render_3d_tactical_pass(
     let fog_option_on = cam_state.fog_enabled;
     let fog_of_war = sim_pres.is_some_and(|rt| rt.simulation.session().game_options().fog_of_war);
     let fog_enabled = !sandbox_full_visibility && fog_option_on && fog_viewer_id.is_some();
-    let (map_w, map_h) = live_terrain.map_or((0, 0), |t| (t.width(), t.height()));
+    let bounds = sim_pres.and_then(|rt| rt.simulation.playfield_bounds());
+    let inside_board = |x: u16, z: u16| bounds.is_none_or(|b| {
+        live_terrain.and_then(|t| t.cell(x, z)).is_some_and(|c|
+            b.contains_height_aware_packed(i32::from(x), i32::from(z), c.level as i8, c.slope_type))
+    });
     let fog_info = world_3d.ensure_fog_texture(
         &state.renderer.gpu.device,
         &state.renderer.gpu.queue,
         sim_pres.map(|rt| rt.simulation.fog()),
         fog_viewer_id,
-        map_w,
-        map_h,
+        live_terrain,
+        bounds,
         fog_enabled,
         fog_of_war,
     );
@@ -2257,7 +2270,7 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 raw_entity_world_y
             };
-            let concealed = if cat == EntityCategory::Structure {
+            let concealed = !inside_board(pos.rx(), pos.ry()) || if cat == EntityCategory::Structure {
                 !is_revealed
             } else {
                 !fog_visible
@@ -5012,7 +5025,7 @@ pub(super) fn render_3d_tactical_pass(
                 continue;
             }
             let (rx, ry) = obj.cell();
-            if !tree_in_frustum(rx, ry) {
+            if !inside_board(rx, ry) || !tree_in_frustum(rx, ry) {
                 continue;
             }
             let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
