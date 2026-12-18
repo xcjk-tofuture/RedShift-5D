@@ -1049,6 +1049,32 @@ pub fn fps_boris_laser_airstrike(
 // Spawn-manager missiles (V3, Dreadnought, Boomer)
 // ---------------------------------------------------------------------------
 
+/// Direct-fire range, including the half-cell tolerance at the aimed cell's
+/// edge. Preserve the native projectile's line-of-fire and elevation checks.
+pub(crate) fn fps_launcher_weapon(
+    sim: &Simulation,
+    id: u64,
+    rules: &RuleSet,
+) -> Option<WeaponType> {
+    let entity = sim.substrate.entities.get(id)?;
+    let object = sim.object_type(entity.type_ref(), rules)?;
+    let weapon = if object.id.eq_ignore_ascii_case("BSUB") {
+        combat_weapon::secondary_for_tier(object, entity.veterancy.rank())
+            .and_then(|name| rules.weapon(name))
+            .or_else(|| primary_weapon(entity, object, rules))
+    } else {
+        primary_weapon(entity, object, rules)
+    }?;
+    let mut weapon = weapon.clone();
+    if weapon.range_leptons >= 0 {
+        weapon.range_leptons = ((weapon.range_leptons as f32 + 128.) * sim.fps_range_mult())
+            .round() as i32;
+    }
+    // Same close-range policy as the existing direct-control fire gate.
+    weapon.minimum_range_leptons = 0;
+    Some(weapon)
+}
+
 /// Fire the aimed missile volley of a `V3`, `DRED`/`DREAD` or a Boomer in
 /// `CruiseMissile` mode.
 ///
@@ -1118,26 +1144,19 @@ pub fn fps_try_fire_spawner_missiles(
         let Some(entity) = sim.substrate.entities.get(id) else {
             return None;
         };
-        let is_moving = crate::sim::movement::motion_query::is_moving(entity) == Some(true)
-            || crate::sim::movement::motion_query::is_moving_now(
-                entity,
-                crate::sim::movement::SpeedRules::new(rules, &sim.interner, &sim.houses),
-                binary_frame,
-            );
-        let obj = sim.object_type(entity.type_ref(), rules);
-        let max_range_cells = obj
-            .and_then(|o| {
-                if upper == "BSUB" {
-                    combat_weapon::secondary_for_tier(o, entity.veterancy.rank())
-                        .and_then(|name| rules.weapon(name))
-                        .or_else(|| primary_weapon(entity, o, rules))
-                } else {
-                    primary_weapon(entity, o, rules)
-                }
-            })
-            .map_or(f32::INFINITY, |w| {
-                ((w.range_leptons as f32 / 256.0) + 0.5) * sim.fps_range_mult()
-            });
+        let is_moving = if sim.is_network_hero(id) {
+            sim.fps_is_walking(id)
+        } else {
+            crate::sim::movement::motion_query::is_moving(entity) == Some(true)
+                || crate::sim::movement::motion_query::is_moving_now(
+                    entity,
+                    crate::sim::movement::SpeedRules::new(rules, &sim.interner, &sim.houses),
+                    binary_frame,
+                )
+        };
+        let max_range_cells = fps_launcher_weapon(sim, id, rules)
+            .filter(|w| w.range_leptons >= 0)
+            .map_or(f32::INFINITY, |w| w.range_leptons as f32 / 256.0);
         let target_xy = match target {
             crate::sim::combat::TargetKind::Entity(tid) => sim.substrate.entities.get(tid).map(|e| {
                 (
@@ -1188,14 +1207,11 @@ pub fn fps_try_fire_spawner_missiles(
     if !pool_name.eq_ignore_ascii_case(expected_type) {
         return None;
     }
-    if ready == 0 || mode == SpawnManagerMode::Returning {
-        // Reloading: keep the HUD quiet instead of narrating the dock timer.
-        return Some(FpsSovYuriOutcome::silent());
+    if ready == 0 || mode != SpawnManagerMode::Idle || timer_left > 0 {
+        // A repeated click cannot redirect a live volley, spend the next
+        // reload or flicker the firing animation while all slots are empty.
+        return Some(FpsSovYuriOutcome::default());
     }
-    if timer_left > 0 {
-        return Some(FpsSovYuriOutcome::silent());
-    }
-    let prev_mode = mode;
     if let Some(manager) = sim
         .substrate
         .entities
@@ -1212,7 +1228,7 @@ pub fn fps_try_fire_spawner_missiles(
         .get(id)
         .and_then(|entity| entity.spawn_manager.as_ref())
         .is_some_and(|manager| manager.count_docked_spawns() < ready);
-    if prev_mode == SpawnManagerMode::Idle && !launched_first {
+    if !launched_first {
         if let Some(manager) = sim
             .substrate
             .entities
@@ -1230,11 +1246,10 @@ pub fn fps_try_fire_spawner_missiles(
         .and_then(|entity| entity.spawn_manager.as_ref())
         .map_or(ready, |manager| manager.count_docked_spawns());
     let launched = ready.saturating_sub(after);
-    let msg = if launched > 0 {
-        format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）")
-    } else {
-        format!("待发 {ready}/{slots_len}")
-    };
+    if launched == 0 {
+        return Some(FpsSovYuriOutcome::default());
+    }
+    let msg = format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）");
     // The launched `V3ROCKET`/`DMISL`/`CMISL` entities are the visible
     // projectiles; a straight line from the launcher to the target would
     // draw over the real flight.
@@ -3287,6 +3302,36 @@ Inviso=yes\n\
         assert_eq!(docked_after, 0, "docked V3ROCKET left its launcher bay");
     }
 
+    #[test]
+    fn lan_missile_stationary_gate_uses_pilot_motion_and_scaled_reach() {
+        use crate::sim::command::FpsInput;
+        use crate::sim::scenario_session::ScenarioGameMode;
+        let (mut sim, rules) = fixture();
+        let owner = sim.interner.get("Americans").unwrap();
+        sim.session.set_game_mode(ScenarioGameMode::Lan);
+        sim.session.install_shared_house_sources(vec![0], Some(0));
+        let mut launch = crate::headless_scenario::battle_session("crew.map", &[]);
+        launch.humans[0].name = "Americans".into();
+        launch.assign_crew(0, 0, true).unwrap();
+        let slots = crate::sim::scenario_bootstrap::normalized_launch_slots(&launch);
+        sim.install_network_crew(&launch, &slots);
+        let id = spawn(&mut sim, &rules, "V3", "Americans", 3, 3);
+        assert!(sim.apply_network_possession(0, owner, Some(id)));
+        let issue = |s: &mut Simulation, input| {
+            s.apply_network_input(0, id, input, &rules, None, &mut FrameEffects::default())
+        };
+        let movement = |x| FpsInput::Move { x, z: 0.0, facing: 16384 };
+        // The 25-cell fixture launcher needs the room's 2x multiplier.
+        let trigger = FpsInput::Fire { target: None, point: [26.5, 0., 20.5], force: false };
+        assert!(issue(&mut sim, movement(1.0)));
+        assert!(!issue(&mut sim, trigger));
+        assert!(issue(&mut sim, movement(0.0)));
+        assert!(issue(&mut sim, trigger));
+        let (_, child) = first_launched_child(&sim, id);
+        assert!(!sim.substrate.entities.get(child).unwrap().lifecycle.in_limbo());
+        assert!(sim.fps_bullets().is_empty());
+    }
+
     /// The first launched slot of a spawner parent and its docked child.
     fn first_launched_child(sim: &Simulation, parent: u64) -> (usize, u64) {
         sim.substrate
@@ -3814,6 +3859,7 @@ Inviso=yes\n\
 
         let v3 = spawn(&mut sim, &rules, "V3", "Russians", 3, 3);
         let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 26, 20);
+        sim.set_fps_controlled_entity(Some(v3));
         // V3Launcher has vanilla Range=25; target at (3,3)->(26,20) is ~28.6 cells (>25, <=37.5 at 150%).
         sim.set_fps_combat_scales(100, 100);
         let out_unscaled = fps_try_fire_spawner_missiles(
@@ -3844,7 +3890,8 @@ Inviso=yes\n\
         .expect("V3 claim at 150% range");
         assert!(
             out_scaled.consumed
-                && out_scaled.message.as_deref().is_some_and(|m| m.starts_with("待发")),
+                && sim.substrate.entities.get(v3).unwrap().spawn_manager.as_ref()
+                    .unwrap().count_docked_spawns() == 0,
             "at 150% fps_range_mult() V3 must fire at 28.6-cell target: {out_scaled:?}"
         );
     }
