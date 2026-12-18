@@ -1984,7 +1984,13 @@ impl Simulation {
             self.fps_magnet_falling.push(held);
         }
         if let Some(uid) = id {
+            let hull = self.fps_hull_steering(uid);
+            let now = self.session.binary_frame();
             if let Some(ent) = self.substrate.entities.get_mut(uid) {
+                if hull {
+                    let heading = ent.body_facing.current(now);
+                    ent.body_facing.set(heading, now);
+                }
                 ent.attack_target.set(None);
                 ent.navigation.stop_moving();
                 ent.navigation.store_nav_com(None);
@@ -2520,6 +2526,23 @@ impl Simulation {
             new_attached_id: soviet.new_attached_id,
             target_damage: None,
         }
+    }
+
+    /// Drive units steer with their hull. Hovercraft, walkers, aircraft
+    /// and swimming units retain directional movement.
+    pub fn fps_hull_steering(&self, id: u64) -> bool {
+        self.substrate.entities.get(id).is_some_and(|unit| {
+            unit.category() == EntityCategory::Unit && unit.locomotor.as_ref().is_some_and(|loco|
+                loco.active_kind() == crate::rules::locomotor_type::LocomotorKind::Drive
+                    && matches!(loco.speed_type(), SpeedType::Track | SpeedType::Wheel))
+        })
+    }
+
+    /// Same full-direction table as native locomotion. Sample about zero
+    /// at extra precision so integer rounding stays symmetric in reverse.
+    pub fn fps_hull_axis(facing: u16) -> [f32; 2] {
+        crate::util::native_trig::facing_step_world_xy([0, 0], facing, 65536)
+            .map(|v| v as f32 / 65536.)
     }
 
     fn world_dir_to_ra2_facing(dx: f32, dz: f32) -> u16 {
@@ -3375,6 +3398,34 @@ impl Simulation {
         let movement_locked = is_locked_deployed || is_landed_air_vehicle;
         let effectively_airborne = is_airborne && !self.fps_air_landed;
 
+        let hull_drive = self.fps_hull_steering(id);
+        let steering = hull_drive && manual_moving && !movement_locked;
+        let (vx, vz) = if steering {
+            // The existing Move record is a vector in world space. Recover
+            // signed throttle and steering in the transmitted aim frame.
+            // Reconstruct travel from the simulated hull, never the camera.
+            let [ax, az] = Self::fps_hull_axis(aim_facing);
+            let throttle = vx * ax + vz * az;
+            let steer = vz * ax - vx * az;
+            let unit = self.substrate.entities.get_mut(id).expect("live pilot");
+            let mut heading = unit.body_facing.current(binary_frame);
+            if steer.abs() > 0.20 {
+                // Opposite tracks pivot in place. Turning while backing
+                // still steers the nose in the requested direction.
+                let turn = u16::from(body_rot) * 96;
+                heading = if steer > 0. { heading.wrapping_add(turn) }
+                    else { heading.wrapping_sub(turn) };
+                unit.body_facing.snap(heading, binary_frame);
+            } else if unit.barrel_facing.is_some() || !self.fps_firing_held {
+                // Release an old RTS turn without snapping to its endpoint.
+                unit.body_facing.set(heading, binary_frame);
+            }
+            let [hx, hz] = Self::fps_hull_axis(heading);
+            let throttle = if throttle.abs() < 0.20 { 0. } else { throttle };
+            (hx * throttle, hz * throttle)
+        } else {
+            (vx, vz)
+        };
         let lep_per_tick =
             crate::util::fixed_math::ra2_speed_to_leptons_per_frame(raw_speed).max(10) as f32;
         let dx_lep = if movement_locked {
@@ -3668,13 +3719,15 @@ impl Simulation {
             if move_allowed(cand_xy) {
                 best_x = cand_xy[0];
                 best_y = cand_xy[1];
-            } else if dx_lep != 0 && move_allowed([cand_xy[0], cur_xy[1]]) {
+            } else if !hull_drive && dx_lep != 0 && move_allowed([cand_xy[0], cur_xy[1]]) {
                 best_x = cand_xy[0];
-            } else if dy_lep != 0 && move_allowed([cur_xy[0], cand_xy[1]]) {
+            } else if !hull_drive && dy_lep != 0 && move_allowed([cur_xy[0], cand_xy[1]]) {
                 best_y = cand_xy[1];
             }
         }
 
+        // Rotation and blocked throttle cannot advance tracks or crush.
+        let moving = [best_x, best_y] != cur_xy;
         let new_rx = crate::util::lepton::lepton_to_cell(best_x).clamp(0, i32::from(u16::MAX)) as u16;
         let new_ry = crate::util::lepton::lepton_to_cell(best_y).clamp(0, i32::from(u16::MAX)) as u16;
         let new_on_bridge = if !is_airborne
@@ -3712,7 +3765,7 @@ impl Simulation {
         if let Some(ent) = self.substrate.entities.get_mut(id) {
             if cat == EntityCategory::Unit && !is_airborne {
                 let has_turret = ent.barrel_facing.is_some();
-                if moving && (has_turret || !self.fps_firing_held || steady_hull) {
+                if moving && !steering && (has_turret || !self.fps_firing_held || steady_hull) {
                     let move_facing = Self::world_dir_to_ra2_facing(vx, vz);
                     let reverse_angle = (move_facing.wrapping_sub(aim_facing)) as i16;
                     if has_turret && reverse_angle.unsigned_abs() > 24576 {
@@ -6768,12 +6821,19 @@ impl Simulation {
             .fps_direct_move
             .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6);
         let firing = self.fps_firing_held;
+        let displaced = pilot_moved.unwrap_or_else(|| {
+            if self.fps_hull_steering(pilot) {
+                self.fps_moved_hull == Some((pilot, self.session.binary_frame()))
+            } else {
+                moving
+            }
+        });
         if category == EntityCategory::Unit {
             fps_units_allied::fps_step_mirage_disguise(
-                self, pilot, pilot_moved.unwrap_or(moving), firing, rules,
+                self, pilot, displaced, firing, rules,
             );
         }
-        if category == EntityCategory::Unit && moving {
+        if category == EntityCategory::Unit && displaced {
             let _ = fps_units_allied::fps_step_vehicle_crush(
                 self,
                 pilot,

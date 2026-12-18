@@ -111,7 +111,15 @@ impl Simulation {
                 self.locomotor_mark_all_occupation_bits(actor, false, rules.ares_form());
             }
         }
+        self.substrate.foot_clear_all_tarcom(actor);
+        let hull = self.fps_hull_steering(actor);
+        let now = self.session.binary_frame();
         if let Some(unit) = self.substrate.entities.get_mut(actor) {
+            if hull {
+                // Freeze an unfinished RTS turn at its current heading.
+                let heading = unit.body_facing.current(now);
+                unit.body_facing.set(heading, now);
+            }
             unit.navigation.clear_nav_list();
             unit.navigation.stop_moving();
             unit.navigation.store_nav_com(None);

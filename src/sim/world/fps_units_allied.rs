@@ -4219,7 +4219,8 @@ Warhead=SA
             ent.barrel_facing = Some(crate::sim::movement::FacingClass::new(0x4000, 8));
         }
         let target_facing = 0x8000_u16;
-        sim.set_fps_direct_move(Some((0.0, 1.0, target_facing)));
+        // Hold D while looking east. The hull turns independently from the camera.
+        sim.set_fps_direct_move(Some((0.0, 1.0, 0x4000)));
         let _ = sim.advance_tick(&[], Some(&rules), None, None, 15);
         let ent1 = sim.substrate.entities.get(tank).unwrap();
         let f1 = ent1.body_facing.current(sim.session.binary_frame());
@@ -4635,7 +4636,8 @@ Warhead=SA
 
         let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 15, 15);
         sim.take_fps_unit_control(tank, &rules);
-        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0x4000, 0);
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0x4000)));
 
         for _ in 0..45 {
             sim.step_fps_direct_control_with_effects(

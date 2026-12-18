@@ -3843,8 +3843,16 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                     (ent.category() == EntityCategory::Aircraft, ent.category())
                 });
             let cam = &state.match_state.input.camera_3d;
-            let dir =
-                (cam.flat_forward() * move_fwd + cam.flat_right() * move_right).normalize_or_zero();
+            let hull_drive = state.match_state.sim_runtime.presentation()
+                .is_some_and(|rt| rt.simulation.fps_hull_steering(fps_id));
+            // Use exactly the aim frame carried by Move. A close object
+            // under a third-person reticle must never bias the controls.
+            let forward = if hull_drive {
+                let [x, z] = crate::sim::world::Simulation::fps_hull_axis(aim_facing);
+                Vec3::new(x, 0., z)
+            } else { cam.flat_forward() };
+            let right = Vec3::new(-forward.z, 0., forward.x);
+            let dir = (forward * move_fwd + right * move_right).normalize_or_zero();
             let speed_scale = if sprint { 1.35_f32 } else { 1.0_f32 };
             // A deployed miner building only turns the view; WASD and fire are
             // locked. Chrono infantry warps on held movement, while a Chrono
@@ -3918,9 +3926,11 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                     let rot = obj.map_or(0, |o| o.turret_rot);
                     let has_turret = ent.category() == EntityCategory::Unit
                         && obj.is_some_and(|o| o.has_turret);
-                    let yaw = unit_facing_to_world_yaw(
-                        ent.body_facing_current(rt.simulation.session().binary_frame()),
-                    );
+                    let body = ent.body_facing_current(rt.simulation.session().binary_frame());
+                    let yaw = if hull_drive {
+                        let [x, z] = crate::sim::world::Simulation::fps_hull_axis(body);
+                        z.atan2(x).rem_euclid(TAU)
+                    } else { unit_facing_to_world_yaw(body) };
                     let tyaw = unit_facing_to_world_yaw(ent.pose.turret);
                     Some((yaw, tyaw, rot, has_turret))
                 })
@@ -3955,8 +3965,13 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             } else {
                 22.0
             };
-            cam.fps_smooth_body_yaw =
-                lerp_angle_rad(cam.fps_smooth_body_yaw, target_body_yaw, (dt * body_rate).min(1.0));
+            cam.fps_smooth_body_yaw = if hull_drive {
+                // The chassis already turns by a bounded amount per tick.
+                // A second camera-dependent delay looks like lateral drift.
+                target_body_yaw
+            } else {
+                lerp_angle_rad(cam.fps_smooth_body_yaw, target_body_yaw, (dt * body_rate).min(1.0))
+            };
             cam.fps_smooth_aim_yaw =
                 lerp_angle_rad(cam.fps_smooth_aim_yaw, target_aim_yaw, (dt * aim_rate).min(1.0));
             let target_bank = if is_aircraft {

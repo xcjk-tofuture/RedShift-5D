@@ -300,6 +300,46 @@ fn fps_torpedoes_cross_open_water_but_stop_at_the_first_shore() {
     }
 }
 
+// These collision fixtures drive toward obstacles east of the spawn.
+fn drive_east(sim: &mut Simulation, speed: f32) {
+    let id = sim.fps_controlled_entity.unwrap();
+    let frame = sim.session.binary_frame();
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0x4000, frame);
+    sim.set_fps_direct_move(Some((speed, 0.0, 0x4000)));
+}
+
+#[test]
+fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(tank));
+    assert!(sim.fps_hull_steering(tank));
+    sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0x4000, 0);
+    let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
+        &s.entities().get(tank).unwrap().position);
+    let before = xy(&sim);
+    // Looking north, hull east: S must move west. A and D rotate about the centre.
+    sim.set_fps_direct_move(Some((0., 1., 0)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let after = xy(&sim);
+    assert!(after[0] < before[0]);
+    assert_eq!(after[1], before[1]);
+    sim.set_fps_direct_move(Some((1., 0., 0)));
+    for _ in 0..8 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    assert_eq!(xy(&sim), after);
+    assert!(sim.entities().get(tank).unwrap().body_facing.current(0) > 0x4000);
+    // During a reversing turn the centre moves only along the new hull axis.
+    sim.set_fps_direct_move(Some((-0.707, 0.707, 0)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let [x, z] = xy(&sim);
+    let [hx, hz] = Simulation::fps_hull_axis(sim.entities().get(tank).unwrap().body_facing.current(0));
+    let (dx, dz) = ((x - after[0]) as f32, (z - after[1]) as f32);
+    assert!(dx * hx + dz * hz < 0.);
+    assert!((dx * hz - dz * hx).abs() < 1.);
+}
+
 #[test]
 fn fps_hover_movement_preserves_the_locomotor_height() {
     let (mut sim, rules, registry) = fps_shore_fixture();
@@ -332,7 +372,7 @@ fn fps_tank_stops_with_its_hull_on_land_and_hovercraft_crosses_the_shore() {
         .expect("spawn hovercraft");
     for id in [tank, hover] {
         sim.set_fps_controlled_entity(Some(id));
-        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        drive_east(&mut sim, 1.0);
         for _ in 0..32 {
             sim.step_fps_direct_control(Some(&rules), Some(&registry));
         }
@@ -370,7 +410,7 @@ fn fps_tank_cannot_skip_a_water_cell_between_dry_endpoints() {
     // Sprint's 1.35 multiplier at INI Speed=100 can cover a whole water
     // cell in one step, while both the start and endpoint sit on land.
     sim.set_fps_controlled_entity(Some(tank));
-    sim.set_fps_direct_move(Some((1.35, 0.0, 0)));
+    drive_east(&mut sim, 1.35);
     sim.step_fps_direct_control(Some(&rules), Some(&registry));
     let position = &sim.substrate.entities.get(tank).unwrap().position;
     assert_eq!(
@@ -394,7 +434,7 @@ fn fps_tank_only_crosses_water_on_a_reachable_bridge_deck() {
             .spawn_object_with_overlay_registry("MTNK", "Americans", 15, ry, 0, &rules, &registry)
             .expect("spawn tank");
         sim.set_fps_controlled_entity(Some(tank));
-        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        drive_east(&mut sim, 1.0);
         for _ in 0..32 {
             sim.step_fps_direct_control(Some(&rules), Some(&registry));
         }
@@ -941,7 +981,7 @@ fn fps_tank_crushes_enemy_infantry_and_blocks_clipping_into_noncrushable_tank() 
         .expect("spawn blocking MTNK");
 
     sim.set_fps_controlled_entity(Some(tank));
-    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    drive_east(&mut sim, 1.0);
     for _ in 0..45 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
     }
@@ -1177,7 +1217,7 @@ fn fps_battle_fortress_crushes_concrete_walls_and_enemy_tanks_while_normal_tank_
         .spawn_object_with_overlay_registry("MTNK", "Russians", 12, 10, 0, &rules, &registry)
         .expect("spawn enemy MTNK");
     sim.set_fps_controlled_entity(Some(bfrt));
-    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    drive_east(&mut sim, 1.0);
     for _ in 0..45 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
     }
@@ -1200,7 +1240,7 @@ fn fps_battle_fortress_crushes_concrete_walls_and_enemy_tanks_while_normal_tank_
         .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 14, 0, &rules, &registry)
         .expect("spawn MTNK");
     sim.set_fps_controlled_entity(Some(mtnk));
-    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    drive_east(&mut sim, 1.0);
     for _ in 0..25 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
     }
