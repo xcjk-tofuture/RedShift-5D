@@ -374,6 +374,7 @@ pub(super) struct LiveLanCapture {
     last_wait: Option<String>,
     /// The guest watched from a spectator row (`switch_sides`).
     guest_watched: bool,
+    rematch_ready_since: Option<std::time::Instant>,
     /// The guest's Side list steps: Observer asked, a side asked, playing.
     sides: u8,
     cooperative: Option<cooperative::CooperativeRun>,
@@ -451,6 +452,7 @@ impl LiveLanCapture {
             stopped: false,
             last_wait: None,
             guest_watched: false,
+            rematch_ready_since: None,
             sides: 0,
             cooperative: target.live_cooperative().then(|| {
                 cooperative::CooperativeRun::new(
@@ -1088,6 +1090,15 @@ impl LiveLanCapture {
                         || self.guest_watched
                             && launch.humans.iter().all(|human| !human.is_observer()))
                 {
+                    // The real guest can acknowledge a map before its lobby
+                    // slide settles. Give the other capture a chance to observe
+                    // the room before this scripted click starts the next game.
+                    if self.rounds.is_some() && self.rematch_ready_since
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed() < std::time::Duration::from_secs(2)
+                    {
+                        return Ok(());
+                    }
                     setup_button(state, crate::ui::multiplayer_setup::START)?;
                     self.event(frame, "all real acknowledgements present; Start clicked");
                     self.phase = Phase::Loading;

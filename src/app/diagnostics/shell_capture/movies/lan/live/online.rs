@@ -1407,6 +1407,7 @@ impl LiveRoundFlow {
 
 fn reset_round(core: &mut LiveLanCapture) {
     core.phase = Phase::Main;
+    core.rematch_ready_since = None;
     core.route.clear();
     core.checksums.clear();
     core.simulation_hashes.clear();
