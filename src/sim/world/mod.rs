@@ -6746,6 +6746,7 @@ impl Simulation {
 
     fn step_fps_special_unit_steps(
         &mut self,
+        pilot_moved: Option<bool>,
         rules: &RuleSet,
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
@@ -6767,9 +6768,9 @@ impl Simulation {
             .fps_direct_move
             .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6);
         let firing = self.fps_firing_held;
-        if type_upper == "MGTK" {
+        if category == EntityCategory::Unit {
             fps_units_allied::fps_step_mirage_disguise(
-                self, pilot, moving, firing, rules,
+                self, pilot, pilot_moved.unwrap_or(moving), firing, rules,
             );
         }
         if category == EntityCategory::Unit && moving {
@@ -7111,7 +7112,7 @@ impl Simulation {
             self.step_fps_magnet_falling(rules, overlay_registry, effects);
             self.step_fps_world_effects(rules, overlay_registry, effects);
         }
-        self.step_fps_special_unit_steps(rules, overlay_registry, effects);
+        self.step_fps_special_unit_steps(pilot_moved, rules, overlay_registry, effects);
     }
 
     fn step_fps_projectiles(

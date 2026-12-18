@@ -91,6 +91,49 @@ fn an_idle_retail_mirage_hides_from_an_ordinary_enemy_observer() {
     assert!(entity.is_disguised_to(enemy, None, None, &sim.interner,));
 }
 
+#[test]
+fn pilot_idle_retains_one_tree_despite_a_suspended_drive_destination() {
+    use crate::sim::world::fps_units_allied::fps_step_mirage_disguise;
+    let (mut sim, mut rules) = mirage(Some(DriveCoord::cell(9, 5, 0)));
+    rules.general.default_mirage_disguises.push("TREE02".to_owned());
+    sim.fps_controlled_entity = Some(1);
+    fps_step_mirage_disguise(&mut sim, 1, false, false, &rules);
+    assert!(disguised(&sim));
+    let tree = sim.substrate.entities.get(1).unwrap().seldom.disguise.clone();
+    let rng = sim.scenario_rng.logical_state();
+    for frame in [1, 2, 8, 257] {
+        sim.session.set_binary_frame_for_test(frame);
+        sim.update_unit_disguise(1, &rules).unwrap();
+        fps_step_mirage_disguise(&mut sim, 1, false, false, &rules);
+        assert_eq!(sim.substrate.entities.get(1).unwrap().seldom.disguise, tree);
+        assert_eq!(sim.scenario_rng.logical_state(), rng);
+    }
+    sim.fps_controlled_entity = None;
+    sim.update_unit_disguise(1, &rules).unwrap();
+    assert!(!disguised(&sim));
+}
+
+#[test]
+fn pilot_fire_and_reveal_delay_do_not_spend_extra_tree_picks() {
+    use crate::sim::world::fps_units_allied::fps_step_mirage_disguise;
+    let (mut sim, mut rules) = mirage(None);
+    rules.general.default_mirage_disguises.push("TREE02".to_owned());
+    sim.fps_controlled_entity = Some(1);
+    let rng = sim.scenario_rng.logical_state();
+    sim.update_unit_disguise(1, &rules).unwrap();
+    fps_step_mirage_disguise(&mut sim, 1, false, true, &rules);
+    assert!(!disguised(&sim));
+    assert_eq!(sim.scenario_rng.logical_state(), rng);
+    sim.substrate.entities.get_mut(1).unwrap().disguise_mut(0).block_reacquisition(0, 45);
+    sim.session.set_binary_frame_for_test(44);
+    fps_step_mirage_disguise(&mut sim, 1, false, false, &rules);
+    assert!(!disguised(&sim));
+    assert_eq!(sim.scenario_rng.logical_state(), rng);
+    sim.session.set_binary_frame_for_test(45);
+    fps_step_mirage_disguise(&mut sim, 1, false, false, &rules);
+    assert!(disguised(&sim));
+}
+
 /// A Mirage whose Drive has a destination is moving, so UpdateDisguise takes
 /// its clear arm (Is_Moving at `0x0074693D`, then ClearDisguise at
 /// `0x00746AFF`) even without an order.

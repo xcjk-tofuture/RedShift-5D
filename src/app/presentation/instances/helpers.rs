@@ -132,7 +132,14 @@ pub(crate) fn observer_draw_context(
             );
             cells.coord(cell)
         });
-    let disguise_owner_visible = disguise_owner_visible(sim, entity, local_owner_id, rules, allied);
+    // The stock owner shimmer alternates vehicle and tree every 256 frames.
+    // Keep a network pilot's terrain disguise steady, just as in 3D. The
+    // crew badge identifies the friendly pilot; enemy detection still applies.
+    let pilot_tree = entity.category() == EntityCategory::Unit
+        && entity.seldom.disguise.as_ref().is_some_and(|d| d.is_disguised() && d.house().is_none())
+        && sim.is_network_hero(entity.stable_id());
+    let disguise_owner_visible = !pilot_tree
+        && disguise_owner_visible(sim, entity, local_owner_id, rules, allied);
     crate::render::draw_state::ObserverDrawContext {
         owner_is_allied: allied,
         owner_is_mutually_allied: allied

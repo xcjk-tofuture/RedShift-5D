@@ -1829,50 +1829,13 @@ pub fn fps_step_mirage_disguise(
     is_firing: bool,
     rules: &RuleSet,
 ) {
-    let Some((category, can_disguise, disguise_when_still, already)) =
-        sim.substrate.entities.get(unit_id).and_then(|entity| {
-            let object = sim.object_type(entity.type_ref(), rules)?;
-            Some((
-                entity.category(),
-                object.can_disguise,
-                object.disguise_when_still,
-                entity
-                    .seldom.disguise
-                    .as_ref()
-                    .is_some_and(|disguise| disguise.is_disguised()),
-            ))
-        })
-    else {
-        return;
-    };
-    if category != EntityCategory::Unit || !(can_disguise || disguise_when_still) {
-        return;
-    }
-    let frame = sim.session.binary_frame();
-    if is_moving || is_firing {
-        if let Some(disguise) = sim
-            .substrate
-            .entities
-            .get_mut(unit_id)
-            .and_then(|entity| entity.seldom.disguise.as_mut())
-        {
-            disguise.clear_unit();
-        }
-        return;
-    }
-    if already || rules.general.default_mirage_disguises.is_empty() {
-        return;
-    }
-    let last = rules.general.default_mirage_disguises.len() - 1;
-    let picked = sim.scenario_rng.next_range_i32_inclusive(0, last as i32) as usize;
-    let disguise_type = sim
-        .interner
-        .intern(&rules.general.default_mirage_disguises[picked]);
-    sim.substrate.entities.note_look(unit_id);
-    if let Some(entity) = sim.substrate.entities.get_mut(unit_id) {
-        entity
-            .disguise_mut(frame)
-            .acquire(frame, Some(disguise_type), None);
+    // Share the RTS tree pick, reveal timer and adjacent-infantry checks.
+    // A second independent pick bypasses the timer and changes trees every
+    // tick while the RTS pass is trying to keep the vehicle exposed.
+    if let Err(cause) = sim.update_unit_disguise_with_pilot(
+        unit_id, rules, Some(is_moving || is_firing),
+    ) {
+        log::debug!("Piloted Unit {unit_id} could not update camouflage: {cause}");
     }
 }
 
