@@ -28,13 +28,24 @@ impl Simulation {
 
     /// A pilot can only steer mobile units of the shared House. A teammate's
     /// claimed actor stays exclusive even if a selection predates the claim.
-    pub(super) fn pilot_navigation(&self, source: i8, cmd: &Command) -> bool {
-        let actor = match *cmd {
-            Command::Move { entity_id, .. } | Command::Stop { entity_id } => entity_id,
-            _ => return false,
-        };
+    pub(super) fn pilot_tactical_order(&self, source: i8, cmd: &Command) -> bool {
+        use crate::sim::combat::TargetKind;
+        let Some(actor) = cmd.pilot_tactical_actor() else { return false };
+        let Some(owner) = self.command_sender_owner(source) else { return false };
+        // Visibility is evaluated for the authenticated House on every peer.
+        // Ground fire does not require (or acquire) a unit under the cursor.
+        let visible = |id| id != actor && self.network_aim_target(id, owner);
+        match *cmd {
+            Command::Attack { target_id, .. } if !visible(target_id) => return false,
+            Command::AttackMove { target, destination, .. } => {
+                if target.is_some() == destination.is_some() { return false; }
+                if let Some(TargetKind::Entity(id)) = target.or(destination)
+                    && !visible(id) { return false; }
+            }
+            _ => {}
+        }
         self.substrate.entities.get(actor).is_some_and(|unit| {
-            self.command_sender_owner(source) == Some(unit.owner())
+            owner == unit.owner()
                 && unit.is_live_on_map() && !unit.death.is_dying()
                 && !unit.lift.swap_active()
                 && (self.network_pilot_actor(source) == Some(actor)
@@ -155,7 +166,7 @@ impl Simulation {
         if let Some(source) = self.network_local_fps_source()
             && !Self::pilot_command(command)
         {
-            return self.pilot_navigation(source, command);
+            return self.pilot_tactical_order(source, command);
         }
         if !self.session.has_custom_control_grants()
             || matches!(

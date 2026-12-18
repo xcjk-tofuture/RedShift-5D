@@ -1378,7 +1378,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     fn owner_is_moving(&mut self) -> bool {
         // A pilot's old RTS Drive/Ship path is suspended. Its destination
         // can stay latched after a takeover, even when the hull is still.
-        if self.sim.is_network_hero(self.owner_id) {
+        if self.sim.is_network_hero(self.owner_id) && !self.sim.network_tactical_move(self.owner_id) {
             return self.sim.fps_is_walking(self.owner_id);
         }
         self.sim
@@ -1389,7 +1389,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     }
 
     fn owner_is_moving_now(&mut self) -> bool {
-        if self.sim.is_network_hero(self.owner_id) {
+        if self.sim.is_network_hero(self.owner_id) && !self.sim.network_tactical_move(self.owner_id) {
             return self.sim.fps_is_walking(self.owner_id);
         }
         let rules = self.context.rules();
@@ -1482,7 +1482,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             alliances: Some(&sim.house_alliances),
             buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(sim)),
         };
-        if sim.directly_piloted(self.owner_id) && self.manager_ref().missile_family.is_some() {
+        if sim.fps_owns_steering(self.owner_id) && self.manager_ref().missile_family.is_some() {
             // The input owner has already picked the launcher (including
             // Boomer's secondary). Re-selecting here can choose a torpedo,
             // or reject an FPS target against the unscaled RTS range.
@@ -1513,7 +1513,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
                 owner, target, &weapon, &cells, (rules, &sim.interner),
             ) else { return false };
             return in_range::compute_range_target(
-                owner, source, target, &weapon, rules, &sim.interner, &cells, &los,
+                owner, source, target, &weapon, weapon.range_leptons, rules, &sim.interner, &cells, &los,
                 Some(&sim.substrate.entities),
             );
         }

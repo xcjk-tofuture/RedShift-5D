@@ -161,6 +161,15 @@ impl Simulation {
             d.repeat = None;
             d.firing = false;
             d.force = false;
+            d.infantry_fire = None;
+            d.passengers = None;
+            // Carry an unfinished FPS reload into the first native shot.
+            let now = self.session.binary_frame() as i32;
+            if d.cooldown > 0 && let Some(e) = self.substrate.entities.get_mut(actor)
+                && i32::from(d.cooldown) > e.seldom.rearm_timer.remaining(now)
+            {
+                e.seldom.rearm_timer.start(now, i32::from(d.cooldown));
+            }
         }
     }
 
@@ -228,9 +237,11 @@ impl Simulation {
                 .fps_parked_reloads
                 .remove(&actor)
                 .map_or(0, |end| end.saturating_sub(now) as u16);
+            let native = self.substrate.entities.get(actor)
+                .map_or(0, |e| e.seldom.rearm_timer.remaining(now as i32));
             Driver {
                 actor,
-                cooldown,
+                cooldown: cooldown.max(native.clamp(0, u16::MAX as i32) as u16),
                 infantry_deployed: self.substrate.entities.get(actor).is_some_and(|e|
                     e.category() == crate::map::entities::EntityCategory::Infantry && e.is_deployed()),
                 ..Driver::default()
@@ -267,6 +278,21 @@ impl Simulation {
             .collect();
         for (source, actor) in pilots {
             self.with_driver(source, actor, |world, driver| {
+                if let Some(previous) = world.crew.paths.get_mut(&actor) {
+                    // One steering, firing and animation owner for each tick.
+                    // The normal object pass ran the whole tactical mission.
+                    if let Some(e) = world.substrate.entities.get(actor) {
+                        let pos = crate::sim::movement::ground_pose::position_world_xy(&e.position);
+                        driver.moved = std::mem::replace(previous, pos) != pos;
+                        driver.infantry_deployed = e.category() == crate::map::entities::EntityCategory::Infantry
+                            && e.is_deployed();
+                        let left = e.seldom.rearm_timer.remaining(now as i32);
+                        world.fps_fire_cooldown_ticks = left.clamp(0, u16::MAX as i32) as u16;
+                    }
+                    world.fps_magnet_cooldown = world.fps_magnet_cooldown.saturating_sub(1);
+                    world.reveal_fps_surroundings_with_rules(Some(rules));
+                    return true;
+                }
                 if driver.infantry_deployed && world.substrate.entities.get(actor).is_some_and(|e| {
                     !e.is_deployed() && !e.lift.swap_active() && !e.is_falling_down()
                         && e.infantry_sprite_pose().is_some_and(|(pose, _)| matches!(pose, -1..=4 | 6 | 8..=10))
@@ -276,13 +302,8 @@ impl Simulation {
                 let xy = |world: &Simulation| world.substrate.entities.get(actor).map(|e|
                     crate::sim::movement::ground_pose::position_world_xy(&e.position));
                 let before = xy(world);
-                // A native Move and WASD must never both integrate one actor.
-                if let Some(previous) = world.crew.paths.get_mut(&actor) {
-                    driver.moved = before.is_some_and(|pos| std::mem::replace(previous, pos) != pos);
-                } else {
-                    world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
-                    driver.moved = before.zip(xy(world)).is_some_and(|(a, b)| a != b);
-                }
+                world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
+                driver.moved = before.zip(xy(world)).is_some_and(|(a, b)| a != b);
                 world.step_fps_driver(rules, registry, effects, false, Some(driver.moved));
                 if let Some((target, point, refreshed)) = driver.repeat {
                     let expiry = u32::from(world.crew_clock_hz()).div_ceil(10).max(5);
@@ -307,7 +328,7 @@ impl Simulation {
         self.step_fps_bullets(rules, registry, effects);
     }
 
-    fn network_aim_target(&self, id: u64, owner: InternedId) -> bool {
+    pub(super) fn network_aim_target(&self, id: u64, owner: InternedId) -> bool {
         let Some(e) = self
             .substrate
             .entities
@@ -344,6 +365,11 @@ impl Simulation {
             let Some(unit) = world.substrate.entities.get(actor) else {
                 return false;
             };
+            if world.network_tactical_move(actor)
+                && !matches!(input, FpsInput::Move { .. } | FpsInput::ReleaseFire)
+            {
+                return false;
+            }
             let owner = unit.owner();
             let kind = world.interner.resolve(unit.type_ref()).to_ascii_uppercase();
             let continuous = matches!(input, FpsInput::HoldFire { .. });
@@ -373,6 +399,9 @@ impl Simulation {
                 FpsInput::Move { x, z, facing } => {
                     if world.crew.paths.remove(&actor).is_some() {
                         world.assign_null_destination(actor, rules, registry, effects);
+                        let _ = world.assign_target_represented(actor, None, rules, effects);
+                        world.open_topped_passengers_take_target(actor, None, rules, effects);
+                        crate::sim::spawn_manager::clear_all_spawn_targets(world, actor, rules, effects);
                         world.take_direct_steering(actor, rules);
                     }
                     if x == 0.0 && z == 0.0 {

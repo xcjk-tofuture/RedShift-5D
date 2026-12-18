@@ -1108,6 +1108,22 @@ fn shared_crew_udp_accepts_only_the_pilots_claim_and_releases_on_all_peers() {
     assert!(worlds.iter().all(|sim| sim.fps_is_walking(actor)));
     let goal = Command::Move { entity_id: actor, target_rx: 30, target_ry: 20 };
     assert!(worlds[1].can_issue_local_command(&goal, &rules));
+    // The pilot and RTS operator occupy the same House. Only the pilot
+    // may retask this actor, and tactical authority never extends to sales.
+    for attack in [
+        Command::ForceAttackCell { attacker_id: actor, target_rx: 27, target_ry: 21 },
+        Command::AttackMove {
+            entity_id: actor, target: None,
+            destination: Some(crate::sim::combat::TargetKind::Cell(27, 21)),
+        },
+    ] {
+        assert!(worlds[1].can_issue_local_command(&attack, &rules));
+        let bytes = worlds[1].encode_megamission_record(alpha, &attack).unwrap();
+        assert_eq!(bytes.house_id(), 1);
+    }
+    assert!(!worlds[1].can_issue_local_command(&Command::Attack {
+        attacker_id: actor, target_id: actor,
+    }, &rules));
     assert!(!worlds[1].can_issue_local_command(&Command::SellBuilding { entity_id: actor }, &rules));
     let walk = worlds[1].encode_megamission_record(alpha, &goal).unwrap();
     assert_eq!(walk.house_id(), 1);

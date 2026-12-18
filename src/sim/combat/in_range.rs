@@ -96,6 +96,7 @@ fn reach_leptons(
     attacker: &GameEntity,
     target_flies_high: bool,
     weapon: &WeaponType,
+    base_range: i32,
     rules: &RuleSet,
     interner: &StringInterner,
     entities: Option<&crate::sim::entity_store::EntityStore>,
@@ -105,7 +106,7 @@ fn reach_leptons(
     let mut range_lep: i64 = i64::from(crate::sim::attach_effect::range_with_attach_effects(
         source,
         &weapon.id,
-        weapon.range_leptons,
+        base_range,
         rules,
     ));
     if target_flies_high
@@ -417,6 +418,7 @@ pub(crate) fn compute_in_range_in_query(
         src,
         RangeTarget::from_target(target, world, cells.terrain()),
         weapon,
+        world.pilot_tactical_range(attacker.stable_id(), weapon.range_leptons),
         rules,
         interner,
         cells,
@@ -467,6 +469,7 @@ pub(crate) fn cell_target_in_range(
     attacker: &GameEntity,
     target: NativeCellIdentity,
     weapon: &WeaponType,
+    base_range: i32,
     rules: &RuleSet,
     interner: &StringInterner,
     terrain: &ResolvedTerrainGrid,
@@ -477,7 +480,7 @@ pub(crate) fn cell_target_in_range(
     let target = RangeTarget::Cell(target);
     let source = fire_source_for_target(attacker, target, weapon, &cells, (rules, interner))?;
     Some(compute_range_target(
-        attacker, source, target, weapon, rules, interner, &cells, los, entities,
+        attacker, source, target, weapon, base_range, rules, interner, &cells, los, entities,
     ))
 }
 
@@ -486,6 +489,7 @@ pub(crate) fn compute_range_target(
     src: (i64, i64, i64),
     target: RangeTarget<'_>,
     weapon: &WeaponType,
+    base_range: i32,
     rules: &RuleSet,
     interner: &StringInterner,
     cells: &NativeCellQuery<'_>,
@@ -497,7 +501,7 @@ pub(crate) fn compute_range_target(
     let weapon_range_lep: i64 = i64::from(crate::sim::attach_effect::range_with_attach_effects(
         source,
         &weapon.id,
-        weapon.range_leptons,
+        base_range,
         rules,
     ));
 
@@ -518,6 +522,7 @@ pub(crate) fn compute_range_target(
         attacker,
         target_flies_high,
         weapon,
+        base_range,
         rules,
         interner,
         entities,
@@ -1057,6 +1062,7 @@ pub fn can_fire_at_target_in_query(
         source,
         target,
         weapon,
+        world.pilot_tactical_range(attacker_id, weapon.range_leptons),
         rules,
         interner,
         cells,
@@ -1107,7 +1113,7 @@ pub fn mapless_in_range(
     };
     let flies_high =
         techno.is_some_and(|entity| is_high_flying(entity, None, Some((rules, interner))));
-    let range = reach_leptons(attacker, flies_high, weapon, rules, interner, entities);
+    let range = reach_leptons(attacker, flies_high, weapon, weapon.range_leptons, rules, interner, entities);
     let source = object_get_coords(attacker, None);
     let src = (
         i64::from(source.x),
@@ -1573,6 +1579,7 @@ mod tests {
                 &actor,
                 identity,
                 &weapon,
+                weapon.range_leptons,
                 rules,
                 &interner,
                 &terrain,

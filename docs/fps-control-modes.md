@@ -71,13 +71,17 @@ The first accepted claim wins. A gold marker identifies an occupied hero.
 
 F3 toggles the 2D tactical map. Use the arrows to pan and the wheel to zoom.
 Opening the map stops direct movement and fire and selects your current hero.
-Use normal RTS selection, cell moves and Stop on your own mobile units.
+Use normal RTS selection, move, attack, force fire, attack-move and Stop
+on your own mobile units. The hero uses RTS targeting until direct control
+resumes. Changing views preserves the remaining weapon reload time.
 Other pilots keep exclusive control of their heroes. E takes the unit under
 the cursor or the single selected unit when pointing at clear ground. It
 returns to 3D subject to the same ownership, cooldown and visibility rules.
 F3 returns to direct control and cancels your hero's remaining route.
-F5 changes the attached camera, G
-deploys or packs up, and C releases the unit. Releasing does not clear the
+F5 changes the attached camera, G deploys or packs up, and C releases
+the unit. In either camera, W and S drive ground vehicles forward or
+backward along the hull. A and D turn the hull, and the mouse aims
+the turret independently. Releasing does not clear the
 switch cooldown. If the operator leaves while pilots remain, AI takes over.
 
 LAN Battles with pilots send inputs every simulation frame, with an initial

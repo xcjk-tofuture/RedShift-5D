@@ -2701,6 +2701,7 @@ fn evaluate_candidate(
                         src,
                         target,
                         selected.weapon,
+                        selected.weapon.range_leptons,
                         ctx.rules,
                         ctx.interner,
                         &cells,

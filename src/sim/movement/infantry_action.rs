@@ -930,7 +930,7 @@ impl Simulation {
         // The network pilot already owns locomotion and the post-Logic
         // animation transition. A stopped legacy Walk path would otherwise
         // cancel the new deploy stance or restart walking on every tick.
-        if self.is_network_hero(id) {
+        if self.is_network_hero(id) && !self.network_tactical_move(id) {
             return;
         }
         let stopped_move = self.substrate.entities.get(id).is_some_and(|actor| {
@@ -1131,7 +1131,7 @@ impl Simulation {
         //Evidence: jumpjet_infantry_actions --default-motion (54 original
         //Teleport/Infantry sequencer controls) and existing Walk/Jumpjet rows.
         let fps_walking = self.fps_is_walking(id) && !deploy_action(action);
-        let is_moving = fps_walking || (!self.is_network_hero(id)
+        let is_moving = fps_walking || ((!self.is_network_hero(id) || self.network_tactical_move(id))
             && super::motion_query::is_moving(actor) == Some(true));
         let moving = fps_walking || (is_moving && actor.foot_speed.above_tenth());
         // Infantry520D7E..520E00 repeats a stationary designation action

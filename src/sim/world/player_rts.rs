@@ -3307,7 +3307,9 @@ impl Simulation {
         rts.manual_claims.retain(|id| {
             self.order_actor_admits(*id) && !self.directly_piloted(*id)
                 && (!network || self.substrate.entities.get(*id).is_some_and(|unit|
-                    unit.owner() == rts.owner && unit.navigation.nav_com().is_some()))
+                    unit.owner() == rts.owner && (unit.navigation.nav_com().is_some()
+                        || unit.attack_target.target().is_some()
+                        || unit.seldom.mega_mission.is_attack_move())))
         });
 
         let pending_mcv = self.pending_deploy_mcv_site(rts.owner, rules).or_else(|| {

@@ -559,6 +559,7 @@ impl Simulation {
             rules,
             &self.interner,
         );
+        range = self.pilot_tactical_range(id, range);
         if range >= 512 {
             range -= 128;
         }
@@ -576,6 +577,7 @@ impl Simulation {
                 actor,
                 identity,
                 weapon,
+                self.pilot_tactical_range(id, weapon.range_leptons),
                 rules,
                 &self.interner,
                 terrain,

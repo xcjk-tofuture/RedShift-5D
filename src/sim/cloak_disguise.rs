@@ -1159,7 +1159,7 @@ impl crate::sim::world::Simulation {
         let moving = match pilot_exposed {
             Some(exposed) if object_type.disguise_when_still => exposed,
             Some(_) => return Ok(()),
-            None if object_type.disguise_when_still && self.directly_piloted(id) => return Ok(()),
+            None if object_type.disguise_when_still && self.fps_owns_steering(id) => return Ok(()),
             // Both native calls ask ILoco+10, not the queued Move/NavCom.
             None => crate::sim::movement::motion_query::is_moving(entity)
                 .ok_or_else(|| format!("UpdateDisguise7468C0: Unit {id} has no locomotor"))?,

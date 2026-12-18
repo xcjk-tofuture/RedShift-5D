@@ -2081,6 +2081,18 @@ impl Command {
         }
     }
 
+    /// The tactical map never grants a pilot economic or deploy authority.
+    /// Use this same list for input, previews and synchronized execution.
+    pub fn pilot_tactical_actor(&self) -> Option<u64> {
+        match *self {
+            Self::Move { entity_id, .. } | Self::Stop { entity_id }
+            | Self::AttackMove { entity_id, .. } => Some(entity_id),
+            Self::Attack { attacker_id, .. }
+            | Self::ForceAttackCell { attacker_id, .. } => Some(attacker_id),
+            _ => None,
+        }
+    }
+
     /// Actor of an ordinary MegaMission DTO. Scheduling and PlanningMode
     /// cancellation share this classification; internal mission changes do not
     /// pass through it. Event4C72xx clears planning tokens before retasking.

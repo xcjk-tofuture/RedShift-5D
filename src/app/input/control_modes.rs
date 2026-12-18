@@ -679,8 +679,8 @@ pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool
         // synchronized source and actor for each tactical move.
         return pilot_command(payload)
             || (state.match_state.input.camera_3d.pilot_map
-                && matches!(payload, Command::Select { .. } | Command::Move { .. }
-                    | Command::MoveFlash { .. } | Command::Stop { .. }));
+                && (matches!(payload, Command::Select { .. } | Command::MoveFlash { .. })
+                    || payload.pilot_tactical_actor().is_some()));
     }
     if !rts_blocks_player_commands(state) {
         return true;

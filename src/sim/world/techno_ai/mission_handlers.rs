@@ -85,7 +85,7 @@ pub(crate) fn dispatch_foot_mission(
     rules: &RuleSet,
     ctx: &mut super::ObjectAiCtx<'_>,
 ) -> Result<bool, crate::rules::overlay_types::TiberiumImageError> {
-    if sim.directly_piloted(id) && !sim.network_tactical_move(id) {
+    if sim.fps_owns_steering(id) {
         return Ok(false);
     }
     let mut bridge_changed = false;

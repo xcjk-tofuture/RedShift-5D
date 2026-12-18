@@ -280,15 +280,14 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
         if self.network_crew_active() {
-            // Permit only ordinary native Move packets to reach the decoder.
-            // Authorization below uses the decoded actor and authenticated source.
+            // Decode ordinary orders only. Planning and auxiliary orders
+            // must not mutate state before the actor/target checks below.
             if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd)
-                && !matches!(cmd, Command::Move { .. } | Command::Stop { .. })
+                && cmd.pilot_tactical_actor().is_none()
                 && !matches!(cmd, Command::SynchronizedRecord { record }
                     if Some(record.house_id()) == sender
                     && MegaMissionRecord::decode(record).is_some_and(|m|
-                        m.auxiliary == MegaMissionTarget::Null &&
-                        matches!(m.order, crate::sim::command::MegaMissionOrder::Move { .. })))
+                        m.auxiliary == MegaMissionTarget::Null))
             {
                 return false;
             }
@@ -377,7 +376,7 @@ impl Simulation {
         if pilot_order {
             let source = sender.expect("checked pilot source");
             if self.command_sender_owner(source) != self.interner.get(command_owner)
-                || !self.pilot_navigation(source, cmd)
+                || !self.pilot_tactical_order(source, cmd)
             {
                 return false;
             }
@@ -411,7 +410,7 @@ impl Simulation {
         if !planned && let Some(actor) = ordinary_actor {
             self.planning_detach_actor(actor);
         }
-        match cmd {
+        let accepted = match cmd {
             Command::OpenOptions => {
                 // Execute_DoList64C8D8..64C911 dispatches OPTIONS only for
                 // the current House. Event4C7929 suppresses playback, then
@@ -541,6 +540,8 @@ impl Simulation {
                             // A failed or repeated request must not interrupt an order.
                             self.assign_null_destination(id, rules, overlay_registry, frame_effects);
                             let _ = self.assign_target_represented(id, None, rules, frame_effects);
+                            self.open_topped_passengers_take_target(id, None, rules, frame_effects);
+                            crate::sim::spawn_manager::clear_all_spawn_targets(self, id, rules, frame_effects);
                             self.take_direct_steering(id, rules);
                         }
                         return accepted;
@@ -615,8 +616,8 @@ impl Simulation {
                 entity_id,
                 target_rx,
                 target_ry,
-            } => {
-                let moved = self.apply_megamission_command(
+            } => self
+                .apply_megamission_command(
                     *entity_id,
                     MissionType::Move,
                     None,
@@ -624,12 +625,8 @@ impl Simulation {
                     auxiliary,
                     rules,
                     frame_effects,
-                ).accepted();
-                if moved && pilot_order {
-                    self.begin_pilot_path(*entity_id);
-                }
-                moved
-            }
+                )
+                .accepted(),
             Command::MoveToObject {
                 entity_id,
                 target_id,
@@ -1637,7 +1634,13 @@ impl Simulation {
                 };
                 crate::sim::deploy::issue_order(self, unit_id, rules, frame_effects)
             }
+        };
+        // A rejected command must never suspend direct control. Stop does
+        // its own cleanup above and has no MegaMission actor.
+        if accepted && pilot_order && let Some(id) = cmd.megamission_actor() {
+            self.begin_pilot_path(id);
         }
+        accepted
     }
 
     fn apply_superweapon_command_for_house(

@@ -126,6 +126,29 @@ impl Simulation {
         self.crew.paths.contains_key(&id)
     }
 
+    /// Only direct input owns weapons in 3D. A retained F3 claim keeps
+    /// its bonuses and AI exclusion while native missions steer and fire.
+    #[inline]
+    pub(crate) fn fps_owns_steering(&self, id: u64) -> bool {
+        self.directly_piloted(id) && !self.network_tactical_move(id)
+    }
+
+    /// Scale only a positive maximum. Native minimum range, obstruction,
+    /// projectile arc and special range sentinels still belong to InRange.
+    pub(crate) fn pilot_tactical_range(&self, id: u64, base: i32) -> i32 {
+        if base <= 0 || !self.network_tactical_move(id) { return base; }
+        let percent = self.network_hero_settings().map_or(100, |opts| opts.range_percent);
+        ((i64::from(base) * i64::from(percent) + 50) / 100).min(i64::from(i32::MAX)) as i32
+    }
+
+    pub(crate) fn pilot_tactical_rearm(&self, id: u64, frames: i32) -> i32 {
+        if frames > 0 && self.network_tactical_move(id) {
+            ((frames as f32 / self.fps_rof_mult()).round() as i32).max(1)
+        } else {
+            frames
+        }
+    }
+
     pub fn is_network_hero(&self, id: u64) -> bool {
         self.crew.heroes.contains_key(&id)
     }
