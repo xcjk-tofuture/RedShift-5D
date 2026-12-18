@@ -4429,7 +4429,10 @@ impl Simulation {
             let ticks = obj.and_then(|o| o.primary()).and_then(|name| rules.weapon(name))
                 .map_or(45, |w| w.rof.clamp(1, 240) as u16);
             self.fps_fire_cooldown_ticks = self.fps_network_gate(ticks);
-            return Some(String::new());
+            let report = obj.and_then(|o| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
+                .and_then(|name| rules.weapon(name))
+                .and_then(|w| w.report_item(0));
+            return Some(report.unwrap_or_default().to_owned());
         }
         let resolved_aim = if target_id.is_none() {
             let mut hit_pt = aim_world_hint.unwrap_or([
@@ -4569,7 +4572,10 @@ impl Simulation {
                 // feedback; never nag about reload state or "stop moving".
                 self.fps_fire_feedback = None;
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
-                return Some(String::new());
+                // A validated launch has no FPS bullet. Use its actual rack
+                // weapon (including Boomer cruise mode) for the firing cue.
+                return Some(fps_units_sov_yuri::fps_launcher_weapon(self, shooter_id, rules)
+                    .and_then(|weapon| weapon.report.into_iter().next()).unwrap_or_default());
             }
             if !bsub_torpedo_mode || manager_handled {
                 return None;
@@ -5325,6 +5331,11 @@ impl Simulation {
                 .insert(shot.passenger_id, pax_cd.max(1));
 
             let origin = shot.origin;
+            if self.is_network_hero(shooter_id)
+                && let Some(report) = rules.weapon(&shot.weapon_name).and_then(|w| w.report_item(0))
+            {
+                self.pilot_report_at(report, origin, rules);
+            }
             let dx = converge_pt[0] - origin[0];
             let dy = converge_pt[1] - origin[1];
             let dz = converge_pt[2] - origin[2];
@@ -5572,6 +5583,11 @@ impl Simulation {
             };
             new_cooldowns.push((pid, pax_cd.max(1)));
             let origin = shot.origin;
+            if self.is_network_hero(transport_id)
+                && let Some(report) = rules.weapon(&shot.weapon_name).and_then(|w| w.report_item(0))
+            {
+                self.pilot_report_at(report, origin, rules);
+            }
             let dx = target_pt[0] - origin[0];
             let dy = target_pt[1] - origin[1];
             let dz = target_pt[2] - origin[2];

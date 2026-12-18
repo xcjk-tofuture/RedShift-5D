@@ -315,7 +315,7 @@ impl Simulation {
                         let visible = target.filter(|&id| world.fps_viewer_house
                             .is_some_and(|owner| world.network_aim_target(id, owner)));
                         if (target == visible || !world.fps_uses_target_lock(actor, rules))
-                            && world.network_fire(actor, visible, point, rules)
+                            && world.network_fire(actor, visible, point, rules, effects)
                         {
                             driver.fire_frame = Some(now);
                         }
@@ -446,7 +446,7 @@ impl Simulation {
                     if world.fps_fire_cooldown_ticks > 0 && continuous {
                         return true;
                     }
-                    if world.network_fire(actor, target, point, rules) {
+                    if world.network_fire(actor, target, point, rules, effects) {
                         driver.fire_frame = Some(world.session.binary_frame());
                         true
                     } else {
@@ -544,6 +544,7 @@ impl Simulation {
         target: Option<u64>,
         aim: [f32; 3],
         rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
     ) -> bool {
         let Some(unit) = self.substrate.entities.get(actor) else {
             return false;
@@ -590,7 +591,7 @@ impl Simulation {
             return false;
         };
         self.set_fps_aim_world_hint(Some(dest));
-        self.spawn_fps_bullet_with_target(
+        let Some(report) = self.spawn_fps_bullet_with_target(
             actor,
             target,
             start.to_array(),
@@ -598,8 +599,25 @@ impl Simulation {
             rules,
             [1., 0.85, 0.45],
             false,
-        )
-        .is_some()
+        ) else {
+            return false;
+        };
+        // Direct play hears the returned Report in the input handler. In
+        // lockstep only a committed shot may emit it, once on each peer.
+        self.pilot_report_at(&report, start.to_array(), rules);
+        effects.flush_sound(self, rules);
+        true
+    }
+
+    /// Same positional channel as TechnoClass::FireAt (0x006FF38F).
+    /// The local listener applies distance, panning and shroud at playback.
+    pub(super) fn pilot_report_at(&mut self, report: &str, origin: [f32; 3], rules: &RuleSet) {
+        if report.is_empty() { return; }
+        let p = Self::world_xyz_to_proj_coord(origin);
+        self.sound_events.emit(super::SimSoundEvent::voc_at_world_coord(
+            rules.sound_name(report),
+            crate::sim::anim_class::AnimWorldCoord { x: p.x, y: p.y, z: p.z },
+        ));
     }
 }
 
@@ -737,6 +755,30 @@ impl Simulation {
 #[cfg(test)]
 mod tests {
     use crate::sim::command::FpsInput;
+
+    #[test]
+    fn committed_network_round_emits_one_positioned_report_even_when_fire_is_retried() {
+        use crate::sim::world::{FrameEffects, SimSoundEvent};
+        let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nSpeed=5\nPrimary=Rifle\n\
+             [Rifle]\nDamage=10\nROF=15\nRange=6\nProjectile=Invisible\nWarhead=SA\nReport=RifleShot\n\
+             [Warheads]\n0=SA\n[SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Projectiles]\n0=Invisible\n[Invisible]\nInviso=yes\n",
+        );
+        let owner = sim.interner.intern("Americans");
+        sim.houses.register(crate::sim::house_state::HouseState::new(owner, 0, None, true, 0, 10));
+        let actor = sim.spawn_object("SOLDIER", owner, 15, 15, 0, &rules).unwrap();
+        let mut effects = FrameEffects::empty();
+        let aim = [17.5, 0.1, 15.5];
+        assert!(sim.network_fire(actor, None, aim, &rules, &mut effects));
+        assert!(!sim.network_fire(actor, None, aim, &rules, &mut effects));
+        let reports = sim.sound_events().iter().filter(|event| matches!(event,
+            SimSoundEvent::VocAt { sound_id, rx: 15, ry: 15, .. }
+                if sound_id.name_in(&rules) == "RifleShot"
+        ));
+        assert_eq!(reports.count(), 1);
+    }
+
     #[test]
     fn pilot_input_roundtrip_and_canonical_payload() {
         let target = Some(1u64 << 39);
