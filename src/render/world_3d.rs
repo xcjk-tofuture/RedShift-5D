@@ -209,9 +209,10 @@ impl ClosePoseWorker {
             std::thread::Builder::new().name("infantry-poses".into()).spawn(move || {
                 while let Ok(key) = jobs.recv() {
                     let meshes = load_custom_vxl_from_disk(root.as_deref(), &key)
-                        .map(|(mut vxl, _)| vxl.limbs.iter_mut().map(|limb| {
+                        .map(|(mut vxl, _, palette)| vxl.limbs.iter_mut().map(|limb| {
                             animal_remap(&key, limb);
                             prepare_voxel_limb_mesh(limb, None, false)
+                                .map(|mesh| mesh.with_palette(palette.as_ref()))
                         }).collect())
                         .unwrap_or_default();
                     if results.send(meshes).is_err() {
@@ -1371,6 +1372,81 @@ pub(crate) fn infantry_death_action(doing: i32) -> bool {
     matches!(doing, 11..=15 | 20 | 21 | 34..=36)
 }
 
+// An articulated infantry model shares one mesh per limb across all clips.
+// Its HVA is a contiguous sequence of complete poses, in local game units.
+const CAST_PREFIX: &str = "INFANTRY_POSES/CAST255_";
+
+#[derive(serde::Deserialize)]
+struct InfantryRig {
+    height: f32,
+    clips: HashMap<String, (u32, u32, bool)>,
+    ports: Vec<(usize, [f32; 3])>,
+}
+
+fn infantry_model(id: &str) -> &str {
+    match id {
+        "ENGI" | "ENGINEER" | "SENGINEER" => "YENGINEER",
+        "YURIX" => "YURIPR",
+        "TRST" => "TERROR",
+        "BRUT" => "BRUTE",
+        _ => id,
+    }
+}
+
+impl InfantryRig {
+    fn load(root: Option<&std::path::Path>) -> HashMap<String, Self> {
+        let Some(file) = resolve_custom_3d_path(root, "assets_3d/INFANTRY_POSES/CAST255.json",
+            |p| p.is_file()) else { return HashMap::new() };
+        let mut rigs = std::fs::read(&file).ok()
+            .and_then(|s| serde_json::from_slice::<HashMap<String, Self>>(&s).ok())
+            .unwrap_or_default();
+        rigs.retain(|id, rig| {
+            if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || !rig.height.is_finite() || rig.height <= 0. || !rig.clips.contains_key("READY")
+            {
+                return false;
+            }
+            let path = file.with_file_name(format!("CAST255_{id}"));
+            if !path.with_extension("vxl").is_file() { return false; }
+            use std::io::Read;
+            let mut header = [0; 24];
+            if std::fs::File::open(path.with_extension("hva"))
+                .and_then(|mut f| f.read_exact(&mut header)).is_err() { return false; }
+            let frames = u32::from_le_bytes(header[16..20].try_into().unwrap());
+            let bones = u32::from_le_bytes(header[20..24].try_into().unwrap());
+            bones > 0 && rig.ports.iter().all(|(i, _)| *i < bones as usize)
+                && rig.clips.values().all(|&(base, n, _)| n > 0 && base.checked_add(n).is_some_and(|end| end <= frames))
+        });
+        log::info!("Articulated infantry: {} models, {} clips from {}", rigs.len(),
+            rigs.values().map(|r| r.clips.len()).sum::<usize>(), file.display());
+        rigs
+    }
+
+    fn frame(&self, id: &str, action: i32, stage: i32, span: i32, tick: u32) -> Option<u32> {
+        let &(base, count, looping) = infantry_pose::unit_states(id, action).iter()
+            .find_map(|&state| self.clips.get(if state == "IDLE" { "READY" } else { state }))?;
+        // Loop endpoints duplicate the first pose. Locomotion and breathing
+        // run at the capture rate. Sync shots, transitions and deaths to the
+        // original action so the final pose cannot wrap to the first.
+        let local = if looping && matches!(action, -1..=3 | 6 | 16..=19 | 23..=25 | 28 | 30 | 33 | 35 | 37..=39) {
+            tick % count.saturating_sub(1).max(1)
+        } else if span > 1 {
+            infantry_pose::index(action, stage, span, count, tick)
+        } else if infantry_firing_action(action) {
+            count / 2
+        } else if looping {
+            tick % count.saturating_sub(1).max(1)
+        } else {
+            (stage.max(0) as u32).min(count - 1)
+        };
+        Some(base + local)
+    }
+}
+
+fn infantry_firing_action(action: i32) -> bool {
+    matches!(action, 4 | 8 | 22 | 26 | 29 | 40 | 41)
+}
+
 pub struct CustomVxlData {
     limbs: Vec<CustomLimbInfo>,
     hva: Option<crate::assets::hva_file::HvaFile>,
@@ -1596,6 +1672,7 @@ pub struct World3DRenderer {
     vm_blend_draws: Vec<(usize, usize, MeshInstanceGpu)>,
     vm_fx_add_verts: Vec<crate::render::world_3d_fx::FxVertex3D>,
     infantry_pose_sequences: Option<HashMap<(String, String), (String, u32)>>,
+    infantry_rigs: HashMap<String, InfantryRig>,
     pose_lru: HashMap<String, (u64, usize, usize)>,
     pose_vram_bytes: usize,
     close_pose_bytes: usize,
@@ -2400,6 +2477,7 @@ impl World3DRenderer {
             vm_blend_draws: Vec::new(),
             vm_fx_add_verts: Vec::new(),
             infantry_pose_sequences: None,
+            infantry_rigs: InfantryRig::load(None),
             pose_lru: HashMap::new(),
             pose_vram_bytes: 0,
             close_pose_bytes: 0,
@@ -2433,6 +2511,7 @@ impl World3DRenderer {
             self.custom_glbs.clear();
             self.viewmodels.clear();
             self.infantry_pose_sequences = None;
+            self.infantry_rigs = InfantryRig::load(self.custom_assets_root.as_deref());
             self.close_worker = None;
             self.close_pose_bytes = 0;
             for (key, (_, _, count)) in self.pose_lru.drain() {
@@ -2574,6 +2653,27 @@ impl World3DRenderer {
         self.terrain_cache.as_ref().is_some_and(|c| c.water.is_water(x, z))
     }
 
+    pub(crate) fn infantry_pose_frame(
+        &mut self, unit: &str, action: i32, stage: i32, span: i32, old_clock: u32, tick_30: u32,
+    ) -> Option<(String, u32)> {
+        let canonical = infantry_model(unit);
+        if let Some(rig) = self.infantry_rigs.get(canonical)
+            && let Some(frame) = rig.frame(canonical, action, stage, span, tick_30)
+        {
+            return Some((format!("{CAST_PREFIX}{canonical}"), frame));
+        }
+        self.resolve_infantry_pose_key(unit, action, stage, span, old_clock).map(|key| (key, 0))
+    }
+
+    /// Socket coordinates are measured from each weapon limb's mesh origin.
+    pub(crate) fn infantry_ports(&self, key: &str, parts: &[Mat4]) -> Option<(Vec3, Option<Vec3>)> {
+        let rig = self.infantry_rigs.get(key.strip_prefix(CAST_PREFIX)?)?;
+        let local = |&(i, point): &(usize, [f32; 3])| {
+            parts.get(i).map(|part| part.transform_point3(Vec3::from_array(point)))
+        };
+        Some((local(rig.ports.first()?)?, rig.ports.get(1).and_then(local)))
+    }
+
     pub fn resolve_infantry_pose_key(
         &mut self,
         upper_type_id: &str,
@@ -2618,7 +2718,10 @@ impl World3DRenderer {
         }
         let seqs = self.infantry_pose_sequences.as_ref()?;
         let unit = upper_type_id.to_ascii_uppercase();
-        let unit_alias = if unit == "SEAL" && !seqs.contains_key(&("SEAL".to_string(), "IDLE".to_string())) {
+        let preferred = infantry_model(&unit);
+        let unit_alias = if preferred != unit && seqs.contains_key(&(preferred.to_owned(), "IDLE".to_owned())) {
+            preferred
+        } else if unit == "SEAL" && !seqs.contains_key(&("SEAL".to_string(), "IDLE".to_string())) {
             "GHOST"
         } else {
             unit.as_str()
@@ -2865,7 +2968,7 @@ impl World3DRenderer {
             } else if is_pose_clip { Some(80) } else { None };
             let mut mesh_bytes_total = 0usize;
             let mut limb_count = 0usize;
-            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(mut vxl, hva)| {
+            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(mut vxl, hva, palette)| {
                 // Leave replacement models with their own skeleton/animation intact.
                 if key == "DRON" && vxl.limbs.len() == 1
                     && hva.as_ref().is_none_or(|h| h.frame_count == 1)
@@ -2887,7 +2990,15 @@ impl World3DRenderer {
                         has_native_remap = true;
                     }
                     let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
-                    self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, max_dim);
+                    if palette.is_some() {
+                        // The close worker bakes the original 255-grid geometry
+                        // once per actor type. Overview meshes share its colors.
+                        let mesh = prepare_voxel_limb_mesh(limb, Some(48), false)
+                            .map(|m| m.with_palette(palette.as_ref()).upload(device, None));
+                        self.voxel_meshes.insert(mesh_key, mesh);
+                    } else {
+                        self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, max_dim);
+                    }
                     if let Some(Some(m)) = self.voxel_meshes.get(&mesh_key) {
                         mesh_bytes_total = mesh_bytes_total.saturating_add(m.gpu_bytes);
                     }
@@ -2900,6 +3011,10 @@ impl World3DRenderer {
                         transform: limb.transform,
                     });
                 }
+                if let Some(rig) = key.strip_prefix(CAST_PREFIX).and_then(|id| self.infantry_rigs.get(id)) {
+                    // Bone-local boxes have no absolute height until the HVA is applied.
+                    max_z_vxl = rig.height;
+                }
                 CustomVxlData {
                     limbs: infos,
                     hva,
@@ -2907,6 +3022,10 @@ impl World3DRenderer {
                     has_native_remap,
                 }
             });
+            if loaded.is_none() && let Some(id) = key.strip_prefix(CAST_PREFIX) {
+                // Subsequent draws can still use the previous baked poses.
+                self.infantry_rigs.remove(id);
+            }
             if is_pose_clip && loaded.is_some() {
                 self.pose_vram_bytes = self.pose_vram_bytes.saturating_add(mesh_bytes_total);
                 self.pose_lru
@@ -3850,6 +3969,14 @@ impl World3DRenderer {
                     && rig != "INFANTRY_SWIM" && !rig.ends_with("_DEPLOYED") && rig != "BORIS_AIRSTRIKE"
             });
             let loaded = personal.and_then(load).or_else(|| load(&rig));
+            // Older packs supplied a single CLEG weapon under LUNR.glb.
+            // Keep its lunar clothing sample, but prefer two actual sockets.
+            let loaded = if rig == "LUNR" && !loaded.as_ref().is_some_and(|vm| {
+                ["muzzle_l", "muzzle_r"].iter().all(|side|
+                    vm.muzzle_nodes.iter().any(|(name, _)| name == *side))
+            }) {
+                load("JUMPJET").or(loaded)
+            } else { loaded };
             self.viewmodels.insert(key.clone(), loaded);
         }
         let Some(Some(vm)) = self.viewmodels.get(&key) else {
@@ -4771,6 +4898,15 @@ fn prepare_voxel_limb_mesh(
 }
 
 impl PreparedVoxelMesh {
+    fn with_palette(mut self, palette: Option<&[u32; 256]>) -> Self {
+        if let Some(palette) = palette {
+            for vertex in &mut self.vertices {
+                vertex.color_index = palette[vertex.color_index as usize];
+            }
+        }
+        self
+    }
+
     fn bytes(&self) -> usize {
         std::mem::size_of_val(self.vertices.as_slice()) + std::mem::size_of_val(self.indices.as_slice())
     }
@@ -5138,8 +5274,11 @@ fn custom_vxl_asset_alias(upper_type_id: &str) -> Option<&'static str> {
 type VxlAndHva = (VxlFile, Option<HvaFile>);
 
 fn read_vxl_and_hva(vxl_path: &std::path::Path) -> Option<VxlAndHva> {
-    let vxl_bytes = std::fs::read(vxl_path).ok()?;
-    let vxl = match VxlFile::from_bytes(&vxl_bytes) {
+    parse_vxl_and_hva(vxl_path, &std::fs::read(vxl_path).ok()?)
+}
+
+fn parse_vxl_and_hva(vxl_path: &std::path::Path, vxl_bytes: &[u8]) -> Option<VxlAndHva> {
+    let vxl = match VxlFile::from_bytes(vxl_bytes) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("Failed to parse custom VXL {}: {e:?}", vxl_path.display());
@@ -5622,10 +5761,23 @@ fn split_gawall_into_modular_limbs(orig: &VxlLimb) -> Vec<VxlLimb> {
     vec![post_limb, arm_limb, straight_limb]
 }
 
+// Cast VXLs place two remap limits before their own 8-bit RGB table.
+// Pack fixed colors into the existing vertex word. The two team shades
+// stay palette indices so a single mesh can serve every House.
+fn cast_palette(bytes: &[u8]) -> Option<[u32; 256]> {
+    let rgb = bytes.get(34..802)?;
+    Some(std::array::from_fn(|i| match i {
+        27 => 20, // 80% magenta
+        31 => 16, // full magenta
+        16..=30 => i as u32,
+        _ => u32::from_le_bytes([rgb[3*i], rgb[3*i+1], rgb[3*i+2], 255]),
+    }))
+}
+
 fn load_custom_vxl_from_disk(
     custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
-) -> Option<(VxlFile, Option<HvaFile>)> {
+) -> Option<(VxlFile, Option<HvaFile>, Option<[u32; 256]>)> {
     let mut names = vec![upper_type_id];
     if let Some(alias) = custom_vxl_asset_alias(upper_type_id) {
         names.push(alias);
@@ -5635,7 +5787,19 @@ fn load_custom_vxl_from_disk(
             p.is_file()
         })
     })?;
-    let (mut vxl, hva) = read_vxl_and_hva(&vxl_path)?;
+    let bytes = std::fs::read(&vxl_path).ok()?;
+    let (mut vxl, hva) = parse_vxl_and_hva(&vxl_path, &bytes)?;
+    let palette = if upper_type_id.starts_with(CAST_PREFIX) {
+        let animation = hva.as_ref()?;
+        if animation.section_count != vxl.limb_count || animation.frame_count == 0
+            || !vxl.limbs.iter().map(|l| &l.name).eq(animation.section_names.iter())
+            || animation.transforms.iter().flatten().any(|v| !v.is_finite())
+        {
+            log::warn!("Skipping incompatible infantry motion: {}", vxl_path.display());
+            return None;
+        }
+        Some(cast_palette(&bytes)?)
+    } else { None };
     // GAPILL.vxl / GAWALL.vxl encode a positive Z offset on bounds even though voxels start at z = 0,
     // which floats the model above terrain. Shift their Z bounds down so they sit flush at z = 0.
     if upper_type_id == "GAPILL" {
@@ -5756,7 +5920,7 @@ fn load_custom_vxl_from_disk(
         }
     }
     log::info!("Loaded custom 3D VXL asset: {}", vxl_path.display());
-    Some((vxl, hva))
+    Some((vxl, hva, palette))
 }
 
 fn load_custom_glb_from_disk(
@@ -6787,6 +6951,37 @@ mod tests {
     use super::*;
     use crate::assets::hva_file::HvaFile;
     use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn articulated_clips_keep_endpoints_and_share_engineer_poses() {
+        let rig = InfantryRig {
+            height: 25.5,
+            clips: HashMap::from([
+                ("READY".to_string(), (0, 31, true)),
+                ("MOVE".to_string(), (31, 22, true)),
+                ("FIREFLY".to_string(), (53, 31, true)),
+                ("DEATH".to_string(), (84, 46, false)),
+            ]),
+            ports: vec![],
+        };
+        assert_eq!(rig.frame("LUNR", 3, 0, 6, 20), Some(51));
+        assert_eq!(rig.frame("LUNR", 3, 0, 6, 21), Some(31));
+        assert_eq!(rig.frame("LUNR", 26, 3, 7, 6), Some(68));
+        assert_eq!(rig.frame("LUNR", 11, 7, 8, 2), Some(129));
+        for id in ["ENGINEER", "SENGINEER", "YENGINEER", "ENGI"] {
+            assert_eq!(infantry_model(id), "YENGINEER");
+        }
+    }
+
+    #[test]
+    fn cast_palette_keeps_bright_house_shades_and_fixed_rgb_separate() {
+        let mut data = [0u8; 802];
+        data[34 + 96..34 + 99].copy_from_slice(&[12, 44, 220]);
+        let colors = cast_palette(&data).unwrap();
+        assert_eq!((colors[27], colors[31]), (20, 16));
+        assert_eq!(colors[32].to_le_bytes(), [12, 44, 220, 255]);
+        assert!(cast_palette(&data[..801]).is_none());
+    }
 
     #[test]
     fn board_fade_is_symmetric_and_never_changes_visibility() {

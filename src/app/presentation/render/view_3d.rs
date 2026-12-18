@@ -778,10 +778,19 @@ fn occupied_facade(id: &str, occupants: u16, damaged: bool, building: bool) -> O
         .then(|| format!("{id}_GARRISON"))
 }
 
+// Resolve both the clothing sample and the personal GLB before rig
+// fallback. The actual rules type still owns commands and team colour.
+fn infantry_viewmodel_actor(id: &str) -> &str {
+    match id {
+        "ENGI" | "ENGINEER" | "SENGINEER" => "YENGINEER",
+        _ => id,
+    }
+}
+
 fn infantry_rig(id: &str) -> &str {
+    let id = infantry_viewmodel_actor(id);
     match id {
         "ROCK" | "JJET" => "JUMPJET",
-        "LUNR" => "CLEG",
         "SEAL" | "CCOMAND" => "GHOST",
         "PTROOP" => "YURI",
         "CIVAN" => "IVAN",
@@ -920,8 +929,8 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
                 continue;
             }
             if cat == EntityCategory::Infantry {
-                if let Some(pose_key) = world_3d.resolve_infantry_pose_key(&upper, 0, 0, 1, 0) {
-                    if world_3d.custom_vxl_limbs_at_frame(device, &pose_key, 0).is_some() {
+                if let Some((pose_key, sample)) = world_3d.infantry_pose_frame(&upper, 0, 0, 1, 0, 0) {
+                    if world_3d.custom_vxl_limbs_at_frame(device, &pose_key, sample).is_some() {
                         warmed_meshes += 1;
                     }
                 } else if world_3d.custom_vxl_limbs_at_frame(device, &upper, 0).is_some() {
@@ -1952,6 +1961,7 @@ pub(super) fn render_3d_tactical_pass(
                 let raw_t = interner.resolve(pilot_entity.type_ref());
                 let upper = raw_t.to_ascii_uppercase();
                 let swimming = pilot_entity.stable_id() == entity.stable_id()
+                    && !matches!(upper.as_str(), "YURIPR" | "YURIX")
                     && ey <= gy + 0.10
                     && pilot_entity.category() == EntityCategory::Infantry
                     && !pilot_entity.on_bridge()
@@ -2016,7 +2026,7 @@ pub(super) fn render_3d_tactical_pass(
                 };
                 let infantry = pilot_entity.category() == EntityCategory::Infantry;
                 if infantry || pilot_entity.fps_has_combat_weapon() {
-                    let actor = infantry.then(|| raw_t.to_ascii_uppercase());
+                    let actor = infantry.then(|| infantry_viewmodel_actor(&raw_t.to_ascii_uppercase()).to_owned());
                     let moving = pilot_entity.place.moving_now
                         || pilot_entity.infantry_sprite_pose().is_some_and(|(d, _)| matches!(d, 3 | 6 | 17 | 24 | 37));
                     vm_owned = Some((vm_key, team_rgb, vm_light, actor, moving));
@@ -2401,8 +2411,10 @@ pub(super) fn render_3d_tactical_pass(
                     .and_then(|set| set.infantry_action(action))
                     .map_or(0, |entry| entry.frames_per_facing)
             };
+            let motion_tick = ((now_secs * 30.0) as u32)
+                .wrapping_add((entity.stable_id() as u32).wrapping_mul(7));
             let death_pose = if dying_pose {
-                world_3d.resolve_infantry_pose_key(raw_type, doing, stage, span(doing), stage.max(0) as u32)
+                world_3d.infantry_pose_frame(raw_type, doing, stage, span(doing), stage.max(0) as u32, motion_tick)
             } else {
                 None
             };
@@ -2434,7 +2446,11 @@ pub(super) fn render_3d_tactical_pass(
                 let mut upper_id = {
                     let base = spy_mask.and_then(|d| d.type_id()).map(|id| interner.resolve(id))
                         .unwrap_or(raw_type).to_ascii_uppercase();
-                    if inf_deployed_pose && base == "E1" {
+                    if cat == EntityCategory::Infantry
+                        && matches!(base.as_str(), "ENGINEER" | "ENGI" | "SENGINEER")
+                    {
+                        "YENGINEER".to_owned()
+                    } else if inf_deployed_pose && base == "E1" {
                         "E1_DEPLOYED".to_string()
                     } else if inf_deployed_pose && base == "GGI" {
                         "GGI_DEPLOYED".to_string()
@@ -2546,6 +2562,7 @@ pub(super) fn render_3d_tactical_pass(
                     });
                 let doing_swim = inf_doing.is_some_and(|d| matches!(d, 16..=22));
                 let inf_in_water = cat == EntityCategory::Infantry
+                    && !matches!(upper_id.as_str(), "YURIPR" | "YURIX")
                     && !is_parachuted_air
                     && !is_jumpjet_air
                     && entity_world_y <= ground_y_center + 0.08
@@ -2604,11 +2621,13 @@ pub(super) fn render_3d_tactical_pass(
                     upper_id = pose;
                 }
                 let mut using_inf_keypose = false;
-                if let Some(key) = death_pose {
+                let mut pose_frame = anim_frame;
+                if let Some((key, sample)) = death_pose {
                     upper_id = key;
+                    pose_frame = sample;
                     using_inf_keypose = true;
                 } else if cat == EntityCategory::Infantry
-                    && (!inf_deployed_pose || matches!(upper_id.as_str(), "DESO" | "CIVAN" | "PTROOP" | "IVAN" | "YURI" | "YURIPR"))
+                    && (!inf_deployed_pose || matches!(upper_id.as_str(), "DESO" | "CIVAN" | "PTROOP" | "IVAN" | "YURI" | "YURIPR" | "TERROR"))
                 {
                     let lookup_id = if is_jumpjet_inf && upper_id != "LUNR" {
                         "JUMPJET"
@@ -2641,11 +2660,13 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         (0, 0)
                     };
-                    if let Some(key) = world_3d.resolve_infantry_pose_key(
+                    if let Some((key, sample)) = world_3d.infantry_pose_frame(
                         lookup_id, selected, progress, length,
                         if !animate_pose || (cam_state.arm_fire_pose && is_fps_self_ctrl && selected != doing) { 0 } else { anim_frame },
+                        if animate_pose { motion_tick } else { 0 },
                     ) {
                         upper_id = key;
+                        pose_frame = sample;
                         using_inf_keypose = true;
                     }
                 }
@@ -3020,7 +3041,7 @@ pub(super) fn render_3d_tactical_pass(
                         }
                     }
                 } else if let Some((mut limbs, model_h, _frame_cnt)) =
-                    world_3d.custom_vxl_limbs_at_frame(device, &upper_id, anim_frame)
+                    world_3d.custom_vxl_limbs_at_frame(device, &upper_id, pose_frame)
                 {
                     slice_params[2] = entity_world_y + model_h;
                     base_model_h = model_h;
@@ -3457,6 +3478,7 @@ pub(super) fn render_3d_tactical_pass(
                             &mut limbs,
                         );
                     }
+                    let sockets = world_3d.infantry_ports(&upper_id, &limbs);
                     let mut muzzle_pose = pose_extra_rot;
                     let first_limb = voxel_draws.len();
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
@@ -3638,7 +3660,15 @@ pub(super) fn render_3d_tactical_pass(
                         "BRUT" => Some("BRUTE"),
                         _ => None,
                     };
-                    if let Some(cal) = world_3d
+                    if let Some((primary, alt)) = sockets {
+                        // Use the exact pose drawn, including wrist, weapon and
+                        // recoil transforms, rather than a standing offset.
+                        let to_world = anchor * body_rot * muzzle_pose;
+                        let primary = to_world.transform_point3(primary);
+                        let alt = alt.map(|p| to_world.transform_point3(p));
+                        unit_muzzle_tips.insert(entity.stable_id(), (primary, alt, None));
+                        unit_turret_tips.insert(entity.stable_id(), primary);
+                    } else if let Some(cal) = world_3d
                         .unit_muzzle_calibration(cal_key)
                         .or_else(|| cal_alias.and_then(|k| world_3d.unit_muzzle_calibration(k)))
                     {
@@ -8020,8 +8050,22 @@ mod tests {
         assert!(occupied_facade("NABNKR", 1, false, true).is_none());
         assert!(occupied_facade("CAHSE02", 1, false, false).is_none());
         assert_eq!(infantry_rig("JJET"), "JUMPJET");
-        assert_ne!(infantry_rig("LUNR"), infantry_rig("JUMPJET"));
+        assert_eq!(infantry_rig("ROCK"), "JUMPJET");
+        assert_eq!(infantry_rig("LUNR"), "LUNR");
         assert_eq!(infantry_rig("PTROOP"), "YURI");
+    }
+
+    #[test]
+    fn engineers_share_the_yuri_viewmodel_and_lunar_emitters_alternate() {
+        for actor in ["ENGI", "ENGINEER", "SENGINEER", "YENGINEER"] {
+            assert_eq!(infantry_viewmodel_actor(actor), "YENGINEER");
+            assert_eq!(infantry_rig(actor), "YENGINEER");
+        }
+        let ports = Some((Vec3::NEG_X, Some(Vec3::X), None));
+        let tip = |shot| pilot_launch_tip(Some(7), Some(7), Some(0), shot, ports);
+        assert_eq!(tip(1), Some(Vec3::NEG_X));
+        assert_eq!(tip(2), Some(Vec3::X));
+        assert_eq!(tip(3), Some(Vec3::NEG_X));
     }
 
     #[test]

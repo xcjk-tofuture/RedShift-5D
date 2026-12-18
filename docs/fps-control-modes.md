@@ -100,3 +100,22 @@ windows. The first client keeps the original LAN ports. Additional clients
 use loopback and start windowed with separate preferences and names such
 as LocalP2. Host the room in the first window and join from Network in the
 others. No second game installation is needed.
+
+### Articulated infantry assets
+
+The optional CAST255 set uses the existing `assets_3d/INFANTRY_POSES`
+directory. Keep `CAST255.json` and its `CAST255_*.vxl` and `CAST255_*.hva`
+pairs together. Both viewpoints use the same shot order. For the lunar
+infantryman's two pistols include `assets_3d/viewmodels/LUNR.glb` as well.
+
+Each VXL retains the Motion export's named limbs and its RGB palette at
+byte 34. Its HVA contains each clip's consecutive frames in limb order.
+Exporters rotate the source forward axis from −Y to +X and apply a single
+scale for all poses of a character, preserving bone translations, falls
+and platform height. The manifest maps each game ID to its assembled
+Ready height, clips `[first_frame, frame_count, loop]` and muzzle sockets
+`[limb_index, local_xyz]`. Loops have a duplicate endpoint and run at
+30 frames per second. The unit's action stage drives shots and transitions.
+
+TRST maps to TERROR and YURIX maps to YURIPR. All three engineers use
+YENGINEER art and animations while retaining their own game rules.

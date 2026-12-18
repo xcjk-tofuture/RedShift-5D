@@ -737,7 +737,9 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
     let native_remap = pal_row == 0u && in.color_index >= 16u && in.color_index < 32u;
     var team_pixel = native_remap;
     var encoded: vec3<f32>;
-    if native_remap {
+    if (in.color_index & 0xFF000000u) != 0u {
+        encoded = unpack4x8unorm(in.color_index).rgb;
+    } else if native_remap {
         encoded = textureLoad(
             t_vox_house_ramp,
             vec2<i32>(i32(in.color_index - 16u), i32(in.remap_row)),
