@@ -771,6 +771,100 @@ pub(crate) struct StatusTextOverlayInstances {
     pub text: Vec<SpriteInstance>,
 }
 
+/// Resolve the controller from its network source, not its shared House.
+/// A lent frame has no entity store, so use the captured object's visibility.
+pub(crate) fn pilot_labels(
+    state: &AppState,
+    sim: &crate::sim::world::Simulation,
+    frame: &PresentationFrame,
+) -> BTreeMap<u64, String> {
+    let mut labels = BTreeMap::new();
+    if !sim.network_crew_active() {
+        return labels;
+    }
+    let session = &state.match_state.session;
+    let viewer = sim.session().current_house();
+    for (source, _) in sim.session().network_sources(sim.houses().len()) {
+        let Some(id) = sim.network_pilot_actor(source) else { continue };
+        let Some(ent) = frame.object(id) else { continue };
+        if !ent.is_object_alive() || ent.health.current() <= 0 || ent.in_limbo()
+            || ent.passenger_role.is_inside_transport() || ent.sinking.is_active()
+            || ent.seen.disguised_to_observer || ent.seen.disguise_hides_house
+            || ent.seen.visual_character == 5
+            || admitted_techno_observer(sim, ent, viewer).is_none()
+        {
+            continue;
+        }
+        if let Some(v) = viewer
+            && !sim.session().watcher_observes() && !sim.session().is_observer_house(v)
+            && !crate::sim::combat::combat_weapon::is_ally_by_object(
+                Some(sim.house_alliances()), sim.interner(), v, ent.owner(),
+            )
+            && !crate::app::presentation::instances::cell_shows_objects(
+                v, sim.fog(), ent.position.rx(), ent.position.ry(), sim.session().game_options().fog_of_war,
+            )
+        {
+            continue;
+        }
+        let Some(index) = crate::app::match_runtime::network_match::house_source(
+            session, sim, i32::from(source),
+        ) else { continue };
+        let name = crate::app::match_runtime::network_match::participant_name(session, index);
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+        if !name.is_empty() {
+            labels.insert(id, name);
+        }
+    }
+    labels
+}
+
+/// A small two-colour helix keeps player control visually separate from
+/// the stock rank stars. Both cameras share the same font and pixel geometry.
+pub(crate) fn pilot_nameplate(font: &BitFont, name: &str, cx: f32, cy: f32) -> StatusTextOverlayInstances {
+    let text = font.truncate_to_width(name, 72);
+    let width = font.text_width(&text) as f32;
+    let height = font.cell_height().max(13.);
+    let left = (cx - (width + 17.) * 0.5).round();
+    let top = (cy - height * 0.5).round();
+    let mut label = StatusTextOverlayInstances::default();
+    let mut rect = |x, y, w, h, tint| label.rectangles.push(SpriteInstance {
+        position: [left + x, top + y], size: [w, h],
+        uv_size: [1., 1.], tint, alpha: 1., ..Default::default()
+    });
+    rect(0., 0., width + 17., height, [0.025, 0.045, 0.06]);
+    let y = ((height - 11.) * 0.5).floor();
+    let gold = [1., 0.83, 0.19];
+    let cyan = [0.27, 0.92, 1.];
+    for dy in [1., 5., 9.] {
+        rect(4., y + dy, 5., 1., [0.32, 0.46, 0.50]);
+    }
+    for (i, x) in [0., 0., 1., 3., 5., 6., 5., 3., 1., 0., 0.].into_iter().enumerate() {
+        rect(2. + x, y + i as f32, 2., 1., gold);
+        rect(8. - x, y + i as f32, 2., 1., cyan);
+    }
+    label.text = font.build_text(&text, left + 13., top, 1., 0., [0.93, 0.98, 1.], [0., 0.]);
+    label
+}
+
+pub(crate) fn pilot_status_label(
+    font: &BitFont,
+    name: &str,
+    entity: &ObjectRecord,
+    rules: Option<&RuleSet>,
+    sim: &crate::sim::world::Simulation,
+    zoom: f32,
+) -> StatusTextOverlayInstances {
+    let coord = entity.hud.get_coords;
+    let (x, y) = crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+    let delta = rules.and_then(|r| sim.interner().object_type(entity.type_ref(), r))
+        .map_or(0., |obj| obj.pixel_selection_bracket_delta as f32);
+    let mut label = pilot_nameplate(font, name, x, y + delta - 34. - font.cell_height() * 0.5);
+    keep_health_pips_screen_size(
+        label.rectangles.iter_mut().chain(label.text.iter_mut()), (x, y), zoom,
+    );
+    label
+}
+
 /// One label's two material spans in a frame-local upload. Rectangle and
 /// glyph stores stay together when several Building labels overlap.
 #[derive(Debug)]
@@ -1911,11 +2005,28 @@ fn ares_insignia_visible(
 /// star as three stars and three stars as the green ammo pip.
 #[cfg(not(feature = "phobos"))]
 fn stock_rank_frames() -> (usize, usize, usize) {
-    if crate::util::ra2_launch::enabled() {
+    stock_rank_frames_for(crate::util::ra2_launch::enabled())
+}
+
+#[cfg(not(feature = "phobos"))]
+fn stock_rank_frames_for(ra2: bool) -> (usize, usize, usize) {
+    if ra2 {
         (13, 14, 18)
     } else {
         (14, 15, 19)
     }
+}
+
+/// Rank vtable 70A990 reads the raw accumulator. Keep 2D, 3D overhead
+/// insignia and the pilot card on the same game-specific strip.
+#[cfg(not(feature = "phobos"))]
+pub(crate) fn stock_rank_frame(raw: crate::util::native_x87::NativeF32Bits) -> Option<usize> {
+    use crate::sim::combat::veterancy::{raw_is_elite, raw_is_negative, raw_is_veteran};
+    let (veteran, elite, negative) = stock_rank_frames();
+    if raw_is_veteran(raw) { Some(veteran) }
+    else if raw_is_elite(raw) { Some(elite) }
+    else if raw_is_negative(raw) { Some(negative) }
+    else { None }
 }
 
 /// Frame of the filled Ammo magazine pip on PIPS2.SHP (stock ORCA/Harrier
@@ -2246,21 +2357,7 @@ pub(crate) fn techno_extras_for_parent(
     // Ares way ([`ares_insignia_draw`]).
     #[cfg(not(feature = "phobos"))]
     if !ares_form && !disguised && character != 5 {
-        use crate::sim::combat::veterancy::{raw_is_elite, raw_is_negative, raw_is_veteran};
-        //70A999's +88 getter is discarded (Unit741490, Building459EE0);
-        // there is no Trainable gate.70A9B2/C2/D2 tests the raw accumulator,
-        // not the cached/quantized rank. A negative value selects frame19.
-        let raw = entity.veterancy.raw();
-        let (veteran_frame, elite_frame, negative_frame) = stock_rank_frames();
-        let frame = if raw_is_veteran(raw) {
-            Some(veteran_frame)
-        } else if raw_is_elite(raw) {
-            Some(elite_frame)
-        } else if raw_is_negative(raw) {
-            Some(negative_frame)
-        } else {
-            None
-        };
+        let frame = stock_rank_frame(entity.veterancy.raw());
         if let (Some(frame), Some(shape)) = (frame, overlay.pips()) {
             let (dx, dy) = if entity.category() == EntityCategory::Infantry {
                 (5.0, 2.0)
@@ -2516,20 +2613,6 @@ pub(crate) fn techno_extras_for_parent(
     } else {
         green_frame
     };
-    // A gold double chevron belongs to the health strip. It inherits the
-    // same visibility, clipping and zoom as the parent, and never replaces rank.
-    if pilot_badge {
-        for row in [0., 5.] {
-            for column in -2_i32..=2 {
-                let dy = (column.abs() * 2) as f32;
-                strip.fills.extend(instance(
-                    shape, yellow_frame,
-                    (sx + (column * 2) as f32, sy + delta - 39. + row + dy),
-                    0.0005,
-                ));
-            }
-        }
-    }
     strip.fills.reserve(filled as usize);
     for index in 0..filled {
         strip.fills.extend(instance(
@@ -3143,6 +3226,13 @@ mod mind_control_pip_tests;
 
 #[cfg(all(test, tests_app_presentation))]
 mod tests {
+    #[cfg(not(feature = "phobos"))]
+    #[test]
+    fn base_game_and_expansion_use_their_own_veterancy_strips() {
+        assert_eq!(super::stock_rank_frames_for(true), (13, 14, 18));
+        assert_eq!(super::stock_rank_frames_for(false), (14, 15, 19));
+    }
+
     /// RA2's PIPS2.SHP lacks the magenta pip YR inserts at frame 12, so the
     /// filled Ammo magazine sits one slot earlier than in YR. Using YR's 13
     /// on RA2's strip selects the dark empty magazine and a loaded aircraft

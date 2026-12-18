@@ -466,7 +466,7 @@ pub(super) fn append_3d_tactical_aids(
                     overlay,
                     viewer_id,
                     disguised,
-                    focused_flag.then_some(entity.stable_id()),
+                    _focused_flag.then_some(entity.stable_id()),
                     px,
                     py,
                 )
@@ -501,17 +501,7 @@ pub(super) fn append_3d_tactical_aids(
                 }
                 false
             } else {
-                use crate::sim::combat::veterancy::{raw_is_elite, raw_is_negative, raw_is_veteran};
-                let raw = entity.veterancy.raw();
-                let frm = if raw_is_veteran(raw) {
-                    Some(14)
-                } else if raw_is_elite(raw) {
-                    Some(15)
-                } else if raw_is_negative(raw) {
-                    Some(19)
-                } else {
-                    None
-                };
+                let frm = crate::app::presentation::ui_overlays::stock_rank_frame(entity.veterancy.raw());
                 if let (Some(f), Some(shape)) = (frm, overlay.pips())
                     && let Some(inst) = shape.instance(f, (px + ui_cam[0], py + ui_cam[1]), 0.0)
                 {
@@ -555,50 +545,48 @@ pub(super) fn append_3d_tactical_aids(
         badges.font_glyphs.extend(label.text);
     };
     let cam_3d_hud = &state.match_state.input.camera_3d;
-    let fps_possessors: HashMap<u64, String> = sim
-        .fps_possessed_actors()
-        .into_iter()
-        .filter_map(|(opt_source, eid)| {
-            let ent = frame.object(eid)?;
-            if sim.network_crew_active() && (ent.seen.disguised_to_observer
-                || ent.seen.disguise_hides_house || ent.seen.visual_character == 5)
-            {
-                return None;
-            }
-            let raw = interner.resolve(ent.type_ref());
-            let unit_name = rules
-                .object(raw)
-                .map(|o| crate::assets::csf_file::type_ui_name(o.ui_name.as_deref(), csf_opt))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| raw.to_owned());
-            let player_name = opt_source
-                .and_then(|src| {
-                    crate::app::match_runtime::network_match::house_source(
-                        &state.match_state.session,
-                        sim,
-                        i32::from(src),
-                    )
-                    .map(|idx| {
-                        crate::app::match_runtime::network_match::participant_name(
+    let fps_possessors: std::collections::BTreeMap<u64, String> = if sim.network_crew_active() {
+        crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame)
+    } else {
+        sim
+            .fps_possessed_actors()
+            .into_iter()
+            .filter_map(|(opt_source, eid)| {
+                let ent = frame.object(eid)?;
+                let raw = interner.resolve(ent.type_ref());
+                let unit_name = rules
+                    .object(raw)
+                    .map(|o| crate::assets::csf_file::type_ui_name(o.ui_name.as_deref(), csf_opt))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| raw.to_owned());
+                let player_name = opt_source
+                    .and_then(|src| {
+                        crate::app::match_runtime::network_match::house_source(
                             &state.match_state.session,
-                            idx,
+                            sim,
+                            i32::from(src),
                         )
+                        .map(|idx| {
+                            crate::app::match_runtime::network_match::participant_name(
+                                &state.match_state.session,
+                                idx,
+                            )
+                        })
                     })
-                })
-                .filter(|n| !n.is_empty())
-                .or_else(|| {
-                    state
-                        .match_state
-                        .session
-                        .local_player_name()
-                        .map(str::to_owned)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| crate::app::presentation::house_ui::house_ui_name(state, ent.owner()).unwrap_or_else(|| interner.resolve(ent.owner()).to_owned()));
-            let tag = if sim.is_network_hero(eid) { "★ " } else { "" };
-            Some((eid, format!("{tag}{player_name} · {unit_name}")))
-        })
-        .collect();
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| {
+                        state
+                            .match_state
+                            .session
+                            .local_player_name()
+                            .map(str::to_owned)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| crate::app::presentation::house_ui::house_ui_name(state, ent.owner()).unwrap_or_else(|| interner.resolve(ent.owner()).to_owned()));
+                Some((eid, format!("{player_name} · {unit_name}")))
+            })
+            .collect()
+    };
     for entity in frame.objects() {
         let id = entity.stable_id();
         let hide_local_1p =
@@ -979,22 +967,19 @@ pub(super) fn append_3d_tactical_aids(
                     }
                 }
 
-                // 3b) Possessed Player Overhead Crown/Diamond Badge & Player+Unit Nameplate
-                if in_screen
-                    && !is_fps_1p_self
-                    && let Some(possess_label) = fps_possessors.get(&id)
+                // 3b) The pilot badge and name are independent of veterancy.
+                if in_screen && !is_fps_1p_self
+                    && let Some(name) = fps_possessors.get(&id)
                 {
-                    let pulse = 0.78 + 0.22 * (time_f * 4.5).sin();
-                    let badge_y = stack_y - 10.0;
-                    let badge_col = [1.0, 0.86, 0.24, 0.96 * pulse];
-                    let rim_col = [0.06, 0.08, 0.12, 0.92];
-                    // Crown / pilot chevron emblem above unit head
-                    screen_hud.rect(hud_solid_verts, sx - 6.0, badge_y - 5.0, sx + 6.0, badge_y + 5.0, 0.240, rim_col);
-                    screen_hud.rect(hud_solid_verts, sx - 5.0, badge_y - 4.0, sx + 5.0, badge_y - 1.0, 0.232, badge_col);
-                    screen_hud.rect(hud_solid_verts, sx - 3.0, badge_y - 1.0, sx + 3.0, badge_y + 2.0, 0.232, badge_col);
-                    screen_hud.rect(hud_solid_verts, sx - 1.5, badge_y + 2.0, sx + 1.5, badge_y + 4.0, 0.232, [0.35, 0.92, 1.0, 0.98]);
-                    push_2d_status_box(badges, entity, possess_label, sx, badge_y - 16.0);
-                    stack_y -= 30.0;
+                    if sim.is_network_hero(id) {
+                        let label = crate::app::presentation::ui_overlays::pilot_nameplate(
+                            bit_font, name, sx + ui_cam[0], stack_y - 11. + ui_cam[1],
+                        );
+                        badges.white_rects.extend(label.rectangles);
+                        badges.font_glyphs.extend(label.text);
+                    } else {
+                        push_2d_status_box(badges, entity, name, sx, stack_y - 11.);
+                    }
                 }
             }
 

@@ -613,6 +613,8 @@ pub(super) fn build_world_instances(
             .as_ref(),
     ) {
         let speech_wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
+        let pilots = (!is_3d && sim.network_crew_active())
+            .then(|| crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame));
         for parent in planned_objects.iter_mut() {
             parent.status = frame.object(parent.parent.id).map(|entity| {
                 let mut status = crate::app::presentation::ui_overlays::techno_extras_for_parent(
@@ -634,6 +636,12 @@ pub(super) fn build_world_instances(
                     state.health_bar_mode(),
                 );
                 status.group = group_labels.remove(&parent.parent.id).unwrap_or_default();
+                if let Some(name) = pilots.as_ref().and_then(|p| p.get(&parent.parent.id)) {
+                    status.info_text.push(crate::app::presentation::ui_overlays::pilot_status_label(
+                        &state.renderer.bit_font, name, entity, state.rules(), sim,
+                        state.match_state.input.zoom_level,
+                    ));
+                }
                 // VERA convenience status rows (reload / unit repair): built
                 // here because the GAME.FNT atlas lives on the renderer. The
                 // texts are formatted here from facts captured with the frame,
