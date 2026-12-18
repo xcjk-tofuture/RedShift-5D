@@ -1546,12 +1546,13 @@ impl ScenarioSession {
         let ahead = self
             .network_max_ahead_frames
             .expect("admitted network timing");
-        self.network_command_timing = Some(crate::sim::command_queue::NetworkCommandTiming::new(
-            host_house,
-            frame_send_rate,
-            ahead as u16,
-            houses,
-        ));
+        let mut timing = crate::sim::command_queue::NetworkCommandTiming::new(
+            host_house, frame_send_rate, ahead as u16, houses,
+        );
+        if self.game_mode == ScenarioGameMode::Lan {
+            timing.set_launch_speed(self.game_options().game_speed);
+        }
+        self.network_command_timing = Some(timing);
     }
 
     pub fn network_command_timing(

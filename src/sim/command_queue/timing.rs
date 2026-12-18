@@ -61,6 +61,12 @@ impl NetworkCommandTiming {
         }
     }
 
+    pub(crate) fn set_launch_speed(&mut self, speed: i32) {
+        if let Some(fps) = crate::sim::game_options::extended_frame_rate(speed) {
+            self.frames_per_second = fps;
+        }
+    }
+
     /// Startup's authenticated publisher preference. Live authority is derived
     /// from the existing admitted rows and House state by Simulation.
     pub const fn host_house(&self) -> i8 {

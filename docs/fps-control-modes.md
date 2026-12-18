@@ -50,7 +50,14 @@ Allies can keep separate bases.
 * The FPS rows inherit the operator's nation, start, color and alliance.
   To leave a group, choose **退出小队，独立运营 RTS** from the name menu when
   the map has a start available. A player who joins an existing computer
-  takes its base under the crew AI. Independent opponents keep their difficulty.
+  takes its base and initial difficulty under the crew AI. Any FPS member of
+  a crew without a human operator can select Easy, Normal or Hard on its RTS
+  row. The host validates team membership before publishing the choice.
+  Independent opponents keep their difficulty.
+- Modern multiplayer battles start at a target of 90 simulation frames per
+  second. The host can also select 120 or 144. Effective speed depends on
+  every peer and the network. Switch and respawn countdowns follow the
+  synchronized clock. Use matching clients and relay protocol versions.
 * The host can change six settings in the bottom panel before starting.
   The room command `/fps 125 20 5 10 150 200` sets the defaults in order of
   damage percent, damage reduction percent, switch delay in seconds,

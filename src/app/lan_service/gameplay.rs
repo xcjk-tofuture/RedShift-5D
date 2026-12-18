@@ -228,8 +228,8 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
         |_| std::num::NonZeroU8::MIN,
     );
     let rate = std::num::NonZeroU32::from(frame_send_rate);
-    log::info!("Multiplayer input: mode={mode:?} pilot_lan={pilot_lan} send_every={} ahead={:?} fps_at_start=30",
-        rate, sim.session().network_max_ahead_frames());
+    log::info!("Multiplayer input: mode={mode:?} pilot_lan={pilot_lan} send_every={} ahead={:?} speed={}",
+        rate, sim.session().network_max_ahead_frames(), sim.session().game_options().game_speed);
     let sim = &mut state
         .match_state
         .sim_runtime

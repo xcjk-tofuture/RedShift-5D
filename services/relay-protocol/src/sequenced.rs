@@ -92,7 +92,7 @@ pub(super) const DESYNC_BATCH: u64 = u64::MAX - 1;
 /// Game Speed's frame rates, fastest first: the only rates an ordering
 /// certificate may name. The game's test in `net::lockstep` pins each
 /// selectable speed to one of them.
-pub const FRAME_RATES: [u16; 8] = [90, 60, 45, 30, 20, 15, 12, 10];
+pub const FRAME_RATES: [u16; 10] = [144, 120, 90, 60, 45, 30, 20, 15, 12, 10];
 /// The slowest rate continuous pacing seals at, Game Speed's slowest row.
 pub const CONTINUOUS_FLOOR: u16 = FRAME_RATES[FRAME_RATES.len() - 1];
 // A player's report counts this long; a silent client slows nobody.

@@ -1695,7 +1695,7 @@ fn host_options_with_a_speed_the_setup_never_offers_are_refused() {
         incoming.options.game_speed = speed;
         incoming
     };
-    for speed in [-1, 7, 9] {
+    for speed in [-1, 7, 11] {
         assert!(
             session
                 .accept_network_host_setup(with_speed(speed), vacancies, 4, Some(7), false)

@@ -1085,7 +1085,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             id: SPEED,
             value: crate::ui::shell::game_speed::SpeedContext::Network
                 .visual_position(options.game_speed),
-            range: bounds.range(SkirmishTrackbarId::GameSpeed0x529),
+            range: TrackbarRange::new(0, crate::ui::shell::game_speed::NETWORK_MAX_POSITION, 1),
             enabled: host,
             visible: true,
         },

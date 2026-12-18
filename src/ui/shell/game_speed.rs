@@ -3,6 +3,7 @@
 use crate::sim::game_options::GAME_SPEED_90_TPS;
 
 pub const MAX_POSITION: i32 = 7;
+pub const NETWORK_MAX_POSITION: i32 = 9;
 
 /// The CSF keys of a speed's name by slider position, 0 the slowest: the
 /// table gamemd's Game Controls (BBB, 4E2278..4E232B) names its GameSpeed and
@@ -28,6 +29,7 @@ pub enum SpeedContext {
 impl SpeedContext {
     pub const fn visual_position(self, stored: i32) -> i32 {
         match (self, stored) {
+            (Self::Network, 9..=10) => stored - 1,
             (Self::Offline, 0) | (Self::Network, 8) => 7,
             (Self::Offline, 8) | (Self::Network, 0) => 6,
             (_, 1..=6) => 6 - stored,
@@ -37,6 +39,7 @@ impl SpeedContext {
 
     pub const fn stored_speed(self, position: i32) -> i32 {
         match (self, position) {
+            (Self::Network, 8..=9) => position + 1,
             (Self::Offline, 7) | (Self::Network, 6) => 0,
             (Self::Offline, 6) | (Self::Network, 7) => GAME_SPEED_90_TPS as i32,
             _ => 6 - position,
@@ -47,6 +50,8 @@ impl SpeedContext {
         match stored {
             0 if self == Self::Offline => "VERA:Unlimited",
             0 => "VERA:GameSpeed60",
+            10 => "VERA:GameSpeed144",
+            9 => "VERA:GameSpeed120",
             speed if speed == i32::from(GAME_SPEED_90_TPS) => "VERA:GameSpeed90",
             _ => SPEED_LABEL_KEYS[(6 - stored).clamp(0, 6) as usize],
         }
@@ -57,7 +62,7 @@ impl SpeedContext {
         match stored {
             0 if self == Self::Offline => crate::i18n::tr("VERA:Unlimited"),
             0 => "60/s".to_owned(),
-            speed if speed == i32::from(GAME_SPEED_90_TPS) => "90/s".to_owned(),
+            8..=10 => format!("{}/s", crate::sim::game_options::extended_frame_rate(stored).unwrap()),
             _ => self.visual_position(stored).to_string(),
         }
     }
@@ -82,6 +87,9 @@ mod tests {
         assert_eq!(SpeedContext::Network.label_key(1), "TXT_FASTER");
         assert_eq!(SpeedContext::Network.stored_speed(6), 0);
         assert_eq!(SpeedContext::Network.stored_speed(7), 8);
+        for index in 0..=NETWORK_MAX_POSITION {
+            assert_eq!(SpeedContext::Network.visual_position(SpeedContext::Network.stored_speed(index)), index);
+        }
         assert_eq!(SpeedContext::Network.label_key(0), "VERA:GameSpeed60");
     }
 }

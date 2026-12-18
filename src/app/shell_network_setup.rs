@@ -865,6 +865,11 @@ impl App {
                 return false;
             }
         };
+        // A fresh hosted battle starts at 90 Hz. Rejoining a room,
+        // accepted GO, campaigns and replay clocks keep their own values.
+        if dialog.modern && !launch.mode.class.uses_cooperative_setup() && !quick_match(state) {
+            launch.options.game_speed = i32::from(crate::sim::game_options::GAME_SPEED_90_TPS);
+        }
         // VERA: the room shares its host's rules, the Terrain Deformation and
         // Superweapon Limit of the host's skirmish Game Options and the
         // Building Production Queue of the Options page, which the host can

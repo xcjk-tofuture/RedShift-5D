@@ -445,7 +445,11 @@ pub(crate) fn on_open(state: &mut AppState) {
     let speed_position = u8::try_from(options.game_speed_position()).unwrap_or(0);
     let csf = state.process_assets.csf.as_ref();
     let label = |key: &str, fallback: &str| crate::i18n::label(csf, key, fallback);
-    let speed_names = (0..=crate::ui::shell::game_speed::MAX_POSITION)
+    let last = match context {
+        crate::ui::shell::game_speed::SpeedContext::Network => crate::ui::shell::game_speed::NETWORK_MAX_POSITION,
+        crate::ui::shell::game_speed::SpeedContext::Offline => crate::ui::shell::game_speed::MAX_POSITION,
+    };
+    let speed_names = (0..=last)
         .map(|position| label(context.label_key(context.stored_speed(position)), ""))
         .collect();
     let speed_caption = label("GUI:GameSpeed", "Game Speed");
@@ -958,7 +962,9 @@ mod tests {
             "TXT_MEDIUM"
         );
         // TBM_SETPOS ignores an out-of-range value.
-        assert_eq!(InternetPauseControls::open(5, 9).positions, [0, 0]);
+        assert_eq!(InternetPauseControls::open(5, 11).positions, [0, 0]);
+        assert_eq!(InternetPauseControls::open(1, 9).positions, [2, 8]);
+        assert_eq!(InternetPauseControls::open(1, 10).positions, [2, 9]);
     }
 
     #[test]

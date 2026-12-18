@@ -113,6 +113,8 @@ pub(super) fn adaptive_timing(
         1 => 45,
         // VERA extension; keep the native rows and their arithmetic intact.
         speed if speed == i32::from(GAME_SPEED_90_TPS) => 90,
+        9 => 120,
+        10 => 144,
         speed => 60 / speed,
     };
     let fps = if process_milliseconds == 0 {

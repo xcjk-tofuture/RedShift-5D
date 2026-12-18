@@ -269,7 +269,7 @@ impl InternetSlider {
     pub const fn range(self) -> TrackbarRange {
         match self {
             Self::Connection => TrackbarRange::new(0, 3, 1),
-            Self::Speed => TrackbarRange::new(0, super::game_speed::MAX_POSITION, 1),
+            Self::Speed => TrackbarRange::new(0, super::game_speed::NETWORK_MAX_POSITION, 1),
         }
     }
 
@@ -305,6 +305,8 @@ impl InternetSlider {
             (Self::Speed, 4) => ("TXT_FAST", "Fast"),
             (Self::Speed, 5) => ("TXT_FASTER", "Faster"),
             (Self::Speed, 6) => ("VERA:GameSpeed60", "60 ticks/s"),
+            (Self::Speed, 8) => ("VERA:GameSpeed120", "120 ticks/s"),
+            (Self::Speed, 9) => ("VERA:GameSpeed144", "144 ticks/s"),
             (Self::Speed, _) => ("VERA:GameSpeed90", "90 ticks/s"),
         }
     }

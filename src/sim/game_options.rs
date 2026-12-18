@@ -20,16 +20,27 @@ pub const IN_GAME_OPTIONS_MAX_SPEED: u8 = 6;
 /// VERA's 90-tick preset. Keep 0..=7 available for their original meanings in
 /// rules, saves and replays; 7 is still the native SpeedNormalize table column.
 pub const GAME_SPEED_90_TPS: u8 = 8;
+pub const GAME_SPEED_120_TPS: u8 = 9;
+pub const GAME_SPEED_144_TPS: u8 = 10;
+
+pub const fn extended_frame_rate(speed: i32) -> Option<u16> {
+    match speed {
+        8 => Some(90),
+        9 => Some(120),
+        10 => Some(144),
+        _ => None,
+    }
+}
 
 pub const fn is_selectable_game_speed(speed: u8) -> bool {
-    speed <= IN_GAME_OPTIONS_MAX_SPEED || speed == GAME_SPEED_90_TPS
+    speed <= IN_GAME_OPTIONS_MAX_SPEED || extended_frame_rate(speed as i32).is_some()
 }
 
 /// Bound a raw setting for the dialog and wall-clock consumers, preserving
 /// VERA's extra preset as well as every existing selectable stored value.
 pub const fn clamp_game_speed(speed: i32) -> u8 {
-    if speed == GAME_SPEED_90_TPS as i32 {
-        GAME_SPEED_90_TPS
+    if extended_frame_rate(speed).is_some() {
+        speed as u8
     } else if speed < 0 {
         0
     } else if speed > IN_GAME_OPTIONS_MAX_SPEED as i32 {
@@ -95,7 +106,7 @@ pub struct GameOptions {
     pub unit_count: i32,
     /// Maximum tech level for this match. Rules+0x149C.
     pub tech_level: i32,
-    /// Stored game-speed index. Retail uses 0 through 7; VERA adds 8 (90 ticks/s).
+    /// Stored game-speed index. Retail uses 0 through 7; VERA adds 8..=10 for 90, 120 and 144 ticks/s.
     pub game_speed: i32,
     /// Rules-owned default AI difficulty in the native HouseClass convention:
     /// 0=Hard, 1=Normal, 2=Easy. Offline lobby rows copy their own selected
@@ -240,7 +251,7 @@ impl GameOptions {
         }
         // VERA's extra wall-clock preset keeps the fastest capped preset's
         // deterministic animation delays; only frame admission speeds up.
-        let stored_speed = if self.game_speed == i32::from(GAME_SPEED_90_TPS) {
+        let stored_speed = if extended_frame_rate(self.game_speed).is_some() {
             1
         } else {
             self.game_speed
@@ -361,7 +372,11 @@ mod tests {
             options.speed_normalize(8),
             fastest_capped.speed_normalize(8)
         );
-        assert!(!options.apply_in_game_speed(9));
+        for speed in [super::GAME_SPEED_120_TPS, super::GAME_SPEED_144_TPS] {
+            assert!(options.apply_in_game_speed(speed));
+            assert_eq!(options.speed_normalize(8), fastest_capped.speed_normalize(8));
+        }
+        assert!(!options.apply_in_game_speed(11));
     }
 
     #[test]
