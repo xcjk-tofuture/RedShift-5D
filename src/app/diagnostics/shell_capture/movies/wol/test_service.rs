@@ -337,6 +337,20 @@ impl WolCapture {
                 for &id in &crate::ui::multiplayer_setup::CREW_BARS {
                     ensure!(view.enabled(id), "host crew slider {id} unavailable");
                 }
+                use crate::ui::multiplayer_setup::{CREW_AI, CREW_AI_EASY, SetupAction};
+                use crate::skirmish_launch::AiDifficulty;
+                let (_, operator) = row_combo(&view, SetupColumn::Player, 0).context("operator")?;
+                setup::apply_action(state, SetupAction::Select { control: operator.id, value: CREW_AI });
+                let view = setup_view(state)?;
+                let ai = view.combos.iter().find(|c| c.row == 0 &&
+                    c.choices.iter().any(|item| item.value == CREW_AI_EASY)).context("crew AI")?;
+                ensure!(ai.enabled && ai.choices.len() == 3, "crew AI difficulty unavailable");
+                setup::apply_action(state, SetupAction::Select { control: ai.id, value: CREW_AI_EASY });
+                ensure!(state.match_state.session.network_setup().context("crew")?
+                    .crew_difficulty(0) == AiDifficulty::Easy, "host difficulty");
+                setup::accept_crew_difficulty(state, index, 0, AiDifficulty::Normal);
+                ensure!(state.match_state.session.network_setup().context("crew")?
+                    .crew_difficulty(0) == AiDifficulty::Normal, "guest difficulty");
                 MoviesCapture::restore_neutral_pointer(state);
                 self.settle();
                 return Ok(());

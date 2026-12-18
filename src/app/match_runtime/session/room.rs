@@ -58,6 +58,7 @@ impl MatchSession {
             candidate
                 .assign_crew(row, row, true)
                 .map_err(anyhow::Error::msg)?;
+            candidate.options.host_rules.coop.ai_levels[usize::from(row)] = operator.difficulty.as_i32() as u8;
             candidate.humans[index].slot = SkirmishLocalSlot {
                 country: operator.country,
                 country_random: operator.country_random,

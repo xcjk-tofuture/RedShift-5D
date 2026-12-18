@@ -2023,6 +2023,21 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .network_endpoint_source(incoming.source)
                     .filter(|&source| launch.humans[source].name.eq_ignore_ascii_case(&name))
                     .ok_or_else(|| anyhow::anyhow!("player choices sender is not admitted"))?;
+                if let Some(body) = text.strip_prefix(b"D") {
+                    use crate::skirmish_launch::AiDifficulty;
+                    if let Some((row, level)) = std::str::from_utf8(body).ok().and_then(|s| s.split_once(','))
+                        && let Ok(row) = row.parse::<u8>()
+                    {
+                        let difficulty = match level {
+                            "0" => AiDifficulty::Hard,
+                            "1" => AiDifficulty::Normal,
+                            "2" => AiDifficulty::Easy,
+                            _ => return Ok(()),
+                        };
+                        super::shell_network_setup::accept_crew_difficulty(state, source, row, difficulty);
+                    }
+                    return Ok(());
+                }
                 if let Some(body) = text.strip_prefix(b"J") {
                     if let Some(leader) = std::str::from_utf8(body).ok().and_then(|s| s.parse::<u8>().ok()) {
                         super::shell_network_setup::accept_crew_join(state, source, leader);

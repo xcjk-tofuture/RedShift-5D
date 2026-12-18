@@ -523,6 +523,10 @@ pub struct CoopOptions {
     /// Zero retains the older explicit-start grouping for unassigned seats.
     #[serde(skip_serializing_if = "CoopOptions::no_groups")]
     pub crew_leaders: [u8; NETWORK_PLAYER_SLOT_COUNT],
+    /// Native difficulty codes, keyed by stable room row. Zero preserves
+    /// the previous Pro controller when an older preset lacks this field.
+    #[serde(skip_serializing_if = "CoopOptions::no_groups")]
+    pub ai_levels: [u8; NETWORK_PLAYER_SLOT_COUNT],
     pub ai_rows: u32,
     pub operator_rows: u32,
     pub damage_percent: u16,
@@ -537,6 +541,7 @@ impl Default for CoopOptions {
     fn default() -> Self {
         Self {
             crew_leaders: [0; NETWORK_PLAYER_SLOT_COUNT],
+            ai_levels: [0; NETWORK_PLAYER_SLOT_COUNT],
             ai_rows: 0,
             operator_rows: 0,
             damage_percent: 125,
@@ -558,6 +563,7 @@ impl CoopOptions {
         for (index, value) in self.crew_leaders.iter_mut().enumerate() {
             if members & (1 << index) != 0 {
                 *value = anchor + 1;
+                self.ai_levels[index] = self.ai_levels[usize::from(anchor)];
             }
         }
         self.ai_rows &= !members;
@@ -577,6 +583,7 @@ impl CoopOptions {
         if !(100..=300).contains(&self.damage_percent)
             || !(100..=300).contains(&self.rof_percent)
             || !(100..=300).contains(&self.range_percent)
+            || self.ai_levels.iter().any(|&n| n > 2)
             || self.armor_percent > 75
             || self.switch_seconds > 120
             || self.death_seconds > 120
@@ -602,6 +609,7 @@ impl CoopOptions {
             return;
         };
         let old = std::mem::take(group);
+        self.ai_levels[usize::from(row)] = 0;
         self.operator_rows &= !(1 << row);
         self.ai_rows &= !(1 << row);
         if old != 0 {
@@ -1495,6 +1503,36 @@ impl SkirmishLaunchSession {
         self.humans_with_house_leaders()
             .find(|(_, h, _)| !h.is_observer() && h.raw_slot_index == Some(row))
             .and_then(|(_, _, l)| self.humans[l].raw_slot_index)
+    }
+
+    pub fn crew_difficulty(&self, row: u8) -> AiDifficulty {
+        let anchor = self.crew_leader_row(row).unwrap_or(row);
+        match self.options.host_rules.coop.ai_levels.get(usize::from(anchor)) {
+            Some(1) => AiDifficulty::Normal,
+            Some(2) => AiDifficulty::Easy,
+            _ => AiDifficulty::Hard,
+        }
+    }
+
+    /// The sender index is the admitted connection, never a packet-supplied
+    /// player number. Reject stale requests after any seat or role change.
+    pub fn crew_with_difficulty(
+        &self, source: usize, leader: u8, difficulty: AiDifficulty,
+    ) -> Option<CoopOptions> {
+        let member = self.humans.get(source)?;
+        let row = member.raw_slot_index?;
+        let mut coop = self.options.host_rules.coop;
+        if member.is_observer() || self.crew_leader_row(row)? != leader
+            || usize::from(leader) >= NETWORK_PLAYER_SLOT_COUNT
+            || coop.ai_rows & (1 << leader) == 0
+        {
+            return None;
+        }
+        let group = self.crew_members(leader);
+        for (i, code) in coop.ai_levels.iter_mut().enumerate() {
+            if group & (1 << i) != 0 { *code = difficulty.as_i32() as u8; }
+        }
+        Some(coop)
     }
 
     /// Move exactly one human into a House. Taking one's own row starts
@@ -2645,6 +2683,31 @@ mod tests {
         other.options.host_rules.coop.clear_row(1);
         other.humans.retain(|h| h.raw_slot_index != Some(1));
         assert_eq!(other.network_crew().unwrap(), [(0, true, true)]);
+    }
+
+    #[test]
+    fn only_an_active_pilot_of_this_ai_house_may_change_its_level() {
+        let mut launch = crate::headless_scenario::battle_session("crew.map", &[]);
+        for n in 1..3u8 {
+            let mut other = launch.humans[0].clone();
+            other.raw_slot_index = Some(n);
+            other.slot.color_index = n;
+            other.name = format!("Pilot{n}");
+            launch.humans.push(other);
+        }
+        launch.assign_crew(0, 0, true).unwrap();
+        launch.assign_crew(1, 0, true).unwrap();
+        launch.assign_crew(2, 2, true).unwrap();
+        assert!(launch.crew_with_difficulty(2, 0, AiDifficulty::Easy).is_none());
+        assert!(launch.crew_with_difficulty(1, 2, AiDifficulty::Easy).is_none());
+        launch.options.host_rules.coop = launch.crew_with_difficulty(1, 0, AiDifficulty::Easy).unwrap();
+        assert_eq!(launch.crew_difficulty(1), AiDifficulty::Easy);
+        assert_eq!(launch.crew_difficulty(2), AiDifficulty::Hard);
+        let bytes = serde_json::to_vec(&launch.options.host_rules.coop).unwrap();
+        let decoded: CoopOptions = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, launch.options.host_rules.coop);
+        launch.options.host_rules.coop.clear_row(0);
+        assert_eq!(launch.crew_difficulty(1), AiDifficulty::Easy);
     }
 
     #[test]

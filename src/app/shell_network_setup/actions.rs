@@ -217,7 +217,7 @@ pub(super) fn queue(state: &mut AppState, request: NetworkSetupRequest) {
     }
 }
 
-fn publish_crew(
+pub(super) fn publish_crew(
     state: &mut AppState,
     crew: crate::skirmish_launch::CoopOptions,
 ) -> anyhow::Result<()> {
@@ -312,8 +312,12 @@ fn edit_crew(state: &mut AppState, row: u8, value: i32) -> anyhow::Result<()> {
                 super::room_notice(state, "AI 运营最多带 4 名 FPS 玩家，请先调整出生点。");
                 return Ok(());
             }
+            let difficulty = launch.crew_difficulty(row).as_i32() as u8;
             for (member, key) in crew.crew_leaders.iter_mut().enumerate() {
-                if group & (1 << member) != 0 { *key = row + 1; }
+                if group & (1 << member) != 0 {
+                    *key = row + 1;
+                    crew.ai_levels[member] = difficulty;
+                }
             }
             crew.ai_rows &= !group;
             crew.operator_rows &= !group;
@@ -347,6 +351,7 @@ fn edit_crew(state: &mut AppState, row: u8, value: i32) -> anyhow::Result<()> {
                 ai_rows: crew.ai_rows,
                 operator_rows: crew.operator_rows,
                 crew_leaders: crew.crew_leaders,
+                ai_levels: crew.ai_levels,
                 ..Default::default()
             }
         }
@@ -605,6 +610,18 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
     let (column, _) =
         SetupColumn::decode(control).ok_or_else(|| anyhow::anyhow!("unknown setup combo"))?;
     let row = usize::from(combo.row);
+    if column == SetupColumn::Player && (CREW_AI_EASY..=CREW_AI_HARD).contains(&value) {
+        let difficulty = match value {
+            CREW_AI_EASY => AiDifficulty::Easy,
+            CREW_AI_NORMAL => AiDifficulty::Normal,
+            CREW_AI_HARD => AiDifficulty::Hard,
+            _ => unreachable!(),
+        };
+        if combo.selected.map(|index| combo.choices[index].value) != Some(value) {
+            super::request_crew_difficulty(state, combo.row, difficulty)?;
+        }
+        return Ok(());
+    }
     if column == SetupColumn::Player && (value == CREW_SOLO || value >= CREW_TRANSFER) {
         let target = if value == CREW_SOLO { combo.row } else { (value - CREW_TRANSFER) as u8 };
         return choose_crew(state, combo.row, target);

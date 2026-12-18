@@ -2003,13 +2003,13 @@ fn append_fps_crosshair(
         && let Some(source) = rt.simulation.network_local_fps_source()
         && let Some(settings) = rt.simulation.network_hero_settings()
     {
-        let remaining = rt.simulation.network_pilot_cooldown(source);
+        let remaining = rt.simulation.network_cooldown_seconds(source);
         let ghost = cam_3d.fps_unit_id.is_none();
         let label = if cam_3d.waiting_for_pilot() {
             "FPS   SYNC".to_owned()
         } else if remaining > 0 {
             let action = if ghost { "GHOST   RESPAWN" } else { "HERO   SWITCH" };
-            format!("{action}   {}S", remaining.div_ceil(15))
+            format!("{action}   {}S", remaining)
         } else if ghost {
             "GHOST   E   POSSESS".to_owned()
         } else {

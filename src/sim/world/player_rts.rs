@@ -347,6 +347,7 @@ pub(super) struct PlayerRts {
 impl PlayerRts {
     pub(super) fn hash_network_operator(&self, state: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
+        (self.tier as u8).hash(state);
         self.next_visit.hash(state);
         self.building_place_stalls.hash(state);
         self.expansion_mcv_seen.hash(state);
@@ -366,8 +367,14 @@ impl PlayerRts {
         self.manual_claims.hash(state);
     }
 
-    pub(super) fn network_operator(owner: InternedId) -> Self {
-        Self::new(owner, false, RtsAiTier::Pro, 0)
+    pub(super) fn network_operator(owner: InternedId, difficulty: crate::skirmish_launch::AiDifficulty) -> Self {
+        use crate::skirmish_launch::AiDifficulty;
+        let tier = match difficulty {
+            AiDifficulty::Easy => RtsAiTier::Novice,
+            AiDifficulty::Normal => RtsAiTier::Standard,
+            AiDifficulty::Hard => RtsAiTier::Pro,
+        };
+        Self::new(owner, false, tier, 0)
     }
 
     fn new(owner: InternedId, tactical_only: bool, tier: RtsAiTier, next_visit: u64) -> Self {

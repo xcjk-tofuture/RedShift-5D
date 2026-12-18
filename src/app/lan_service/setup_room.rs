@@ -277,7 +277,8 @@ fn setup_request(
             &active_game_name(state).unwrap_or_default(),
             text,
         )?,
-        NetworkSetupRequest::PlayerChoices { .. } | NetworkSetupRequest::CrewJoin(_) => {
+        NetworkSetupRequest::PlayerChoices { .. } | NetworkSetupRequest::CrewJoin(_)
+        | NetworkSetupRequest::CrewDifficulty(..) => {
             let body = match request {
                 NetworkSetupRequest::PlayerChoices { slot, observer, .. } => format!(
                     "R{},{},{},{}",
@@ -287,6 +288,7 @@ fn setup_request(
                     slot.team.shell_value()
                 ),
                 NetworkSetupRequest::CrewJoin(leader) => format!("J{leader}"),
+                NetworkSetupRequest::CrewDifficulty(leader, level) => format!("D{leader},{}", level.as_i32()),
                 _ => unreachable!(),
             };
             let message = LanMessage::player_choices(&local_name(state), body.as_bytes())?

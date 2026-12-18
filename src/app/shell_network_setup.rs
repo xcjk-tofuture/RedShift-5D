@@ -60,6 +60,7 @@ pub(crate) enum NetworkSetupRequest {
     PublishRoster,
     /// The peer may request only its own seat. The host resolves the sender.
     CrewJoin(u8),
+    CrewDifficulty(u8, crate::skirmish_launch::AiDifficulty),
     /// Cooperative's campaign record, the `C0` text type `0x17` carries to
     /// every guest (`0x0049D680` through `0x005E3720`).
     PublishCooperativeCampaign(String),
@@ -571,6 +572,35 @@ fn request_crew_join(state: &mut AppState, leader: u8) -> anyhow::Result<()> {
         actions::queue(state, NetworkSetupRequest::CrewJoin(leader));
     }
     Ok(())
+}
+
+fn request_crew_difficulty(
+    state: &mut AppState, leader: u8, difficulty: crate::skirmish_launch::AiDifficulty,
+) -> anyhow::Result<()> {
+    if !crew_editable(state) { return Ok(()); }
+    let Some(launch) = state.match_state.session.network_setup() else { return Ok(()) };
+    let Some(coop) = launch.crew_with_difficulty(launch.local_player_index, leader, difficulty)
+        else { return Ok(()) };
+    if state.match_state.session.host() {
+        actions::publish_crew(state, coop)?;
+    } else {
+        actions::queue(state, NetworkSetupRequest::CrewDifficulty(leader, difficulty));
+    }
+    Ok(())
+}
+
+pub(crate) fn accept_crew_difficulty(
+    state: &mut AppState, source: usize, leader: u8, difficulty: crate::skirmish_launch::AiDifficulty,
+) {
+    if !state.match_state.session.host() || !crew_editable(state) { return; }
+    let Some(launch) = state.match_state.session.network_setup() else { return };
+    if source == launch.local_player_index { return; }
+    if let Some(coop) = launch.crew_with_difficulty(source, leader, difficulty)
+        && coop != launch.options.host_rules.coop
+        && let Err(error) = actions::publish_crew(state, coop)
+    {
+        log::warn!("Crew difficulty request refused: {error:#}");
+    }
 }
 
 pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) {

@@ -23,6 +23,7 @@ struct Seat {
 #[derive(Clone, Default)]
 pub(super) struct NetworkCrew {
     options: Option<CoopOptions>,
+    cooldown_hz: u16,
     seats: BTreeMap<i8, Seat>,
     heroes: BTreeMap<u64, i8>,
     pub(super) operators: BTreeMap<InternedId, PlayerRts>,
@@ -52,7 +53,7 @@ impl Simulation {
                 continue;
             };
             for controller in &slot.controllers {
-                let (_, pilot, ai) = roles[controller.human_index];
+                let (row, pilot, ai) = roles[controller.human_index];
                 crew.seats.insert(
                     controller.source,
                     Seat {
@@ -65,7 +66,7 @@ impl Simulation {
                 if ai {
                     crew.operators
                         .entry(owner)
-                        .or_insert_with(|| PlayerRts::network_operator(owner));
+                        .or_insert_with(|| PlayerRts::network_operator(owner, launch.crew_difficulty(row)));
                 }
             }
         }
@@ -103,6 +104,15 @@ impl Simulation {
             .filter(|id| self.crew.heroes.get(id) == Some(&source))
     }
 
+    pub(super) fn crew_clock_hz(&self) -> u16 {
+        self.session.network_command_timing().map(|t| t.frames_per_second())
+            .filter(|&rate| rate > 0).unwrap_or(FRAMES_PER_SECOND as u16)
+    }
+
+    pub fn network_cooldown_seconds(&self, source: i8) -> u32 {
+        self.network_pilot_cooldown(source).div_ceil(u32::from(self.crew_clock_hz()))
+    }
+
     pub fn network_pilot_cooldown(&self, source: i8) -> u32 {
         self.crew.seats.get(&source).map_or(0, |seat| {
             seat.ready_at.saturating_sub(self.session.tick()) as u32
@@ -131,12 +141,13 @@ impl Simulation {
         self.retire_network_driver(source);
         self.crew.heroes.remove(&old);
         self.record_fps_possess(source, None);
+        let hz = u64::from(self.crew_clock_hz());
         if died && let Some(seat) = self.crew.seats.get_mut(&source) {
             let seconds = self.crew.options.unwrap_or_default().death_seconds;
             seat.ready_at = self
                 .session
                 .tick()
-                .saturating_add(u64::from(seconds) * FRAMES_PER_SECOND);
+                .saturating_add(u64::from(seconds) * hz);
         }
     }
 
@@ -166,11 +177,24 @@ impl Simulation {
             self.crew
                 .operators
                 .entry(owner)
-                .or_insert_with(|| PlayerRts::network_operator(owner));
+                .or_insert_with(|| PlayerRts::network_operator(owner, crate::skirmish_launch::AiDifficulty::Hard));
         }
     }
 
     pub(super) fn prune_network_possessions(&mut self) {
+        // Rebase only on shared timing transitions, never on local render FPS.
+        let hz = self.crew_clock_hz();
+        let old = self.crew.cooldown_hz;
+        if old != hz {
+            let now = self.session.tick();
+            if old != 0 {
+                for seat in self.crew.seats.values_mut().filter(|s| s.ready_at > now) {
+                    let ticks = (seat.ready_at - now).saturating_mul(u64::from(hz));
+                    seat.ready_at = now.saturating_add(ticks.div_ceil(u64::from(old)));
+                }
+            }
+            self.crew.cooldown_hz = hz;
+        }
         // Defer removal until after the ordered iteration. Death or capture
         // in the same frame as a release must not bypass the penalty.
         let mut expired = Vec::new();
@@ -239,11 +263,12 @@ impl Simulation {
         self.crew.heroes.insert(id, source);
         self.record_fps_possess(source, Some(id));
         let cd = self.crew.options.unwrap_or_default().switch_seconds;
+        let hz = u64::from(self.crew_clock_hz());
         if let Some(seat) = self.crew.seats.get_mut(&source) {
             seat.ready_at = self
                 .session
                 .tick()
-                .saturating_add(u64::from(cd) * FRAMES_PER_SECOND);
+                .saturating_add(u64::from(cd) * hz);
         }
         true
     }
@@ -321,6 +346,7 @@ impl Simulation {
         opts.range_percent.hash(h);
         opts.switch_seconds.hash(h);
         opts.death_seconds.hash(h);
+        self.crew.cooldown_hz.hash(h);
         self.crew.seats.hash(h);
         self.crew.heroes.hash(h);
         for (owner, driver) in &self.crew.operators {

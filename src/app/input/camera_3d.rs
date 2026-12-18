@@ -1256,10 +1256,10 @@ fn request_network_actor(state: &mut AppState, next: Option<u64>) -> bool {
     if sim.network_pilot_actor(source) == next {
         return true;
     }
-    let frames = sim.network_pilot_cooldown(source);
-    if next.is_some() && frames > 0 {
+    let seconds = sim.network_cooldown_seconds(source);
+    if next.is_some() && seconds > 0 {
         crate::app::input::messages::post_selection_navigation_text(
-            state, &format!("附身冷却中，剩余 {} 秒", frames.div_ceil(15)),
+            state, &format!("附身冷却中，剩余 {} 秒", seconds),
         );
         return false;
     }
@@ -1283,7 +1283,7 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
     let actor = rt.simulation.network_pilot_actor(source);
     let tick = rt.simulation.session().tick();
     let fired = rt.simulation.network_pilot_fire_frame(source);
-    let cooldown = rt.simulation.network_pilot_cooldown(source);
+    let cooldown = rt.simulation.network_cooldown_seconds(source);
     let cam = &mut state.match_state.input.camera_3d;
     let timed_out = cam.pending_network_actor.is_some_and(|(wanted, until)| {
         actor != wanted && tick >= until
@@ -1317,7 +1317,7 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
             possess_fps_unit(state, id, true, true);
         } else {
             let message = if cooldown > 0 {
-                format!("已回到灵魂形态，{} 秒后可再次附身", cooldown.div_ceil(15))
+                format!("已回到灵魂形态，{} 秒后可再次附身", cooldown)
             } else {
                 "已回到灵魂形态，按 E 附身".into()
             };

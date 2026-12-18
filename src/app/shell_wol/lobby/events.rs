@@ -138,13 +138,17 @@ pub(in crate::app::shell_wol) fn service_event(state: &mut AppState, event: WolS
         WolServiceEvent::ChannelLeft if awaiting_room(state) => room_not_returned(state, true),
         WolServiceEvent::ChannelLeft if in_setup_channel(state) => setup_channel_left(state),
         WolServiceEvent::ChannelLeft => leave_finished(state, true),
-        WolServiceEvent::CrewJoin { from, leader } => {
+        WolServiceEvent::CrewJoin { from, leader, difficulty } => {
             if in_setup_channel(state)
                 && lobby_mut(state).is_some_and(|l| l.members.iter().any(|m| m.name.eq_ignore_ascii_case(&from)))
                 && let Some(source) = state.match_state.session.network_setup()
                     .and_then(|l| l.humans.iter().position(|h| h.name.eq_ignore_ascii_case(&from)))
             {
-                setup::accept_crew_join(state, source, leader);
+                if let Some(level) = difficulty {
+                    setup::accept_crew_difficulty(state, source, leader, level);
+                } else {
+                    setup::accept_crew_join(state, source, leader);
+                }
             }
         }
         WolServiceEvent::PlayerChoices {

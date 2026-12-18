@@ -75,8 +75,16 @@ pub(crate) fn player_help(state: &AppState, view: &SetupView, control: u16) -> O
     let (SetupColumn::Player, row) = SetupColumn::decode(control)? else {
         return None;
     };
+    let combo = view.combo(control)?;
+    if combo.choices.iter().any(|c| c.value == CREW_AI_EASY) {
+        return Some(if combo.enabled {
+            "点击电脑运营席，调整本阵营的电脑难度。"
+        } else {
+            "仅本阵营的玩家可以调整电脑运营难度。"
+        }.to_owned());
+    }
     let badge = view.row_icons.get(row)?.as_ref()?.badge;
-    let row = view.combo(control)?.row;
+    let row = combo.row;
     let launch = state.match_state.session.network_setup()?;
     let human = launch
         .humans
@@ -604,7 +612,13 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         let color = choices.color_shell_value();
         let start = choices.start_position;
         let team = choices.team.shell_value();
-        let slot_value = if human.is_some() {
+        let slot_value = if virtual_ai {
+            match launch.crew_difficulty(row) {
+                AiDifficulty::Easy => CREW_AI_EASY,
+                AiDifficulty::Normal => CREW_AI_NORMAL,
+                AiDifficulty::Hard => CREW_AI_HARD,
+            }
+        } else if human.is_some() {
             0
         } else if let Some(ai) = ai {
             match ai {
@@ -627,7 +641,6 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     "VERA:QueuedName",
                     &[("place", &place), ("name", &human.name)],
                 ),
-                None if show_crews && virtual_ai => "[RTS] 电脑运营".to_owned(),
                 None if show_crews && pilot => format!("[FPS] {}", human.name),
                 None if !observer && !campaign => {
                     let role = match crew
@@ -768,7 +781,13 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             }
         }
         if virtual_ai {
-            players = vec![SetupChoice { value: 0, text: slot_label, swatch: None, greyed: false }];
+            players = [
+                (CREW_AI_EASY, "[RTS] 简单电脑"),
+                (CREW_AI_NORMAL, "[RTS] 中等电脑"),
+                (CREW_AI_HARD, "[RTS] 冷酷电脑"),
+            ].into_iter().map(|(value, text)| SetupChoice {
+                value, text: text.to_owned(), swatch: None, greyed: false,
+            }).collect();
         } else if !campaign && human.is_some() && !observer && (host || is_local && show_crews) {
             let mut add = |value, text| {
                 players.push(SetupChoice {
@@ -825,7 +844,12 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         combos.push(SetupCombo {
             id: SetupColumn::Player.control(visible_row),
             row,
-            enabled: !virtual_ai && (host || is_local),
+            enabled: if virtual_ai {
+                !starting && !local.is_observer()
+                    && local.raw_slot_index.and_then(|r| launch.crew_leader_row(r)) == Some(row)
+            } else {
+                host || is_local
+            },
             visible,
             selected,
             list_w: if host && !campaign && human.is_some() {

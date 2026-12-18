@@ -67,6 +67,10 @@ pub(crate) const CREW_ROF: i32 = 16;
 pub(crate) const CREW_RANGE: i32 = 17;
 pub(crate) const CREW_DEFAULTS: i32 = 18;
 pub(crate) const CREW_SOLO: i32 = 19;
+// Distinct from ordinary AI seat creation, which can remove a human row.
+pub(crate) const CREW_AI_EASY: i32 = 20;
+pub(crate) const CREW_AI_NORMAL: i32 = 21;
+pub(crate) const CREW_AI_HARD: i32 = 22;
 pub(crate) const CREW_TRANSFER: i32 = 100;
 pub(crate) const CREW_BARS: [u16; 6] = [0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205];
 pub(crate) const CREW_RESET: u16 = 0x7206;
