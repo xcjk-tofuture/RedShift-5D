@@ -2492,8 +2492,9 @@ pub(super) fn render_3d_tactical_pass(
                     None => (false, false, false),
                 };
                 let pilot_infantry = network && cat == EntityCategory::Infantry && sim.is_network_hero(entity.stable_id());
-                let inf_moving = inf_moving || (pilot_infantry && !inf_deployed_pose
-                    && entity.place.moving == Some(true));
+                let inf_moving = if pilot_infantry {
+                    !inf_deployed_pose && entity.place.moving == Some(true)
+                } else { inf_moving };
                 let inf_firing = inf_firing || (cat == EntityCategory::Infantry && is_fps_self_ctrl
                     && cam_state.arm_fire_pose && !inf_deployed_pose && !inf_prone);
                 let is_jumpjet_inf = cat == EntityCategory::Infantry
@@ -2611,6 +2612,8 @@ pub(super) fn render_3d_tactical_pass(
                         if inf_firing { 22 } else if inf_moving { 17 } else { 16 }
                     } else if is_fps_self_ctrl && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
                         4
+                    } else if pilot_infantry && !inf_moving && matches!(doing, 3 | 6 | 17 | 24 | 37) {
+                        match doing { 6 => 2, 17 => 16, 24 => 23, _ => 0 }
                     } else if (is_fps_self_ctrl || pilot_infantry) && inf_moving && !inf_firing
                         && !matches!(doing, 3 | 6 | 37) {
                         3
@@ -6161,12 +6164,16 @@ pub(super) fn render_3d_tactical_pass(
     let launch_tip = |shooter, offset| {
         pilot_launch_tip(shooter, pilot, offset, cam_state.fps_shot_count, pilot_ports)
     };
+    world_3d.vfx.follow_pilot_beams(pilot, pilot_ports);
     for (ev, beam) in pilot_impacts {
         let tip = launch_tip(ev.shooter_id, ev.launch_port);
         let to = Vec3::from_array(ev.hit_pos);
         if let Some(kind) = beam {
             let from = tip.unwrap_or_else(|| Vec3::from_array(ev.start_pos));
             world_3d.vfx.spawn_weapon_shot_vfx(from, to, kind, ev.color);
+            if tip.is_some() && let (Some(id), Some(port)) = (pilot, ev.launch_port) {
+                world_3d.vfx.attach_pilot_beam(id, cam_state.fps_shot_count.saturating_sub(1) + u32::from(port));
+            }
         } else if let Some(from) = tip {
             world_3d.vfx.fps_launch_streak(from, to, ev.color);
         }
@@ -6195,12 +6202,20 @@ pub(super) fn render_3d_tactical_pass(
             // flight after launch. The initial segment alone uses a local socket.
             let id = MissileTrailId::fps(b.shooter_id, b.start_pos, b.age_ticks, binary_frame);
             let launch = launch_tip(Some(b.shooter_id), b.launch_port)
-                .filter(|_| b.age_ticks <= 1)
+                .filter(|_| b.age_ticks <= 8)
                 .map(|tip| world_3d.vfx.fps_launch_sample(id, tip, b.age_ticks));
-            let start = launch.map_or_else(|| Vec3::from_array(b.start_pos), |(tip, _)| tip);
-            let p_world = if b.age_ticks == 0 { start } else { p_world };
+            let raw = Vec3::from_array(b.start_pos);
+            let start = launch.map_or(raw, |(tip, _)| tip);
+            // A slow round can still be inside the hull after the first tick.
+            // Ease the visual offset out over the initial flight, never move
+            // the collision path or rewrite the missile's actual destination.
+            let p_world = if b.age_ticks == 0 { start } else if network && launch.is_some() {
+                let reach = b.target_pos.map(|p| Vec3::from_array(p).distance(raw))
+                    .unwrap_or(1.5).clamp(0.01, 1.5);
+                p_world + (start - raw) * (1.0 - p_world.distance(raw) / reach).clamp(0.0, 1.0)
+            } else { p_world };
             let vel = Vec3::from_array(b.vel);
-            let m_dir = if launch.is_some() && b.age_ticks == 1 {
+            let m_dir = if launch.is_some() && b.age_ticks > 0 && b.age_ticks <= 2 {
                 (p_world - start).normalize_or(vel.normalize_or(Vec3::Y))
             } else {
                 vel.normalize_or(Vec3::Y)

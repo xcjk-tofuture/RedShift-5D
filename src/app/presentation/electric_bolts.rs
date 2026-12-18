@@ -11,6 +11,7 @@ use crate::sim::projectile::ProjectileCoord;
 use crate::sim::rng::MainRngDraws;
 
 struct Bolt {
+    pilot: bool,
     birth: ElectricBoltBirth,
     phase: i32,
     decay: i32,
@@ -49,6 +50,7 @@ impl ElectricBolts {
             birth.owner = None;
         }
         self.live.push(Bolt {
+            pilot: false,
             phase: birth.phase,
             birth,
             decay: 0x10000,
@@ -138,10 +140,15 @@ impl ElectricBolts {
         &self.lines
     }
 
+    pub(crate) fn create_pilot(&mut self, birth: ElectricBoltBirth) {
+        self.create(birth);
+        self.live.last_mut().expect("new bolt").pilot = true;
+    }
+
     pub(crate) fn raw_bolts(
         &self,
     ) -> impl Iterator<Item = (ProjectileCoord, ProjectileCoord, i32, i32, bool, [Option<[u8; 3]>; 3])> + '_ {
-        self.live.iter().filter(|b| b.decay != 0).map(|b| {
+        self.live.iter().filter(|b| !b.pilot && b.decay != 0).map(|b| {
             (
                 b.birth.from,
                 b.birth.to,

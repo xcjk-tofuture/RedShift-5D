@@ -119,6 +119,9 @@ fn uses_tracer(kind: WeaponVfxKind) -> bool {
 }
 
 struct FpsShotEffect {
+    /// Keep only the beam source attached to the original first-person
+    /// socket during recoil. Flying bullets always retain their launch pose.
+    beam_socket: Option<(u64, u32)>,
     launch_only: bool,
     from: Vec3,
     to: Vec3,
@@ -1246,6 +1249,7 @@ impl Vfx3dState {
             WeaponVfxKind::Rocket | WeaponVfxKind::Torpedo | WeaponVfxKind::Chaos => 0.18,
         };
         self.fps_shots.push(FpsShotEffect {
+            beam_socket: None,
             launch_only: false,
             from,
             to,
@@ -1261,15 +1265,33 @@ impl Vfx3dState {
         }
     }
 
+    pub(crate) fn attach_pilot_beam(&mut self, actor: u64, shot: u32) {
+        if let Some(effect) = self.fps_shots.last_mut() {
+            effect.beam_socket = Some((actor, shot));
+        }
+    }
+
+    pub(crate) fn follow_pilot_beams(&mut self, pilot: Option<u64>, tips: Option<MuzzleTips>) {
+        for effect in &mut self.fps_shots {
+            if let Some((actor, shot)) = effect.beam_socket {
+                if let Some(tips) = tips.filter(|_| Some(actor) == pilot) {
+                    effect.from = select_muzzle(tips, shot);
+                } else {
+                    effect.beam_socket = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn prune_fps_launches(&mut self, frame: u32) {
         self.fps_launches.retain(|key, _| {
-            matches!(key, MissileTrailId::Fps(_, _, born) if frame.wrapping_sub(*born) <= 1)
+            matches!(key, MissileTrailId::Fps(_, _, born) if frame.wrapping_sub(*born) <= 8)
         });
     }
 
     pub(crate) fn fps_launch_sample(&mut self, id: MissileTrailId, tip: Vec3, age: u16) -> (Vec3, bool) {
         let (origin, emitted) = self.fps_launches.entry(id).or_insert((tip, false));
-        let first_step = age == 1 && !*emitted;
+        let first_step = age >= 1 && !*emitted;
         *emitted |= first_step;
         (*origin, first_step)
     }
@@ -1278,6 +1300,7 @@ impl Vfx3dState {
     /// before draw. The viewmodel and hit event already own flash and impact.
     pub(crate) fn fps_launch_streak(&mut self, from: Vec3, to: Vec3, color: [f32; 3]) {
         self.fps_shots.push(FpsShotEffect {
+            beam_socket: None,
             launch_only: true, from, to, color, kind: WeaponVfxKind::SmallArms,
             age: 0.0, duration: 0.055,
         });

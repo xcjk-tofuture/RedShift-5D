@@ -1586,7 +1586,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             assert_eq!(impact.target_id, Some(tank));
             assert!(impact.hit_enemy && impact.secondary_hit);
             assert!(!sim.lifecycle_outputs.as_slice().iter().any(|output| {
-                matches!(output, LifecycleOutput::LaserCreated(_))
+                matches!(output, LifecycleOutput::LaserCreated(_) | LifecycleOutput::PilotLaserCreated(_))
             }));
         }
     }

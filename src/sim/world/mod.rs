@@ -2951,12 +2951,12 @@ impl Simulation {
     /// Advance the FPS-controlled entity along its WASD velocity vector using authentic RA2
     /// unit speeds, vehicle hull/turret steering, wall collision, and playfield air-wall bounds.
     pub fn fps_is_walking(&self, entity_id: u64) -> bool {
-        let motion = if self.fps_controlled_entity == Some(entity_id) {
-            self.fps_direct_move
+        let walking = if self.fps_controlled_entity == Some(entity_id) {
+            self.fps_direct_move.is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
         } else {
-            self.network_drivers.motion(entity_id)
+            self.network_drivers.moved(entity_id)
         };
-        motion.is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
+        walking
             && !self
                 .substrate
                 .entities
@@ -6991,7 +6991,7 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
-        self.step_fps_driver(rules, overlay_registry, effects, true);
+        self.step_fps_driver(rules, overlay_registry, effects, true, None);
         self.step_fps_projectiles(rules, overlay_registry, effects);
     }
 
@@ -7001,6 +7001,7 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
         step_world: bool,
+        pilot_moved: Option<bool>,
     ) {
         if let Some(fire_uid) = self.fps_pending_infantry_fire.take()
             && let Some(ent) = self.substrate.entities.get(fire_uid)
@@ -7046,9 +7047,8 @@ impl Simulation {
                     .is_some_and(|o| o.jumpjet);
             let deployed_pose = ent.is_fully_deployed() || matches!(cur_doing, 27..=31);
             if !deployed_pose {
-                let moving = self
-                    .fps_direct_move
-                    .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6);
+                let moving = pilot_moved.unwrap_or_else(|| self.fps_direct_move
+                    .is_some_and(|(vx, vz, _)| vx * vx + vz * vz > 1e-6));
                 let amph_in_water = rules
                     .object(self.interner.resolve(ent.type_ref()))
                     .is_some_and(|o| {
@@ -7075,9 +7075,10 @@ impl Simulation {
                         let _ = self.infantry_do_action(fps_id, 3, false, rules, effects);
                     }
                 } else if (amph_in_water && !matches!(cur_doing, 16 | 22))
-                    || (!amph_in_water && matches!(cur_doing, 3 | 16 | 17))
+                    || (!amph_in_water && matches!(cur_doing, 3 | 6 | 16 | 17 | 37))
                 {
-                    let _ = self.infantry_do_action(fps_id, 0, false, rules, effects);
+                    let idle = if cur_doing == 6 { 2 } else if amph_in_water { 16 } else { 0 };
+                    let _ = self.infantry_do_action(fps_id, idle, pilot_moved.is_some(), rules, effects);
                 }
             }
         }
@@ -7979,7 +7980,7 @@ impl Simulation {
                     spread: [0, 0, 0],
                 };
                 if b.is_electric {
-                    self.lifecycle_outputs.emit(LifecycleOutput::ElectricBoltCreated(
+                    self.lifecycle_outputs.emit(LifecycleOutput::PilotBoltCreated(
                         crate::sim::combat::electric_bolt::ElectricBoltBirth {
                             frame: bf,
                             from: from_c,
@@ -8004,7 +8005,7 @@ impl Simulation {
                             (b.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
                         ]
                     };
-                    self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                    self.lifecycle_outputs.emit(LifecycleOutput::PilotLaserCreated(
                         crate::sim::combat::laser::LaserBirth {
                             frame: bf,
                             from: from_c,
@@ -8021,7 +8022,7 @@ impl Simulation {
                 } else if b.melee_kind.is_none() && !b.is_beam && !mind_control
                     && rules.projectile(&b.projectile_name).is_some_and(|p| p.inviso)
                 {
-                    self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                    self.lifecycle_outputs.emit(LifecycleOutput::PilotLaserCreated(
                         crate::sim::combat::laser::LaserBirth {
                             frame: bf,
                             from: from_c,
@@ -8161,7 +8162,7 @@ impl Simulation {
                             .entities
                             .get(tid)
                             .map_or((0, false), |e| (e.health.current(), e.lifecycle.object_alive() && e.health.current() > 0));
-                        self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                        self.lifecycle_outputs.emit(LifecycleOutput::PilotLaserCreated(
                             crate::sim::combat::laser::LaserBirth {
                                 frame: bf,
                                 from: to_c,
@@ -8214,7 +8215,7 @@ impl Simulation {
                     let from_c = Self::world_xyz_to_proj_coord(b.start_pos);
                     let to_c = Self::world_xyz_to_proj_coord(p1);
                     if b.is_electric {
-                        self.lifecycle_outputs.emit(LifecycleOutput::ElectricBoltCreated(
+                        self.lifecycle_outputs.emit(LifecycleOutput::PilotBoltCreated(
                             crate::sim::combat::electric_bolt::ElectricBoltBirth {
                                 frame: bf,
                                 from: from_c,
@@ -8235,7 +8236,7 @@ impl Simulation {
                             (b.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
                             (b.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
                         ];
-                        self.lifecycle_outputs.emit(LifecycleOutput::LaserCreated(
+                        self.lifecycle_outputs.emit(LifecycleOutput::PilotLaserCreated(
                             crate::sim::combat::laser::LaserBirth {
                                 frame: bf,
                                 from: from_c,

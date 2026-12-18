@@ -16,6 +16,9 @@ pub(crate) struct NetworkDrivers(BTreeMap<i8, Driver>);
 struct Driver {
     actor: u64,
     motion: Option<Motion>,
+    /// Actual XY displacement of this pilot during its last committed step.
+    /// A retained Walk order or a blocked movement key is not a footstep.
+    moved: bool,
     firing: bool,
     force: bool,
     cooldown: u16,
@@ -38,8 +41,8 @@ struct Driver {
 }
 
 impl NetworkDrivers {
-    pub(super) fn motion(&self, actor: u64) -> Option<Motion> {
-        self.0.values().find(|d| d.actor == actor)?.motion
+    pub(super) fn moved(&self, actor: u64) -> bool {
+        self.0.values().any(|d| d.actor == actor && d.moved)
     }
 
     pub(super) fn holding(&self, actor: u64) -> bool {
@@ -184,10 +187,15 @@ impl Simulation {
                 }) {
                     let _ = world.infantry_do_action(actor, 28, true, rules, effects);
                 }
+                let xy = |world: &Simulation| world.substrate.entities.get(actor).map(|e|
+                    crate::sim::movement::ground_pose::position_world_xy(&e.position));
+                let before = xy(world);
                 world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
-                world.step_fps_driver(rules, registry, effects, false);
+                driver.moved = before.zip(xy(world)).is_some_and(|(a, b)| a != b);
+                world.step_fps_driver(rules, registry, effects, false, Some(driver.moved));
                 if let Some((target, point, refreshed)) = driver.repeat {
-                    if now.wrapping_sub(refreshed) > 5 || !world.fps_firing_held {
+                    let expiry = u32::from(world.crew_clock_hz()).div_ceil(10).max(5);
+                    if now.wrapping_sub(refreshed) > expiry || !world.fps_firing_held {
                         driver.repeat = None;
                         world.fps_firing_held = false;
                         world.fps_force_fire_held = false;
@@ -272,6 +280,9 @@ impl Simulation {
             };
             match input {
                 FpsInput::Move { x, z, facing } => {
+                    if x == 0.0 && z == 0.0 {
+                        driver.moved = false;
+                    }
                     world.set_fps_direct_move(Some((x, z, facing)));
                     true
                 }
@@ -524,6 +535,7 @@ impl Simulation {
             (
                 source,
                 d.actor,
+                d.moved,
                 d.motion.map(|(x, z, f)| (x.to_bits(), z.to_bits(), f)),
                 d.firing,
                 d.force,

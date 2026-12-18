@@ -518,12 +518,18 @@ impl Place {
                 at.cells.as_ref(),
                 pose.angles,
             ),
-            moving_now: crate::sim::movement::motion_query::is_moving_now(
-                entity,
-                crate::sim::movement::SpeedRules::new(at.rules(), sim.interner(), sim.houses()),
-                display_frame,
-            ),
-            moving: if sim.fps_is_walking(entity.stable_id()) {
+            moving_now: if sim.is_network_hero(entity.stable_id()) {
+                sim.fps_is_walking(entity.stable_id())
+            } else {
+                crate::sim::movement::motion_query::is_moving_now(
+                    entity,
+                    crate::sim::movement::SpeedRules::new(at.rules(), sim.interner(), sim.houses()),
+                    display_frame,
+                )
+            },
+            moving: if sim.is_network_hero(entity.stable_id()) {
+                Some(sim.fps_is_walking(entity.stable_id()))
+            } else if sim.fps_is_walking(entity.stable_id()) {
                 Some(true)
             } else {
                 crate::sim::movement::motion_query::is_moving(entity)

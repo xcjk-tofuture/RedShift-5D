@@ -3021,6 +3021,15 @@ fn finish_simulation_frame(
                 LifecycleOutput::LaserUpdate { frame } => {
                     state.match_state.match_presentation.lasers.update(frame);
                 }
+                LifecycleOutput::PilotLaserCreated(birth) => {
+                    let runtime = state.match_state.sim_runtime.runtime();
+                    let presentation = &mut state.match_state.match_presentation;
+                    let colors = &presentation.house_color_map;
+                    presentation.lasers.create_pilot(birth, |owner| house_laser_rgb(runtime, colors, owner));
+                }
+                LifecycleOutput::PilotBoltCreated(birth) => {
+                    state.match_state.match_presentation.electric_bolts.create_pilot(birth);
+                }
                 LifecycleOutput::LaserCreated(birth) => {
                     let runtime = state.match_state.sim_runtime.runtime();
                     let presentation = &mut state.match_state.match_presentation;

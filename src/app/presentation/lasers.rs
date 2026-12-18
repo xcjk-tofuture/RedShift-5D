@@ -8,6 +8,7 @@ use crate::sim::rng::MainRngDraws;
 use crate::sim::timer::CdTimer;
 
 struct Laser {
+    pilot: bool,
     birth: LaserBirth,
     /// Derived draw colors. Birth owns base outer/spread; each composite
     /// replaces its sampled outer once, before GPU upload and EBolt draws.
@@ -75,6 +76,7 @@ impl Lasers {
             }
         };
         self.live.push(Laser {
+            pilot: false,
             birth,
             color,
             age: 0,
@@ -137,10 +139,19 @@ impl Lasers {
         })
     }
 
+    pub(crate) fn create_pilot(
+        &mut self,
+        birth: LaserBirth,
+        house_rgb: impl FnOnce(crate::sim::intern::InternedId) -> [u8; 3],
+    ) {
+        self.create(birth, house_rgb);
+        self.live.last_mut().expect("new laser").pilot = true;
+    }
+
     pub(crate) fn raw_beams(
         &self,
     ) -> impl Iterator<Item = (crate::sim::projectile::ProjectileCoord, crate::sim::projectile::ProjectileCoord, [u8; 3], Option<[u8; 3]>, f32, f32)> + '_ {
-        self.live.iter().filter(|l| l.birth.duration > 0).map(|laser| {
+        self.live.iter().filter(|l| !l.pilot && l.birth.duration > 0).map(|laser| {
             let inner = laser.color.inner();
             let outer = match laser.color {
                 LaserDrawColor::Explicit { outer, .. } => outer,
