@@ -48,6 +48,25 @@ pub(super) struct HudEntityAnchor {
     pub dist_to_focus: f32,
 }
 
+/// Palette IDs for the charged surfaces in fs_voxel. A lab's Force
+/// Shield or a radar's paratroopers do not turn it into a superweapon.
+pub(super) fn ready_super_palette(
+    entity: &crate::app::presentation::frame::ObjectRecord,
+    visible: bool,
+) -> Option<u8> {
+    use crate::rules::superweapon_type::SuperWeaponKind::*;
+    if !visible || entity.category() != EntityCategory::Structure { return None; }
+    entity.hud.super_charges().iter().find_map(|line| match line.ready_kind? {
+        MultiMissile => Some(1),
+        IronCurtain => Some(2),
+        LightningStorm => Some(3),
+        ChronoSphere => Some(4),
+        PsychicDominator => Some(5),
+        GeneticConverter => Some(6),
+        _ => None,
+    })
+}
+
 fn screen_to_ndc(viewport_rect: [u32; 4], px: f32, py: f32, ndc_z: f32) -> Vec3 {
     let vw = viewport_rect[2].max(1) as f32;
     let vh = viewport_rect[3].max(1) as f32;
@@ -857,6 +876,16 @@ pub(super) fn append_3d_tactical_aids(
                     };
                     push_2d_status_box(badges, entity, &text, sx, stack_y - 9.0);
                     stack_y -= 18.0;
+                }
+
+                // The model carries the ready colour at all times. Only
+                // label a focused provider, using the sidebar's own text.
+                if in_screen && (anchor.selected || is_aimed)
+                    && ready_super_palette(entity, anchor.fog_visible).is_some()
+                {
+                    let ready = csf_opt.map_or(std::borrow::Cow::Borrowed("READY"), |c| c.text("TXT_READY"));
+                    push_2d_status_box(badges, entity, &ready, sx, stack_y - 9.);
+                    stack_y -= 18.;
                 }
 
                 // 3) Status Markers: Green wrench to LEFT of health bar for repair (no 2D animated SHP),

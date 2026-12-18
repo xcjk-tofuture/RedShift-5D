@@ -3458,6 +3458,7 @@ pub(super) fn render_3d_tactical_pass(
                         );
                     }
                     let mut muzzle_pose = pose_extra_rot;
+                    let first_limb = voxel_draws.len();
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
                         if is_nuke_silo && limb_idx == 1 && nuke_open_frame <= 0 {
                             continue;
@@ -3609,6 +3610,15 @@ pub(super) fn render_3d_tactical_pass(
                                 slice_params,
                             },
                         ));
+                    }
+                    // Use the bounds of the limbs actually drawn. In
+                    // particular NAMISL's stowed missile adds no height.
+                    if slice_params[3] == 0.0 && entity_aabb_max.y > entity_world_y
+                        && let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible)
+                    {
+                        for (_, part) in &mut voxel_draws[first_limb..] {
+                            part.slice_params = [-f32::from(palette), entity_world_y, entity_aabb_max.y, 0.];
+                        }
                     }
                     let raw_type_upper = raw_type.to_ascii_uppercase();
                     let cal_key = if cat == EntityCategory::Infantry && inf_deployed_pose {

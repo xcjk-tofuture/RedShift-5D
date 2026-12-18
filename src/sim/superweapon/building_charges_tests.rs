@@ -279,7 +279,8 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 30,
-            own: true
+            own: true,
+            ready_kind: None,
         }]
     );
     assert_eq!(
@@ -287,7 +288,8 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 7,
-            own: true
+            own: true,
+            ready_kind: None,
         }]
     );
     // A Battle Lab keeps the House's one charge, the native timer's, as its
@@ -297,7 +299,8 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 30,
-            own: false
+            own: false,
+            ready_kind: None,
         }]
     );
     // A radar brings no `SuperWeapon=`, so it has no line to draw.
@@ -311,9 +314,33 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 7,
-            own: true
+            own: true,
+            ready_kind: None,
         }]
     );
+}
+
+#[test]
+fn silhouette_readiness_follows_each_silo_and_disappears_on_hold_or_launch() {
+    let rules = rules();
+    let mut sim = world(&rules);
+    let a = build(&mut sim, &rules, "NUKES", 10);
+    let b = build(&mut sim, &rules, "NUKES", 12);
+    let ready = |sim: &Simulation, id| building_super_charges(sim, &rules, id)[0].ready_kind;
+    let sw = super_of_mut(&mut sim, "NukeSpecial");
+    sw.set_building_charge_left_for_test(a, 0, 0);
+    sw.set_building_charge_left_for_test(b, 40, 0);
+    // A timer reaching zero is not itself the ready flag.
+    assert_eq!(ready(&sim, a), None);
+    super_of_mut(&mut sim, "NukeSpecial").set_is_ready_for_test(true);
+    assert_eq!(ready(&sim, a), Some(crate::rules::superweapon_type::SuperWeaponKind::MultiMissile));
+    assert_eq!(ready(&sim, b), None);
+    super_of_mut(&mut sim, "NukeSpecial").set_is_suspended_for_test(true);
+    assert_eq!(ready(&sim, a), None);
+    let sw = super_of_mut(&mut sim, "NukeSpecial");
+    sw.set_is_suspended_for_test(false);
+    sw.set_is_ready_for_test(false);
+    assert_eq!(ready(&sim, a), None);
 }
 
 #[test]

@@ -833,6 +833,27 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
     }
     let field = field_at(in.world_pos.xz);
     if field.w == 0.0 || field.y == 0.0 { discard; }
+    // Negative progress on a completed provider identifies its charged
+    // material. Keep the base, faction paint and nearby objects untouched.
+    if in.slice_params.w == 0.0 && in.slice_params.x < -0.5 && !team_pixel {
+        let height = max(0.01, in.slice_params.z - in.slice_params.y);
+        let h = clamp((in.world_pos.y - in.slice_params.y) / height, 0.0, 1.0);
+        let id = u32(-in.slice_params.x);
+        var charge = vec3<f32>(1.0, 0.43, 0.09); // silo hatch
+        switch id {
+            case 2u: { charge = vec3<f32>(1.0, 0.11, 0.04); } // Iron Curtain
+            case 3u: { charge = vec3<f32>(0.44, 0.73, 1.0); } // storm
+            case 4u: { charge = vec3<f32>(0.08, 0.96, 1.0); } // chrono
+            case 5u: { charge = vec3<f32>(0.99, 0.22, 0.92); } // dominator
+            case 6u: { charge = vec3<f32>(0.42, 1.0, 0.22); } // genetic
+            default: {}
+        }
+        let crown = smoothstep(0.62, 0.88, h);
+        let pulse = 0.92 + 0.08 * sin(cam.sky_params.x * 2.8);
+        let rim = 1.0 - smoothstep(0.008, 0.04, abs(h - 0.79));
+        let intensity = (0.30 * crown + 0.43 * rim) * pulse * field.x;
+        lit += charge * intensity * (vec3<f32>(1.0) - clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
     lit = mist_color(in.world_pos.xz, combat_light(in.world_pos,n,lit,kind,field.x * field.y), field);
     alpha *= field.w;
     return vec4<f32>(srgb_decode(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
