@@ -3418,20 +3418,39 @@ impl Simulation {
             let throttle = vx * ax + vz * az;
             let steer = vz * ax - vx * az;
             let unit = self.substrate.entities.get_mut(id).expect("live pilot");
-            let mut heading = unit.body_facing.current(binary_frame);
-            if steer.abs() > 0.20 {
-                // Opposite tracks pivot in place. Turning while backing
-                // still steers the nose in the requested direction.
-                let turn = u16::from(body_rot) * 96;
-                heading = if steer > 0. { heading.wrapping_add(turn) }
-                    else { heading.wrapping_sub(turn) };
+            let heading = unit.body_facing.current(binary_frame);
+            let max_turn = i32::from(body_rot) * 96;
+            let manual_turn = steer.abs() > 0.20;
+            let turn = if manual_turn {
+                // A/D override mouse steering, including during a reverse arc.
+                if steer > 0. { max_turn } else { -max_turn }
+            } else {
+                // Follow the transmitted reticle by the shortest signed arc.
+                // S uses the closer end of the chassis so looking behind the
+                // tank can steer its tail without first turning it around.
+                let mut error = i32::from(aim_facing.wrapping_sub(heading) as i16);
+                if throttle < 0. && error.abs() > 0x4000 {
+                    error -= error.signum() * 0x8000;
+                }
+                error.clamp(-max_turn, max_turn)
+            };
+            let heading = heading.wrapping_add_signed(turn as i16);
+            if turn != 0 {
                 unit.body_facing.snap(heading, binary_frame);
             } else if unit.barrel_facing.is_some() || !self.fps_firing_held {
                 // Release an old RTS turn without snapping to its endpoint.
                 unit.body_facing.set(heading, binary_frame);
             }
             let [hx, hz] = Self::fps_hull_axis(heading);
-            let throttle = if throttle.abs() < 0.20 { 0. } else { throttle };
+            let throttle = if throttle.abs() < 0.20 {
+                0.
+            } else if !manual_turn && throttle > 0. {
+                // Pivot first when the destination is behind the hull.
+                // Pay only longitudinal motion while rounding the corner.
+                throttle * (ax * hx + az * hz).clamp(0., 1.)
+            } else {
+                throttle
+            };
             (hx * throttle, hz * throttle)
         } else {
             (vx, vz)

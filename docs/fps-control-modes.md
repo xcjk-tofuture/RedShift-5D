@@ -9,6 +9,13 @@ After taking over a unit, RTS orders skip it until the player releases it.
 Aiming at a unit and pressing `E` changes the attachment. Scrolling in FPS
 keeps the current unit.
 
+In first or third person, hold W to steer a tracked or wheeled vehicle
+toward the reticle. For a sharp turn the hull slows and pivots before
+accelerating. Hold S to reverse along the hull. Looking behind you while
+reversing guides the rear of the vehicle. A and D override mouse steering
+to pivot in place or turn while driving in either direction. At rest the
+mouse aims the turret independently. These controls also apply to LAN pilots.
+
 When driving a transport, aim at a nearby ally and press `F` to board them.
 An out-of-range target or a full hold leaves everyone aboard. Use `G` or `R`
 to unload. Press `G` to exit as a passenger. For transport helicopters,
@@ -79,10 +86,8 @@ the cursor or the single selected unit when pointing at clear ground. It
 returns to 3D subject to the same ownership, cooldown and visibility rules.
 F3 returns to direct control and cancels your hero's remaining route.
 F5 changes the attached camera, G deploys or packs up, and C releases
-the unit. In either camera, W and S drive ground vehicles forward or
-backward along the hull. A and D turn the hull, and the mouse aims
-the turret independently. Releasing does not clear the
-switch cooldown. If the operator leaves while pilots remain, AI takes over.
+the unit. Releasing does not clear the switch cooldown. If the operator
+leaves while pilots remain, AI takes over.
 
 LAN Battles with pilots send inputs every simulation frame, with an initial
 three-frame lead that can adapt to network conditions. RTS-only LAN games,

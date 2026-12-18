@@ -318,12 +318,14 @@ fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
     let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
         &s.entities().get(tank).unwrap().position);
     let before = xy(&sim);
-    // Looking north, hull east: S must move west. A and D rotate about the centre.
-    sim.set_fps_direct_move(Some((0., 1., 0)));
+    // Looking west, hull east: S drives west without turning the nose around.
+    sim.set_fps_direct_move(Some((1., 0., 0xc000)));
     sim.step_fps_direct_control(Some(&rules), Some(&registry));
     let after = xy(&sim);
     assert!(after[0] < before[0]);
     assert_eq!(after[1], before[1]);
+    assert_eq!(sim.entities().get(tank).unwrap().body_facing.current(0), 0x4000);
+    // D rotates about the centre.
     sim.set_fps_direct_move(Some((1., 0., 0)));
     for _ in 0..8 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
@@ -338,6 +340,42 @@ fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
     let (dx, dz) = ((x - after[0]) as f32, (z - after[1]) as f32);
     assert!(dx * hx + dz * hz < 0.);
     assert!((dx * hz - dz * hx).abs() < 1.);
+}
+
+#[test]
+fn fps_mouse_steering_turns_the_moving_hull_and_leaves_it_parked_at_rest() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(tank));
+    let unit = sim.substrate.entities.get_mut(tank).unwrap();
+    unit.body_facing.snap(0xf000, 0);
+    unit.barrel_facing = Some(crate::sim::movement::FacingClass::new(0xf000, 8));
+    // W towards north must wrap through zero, stop there and never strafe.
+    sim.set_fps_direct_move(Some((0., -1., 0)));
+    let mut heading = 0xf000_u16;
+    for frame in 0..32 {
+        sim.session.set_binary_frame_for_test(frame);
+        let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
+            &s.entities().get(tank).unwrap().position);
+        let before = xy(&sim);
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        let after = xy(&sim);
+        let next = sim.entities().get(tank).unwrap().body_facing.current(frame);
+        let turn = next.wrapping_sub(heading);
+        if heading != 0 { assert!((1..=24 * 96).contains(&turn)); }
+        let [hx, hz] = Simulation::fps_hull_axis(next);
+        let dx = (after[0] - before[0]) as f32;
+        let dz = (after[1] - before[1]) as f32;
+        assert!(dx * hx + dz * hz > 0.);
+        assert!((dx * hz - dz * hx).abs() < 1.);
+        heading = next;
+    }
+    assert_eq!(heading, 0);
+    sim.set_fps_direct_move(Some((0., 0., 0x4000)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let unit = sim.entities().get(tank).unwrap();
+    assert_eq!(unit.body_facing.current(31), 0);
+    assert_eq!(unit.barrel_facing.as_ref().unwrap().destination(), 0x4000);
 }
 
 #[test]
