@@ -298,6 +298,7 @@ pub(super) fn seats(launch: &SkirmishLaunchSession) -> Vec<(u8, LaunchTeam, Laun
                 .humans
                 .iter()
                 .find(|human| human.raw_slot_index == Some(row) && !human.is_observer())
+                .filter(|_| launch.crew_leader_row(row) == Some(row))
                 .map(|human| (row, human.slot.team, human.slot.start_position));
             human.or_else(|| {
                 let ai = launch

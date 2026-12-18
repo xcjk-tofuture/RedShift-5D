@@ -518,6 +518,11 @@ pub struct SkirmishLaunchOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CoopOptions {
+    /// Stable House membership by admitted room row. A nonzero entry is
+    /// the group's anchor row plus one, independent of spawn randomization.
+    /// Zero retains the older explicit-start grouping for unassigned seats.
+    #[serde(skip_serializing_if = "CoopOptions::no_groups")]
+    pub crew_leaders: [u8; NETWORK_PLAYER_SLOT_COUNT],
     pub ai_rows: u32,
     pub operator_rows: u32,
     pub damage_percent: u16,
@@ -531,6 +536,7 @@ pub struct CoopOptions {
 impl Default for CoopOptions {
     fn default() -> Self {
         Self {
+            crew_leaders: [0; NETWORK_PLAYER_SLOT_COUNT],
             ai_rows: 0,
             operator_rows: 0,
             damage_percent: 125,
@@ -544,6 +550,25 @@ impl Default for CoopOptions {
 }
 
 impl CoopOptions {
+    fn no_groups(groups: &[u8; NETWORK_PLAYER_SLOT_COUNT]) -> bool {
+        *groups == [0; NETWORK_PLAYER_SLOT_COUNT]
+    }
+
+    fn mark_group(&mut self, members: u32, anchor: u8, ai: bool) {
+        for (index, value) in self.crew_leaders.iter_mut().enumerate() {
+            if members & (1 << index) != 0 {
+                *value = anchor + 1;
+            }
+        }
+        self.ai_rows &= !members;
+        self.operator_rows &= !members;
+        if ai {
+            self.ai_rows |= 1 << anchor;
+        } else {
+            self.operator_rows |= 1 << anchor;
+        }
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -562,6 +587,10 @@ impl CoopOptions {
         }
         if (self.operator_rows | self.ai_rows) >> NETWORK_PLAYER_SLOT_COUNT != 0
             || self.operator_rows & self.ai_rows != 0
+            || self
+                .crew_leaders
+                .iter()
+                .any(|&key| key != 0 && self.crew_leaders.get(usize::from(key - 1)) != Some(&key))
         {
             return Err("无效的阵营运营席位".into());
         }
@@ -569,9 +598,25 @@ impl CoopOptions {
     }
 
     pub fn clear_row(&mut self, row: u8) {
-        if let Some(bit) = 1u32.checked_shl(u32::from(row)) {
-            self.operator_rows &= !bit;
-            self.ai_rows &= !bit;
+        let Some(group) = self.crew_leaders.get_mut(usize::from(row)) else {
+            return;
+        };
+        let old = std::mem::take(group);
+        self.operator_rows &= !(1 << row);
+        self.ai_rows &= !(1 << row);
+        if old != 0 {
+            let mut left = 0u32;
+            for (i, key) in self.crew_leaders.iter().enumerate() {
+                if *key == old {
+                    left |= 1 << i;
+                }
+            }
+            if left != 0 {
+                let operator = left & self.operator_rows;
+                let retained = operator | (left & self.ai_rows);
+                let next = if retained == 0 { left } else { retained };
+                self.mark_group(left, next.trailing_zeros() as u8, operator == 0);
+            }
         }
     }
 }
@@ -1269,7 +1314,12 @@ impl ShellRandomAssignmentState {
         rng: &mut SimRng,
         draw_country: &mut impl FnMut(RandomCountryRole, &mut SimRng) -> Result<LaunchCountry, E>,
     ) -> Result<(), E> {
-        for index in 0..self.resolved.humans.len() {
+        let leaders: Vec<_> = self
+            .resolved
+            .humans_with_house_leaders()
+            .map(|(_, _, l)| l)
+            .collect();
+        for (index, leader) in leaders.into_iter().enumerate() {
             let human = &mut self.resolved.humans[index];
             if human.is_observer() {
                 human.slot.country = LaunchCountry::America;
@@ -1278,7 +1328,9 @@ impl ShellRandomAssignmentState {
                 human.slot.color_random = false;
                 continue;
             }
-            self.resolve_human_country(index, rng, draw_country)?;
+            if leader == index {
+                self.resolve_human_country(index, rng, draw_country)?;
+            }
             self.resolve_human_color(index, rng);
         }
         Ok(())
@@ -1305,6 +1357,7 @@ impl ShellRandomAssignmentState {
     }
 
     pub fn finish(mut self) -> SkirmishLaunchSession {
+        self.resolved.inherit_crew_countries();
         self.resolved.use_live_house_rows();
         self.resolved
     }
@@ -1436,8 +1489,69 @@ impl SkirmishLaunchSession {
             .collect()
     }
 
-    /// Human members of the row's House. Sharing a team alone never
-    /// shares ownership. Automatic starts remain separate until assigned.
+    /// The physical human row carrying this House's country, start and
+    /// alliance. For an AI operator that is its designated FPS anchor.
+    pub fn crew_leader_row(&self, row: u8) -> Option<u8> {
+        self.humans_with_house_leaders()
+            .find(|(_, h, _)| !h.is_observer() && h.raw_slot_index == Some(row))
+            .and_then(|(_, _, l)| self.humans[l].raw_slot_index)
+    }
+
+    /// Move exactly one human into a House. Taking one's own row starts
+    /// a separate House. Never allocate an extra computer for the operator.
+    pub fn assign_crew(&mut self, row: u8, leader: u8, ai: bool) -> Result<(), String> {
+        if usize::from(row.max(leader)) >= NETWORK_PLAYER_SLOT_COUNT {
+            return Err("无效的阵营席位".into());
+        }
+        let old = self.crew_members(row);
+        let target = self.crew_members(leader);
+        if old == 0 || target == 0 {
+            return Err("请先加入玩家席位".into());
+        }
+        let mut options = self.options.host_rules.coop;
+        let previous = options;
+        let others = old & !(1 << row);
+        if others != 0 && (old != target || row == leader) {
+            let former = self.crew_leader_row(row).ok_or("无效的原阵营")?;
+            let next = if former == row {
+                others.trailing_zeros() as u8
+            } else {
+                former
+            };
+            options.mark_group(others, next, former == row || options.ai_rows & old != 0);
+        }
+        let members = if row == leader {
+            1 << row
+        } else {
+            target | (1 << row)
+        };
+        let anchor = self.crew_leader_row(leader).ok_or("无效的目标阵营")?;
+        options.mark_group(members, if row == leader { row } else { anchor }, ai);
+        self.options.host_rules.coop = options;
+        if let Err(reason) = self.network_crew() {
+            self.options.host_rules.coop = previous;
+            return Err(reason);
+        }
+        self.inherit_crew_countries();
+        self.use_live_house_rows();
+        Ok(())
+    }
+
+    /// Finalize a single country draw per House. Distinct connection
+    /// color priorities remain intact for stable wire source ordering.
+    pub fn inherit_crew_countries(&mut self) {
+        let seats: Vec<_> = self
+            .humans_with_house_leaders()
+            .filter(|(i, _, leader)| i != leader)
+            .map(|(i, _, leader)| (i, leader))
+            .collect();
+        for (i, leader) in seats {
+            self.humans[i].slot.country = self.humans[leader].slot.country;
+            self.humans[i].slot.country_random = self.humans[leader].slot.country_random;
+        }
+    }
+
+    /// Human members of the row's House. Alliance alone never changes ownership.
     pub fn crew_members(&self, row: u8) -> u32 {
         let Some((_, _, leader)) = self
             .humans_with_house_leaders()
@@ -1473,6 +1587,18 @@ impl SkirmishLaunchSession {
                 groups[leader] |= bit;
             }
         }
+        for (row, &key) in options.crew_leaders.iter().enumerate() {
+            if key != 0
+                && (claimed & (1 << row) == 0
+                    || claimed & (1 << (key - 1)) == 0
+                    || !self
+                        .humans
+                        .iter()
+                        .any(|h| h.raw_slot_index == Some(row as u8) && !h.is_observer()))
+            {
+                return Err("阵营成员不在玩家席位中".into());
+            }
+        }
         self.humans_with_house_leaders()
             .map(|(_, human, leader)| {
                 let row = human.raw_slot_index.expect("validated room row");
@@ -1490,7 +1616,7 @@ impl SkirmishLaunchSession {
                 }
                 if members.count_ones() > if ai { 4 } else { 5 } {
                     return Err(format!(
-                        "{} 所在阵营超过 4 名 FPS 玩家，请换出生点",
+                        "{} 所在阵营超过 4 名 FPS 玩家，请选择其他阵营",
                         human.name
                     ));
                 }
@@ -1504,28 +1630,47 @@ impl SkirmishLaunchSession {
             .collect()
     }
 
-    /// Human source index, seat and House leader in the launch's human order.
-    /// With VERA shared starts, the lowest admitted row on a waypoint leads;
-    /// a tie keeps vector order. Every other human leads their own House.
-    /// Gamemd's setup refuses an occupied start (0x005E9720).
+    /// Human source index, seat and House leader in human order. The
+    /// elected operator owns House choices even when not the lowest row.
+    /// Explicit crew assignments take priority over legacy shared starts.
     pub fn humans_with_house_leaders(
         &self,
     ) -> impl Iterator<Item = (usize, &SkirmishHumanSlot, usize)> {
-        let mut leaders = [None; 256];
+        let options = &self.options.host_rules.coop;
+        let operators = options.operator_rows | options.ai_rows;
+        let key = move |human: &SkirmishHumanSlot| {
+            let row = human.raw_slot_index?;
+            if human.is_observer() || !self.mode.class.policy().shared_start_positions {
+                return None;
+            }
+            let assigned = *options.crew_leaders.get(usize::from(row))?;
+            if assigned != 0 {
+                return Some((1, assigned));
+            }
+            // Before explicit crew links, two players choosing AI operation
+            // against a computer could both have Random starts. Keep those
+            // pilots together, but never fold an RTS seat or explicit crews.
+            if options.ai_rows & (1 << row) != 0
+                && !self.opponents.is_empty()
+                && human.slot.start_position == LaunchStartPosition::Auto
+            {
+                return Some((2, human.slot.team.shell_value() as u8));
+            }
+            self.shared_start(human).map(|start| (0, start))
+        };
+        let mut leaders = std::collections::BTreeMap::new();
         for (index, human) in self.humans.iter().enumerate() {
-            if let Some(start) = self.shared_start(human) {
-                let entry = &mut leaders[usize::from(start)];
-                let rank = (human.house_source_order(index), index);
-                if entry.is_none_or(|leader| rank < leader) {
-                    *entry = Some(rank);
-                }
+            if let Some(group) = key(human) {
+                let row = human.house_source_order(index);
+                let rank = (operators & (1 << row) == 0, row, index);
+                let best = leaders.entry(group).or_insert(rank);
+                *best = (*best).min(rank);
             }
         }
         self.humans.iter().enumerate().map(move |(index, human)| {
-            let leader = self
-                .shared_start(human)
-                .and_then(|start| leaders[usize::from(start)])
-                .map_or(index, |(_, leader)| leader);
+            let leader = key(human)
+                .and_then(|group| leaders.get(&group))
+                .map_or(index, |&(_, _, leader)| leader);
             (index, human, leader)
         })
     }
@@ -2459,6 +2604,76 @@ mod tests {
         let roles = launch.network_crew().unwrap();
         assert_eq!(roles.iter().filter(|(_, fps, ai)| *fps && *ai).count(), 4);
         assert_eq!(roles[1], (2, false, false));
+    }
+
+    #[test]
+    fn explicit_crew_separates_fps_rows_from_bases_and_tracks_the_operator() {
+        let mut launch = random_test_session();
+        launch.opponents.remove(0);
+        launch.opponents[0].difficulty = AiDifficulty::Hard;
+        launch.ai_player_count = 1;
+        let mut guest = launch.humans[0].clone();
+        guest.name = "Guest".into();
+        guest.raw_slot_index = Some(1);
+        guest.slot.country = LaunchCountry::Russia;
+        guest.slot.country_random = false;
+        launch.humans.push(guest);
+        launch.options.host_rules.coop.ai_rows = 3;
+        assert_eq!(
+            launch.required_start_count(),
+            2,
+            "old AI + AI on Random starts"
+        );
+        launch.options.host_rules.coop.ai_rows = 1 << 1;
+        launch.assign_crew(0, 1, true).unwrap();
+        assert_eq!(launch.crew_leader_row(0), Some(1));
+        assert_eq!(launch.humans[0].slot.country, LaunchCountry::Russia);
+        assert_eq!(
+            launch.network_crew().unwrap(),
+            [(0, true, true), (1, true, true)]
+        );
+        launch.humans[0].slot.start_position = LaunchStartPosition::Position(5);
+        launch.humans[1].slot.start_position = LaunchStartPosition::Position(2);
+        let mut other: SkirmishLaunchSession =
+            serde_json::from_slice(&serde_json::to_vec(&launch).unwrap()).unwrap();
+        other.humans.reverse();
+        assert_eq!(other.crew_members(1), 3);
+        assert_eq!(other.required_start_count(), 2);
+        other.assign_crew(0, 0, true).unwrap();
+        assert_eq!(other.required_start_count(), 3, "independent AI crews");
+        other.assign_crew(0, 1, true).unwrap();
+        other.options.host_rules.coop.clear_row(1);
+        other.humans.retain(|h| h.raw_slot_index != Some(1));
+        assert_eq!(other.network_crew().unwrap(), [(0, true, true)]);
+    }
+
+    #[test]
+    fn crew_limit_is_atomic_and_the_operator_keeps_its_own_country() {
+        let mut launch = random_test_session();
+        launch.opponents.clear();
+        launch.ai_player_count = 0;
+        for row in 1..6 {
+            let mut h = launch.humans[0].clone();
+            h.name = format!("pilot{row}");
+            h.raw_slot_index = Some(row);
+            launch.humans.push(h);
+        }
+        for row in 1..=4 {
+            launch.assign_crew(row, 0, false).unwrap();
+        }
+        let before = launch.options.host_rules.coop;
+        assert!(launch.assign_crew(5, 0, false).is_err());
+        assert_eq!(before, launch.options.host_rules.coop);
+        launch.options.host_rules.coop.operator_rows = 1 << 3;
+        launch.humans[3].slot.country = LaunchCountry::Russia;
+        launch.humans[3].slot.country_random = false;
+        launch.inherit_crew_countries();
+        assert_eq!(launch.crew_leader_row(2), Some(3));
+        assert!(
+            launch.humans[..5]
+                .iter()
+                .all(|h| h.slot.country == LaunchCountry::Russia)
+        );
     }
 
     #[test]

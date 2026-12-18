@@ -58,6 +58,8 @@ const QUIET_JOINS: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) enum NetworkSetupRequest {
     PublishOptions,
     PublishRoster,
+    /// The peer may request only its own seat. The host resolves the sender.
+    CrewJoin(u8),
     /// Cooperative's campaign record, the `C0` text type `0x17` carries to
     /// every guest (`0x0049D680` through `0x005E3720`).
     PublishCooperativeCampaign(String),
@@ -554,6 +556,36 @@ impl NetworkSetupProtocol {
         }
         self.received_preview = None;
         self.received_preview_bounds = None;
+    }
+}
+
+fn crew_editable(state: &AppState) -> bool {
+    state.frontend.network_setup_protocol.as_ref().is_some_and(|p| p.editable())
+        && !start_phase(state).in_progress() && !quick_match(state) && !external(state)
+        && state.match_state.session.campaign_room().is_none()
+        && state.match_state.session.network_authored_start().is_none()
+}
+
+fn request_crew_join(state: &mut AppState, leader: u8) -> anyhow::Result<()> {
+    if !state.match_state.session.host() && crew_editable(state) {
+        actions::queue(state, NetworkSetupRequest::CrewJoin(leader));
+    }
+    Ok(())
+}
+
+pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) {
+    if !state.match_state.session.host() || !crew_editable(state) { return; }
+    let Some(launch) = state.match_state.session.network_setup() else { return };
+    if source == launch.local_player_index { return; }
+    let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
+    if leader != 254 && !launch.humans.iter()
+        .any(|h| h.raw_slot_index == Some(leader) && !h.is_observer())
+        && !launch.opponents.iter().any(|a| a.raw_slot_index == leader)
+    {
+        return;
+    }
+    if let Err(error) = actions::assign_crew(state, row, leader) {
+        log::warn!("Unable to join crew: {error:#}");
     }
 }
 

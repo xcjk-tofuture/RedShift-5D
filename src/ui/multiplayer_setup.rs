@@ -66,6 +66,21 @@ pub(crate) const CREW_DEATH: i32 = 15;
 pub(crate) const CREW_ROF: i32 = 16;
 pub(crate) const CREW_RANGE: i32 = 17;
 pub(crate) const CREW_DEFAULTS: i32 = 18;
+pub(crate) const CREW_SOLO: i32 = 19;
+pub(crate) const CREW_TRANSFER: i32 = 100;
+pub(crate) const CREW_BARS: [u16; 6] = [0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205];
+pub(crate) const CREW_RESET: u16 = 0x7206;
+pub(crate) const CREW_JOIN: u16 = 0x7240;
+pub(crate) fn crew_join_row(control: u16) -> Option<usize> {
+    page_row(control, CREW_JOIN)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CrewRow {
+    Operator,
+    Pilot,
+    Join { leader: u8, count: u8, enabled: bool },
+}
 /// VERA-only header rows ([`SetupHeader`]): each one's Join (or Watch)
 /// button and the host's Add AI list, by the row on the page.
 const TEAM_JOIN: u16 = 0x7140;
@@ -937,6 +952,7 @@ pub(crate) struct SetupView {
     pub(crate) room_checks: [bool; 8],
     /// Indexed by the row on the page, up to [`SetupDialog::rows_per_page`].
     pub(crate) row_icons: [Option<SetupRowIcon>; MODERN_SETUP_ROWS],
+    pub(crate) crew_rows: [Option<CrewRow>; MODERN_SETUP_ROWS],
     /// VERA's header rows, by the row on the page.
     pub(crate) headers: [Option<SetupHeader>; MODERN_SETUP_ROWS],
     /// Online, Lobby: the lobby offers visits to the public lobby.
@@ -1003,6 +1019,10 @@ impl SetupView {
         match id {
             BACK | CHAT | CHAT_LOG | GAME_OPTIONS => true,
             LOBBY => self.lobby_enabled,
+            CREW_RESET => self.dialog.host && self.trackbar_shows(CREW_BARS[0]),
+            id if crew_join_row(id).is_some() => matches!(
+                self.crew_rows[crew_join_row(id).unwrap()], Some(CrewRow::Join { enabled: true, .. })
+            ),
             START => self.dialog.host,
             CHOOSE_MAP => self.dialog.host && !self.campaign,
             PAGE => self.dialog.wol(),
@@ -1321,6 +1341,11 @@ pub(crate) struct MultiplayerSetupLayout {
     /// host's Room size's, and the host's Quick Team Setup, in a room with
     /// teams, and Bulk Seat Actions.
     pub(crate) team_bar: Option<RectPx>,
+    pub(crate) crew_bar: Option<RectPx>,
+    pub(crate) crew_labels: [RectPx; 6],
+    pub(crate) crew_tracks: [RectPx; 6],
+    pub(crate) crew_reset: RectPx,
+    pub(crate) crew_caption: RectPx,
     pub(crate) teams_label: RectPx,
     pub(crate) room_size_label: RectPx,
     pub(crate) team_menu: Option<RectPx>,
@@ -1412,6 +1437,11 @@ impl MultiplayerSetupLayout {
             tech_level_label: RectPx::new(0, 0, 0, 0),
             superweapon_limit_label: RectPx::new(0, 0, 0, 0),
             team_bar: None,
+            crew_bar: None,
+            crew_labels: [RectPx::new(0, 0, 0, 0); 6],
+            crew_tracks: [RectPx::new(0, 0, 0, 0); 6],
+            crew_reset: RectPx::new(0, 0, 0, 0),
+            crew_caption: RectPx::new(0, 0, 0, 0),
             teams_label: RectPx::new(0, 0, 0, 0),
             room_size_label: RectPx::new(0, 0, 0, 0),
             team_menu: None,
@@ -1631,6 +1661,51 @@ impl MultiplayerSetupLayout {
             self.arrange_team_bar(teams, dialog.host, room_size);
         }
     }
+    /// On narrow windows the two footer panels stack. Both passes
+    /// reserve this height, keeping the scroll stops and input in sync.
+    pub(crate) fn fit_crew_bar(&mut self) {
+        if !self.roster { return; }
+        let scale = self.page.scale;
+        let (mx, my) = ROSTER_BOX_MARGIN;
+        let left = self.roster_columns.x - mx;
+        let width = self.roster_columns.w + 2 * mx;
+        let mut x = left;
+        let mut bottom = ROSTER_BOTTOM + my;
+        let height = 94;
+        if let Some(team) = self.team_bar {
+            let mut team = scale.base_rect(team);
+            let team_width = if self.team_menu.is_some() { 328 } else { 255 };
+            // 1366x768 at the regular shell scale leaves 640 logical
+            // pixels. Allow two 148px columns plus the gutter and borders.
+            if width >= team_width + 310 {
+                team.w = team_width;
+                self.team_bar = Some(scale.scale_rect(team));
+                x += team_width + 6;
+            } else {
+                bottom = team.y - 6;
+            }
+        }
+        let bar = RectPx::new(x, bottom - height, width - (x - left), height);
+        self.crew_bar = Some(scale.scale_rect(bar));
+        self.roster_bottom = bar.y - ROSTER_GROUP_GAP - my;
+        self.roster_area = scale.derive_rect(self.roster_area, |area| {
+            RectPx::new(area.x, area.y, area.w, self.roster_bottom - ROSTER_TOP + 2 * my)
+        });
+        let rect = |dx, dy, w, h| scale.scale_rect(RectPx::new(x + dx, bar.y + dy, w, h));
+        self.crew_caption = rect(7, 1, bar.w - 100, 21);
+        self.crew_reset = rect(bar.w - 90, 2, 84, 19);
+        let small = self.control_scale(CREW_BARS[0]);
+        let half = (bar.w - 8) / 2;
+        for n in 0..6 {
+            let dx = 5 + (n / 3) as i32 * half;
+            let y = 24 + (n % 3) as i32 * 23;
+            let label = half - 109;
+            self.crew_labels[n] = rect(dx, y, label, 18);
+            let p = small.base_rect(rect(dx + label, y + 1, 101, 17));
+            self.crew_tracks[n] = small.scale_rect(RectPx::new(p.x, p.y, 129, 21));
+        }
+    }
+
     /// VERA's roster: each entry showing where [`roster_page`] puts it, a
     /// header's caption, Add AI and Join along its band, and a row's cells
     /// along its line. Groups standing two abreast have the column labels
@@ -1744,9 +1819,20 @@ impl MultiplayerSetupLayout {
         if let Some((column, row)) = SetupColumn::decode(id) {
             return Some(self.combos[row][column as usize]);
         }
+        if id == CREW_RESET {
+            return self.crew_bar.map(|_| self.crew_reset);
+        }
+        if let Some(n) = CREW_BARS.iter().position(|&bar| bar == id) {
+            return self.crew_bar.map(|_| self.crew_tracks[n]);
+        }
+        if let Some(row) = crew_join_row(id) {
+            return Some(self.roster_rows[row]);
+        }
         // Only VERA's roster has headers; a group's Join is its whole box.
         if let Some(row) = team_join_row(id) {
-            return self.group_boxes[row];
+            return if self.crew_bar.is_some() {
+                Some(self.header_controls[row].0)
+            } else { self.group_boxes[row] };
         }
         if let Some(row) = team_add_ai_row(id) {
             return Some(self.header_controls[row].1);
@@ -1804,14 +1890,14 @@ impl MultiplayerSetupLayout {
     /// 78% of the shell's ([`Self::control_scale`]).
     pub(crate) fn team_bar_screen(&self) -> Option<(i32, i32)> {
         let window = self.page.scale.window();
-        self.team_bar
+        self.team_bar.or(self.crew_bar)
             .map(|_| (window.w * 78 / 100, window.h * 78 / 100))
     }
     /// The scale `id`'s art draws and takes the pointer at: the team bar's
     /// trackbars at 78% of the shell's.
     pub(crate) fn control_scale(&self, id: u16) -> ShellScale {
         match self.team_bar_screen() {
-            Some((w, h)) if matches!(id, TEAM_COUNT | ROOM_SIZE) => {
+            Some((w, h)) if matches!(id, TEAM_COUNT | ROOM_SIZE) || CREW_BARS.contains(&id) => {
                 crate::ui::shell::geom::shell_scale(w, h)
             }
             _ => self.page.scale,
@@ -1901,8 +1987,9 @@ fn page_spec(dialog: SetupDialog) -> NodeSpec {
     let lists = [TEAM_MENU, SEAT_MENU, CAMPAIGN_SERIES, CAMPAIGN_STAGE]
         .into_iter()
         .filter(move |_| dialog.modern);
-    let buttons = rows
-        .map(team_join)
+    let crew_buttons = rows.clone().map(|row| CREW_JOIN + row as u16)
+        .chain([CREW_RESET]).filter(move |_| dialog.modern);
+    let buttons = crew_buttons.chain(rows.map(team_join))
         .chain([PREVIOUS_ROWS, NEXT_ROWS, EMOTE])
         .chain(dialog.page().buttons().map(|button| button.id));
     let list = |id| {
@@ -1919,7 +2006,8 @@ fn page_spec(dialog: SetupDialog) -> NodeSpec {
     // VERA's room keeps its options in Game Options; Difficulty stays.
     let modern = dialog.modern;
     let native = move |ids: &'static [u16]| ids.iter().copied().filter(move |_| !modern);
-    let trackbars = native(&OPTION_TRACKBARS).chain([DIFFICULTY, TEAM_COUNT, ROOM_SIZE]);
+    let trackbars = native(&OPTION_TRACKBARS).chain([DIFFICULTY, TEAM_COUNT, ROOM_SIZE])
+        .chain(CREW_BARS.into_iter().filter(move |_| modern));
     NodeSpec::new(NodeKind::Dialog)
         .children(combos.chain(lists).map(|id| {
             node(NodeKind::Combo, id).with(Prop::OpenAnywhere, Value::Bool(dialog.modern))
@@ -2030,6 +2118,9 @@ fn control_rect(view: &SetupView, layout: &MultiplayerSetupLayout, id: u16) -> O
             return layout.group_boxes[usize::from(id - GROUP_BOX)];
         }
         MAP_PREVIEW => return Some(layout.map_preview),
+        id if crew_join_row(id).is_some() => matches!(view.crew_rows[crew_join_row(id).unwrap()], Some(CrewRow::Join { .. })),
+        CREW_RESET => view.dialog.host && view.trackbar_shows(CREW_BARS[0]),
+        id if CREW_BARS.contains(&id) => view.trackbar_shows(id),
         PREVIOUS_ROWS | NEXT_ROWS => view.pages.len() > 1 && view.enabled(id),
         id if team_join_row(id).is_some() => view.header_button(id).is_some(),
         id if view.combo(id).is_some() => view.combo(id).is_some_and(|combo| combo.visible),
@@ -2157,7 +2248,7 @@ fn props(
         // The rows its list shows before it scrolls; VERA's room shows its
         // Player and Add AI menus whole.
         let cap = match SetupColumn::decode(id) {
-            Some((SetupColumn::Player, _)) if view.dialog.modern => 0,
+            Some((SetupColumn::Player, _)) if view.dialog.modern => 10,
             Some((column, _)) => column.visible_rows(),
             None if matches!(id, CAMPAIGN_SERIES | CAMPAIGN_STAGE) => {
                 SetupColumn::Country.visible_rows()
@@ -2409,7 +2500,9 @@ pub(crate) fn action(view: &SetupView, page: RoomBox, event: PageEvent) -> Optio
             LOBBY => SetupAction::Lobby,
             MAP_OFFER_DOWNLOAD => SetupAction::MapOffer { download: true },
             MAP_OFFER_LEAVE => SetupAction::MapOffer { download: false },
-            control if team_join_row(control).is_some() => SetupAction::Join { control },
+            CREW_RESET => SetupAction::Toggle { control },
+            control if team_join_row(control).is_some() || crew_join_row(control).is_some() =>
+                SetupAction::Join { control },
             _ => return None,
         },
         PageEvent::Toggled(control, _) => SetupAction::Toggle { control },
@@ -2574,6 +2667,7 @@ mod tests {
             session_checks: [false; 4],
             room_checks: [false; 8],
             row_icons: std::array::from_fn(|_| None),
+            crew_rows: [None; MODERN_SETUP_ROWS],
             headers: std::array::from_fn(|_| None),
             lobby_enabled: false,
             drag_rows: Vec::new(),
@@ -2593,6 +2687,24 @@ mod tests {
         assert!(!view.enabled(LOBBY));
         view.lobby_enabled = true;
         assert!(view.enabled(LOBBY));
+    }
+
+    #[test]
+    fn crew_controls_stay_above_chat_and_outside_the_scroll_area() {
+        for (w, h) in [(800, 600), (1386, 723), (1920, 1080)] {
+            let mut layout = MultiplayerSetupLayout::new(dialog(true, SetupFlavor::Lan, true), w, h, true);
+            layout.fit_crew_bar();
+            let panel = layout.crew_bar.unwrap();
+            let team = layout.team_bar.unwrap();
+            assert!(layout.roster_area.y + layout.roster_area.h < panel.y);
+            assert!(team.x + team.w <= panel.x || panel.y + panel.h <= team.y);
+            assert!(panel.x + panel.w < layout.chat_log.x);
+            for id in CREW_BARS.into_iter().chain([CREW_RESET]) {
+                let r = layout.control_rect(id).unwrap();
+                assert!(r.x >= panel.x && r.y >= panel.y && r.w > 0 && r.h > 0);
+                assert!(r.x + r.w <= panel.x + panel.w && r.y + r.h <= panel.y + panel.h);
+            }
+        }
     }
 
     #[test]

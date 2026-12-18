@@ -2009,12 +2009,6 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                 {
                     return Ok(());
                 }
-                anyhow::ensure!(text.first() == Some(&b'R'), "unknown player choices text");
-                let text = crate::util::native_string::widen_bytes(&text[1..]);
-                let values: Vec<_> = crate::rules::ini_value::strtok(&text, &[','])
-                    .map(crate::rules::ini_value::crt_atoi)
-                    .collect();
-                anyhow::ensure!(values.len() >= 4, "incomplete player choices");
                 let name = message.name();
                 let launch = state
                     .match_state
@@ -2029,6 +2023,18 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .network_endpoint_source(incoming.source)
                     .filter(|&source| launch.humans[source].name.eq_ignore_ascii_case(&name))
                     .ok_or_else(|| anyhow::anyhow!("player choices sender is not admitted"))?;
+                if let Some(body) = text.strip_prefix(b"J") {
+                    if let Some(leader) = std::str::from_utf8(body).ok().and_then(|s| s.parse::<u8>().ok()) {
+                        super::shell_network_setup::accept_crew_join(state, source, leader);
+                    }
+                    return Ok(());
+                }
+                anyhow::ensure!(text.first() == Some(&b'R'), "unknown player choices text");
+                let text = crate::util::native_string::widen_bytes(&text[1..]);
+                let values: Vec<_> = crate::rules::ini_value::strtok(&text, &[','])
+                    .map(crate::rules::ini_value::crt_atoi)
+                    .collect();
+                anyhow::ensure!(values.len() >= 4, "incomplete player choices");
                 let mut choices =
                     received_choices(values[0], values[1], &launch.humans[source].slot)?;
                 choices.start_position = if values[2] < 0 {

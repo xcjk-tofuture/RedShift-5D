@@ -353,6 +353,7 @@ pub(crate) enum WolServiceEvent {
     ChannelLeft,
     /// The private game-options sink `+0x54` (`0x007A8260`): a guest's
     /// `R` choices, decoded (the observer flag is country -3).
+    CrewJoin { from: String, leader: u8 },
     PlayerChoices {
         from: String,
         slot: crate::skirmish_launch::SkirmishLocalSlot,
@@ -1134,6 +1135,7 @@ pub(crate) fn service_event(state: &mut AppState, event: WolServiceEvent) {
         | WolServiceEvent::UserJoined(_)
         | WolServiceEvent::UserLeft(_)
         | WolServiceEvent::ChannelLeft
+        | WolServiceEvent::CrewJoin { .. }
         | WolServiceEvent::PlayerChoices { .. }
         | WolServiceEvent::PlayerReady { .. }
         | WolServiceEvent::MapStatus { .. }

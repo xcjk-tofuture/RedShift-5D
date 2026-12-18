@@ -1557,6 +1557,34 @@ fn ordered_humans_keep_local_identity_after_color_sort_and_observer_viewpoint() 
     assert!(MatchLaunchDescriptor::from_resolved(unresolved_remote).is_err());
 }
 
+#[test]
+fn two_pilots_and_a_brutal_opponent_construct_exactly_two_starting_houses() {
+    use crate::skirmish_launch::AiDifficulty;
+    let mut launch = crate::headless_scenario::battle_session(
+        "crew.map",
+        &[(LaunchCountry::Russia, AiDifficulty::Hard)],
+    );
+    launch.opponents[0].raw_slot_index = 2;
+    let mut guest = launch.humans[0].clone();
+    guest.raw_slot_index = Some(1);
+    guest.name = "Guest".into();
+    guest.slot.country = LaunchCountry::Cuba;
+    guest.slot.color_index = 3;
+    launch.humans.push(guest);
+    launch.assign_crew(0, 0, true).unwrap();
+    launch.assign_crew(1, 0, true).unwrap();
+    for _ in 0..2 {
+        let slots = normalized_launch_slots(&launch);
+        assert_eq!(launch.required_start_count(), 2);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].controllers.len(), 2);
+        assert!(slots[0].is_controlled_by(0) && slots[0].is_controlled_by(1));
+        assert!(!slots[1].is_human);
+        assert_eq!(slots[1].country, LaunchCountry::Russia);
+        launch.humans.swap(0, 1);
+    }
+}
+
 /// VERA shared control: players who pick the same start build one House,
 /// led by the lowest row, and each sends as its own source.
 #[test]

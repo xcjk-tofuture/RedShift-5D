@@ -58,6 +58,8 @@ pub(super) fn team_letter(state: &AppState, team: u8) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Listed {
     Row(u8),
+    AiOperator(u8),
+    JoinCrew(u8, u8),
     Header(SetupGroup, usize),
     Blank,
 }
@@ -80,10 +82,16 @@ pub(crate) fn player_help(state: &AppState, view: &SetupView, control: u16) -> O
         .humans
         .iter()
         .find(|human| human.raw_slot_index == Some(row))?;
+    if let Some(help) = badge.and_then(|id| crate::app::shell_wol::lobby::badge_help(state, &human.name, id)) {
+        return Some(help);
+    }
     if !human.is_observer() && state.match_state.session.campaign_room().is_none() {
+        if view.dialog.modern {
+            return Some("点击名字调整运营席，或在目标阵营下选择 + 加入 FPS。".to_owned());
+        }
         let rules = launch.options.host_rules.coop;
         return Some(format!(
-            "同出生点最多 4 名 FPS。伤害 {}% 减伤 {}% 射速 {}% 射程 {}% 换人 {}秒 阵亡 {}秒。房主点玩家名设置。",
+            "点玩家名切换 RTS / FPS。伤害 {}% 减伤 {}% 射速 {}% 射程 {}% 换人 {}秒 阵亡 {}秒。",
             rules.damage_percent,
             rules.armor_percent,
             rules.rof_percent,
@@ -92,7 +100,7 @@ pub(crate) fn player_help(state: &AppState, view: &SetupView, control: u16) -> O
             rules.death_seconds,
         ));
     }
-    crate::app::shell_wol::lobby::badge_help(state, &human.name, badge?)
+    None
 }
 
 /// Whether the local player could press Accept (`SetupView::accept_enabled`).
@@ -159,7 +167,7 @@ impl RoomListing {
         }
     }
     fn row_at(&self, position: usize) -> Option<Listed> {
-        if self.several {
+        if self.several || !self.listed.is_empty() {
             self.listed.get(position).copied()
         } else {
             (position < crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT)
@@ -209,7 +217,7 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
     // In a mode with teams, VERA's rooms group their rows under headers:
     // with Teams set, one for each of its teams.
     let grouped = several && session.network_team_room() && session.campaign_room().is_none();
-    let listed = if several {
+    let mut listed = if several {
         listed_rows(
             session,
             visible_limit,
@@ -220,7 +228,18 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
     } else {
         Vec::new()
     };
-    let row_count = if several {
+    let dialog = super::dialog(state);
+    if dialog.modern && session.campaign_room().is_none()
+        && !mode_by_id(&state.frontend.skirmish_modes, launch.mode.id)?.class.uses_cooperative_setup()
+    {
+        if !several {
+            listed = (0..visible_limit.max(observer_row.map_or(0, |n| n + 1)))
+                .take(crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT)
+                .map(|n| Listed::Row(n as u8)).collect();
+        }
+        listed = crew_rows(session, listed);
+    }
+    let row_count = if several || !listed.is_empty() {
         listed.len()
     } else {
         visible_limit
@@ -242,7 +261,6 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
         places: Vec::new(),
         roster_scroll: (0, 0),
     };
-    let dialog = super::dialog(state);
     let ui = state.frontend.multiplayer_setup.as_ref();
     if dialog.modern {
         let items: Vec<RosterItem> = (0..row_count)
@@ -257,6 +275,8 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
             state,
             grouped,
             room_size_shown(state),
+            session.campaign_room().is_none()
+                && !mode_by_id(&state.frontend.skirmish_modes, launch.mode.id)?.class.uses_cooperative_setup(),
         );
         let scroll = roster_scroll(&items, frame);
         // Its scrollbar node keeps the place (none before the room's dialog
@@ -280,6 +300,64 @@ pub(crate) fn room_listing(state: &AppState) -> Option<RoomListing> {
         listing.page_len = rows.min(row_count.saturating_sub(listing.first_row));
     }
     Some(listing)
+}
+
+/// Project operator rows and their attached pilots without allocating any
+/// extra network seats. Always group by the actual operator's alliance.
+fn crew_rows(session: &MatchSession, rows: Vec<Listed>) -> Vec<Listed> {
+    let Some(launch) = session.network_setup() else { return rows };
+    let mut result = Vec::new();
+    let mut team_start = None;
+    let mut free_box = false;
+    let mut free_houses = 0;
+    for item in rows {
+        let row = match item {
+            Listed::Header(group, count) => {
+                if let Some(start) = team_start.take() {
+                    result.resize(result.len().max(start + TEAM_BOX_ROWS), Listed::Blank);
+                }
+                free_box = group == SetupGroup::Players;
+                result.push(Listed::Header(group, count));
+                if matches!(group, SetupGroup::Team(_)) {
+                    team_start = Some(result.len());
+                }
+                continue;
+            }
+            Listed::Row(row) => row,
+            _ => continue,
+        };
+        let ai = session.network_display_ai(row).is_some();
+        if !ai {
+            match launch.crew_leader_row(row) {
+                None => { result.push(item); continue; }
+                Some(leader) if row != leader => continue,
+                _ => {}
+            }
+        }
+        if free_box {
+            if free_houses > 0 {
+                result.push(Listed::Header(SetupGroup::Players, 1));
+            }
+            free_houses += 1;
+        }
+        let members = launch.crew_members(row);
+        let delegated = launch.options.host_rules.coop.ai_rows & members != 0;
+        if delegated {
+            result.push(Listed::AiOperator(row));
+        }
+        result.push(item);
+        for pilot in 0..crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT as u8 {
+            if pilot != row && members & (1 << pilot) != 0 {
+                result.push(Listed::Row(pilot));
+            }
+        }
+        let count = (members.count_ones() as u8).saturating_sub(u8::from(!delegated));
+        result.push(Listed::JoinCrew(row, count));
+    }
+    if let Some(start) = team_start {
+        result.resize(result.len().max(start + TEAM_BOX_ROWS), Listed::Blank);
+    }
+    result
 }
 
 pub(crate) fn view(state: &AppState) -> Option<SetupView> {
@@ -356,13 +434,28 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         &stock_mode_label,
     );
     let crew = (!campaign).then(|| launch.network_crew());
+    let show_crews = dialog.modern && !campaign && !cooperative;
+    let mut crew_rows = [None; MODERN_SETUP_ROWS];
     let mut row_icons = std::array::from_fn(|_| None);
     let mut headers = std::array::from_fn(|_| None);
     for visible_row in 0..rows {
         let Some(index) = listing.shown_index(visible_row) else {
             break;
         };
+        let virtual_ai = matches!(listing.row_at(index), Some(Listed::AiOperator(_)));
         let row = match listing.row_at(index) {
+            Some(Listed::AiOperator(row)) => row,
+            Some(Listed::JoinCrew(leader, count)) => {
+                let same = local.raw_slot_index.and_then(|r| launch.crew_leader_row(r)) == Some(leader);
+                let own_operator = local.raw_slot_index == Some(leader)
+                    && launch.options.host_rules.coop.ai_rows & launch.crew_members(leader) == 0;
+                crew_rows[visible_row] = Some(CrewRow::Join {
+                    leader,
+                    count,
+                    enabled: !starting && placed && count < 4 && (!same || own_operator && (host || count == 0)),
+                });
+                continue;
+            }
             None => break,
             Some(Listed::Blank) => continue,
             Some(Listed::Row(row)) => row,
@@ -394,7 +487,14 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     ),
                     // The one box of a room with Teams Off has no caption;
                     // a spectator's Join seats it there.
-                    SetupGroup::Players => (String::new(), (placed && !seated).then(join)),
+                    SetupGroup::Players => {
+                        let caption = if show_crews {
+                            let house = listing.listed[..=index].iter()
+                                .filter(|item| matches!(item, Listed::Header(SetupGroup::Players, _))).count();
+                            format!("阵营 {}", house)
+                        } else { String::new() };
+                        (caption, (placed && !seated).then(join))
+                    }
                     // Only an older host seats players on no team.
                     SetupGroup::NoTeam => (fill("VERA:NoTeamGroup"), None),
                     SetupGroup::ClosedSeats => (fill("VERA:ClosedSeatsGroup"), None),
@@ -414,10 +514,13 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                         .listed
                         .iter()
                         .skip(index + 1)
-                        .take(count)
+                        .take_while(|item| !matches!(item, Listed::Header(..)))
                         .filter_map(|item| {
                             let Listed::Row(row) = *item else { return None };
-                            let slot = session.network_row_choices(row)?;
+                            // Count each seated person exactly once. The virtual
+                            // operator and join action are not extra seats.
+                            let slot = launch.humans.iter().find(|h| h.raw_slot_index == Some(row))
+                                .map(|h| h.slot.clone()).or_else(|| session.network_row_choices(row))?;
                             (!slot.color_random).then_some(slot.color_index)
                         })
                         .collect()
@@ -434,7 +537,8 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 // The host's Add AI in a team's box or the one box fills
                 // the room's AI seat, past the map's own where it shares
                 // bases.
-                let room = matches!(group, SetupGroup::Team(_) | SetupGroup::Players);
+                let room = matches!(group, SetupGroup::Team(_) | SetupGroup::Players)
+                    && !(show_crews && group == SetupGroup::Players && index > 0);
                 if let (true, Some(seat)) = (room, ai_seat) {
                     let item = |value: i32, text: String| SetupChoice {
                         value,
@@ -481,6 +585,13 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         // VERA's room accepts for its guest (`service::auto_accept`), so the
         // guest's row stays open: the host's next options take it back.
         let accepted = !dialog.modern && session.network_player_ready(launch.local_player_index);
+        let role = human.and_then(|(index, _)| crew.as_ref()?.as_ref().ok()?.get(index)).copied();
+        let leader = launch.crew_leader_row(row).unwrap_or(row);
+        let pilot = !virtual_ai && !observer && !campaign && human.is_some()
+            && role.is_some_and(|(_, fps, _)| fps);
+        if show_crews && !observer && (human.is_some() || ai.is_some()) {
+            crew_rows[visible_row] = Some(if pilot { CrewRow::Pilot } else { CrewRow::Operator });
+        }
         let editable = ((is_local && (host || !accepted)) || host && ai.is_some()) && !observer;
         // A VERA room's guest picks Observer in its Side list to watch while
         // a spectator row is open, and a side to play while a player row is.
@@ -488,7 +599,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         // VERA's host sets a seated guest's side, colour, start and team
         // (`service::place_player`).
         let host_moves = several && host && !is_local && human.is_some() && !observer;
-        let choices = session.network_row_choices(row)?;
+        let choices = session.network_row_choices(if pilot { leader } else { row })?;
         let country = choices.country_shell_value(observer);
         let color = choices.color_shell_value();
         let start = choices.start_position;
@@ -516,6 +627,8 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     "VERA:QueuedName",
                     &[("place", &place), ("name", &human.name)],
                 ),
+                None if show_crews && virtual_ai => "[RTS] 电脑运营".to_owned(),
+                None if show_crews && pilot => format!("[FPS] {}", human.name),
                 None if !observer && !campaign => {
                     let role = match crew
                         .as_ref()
@@ -649,7 +762,14 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 }
             }
         }
-        if host && !campaign && human.is_some() && !observer {
+        if show_crews && ai.is_some() {
+            for entry in &mut players {
+                if (4..=6).contains(&entry.value) { entry.text = format!("[RTS] {}", entry.text); }
+            }
+        }
+        if virtual_ai {
+            players = vec![SetupChoice { value: 0, text: slot_label, swatch: None, greyed: false }];
+        } else if !campaign && human.is_some() && !observer && (host || is_local && show_crews) {
             let mut add = |value, text| {
                 players.push(SetupChoice {
                     value,
@@ -658,10 +778,28 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     greyed: false,
                 })
             };
-            add(CREW_OPERATOR, "由该玩家运营 RTS".to_owned());
-            add(CREW_AI, "AI 运营，全员 FPS".to_owned());
+            if host {
+                add(CREW_OPERATOR, "由该玩家运营 RTS".to_owned());
+            }
+            if host || launch.crew_members(row).count_ones() == 1 {
+                add(CREW_AI, "电脑运营，全员 FPS".to_owned());
+            }
+            if show_crews {
+                if pilot {
+                    add(CREW_SOLO, "退出小队，独立运营 RTS".to_owned());
+                }
+                for target in launch.humans.iter().filter(|h| !h.is_observer()) {
+                    let Some(to) = target.raw_slot_index else { continue };
+                    if leader == to || launch.crew_leader_row(to) != Some(to) { continue; }
+                    let group = launch.crew_members(to);
+                    let ai = group & launch.options.host_rules.coop.ai_rows != 0;
+                    if group.count_ones() < if ai { 4 } else { 5 } {
+                        add(CREW_TRANSFER + i32::from(to), format!("加入 {} 的 FPS 小队", target.name));
+                    }
+                }
+            }
         }
-        if host && !campaign && is_local {
+        if host && !campaign && is_local && !show_crews {
             let coop = launch.options.host_rules.coop;
             for (value, text) in [
                 (CREW_DAMAGE, format!("FPS 伤害 {}% ↻", coop.damage_percent)),
@@ -687,7 +825,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         combos.push(SetupCombo {
             id: SetupColumn::Player.control(visible_row),
             row,
-            enabled: host || is_local,
+            enabled: !virtual_ai && (host || is_local),
             visible,
             selected,
             list_w: if host && !campaign && human.is_some() {
@@ -765,6 +903,22 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 swatch: None,
                 greyed: false,
             });
+        }
+        if show_crews && let Some(random) = countries.iter_mut().find(|entry| entry.value == -2) {
+            random.text = "随机".to_owned();
+        }
+        if pilot && show_crews {
+            let selected = countries.iter().position(|item| item.value == country);
+            combos.push(SetupCombo {
+                id: SetupColumn::Country.control(visible_row), row,
+                enabled: false, visible, selected, choices: countries, list_w: 0,
+            });
+            let ready = host_name.map_or(row == 0, |name| human.is_some_and(|(_, h)| h.name == name))
+                || human.is_some_and(|(index, _)| session.network_player_ready(index));
+            row_icons[visible_row] = Some(SetupRowIcon {
+                country: None, host: false, accepted: ready, badge: None, local: is_local,
+            });
+            continue;
         }
         let color_claims = launch
             .humans
@@ -856,7 +1010,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             combos.push(SetupCombo {
                 id: column.control(visible_row),
                 row,
-                enabled: (editable || switching && column == SetupColumn::Country || host_moves)
+                enabled: !pilot && (!virtual_ai || host) && (editable || switching && column == SetupColumn::Country || host_moves)
                     && (column != SetupColumn::Team || mode.allies_allowed),
                 visible: visible
                     && !bare
@@ -896,13 +1050,13 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 badge: human
                     .filter(|_| dialog.modern && dialog.wol())
                     .and_then(|(_, human)| player_badge(state, &human.name)),
-                local: is_local,
+                local: is_local && !virtual_ai,
             });
         }
     }
     let bounds = state.frontend.skirmish_shell_state.trackbar_bounds;
     let options = &launch.options;
-    let trackbars = vec![
+    let mut trackbars = vec![
         SetupTrackbar {
             id: SPEED,
             value: crate::ui::shell::game_speed::SpeedContext::Network
@@ -973,6 +1127,20 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             visible: dialog.modern && !campaign,
         },
     ];
+    if show_crews {
+        let c = options.host_rules.coop;
+        let fields = [
+            (c.damage_percent, 100, 300, 5), (c.armor_percent, 0, 75, 5),
+            (c.rof_percent, 100, 300, 5), (c.range_percent, 100, 300, 5),
+            (c.switch_seconds, 0, 120, 1), (c.death_seconds, 0, 120, 1),
+        ];
+        for (id, (value, min, max, step)) in CREW_BARS.into_iter().zip(fields) {
+            trackbars.push(SetupTrackbar {
+                id, value: i32::from(value), range: TrackbarRange::new(min, max, step),
+                enabled: host && !starting, visible: true,
+            });
+        }
+    }
     // The host drags people, itself too, and AI between the boxes of a room
     // with teams; only people go to watch.
     let mut box_of = None;
@@ -986,8 +1154,8 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     box_of = Some(group);
                     return None;
                 }
-                Listed::Row(row) => row,
-                Listed::Blank => return None,
+                Listed::Row(row) if !show_crews || launch.crew_leader_row(row).is_none_or(|r| r == row) => row,
+                _ => return None,
             };
             let group = box_of.filter(|group| *group != SetupGroup::ClosedSeats)?;
             let person = launch
@@ -1058,6 +1226,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             options.host_rules.building_production_queue,
         ],
         row_icons,
+        crew_rows,
         headers,
         lobby_enabled: dialog.wol() && crate::app::shell_wol::lobby_visits(state),
         drag_rows,
@@ -1230,6 +1399,17 @@ mod tests {
             .unwrap();
         session.set_network_spectators(true).unwrap();
         session
+    }
+
+    #[test]
+    fn two_pilots_show_one_ai_and_their_own_rows() {
+        let mut session = vera_room();
+        session.assign_network_crew(0, 0, true).unwrap();
+        session.assign_network_crew(1, 0, true).unwrap();
+        let items = crew_rows(&session, vec![Listed::Row(1), Listed::Row(0)]);
+        assert_eq!(items, [
+            Listed::AiOperator(0), Listed::Row(0), Listed::Row(1), Listed::JoinCrew(0, 2),
+        ]);
     }
 
     /// In a mode with teams and Teams Off, every seated player lists in one

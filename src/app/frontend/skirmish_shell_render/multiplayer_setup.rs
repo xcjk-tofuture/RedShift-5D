@@ -413,6 +413,77 @@ pub(crate) fn render_multiplayer_setup(
                 }
             }
         }
+        // The crew footer is part of the room itself, below the scrolling
+        // roster. Guests see the same six values with read-only sliders.
+        if let Some(panel) = layout.crew_bar {
+            push_rect_outline(&mut controls, atlas, panel, ROSTER_BOX_RGB, SHELL_CONTROL_DEPTH);
+            texts.push(sized(
+                "FPS 接管增益与冷却", layout.crew_caption, ShellAlign::V_CENTER,
+                SHELL_LABEL_TEXT_RGB, SHELL_CONTROL_TEXT_DEPTH, 0.93,
+            ));
+            if view.dialog.host {
+                let rgb = if look.target == Some(CREW_RESET) || look.pressed(CREW_RESET) {
+                    [1.0, 1.0, 1.0]
+                } else { ROOM_TEXT_RGB };
+                push_rect_outline(&mut controls, atlas, layout.crew_reset, ROSTER_BOX_RGB, SHELL_CONTROL_DEPTH);
+                texts.push(sized(
+                    "恢复默认", layout.crew_reset, ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                    rgb, SHELL_CONTROL_TEXT_DEPTH, 0.9,
+                ));
+            }
+            for (n, label) in ["伤害", "减伤", "射速", "射程", "换人", "阵亡"].iter().enumerate() {
+                texts.push(sized(
+                    label, layout.crew_labels[n], ShellAlign::V_CENTER,
+                    SHELL_LABEL_TEXT_RGB, SHELL_CONTROL_TEXT_DEPTH, 0.9,
+                ));
+            }
+            for (row, role) in view.crew_rows.iter().enumerate() {
+                let Some(role) = role else { continue };
+                let band = layout.roster_rows[row];
+                let cells = &layout.combos[row];
+                if matches!(role, CrewRow::Pilot | CrewRow::Join { .. }) {
+                    let x = (band.x + cells[0].x) / 2;
+                    let center = band.y + band.h / 2;
+                    let h = if matches!(role, CrewRow::Pilot) { band.h } else { band.h / 2 };
+                    for line in [
+                        RectPx::new(x, band.y, 1, h),
+                        RectPx::new(x, center, (cells[0].x - x - 2).max(1), 1),
+                    ] {
+                        push_solid_rect(&mut controls, atlas, line, ROOM_CLOSED_TEXT_RGB, SHELL_SWATCH_DEPTH);
+                    }
+                }
+                match role {
+                    CrewRow::Join { count, .. } => {
+                        let id = CREW_JOIN + row as u16;
+                        let rgb = if !view.enabled(id) { ROOM_CLOSED_TEXT_RGB }
+                            else if look.target == Some(id) || look.pressed(id) { [1., 1., 1.] }
+                            else { ROOM_TEXT_RGB };
+                        let word = if *count == 4 { "FPS 已满" } else { "+ 加入 FPS" };
+                        texts.push(sized(
+                            word, cells[0], ShellAlign::V_CENTER, rgb,
+                            SHELL_CONTROL_TEXT_DEPTH, 0.9,
+                        ));
+                        texts.push(sized(
+                            &format!("FPS {count}/4"),
+                            RectPx::new(cells[1].x, band.y, band.x + band.w - cells[1].x - 5, band.h),
+                            ShellAlign::V_CENTER | ShellAlign::H_RIGHT, rgb,
+                            SHELL_CONTROL_TEXT_DEPTH, 0.85,
+                        ));
+                    }
+                    CrewRow::Pilot => {
+                        let ready = view.row_icons[row].as_ref().is_some_and(|icon| icon.accepted);
+                        let status = RectPx::new(cells[2].x, band.y, band.x + band.w - cells[2].x, band.h);
+                        texts.push(sized(
+                            if ready { "已准备" } else { "未准备" }, status,
+                            ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                            if ready { ROOM_TEXT_RGB } else { SHELL_LABEL_TEXT_RGB },
+                            SHELL_CONTROL_TEXT_DEPTH, 0.86,
+                        ));
+                    }
+                    CrewRow::Operator => {}
+                }
+            }
+        }
         // VERA's roster marks the local player's row with a dark band.
         if layout.roster {
             for (row, icon) in view.row_icons.iter().enumerate() {
@@ -556,7 +627,11 @@ pub(crate) fn render_multiplayer_setup(
                 && !matches!(bar.id, SUPERWEAPON_LIMIT | TECH_LEVEL)
         }) {
             let bar_scale = layout.control_scale(bar.id);
-            let text_factor = (bar_scale != scale).then(|| scale.factor() * ROSTER_TEXT_SCALE);
+            let text_factor = if CREW_BARS.contains(&bar.id) {
+                Some(scale.factor() * 0.78)
+            } else {
+                (bar_scale != scale).then(|| scale.factor() * ROSTER_TEXT_SCALE)
+            };
             let style = GuiStyle {
                 text_factor,
                 ..room_style
@@ -968,7 +1043,11 @@ fn push_roster_cell(
     };
     let scale = layout.page.scale;
     let lit = pointed && view.enabled(combo.id) && roster_cell_opens(combo);
-    let rgb = if lit { [1.0, 1.0, 1.0] } else { ROOM_TEXT_RGB };
+    let pilot = SetupColumn::decode(combo.id)
+        .is_some_and(|(_, row)| matches!(view.crew_rows[row], Some(CrewRow::Pilot)));
+    let rgb = if lit { [1.0, 1.0, 1.0] } else if pilot && !combo.enabled {
+        [0.45, 0.66, 0.42]
+    } else { ROOM_TEXT_RGB };
     if let Some(swatch) = item.swatch {
         let chip = scale.derive_rect(rect, |rect| {
             RectPx::new(
@@ -1007,7 +1086,7 @@ fn push_roster_cell(
         align,
         [0.0; 2],
         SHELL_CONTROL_TEXT_DEPTH,
-        scale.factor() * ROSTER_TEXT_SCALE,
+        scale.factor() * if pilot { 0.86 } else { ROSTER_TEXT_SCALE },
     ));
 }
 
@@ -1042,6 +1121,8 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
             .trackbar_bounds
             .credits_from_visual_position(bar.value)
             .to_string(),
+        id if CREW_BARS[..4].contains(&id) => format!("{}%", bar.value),
+        id if CREW_BARS[4..].contains(&id) => format!("{}s", bar.value),
         // 1 is Teams Off.
         TEAM_COUNT if bar.value < 2 => crate::i18n::tr("VERA:TeamsOff"),
         SUPERWEAPON_LIMIT => crate::ui::skirmish_shell::game_options::superweapon_limit_text(

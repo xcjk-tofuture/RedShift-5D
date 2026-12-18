@@ -172,9 +172,9 @@ impl WolCapture {
                     "the guest takes the open spectator row {first:?}: \
                      {observer:?}, then {second:?} {requests:?}"
                 );
-                // The room lists the host, the seat the guest left, then the
-                // spectator, whom the host's menu seats again or kicks.
-                // Nobody adds an AI while anyone watches.
+                // In the grouped room a Join row now stands in for an
+                // empty player slot. The host retains RTS and AI choices
+                // and the spectator retains Seat and Kick.
                 let listed: Vec<_> = setup_view(state)?
                     .combos
                     .iter()
@@ -191,12 +191,15 @@ impl WolCapture {
                 let seat = crate::ui::multiplayer_setup::GIVE_SEAT;
                 let spectator = first.context("spectator row")?;
                 ensure!(
-                    listed == [(0, vec![0]), (1, vec![2]), (spectator, vec![0, seat, 2])],
+                    listed == [(0, vec![0, crate::ui::multiplayer_setup::CREW_OPERATOR,
+                        crate::ui::multiplayer_setup::CREW_AI]), (spectator, vec![0, seat, 2])]
+                        && setup_view(state)?.crew_rows.iter().flatten().any(|r|
+                            matches!(r, crate::ui::multiplayer_setup::CrewRow::Join { leader: 0, count: 0, .. })),
                     "the room lists {listed:?}"
                 );
                 self.event(
                     frame,
-                    json!({"spectator rows": [first, second], "guest observes": first, "listed": [0, 1, first]}),
+                    json!({"spectator rows": [first, second], "guest observes": first, "listed": [0, first], "open_crew":0}),
                 );
                 // The host's Seat puts the spectator back in the free seat,
                 // as the guest's own side pick would.
@@ -322,6 +325,19 @@ impl WolCapture {
                     frame,
                     json!({"player badge": {"row": 1, "badge": badge, "help": help}}),
                 );
+                // The same guest can join the host without acquiring a
+                // separate country. Exercise the production room actions.
+                let index = guest(state).context("guest seat")?.0;
+                setup::accept_crew_join(state, index, 0);
+                let view = setup_view(state)?;
+                let (_, country) = row_combo(&view, SetupColumn::Country, 1).context("pilot country")?;
+                ensure!(!country.enabled && view.crew_rows.iter().flatten().any(|r|
+                    matches!(r, crate::ui::multiplayer_setup::CrewRow::Join { leader: 0, count: 1, .. })),
+                    "pilot must follow its operator");
+                for &id in &crate::ui::multiplayer_setup::CREW_BARS {
+                    ensure!(view.enabled(id), "host crew slider {id} unavailable");
+                }
+                MoviesCapture::restore_neutral_pointer(state);
                 self.settle();
                 return Ok(());
             }

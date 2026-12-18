@@ -247,18 +247,43 @@ fn publish_crew(
     state.match_state.session.set_network_options(options)?;
     host_option_edited(state)?;
     queue(state, NetworkSetupRequest::PublishOptions);
-    super::room_notice(
-        state,
-        &format!(
-            "FPS 伤害 {}% 减伤 {}% 换人 {}秒 阵亡 {}秒 射速 {}% 射程 {}%",
-            crew.damage_percent,
-            crew.armor_percent,
-            crew.switch_seconds,
-            crew.death_seconds,
-            crew.rof_percent,
-            crew.range_percent,
-        ),
-    );
+    // The live control values provide feedback without a blocking modal.
+    if !super::dialog(state).modern {
+        super::room_notice(state, &format!("FPS 伤害 {}% 减伤 {}% 射速 {}% 射程 {}% 换人 {}秒 阵亡 {}秒",
+            crew.damage_percent, crew.armor_percent, crew.rof_percent, crew.range_percent,
+            crew.switch_seconds, crew.death_seconds));
+    }
+    Ok(())
+}
+
+/// Resolve an authenticated peer request or the host's own choice.
+pub(super) fn assign_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::Result<()> {
+    anyhow::ensure!(super::crew_editable(state) && state.match_state.session.host(), "房间已锁定");
+    let session = &mut state.match_state.session;
+    let launch = session.network_setup().context("no setup")?;
+    let (leader, ai) = if leader == 254 {
+        anyhow::ensure!(launch.crew_members(row).count_ones() == 1, "切换运营方需要房主操作");
+        (row, true)
+    } else {
+        let ai = row != leader && (session.network_display_ai(leader).is_some()
+            || (launch.options.host_rules.coop.ai_rows & launch.crew_members(leader)) != 0);
+        (leader, ai)
+    };
+    session.assign_network_crew(row, leader, ai)?;
+    host_option_edited(state)?;
+    queue(state, NetworkSetupRequest::PublishRoster);
+    queue(state, NetworkSetupRequest::PublishOptions);
+    if super::dialog(state).wol() { queue(state, NetworkSetupRequest::Advertise); }
+    Ok(())
+}
+
+fn choose_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::Result<()> {
+    if !state.match_state.session.host() {
+        return super::request_crew_join(state, leader);
+    }
+    if let Err(reason) = assign_crew(state, row, leader) {
+        super::room_notice(state, &reason.to_string());
+    }
     Ok(())
 }
 
@@ -280,9 +305,15 @@ fn edit_crew(state: &mut AppState, row: u8, value: i32) -> anyhow::Result<()> {
         CREW_OPERATOR | CREW_AI => {
             let group = launch.crew_members(row);
             anyhow::ensure!(group != 0, "expected seated player");
+            if value == CREW_AI && group.count_ones() == 1 && super::dialog(state).modern {
+                return choose_crew(state, row, 254);
+            }
             if value == CREW_AI && group.count_ones() > 4 {
                 super::room_notice(state, "AI 运营最多带 4 名 FPS 玩家，请先调整出生点。");
                 return Ok(());
+            }
+            for (member, key) in crew.crew_leaders.iter_mut().enumerate() {
+                if group & (1 << member) != 0 { *key = row + 1; }
             }
             crew.ai_rows &= !group;
             crew.operator_rows &= !group;
@@ -315,6 +346,7 @@ fn edit_crew(state: &mut AppState, row: u8, value: i32) -> anyhow::Result<()> {
             crew = crate::skirmish_launch::CoopOptions {
                 ai_rows: crew.ai_rows,
                 operator_rows: crew.operator_rows,
+                crew_leaders: crew.crew_leaders,
                 ..Default::default()
             }
         }
@@ -370,6 +402,9 @@ fn crew_command(state: &mut AppState, text: &str) -> anyhow::Result<()> {
 fn toggle(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "disabled checkbox");
+    if control == CREW_RESET {
+        return edit_crew(state, 0, CREW_DEFAULTS);
+    }
     let mut options = state
         .match_state
         .session
@@ -434,6 +469,22 @@ fn trackbar(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()
         .ok_or_else(|| anyhow::anyhow!("unknown setup slider"))?
         .range;
     let value = range.stepped(range.set_up(value));
+    if let Some(n) = CREW_BARS.iter().position(|&id| id == control) {
+        let mut crew = state.match_state.session.network_setup().context("no setup")?.options.host_rules.coop;
+        let field = match n {
+            0 => &mut crew.damage_percent,
+            1 => &mut crew.armor_percent,
+            2 => &mut crew.rof_percent,
+            3 => &mut crew.range_percent,
+            4 => &mut crew.switch_seconds,
+            _ => &mut crew.death_seconds,
+        };
+        if *field != value as u16 {
+            *field = value as u16;
+            publish_crew(state, crew)?;
+        }
+        return Ok(());
+    }
     if control == DIFFICULTY && state.match_state.session.campaign_room().is_some() {
         return super::campaign_room::set_difficulty(state, value);
     }
@@ -554,6 +605,10 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
     let (column, _) =
         SetupColumn::decode(control).ok_or_else(|| anyhow::anyhow!("unknown setup combo"))?;
     let row = usize::from(combo.row);
+    if column == SetupColumn::Player && (value == CREW_SOLO || value >= CREW_TRANSFER) {
+        let target = if value == CREW_SOLO { combo.row } else { (value - CREW_TRANSFER) as u8 };
+        return choose_crew(state, combo.row, target);
+    }
     if column == SetupColumn::Player && (CREW_OPERATOR..=CREW_DEFAULTS).contains(&value) {
         return edit_crew(state, combo.row, value);
     }
@@ -718,6 +773,15 @@ fn commit_row(
 fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "Join is not offered");
+    if let Some(n) = crew_join_row(control) {
+        let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n] else { return Ok(()) };
+        let row = state.match_state.session.network_setup().context("no setup")?
+            .local_player().raw_slot_index.context("no local seat")?;
+        if leader == row {
+            return edit_crew(state, row, CREW_AI);
+        }
+        return choose_crew(state, row, leader);
+    }
     let group = current
         .header_button(control)
         .ok_or_else(|| anyhow::anyhow!("no header Join"))?

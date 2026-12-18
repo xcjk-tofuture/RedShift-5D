@@ -277,18 +277,19 @@ fn setup_request(
             &active_game_name(state).unwrap_or_default(),
             text,
         )?,
-        NetworkSetupRequest::PlayerChoices { slot, observer, .. } => {
-            let message = LanMessage::player_choices(
-                &local_name(state),
-                format!(
+        NetworkSetupRequest::PlayerChoices { .. } | NetworkSetupRequest::CrewJoin(_) => {
+            let body = match request {
+                NetworkSetupRequest::PlayerChoices { slot, observer, .. } => format!(
                     "R{},{},{},{}",
                     slot.country_shell_value(*observer),
                     slot.color_shell_value(),
                     slot.start_position.shell_value(),
                     slot.team.shell_value()
-                )
-                .as_bytes(),
-            )?
+                ),
+                NetworkSetupRequest::CrewJoin(leader) => format!("J{leader}"),
+                _ => unreachable!(),
+            };
+            let message = LanMessage::player_choices(&local_name(state), body.as_bytes())?
             .with_session_proof(
                 &state
                     .match_state

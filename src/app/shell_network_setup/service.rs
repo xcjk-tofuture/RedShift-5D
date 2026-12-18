@@ -296,6 +296,16 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             mut choices,
             mut observer,
         } => {
+            // Only the host edits the virtual AI controller's physical row.
+            // Delayed country packets issued before a join cannot rewrite it.
+            if !observer && state.match_state.session.network_setup().is_some_and(|l| {
+                l.humans.get(index).is_some_and(|h| !h.is_observer())
+                    && l.network_crew().ok().and_then(|v| v.get(index).copied())
+                        .is_some_and(|(_, pilot, _)| pilot)
+            }) {
+                super::actions::queue(state, NetworkSetupRequest::PublishOptions);
+                return Ok(());
+            }
             // A guest's own seat and team pick keep to the room's teams.
             let refused =
                 state

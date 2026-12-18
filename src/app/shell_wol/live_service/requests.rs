@@ -589,6 +589,15 @@ pub(super) fn request_setup(
         | NetworkSetupRequest::PublishCooperativeCampaign(_) => {
             service.publish_room_options(options(state)?);
         }
+        NetworkSetupRequest::CrewJoin(leader) => {
+            let Some(launch) = state.match_state.session.network_setup() else { return Ok(()) };
+            let human = launch.local_player();
+            let mut slot = serde_json::to_value(&human.slot)?;
+            slot["crew_leader"] = json!(leader);
+            service.command("choices", json!({
+                "row":human.raw_slot_index,"slot":slot,"observer":human.is_observer()
+            }));
+        }
         NetworkSetupRequest::PlayerChoices {
             row,
             slot,

@@ -354,6 +354,12 @@ pub(super) fn apply_event(
             service.publish_options_agreement(agreement, status, state.match_state.session.host());
         }
         "choices" => {
+            if let Some(leader) = payload["slot"]["crew_leader"].as_u64() {
+                if let (Some(from), Ok(leader)) = (payload["from"].as_str(), u8::try_from(leader)) {
+                    service_event(state, WolServiceEvent::CrewJoin { from: from.to_owned(), leader });
+                }
+                return Ok(());
+            }
             #[derive(Deserialize)]
             struct Payload {
                 from: String,
