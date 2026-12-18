@@ -675,9 +675,12 @@ fn pilot_command(payload: &Command) -> bool {
 /// match controls stay usable while the AI is managing the house.
 pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
     if pilot_source(state).is_some() {
-        // Pilots send only their authenticated input and ordinary menu actions.
-        // The receiving simulation checks this boundary again for every peer.
-        return pilot_command(payload);
+        // Camera state is local. The receiver separately validates the
+        // synchronized source and actor for each tactical move.
+        return pilot_command(payload)
+            || (state.match_state.input.camera_3d.pilot_map
+                && matches!(payload, Command::Select { .. } | Command::Move { .. }
+                    | Command::MoveFlash { .. } | Command::Stop { .. }));
     }
     if !rts_blocks_player_commands(state) {
         return true;

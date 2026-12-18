@@ -165,8 +165,8 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_base_world_y: Option<f32>,
     pub(crate) fps_ghost_y_offset: f32,
     ghost_fov: f32,
-    /// Read-only 2D map leaves the synchronized unit claim intact.
-    pilot_map: bool,
+    /// The tactical map preserves the pilot seat and the synchronized claim.
+    pub(super) pilot_map: bool,
     /// Candidate on the last presented ghost card, plus whether it was aimed.
     pub(crate) ghost_target: Option<(u64, bool)>,
     pub(crate) fps_free_cursor_look: bool,
@@ -683,10 +683,10 @@ impl Camera3DState {
 /// camera is parked; stop any repeating orders before relinquishing input.
 fn toggle_pilot_map(state: &mut AppState, source: i8) {
     let entering = !state.match_state.input.camera_3d.pilot_map;
+    let attached = state.match_state.sim_runtime.presentation()
+        .and_then(|rt| rt.simulation.network_pilot_actor(source));
     if entering {
-        if let Some(actor) = state.match_state.sim_runtime.presentation()
-            .and_then(|rt| rt.simulation.network_pilot_actor(source))
-        {
+        if let Some(actor) = attached {
             let cam = &state.match_state.input.camera_3d;
             let facing = cam.last_sent_direct_move
                 .map_or_else(|| world_yaw_to_ra2_facing(cam.fps_yaw), |(_, _, facing)| facing);
@@ -698,6 +698,16 @@ fn toggle_pilot_map(state: &mut AppState, source: i8) {
             }
         }
         sync_2d_camera_to_target(state);
+    } else if let Some(actor) = attached {
+        // Cancel the current route as direct control resumes. A native
+        // Move staged later in this turn is reconciled by the input pump.
+        let facing = state.match_state.sim_runtime.presentation()
+            .and_then(|rt| state.match_state.sim_runtime.frame()?.object(actor)
+                .map(|o| o.body_facing_current(rt.simulation.session().binary_frame())))
+            .unwrap_or_else(|| world_yaw_to_ra2_facing(state.match_state.input.camera_3d.fps_yaw));
+        if schedule_fps_input(state, actor, FpsInput::Move { x: 0., z: 0., facing }).is_none() {
+            return;
+        }
     }
     let centre = crate::app::input::camera::tactical_centre_cell(state);
     let input = &mut state.match_state.input;
@@ -723,8 +733,9 @@ fn toggle_pilot_map(state: &mut AppState, source: i8) {
             cam.target_cell = [f32::from(centre.0) + 0.5, f32::from(centre.1) + 0.5];
         }
     } else {
+        super::dispatch::queue_selection_snapshot_command(state, attached.into_iter().collect(), false);
         crate::app::input::messages::post_selection_navigation_text(
-            state, "战术观察 · 方向键平移，滚轮缩放，F3 返回战场",
+            state, "战术地图 · 选中本方单位移动，E 附身，F3 返回战场",
         );
     }
     crate::app::input::cursor::reassert_cursor_confinement(state);
@@ -1119,8 +1130,15 @@ fn world_yaw_to_ra2_facing(yaw_rad: f32) -> u16 {
 }
 
 fn sync_sim_fps_direct_move(state: &mut AppState, mv: Option<(f32, f32, u16)>) {
-    if state.match_state.input.camera_3d.last_sent_direct_move == mv {
-        return;
+    let cam = &state.match_state.input.camera_3d;
+    if cam.last_sent_direct_move == mv {
+        // A cell Move is staged until the end of the sender's turn. An
+        // immediate F3 can therefore be applied before that last Move. Keep
+        // refreshing steering until its cancellation commits on every peer.
+        let path_pending = cam.fps_active && cam.fps_unit_id.is_some_and(|id|
+            state.match_state.sim_runtime.presentation()
+                .is_some_and(|rt| rt.simulation.network_tactical_move(id)));
+        if !path_pending { return; }
     }
     if state.match_state.session_mode().is_network() {
         let Some(actor) = state.match_state.input.camera_3d.fps_unit_id else { return };
@@ -1615,7 +1633,31 @@ fn resolve_pilot_target(state: &AppState, nearest: bool) -> Option<(u64, bool)> 
     best.map(|(id, _)| (id, true)).or_else(|| fallback.map(|(id, _)| (id, false)))
 }
 
-/// The portrait, HUD, click and E use the same ID until the next draw.
+/// On the tactical map use the normal 2D picker. Never silently substitute
+/// a different hero when the hovered one is occupied or on the other side.
+pub(crate) fn attach_from_pilot_map(state: &mut AppState) {
+    if !state.match_state.input.camera_3d.pilot_map { return; }
+    let Some(source) = pilot_source(state) else { return };
+    let hovered = crate::app::input::camera::cursor_over_battlefield(state)
+        .then(|| super::entity_pick::cursor_hover_object(state)).flatten()
+        .filter(|obj| obj.techno().is_some()).map(|obj| obj.id());
+    let candidate = hovered.or_else(|| {
+        match super::dispatch::selected_in_order(state).as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
+    });
+    let Some(id) = candidate.filter(|&id| state.match_state.sim_runtime.frame()
+        .and_then(|f| f.object(id)).is_some_and(|o| can_attach_to_unit(state, o))) else {
+        super::messages::post_selection_navigation_text(state, "请指向或单选可接管的本方单位");
+        return;
+    };
+    if request_network_actor(state, Some(id)) {
+        toggle_pilot_map(state, source);
+    }
+}
+
+/// The portrait, HUD and E use the same ID until the next draw.
 pub(crate) fn refresh_ghost_target(state: &mut AppState) {
     let cam = &state.match_state.input.camera_3d;
     let candidate = if cam.enabled && cam.fps_active && cam.fps_unit_id.is_none()
@@ -2178,9 +2220,6 @@ pub(crate) fn handle_fps_mouse_button(
                 MouseButton::Middle => {
                     hijack_aimed_or_nearest_unit(state);
                 }
-                MouseButton::Left if state.match_state.input.camera_3d.fps_unit_id.is_none() => {
-                    hijack_aimed_or_nearest_unit(state);
-                }
                 MouseButton::Right => {
                     toggle_fps_third_person(state);
                 }
@@ -2191,6 +2230,12 @@ pub(crate) fn handle_fps_mouse_button(
     }
     match button {
         MouseButton::Left => {
+            // Swallow both edges in ghost view. Holding LMB across an E
+            // possession must not fire the new pilot's first round.
+            if state.match_state.input.camera_3d.fps_unit_id.is_none() {
+                state.match_state.input.camera_3d.fps_firing_held = false;
+                return true;
+            }
             if pressed && state.match_state.input.camera_3d.fps_unit_type_upper == "SPY"
                 && controls_attached_unit(state)
             {
@@ -2201,11 +2246,7 @@ pub(crate) fn handle_fps_mouse_button(
             state.match_state.input.camera_3d.fps_firing_held = pressed;
             sync_sim_fps_firing_held(state, pressed);
             if pressed {
-                if state.match_state.input.camera_3d.fps_unit_id.is_some() {
-                    handle_fps_fire(state);
-                } else {
-                    hijack_aimed_or_nearest_unit(state);
-                }
+                handle_fps_fire(state);
             }
             state.platform.window.request_redraw();
             true

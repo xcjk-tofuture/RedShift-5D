@@ -175,6 +175,13 @@ fn handle_hotkey_pressed_inner(
     if matches!(physical_code, KeyCode::F3 | KeyCode::KeyV) {
         crate::app::input::control_modes::cancel_pending_order(state);
     }
+    if physical_code == KeyCode::KeyE && state.match_state.input.camera_3d.pilot_map
+        && !state.match_state.input.hotkey_modifiers.alt_key()
+        && !state.match_state.input.hotkey_modifiers.control_key()
+    {
+        crate::app::input::camera_3d::attach_from_pilot_map(state);
+        return;
+    }
     if physical_code == KeyCode::F3 {
         crate::app::input::camera_3d::toggle_3d_mode(state);
         return;

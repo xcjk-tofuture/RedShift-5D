@@ -65,12 +65,18 @@ Allies can keep separate bases.
 
 Pilots start in ghost view. Move with WASD, change height with Space and C,
 turn with the mouse and zoom with the wheel. The bottom-left portrait shows
-the exact unit that E or left click will request. M toggles the radar and card.
+the exact unit that E will request. Left click in ghost view never claims
+a unit or queues a shot. M toggles the radar and card.
 The first accepted claim wins. A gold marker identifies an occupied hero.
 
-F3 toggles the read-only 2D tactical map. Use the arrows to pan and the wheel
-to zoom. Team visibility remains in force. Opening the map stops movement
-and fire and keeps your unit occupied. F5 changes the attached camera, G
+F3 toggles the 2D tactical map. Use the arrows to pan and the wheel to zoom.
+Opening the map stops direct movement and fire and selects your current hero.
+Use normal RTS selection, cell moves and Stop on your own mobile units.
+Other pilots keep exclusive control of their heroes. E takes the unit under
+the cursor or the single selected unit when pointing at clear ground. It
+returns to 3D subject to the same ownership, cooldown and visibility rules.
+F3 returns to direct control and cancels your hero's remaining route.
+F5 changes the attached camera, G
 deploys or packs up, and C releases the unit. Releasing does not clear the
 switch cooldown. If the operator leaves while pilots remain, AI takes over.
 

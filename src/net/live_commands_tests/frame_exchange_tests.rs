@@ -1067,7 +1067,7 @@ fn advance_shared_house_pair(
 
 #[test]
 fn shared_crew_udp_accepts_only_the_pilots_claim_and_releases_on_all_peers() {
-    use crate::sim::command::FpsInput;
+    use crate::sim::command::{Command, FpsInput};
     use crate::skirmish_launch::LaunchStartPosition;
     let (a_live, b_live) = pair(73);
     let boundaries = [Boundary::new(a_live), Boundary::new(b_live)];
@@ -1106,9 +1106,25 @@ fn shared_crew_udp_accepts_only_the_pilots_claim_and_releases_on_all_peers() {
     assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(input, 16)));
     advance_shared_house_pair(&mut worlds, &rules, &boundaries, 16..=34);
     assert!(worlds.iter().all(|sim| sim.fps_is_walking(actor)));
+    let goal = Command::Move { entity_id: actor, target_rx: 30, target_ry: 20 };
+    assert!(worlds[1].can_issue_local_command(&goal, &rules));
+    assert!(!worlds[1].can_issue_local_command(&Command::SellBuilding { entity_id: actor }, &rules));
+    let walk = worlds[1].encode_megamission_record(alpha, &goal).unwrap();
+    assert_eq!(walk.house_id(), 1);
+    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(walk, 35)));
+    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 35..=54);
+    for sim in &worlds {
+        assert!(sim.network_tactical_move(actor));
+        assert_eq!(sim.network_pilot_actor(1), Some(actor));
+    }
+    let resume = FpsInput::Move { x: 0., z: 0., facing: 16384 };
+    let resume = worlds[1].encode_fps_input_record(alpha, actor, resume).unwrap();
+    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(resume, 55)));
+    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 55..=65);
+    assert!(worlds.iter().all(|s| !s.network_tactical_move(actor) && !s.fps_is_walking(actor)));
     let release = worlds[1].encode_fps_possess_record(alpha, None).unwrap();
-    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(release, 35)));
-    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 35..=50);
+    assert!(worlds[1].issue_local_command(CommandEnvelope::synchronized(release, 66)));
+    advance_shared_house_pair(&mut worlds, &rules, &boundaries, 66..=81);
     for world in &worlds {
         assert!(!world.is_network_hero(actor));
         assert!(world.network_pilot_cooldown(1) > 0);

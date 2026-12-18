@@ -345,6 +345,20 @@ pub(super) struct PlayerRts {
 }
 
 impl PlayerRts {
+    pub(super) fn reserve_walk(&mut self, id: u64) {
+        self.manual_claims.insert(id);
+        self.ordered.remove(&id);
+        self.defenders.remove(&id);
+    }
+
+    pub(super) fn release_walk(&mut self, id: u64) {
+        self.manual_claims.remove(&id);
+    }
+
+    pub(super) fn walking_for_player(&self, id: u64) -> bool {
+        self.manual_claims.contains(&id)
+    }
+
     pub(super) fn hash_network_operator(&self, state: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         (self.tier as u8).hash(state);
@@ -3289,8 +3303,11 @@ impl Simulation {
                 _ => true,
             }
         });
+        let network = self.network_crew_active();
         rts.manual_claims.retain(|id| {
             self.order_actor_admits(*id) && !self.directly_piloted(*id)
+                && (!network || self.substrate.entities.get(*id).is_some_and(|unit|
+                    unit.owner() == rts.owner && unit.navigation.nav_com().is_some()))
         });
 
         let pending_mcv = self.pending_deploy_mcv_site(rts.owner, rules).or_else(|| {

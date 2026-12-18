@@ -26,6 +26,22 @@ impl Simulation {
         }
     }
 
+    /// A pilot can only steer mobile units of the shared House. A teammate's
+    /// claimed actor stays exclusive even if a selection predates the claim.
+    pub(super) fn pilot_navigation(&self, source: i8, cmd: &Command) -> bool {
+        let actor = match *cmd {
+            Command::Move { entity_id, .. } | Command::Stop { entity_id } => entity_id,
+            _ => return false,
+        };
+        self.substrate.entities.get(actor).is_some_and(|unit| {
+            self.command_sender_owner(source) == Some(unit.owner())
+                && unit.is_live_on_map() && !unit.death.is_dying()
+                && !unit.lift.swap_active()
+                && (self.network_pilot_actor(source) == Some(actor)
+                    || self.network_pilot_candidate(source, actor))
+        })
+    }
+
     /// Direct owner comparison for component fixtures.
     #[cfg(test)]
     pub(crate) fn entity_owned_by_id(&self, command_owner: &str, stable_id: u64) -> bool {
@@ -136,11 +152,10 @@ impl Simulation {
         command: &Command,
         rules: &RuleSet,
     ) -> bool {
-        if self.network_crew_active()
-            && self.network_local_fps_source().is_some()
+        if let Some(source) = self.network_local_fps_source()
             && !Self::pilot_command(command)
         {
-            return false;
+            return self.pilot_navigation(source, command);
         }
         if !self.session.has_custom_control_grants()
             || matches!(

@@ -280,7 +280,16 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
         if self.network_crew_active() {
-            if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd) {
+            // Permit only ordinary native Move packets to reach the decoder.
+            // Authorization below uses the decoded actor and authenticated source.
+            if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd)
+                && !matches!(cmd, Command::Move { .. } | Command::Stop { .. })
+                && !matches!(cmd, Command::SynchronizedRecord { record }
+                    if Some(record.house_id()) == sender
+                    && MegaMissionRecord::decode(record).is_some_and(|m|
+                        m.auxiliary == MegaMissionTarget::Null &&
+                        matches!(m.order, crate::sim::command::MegaMissionOrder::Move { .. })))
+            {
                 return false;
             }
             if let Command::SynchronizedRecord { record } = cmd
@@ -363,8 +372,18 @@ impl Simulation {
         };
         let granted_source =
             sender.and_then(|source| self.resolve_command_grant_source(command_owner, source));
+        let pilot_order = sender.is_some_and(|source| self.network_fps_source(source))
+            && !Self::pilot_command(cmd);
+        if pilot_order {
+            let source = sender.expect("checked pilot source");
+            if self.command_sender_owner(source) != self.interner.get(command_owner)
+                || !self.pilot_navigation(source, cmd)
+            {
+                return false;
+            }
+        }
         if (has_grants && sender.is_some() && granted_source.is_none())
-            || self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None)
+            || (!pilot_order && self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None))
         {
             return false;
         }
@@ -522,11 +541,7 @@ impl Simulation {
                             // A failed or repeated request must not interrupt an order.
                             self.assign_null_destination(id, rules, overlay_registry, frame_effects);
                             let _ = self.assign_target_represented(id, None, rules, frame_effects);
-                            if let Some(e) = self.substrate.entities.get_mut(id) {
-                                e.navigation.clear_nav_list();
-                                e.navigation.stop_moving();
-                                e.navigation.store_nav_com(None);
-                            }
+                            self.take_direct_steering(id, rules);
                         }
                         return accepted;
                     }
@@ -600,8 +615,8 @@ impl Simulation {
                 entity_id,
                 target_rx,
                 target_ry,
-            } => self
-                .apply_megamission_command(
+            } => {
+                let moved = self.apply_megamission_command(
                     *entity_id,
                     MissionType::Move,
                     None,
@@ -609,8 +624,12 @@ impl Simulation {
                     auxiliary,
                     rules,
                     frame_effects,
-                )
-                .accepted(),
+                ).accepted();
+                if moved && pilot_order {
+                    self.begin_pilot_path(*entity_id);
+                }
+                moved
+            }
             Command::MoveToObject {
                 entity_id,
                 target_id,
@@ -748,6 +767,12 @@ impl Simulation {
                 // `0x004C7639..0x004C7650`: an open-topped transport's riders
                 // let go of their targets too.
                 self.open_topped_passengers_take_target(*entity_id, None, rules, frame_effects);
+                if pilot_order {
+                    self.end_pilot_path(*entity_id);
+                    if self.is_network_hero(*entity_id) {
+                        self.take_direct_steering(*entity_id, rules);
+                    }
+                }
                 // `0x004C7655..0x004C765F`: only a Unit (vt+0x2C is 1) goes on
                 // to the miner arm and `0x004C769C..0x004C76AC`, which takes a
                 // Slave Miner off its hunt (`sim::slave_manager`). A selected

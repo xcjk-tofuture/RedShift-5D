@@ -85,10 +85,12 @@ pub(crate) fn in_game_key_edge(
     if locked && is_escape {
         resolution = hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::Options);
     }
-    // A network pilot cannot form RTS plans or run TypeSelect. Preserve
-    // the map and deploy keys even when those commands are rebound to F3/G.
+    // Pilots keep their tactical map, possession and deploy keys even
+    // when the RTS keyboard layout assigns them to another action.
     if edge.state.is_pressed() && !locked && !paused_at_event
         && (edge.physical == KeyCode::F3
+            || (edge.physical == KeyCode::KeyE && !state.match_state.input.hotkey_modifiers.alt_key()
+                && !state.match_state.input.hotkey_modifiers.control_key())
             || (edge.physical == KeyCode::KeyG && state.match_state.input.camera_3d.fps_active))
         && crate::app::input::control_modes::pilot_source(state).is_some()
     {

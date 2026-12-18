@@ -42,7 +42,9 @@ pub(super) fn queue_stop_for_selected(state: &mut AppState) {
         );
         return;
     }
-    if !super::commands::selection_input_has_capacity(state, selected_ids.len()) {
+    if !state.match_state.input.camera_3d.pilot_map
+        && !super::commands::selection_input_has_capacity(state, selected_ids.len())
+    {
         return;
     }
     // VERA ferry: Stop also ends the selected transports' routes.
@@ -99,7 +101,8 @@ pub(super) fn queue_stop_orders(
     let owner = sim.interner().resolve(owner).to_owned();
     // A qualifying Stop actor already passed the same tactical check as
     // the ordinary issue gate. Release the read before writing the OutList.
-    selected.retain(|&id| stop_qualifies(sim, &control, rules, id));
+    selected.retain(|&id| stop_qualifies(sim, &control, rules, id)
+        && sim.can_issue_local_command_with(&control, &Command::Stop { entity_id: id }, rules));
     for entity_id in selected {
         let payload = Command::Stop { entity_id };
         if super::commands::schedule_command_in_sim(sim, &owner, payload).is_none() {

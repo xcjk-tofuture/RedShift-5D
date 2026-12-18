@@ -94,7 +94,85 @@ impl Simulation {
         }
     }
 
+    /// Ordinary Stop keeps the step already paid for. Direct steering can
+    /// take a unit many cells away from that step, so on handoff release
+    /// its old reservation and force the next path to start at the unit.
+    pub(super) fn take_direct_steering(&mut self, actor: u64, rules: &RuleSet) {
+        use crate::rules::locomotor_type::LocomotorKind;
+        use crate::sim::movement::track_process::TrackFamily;
+        let Some(unit) = self.substrate.entities.get(actor) else { return };
+        if unit.lift.swap_active() || unit.active_tube().is_some() { return; }
+        if let Some(loco) = unit.locomotor.as_ref() {
+            let reserved = match loco.active_kind() {
+                LocomotorKind::Walk | LocomotorKind::Mech => loco.step_head().is_some(),
+                kind => TrackFamily::from_kind(kind).and_then(|f| loco.track_head(f)).is_some(),
+            };
+            if reserved {
+                self.locomotor_mark_all_occupation_bits(actor, false, rules.ares_form());
+            }
+        }
+        if let Some(unit) = self.substrate.entities.get_mut(actor) {
+            unit.navigation.clear_nav_list();
+            unit.navigation.stop_moving();
+            unit.navigation.store_nav_com(None);
+            unit.clear_live_path_head();
+            let Some(loco) = unit.locomotor.as_mut() else { return };
+            match loco.active_kind() {
+                LocomotorKind::Walk | LocomotorKind::Mech => {
+                    loco.set_step_head(None);
+                    loco.stop_walk();
+                }
+                kind => {
+                    if let Some(family) = TrackFamily::from_kind(kind)
+                        && let Some(mut progress) = loco.track_progress(family)
+                    {
+                        loco.store_track_head(family, None);
+                        loco.store_track_valid(family, false);
+                        loco.store_track_destination(family, None);
+                        progress.retire_selector();
+                        loco.store_track_progress(family, progress);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn begin_pilot_path(&mut self, actor: u64) {
+        let Some(unit) = self.substrate.entities.get(actor) else { return };
+        if !self.is_network_hero(actor) {
+            if let Some(ai) = self.crew.operators.get_mut(&unit.owner()) {
+                ai.reserve_walk(actor);
+            }
+            return;
+        }
+        self.crew.paths.insert(actor,
+            crate::sim::movement::ground_pose::position_world_xy(&unit.position));
+        if let Some(d) = self.network_drivers.0.values_mut().find(|d| d.actor == actor) {
+            d.motion = None;
+            d.moved = false;
+            d.repeat = None;
+            d.firing = false;
+            d.force = false;
+        }
+    }
+
+    pub(super) fn end_pilot_path(&mut self, actor: u64) {
+        self.crew.paths.remove(&actor);
+        if let Some(d) = self.network_drivers.0.values_mut().find(|d| d.actor == actor) {
+            d.motion = None;
+            d.moved = false;
+        }
+        if let Some(unit) = self.substrate.entities.get(actor)
+            && let Some(ai) = self.crew.operators.get_mut(&unit.owner())
+        {
+            ai.release_walk(actor);
+        }
+    }
+
     pub(super) fn retire_network_driver(&mut self, source: i8) {
+        if let Some(actor) = self.network_pilot_actor(source) {
+            self.crew.paths.remove(&actor);
+        }
         if let Some(mut driver) = self.network_drivers.0.remove(&source) {
             if driver.cooldown > 0 {
                 self.fps_parked_reloads.insert(
@@ -190,8 +268,13 @@ impl Simulation {
                 let xy = |world: &Simulation| world.substrate.entities.get(actor).map(|e|
                     crate::sim::movement::ground_pose::position_world_xy(&e.position));
                 let before = xy(world);
-                world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
-                driver.moved = before.zip(xy(world)).is_some_and(|(a, b)| a != b);
+                // A native Move and WASD must never both integrate one actor.
+                if let Some(previous) = world.crew.paths.get_mut(&actor) {
+                    driver.moved = before.is_some_and(|pos| std::mem::replace(previous, pos) != pos);
+                } else {
+                    world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
+                    driver.moved = before.zip(xy(world)).is_some_and(|(a, b)| a != b);
+                }
                 world.step_fps_driver(rules, registry, effects, false, Some(driver.moved));
                 if let Some((target, point, refreshed)) = driver.repeat {
                     let expiry = u32::from(world.crew_clock_hz()).div_ceil(10).max(5);
@@ -280,6 +363,10 @@ impl Simulation {
             };
             match input {
                 FpsInput::Move { x, z, facing } => {
+                    if world.crew.paths.remove(&actor).is_some() {
+                        world.assign_null_destination(actor, rules, registry, effects);
+                        world.take_direct_steering(actor, rules);
+                    }
                     if x == 0.0 && z == 0.0 {
                         driver.moved = false;
                     }

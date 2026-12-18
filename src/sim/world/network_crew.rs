@@ -26,6 +26,9 @@ pub(super) struct NetworkCrew {
     cooldown_hz: u16,
     seats: BTreeMap<i8, Seat>,
     heroes: BTreeMap<u64, i8>,
+    // An ordered cell move temporarily gives steering to the pathfinder.
+    // Keep possession, combat bonuses and AI exclusion intact on every peer.
+    pub(super) paths: BTreeMap<u64, [i32; 2]>,
     pub(super) operators: BTreeMap<InternedId, PlayerRts>,
     pub(super) orders: Vec<CommandEnvelope>,
     pub(super) planning_for: Option<InternedId>,
@@ -117,6 +120,10 @@ impl Simulation {
         self.crew.seats.get(&source).map_or(0, |seat| {
             seat.ready_at.saturating_sub(self.session.tick()) as u32
         })
+    }
+
+    pub fn network_tactical_move(&self, id: u64) -> bool {
+        self.crew.paths.contains_key(&id)
     }
 
     pub fn is_network_hero(&self, id: u64) -> bool {
@@ -311,12 +318,15 @@ impl Simulation {
     ) {
         let mut orders = std::mem::take(&mut self.crew.orders);
         for cmd in orders.drain(..) {
+            use crate::sim::command::Command;
+            let actor = match cmd.payload {
+                Command::Stop { entity_id } | Command::DeployMcv { entity_id } => Some(entity_id),
+                _ => cmd.payload.megamission_actor(),
+            };
             if !self.crew_alive(cmd.owner)
                 || !self.network_ai_operator(cmd.owner)
-                || cmd
-                    .payload
-                    .megamission_actor()
-                    .is_some_and(|id| self.is_network_hero(id))
+                || actor.is_some_and(|id| self.is_network_hero(id)
+                        || self.crew.operators.get(&cmd.owner).is_some_and(|ai| ai.walking_for_player(id)))
             {
                 continue;
             }
@@ -349,6 +359,7 @@ impl Simulation {
         self.crew.cooldown_hz.hash(h);
         self.crew.seats.hash(h);
         self.crew.heroes.hash(h);
+        self.crew.paths.hash(h);
         for (owner, driver) in &self.crew.operators {
             owner.hash(h);
             driver.hash_network_operator(h);

@@ -2951,7 +2951,9 @@ impl Simulation {
     /// Advance the FPS-controlled entity along its WASD velocity vector using authentic RA2
     /// unit speeds, vehicle hull/turret steering, wall collision, and playfield air-wall bounds.
     pub fn fps_is_walking(&self, entity_id: u64) -> bool {
-        let walking = if self.fps_controlled_entity == Some(entity_id) {
+        let walking = if self.fps_controlled_entity == Some(entity_id)
+            && !self.network_tactical_move(entity_id)
+        {
             self.fps_direct_move.is_some_and(|(vx, vz, _)| vx.hypot(vz) > 1e-3)
         } else {
             self.network_drivers.moved(entity_id)
