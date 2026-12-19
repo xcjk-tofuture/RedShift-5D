@@ -164,6 +164,8 @@ pub(crate) struct NetworkSetupProtocol {
     wol_verify: Option<crate::ui::wol_verify::WolVerifyDialog>,
     start_requested: bool,
     accept_eligible: bool,
+    /// Keep an explicit online vote through the host’s final roster publication.
+    online_ready_intent: bool,
     /// LAN5DD5E5/5DD690/5DD950: send admission, drain and reply phases.
     lan_go: Option<LanGoWait>,
     transfer_progress: Option<(u32, u32)>,
@@ -389,6 +391,7 @@ impl NetworkSetupProtocol {
             wol_verify: None,
             start_requested: false,
             accept_eligible: false,
+            online_ready_intent: false,
             lan_go: None,
             transfer_progress: None,
             return_after_notice: false,
@@ -614,7 +617,7 @@ pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) 
     let Some(launch) = state.match_state.session.network_setup() else { return };
     if source == launch.local_player_index { return; }
     let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
-    if leader != 254 && !launch.humans.iter()
+    if leader != 254 && !(leader == 253 && dialog(state).wol()) && !launch.humans.iter()
         .any(|h| h.raw_slot_index == Some(leader) && !h.is_observer())
         && !launch.opponents.iter().any(|a| a.raw_slot_index == leader)
     {
@@ -778,8 +781,7 @@ pub(crate) fn dialog(state: &AppState) -> SetupDialog {
     setup_dialog(state, state.match_state.session.host(), flavor)
 }
 
-/// The modern LAN room turns Accept into a Ready toggle. The modern
-/// online room leaves readiness to the service and omits the Page button.
+/// Both modern rooms turn Accept into a Ready toggle.
 pub(crate) fn setup_dialog(state: &AppState, host: bool, flavor: SetupFlavor) -> SetupDialog {
     let modern = match flavor {
         SetupFlavor::Wol => state

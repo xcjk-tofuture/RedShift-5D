@@ -121,6 +121,7 @@ pub(super) fn accept_enabled(state: &AppState) -> bool {
         return !session.host() && !protocol.locked
             && (session.network_player_ready(index)
                 || (protocol.accept_eligible && protocol.transfer_progress.is_none()
+                    && crate::app::shell_wol::local_choices_agreed(state)
                     && session.network_map_status(index) == Some(1)));
     }
     protocol.accept_eligible && !session.network_player_ready(index)
@@ -598,7 +599,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         let bare = several && human.is_none() && ai.is_none();
         if dialog.manual_ready() && !virtual_ai && let Some((index, player)) = human {
             let owner = if host { is_local } else {
-                lan_host.as_ref().map_or(row == 0, |name| name.eq_ignore_ascii_case(&player.name))
+                host_name.or(lan_host.as_deref()).map_or(row == 0, |name| name.eq_ignore_ascii_case(&player.name))
             };
             lan_status[visible_row] = Some(if owner { "房主" }
                 else if session.network_player_ready(index) { "已准备" } else { "未准备" });
@@ -809,10 +810,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     greyed: false,
                 })
             };
+            let group = launch.crew_members(row);
+            let ai_runs = launch.options.host_rules.coop.ai_rows & group != 0;
             if host {
                 add(CREW_OPERATOR, "由该玩家运营 RTS".to_owned());
+            } else if dialog.wol() && ai_runs {
+                add(CREW_OPERATOR, "接管本阵营 RTS".to_owned());
             }
-            if host || launch.crew_members(row).count_ones() == 1 {
+            let may_yield = if dialog.wol() {
+                !ai_runs && leader == row && group.count_ones() <= 4
+            } else {
+                group.count_ones() == 1
+            };
+            if host || may_yield {
                 add(CREW_AI, "电脑运营，全员 FPS".to_owned());
             }
             if show_crews {
@@ -864,7 +874,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             },
             visible,
             selected,
-            list_w: if host && !campaign && human.is_some() {
+            list_w: if (host || is_local && show_crews) && !campaign && human.is_some() {
                 210
             } else {
                 0

@@ -583,9 +583,10 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             // Original5E5E0A..5E5E1A combines the independent mapsame and
             // general-options flags. Map verification/K is already complete;
             // metadata or mode changes must also retire local acceptance.
-            let material = map_changed
+            let online_vote = dialog.manual_ready() && dialog.wol();
+            let material = map_changed || (online_vote && mode_changed)
                 || settings_materially_changed(
-                    &before,
+                    online_vote, &before,
                     state
                         .match_state
                         .session
@@ -1363,6 +1364,7 @@ pub(super) fn invalidate_local_acceptance(state: &mut AppState) -> anyhow::Resul
         .as_mut()
         .expect("setup owns protocol");
     protocol.start_requested = false;
+    protocol.online_ready_intent = false;
     if ready {
         protocol.requests.push(NetworkSetupRequest::Ready(false));
     }
@@ -1372,10 +1374,11 @@ pub(super) fn invalidate_local_acceptance(state: &mut AppState) -> anyhow::Resul
 /// MPGameOptions5E3D10's material-change report consumed by5E3AB0.
 /// Human color and AI color/difficulty are deliberately outside this test.
 /// VERA's room adds its own options: bridges, allying and the bans.
-fn settings_materially_changed(old: &SkirmishLaunchSession, new: &SkirmishLaunchSession) -> bool {
+fn settings_materially_changed(online_vote: bool, old: &SkirmishLaunchSession, new: &SkirmishLaunchSession) -> bool {
     let a = &old.options;
     let b = &new.options;
-    a.game_speed != b.game_speed
+    (online_vote && a.host_rules != b.host_rules)
+        || a.game_speed != b.game_speed
         || a.starting_credits != b.starting_credits
         || a.unit_count != b.unit_count
         || a.short_game != b.short_game
@@ -1391,20 +1394,25 @@ fn settings_materially_changed(old: &SkirmishLaunchSession, new: &SkirmishLaunch
             .humans
             .iter()
             .zip(&new.humans)
-            .any(|(a, b)| choices_material(&a.slot, &b.slot) || a.role != b.role)
+            .any(|(a, b)| choices_material(&a.slot, &b.slot, online_vote)
+                || a.role != b.role || (online_vote && a.name != b.name))
         || old.opponents.len() != new.opponents.len()
         || old.opponents.iter().zip(&new.opponents).any(|(a, b)| {
             a.raw_slot_index != b.raw_slot_index
                 || (!a.country_random && a.country != b.country)
-                || a.country_random != b.country_random
-                || a.start_position != b.start_position
+                || (a.country_random != b.country_random && !(online_vote && a.country_random))
+                || (a.start_position != b.start_position && !(online_vote
+                    && a.start_position == crate::skirmish_launch::LaunchStartPosition::Auto))
                 || a.team != b.team
         })
 }
-fn choices_material(a: &SkirmishLocalSlot, b: &SkirmishLocalSlot) -> bool {
+// Resolving an already accepted random country or automatic start is part
+// of online launch. A second manual vote here would stall start preparation.
+fn choices_material(a: &SkirmishLocalSlot, b: &SkirmishLocalSlot, online_vote: bool) -> bool {
     (!a.country_random && a.country != b.country)
-        || a.country_random != b.country_random
-        || a.start_position != b.start_position
+        || (a.country_random != b.country_random && !(online_vote && a.country_random))
+        || (a.start_position != b.start_position && !(online_vote
+            && a.start_position == crate::skirmish_launch::LaunchStartPosition::Auto))
         || a.team != b.team
 }
 
@@ -1420,12 +1428,14 @@ pub(crate) fn poll(state: &mut AppState) -> Option<Instant> {
     go.into_iter().chain(direct).min()
 }
 
-/// Online rooms require an automatic acknowledgement on every revision,
-/// including the final assignment at Start. LAN guests opt in explicitly.
+/// Only re-acknowledge after explicit consent, e.g. on final seat assignment.
 /// Quick Match and external launches have no setup dialog.
 fn auto_accept(state: &mut AppState) {
     let dialog = super::dialog(state);
-    if !dialog.modern
+    if !state.frontend.network_setup_protocol.as_ref().is_some_and(|p| p.online_ready_intent)
+        || state.match_state.session.network_setup().is_none_or(|launch|
+            state.match_state.session.network_player_ready(launch.local_player_index))
+        || !dialog.modern
         || !dialog.wol()
         || dialog.host
         || super::quick_match(state)

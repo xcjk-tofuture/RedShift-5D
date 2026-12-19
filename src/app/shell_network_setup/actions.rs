@@ -259,8 +259,21 @@ pub(super) fn publish_crew(
 /// Resolve an authenticated peer request or the host's own choice.
 pub(super) fn assign_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::Result<()> {
     anyhow::ensure!(super::crew_editable(state) && state.match_state.session.host(), "房间已锁定");
+    let online = super::dialog(state).wol();
     let session = &mut state.match_state.session;
     let launch = session.network_setup().context("no setup")?;
+    // Online guests may take over their own AI, or yield their own operator seat.
+    // Keep all linked pilots in the same House when changing its operator.
+    if (leader == 253 || leader == 254) && online {
+        let group = launch.crew_members(row);
+        let ai = launch.options.host_rules.coop.ai_rows & group != 0;
+        let owner = launch.crew_leader_row(row) == Some(row);
+        anyhow::ensure!(group != 0 && if leader == 253 { ai } else { !ai && owner },
+            "不能替换其他玩家的运营席");
+        if group.count_ones() > 1 || leader == 253 {
+            return edit_crew(state, row, if ai { CREW_OPERATOR } else { CREW_AI });
+        }
+    }
     let (leader, ai) = if leader == 254 {
         anyhow::ensure!(launch.crew_members(row).count_ones() == 1, "切换运营方需要房主操作");
         (row, true)
@@ -626,6 +639,11 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
         let target = if value == CREW_SOLO { combo.row } else { (value - CREW_TRANSFER) as u8 };
         return choose_crew(state, combo.row, target);
     }
+    if column == SetupColumn::Player && matches!(value, CREW_OPERATOR | CREW_AI)
+        && !state.match_state.session.host() && super::dialog(state).wol()
+    {
+        return choose_crew(state, combo.row, if value == CREW_OPERATOR { 253 } else { 254 });
+    }
     if column == SetupColumn::Player && (CREW_OPERATOR..=CREW_DEFAULTS).contains(&value) {
         return edit_crew(state, combo.row, value);
     }
@@ -956,6 +974,7 @@ pub(super) fn accept(state: &mut AppState) -> anyhow::Result<()> {
     if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.start_requested = false;
         if current.dialog.manual_ready() {
+            protocol.online_ready_intent = current.dialog.wol() && ready;
             protocol.requests.retain(|r| !matches!(r, NetworkSetupRequest::Ready(_)));
         }
     }

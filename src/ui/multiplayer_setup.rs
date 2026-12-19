@@ -585,7 +585,7 @@ impl SetupDialog {
         }
     }
     pub(crate) const fn manual_ready(self) -> bool {
-        self.modern && !self.wol()
+        self.modern
     }
     pub(crate) const fn wol(self) -> bool {
         matches!(self.flavor, SetupFlavor::Wol)
@@ -652,8 +652,7 @@ pub(crate) const WOL_GUEST_PAGE: MenuPageSpec = MenuPageSpec {
     ],
     back: WOL_BACK,
 };
-/// LAN guests have Ready above Game Options. Online guests have Game
-/// Options and Lobby. Hosts keep Start above Game Options and Choose Map.
+/// Guests have Ready above Game Options. Online guests also have Lobby.
 const GAME_OPTIONS_BUTTON: MenuPageButtonSpec =
     MenuPageButtonSpec::new(GAME_OPTIONS, 0, "GUI:GameOptions", "");
 const MODERN_HOST_PAGE: MenuPageSpec = MenuPageSpec {
@@ -675,8 +674,9 @@ const LOBBY_BUTTON: MenuPageButtonSpec = MenuPageButtonSpec::new(LOBBY, 0, "VERA
 /// VERA's online room adds Lobby under its other buttons.
 const MODERN_WOL_GUEST_PAGE: MenuPageSpec = MenuPageSpec {
     stacked: &[
-        GAME_OPTIONS_BUTTON.at(WOL_GUEST_PAGE.stacked[0].dlu_top),
-        LOBBY_BUTTON.at(WOL_GUEST_PAGE.stacked[1].dlu_top),
+        WOL_GUEST_PAGE.stacked[0],
+        GAME_OPTIONS_BUTTON.at(WOL_GUEST_PAGE.stacked[1].dlu_top),
+        LOBBY_BUTTON.at(2 * WOL_GUEST_PAGE.stacked[1].dlu_top - WOL_GUEST_PAGE.stacked[0].dlu_top),
     ],
     ..WOL_GUEST_PAGE
 };
@@ -3149,8 +3149,9 @@ mod tests {
             let accept = native.remove(&ACCEPT).unwrap();
             native.remove(&PAGE);
             if flavor == SetupFlavor::Wol {
-                native.insert(GAME_OPTIONS, accept);
-                native.insert(LOBBY, accept.translate(0, accept.h));
+                native.insert(ACCEPT, accept);
+                native.insert(GAME_OPTIONS, accept.translate(0, accept.h));
+                native.insert(LOBBY, accept.translate(0, 2 * accept.h));
             } else {
                 let start = buttons(true, flavor, false);
                 let step = start[&CHOOSE_MAP].y - start[&START].y;
