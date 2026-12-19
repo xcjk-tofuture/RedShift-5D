@@ -117,3 +117,26 @@ test('source index cannot impersonate another raw seat or adjust another AI', ()
   invalid(() => validateChoices(crew(2, false), 'Player1', request));
   assert.equal(send({...request, slot:{...o.launch.humans[0].slot, crew_leader:9}}), true);
 });
+
+test('first preferences can precede roster, but crew operations need a seat', () => {
+  const o = crew();
+  const slot = {...o.launch.humans[1].slot, team:'None', start_position:'Auto'};
+  const pref = {row:1, observer:false, slot};
+  assert.equal(validateChoices(undefined,'Player1',pref),true);
+  invalid(()=>validateChoices(undefined,'Player1',{...pref,slot:{...slot,crew_leader:0}}));
+});
+
+test('guests may take their own AI or yield their own RTS without replacing a human', () => {
+  const choose = (o,row,leader) => validateChoices(o,'Player'+row,{
+    row, observer:false, slot:{...o.launch.humans[row].slot,crew_leader:leader}
+  });
+  assert.equal(choose(crew(),1,253), true);
+  assert.equal(choose(crew(2,false),0,254), true);
+  invalid(()=>choose(crew(2,false),1,253));
+  invalid(()=>choose(crew(2,false),1,254));
+  invalid(()=>choose(crew(5,false),0,254));
+  const o=crew(3,false);
+  o.launch.humans[2].role='Observer';
+  assert.equal(validateChoices(o,'Player2',{row:2,observer:true,
+    slot:{...o.launch.humans[2].slot,crew_leader:0}}),true);
+});

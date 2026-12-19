@@ -95,7 +95,11 @@ async function play(remote) {
     const bytes=randomBytes(32773);
     const d=digest(bytes);
     Object.assign(options.map_metadata,{source_sha256:d,byte_length:bytes.length});
-    const {revision}=assertEvent(await a.cmd('options',{options}),'options');
+    const slot=options.launch.humans[1].slot;
+    await b.cmd('choices',{row:1,slot,observer:false});
+    const published=await a.cmd('options',{options});
+    assert.equal(assertEvent(published,'choices').from,users[1]);
+    const {revision}=assertEvent(published,'options');
     for(const offset of [0,32768])await a.cmd('map_upload',{offset,byte_length:bytes.length,
       digest:d,data:bytes.subarray(offset,offset+32768).toString('base64url')});
     for(const offset of [0,32768])assert.ok(decode((await b.download(d,offset)).data)
@@ -106,6 +110,13 @@ async function play(remote) {
       await cmd('map_status',{...agree,status:1});
       await cmd('ready',{...agree,ready:true});
     }
+    await b.cmd('ready',{...agree,ready:false});
+    await b.cmd('choices',{row:1,slot:{...slot,crew_leader:254},observer:false});
+    const responses=await a.cmd('ladder',{names:users});
+    assert.equal(assertEvent(responses,'choices').slot.crew_leader,254);
+    assertEvent(responses,'ladder');
+    await assert.rejects(a.cmd('start',{...agree,users}),/not_ready/);
+    await b.cmd('ready',{...agree,ready:true});
     const invalid=structuredClone(options);
     invalid.map_metadata.byte_length++;
     await assert.rejects(a.cmd('options',{options:invalid}),/invalid_options/);
@@ -129,8 +140,11 @@ async function play(remote) {
     const timing=assertEvent(await b.cmd('latency_ready',{...match,pings:[{source_index:0,round_trip_ms:60}]}),'timing_confirmed');
     assert.equal(timing.match_id,first.match_id);
     assertEvent(await a.cmd('renew_relay',match),'relay_renewed');
-    await b.cmd('finish',{...match,back_to_room:true});
-    assertEvent(await a.cmd('finish',{...match,back_to_room:true}),'room_reopened');
+    assertEvent(await b.cmd('finish',{...match,back_to_room:true}),'channel_left');
+    assertEvent(await b.cmd('join',{channel:'Lob_41_2',key:''}),'joined');
+    assertEvent(await a.cmd('renew_relay',match),'relay_renewed');
+    const reopened=assertEvent(await a.cmd('finish',{...match,back_to_room:true}),'room_reopened');
+    assert.deepEqual(reopened.members.map(m=>m.name),users.slice(0,1));
   }finally{
     for(const s of sockets)s.close();
     for(const cmd of clients)await cmd('logout').catch(()=>{});

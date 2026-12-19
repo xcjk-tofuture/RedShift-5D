@@ -211,19 +211,37 @@ export function validateChoices(options, nickname, payload) {
   const {row, slot, observer: watching} = payload;
   const launch = options?.launch;
   const h = launch?.humans.find(p => p.name === nickname);
-  check(h && isRow(row) && row === h.raw_slot_index && isBool(watching));
+  check(isRow(row) && isBool(watching) && isObject(slot));
+  const crewChange = 'crew_leader' in slot || 'crew_difficulty' in slot;
+  // On admission the desktop sends initial preferences before the host publishes
+  // a seat. The host resolves preferences by authenticated nickname, never by row.
+  if (!h || h.raw_slot_index === null) {
+    check(!crewChange && slot.start_position === 'Auto' && slot.team === 'None');
+    checkSlot(slot, seats);
+    return true;
+  }
+  check(row === h.raw_slot_index);
   checkSlot(slot, options.map_metadata.player_capacity, ['crew_leader','crew_difficulty']);
-  if ('crew_leader' in slot || 'crew_difficulty' in slot) {
-    check(!watching && !observer(h));
+  if (crewChange) {
+    check(watching === observer(h));
     const leader = slot.crew_leader;
     const crews = groups(launch);
     const mine = crews.find(c => c.members.includes(h));
+    if (watching) {
+      // Joining an existing crew is legal even if all independent starts are full.
+      const target = crews.find(c => c.leader.raw_slot_index === leader);
+      check(!('crew_difficulty' in slot) && (launch.opponents.some(a => a.raw_slot_index === leader)
+        || (target && target.members.length < (target.ai ? 4 : 5))));
+      return true;
+    }
     check(mine);
     if ('crew_difficulty' in slot) {
       check(levels.includes(slot.crew_difficulty) && mine.leader.raw_slot_index === leader &&
         (launch.options.host_rules?.coop?.ai_rows & (1 << leader)));
+    } else if (leader === 253) {
+      check(mine.ai);
     } else if (leader === 254) {
-      check(mine.members.length === 1);
+      check(!mine.ai && mine.leader === h && mine.members.length <= 4);
     } else {
       const target = crews.find(c => c.leader.raw_slot_index === leader);
       check(leader === row || launch.opponents.some(a => a.raw_slot_index === leader) ||

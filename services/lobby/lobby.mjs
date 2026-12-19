@@ -102,10 +102,26 @@ export class Lobby {
   leave(s) {
     const r=s.room;
     if(!r)return;
+    if(r.match?.stage==='playing' && r.host!==s){
+      this.departGuest(r,s);
+      return;
+    }
     if(r.host===s || r.match){this.close(r);return;}
     r.players.delete(s);s.room=null;emit(s,'channel_left');
     if(r.host)reset(r);
     each(r,'member_left',{name:s.name});
+  }
+  departGuest(r,s) {
+    // Never renumber relay sources after launch. Detach only the lobby seat.
+    r.match.ended.add(s);
+    r.players.delete(s);
+    s.room=null;
+    emit(s,'channel_left');
+    if(r.match.ended.size===r.match.users.length)this.reopen(r);
+  }
+  reopen(r) {
+    r.match=null;r.options=null;reset(r);
+    for(const u of r.players)joined(u,'room_reopened');
   }
   sweep() {
     for(const r of this.rooms.values()) {
@@ -155,6 +171,7 @@ export class Lobby {
     if(op==='leave'){this.leave(s);return;}
     if(op==='set_locale'){check(Number.isInteger(p.locale));s.locale=p.locale;return;}
     if(op==='ping')return;
+    if(op==='ladder')return emit(s,'ladder',{season:null,records:[],high_scores:[]});
     if(op==='buddies')return emit(s,'buddies',{names:[]});
     if(op==='locales')return emit(s,'locales',{locales:[...(r?.players??[])].map(v=>({name:v.name,locale:v.locale}))});
     if(op==='create'||op==='join') {
@@ -176,7 +193,7 @@ export class Lobby {
       check(!dest.password||typeof p.key==='string'&&sha(p.key)===dest.password,'room_password',403);
       check(dest.players.size<dest.info.max_users,'room_full',409);
       if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
-      s.room=dest;
+      s.room=dest;s.initialChoice=true;
       if(dest.host) reset(dest);
       each(dest,'member_joined',{member:member(s)});
       dest.players.add(s); joined(s,create?'created':'joined');
@@ -227,7 +244,20 @@ export class Lobby {
       return;
     }
     if(op==='choices'){
-      checked(validateChoices,r.options,s.name,p);emit(r.host,'choices',{...p,from:s.name});return;
+      // A guest's first automatic preferences can race the host assigning a
+      // different row. Resolve that one message by membership, never by row.
+      const initial=s.initialChoice && p.slot?.start_position==='Auto' && p.slot?.team==='None'
+        && !Object.hasOwn(p.slot,'crew_leader') && !Object.hasOwn(p.slot,'crew_difficulty');
+      const seat=r.options?.launch.humans.find(h=>h.name===s.name)?.raw_slot_index;
+      if(initial && Number.isInteger(seat))p.row=seat;
+      checked(validateChoices,r.options,s.name,p);
+      s.initialChoice=false;
+      const vote=r.votes.get(s);
+      if(vote?.ready){
+        vote.ready=false;
+        each(r,'ready',{from:s.name,ready:false,revision:r.revision});
+      }
+      emit(r.host,'choices',{...p,from:s.name});return;
     }
     if(op==='map_upload'){
       host();const m=r.map;
@@ -319,10 +349,8 @@ export class Lobby {
       if(m.stage!=='playing'){
         r.match=null;each(r,'start_rejected',{message:'A player cancelled the game start.'});return;
       }
-      if(m.ended.size===m.users.length){
-        r.match=null;r.options=null;reset(r);
-        for(const u of r.players)joined(u,'room_reopened');
-      }
+      if(m.ended.size===m.users.length)this.reopen(r);
+      else if(s!==r.host)this.departGuest(r,s);
     }
   }
 }
