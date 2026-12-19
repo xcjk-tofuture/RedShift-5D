@@ -106,6 +106,9 @@ async function play(remote) {
       await cmd('map_status',{...agree,status:1});
       await cmd('ready',{...agree,ready:true});
     }
+    const invalid=structuredClone(options);
+    invalid.map_metadata.byte_length++;
+    await assert.rejects(a.cmd('options',{options:invalid}),/invalid_options/);
     await assert.rejects(a.cmd('start',{...agree,users,rules_digest:digest('wrong')}),/agreement_mismatch/);
     const first=assertEvent(await a.cmd('start',{...agree,users}),'game_started');
     const second=assertEvent(await b.cmd('locales',{names:users}),'game_started');
@@ -135,4 +138,3 @@ async function play(remote) {
 }
 test('two guests, map transfer, agreement, start, renewal and rematch',()=>play(false));
 test('opt-in HTTPS and UDP round trip',{skip:!addr},()=>play(true));
-

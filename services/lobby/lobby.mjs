@@ -154,6 +154,7 @@ export class Lobby {
     const r=s.room;
     if(op==='leave'){this.leave(s);return;}
     if(op==='set_locale'){check(Number.isInteger(p.locale));s.locale=p.locale;return;}
+    if(op==='ping')return;
     if(op==='buddies')return emit(s,'buddies',{names:[]});
     if(op==='locales')return emit(s,'locales',{locales:[...(r?.players??[])].map(v=>({name:v.name,locale:v.locale}))});
     if(op==='create'||op==='join') {
@@ -168,7 +169,7 @@ export class Lobby {
         check(info.kind===41 && Number.isInteger(info.max_users)&&info.max_users>=1&&info.max_users<=30);
         check(typeof (p.key??'')==='string' && (p.key??'').length<=128 && !p.ranked);
         check(typeof info.ex_info==='string' && info.ex_info.length<=2048);
-        dest={host:s,info:{...info,name},players:new Set(),revision:0,votes:new Map(),password:p.key?sha(p.key):null};
+        dest={host:s,info:{kind:41,name,max_users:info.max_users,ex_info:info.ex_info},players:new Set(),revision:0,votes:new Map(),password:p.key?sha(p.key):null};
         this.rooms.set(name,dest);
       }
       check(dest && !dest.match,'room_unavailable',409);
@@ -207,11 +208,18 @@ export class Lobby {
     if(op==='options'){
       host();const o=p.options;
       checked(validateOptions,o,names,s.name);
+      const md=o.map_metadata;
+      // Validate before publishing a new revision or invalidating anyone's vote.
+      if(r.map?.digest===md.source_sha256) {
+        check(r.map.bytes.length===md.byte_length,'invalid_options');
+      } else {
+        let total=md.byte_length;
+        for(const room of this.rooms.values())if(room!==r)total+=room.map?.bytes.length??0;
+        check(total<=64*1024*1024,'service_full',503);
+        r.map={digest:md.source_sha256,bytes:Buffer.alloc(md.byte_length),size:0,done:false};
+      }
       if(!isDeepStrictEqual(o,r.options))reset(r);
       r.options=o;
-      const md=o.map_metadata;
-      if(r.map?.digest!==md.source_sha256)r.map={digest:md.source_sha256,bytes:Buffer.alloc(md.byte_length),size:0,done:false};
-      check(r.map.bytes.length===md.byte_length,'invalid_options');
       for(const u of r.players)if(o.launch.humans.some(h=>h.name===u.name)){
         emit(u,'options',{revision:r.revision,options:o});
         if(r.map.done)emit(u,'map_available',{digest:r.map.digest,byte_length:md.byte_length});
@@ -238,6 +246,8 @@ export class Lobby {
     }
     check(r.options && p.revision===r.revision,'stale_revision',409);
     if(op==='map_status'||op==='ready'){
+      if(op==='ready')check(typeof p.ready==='boolean');
+      else check([0,1,2].includes(p.status));
       const vote=r.votes.get(s)??{};
       const positive=op==='ready'?p.ready:p.status===1;
       if(positive){
@@ -248,8 +258,8 @@ export class Lobby {
         if(vote.proof && !isDeepStrictEqual(vote.proof,proof(p)))vote.ready=false;
         vote.proof=proof(p);
       }
-      if(op==='ready'){check(typeof p.ready==='boolean');vote.ready=p.ready;}
-      else {check([0,1,2].includes(p.status));vote.status=p.status;if(p.status!==1)vote.ready=false;}
+      if(op==='ready')vote.ready=p.ready;
+      else {vote.status=p.status;if(p.status!==1)vote.ready=false;}
       r.votes.set(s,vote);
       each(r,op,{from:s.name,ready:vote.ready,status:vote.status,revision:r.revision});
       return;
@@ -263,7 +273,7 @@ export class Lobby {
       for(const u of users){
         const v=r.votes.get(u);
         check(v?.ready&&v.status===1,'not_ready',409);
-        check(isDeepStrictEqual(v.proof,proof(p)),'agreement_mismatch',409);
+        check(isDeepStrictEqual(v.proof,proof({...p,map_digest:p.map_digest??r.map.digest})),'agreement_mismatch',409);
       }
       check([...this.rooms.values()].filter(v=>v.match).length<4,'service_full',503);
       const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users,payload:token(),
