@@ -3419,7 +3419,8 @@ impl Simulation {
             let steer = vz * ax - vx * az;
             let unit = self.substrate.entities.get_mut(id).expect("live pilot");
             let heading = unit.body_facing.current(binary_frame);
-            let max_turn = i32::from(body_rot) * 96;
+            // Double direct-control track steering without changing wheels or turrets.
+            let max_turn = i32::from(body_rot) * if speed_type == SpeedType::Track { 192 } else { 96 };
             let manual_turn = steer.abs() > 0.20;
             let turn = if manual_turn {
                 // A/D override mouse steering, including during a reverse arc.

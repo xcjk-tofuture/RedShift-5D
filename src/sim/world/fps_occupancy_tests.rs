@@ -362,7 +362,8 @@ fn fps_mouse_steering_turns_the_moving_hull_and_leaves_it_parked_at_rest() {
         let after = xy(&sim);
         let next = sim.entities().get(tank).unwrap().body_facing.current(frame);
         let turn = next.wrapping_sub(heading);
-        if heading != 0 { assert!((1..=24 * 96).contains(&turn)); }
+        let cap = u16::from(fps_body_rot_from(rules.object("MTNK"))) * 192;
+        assert_eq!(turn, cap.min(0_u16.wrapping_sub(heading)));
         let [hx, hz] = Simulation::fps_hull_axis(next);
         let dx = (after[0] - before[0]) as f32;
         let dz = (after[1] - before[1]) as f32;
