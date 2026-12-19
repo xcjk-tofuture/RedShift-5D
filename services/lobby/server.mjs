@@ -1,0 +1,69 @@
+import http from 'node:http';
+import {readFileSync} from 'node:fs';
+import {isIPv4} from 'node:net';
+import {Lobby,requireOk as check} from './lobby.mjs';
+
+const env=process.env;
+const hex=readFileSync(env.CREDENTIALS_DIRECTORY+'/relay-ticket-key','utf8').trim();
+const [ip,port,...extra]=(env.RELAY_ADDRESS??'').split(':');
+if(!/^[\da-f]{64}$/i.test(hex)||!isIPv4(ip)||!/^\d+$/.test(port)||!+port||+port>65535||extra.length||!env.VERA_BUILD)
+  throw new Error('Bad lobby configuration');
+const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD);
+setInterval(()=>lobby.sweep(),5000).unref();
+
+async function body(req) {
+  let n=0;const data=[];
+  for await(const chunk of req){n+=chunk.length;check(n<=65536,'too_large',413);data.push(chunk);}
+  const value=JSON.parse(Buffer.concat(data).toString('utf8'));
+  check(value && typeof value==='object' && !Array.isArray(value));
+  return value;
+}
+const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHeaderSize:8192},async(req,res)=>{
+  let op='http';
+  const send=(status,v)=>{
+    res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});
+    res.end(JSON.stringify(v));
+  };
+  try{
+    const {pathname:path,searchParams:q}=new URL(req.url,'http://localhost');
+    const post=req.method==='POST';
+    check(post||req.method==='GET');
+    if(path==='/healthz')return send(200,{status:'ok'});
+    if(path==='/v1/stats')return send(200,{online:lobby.sessions.size,in_game:[...lobby.sessions.values()].filter(s=>s.room?.match).length,open_games:lobby.list(41).channels.length,games_24h:0,games_total:0});
+    if(post&&path==='/v1/sessions'){
+      op='login';return send(200,lobby.login(await body(req),req.headers['vera-build']));
+    }
+    const s=lobby.sessions.get(/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization??'')?.[1]);
+    check(s,'unauthorized',401);
+    s.seen=Math.floor(Date.now()/1000);
+    if(post&&path==='/v1/commands'){
+      const b=await body(req);
+      if(/^[a-z_]{1,25}$/.test(b.operation))op=b.operation;
+      const limit={start:6,renew_relay:8,chat:30,create:10}[op];
+      if(Number.isInteger(limit)){
+        s.rate??=new Map();
+        const recent=(s.rate.get(op)??[]).filter(t=>t>s.seen-60);
+        check(recent.length<limit,'rate_limited',429);
+        s.rate.set(op,[...recent,s.seen]);
+      }
+      const batch=lobby.command(s,b);
+      if(['create','join','start','relay_ready','latency_ready','finish','renew_relay','leave'].includes(op))
+        console.info(op,s.room?.match?.stage??'idle',s.room?.players.size??0);
+      return send(200,batch);
+    }
+    if(!post){
+      if(path==='/v1/channels')return send(200,lobby.list(Number(q.get('kind'))));
+      if(path==='/v1/events')return send(200,lobby.batch(s,Number(q.get('after'))));
+      if(path==='/v1/matches')return send(200,{matches:[]});
+      const m=/^\/v1\/maps\/([a-f0-9]{64})$/.exec(path);
+      if(m)return send(200,lobby.map(s,m[1],Number(q.get('offset'))));
+    }
+    return send(404,{error:{code:'not_found',message:'Not available in this playtest.'}});
+  }catch(e){
+    const status=Number.isInteger(e.status)?e.status:400;
+    const code=e.status?e.code:'invalid_request';
+    console.warn('rejected',op,status,code);
+    send(status,{error:{code,message:code==='no_account'?'Guest play only.':code}});
+  }
+});
+server.listen(8787,'127.0.0.1');
