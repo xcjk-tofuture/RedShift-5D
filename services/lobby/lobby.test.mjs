@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { randomBytes, createHash, createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createSocket } from 'node:dgram';
+import { once } from 'node:events';
+import { Lobby } from './lobby.mjs';
+
+const fixture = new URL('../../tests/fixtures/lobby/options.json', import.meta.url);
+const digest = data => createHash('sha256').update(data).digest('hex');
+const decode = data => Buffer.from(data, 'base64url');
+const addr = process.env.TEST_LOBBY;
+const version = process.env.TEST_BUILD ?? 'local';
+const assertEvent = (events,kind) => {
+  const entry=events.find(e=>e.kind===kind);
+  assert.ok(entry, 'missing '+kind);
+  return entry.payload;
+};
+
+// Exercise the real relay using only the grant returned to an ordinary guest.
+async function hop(grant, sockets) {
+  const [ip,port]=grant.address.split(':');
+  assert.equal(ip,new URL(addr).hostname);
+  assert.equal(port,'5000');
+  const socket=createSocket('udp4');
+  sockets.push(socket);
+  socket.connect(+port,ip);
+  await once(socket,'connect');
+  let seq=0, session=0;
+  function tag(side,b) {
+    return createHmac('sha256',decode(grant.packet_key))
+      .update('VERA20k relay '+side+' v3\0').update(b).digest().subarray(0,4);
+  }
+  function send(kind,...payload) {
+    const h=Buffer.alloc(9);
+    h[0]=96+kind;
+    h.writeUInt32LE(session,1);
+    h.writeUInt32LE(++seq,5);
+    const body=Buffer.concat([h,...payload]);
+    socket.send(Buffer.concat([body,tag('client',body)]));
+  }
+  async function receive(kind) {
+    const [data]=await once(socket,'message',{signal:AbortSignal.timeout(4000)});
+    assert.ok(tag('server',data.subarray(0,-4)).equals(data.subarray(-4)));
+    assert.equal(data[0],96+kind);
+    if(kind===1)session=data.readUInt32LE(1);
+    assert.equal(data.readUInt32LE(1),session);
+    return data.subarray(9,-4);
+  }
+  const ticket=decode(grant.ticket);
+  send(0,ticket);
+  const cookie=await receive(0);
+  send(1,ticket,cookie);
+  await receive(1);
+  assert.ok(session);
+  return {send,receive};
+}
+
+async function play(remote) {
+  const server=new Lobby(randomBytes(32),'127.0.0.1:5000',version);
+  const sockets=[], clients=[];
+  const suffix=randomBytes(5).toString('hex');
+  const users=['Qa'+suffix,'Qb'+suffix];
+  async function request(path,data,token) {
+    const headers={'Vera-Build':version,'Content-Type':'application/json'};
+    if(token)headers.Authorization='Bearer '+token;
+    const res=await fetch(addr+'/v1/'+path,{method:data?'POST':'GET',headers,
+      body:JSON.stringify(data),signal:AbortSignal.timeout(7000),redirect:'error'});
+    const output=await res.json();
+    if(!res.ok)throw new Error((data?.operation??path)+' '+res.status+' '+output.error?.code);
+    return output;
+  }
+  async function login(nickname) {
+    const body={nickname,protocol:4};
+    const {token}=remote?await request('sessions',body):server.login(body,version);
+    const s=server.sessions.get(token);
+    let after=0,id=0;
+    const cmd=async(operation,payload={})=>{
+      const b={operation,payload,after,request_id:String(++id)};
+      const batch=remote?await request('commands',b,token):server.command(s,b);
+      after=batch.cursor;
+      return batch.events;
+    };
+    clients.push(cmd);
+    return {cmd,download:(d,offset)=>remote?request('maps/'+d+'?offset='+offset,undefined,token):server.map(s,d,offset)};
+  }
+  try {
+    const a=await login(users[0]), b=await login(users[1]);
+    const channel={kind:41,name:users[0],max_users:2,users:1,ex_info:''};
+    const key=randomBytes(8).toString('hex');
+    await a.cmd('create',{channel,key});
+    await b.cmd('join',{channel:channel.name,key});
+    const options=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+    options.launch.humans.forEach((h,i)=>h.name=users[i]);
+    const bytes=randomBytes(32773);
+    const d=digest(bytes);
+    Object.assign(options.map_metadata,{source_sha256:d,byte_length:bytes.length});
+    const {revision}=assertEvent(await a.cmd('options',{options}),'options');
+    for(const offset of [0,32768])await a.cmd('map_upload',{offset,byte_length:bytes.length,
+      digest:d,data:bytes.subarray(offset,offset+32768).toString('base64url')});
+    for(const offset of [0,32768])assert.ok(decode((await b.download(d,offset)).data)
+      .equals(bytes.subarray(offset,offset+32768)));
+    const agree={revision,version,rules_digest:digest('test'),map_digest:d,
+      effective_map_digest:options.map_metadata.effective_digest,staging_digest:''};
+    for(const cmd of clients){
+      await cmd('map_status',{...agree,status:1});
+      await cmd('ready',{...agree,ready:true});
+    }
+    await assert.rejects(a.cmd('start',{...agree,users,rules_digest:digest('wrong')}),/agreement_mismatch/);
+    const first=assertEvent(await a.cmd('start',{...agree,users}),'game_started');
+    const second=assertEvent(await b.cmd('locales',{names:users}),'game_started');
+    assert.equal(first.match_id,second.match_id);
+    const match={match_id:first.match_id};
+    if(remote){
+      const h=await hop(first.relay,sockets), g=await hop(second.relay,sockets);
+      const payload=randomBytes(32);
+      h.send(2,Buffer.from([1]),payload);
+      assert.ok((await g.receive(2)).equals(Buffer.concat([Buffer.from([0]),payload])));
+      g.send(2,Buffer.from([0]),payload);
+      assert.ok((await h.receive(2)).equals(Buffer.concat([Buffer.from([1]),payload])));
+      console.log('Both public UDP hops authenticated and exchanged data');
+    }
+    await a.cmd('relay_ready',match);
+    assertEvent(await b.cmd('relay_ready',match),'start_confirmed');
+    await a.cmd('latency_ready',{...match,pings:[{source_index:1,round_trip_ms:50}]});
+    const timing=assertEvent(await b.cmd('latency_ready',{...match,pings:[{source_index:0,round_trip_ms:60}]}),'timing_confirmed');
+    assert.equal(timing.match_id,first.match_id);
+    assertEvent(await a.cmd('renew_relay',match),'relay_renewed');
+    await b.cmd('finish',{...match,back_to_room:true});
+    assertEvent(await a.cmd('finish',{...match,back_to_room:true}),'room_reopened');
+  }finally{
+    for(const s of sockets)s.close();
+    for(const cmd of clients)await cmd('logout').catch(()=>{});
+  }
+}
+test('two guests, map transfer, agreement, start, renewal and rematch',()=>play(false));
+test('opt-in HTTPS and UDP round trip',{skip:!addr},()=>play(true));
+
