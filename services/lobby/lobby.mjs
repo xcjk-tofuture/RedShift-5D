@@ -68,17 +68,18 @@ export class Lobby {
   sessions=new Map();
   rooms=new Map();
   public={info:{name:publicName,kind:0,max_users:32},players:new Set()};
-  constructor(key,address,build) {
-    this.key=key; this.address=address; this.build=build;
+  constructor(key,address,build,previousBuild) {
+    this.key=key; this.address=address;
+    this.builds=new Set([build,previousBuild].filter(Boolean));
   }
   login(body,build) {
     const {nickname:name,protocol}=body;
-    check(protocol===4 && build===this.build,'upgrade_required',426);
+    check(protocol===4 && this.builds.has(build),'upgrade_required',426);
     check(Object.keys(body).every(k=>['nickname','protocol'].includes(k)),'no_account',404);
     check(typeof name==='string' && /^[a-z0-9_-]{1,24}$/i.test(name));
     check(this.sessions.size<32,'service_full',503);
     check(![...this.sessions.values()].some(p=>p.name.toLowerCase()===name.toLowerCase()),'name_unavailable',409);
-    const s={name,id:randomUUID(),bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
+    const s={name,build,id:randomUUID(),bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
       floor:0,requests:new Map(),room:null,locale:0};
     this.sessions.set(s.bearer,s);
     return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:[]};
@@ -137,8 +138,9 @@ export class Lobby {
       }
     }
   }
-  list(kind) {
-    const rooms=kind===0?[this.public]:[...this.rooms.values()].filter(r=>!r.match);
+  list(kind,viewer) {
+    const rooms=kind===0?[this.public]:[...this.rooms.values()].filter(r=>
+      !r.match && (!viewer || r.host.build===viewer.build));
     return {kind,channels:rooms.map(channel)};
   }
   map(s,digest,offset) {
@@ -190,6 +192,8 @@ export class Lobby {
         this.rooms.set(name,dest);
       }
       check(dest && !dest.match,'room_unavailable',409);
+      // During a rollout, old and new clients may chat but never share a simulation.
+      check(!dest.host || dest.host.build===s.build,'upgrade_required',426);
       check(!dest.password||typeof p.key==='string'&&sha(p.key)===dest.password,'room_password',403);
       check(dest.players.size<dest.info.max_users,'room_full',409);
       if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
@@ -282,7 +286,7 @@ export class Lobby {
       const positive=op==='ready'?p.ready:p.status===1;
       if(positive){
         const map=r.options.map_metadata;
-        check(p.version===this.build&&typeof p.rules_digest==='string'&&p.rules_digest.length>0
+        check(p.version===s.build && s.build===r.host.build && typeof p.rules_digest==='string'&&p.rules_digest.length>0
           && p.map_digest===map.source_sha256 && p.effective_map_digest===map.effective_digest
           && p.staging_digest==='','agreement_mismatch',409);
         if(vote.proof && !isDeepStrictEqual(vote.proof,proof(p)))vote.ready=false;

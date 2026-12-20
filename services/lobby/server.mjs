@@ -8,7 +8,7 @@ const hex=readFileSync(env.CREDENTIALS_DIRECTORY+'/relay-ticket-key','utf8').tri
 const [ip,port,...extra]=(env.RELAY_ADDRESS??'').split(':');
 if(!/^[\da-f]{64}$/i.test(hex)||!isIPv4(ip)||!/^\d+$/.test(port)||!+port||+port>65535||extra.length||!env.VERA_BUILD)
   throw new Error('Bad lobby configuration');
-const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD);
+const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD);
 setInterval(()=>lobby.sweep(),5000).unref();
 
 async function body(req) {
@@ -52,7 +52,7 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
       return send(200,batch);
     }
     if(!post){
-      if(path==='/v1/channels')return send(200,lobby.list(Number(q.get('kind'))));
+      if(path==='/v1/channels')return send(200,lobby.list(Number(q.get('kind')),s));
       if(path==='/v1/events')return send(200,lobby.batch(s,Number(q.get('after'))));
       if(path==='/v1/matches')return send(200,{matches:[]});
       const m=/^\/v1\/maps\/([a-f0-9]{64})$/.exec(path);

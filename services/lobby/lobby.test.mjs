@@ -17,6 +17,22 @@ const assertEvent = (events,kind) => {
   return entry.payload;
 };
 
+test('an explicitly pinned previous build can play only with its own version',()=>{
+  const lobby=new Lobby(randomBytes(32),'127.0.0.1:5000','new','old');
+  const session=(nickname,build)=>lobby.sessions.get(lobby.login({nickname,protocol:4},build).token);
+  assert.throws(()=>session('unknown','other'),/upgrade_required/);
+  assert.throws(()=>session('noBuild',undefined),/upgrade_required/);
+  const host=session('host','new'),peer=session('peer','new'),old=session('legacy','old');
+  lobby.execute(host,'create',{channel:{name:'room',kind:41,max_users:3,ex_info:''}});
+  assert.equal(lobby.list(41,peer).channels.length,1);
+  assert.equal(lobby.list(41,old).channels.length,0);
+  assert.throws(()=>lobby.execute(old,'join',{channel:'room'}),/upgrade_required/);
+  lobby.execute(peer,'join',{channel:'room'});
+  assert.equal(peer.room.players.size,2);
+  lobby.execute(old,'create',{channel:{name:'oldroom',kind:41,max_users:2,ex_info:''}});
+  assert.deepEqual(lobby.list(41,old).channels.map(c=>c.name),['oldroom']);
+});
+
 // Exercise the real relay using only the grant returned to an ordinary guest.
 async function hop(grant, sockets) {
   const [ip,port]=grant.address.split(':');
