@@ -3,7 +3,7 @@
 <h1 align="center">红移 5D · RedShift-5D</h1>
 
 <p align="center"><strong>在战术地图上指挥一支部队，下一秒就能从其中一名士兵的视角参战。</strong></p>
-<p align="center">Windows x64　·　1.0.0　·　单人 / 局域网 / 互联网　·　Rust</p>
+<p align="center">Windows x64　·　1.0.1　·　单人 / 局域网 / 互联网　·　Rust</p>
 <p align="center"><strong>简体中文</strong>　·　<a href="README.en.md">English</a>　·　<a href="#start">快速开始</a>　·　<a href="#coop">联机协作</a>　·　<a href="#architecture">系统架构</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">模型库 ↗</a></p>
 
 ---
@@ -28,7 +28,7 @@
 
 ### 已有 Windows 测试包
 
-1. 将 `RedShift-5D-1.0.0-win64.zip` 解压到独立目录。保留程序旁的 `languages`、`config.toml` 和许可文件。
+1. 将 `RedShift-5D-1.0.1-win64-player.zip` 解压到独立目录。保留程序旁的 `languages`、`config.toml` 和许可文件。
 2. 打开 `config.toml`，将 `ra2_dir` 指向包含 `ra2.mix` 和 `ra2md.mix` 的游戏目录。已有完整三维包时，将 `assets_3d_dir` 指向包含 `assets_3d` 和 `assets_3d_parts` 的父目录。相对路径以配置文件为基准。
 3. 启动 `RedShift-5D.exe`，先进入一局遭遇战。按 **F3** 检查视角切换，再按 **V** 体验单位直控。
 
@@ -65,6 +65,7 @@ profile = "yr"
 
 在「多人游戏」选择「局域网」或「互联网」。互联网支持访客和注册账号。房主创建游戏时从下拉框选择模式。
 
+- **FPS 席位**　按 **F3** 打开战术地图，可移动和攻击。生产、维修、出售与超级武器由运营方控制。战役结算后可返回原房间，公网房间需要大厅服务同步更新。
 - **两人搭档**　一个人坐 RTS 运营席，另一个人点该席下的「加入 FPS」。也可以两人都选 FPS，将运营交给电脑。
 - **组队对战**　先选择运营席，再选择该阵营下的 FPS 子席。FPS 玩家跟随运营方的国家。可以直接换队。联盟关系在阵营之间设置。
 - **合作战役**　在房间右侧「选择战役」查看关卡缩略图与任务目标。房间列表同步显示选中的任务。最多 4 人可以全选 FPS，满 5 人时需要一位真人运营。联机战役关闭观战，公网至少两人开局。
