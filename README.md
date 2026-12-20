@@ -2,6 +2,11 @@
 
 <h1 align="center">红移 5D · RedShift-5D</h1>
 
+> **EA has not endorsed and does not support this product.**<br>
+> This project is not endorsed by or affiliated with EA or its licensors.<br>
+> 本项目由社区独立维护，与 EA 及其授权方无隶属关系。EA 未认可或支持本项目。<br>
+> [原作与模型权利、署名及侵权反馈](NOTICE.md#rights)
+
 <p align="center"><strong>在战术地图上指挥一支部队，下一秒就能从其中一名士兵的视角参战。</strong></p>
 <p align="center">Windows x64　·　1.0.1　·　单人 / 局域网 / 互联网　·　Rust</p>
 <p align="center"><strong>简体中文</strong>　·　<a href="README.en.md">English</a>　·　<a href="#start">快速开始</a>　·　<a href="#coop">联机协作</a>　·　<a href="#architecture">系统架构</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">模型库 ↗</a></p>
