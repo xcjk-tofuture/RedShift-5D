@@ -589,10 +589,15 @@ impl MatchSession {
             _ => None,
         };
         let mut players = vec![0usize; usize::from(teams)];
+        // Allocate an explicit crew together. A second seat following the
+        // first cannot occupy the other team's only opposing start.
+        let links = launch.options.host_rules.coop.crew_leaders;
+        let follows = |row:u8| links.get(usize::from(row))
+            .is_some_and(|&leader| leader != 0 && leader != row+1);
         let seated = launch
             .humans
             .iter()
-            .filter(|human| human.raw_slot_index.is_some() && !human.is_observer())
+            .filter(|human| human.raw_slot_index.is_some_and(|r| !follows(r)) && !human.is_observer())
             .map(|human| human.slot.team);
         for team in seated
             .chain(launch.opponents.iter().map(|ai| ai.team))
@@ -602,6 +607,7 @@ impl MatchSession {
         }
         let mut moved = false;
         for row in 0..NETWORK_PLAYER_SLOT_COUNT as u8 {
+            if follows(row) {continue;}
             let team = if let Some(human) = launch
                 .humans
                 .iter_mut()
@@ -627,6 +633,7 @@ impl MatchSession {
             players[smallest] += 1;
             moved = true;
         }
+        launch.inherit_crew_countries();
         Ok(moved)
     }
 

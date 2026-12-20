@@ -650,6 +650,7 @@ pub(super) fn speed_and_options(state: &AppState) -> Result<i32> {
 }
 
 fn committed_room(state: &mut AppState, room: Option<CampaignRoom>) -> Result<()> {
+    if room.as_ref().is_some_and(CampaignRoom::is_stock) && room.as_ref()==state.match_state.session.campaign_room(){return Ok(());}
     let speed = speed_and_options(state)?;
     let campaign = room.is_some();
     state
@@ -972,6 +973,11 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
                 == Some(row),
             "other player's slot"
         );
+        if let (Some(room),Some(launch))=(session.campaign_room(),session.network_setup())
+            && room.playing_sources.iter().any(|s|s.player.eq_ignore_ascii_case(&launch.local_player().name) && (s.role=="RTS")== (value==0)) {
+            return Ok(());
+        }
+        super::service::invalidate_local_acceptance(state)?;
         super::actions::queue(
             state,
             super::NetworkSetupRequest::CrewJoin(if value == 0 { 253 } else { 254 }),
@@ -1025,6 +1031,7 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
         let index = usize::try_from(value)?;
         if control == CAMPAIGN_STAGE {
             let stage = entry.manifest.stages.get(index).context("unknown stage")?;
+            if stock && stage.id==room.stage {return Ok(Some(room.clone()));}
             return selected_room(state, &entry.id, &stage.id, Some(room), Default::default())
                 .map(Some);
         }

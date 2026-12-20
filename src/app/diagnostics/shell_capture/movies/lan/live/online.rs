@@ -668,15 +668,15 @@ impl LiveRoundFlow {
                     .and_then(|visit| visit.lobby())
                     .is_some_and(|lobby| lobby.ui.popup.is_some());
                 if open {
-                    let size = &state.renderer.gpu.config;
-                    let layout = crate::ui::shell::modal::wol_create_game_layout(
-                        size.width as i32,
-                        size.height as i32,
-                        true,
-                    );
+                    let layout = crate::app::shell_wol::lobby::create_layout(state);
                     if self.observe_map()==Some("campaign") && !state.frontend.wol.as_ref()
                         .and_then(|visit|visit.lobby()).is_some_and(|lobby|lobby.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)) {
-                        click(state,layout.campaign.context("campaign toggle")?);
+                        let toggle=layout.campaign.context("campaign toggle")?;
+                        // Only the checkbox icon is a press target. Its
+                        // expanded caption is help text, not a push button.
+                        click(state,RectPx::new(toggle.x,toggle.y,6,6));
+                        ensure!(state.frontend.wol.as_ref().and_then(|v|v.lobby())
+                            .is_some_and(|l|l.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)),"campaign checkbox did not toggle");
                         self.record(frame,"Campaign mode selected");
                         return Ok(());
                     }

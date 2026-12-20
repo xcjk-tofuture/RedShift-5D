@@ -626,6 +626,7 @@ pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) 
     if source == launch.local_player_index { return; }
     let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
     if state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {
+        if start_phase(state).in_progress() || !state.frontend.network_setup_protocol.as_ref().is_some_and(|p|p.editable()) {return;}
         if matches!(leader,253|254) && let Err(error)=campaign_room::assign_stock(state,row,leader==253,false) {
             log::warn!("Campaign seat request refused: {error:#}");
         }
@@ -866,7 +867,16 @@ impl App {
                 .wol
                 .as_ref()
                 .is_some_and(|visit| visit.modern_ui());
-        let result = state.frontend.multiplayer_shell_runtime.new_network_setup(
+        let result = if campaign {
+            // A story room owns no skirmish map, saved AI rows or starts.
+            let mut local=state.frontend.multiplayer_shell_runtime.local_participant();
+            local.set_observer(false);
+            local.slot.team=crate::skirmish_launch::LaunchTeam::None;
+            let mode=crate::skirmish_launch::SkirmishLaunchMode::stock(crate::skirmish_launch::BATTLE_MODE_ID)
+                .expect("stock campaign transport");
+            let launch=SkirmishLaunchSession::from_rows(mode,None,vec![local],0,Vec::new(),Default::default());
+            Ok((launch,[NetworkVacancy::Open;crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT]))
+        } else {state.frontend.multiplayer_shell_runtime.new_network_setup(
             profile(dialog),
             prefer_computer_mode,
             &state.frontend.scenario_catalog,
@@ -883,7 +893,7 @@ impl App {
             } else {
                 Default::default()
             },
-        );
+        )};
         let (mut launch, vacancies) = match result {
             Ok(value) => value,
             Err(error) => {

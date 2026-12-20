@@ -1947,3 +1947,21 @@ fn two_fps_players_leave_a_brutal_opponent_on_a_two_start_map() {
     assert_eq!(launch.crew_members(0), 1);
     assert_eq!(launch.crew_members(1), 2);
 }
+
+#[test]
+fn a_vera_room_assigns_teams_to_crews_before_opposing_ai() {
+    use super::NetworkRowKind;
+    use crate::skirmish_launch::AiDifficulty;
+    let mut room = vera_room();
+    room.set_network_teams(None).unwrap();
+    room.assign_network_crew(1, 0, false).unwrap();
+    let row=room.network_ai_seat().unwrap();
+    room.choose_network_row_kind(row,NetworkRowKind::Ai(AiDifficulty::Hard)).unwrap();
+    room.set_network_teams(Some(2)).unwrap();
+    let host=room.network_setup().unwrap();
+    assert_eq!(host.humans[0].slot.team,host.humans[1].slot.team);
+    assert_ne!(host.humans[0].slot.team,host.opponents[0].team);
+    let mut peer=host.clone();
+    peer.inherit_crew_countries();
+    assert_eq!(peer.humans,host.humans);
+}
