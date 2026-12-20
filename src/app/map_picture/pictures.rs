@@ -67,7 +67,8 @@ pub(crate) fn picture_for_map(state: &mut AppState, map_index: usize) -> Option<
             let mod_folder = mods
                 .active
                 .as_ref()
-                .map(|active| paths.mods_dir().join(&active.folder));
+                .and_then(|active| crate::app::mods::find_folder(paths, &active.folder))
+                .map(|(_, dir)| dir);
             let folder = super::generation_folder(
                 &paths.map_pictures_dir(),
                 &paths.ra2_dir,

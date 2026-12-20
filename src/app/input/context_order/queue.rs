@@ -235,7 +235,9 @@ pub(crate) fn try_queue_context_order(
     target: ContextOrderTarget,
     select_friendly_clicks: bool,
 ) -> ContextClick {
-    if crate::app::input::control_modes::rts_delegated(state) {
+    if crate::app::input::control_modes::pilot_observing(state)
+        || crate::app::input::control_modes::rts_delegated(state)
+    {
         return ContextClick::Pick;
     }
     let mut selects = false;

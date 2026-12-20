@@ -3179,6 +3179,16 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) {
+        self.step_pilot_motion(rules,overlay_registry,effects,self.fps_firing_held);
+    }
+
+    pub(super) fn step_pilot_motion(
+        &mut self,
+        rules: Option<&crate::rules::ruleset::RuleSet>,
+        overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+        turn_for_shot:bool,
+    ) {
         let Some(id) = self.fps_controlled_entity else {
             return;
         };
@@ -3260,7 +3270,7 @@ impl Simulation {
             // never sway the ship left/right under the camera.
             let steady_hull = matches!(
                 type_name.to_ascii_uppercase().as_str(),
-                "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB"
+                "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "AEGIS" | "ZEP" | "CARRIER" | "CAOS" | "DISK"
             );
             let loco_is_air = ent.locomotor.as_ref().is_some_and(|l| {
                 matches!(
@@ -3439,7 +3449,11 @@ impl Simulation {
         let effectively_airborne = is_airborne && !self.fps_air_landed;
 
         let hull_drive = self.fps_hull_steering(id);
-        let steering = hull_drive && manual_moving && !movement_locked;
+        let fixed_attack = turn_for_shot && !steady_hull && !movement_locked
+            && !effectively_airborne && cat==EntityCategory::Unit
+            && self.substrate.entities.get(id).is_some_and(|unit|unit.barrel_facing.is_none()
+                && !rules.and_then(|r|self.object_type(unit.type_ref(),r)).is_some_and(|o|o.has_turret));
+        let steering = hull_drive && (manual_moving || fixed_attack) && !movement_locked;
         let (vx, vz) = if steering {
             // The existing Move record is a vector in world space. Recover
             // signed throttle and steering in the transmitted aim frame.
@@ -3449,19 +3463,32 @@ impl Simulation {
             let steer = vz * ax - vx * az;
             let unit = self.substrate.entities.get_mut(id).expect("live pilot");
             let heading = unit.body_facing.current(binary_frame);
-            // Only A/D rotate the chassis. The transmitted aim is a basis
-            // for decoding the two keys, never a destination for the hull.
+            // Forward throttle steers toward the transmitted aim. A/D take
+            // priority. A reversing pilot can still aim an independent turret.
+            let follow_aim = throttle >= 0.20 && steer.abs() <= 0.20;
             let increment = u16::from(body_rot) * if speed_type == SpeedType::Track { 224 } else { 144 };
             let heading = if steer > 0.20 {
                 heading.wrapping_add(increment)
             } else if steer < -0.20 {
                 heading.wrapping_sub(increment)
+            } else if follow_aim || fixed_attack {
+                let delta = i32::from(aim_facing.wrapping_sub(heading) as i16);
+                let limit = i32::from(increment).max(768);
+                heading.wrapping_add(delta.clamp(-limit,limit) as u16)
             } else {
                 heading
             };
             unit.body_facing.snap(heading, binary_frame);
             let [hx, hz] = Self::fps_hull_axis(heading);
-            let throttle = if throttle.abs() < 0.20 { 0. } else { throttle };
+            // Pivot first when the target is behind the vehicle. Ramp up
+            // speed through a tight turn and always drive along the tracks.
+            let throttle = if throttle.abs() < 0.20 {
+                0.
+            } else if follow_aim {
+                throttle * ((hx * ax + hz * az) * 2.0).clamp(0.0, 1.0)
+            } else {
+                throttle
+            };
             (hx * throttle, hz * throttle)
         } else {
             (vx, vz)
@@ -3805,7 +3832,7 @@ impl Simulation {
         if let Some(ent) = self.substrate.entities.get_mut(id) {
             if cat == EntityCategory::Unit && !is_airborne {
                 let has_turret = ent.barrel_facing.is_some();
-                if moving && !steering && (has_turret || !self.fps_firing_held || steady_hull) {
+                if moving && !steering && !fixed_attack && (has_turret || !self.fps_firing_held || steady_hull) {
                     let move_facing = Self::world_dir_to_ra2_facing(vx, vz);
                     let reverse_angle = (move_facing.wrapping_sub(aim_facing)) as i16;
                     if has_turret && reverse_angle.unsigned_abs() > 24576 {
@@ -3822,7 +3849,7 @@ impl Simulation {
                     // small idle mouse jitter never wiggles the whole vehicle.
                     let heading = ent.body_facing.current(binary_frame);
                     let aim_error = (aim_facing.wrapping_sub(heading)) as i16;
-                    if self.fps_firing_held && aim_error.unsigned_abs() > 512 {
+                    if fixed_attack && aim_error.unsigned_abs() > 512 {
                         ent.body_facing.set_rot(body_rot);
                         ent.body_facing.set(aim_facing, binary_frame);
                     }

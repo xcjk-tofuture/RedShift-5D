@@ -16,6 +16,7 @@ pub(crate) struct NetworkDrivers(BTreeMap<i8, Driver>);
 struct Driver {
     actor: u64,
     motion: Option<Motion>,
+    turn_for_shot: bool,
     /// Actual XY displacement of this pilot during its last committed step.
     /// A retained Walk order or a blocked movement key is not a footstep.
     moved: bool,
@@ -157,6 +158,7 @@ impl Simulation {
             crate::sim::movement::ground_pose::position_world_xy(&unit.position));
         if let Some(d) = self.network_drivers.0.values_mut().find(|d| d.actor == actor) {
             d.motion = None;
+            d.turn_for_shot=false;
             d.moved = false;
             d.repeat = None;
             d.firing = false;
@@ -177,6 +179,7 @@ impl Simulation {
         self.crew.paths.remove(&actor);
         if let Some(d) = self.network_drivers.0.values_mut().find(|d| d.actor == actor) {
             d.motion = None;
+            d.turn_for_shot=false;
             d.moved = false;
         }
         if let Some(unit) = self.substrate.entities.get(actor)
@@ -302,7 +305,7 @@ impl Simulation {
                 let xy = |world: &Simulation| world.substrate.entities.get(actor).map(|e|
                     crate::sim::movement::ground_pose::position_world_xy(&e.position));
                 let before = xy(world);
-                world.step_fps_direct_control_with_effects(Some(rules), registry, effects);
+                world.step_pilot_motion(Some(rules), registry, effects, driver.turn_for_shot);
                 driver.moved = before.zip(xy(world)).is_some_and(|(a, b)| a != b);
                 world.step_fps_driver(rules, registry, effects, false, Some(driver.moved));
                 if let Some((target, point, refreshed)) = driver.repeat {
@@ -373,7 +376,7 @@ impl Simulation {
                 return false;
             }
             if world.network_tactical_move(actor)
-                && !matches!(input, FpsInput::Move { .. } | FpsInput::ReleaseFire)
+                && !matches!(input, FpsInput::Move { .. } | FpsInput::AimMove { .. } | FpsInput::ReleaseFire)
             {
                 return false;
             }
@@ -403,7 +406,8 @@ impl Simulation {
                 input
             };
             match input {
-                FpsInput::Move { x, z, facing } => {
+                FpsInput::Move { x, z, facing } | FpsInput::AimMove{x,z,facing} => {
+                    driver.turn_for_shot=matches!(input,FpsInput::AimMove{..});
                     if world.crew.paths.remove(&actor).is_some() {
                         world.assign_null_destination(actor, rules, registry, effects);
                         let _ = world.assign_target_represented(actor, None, rules, effects);
@@ -710,6 +714,7 @@ impl Simulation {
                 d.miner,
             )
                 .hash(&mut h);
+            if d.turn_for_shot { 1u8.hash(&mut h); }
             d.repeat.map(|(target, point, frame)| (target, xyz(point), frame)).hash(&mut h);
             d.rtb
                 .map(|r| {
@@ -802,6 +807,7 @@ mod tests {
         let target = Some(1u64 << 39);
         let point = [12.25, 1.5, 400.125];
         for input in [
+            FpsInput::AimMove{x:0.,z:0.,facing:0x8000},
             FpsInput::Move {
                 x: -0.5,
                 z: 0.5,

@@ -45,7 +45,7 @@ impl SaveRepository {
     }
 
     pub(super) fn migrate_for_load(&self, source: &Path) -> Result<PathBuf, SaveMigrationError> {
-        if source.parent() != Some(self.directory.as_path()) || !Self::is_save_file(source) {
+        if !self.writable_slot(source) && !self.previous_slot(source) {
             return Err(SaveMigrationError::Unsupported);
         }
         let mut bytes = self.read(source).map_err(SaveMigrationError::Read)?;

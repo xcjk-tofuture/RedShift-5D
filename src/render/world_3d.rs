@@ -177,6 +177,7 @@ struct GpuVoxelMesh {
     index_count: u32,
     gpu_bytes: usize,
     lod1: Option<GpuVoxelBuffers>,
+    tree_far: Option<GpuVoxelBuffers>,
     twin_rail_tips: Option<[Vec3; 2]>,
     local_bounds: ([f32; 3], [f32; 3]),
 }
@@ -1118,9 +1119,41 @@ impl WaterReflection {
     }
 }
 
+// Compare the inputs baked into terrain vertices, shorelines and bridge
+// edges in slices. A static map used to re-upload the whole mesh every 30
+// frames and invalidate the fog boundary at the same time.
+#[derive(PartialEq)]
+struct TerrainSample {
+    base: (u16, u16, u16, u8, u8, u8),
+    tint: [f32; 3],
+    live: Option<((u16, u8), u8, i32, u8, u8, u8, u8, u32, bool, bool)>,
+}
+
+impl TerrainSample {
+    fn read(
+        cell: &crate::map::terrain::TerrainCell,
+        live: Option<&ResolvedTerrainGrid>,
+        lighting: Option<&CellLightGrid>,
+    ) -> Self {
+        let xy = (cell.rx, cell.ry);
+        Self {
+            base: (xy.0, xy.1, cell.tile_id, cell.sub_tile, cell.variant, cell.z),
+            tint: lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at(xy)),
+            live: live.and_then(|rt| {
+                let c = rt.cell(xy.0, xy.1)?;
+                Some((rt.presentation_tile(c), rt.tactical_draw_variant(xy.0, xy.1).unwrap_or(c.variant),
+                    c.final_tile_index, c.level, c.slope_type, c.land_type, c.base_land_type,
+                    c.bridge_facts.raw_flags, c.has_bridge_deck, c.high_bridge_deck_level().is_some()))
+            }),
+        }
+    }
+}
+
 struct TerrainMeshCache {
     water: WaterField,
-    cell_count: usize,
+    samples: Vec<TerrainSample>,
+    checks: u64,
+    dirty: bool,
     frame_built: u64,
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -2760,9 +2793,26 @@ impl World3DRenderer {
         if !death && !self.custom_vxls.contains_key(&cand)
             && self.pose_loads_this_frame >= MAX_NEW_POSE_LOADS_PER_FRAME
         {
-            let fallback = key(prefix, 0);
-            if self.custom_vxls.contains_key(&fallback) {
-                return Some(fallback);
+            // On a busy frame keep the gait, even if frame zero isn't
+            // resident. Don't substitute a standing pose for a moving actor.
+            if matches!(doing, 3 | 6 | 17 | 24 | 37) {
+                if let Some(resident) = infantry_pose::nearby_loaded(idx, *count, |i| {
+                    let candidate = key(prefix, i);
+                    self.custom_vxls.get(&candidate).is_some_and(Option::is_some)
+                        .then_some(candidate)
+                }) {
+                    return Some(resident);
+                }
+                // Reserve one extra cold load for a visible locomotion loop
+                // (not a standing/offscreen pose) before falling back to idle.
+                if anim_frame != 0 && self.pose_loads_this_frame == MAX_NEW_POSE_LOADS_PER_FRAME {
+                    return Some(cand);
+                }
+            } else {
+                let fallback = key(prefix, 0);
+                if self.custom_vxls.contains_key(&fallback) {
+                    return Some(fallback);
+                }
             }
             if let Some((idle_prefix, _)) = seqs.get(&(unit_alias.to_string(), "IDLE".to_string())) {
                 let idle0 = key(idle_prefix, 0);
@@ -3022,7 +3072,7 @@ impl World3DRenderer {
                         let mesh = mesh.map(|m| m.with_palette(palette.as_ref()).upload(device, None));
                         self.voxel_meshes.insert(mesh_key, mesh);
                     } else {
-                        self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, None);
+                        self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, is_tree_mesh(&key));
                     }
                     if let Some(Some(m)) = self.voxel_meshes.get(&mesh_key) {
                         mesh_bytes_total = mesh_bytes_total.saturating_add(m.gpu_bytes);
@@ -3229,7 +3279,7 @@ impl World3DRenderer {
         key: VoxelMeshKey,
         limb: &VxlLimb,
     ) -> bool {
-        self.ensure_voxel_limb_mesh_ex(device, key, limb, None)
+        self.ensure_voxel_limb_mesh_ex(device, key, limb, false)
     }
 
     fn ensure_voxel_limb_mesh_ex(
@@ -3237,12 +3287,12 @@ impl World3DRenderer {
         device: &wgpu::Device,
         key: VoxelMeshKey,
         limb: &VxlLimb,
-        max_voxel_dim: Option<usize>,
+        tree: bool,
     ) -> bool {
         if let Some(entry) = self.voxel_meshes.get(&key) {
             return entry.is_some();
         }
-        let mesh = build_voxel_limb_mesh(device, limb, max_voxel_dim);
+        let mesh = build_voxel_limb_mesh(device, limb, tree);
         let ok = mesh.is_some();
         self.voxel_meshes.insert(key, mesh);
         ok
@@ -3291,22 +3341,32 @@ impl World3DRenderer {
         lighting: Option<&CellLightGrid>,
         tile_atlas: &TileAtlas,
     ) {
-        self.frame_counter = self.frame_counter.wrapping_add(1);
-        let refresh = match &self.terrain_cache {
-            Some(c) => {
-                c.cell_count != grid.cells.len() || (self.frame_counter - c.frame_built) >= 30
+        // begin_3d_frame owns the pose clock. Prewarming may advance that
+        // clock without inspecting terrain, so the scan has its own cursor.
+        const INTERVAL: usize = 30;
+        let sample = |cell: &crate::map::terrain::TerrainCell| TerrainSample::read(cell, live_terrain, lighting);
+        if let Some(cache) = &mut self.terrain_cache
+            && cache.samples.len() == grid.cells.len()
+        {
+            let part = (cache.checks % INTERVAL as u64) as usize;
+            cache.checks += 1;
+            let start = grid.cells.len() * part / INTERVAL;
+            let end = grid.cells.len() * (part + 1) / INTERVAL;
+            if !cache.dirty {
+                cache.dirty = (start..end).any(|i| cache.samples[i] != sample(&grid.cells[i]));
             }
-            None => true,
-        };
-        if !refresh {
-            return;
+            if !cache.dirty || cache.checks < INTERVAL as u64 {
+                return;
+            }
         }
         if let Some((vbuf, ibuf, index_count, water)) =
             build_terrain_mesh_buffers(device, grid, live_terrain, lighting, tile_atlas)
         {
             self.terrain_cache = Some(TerrainMeshCache {
                 water,
-                cell_count: grid.cells.len(),
+                samples: grid.cells.iter().map(sample).collect(),
+                checks: 0,
+                dirty: false,
                 frame_built: self.frame_counter,
                 vbuf,
                 ibuf,
@@ -3358,49 +3418,60 @@ impl World3DRenderer {
         // Sort/group voxel instances by mesh key and distance LOD, culling off-screen OBBs.
         // Sort references, not 104-byte instances. Preserve equal-key order
         // before gathering the one contiguous GPU upload.
-        let mut sorted_voxels: Vec<(VoxelMeshKey, bool, &VoxelInstanceGpu)> = voxel_draws
+        let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+        let focal_pixels = vp.row(1).truncate().length() * vh as f32 * 0.5;
+        let mut sorted_voxels: Vec<(VoxelMeshKey, u8, &VoxelInstanceGpu)> = voxel_draws
             .iter()
             .filter_map(|(k, inst)| {
                 let mesh = self.voxel_meshes.get(k).and_then(|m| m.as_ref())?;
                 if !frustum.intersects_local_aabb(&inst.model, mesh.local_bounds) {
                     return None;
                 }
-                let use_lod1 = if mesh.lod1.is_some() {
+                let lod_level = if mesh.lod1.is_some() {
                     let lc = Vec3::new(
                         (mesh.local_bounds.0[0] + mesh.local_bounds.1[0]) * 0.5,
                         (mesh.local_bounds.0[1] + mesh.local_bounds.1[1]) * 0.5,
                         (mesh.local_bounds.0[2] + mesh.local_bounds.1[2]) * 0.5,
                     );
-                    let world_c = Mat4::from_cols_array_2d(&inst.model).transform_point3(lc);
-                    let clip = Mat4::from_cols_array_2d(&camera.view_proj) * world_c.extend(1.0);
-                    clip.w > 15.0
+                    let model = Mat4::from_cols_array_2d(&inst.model);
+                    let world_c = model.transform_point3(lc);
+                    let depth = (vp * world_c.extend(1.0)).w;
+                    if mesh.tree_far.is_some() {
+                        let extent = Vec3::from_array(mesh.local_bounds.1) - Vec3::from_array(mesh.local_bounds.0);
+                        let span = (model.x_axis.truncate().length() * extent.x)
+                            .max(model.y_axis.truncate().length() * extent.y)
+                            .max(model.z_axis.truncate().length() * extent.z);
+                        tree_lod(span * focal_pixels / depth.max(0.01))
+                    } else {
+                        u8::from(depth > 15.0)
+                    }
                 } else {
-                    false
+                    0
                 };
-                Some((*k, use_lod1, inst))
+                Some((*k, lod_level, inst))
             })
             .collect();
-        sorted_voxels.sort_by_key(|(k, use_lod1, _)| {
+        sorted_voxels.sort_by_key(|(k, lod_level, _)| {
             (
                 k.type_id_hash,
                 k.part_tag,
                 k.turret_index,
                 k.limb_idx,
-                *use_lod1,
+                *lod_level,
             )
         });
         let mut voxel_raw: Vec<VoxelInstanceGpu> = Vec::with_capacity(sorted_voxels.len());
-        let mut voxel_runs: Vec<(VoxelMeshKey, bool, u32, u32)> = Vec::new();
-        for (key, use_lod1, inst) in sorted_voxels {
+        let mut voxel_runs: Vec<(VoxelMeshKey, u8, u32, u32)> = Vec::new();
+        for (key, lod_level, inst) in sorted_voxels {
             let idx = voxel_raw.len() as u32;
             voxel_raw.push(*inst);
             if let Some(last) = voxel_runs
                 .last_mut()
-                .filter(|r| r.0 == key && r.1 == use_lod1)
+                .filter(|r| r.0 == key && r.1 == lod_level)
             {
                 last.3 += 1;
             } else {
-                voxel_runs.push((key, use_lod1, idx, 1));
+                voxel_runs.push((key, lod_level, idx, 1));
             }
         }
 
@@ -3536,17 +3607,14 @@ impl World3DRenderer {
                     pass.set_pipeline(&self.voxel_shadow_pipeline);
                     pass.set_bind_group(0, &self.shadows.caster, &[]);
                     pass.set_bind_group(1, &pal.bind_group, &[]);
-                    for (key, use_lod1, start, count) in voxel_runs.iter().copied() {
+                    for (key, lod_level, start, count) in voxel_runs.iter().copied() {
                         if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
                             if !voxel_raw[start as usize..(start+count) as usize].iter()
                                 .any(|instance| sun_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
                             {
                                 continue;
                             }
-                            let (vbuf, ibuf, index_count) = match (use_lod1, &mesh.lod1) {
-                                (true, Some(lod)) => (&lod.vbuf, &lod.ibuf, lod.index_count),
-                                _ => (&mesh.vbuf, &mesh.ibuf, mesh.index_count),
-                            };
+                            let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, true);
                             pass.set_vertex_buffer(0, vbuf.slice(..));
                             pass.set_vertex_buffer(1, inst_buf.slice(..));
                             pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -3613,17 +3681,14 @@ impl World3DRenderer {
                     pass.set_pipeline(&self.voxel_pipeline);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
                     pass.set_bind_group(1, &pal.bind_group, &[]);
-                    for (key, use_lod1, start, count) in voxel_runs.iter().copied() {
+                    for (key, lod_level, start, count) in voxel_runs.iter().copied() {
                         if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
                             if !voxel_raw[start as usize..(start+count) as usize].iter()
                                 .any(|instance| reflection_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
                             {
                                 continue;
                             }
-                            let (vbuf, ibuf, index_count) = match (use_lod1, &mesh.lod1) {
-                                (true, Some(lod)) => (&lod.vbuf, &lod.ibuf, lod.index_count),
-                                _ => (&mesh.vbuf, &mesh.ibuf, mesh.index_count),
-                            };
+                            let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, true);
                             pass.set_vertex_buffer(0, vbuf.slice(..));
                             pass.set_vertex_buffer(1, inst_buf.slice(..));
                             pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -3715,12 +3780,9 @@ impl World3DRenderer {
                 pass.set_pipeline(&self.voxel_pipeline);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &pal.bind_group, &[]);
-                for (key, use_lod1, start, count) in voxel_runs {
+                for (key, lod_level, start, count) in voxel_runs {
                     if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
-                        let (vbuf, ibuf, index_count) = match (use_lod1, &mesh.lod1) {
-                            (true, Some(lod)) => (&lod.vbuf, &lod.ibuf, lod.index_count),
-                            _ => (&mesh.vbuf, &mesh.ibuf, mesh.index_count),
-                        };
+                        let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, false);
                         pass.set_vertex_buffer(0, vbuf.slice(..));
                         pass.set_vertex_buffer(1, inst_buf.slice(..));
                         pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -4910,20 +4972,78 @@ struct PreparedVoxelMesh {
     lod_source: Option<(Vec<u16>, [usize; 3], [f32; 3])>,
 }
 
+fn is_tree_mesh(id: &str) -> bool {
+    matches!(id.trim_end_matches("_SNO").as_bytes(), [b'T', b'R', b'E', b'E', b'0'..=b'9', b'0'..=b'9'])
+}
+
+fn tree_lod(pixels: f32) -> u8 {
+    if pixels >= 150.0 { 0 } else if pixels >= 44.0 { 1 } else { 2 }
+}
+
+impl GpuVoxelMesh {
+    fn draw_buffers(&self, lod: u8, auxiliary: bool) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        // Near shadows and reflections use the medium silhouette. Distant
+        // trees never go back to full resolution for a secondary pass.
+        let buffers = if lod == 2 {
+            self.tree_far.as_ref()
+        } else if lod == 1 || (auxiliary && self.tree_far.is_some()) {
+            self.lod1.as_ref()
+        } else {
+            None
+        };
+        match buffers {
+            Some(b) => (&b.vbuf, &b.ibuf, b.index_count),
+            None => (&self.vbuf, &self.ibuf, self.index_count),
+        }
+    }
+}
+
+// Bin occupied voxels only. Point sampling an empty region can erase the
+// trunk entirely. Preserve each axis' physical extent even for odd sizes.
+fn tree_geometry(limb: &VxlLimb, limit: usize) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let size = [limb.size_x, limb.size_y, limb.size_z].map(usize::from);
+    let longest = *size.iter().max().unwrap();
+    let dims = size.map(|n| ((n * limit.min(longest) + longest / 2) / longest).max(1));
+    let scales = std::array::from_fn(|i| (limb.bounds[3 + i] - limb.bounds[i]) / dims[i] as f32);
+    let mut grid = vec![0u16; dims.iter().product()];
+    for v in &limb.voxels {
+        if v.color_index == 0 || v.x >= limb.size_x || v.y >= limb.size_y || v.z >= limb.size_z {
+            continue;
+        }
+        let src = [v.x, v.y, v.z].map(usize::from);
+        let [x, y, z] = std::array::from_fn(|i| (2 * src[i] + 1) * dims[i] / (2 * size[i]));
+        let dst = &mut grid[(x * dims[1] + y) * dims[2] + z];
+        if *dst == 0 {
+            *dst = u16::from_be_bytes([v.color_index, v.normal_index]);
+        }
+    }
+    build_greedy_voxel_geometry(&grid, dims, scales, limb.normals_mode)
+}
+
 fn build_voxel_limb_mesh(
     device: &wgpu::Device,
     limb: &VxlLimb,
-    max_voxel_dim: Option<usize>,
+    tree: bool,
 ) -> Option<GpuVoxelMesh> {
-    let mut mesh = prepare_voxel_limb_mesh(limb, max_voxel_dim, true)?;
-    // Retain only occupancy from the full-size model, not the grid of
-    // material/normal indices. Per-frame infantry poses never need this.
-    let cover = mesh.lod_source.as_ref().filter(|_| max_voxel_dim.is_none())
+    let mut mesh = prepare_voxel_limb_mesh(limb, None, true)?;
+    let cover = mesh.lod_source.as_ref()
         .and_then(|(grid, size, scale)| crate::sim::world::CoverGrid::new(grid, *size, *scale));
+    let mut far = None;
     let lod1 = mesh.lod_source.take().and_then(|(grid, [x, y, z], [dx, dy, dz])| {
-        build_voxel_lod1_buffers(device, limb, &grid, x, y, z, dx, dy, dz)
+        if tree && x.max(y).max(z) > 26 {
+            let (verts, idx) = tree_geometry(limb, 11);
+            far = upload_voxel_lod(device, &verts, &idx);
+            let (verts, idx) = tree_geometry(limb, 26);
+            upload_voxel_lod(device, &verts, &idx)
+        } else {
+            build_voxel_lod1_buffers(device, limb, &grid, x, y, z, dx, dy, dz)
+        }
     });
     let mut mesh = mesh.upload(device, lod1);
+    if let Some(buffers) = far {
+        mesh.gpu_bytes += (buffers.vbuf.size() + buffers.ibuf.size()) as usize;
+        mesh.tree_far = Some(buffers);
+    }
     mesh.cover = cover;
     Some(mesh)
 }
@@ -5115,6 +5235,7 @@ impl PreparedVoxelMesh {
             index_count: self.indices.len() as u32,
             gpu_bytes: self.bytes() + lod1_bytes,
             lod1,
+            tree_far: None,
             twin_rail_tips: self.twin_rail_tips,
             local_bounds: self.local_bounds,
         }
@@ -5302,17 +5423,25 @@ fn build_voxel_lod1_buffers(
         [scale_x * 2.0, scale_y * 2.0, scale_z * 2.0],
         limb.normals_mode,
     );
+    upload_voxel_lod(device, &verts, &idx)
+}
+
+fn upload_voxel_lod(
+    device: &wgpu::Device,
+    verts: &[VoxelVertex],
+    idx: &[u32],
+) -> Option<GpuVoxelBuffers> {
     if idx.is_empty() {
         return None;
     }
     let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("world_3d_voxel_lod1_vbuf"),
-        contents: bytemuck::cast_slice(&verts),
+        contents: bytemuck::cast_slice(verts),
         usage: wgpu::BufferUsages::VERTEX,
     });
     let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("world_3d_voxel_lod1_ibuf"),
-        contents: bytemuck::cast_slice(&idx),
+        contents: bytemuck::cast_slice(idx),
         usage: wgpu::BufferUsages::INDEX,
     });
     Some(GpuVoxelBuffers {
@@ -7199,6 +7328,16 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
     fn fps_palette_and_shadow_readback() {
+        render_asset_fixture(false);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn forest_draw_and_terrain_refresh() {
+        render_asset_fixture(true);
+    }
+
+    fn render_asset_fixture(forest_bench: bool) {
         use crate::render::terrain_draw_gpu_tests::Gpu;
         use crate::rules::color_scheme::ColorSchemeEntry;
         use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
@@ -7208,7 +7347,7 @@ mod tests {
         let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
         let batch = BatchRenderer::new_with_device(device, queue, fmt);
         let mut renderer = World3DRenderer::new(device, fmt, &batch);
-        let bytes = std::fs::read(root.join("assets_3d/SNIPE.vxl")).unwrap();
+        let bytes = std::fs::read(root.join("assets_3d/TREE06.vxl")).unwrap();
         let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
         let ramps = HouseColorRamps::from_schemes(&[
             ColorSchemeEntry {
@@ -7276,6 +7415,82 @@ mod tests {
             deformation_tiles: vec![],
         };
         renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+        if forest_bench {
+            let built = renderer.terrain_cache.as_ref().unwrap().frame_built;
+            let mut terrain = terrain;
+            for _ in 0..60 {
+                renderer.begin_3d_frame();
+                renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+            }
+            assert_eq!(renderer.terrain_cache.as_ref().unwrap().frame_built, built);
+            terrain.cells[0].tint[0] = 0.8;
+            for _ in 0..30 {
+                renderer.begin_3d_frame();
+                renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+            }
+            assert!(renderer.terrain_cache.as_ref().unwrap().frame_built > built);
+            let id = "TREE06";
+            let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let key = VoxelMeshKey::new(id, 0, 0, 0);
+            let mut forest = Vec::new();
+            for z in 1..=18 {
+                for x in 0..16 {
+                    let pos = Vec3::new(1.0 + 2.0 * x as f32, 0.0, 1.4 * z as f32);
+                    forest.push((key, VoxelInstanceGpu {
+                        model: (Mat4::from_translation(pos) * tree_basis(id) * limbs[0]).to_cols_array_2d(),
+                        tint_alpha: [1.; 4],
+                        remap_and_pal: [0, 0],
+                        slice_params: [1., 0., 1., 0.],
+                    }));
+                }
+            }
+            let size = [1600, 900];
+            let color = gpu.target(size, fmt);
+            let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+            let eye = Vec3::new(16., 5., 31.);
+            let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                * Mat4::look_at_rh(eye, Vec3::new(16., 0., 9.), Vec3::Y);
+            let cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [1., 0., 0., 0.],
+                camera_up: [0., 1., 0., 0.],
+                sun_dir: [-0.54, 0.78, 0.24, 0.],
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [0., 6., 1., 0.],
+                combat: Default::default(),
+                water: Default::default(),
+            };
+            let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
+            let mut medium = mesh.lod1.take();
+            let mut far = mesh.tree_far.take();
+            assert!(medium.is_some() && far.is_some());
+            for simplified in [false, true] {
+                if simplified {
+                    let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
+                    mesh.lod1 = medium.take();
+                    mesh.tree_far = far.take();
+                }
+                let mut times = Vec::new();
+                for frame in 0..15 {
+                    let start = std::time::Instant::now();
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    renderer.render_pass(
+                        device, queue, &mut enc, &color.create_view(&Default::default()),
+                        &depth.create_view(&Default::default()), [0, 0, size[0], size[1]],
+                        &cam, (Vec3::new(16., 0., 16.), 22.), Some(&atlas), Some(&palettes),
+                        None, &forest, &[], &[], &[], &[], &[], &[], &[], &[],
+                    );
+                    queue.submit([enc.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if frame >= 4 { times.push(start.elapsed()); }
+                }
+                times.sort();
+                eprintln!("Tree draw 288 instances 1600x900 LOD={simplified} median={:?}", times[5]);
+            }
+            return;
+        }
         let swimmer = Vec3::new(16.35, 0., 18.1);
         let mut shore_draws = vec![];
         for (id, pos) in [
@@ -8680,6 +8895,29 @@ mod tests {
     }
 
     #[test]
+    fn tree_lod_uses_screen_size_and_keeps_near_and_non_tree_models() {
+        assert!(is_tree_mesh("TREE33_SNO"));
+        assert!(is_tree_mesh("TREE06"));
+        assert!(!is_tree_mesh("TREEHOUSE"));
+        assert_eq!([180.0, 85.0, 30.0].map(tree_lod), [0, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires local VERA_3D_ASSETS root"]
+    fn tree_lod_on_installed_assets() {
+        let root = std::env::var_os("VERA_3D_ASSETS").unwrap();
+        for id in ["TREE06", "TREE01_SNO", "TREE33"] {
+            let (vxl, _, _) = load_custom_vxl_from_disk(Some(std::path::Path::new(&root)), id).unwrap();
+            let limb = &vxl.limbs[0];
+            let full = prepare_voxel_limb_mesh(limb, None, true).unwrap().indices.len() / 3;
+            let mid = tree_geometry(limb, 26).1.len() / 3;
+            let far = tree_geometry(limb, 11).1.len() / 3;
+            eprintln!("Tree triangles {id}: full={full} medium={mid} far={far}");
+            assert!(full > mid && mid > far && far > 0);
+        }
+    }
+
+    #[test]
     fn greedy_voxel_geometry_merges_uniform_cube_faces_to_six_quads() {
         let grid = vec![(12u16 << 8) | 5u16; 4 * 4 * 4];
         let (verts, idx) = build_greedy_voxel_geometry(&grid, [4, 4, 4], [0.25, 0.25, 0.25], 2);
@@ -8705,6 +8943,22 @@ mod tests {
 
 
 mod infantry_pose {
+    // Bound lookups even for very long imported clips. Try the previous
+    // displayed step first and wrap through the cycle in either direction.
+    pub(super) fn nearby_loaded<T>(
+        idx: u32, count: u32, mut loaded: impl FnMut(u32) -> Option<T>,
+    ) -> Option<T> {
+        if count <= 1 { return None; }
+        for d in 1..=count.min(8) / 2 {
+            let prev = if idx >= d { idx - d } else { count - (d - idx) };
+            let next = if idx >= count - d { idx - (count - d) } else { idx + d };
+            if let Some(v) = loaded(prev) { return Some(v); }
+            if next != prev && let Some(v) = loaded(next) { return Some(v); }
+        }
+        if count > 8 && idx != 0 { return loaded(0); }
+        None
+    }
+
     pub(crate) fn unit_states(unit: &str, doing: i32) -> &'static [&'static str] {
         match (unit, doing) {
             // Only the GI needs the static transition model. The Guardian GI
@@ -8793,6 +9047,17 @@ mod infantry_pose {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn pilot_walk_cycles_when_shp_stage_is_static_and_uses_cached_stride_under_load() {
+            for action in [3, 6, 17, 24, 37] {
+                let sample: Vec<_> = (0..7).map(|clock| index(action, 0, 0, 6, clock)).collect();
+                assert_eq!(sample, [0, 1, 2, 3, 4, 5, 0]);
+            }
+            assert_eq!(nearby_loaded(0, 6, |i| (i == 5).then_some(i)), Some(5));
+            assert_eq!(nearby_loaded(2, 6, |i| (i == 3).then_some(i)), Some(3));
+            assert_eq!(nearby_loaded(1, 6, |_| None::<u32>), None);
+        }
+
         #[test]
         fn one_shots_start_and_finish_with_the_actor() {
             assert_eq!(index(4, 0, 6, 10, 83), 0);

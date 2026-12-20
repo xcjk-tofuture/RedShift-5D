@@ -29,6 +29,9 @@ pub(crate) fn mouse(state: &mut AppState, button: MouseButton, pressed: bool) ->
     let Some(hit) = hit else {
         return false;
     };
+    if super::control_modes::production_read_only(state) {
+        return true;
+    }
     if let crate::app::presentation::sw_sidebar::SwSidebarHit::Toggle = hit {
         if crate::app::presentation::sw_sidebar::toggle_art(state).is_none() {
             return false;

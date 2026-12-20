@@ -159,7 +159,7 @@ impl LanShellRuntime {
     fn rejoin_host(
         &mut self,
         session: &mut MatchSession,
-        observe: bool,
+        observe_for: impl FnOnce(u64) -> bool,
         name_error: Option<&'static str>,
         now: Instant,
     ) -> Option<RejoinEnd> {
@@ -178,6 +178,7 @@ impl LanShellRuntime {
         if let Some(key) = name_error {
             return Some(RejoinEnd::NameRefused(key));
         }
+        let observe = observe_for(game_id);
         self.pending_join = Some(PendingJoin {
             game_id,
             observe,
@@ -279,6 +280,13 @@ impl App {
             return;
         }
         match rematch {
+            NetworkRoomReturn::Stock { room, game_speed }
+                if !crate::app::lan_service::unavailable(state) =>
+            {
+                state.frontend.stock_campaign_room = true;
+                Self::commit_lan_create(state, false);
+                crate::app::shell_network_setup::campaign_room::restore_stock(state, *room, game_speed);
+            }
             NetworkRoomReturn::LanHost if !crate::app::lan_service::unavailable(state) => {
                 let observe = state
                     .frontend
@@ -664,8 +672,10 @@ pub(crate) fn dispatch(state: &mut AppState, action: LanLobbyAction) {
                     .set_enabled(true);
                 report_error(state, key);
             } else if let Some(game_id) = game_id {
-                let observe = observe && !state.match_state.lan_service.as_ref()
-                    .is_some_and(|service| service.stock_campaign_game(game_id));
+                let observe = join_as_observer(
+                    observe,
+                    state.match_state.lan_service.as_ref().is_some_and(|s| s.stock_campaign_game(game_id)),
+                );
                 let runtime = state.frontend.lan.as_mut().expect("active BB");
                 runtime.pending_join = Some(PendingJoin {
                     game_id,
@@ -830,6 +840,10 @@ pub(crate) fn service_event(state: &mut AppState, event: LanServiceEvent) {
     }
 }
 
+fn join_as_observer(preference: bool, stock_campaign: bool) -> bool {
+    preference && !stock_campaign
+}
+
 /// VERA: a returning guest joins its host's room as soon as it is listed.
 /// The name box stays live while it waits, so the name passes Join's checks
 /// first.
@@ -844,7 +858,10 @@ fn rejoin_host(state: &mut AppState) {
     let Some(end) = state.frontend.lan.as_mut().and_then(|runtime| {
         runtime.rejoin_host(
             &mut state.match_state.session,
-            observe,
+            |game_id| join_as_observer(
+                observe,
+                state.match_state.lan_service.as_ref().is_some_and(|s| s.stock_campaign_game(game_id)),
+            ),
             name_error,
             Instant::now(),
         )
@@ -1421,12 +1438,12 @@ mod tests {
         runtime
             .lobby
             .replace_games(vec![game(8, "Host", true), game(7, "host", false)]);
-        assert_eq!(runtime.rejoin_host(&mut session, false, None, now), None);
+        assert_eq!(runtime.rejoin_host(&mut session, |_| false, None, now), None);
         assert_eq!(runtime.pending_game(), None);
         runtime
             .lobby
             .replace_games(vec![game(8, "Host", true), game(7, "host", true)]);
-        runtime.rejoin_host(&mut session, true, None, now);
+        runtime.rejoin_host(&mut session, |_| true, None, now);
         assert_eq!(runtime.pending_game(), Some(7));
         assert!(matches!(
             runtime.take_service_requests().as_slice(),
@@ -1437,12 +1454,22 @@ mod tests {
         ));
         assert_eq!(session.take_network_room_return(), NetworkRoomReturn::Lobby);
 
+        let mut story = LanShellRuntime::new("Guest");
+        story.take_service_requests();
+        session.wait_for_lan_room("Host".into(), 7, now);
+        story.lobby.replace_games(vec![game(7, "Host", true)]);
+        story.rejoin_host(&mut session, |id| join_as_observer(true, id == 7), None, now);
+        assert!(matches!(
+            story.take_service_requests().as_slice(),
+            [LanServiceRequest::Join { game_id: 7, observe: false }]
+        ));
+
         let mut late = LanShellRuntime::new("Guest");
         session.wait_for_lan_room("Host".into(), 7, now);
         let now = now + Duration::from_secs(120);
         late.lobby.replace_games(vec![game(7, "Host", true)]);
         assert_eq!(
-            late.rejoin_host(&mut session, false, None, now),
+            late.rejoin_host(&mut session, |_| false, None, now),
             Some(RejoinEnd::HostDidNotReturn("Host".into()))
         );
         assert_eq!(late.pending_game(), None);
@@ -1455,7 +1482,7 @@ mod tests {
         renamed.lobby.replace_games(vec![game(7, "Host", true)]);
         let refused = join_name_error("@Open@", &[]);
         assert_eq!(
-            renamed.rejoin_host(&mut session, false, refused, now),
+            renamed.rejoin_host(&mut session, |_| false, refused, now),
             Some(RejoinEnd::NameRefused("ERROR:NameIsReservedWord"))
         );
         assert_eq!(renamed.pending_game(), None);

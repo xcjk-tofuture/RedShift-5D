@@ -429,6 +429,29 @@ impl LanMessage {
         Ok(message)
     }
 
+    // Advertisement does not use the player colour and participant fields.
+    // Keep the fixed-size datagram and flags compatible with earlier clients.
+    pub fn with_stock_stage(mut self, stage: &str) -> Self {
+        if (5..=25).contains(&stage.len()) && stage.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let field = &mut self.bytes[COLOR_OFFSET..];
+            field[..4].copy_from_slice(b"RS5D");
+            field[4] = stage.len() as u8;
+            field[5..5 + stage.len()].copy_from_slice(stage.as_bytes());
+        }
+        self
+    }
+
+    pub fn advertised_stock_stage(&self) -> Option<&str> {
+        let field = self.bytes[COLOR_OFFSET..].strip_prefix(b"RS5D")?;
+        let len = usize::from(field[0]);
+        if !(5..=25).contains(&len) {
+            return None;
+        }
+        let bytes = &field[1..1 + len];
+        bytes.iter().all(u8::is_ascii_alphanumeric)
+            .then(|| std::str::from_utf8(bytes).ok()).flatten()
+    }
+
     pub fn presence(name: &str, country: i32, color: i32) -> Result<Self, LanMessageError> {
         let mut message = Self::with_name(LanMessageKind::Presence, name)?;
         message.put_country_color(country, color);

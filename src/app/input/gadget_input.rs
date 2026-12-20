@@ -186,6 +186,7 @@ fn frame_rect_px(r: sidebar::Rect) -> GadgetRect {
 /// The view is read where its owner keeps it, beside the gadgets it syncs:
 /// nothing here changes the sidebar projection.
 fn sync_gadgets(state: &mut AppState) -> bool {
+    let read_only = super::control_modes::production_read_only(state);
     let frame = state.sidebar_frame();
     let presentation = &mut state.match_state.match_presentation;
     let Some(view) = presentation.sidebar_projection.view() else {
@@ -247,7 +248,7 @@ fn sync_gadgets(state: &mut AppState) -> bool {
             &mut gadgets.list,
             handles.tabs[i],
             rect,
-            tab_disabled.get(i).copied().unwrap_or(false),
+            read_only || tab_disabled.get(i).copied().unwrap_or(false),
             Some(active),
         );
     }
@@ -256,28 +257,28 @@ fn sync_gadgets(state: &mut AppState) -> bool {
         &mut gadgets.list,
         handles.repair,
         repair_rect,
-        false,
+        read_only,
         Some(view.repair_button.active),
     );
     sync(
         &mut gadgets.list,
         handles.sell,
         sell_rect,
-        false,
+        read_only,
         Some(view.sell_button.active),
     );
     sync(
         &mut gadgets.list,
         handles.scroll_down,
         rect_px(frame, view.scroll_down_button.rect),
-        view.scroll_down_button.disabled,
+        read_only || view.scroll_down_button.disabled,
         None,
     );
     sync(
         &mut gadgets.list,
         handles.scroll_up,
         rect_px(frame, view.scroll_up_button.rect),
-        view.scroll_up_button.disabled,
+        read_only || view.scroll_up_button.disabled,
         None,
     );
     for (h, button) in handles.top.into_iter().zip(&view.top_buttons) {
@@ -294,7 +295,7 @@ fn sync_gadgets(state: &mut AppState) -> bool {
     sync_regions(state);
     let presentation = &mut state.match_state.match_presentation;
     if let Some(view) = presentation.sidebar_projection.view() {
-        sync_cameos(&mut presentation.in_game_gadgets, frame, view);
+        sync_cameos(&mut presentation.in_game_gadgets, frame, view, read_only);
     }
     command_bar::sync(state);
     let rect = state
@@ -478,6 +479,7 @@ fn sync_cameos(
     gadgets: &mut InGameGadgets,
     frame: crate::ui::sidebar::SidebarFrame,
     view: &SidebarView,
+    read_only: bool,
 ) {
     let want = view.items.len();
     if gadgets.cameos.len() < want && gadgets.focus.sticky.is_none() {
@@ -495,7 +497,7 @@ fn sync_cameos(
             match rect {
                 Some(r) => {
                     g.rect = r;
-                    g.is_disabled = false;
+                    g.is_disabled = read_only;
                 }
                 None => g.is_disabled = true, // unused tail
             }
@@ -704,6 +706,14 @@ fn apply_gadget_result(state: &mut AppState, result: u16) {
         (view.layout.side2_tile_count, view.items.len())
     });
     let id = result & !(RESULT_BUTTON | RESULT_RIGHT);
+    // A press can start before a role change and be released after it.
+    if super::control_modes::production_read_only(state)
+        && (matches!(id, ID_REPAIR | ID_SELL | ID_SCROLL_DOWN | ID_SCROLL_UP)
+            || (ID_TAB_BASE..ID_TAB_BASE + 4).contains(&id)
+            || (ID_CAMEO_BASE..ID_CAMEO_BASE.saturating_add(cameos as u16)).contains(&id))
+    {
+        return;
+    }
     match id {
         ID_TIMER_DOCK => state
             .match_state

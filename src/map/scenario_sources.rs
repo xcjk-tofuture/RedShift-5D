@@ -150,7 +150,7 @@ pub fn list_skirmish_scenario_records_with_assets(
     append_loose_map_records(
         &mut records,
         &game_folders_in(ra2_dir, assets.mod_dir()),
-        crate::map::source::downloaded_maps_dir(),
+        crate::map::source::downloaded_map_folders(),
         assets,
     )?;
 
@@ -242,10 +242,10 @@ fn append_loose_yro_records(
     Ok(())
 }
 
-fn append_loose_map_records(
+fn append_loose_map_records<'a>(
     records: &mut Vec<SkirmishScenarioRecord>,
     game_folders: &[&Path],
-    maps_folder: Option<&Path>,
+    maps_folders: impl IntoIterator<Item = &'a Path>,
     assets: &AssetManager,
 ) -> Result<()> {
     let installed = native_listing_over(game_folders)?;
@@ -276,9 +276,10 @@ fn append_loose_map_records(
     // Retail ScanMultiplayerMapFiles (0x00699980) lists *.YRM. VERA also
     // allows the original Red Alert 2 multiplayer extension in these folders.
     let mut files = loose_files_with_extensions(installed, &["yrm", "mpr"]);
-    if let Some(downloaded) = maps_folder
-        && crate::util::file_system::exists(downloaded)
-    {
+    for downloaded in maps_folders {
+        if !crate::util::file_system::exists(downloaded) {
+            continue;
+        }
         let paths = native_listing(downloaded).unwrap_or_else(|error| {
             log::warn!("Could not list {}: {error}", downloaded.display());
             Vec::new()

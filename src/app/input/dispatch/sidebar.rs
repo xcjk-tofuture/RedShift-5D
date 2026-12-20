@@ -60,6 +60,9 @@ pub(crate) fn wheel_notch(delta_lines: f32) -> Option<WheelAction> {
 /// hit-tested gadget, so the wheel scrolls the sidebar from anywhere on the
 /// screen — and there is no world zoom in gamemd for the wheel to reach instead.
 pub(crate) fn sidebar_scroll_command(state: &mut AppState, action: WheelAction) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     if crate::app::input::campaign_input::is_locked(state) {
         return;
     }
@@ -446,6 +449,11 @@ fn sidebar_cameo_press(
 }
 
 pub(crate) fn apply_sidebar_action(state: &mut AppState, action: SidebarAction) {
+    if crate::app::input::control_modes::production_read_only(state)
+        && !crate::app::input::control_modes::pilot_sidebar_action(&action)
+    {
+        return;
+    }
     apply_sidebar_action_inner(state, action);
     super::commands::reconcile_paid_super_weapon_cursor(state);
 }

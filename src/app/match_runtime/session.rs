@@ -58,6 +58,12 @@ pub(crate) enum NetworkRoomReturn {
     #[default]
     Lobby,
     LanHost,
+    /// Stock missions return to an editable setup. They do not use the
+    /// authored campaign's automatic next-stage handoff.
+    Stock {
+        room: Box<crate::app::shell_network_setup::campaign_room::CampaignRoom>,
+        game_speed: i32,
+    },
     LanGuest {
         host: String,
         game_id: u64,

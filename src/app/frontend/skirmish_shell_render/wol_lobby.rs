@@ -230,7 +230,7 @@ pub(crate) fn paint_wol_lobby_children(
 /// The game list's cells (`0x00781480`): the name, the ping and the type,
 /// password and limit icons; a full game's row greys. The modern list keeps
 /// one retail icon, a password game's lock, in the first icon column, and
-/// that row's name starts at the next one. A -1 ping is the text "???"; the
+/// that row's name starts at the next one. Only native uses "???" for -1; the
 /// modern list centres it under its Ping header (`ping_x`, base pixels into
 /// a row `row_w` wide) instead of starting it at the retail column, and a
 /// match to watch shows its tag there instead, light blue. A room's tag ends
@@ -259,6 +259,7 @@ fn game_cells(
                 false => GAME_TYPE_X,
             };
             let ping = match game.ping {
+                -1 if modern => "未测".to_owned(),
                 -1 => "???".to_owned(),
                 ping => ping.to_string(),
             };

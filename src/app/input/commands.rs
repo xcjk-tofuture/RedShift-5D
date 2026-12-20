@@ -435,6 +435,9 @@ pub(crate) fn place_ready_building_at_cell(
     type_id: &str,
     cursor_cell: (u16, u16),
 ) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     // The original producer refuses a null current product and uses the
     // issuer captured by ManualPlace, rather than choosing a House again.
     let Some(issuer) = state.match_state.input.building_placement_issuer() else {

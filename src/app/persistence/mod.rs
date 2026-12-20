@@ -435,19 +435,34 @@ impl std::error::Error for SaveWriteError {
 /// Concrete owner of the save directory and every operation performed in it.
 pub(crate) struct SaveRepository {
     directory: PathBuf,
+    previous: Option<PathBuf>,
 }
 
 impl SaveRepository {
     fn new() -> Self {
-        Self {
-            directory: PathBuf::from(DEFAULT_SAVES_DIRECTORY),
-        }
+        Self::at(DEFAULT_SAVES_DIRECTORY)
     }
 
     pub(crate) fn at(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            previous: None,
         }
+    }
+
+    pub(crate) fn include_previous_saves(&mut self, root: &Path) {
+        self.previous = Some(root.join("saves"));
+    }
+
+    pub(crate) fn writable_slot(&self, path: &Path) -> bool {
+        path.parent() == Some(self.directory.as_path()) && Self::is_save_file(path)
+    }
+
+    fn previous_slot(&self, path: &Path) -> bool {
+        self.previous
+            .as_deref()
+            .is_some_and(|dir| path.parent() == Some(dir))
+            && Self::is_save_file(path)
     }
 
     #[cfg(any(feature = "dev-overlays", test))]
@@ -509,7 +524,7 @@ impl SaveRepository {
         path: &Path,
         bytes: &[u8],
     ) -> Result<(), SaveWriteError> {
-        if path.parent() != Some(self.directory.as_path()) || !Self::is_save_file(path) {
+        if !self.writable_slot(path) {
             return Err(SaveWriteError::write_file(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "overwrite target is not a save in this repository",
@@ -610,6 +625,12 @@ impl SaveRepository {
     }
 
     pub(crate) fn delete(&self, path: &Path) -> std::io::Result<()> {
+        if !self.writable_slot(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "only current save slots can be deleted",
+            ));
+        }
         crate::util::file_system::remove_file(path)
     }
 
@@ -655,47 +676,47 @@ impl SaveRepository {
         }
     }
 
+    fn files(&self) -> impl Iterator<Item = crate::util::file_system::DirEntry> + '_ {
+        std::iter::once(&self.directory)
+            .chain(&self.previous)
+            .filter_map(|dir| crate::util::file_system::read_dir(dir).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|item| {
+                let path = item.path();
+                self.writable_slot(&path)
+                    || (self.previous_slot(&path)
+                        && !crate::util::file_system::exists(self.directory.join(item.file_name())))
+            })
+    }
+
     /// Saves whose header reads, with their file time, in directory order.
     fn readable_entries(&self) -> impl Iterator<Item = (SaveEntry, u64)> + '_ {
-        crate::util::file_system::read_dir(&self.directory)
-            .into_iter()
-            .flatten()
-            .filter_map(|item| {
-                let item = item.ok()?;
-                let path = item.path();
-                if !Self::is_save_file(&path) {
-                    return None;
-                }
-                let metadata = item.metadata().ok()?;
-                if !metadata.is_file() {
-                    return None;
-                }
-                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
-                let reader = std::fs::File::open(&path).ok()?;
-                #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
-                let reader =
-                    std::io::Cursor::new(crate::util::file_system::read_shared(&path).ok()?);
-                let header = Self::read_browser_metadata(reader).ok()?;
-                let ticks = crate::map::rmg::saved_seeds::system_time_to_file_time(
-                    metadata.modified().ok()?,
-                );
-                Some((SaveEntry { path, header }, ticks))
-            })
+        self.files().filter_map(|item| {
+            let path = item.path();
+            let metadata = item.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+            let reader = std::fs::File::open(&path).ok()?;
+            #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+            let reader = std::io::Cursor::new(crate::util::file_system::read_shared(&path).ok()?);
+            let header = Self::read_browser_metadata(reader).ok()?;
+            let ticks =
+                crate::map::rmg::saved_seeds::system_time_to_file_time(metadata.modified().ok()?);
+            Some((SaveEntry { path, header }, ticks))
+        })
     }
 
     /// Quickload policy: select the `.bin` file with the newest filesystem
     /// modification time without reading or validating its snapshot header.
     #[cfg(any(feature = "dev-overlays", test))]
     pub(crate) fn quickload_path_by_modified_time(&self) -> Option<PathBuf> {
-        let directory = crate::util::file_system::read_dir(&self.directory).ok()?;
-        newest_modified_path(directory.filter_map(|item| {
-            let item = item.ok()?;
-            let path = item.path();
-            if !Self::is_save_file(&path) {
-                return None;
-            }
-            Some((path, item.metadata().ok()?.modified().ok()?))
-        }))
+        newest_modified_path(
+            self.files()
+                .filter_map(|item| Some((item.path(), item.metadata().ok()?.modified().ok()?))),
+        )
     }
 }
 
@@ -1466,6 +1487,27 @@ mod tests {
             restored.dynamic_terrain_cells().get(&(0, 0)),
             Some(&DynamicTerrainCellState::capture(&runtime_actual))
         );
+    }
+
+    #[test]
+    fn previous_save_slots_can_load_but_cannot_be_overwritten_or_deleted() {
+        let root = crate::map::source::test_support::TestDirectory::new("previous-saves");
+        let previous = root.path().join("VERA20K");
+        let old = SaveRepository::at(previous.join("saves"));
+        let bytes = snapshot("old", 123);
+        let path = old.write_named("slot.bin", &bytes).unwrap();
+        let mut current = SaveRepository::at(root.path().join("RedShift-5D/saves"));
+        current.include_previous_saves(&previous);
+        assert_eq!(current.browser_entries()[0].0.path, path);
+        assert!(current.overwrite_existing(&path, &bytes).is_err());
+        assert!(current.delete(&path).is_err());
+        let new = current
+            .write_named("slot.bin", &snapshot("new", 456))
+            .unwrap();
+        let entries = current.browser_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.path, new);
+        assert_eq!(current.read(&path).unwrap(), bytes);
     }
 
     #[test]

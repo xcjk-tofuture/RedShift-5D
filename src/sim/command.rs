@@ -894,6 +894,8 @@ impl FpsPossessRecord {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FpsInput {
     Move { x: f32, z: f32, facing: u16 },
+    /// Fixed gun aligning before the first shot. This never authorizes a shot.
+    AimMove { x: f32, z: f32, facing: u16 },
     Fire { target: Option<u64>, point: [f32; 3], force: bool },
     HoldFire { target: Option<u64>, point: [f32; 3], force: bool },
     Interact { target: Option<u64>, cell: Option<(u16, u16)>, force: bool },
@@ -918,11 +920,11 @@ impl FpsInput {
             Some(p.map(|v| (v * 256.0).round() as i32))
         };
         let (kind, flags, target, values) = match self {
-            Self::Move { x, z, facing } => {
+            Self::Move { x, z, facing } | Self::AimMove { x, z, facing } => {
                 if !(x * x + z * z <= 1.351 * 1.351) {
                     return None;
                 }
-                (0, 0, None, [(x * 4096.).round() as i32, (z * 4096.).round() as i32, i32::from(facing)])
+                (0, u8::from(matches!(self,Self::AimMove{..})), None, [(x * 4096.).round() as i32, (z * 4096.).round() as i32, i32::from(facing)])
             }
             Self::Fire { target, point, force } => (1, force as u8, target, point_bytes(point)?),
             Self::HoldFire { target, point, force } => (7, force as u8, target, point_bytes(point)?),
@@ -959,11 +961,10 @@ impl FpsInput {
         let point = values.map(|v| v as f32 / 256.);
         let force = d[1] & 1 != 0;
         let action = match d[0] {
-            0 => Self::Move {
-                x: values[0] as f32 / 4096.,
-                z: values[1] as f32 / 4096.,
-                facing: values[2].try_into().ok()?,
-            },
+            0 => {
+                let (x,z,facing)=(values[0] as f32/4096.,values[1] as f32/4096.,values[2].try_into().ok()?);
+                if d[1]==1 {Self::AimMove{x,z,facing}} else {Self::Move{x,z,facing}}
+            }
             1 => Self::Fire { target, point, force },
             2 => Self::Interact {
                 target,

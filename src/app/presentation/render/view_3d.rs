@@ -278,6 +278,28 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
     None
 }
 
+// A pilot can cross a shoreline between native SHP action updates. Resolve
+// travel from the displayed terrain and actual movement, keeping one-shots.
+fn pilot_ground_pose(doing: i32, moving: bool, swimming: bool) -> i32 {
+    match (moving, swimming, doing) {
+        (_, _, 4 | 8 | 22 | 26 | 40 | 41) => doing,
+        (true, true, _) => 17,
+        (false, true, 18 | 19) => doing,
+        (false, true, _) => 16,
+        (true, false, 2 | 6) => 6,
+        (true, false, 37) => 37,
+        (true, false, _) => 3,
+        (false, false, 6) => 2,
+        (false, false, 3 | 16..=19 | 24 | 37) => 0,
+        _ => doing,
+    }
+}
+
+fn pilot_stride_clock(seconds: f64, id: u64) -> u32 {
+    // Avoid locking six-frame loops to a repeated pose at 1 or 2 draws/s.
+    ((seconds * 11.0) as u32).wrapping_add((id as u32).wrapping_mul(7))
+}
+
 fn wall_clock_secs() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -1797,6 +1819,7 @@ pub(super) fn render_3d_tactical_pass(
     let mut moving_ships = Vec::new();
     let mut wake_sprites = HashMap::new();
     let mut unit_muzzle_tips: HashMap<u64, crate::render::world_3d_fx::MuzzleTips> = HashMap::new();
+    let mut structure_beam_tips: Vec<(Vec3, Vec3, bool)> = Vec::new();
     let mut rendered_entity_bounds: Vec<(u64, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     let mut fps_cover = crate::sim::world::FpsCover::default();
     let expand_aabb_xform =
@@ -2566,7 +2589,7 @@ pub(super) fn render_3d_tactical_pass(
                     && !is_parachuted_air
                     && !is_jumpjet_air
                     && entity_world_y <= ground_y_center + 0.08
-                    && (doing_swim || (can_swim && is_water_cell));
+                    && ((doing_swim && !pilot_infantry) || (can_swim && is_water_cell));
                 let inf_prone = inf_prone && !inf_in_water;
                 let inf_water_submerge_frac: f32 = if inf_in_water {
                     if is_beach_cell && !is_water_cell {
@@ -2640,6 +2663,10 @@ pub(super) fn render_3d_tactical_pass(
                         33
                     } else if is_jumpjet_air && !matches!(doing, 25 | 26) {
                         if inf_firing { 26 } else if is_jumpjet_moving { 24 } else { 23 }
+                    } else if pilot_infantry && !is_jumpjet_air && !inf_firing
+                        && !matches!(doing, 11..=15 | 20 | 21 | 25 | 34..=36 | 38 | 39)
+                    {
+                        pilot_ground_pose(doing, inf_moving, inf_in_water && is_water_cell)
                     } else if inf_in_water && is_water_cell && !matches!(doing, 16..=22) {
                         if inf_firing { 22 } else if inf_moving { 17 } else { 16 }
                     } else if is_fps_self_ctrl && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
@@ -2652,9 +2679,15 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         doing
                     };
+                    let pilot_stride = (pilot_infantry || is_fps_self_ctrl) && inf_moving
+                        && matches!(selected, 3 | 6 | 17 | 24 | 37);
                     let (progress, length) = if is_fps_self_ctrl && cam_state.arm_fire_pose
                         && !matches!(doing, 4 | 8 | 22 | 26 | 27 | 29 | 31 | 40 | 41) {
                         (0,1)
+                    } else if pilot_stride {
+                        // Use the continuous presentation clock for pilot
+                        // gait. A held/restarted SHP stage cannot freeze a stride.
+                        (0, 0)
                     } else if selected == doing {
                         (stage, span(doing))
                     } else {
@@ -2662,7 +2695,13 @@ pub(super) fn render_3d_tactical_pass(
                     };
                     if let Some((key, sample)) = world_3d.infantry_pose_frame(
                         lookup_id, selected, progress, length,
-                        if !animate_pose || (cam_state.arm_fire_pose && is_fps_self_ctrl && selected != doing) { 0 } else { anim_frame },
+                        if !animate_pose || (cam_state.arm_fire_pose && is_fps_self_ctrl && selected != doing) {
+                            0
+                        } else if pilot_stride {
+                            pilot_stride_clock(now_secs, entity.stable_id())
+                        } else {
+                            anim_frame
+                        },
                         if animate_pose { motion_tick } else { 0 },
                     ) {
                         upper_id = key;
@@ -2877,6 +2916,7 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         upper_id.as_str()
                     };
+                    let mut slot1_xf = Mat4::IDENTITY;
                     for (slot, limb_idx, local, pivot_vxl) in split_parts {
                         let part_xf = if slot == 0 {
                             Mat4::IDENTITY
@@ -2984,6 +3024,9 @@ pub(super) fn render_3d_tactical_pass(
                             to_piv * motion * from_piv
                         };
                         let key = VoxelMeshKey::new(&upper_id, 10 + slot, 0, limb_idx);
+                        if slot == 1 {
+                            slot1_xf = part_xf;
+                        }
                         let part_mat = anchor * part_xf * local;
                         if let Some((lmin, lmax)) = world_3d.voxel_limb_local_bounds(&key) {
                             expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, part_mat, lmin, lmax);
@@ -2999,12 +3042,39 @@ pub(super) fn render_3d_tactical_pass(
                         ));
                     }
                     entity_max_y = entity_max_y.max(entity_world_y + model_h);
+                    let raw_split_upper = raw_type.to_ascii_uppercase();
+                    if let Some(cal) = world_3d
+                        .unit_muzzle_calibration(&raw_split_upper)
+                        .or_else(|| world_3d.unit_muzzle_calibration(canonical_id))
+                    {
+                        let turret_xf = if cal.anchor.eq_ignore_ascii_case("body") {
+                            Mat4::IDENTITY
+                        } else {
+                            slot1_xf
+                        };
+                        let m_world = anchor * turret_xf;
+                        let p1 = m_world.transform_point3(Vec3::from_array(cal.primary));
+                        let p2 = cal.alt.map(|a| m_world.transform_point3(Vec3::from_array(a)));
+                        let p3 = cal.third.map(|a| m_world.transform_point3(Vec3::from_array(a)));
+                        unit_muzzle_tips.insert(entity.stable_id(), (p1, p2, p3));
+                        unit_turret_tips.insert(entity.stable_id(), p1);
+                        structure_beam_tips.push((
+                            Vec3::new(entity_cx, entity_world_y, entity_cz),
+                            p1,
+                            canonical_id == "ATESLA",
+                        ));
+                    }
                     replaced = true;
                     // Animated 3D charge glow / arcs / beacon effects for key online structures
                     if online && fog_visible {
                         match canonical_id {
                             "ATESLA" => {
-                                let apex = Vec3::new(entity_cx, entity_world_y + model_h * 0.88, entity_cz);
+                                let apex = unit_turret_tips
+                                    .get(&entity.stable_id())
+                                    .copied()
+                                    .unwrap_or_else(|| {
+                                        Vec3::new(entity_cx, entity_world_y + model_h * 0.88, entity_cz)
+                                    });
                                 let attacking = rec_active
                                     || (i64::from(sim.session().binary_frame())
                                         - entity.last_fire_frame.frame())
@@ -3697,6 +3767,13 @@ pub(super) fn render_3d_tactical_pass(
                         ));
                         unit_muzzle_tips.insert(entity.stable_id(), (p1, p2, None));
                         unit_turret_tips.insert(entity.stable_id(), p1);
+                        if cat == EntityCategory::Structure {
+                            structure_beam_tips.push((
+                                Vec3::new(entity_cx, entity_world_y, entity_cz),
+                                p1,
+                                upper_id == "ATESLA",
+                            ));
+                        }
                     }
                     if let Some(flag_mesh) = national_flag
                         && world_3d.custom_glb_max_y(device, queue, batch_renderer, flag_mesh).is_some()
@@ -4100,6 +4177,70 @@ pub(super) fn render_3d_tactical_pass(
                             let local_cupola = basis.transform_vector3(Vec3::new(-23.2, -11.4, 2.9));
                             let tpos = Vec3::new(entity_cx, entity_world_y, entity_cz) + local_cupola;
                             Mat4::from_translation(tpos) * basis
+                        } else if raw_type.eq_ignore_ascii_case("CAOUTP") {
+                            // Seat OUTP missile turret flush atop CAOUTP.vxl's flat octagonal tower
+                            // pedestal (VXL x≈-57.1, y≈-9.9, z≈75.6). Note: OUTP is stored in the
+                            // barrel slot (`("CAOUTP", None, Some("OUTP"))`), so check both slots
+                            // — otherwise turret_min_z falls back to 0.0 and OUTP floats +59.73 VXL!
+                            let turret_index = object_voxel_turret_index(
+                                drawn_object_type,
+                                entity.current_turret_index(),
+                            );
+                            let (turret_part, barrel_part) = model.gun_parts(turret_index);
+                            let gun_part = turret_part.or(barrel_part);
+                            let part_frame = entity.turret_anim_frame.frame().max(0) as u32;
+                            let turret_min_z = gun_part
+                                .and_then(|t| {
+                                    t.vxl()
+                                        .limbs
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(li, _)| {
+                                            world_voxel_limb_pose(t, li, part_frame, None)
+                                                .transform_point3(Vec3::ZERO)
+                                                .z
+                                        })
+                                        .reduce(f32::min)
+                                })
+                                .unwrap_or(0.0);
+                            let local_mount = basis.transform_vector3(Vec3::new(
+                                -57.1,
+                                -9.9,
+                                75.6 - turret_min_z,
+                            ));
+                            let tpos = Vec3::new(entity_cx, entity_world_y, entity_cz) + local_mount;
+                            Mat4::from_translation(tpos) * basis
+                        } else if raw_type.eq_ignore_ascii_case("CAEAST02") {
+                            // Seat CAHEAD cleanly atop CAEAST02.vxl's top red collar ring (z≈79.9)
+                            // so it doesn't sink down into the chest louvers (legacy ty=-45 -> z≈52).
+                            let turret_index = object_voxel_turret_index(
+                                drawn_object_type,
+                                entity.current_turret_index(),
+                            );
+                            let (turret_part, barrel_part) = model.gun_parts(turret_index);
+                            let gun_part = turret_part.or(barrel_part);
+                            let part_frame = entity.turret_anim_frame.frame().max(0) as u32;
+                            let turret_min_z = gun_part
+                                .and_then(|t| {
+                                    t.vxl()
+                                        .limbs
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(li, _)| {
+                                            world_voxel_limb_pose(t, li, part_frame, None)
+                                                .transform_point3(Vec3::ZERO)
+                                                .z
+                                        })
+                                        .reduce(f32::min)
+                                })
+                                .unwrap_or(0.0);
+                            let local_mount = basis.transform_vector3(Vec3::new(
+                                -2.9,
+                                1.4,
+                                75.5 - turret_min_z,
+                            ));
+                            let tpos = Vec3::new(entity_cx, entity_world_y, entity_cz) + local_mount;
+                            Mat4::from_translation(tpos) * basis * Mat4::from_scale(Vec3::splat(0.78))
                         } else {
                             let tx = drawn_object_type.map_or(0, |o| o.turret_anim_x) as f32;
                             let ty = drawn_object_type.map_or(0, |o| o.turret_anim_y) as f32;
@@ -5061,6 +5202,14 @@ pub(super) fn render_3d_tactical_pass(
                 + 1.5;
             in_view(Vec3::new(cx, cy, cz), 4.5)
         };
+        // All trees of a species share this frame's HVA pose. Resolve snow
+        // variants, mesh keys and local transforms only once per species.
+        enum TerrainModel {
+            Voxels(Vec<(VoxelMeshKey, Mat4)>),
+            Glb(String),
+        }
+        let mut species = std::collections::HashMap::new();
+        let frame_idx = (now_secs * 10.0) as u32;
         for obj in sim.terrain_objects().objects().values() {
             if !obj.is_live() {
                 continue;
@@ -5069,57 +5218,46 @@ pub(super) fn render_3d_tactical_pass(
             if !inside_board(rx, ry) || !tree_in_frustum(rx, ry) {
                 continue;
             }
-            let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
-            let frame_idx = (now_secs * 10.0) as u32;
-            let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
-            let resolved_vxl = [snow_upper.as_deref(), Some(upper_id.as_str())]
-                .into_iter()
-                .flatten()
-                .find_map(|k| {
-                    world_3d
-                        .custom_vxl_limbs_at_frame(device, k, frame_idx)
-                        .map(|(limbs, _, _)| (k, limbs))
-                });
-            if let Some((vxl_id, limbs)) = resolved_vxl {
-                let ox = rx as f32 + 0.5;
-                let oz = ry as f32 + 0.5;
-                let oy = sample_terrain_world_y(live_terrain, ox, oz);
-                let tint = lighting_grid.techno_tint_at((rx, ry));
-                let anchor = Mat4::from_translation(Vec3::new(ox, oy, oz))
-                    * crate::render::world_3d::tree_basis(vxl_id);
-                let tree_mesh = VoxelMeshKey::new(vxl_id, 0, 0, 0);
-                for (limb_idx, local) in limbs.into_iter().enumerate() {
-                    let key = VoxelMeshKey { limb_idx, ..tree_mesh };
-                    voxel_draws.push((
-                        key,
-                        VoxelInstanceGpu {
+            let model = species.entry(obj.type_ref()).or_insert_with(|| {
+                let id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
+                let snow = is_snow_theater.then(|| format!("{id}_SNO"));
+                for name in [snow.as_deref(), Some(id.as_str())].into_iter().flatten() {
+                    if let Some((limbs, _, _)) = world_3d.custom_vxl_limbs_at_frame(device, name, frame_idx) {
+                        let basis = crate::render::world_3d::tree_basis(name);
+                        let mesh = VoxelMeshKey::new(name, 0, 0, 0);
+                        return Some(TerrainModel::Voxels(limbs.into_iter().enumerate()
+                            .map(|(limb_idx, local)| (VoxelMeshKey { limb_idx, ..mesh }, basis * local))
+                            .collect()));
+                    }
+                }
+                world_3d.custom_glb_max_y(device, queue, batch_renderer, &id)
+                    .map(|_| TerrainModel::Glb(id))
+            });
+            let Some(model) = model.as_ref() else { continue };
+            let x = f32::from(rx) + 0.5;
+            let z = f32::from(ry) + 0.5;
+            let y = sample_terrain_world_y(live_terrain, x, z);
+            let anchor = Mat4::from_translation(Vec3::new(x, y, z));
+            let tint = lighting_grid.techno_tint_at((rx, ry));
+            let tint_alpha = [tint[0], tint[1], tint[2], 1.0];
+            match model {
+                TerrainModel::Voxels(limbs) => {
+                    for &(key, local) in limbs {
+                        voxel_draws.push((key, VoxelInstanceGpu {
                             model: (anchor * local).to_cols_array_2d(),
-                            tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                            tint_alpha,
                             remap_and_pal: [0, 0],
                             slice_params: [1.0, 0.0, 1.0, 0.0],
-                        },
-                    ));
+                        }));
+                    }
                 }
-                replaced_terrain_ids.insert(obj.stable_id());
-            } else if world_3d
-                .custom_glb_max_y(device, queue, batch_renderer, &upper_id)
-                .is_some()
-            {
-                let tree_x = rx as f32 + 0.5;
-                let tree_z = ry as f32 + 0.5;
-                let tree_y = sample_terrain_world_y(live_terrain, tree_x, tree_z);
-                let tint = lighting_grid.techno_tint_at((rx, ry));
-                mesh_draws.push((
-                    upper_id,
-                    MeshInstanceGpu {
-                        model: Mat4::from_translation(Vec3::new(tree_x, tree_y, tree_z))
-                            .to_cols_array_2d(),
-                        tint_alpha: [tint[0], tint[1], tint[2], 1.0],
-                        house_rgb: [0.0; 4],
-                    },
-                ));
-                replaced_terrain_ids.insert(obj.stable_id());
+                TerrainModel::Glb(id) => mesh_draws.push((id.clone(), MeshInstanceGpu {
+                    model: anchor.to_cols_array_2d(),
+                    tint_alpha,
+                    house_rgb: [0.0; 4],
+                })),
             }
+            replaced_terrain_ids.insert(obj.stable_id());
         }
 
         // 1. Damage smoke & embers on burning / heavily damaged buildings & units
@@ -6399,11 +6537,34 @@ pub(super) fn render_3d_tactical_pass(
     world_3d.vfx.combat_lights(&mut cam_uniform.combat, shadow_focus.0, &beam_fog_visible);
     // Match the fire event's exact source. A nearby soldier's tip is never
     // a proxy for an unrelated beam, especially in packed formations.
-    let snap_beam_origin = |coord| world_3d.vfx.beam_tip(coord)
-        .unwrap_or_else(|| projectile_coord_to_world(coord));
+    let snap_structure_tip = |raw: Vec3, prism_only: bool, max_dist: f32| -> Option<Vec3> {
+        structure_beam_tips
+            .iter()
+            .filter(|(_, _, is_prism)| !prism_only || *is_prism)
+            .filter_map(|&(base, tip, _)| {
+                let dx = base.x - raw.x;
+                let dz = base.z - raw.z;
+                let d2 = dx * dx + dz * dz;
+                (d2 <= max_dist * max_dist).then_some((d2, tip))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, tip)| tip)
+    };
+    let snap_beam_origin = |coord| {
+        if let Some(tip) = world_3d.vfx.beam_tip(coord) {
+            return tip;
+        }
+        let raw = projectile_coord_to_world(coord);
+        snap_structure_tip(raw, false, 1.25).unwrap_or(raw)
+    };
     for (from_c, to_c, inner, outer, fade_t, width) in presentation.lasers.raw_beams() {
         let from = snap_beam_origin(from_c);
-        let to = projectile_coord_to_world(to_c);
+        let raw_to = projectile_coord_to_world(to_c);
+        let to = if raw_to.y > sample_terrain_world_y(live_terrain, raw_to.x, raw_to.z) + 0.5 {
+            snap_structure_tip(raw_to, true, 1.0).unwrap_or(raw_to)
+        } else {
+            raw_to
+        };
         if !beam_fog_visible(from) && !beam_fog_visible(to) {
             continue;
         }
@@ -7866,6 +8027,25 @@ fn terrain_billboard_replaced(
 #[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tanya_pilot_walks_on_land_swims_in_water_and_stops_without_a_stale_pose() {
+        assert_eq!(pilot_ground_pose(0, true, false), 3);
+        assert_eq!(pilot_ground_pose(17, true, true), 17);
+        assert_eq!(pilot_ground_pose(17, true, false), 3);
+        assert_eq!(pilot_ground_pose(3, true, true), 17);
+        assert_eq!(pilot_ground_pose(3, false, false), 0);
+        assert_eq!(pilot_ground_pose(17, false, false), 0);
+        assert_eq!(pilot_ground_pose(17, false, true), 16);
+        assert_eq!(pilot_ground_pose(6, true, false), 6);
+        assert_eq!(pilot_ground_pose(22, true, true), 22);
+        for hz in [1, 2, 20, 44, 60] {
+            let seen: std::collections::BTreeSet<_> = (0..hz * 6)
+                .map(|frame| pilot_stride_clock(f64::from(frame) / f64::from(hz), 1337) % 6)
+                .collect();
+            assert_eq!(seen.len(), 6);
+        }
+    }
 
     #[test]
     fn civilian_building_uses_the_garrison_color_until_the_last_occupant_leaves() {

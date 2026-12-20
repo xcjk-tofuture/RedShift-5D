@@ -146,6 +146,9 @@ impl StartPhase {
 
 pub(crate) struct NetworkSetupProtocol {
     campaign_catalog: Vec<campaign_room::CampaignSeries>,
+    // LAN peers rediscover the host separately. This is only a hint for
+    // unoccupied seats in the new setup, never an admitted participant.
+    returning_pilots: Vec<(String, String)>,
     locked: bool,
     /// WOL Quick Match (`[0xA8B244]` 1): the game channel's nodes and start
     /// run without C2/C9 (`0x007A6208..0x007A6229`, `0x0078A36C..0x0078A386`)
@@ -383,6 +386,7 @@ impl NetworkSetupProtocol {
         let wol_host = dialog.wol() && host && !quick_match;
         Self {
             campaign_catalog: Vec::new(),
+            returning_pilots: Vec::new(),
             locked: false,
             quick_match,
             external: false,

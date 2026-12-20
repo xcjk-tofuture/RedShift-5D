@@ -1,5 +1,9 @@
-# RedShift-5D 0.9.2
+# 红移 5D · RedShift-5D
 
-[中文项目介绍、操作说明与构建命令](README.md) · [来源与修改说明](NOTICE.md) · [GPLv3](LICENSE-GPL)
+[中文完整说明](README.md) · [English guide](README.en.md) · [系统架构 / Architecture](docs/architecture.png)
 
-本项目为独立维护的非官方修改版。原版游戏文件、第三方模型和 Mod 不在本项目代码许可范围内。
+[安装与配置](README.md#start) · [协作模式](README.md#coop) · [开发构建](README.md#build) · [三维模型 / 3D assets](https://github.com/xcjk-tofuture/RedShift-5D-Assets)
+
+本项目基于 VERA20K 二次开发，由独立团队维护。请阅读[修改说明](NOTICE.md)、[代码许可](LICENSE-GPL)与[上游附加条款](LEGAL.md)。
+
+Independently maintained fork of VERA20K. See [notices](NOTICE.md), [GPLv3](LICENSE-GPL) and [upstream terms](LEGAL.md).

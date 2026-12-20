@@ -61,6 +61,8 @@ pub enum NoticeSlot {
     Pause,
     /// Replay playback.
     Replay,
+    /// An actionable prompt must disappear with the key binding.
+    RadarVote,
 }
 
 /// One [`NoticeSlot`]: the text the list shows, or showed until its rows
@@ -236,7 +238,7 @@ pub struct MessageList {
     /// GameMode 3, WOLScrollText `[0xA8D1F9]` in 4, always on otherwise.
     typing: bool,
     /// VERA: one per [`NoticeSlot`], in its order.
-    notices: [NoticeState; 3],
+    notices: [NoticeState; 4],
 }
 
 impl MessageList {
@@ -463,7 +465,8 @@ impl MessageList {
             notice.wanted_since_ms = now_ms;
         }
         if notice.shown.as_deref() == wanted
-            || now_ms.saturating_sub(notice.wanted_since_ms) < NOTICE_SETTLE_MS
+            || (slot != NoticeSlot::RadarVote
+                && now_ms.saturating_sub(notice.wanted_since_ms) < NOTICE_SETTLE_MS)
         {
             return;
         }
@@ -1095,6 +1098,15 @@ mod tests {
     }
 
     const SETTLE: u64 = NOTICE_SETTLE_MS;
+
+    #[test]
+    fn radar_prompt_follows_the_vote_window_without_a_settle_delay() {
+        let mut l = list(3, 500);
+        want(&mut l, NoticeSlot::RadarVote, Some("Vote"), None, 10);
+        assert_eq!(l.messages().len(), 1);
+        want(&mut l, NoticeSlot::RadarVote, None, None, 10);
+        assert!(l.messages().is_empty());
+    }
 
     /// VERA status notices: a held notice shows once its state has lasted
     /// the settle time, outlives every deadline and eviction, and goes once

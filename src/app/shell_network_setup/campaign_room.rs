@@ -280,6 +280,47 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
     series
 }
 
+/// One local catalogue per lobby visit. Discovery packets and lobby refreshes
+/// carry just the stage ID, never a host-provided display name or path.
+#[derive(Debug, Default)]
+pub(crate) struct StockListingLabels(
+    std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
+);
+
+impl StockListingLabels {
+    pub(crate) fn title(&self, state: &AppState, file: &str) -> String {
+        self.lookup(file, || stock::discover(state))
+    }
+
+    fn lookup(&self, file: &str, discover: impl FnOnce() -> Vec<CampaignSeries>) -> String {
+        let file = file.to_ascii_uppercase();
+        let stage = file.strip_suffix(".MAP").unwrap_or(&file);
+        if stage.len() > 25
+            || !["ALL", "SOV", "TRN"]
+                .iter()
+                .any(|side| stock::mission_id(stage, side))
+        {
+            return "待选关卡".to_owned();
+        }
+        let labels = self.0.get_or_init(|| {
+            let mut labels = std::collections::BTreeMap::new();
+            for series in discover() {
+                if let Some((caption, briefs)) = series.stock {
+                    let side = caption.rsplit('·').next().unwrap_or_default().trim();
+                    for (mission, brief) in series.manifest.stages.iter().zip(briefs) {
+                        labels.insert(
+                            mission.id.to_ascii_uppercase(),
+                            format!("{side} {}", brief.title),
+                        );
+                    }
+                }
+            }
+            labels
+        });
+        labels.get(stage).cloned().unwrap_or_else(|| stage.to_owned())
+    }
+}
+
 fn confined_manifest(root: &Path, series: &Path) -> Result<PathBuf> {
     let root = file_system::canonicalize(root)?;
     let series = file_system::canonicalize(series)?;
@@ -944,6 +985,58 @@ fn stage_role_choices(
     (choices, Some(index))
 }
 
+/// Reopen the same stock mission for editing, without starting another match
+/// or carrying votes, connection indices, or a finished simulation forward.
+pub(crate) fn restore_stock(state: &mut AppState, room: CampaignRoom, speed: i32) {
+    if let Err(error) = restore_verified_stock(state, room, speed) {
+        log::warn!("Cannot restore finished mission settings: {error:#}");
+        super::room_notice(state, "无法恢复原关卡设置，请重新选择战役。");
+    }
+}
+
+fn restore_verified_stock(state: &mut AppState, room: CampaignRoom, speed: i32) -> Result<()> {
+    let session = &state.match_state.session;
+    ensure!(session.host() && room.is_stock() && session.campaign_room().is_some_and(CampaignRoom::is_stock),
+        "campaign setup is not available");
+    let (manifest, index, _) = verified_map(state, &room)?;
+    let stage = &manifest.stages[index];
+    let previous = room.playing_sources.clone();
+    let mut edited = room.with_roster(session.campaign_launch_humans(), stage);
+    edited.attempt = edited.attempt.checked_add(1).context("campaign attempt exhausted")?;
+    edited.validate()?;
+    let lan = !super::dialog(state).wol();
+    let pending = previous.into_iter()
+        .filter(|s| lan && edited.source(&s.player).is_none())
+        .map(|s| (s.player, s.role))
+        .collect();
+    state.match_state.session.accept_campaign_room(Some(edited), speed)?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.returning_pilots = pending;
+    }
+    super::invalidate_network_agreement(state)?;
+    report_local_files(state, true)?;
+    super::actions::queue(state, super::NetworkSetupRequest::PublishOptions);
+    Ok(())
+}
+
+// Reclaimed once by name, only when the role is still free. Manual changes
+// by the host always take precedence over later arrivals in a LAN rematch.
+fn offer_returning_seats<'a>(
+    room: &mut CampaignRoom,
+    hints: &mut Vec<(String, String)>,
+    names: impl Iterator<Item = &'a str>,
+) {
+    for name in names {
+        let Some(i) = hints.iter().position(|(p, _)| p.eq_ignore_ascii_case(name)) else {
+            continue;
+        };
+        let (_, role) = hints.remove(i);
+        if room.source(name).is_none() && !room.playing_sources.iter().any(|s| s.role == role) {
+            room.playing_sources.push(PlayingSource { player: name.to_owned(), role });
+        }
+    }
+}
+
 /// Persist host assignments on admission. A later join, including a player
 /// sorted before the host, must never reallocate an existing pilot's seat.
 pub(super) fn refresh_stock(state: &mut AppState) -> Result<()> {
@@ -951,12 +1044,19 @@ pub(super) fn refresh_stock(state: &mut AppState) -> Result<()> {
     if !session.host() || !session.campaign_room().is_some_and(CampaignRoom::is_stock) {
         return Ok(());
     }
-    let updated = publication(state)?;
+    let mut room = session.campaign_room().context("no campaign")?.clone();
+    let manifest = load_manifest(state, &room)?;
+    let stage = manifest.stage(&room.stage).context("unknown campaign stage")?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        offer_returning_seats(
+            &mut room,
+            &mut protocol.returning_pilots,
+            session.campaign_launch_humans().map(|h| h.name.as_str()),
+        );
+    }
+    let updated = room.with_roster(session.campaign_launch_humans(), stage);
     let speed = speed_and_options(state)?;
-    state
-        .match_state
-        .session
-        .accept_campaign_room(updated, speed)
+    state.match_state.session.accept_campaign_room(Some(updated), speed)
 }
 
 /// The map picker works on a snapshot of local, verified catalogue indices.
@@ -1103,6 +1203,14 @@ pub(super) fn request_stock(state: &mut AppState, row: u8, request: u8) -> Resul
     Ok(())
 }
 
+fn retire_seat_hints(hints: &mut Vec<(String, String)>, request: u8) {
+    // A decision about command supersedes the former RTS assignment, even
+    // if the host explicitly picked the AI level that was already displayed.
+    if matches!(request, 244..=246 | 253 | 254) {
+        hints.retain(|(_, role)| role != "RTS");
+    }
+}
+
 pub(super) fn assign_stock(state: &mut AppState, row: u8, request: u8, host: bool) -> Result<()> {
     let mut room = publication(state)?
         .filter(|r| r.is_stock())
@@ -1114,7 +1222,11 @@ pub(super) fn assign_stock(state: &mut AppState, row: u8, request: u8, host: boo
         .and_then(|l| l.humans.iter().find(|h| h.raw_slot_index == Some(row)))
         .context("unknown player")?;
     room.change_seat(&human.name, request, host)?;
-    committed_room(state, Some(room))
+    committed_room(state, Some(room))?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        retire_seat_hints(&mut protocol.returning_pilots, request);
+    }
+    Ok(())
 }
 
 pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) -> Result<()> {
@@ -1235,6 +1347,30 @@ mod tests {
     }
 
     #[test]
+    fn stock_listing_resolves_local_mission_and_never_uses_skirmish_title() {
+        let labels = StockListingLabels::default();
+        let unused = || panic!("invalid or cached IDs must not read the catalogue");
+        assert_eq!(labels.lookup("Dustbowl.mmx", unused), "待选关卡");
+        assert_eq!(labels.lookup("../ALL01UMD.MAP", unused), "待选关卡");
+        let mission = labels.lookup("all01umd.map", || {
+            vec![CampaignSeries {
+                id: "RS5D_YR_ALL".into(),
+                stock: Some(("尤里的复仇 · 盟军".into(), vec![stock::Brief {
+                    title: "01  光陰似箭".into(),
+                    objective: String::new(),
+                }])),
+                manifest: CampaignManifest::read(
+                    "campaign.ini",
+                    &b"[Stage ALL01UMD]\nMap=ALL01UMD.MAP\n"[..],
+                ).unwrap(),
+            }]
+        });
+        assert_eq!(mission, "盟军 01  光陰似箭");
+        assert_eq!(labels.lookup("ALL01UMD", unused), mission);
+        assert_eq!(labels.lookup("SOV02UMD.MAP", unused), "SOV02UMD");
+    }
+
+    #[test]
     fn installed_campaigns_keep_the_localized_stock_mode_as_choice_zero() {
         let manifest = CampaignManifest::read(
             "campaigns/match/campaign.ini",
@@ -1306,6 +1442,45 @@ mod tests {
             room.compile(launch.humans.iter(), stage, 0).is_err(),
             "minimum playing count"
         );
+    }
+
+    #[test]
+    fn returning_campaign_seats_are_reclaimed_once_without_stealing_live_roles() {
+        let mut room = CampaignRoom {
+            series: "RS5D_YR_SOV".into(),
+            stage: "SOV01UMD".into(),
+            manifest_sha256: "a".repeat(64),
+            map_sha256: "b".repeat(64),
+            effective_map_digest: "c".repeat(64),
+            attempt: 2,
+            player_limit: 5,
+            fps: None,
+            operator_ai: Some(crate::skirmish_launch::AiDifficulty::Hard),
+            difficulty: 2,
+            playing_sources: vec![PlayingSource { player: "Host".into(), role: "FPS2".into() }],
+            carry_over: Default::default(),
+        };
+        let mut seats = vec![
+            ("Guest".to_owned(), "FPS4".to_owned()),
+            ("Late".to_owned(), "FPS2".to_owned()),
+        ];
+        offer_returning_seats(&mut room, &mut seats, ["Host", "New"].into_iter());
+        assert_eq!(room.playing_sources.len(), 1);
+        offer_returning_seats(&mut room, &mut seats, ["guest", "Late"].into_iter());
+        assert_eq!(room.seat_player(4), Some("guest"));
+        assert_eq!(room.seat_player(2), Some("Host"));
+        assert!(room.computer_commands());
+        assert!(seats.is_empty());
+        assert_eq!(room.operator_level(), crate::skirmish_launch::AiDifficulty::Hard);
+        room.check_stock().unwrap();
+        let mut pending = vec![
+            ("Commander".to_owned(), "RTS".to_owned()),
+            ("Pilot".to_owned(), "FPS1".to_owned()),
+        ];
+        retire_seat_hints(&mut pending, 246);
+        offer_returning_seats(&mut room, &mut pending, ["Commander", "Pilot"].into_iter());
+        assert!(room.computer_commands());
+        assert_eq!(room.seat_player(1), Some("Pilot"));
     }
 
     #[test]

@@ -73,16 +73,56 @@ fn play_radar_sound_loop(state: &mut AppState, movie_on: bool) {
     }
 }
 
-/// The head clip runs only while the window is active (`0x00432E40`'s
+/// Offline, the head clip runs only while the window is active (`0x00432E40`'s
 /// BinkPause) and no in-game modal is open: `StateMachine__EnterPause`
 /// pauses it (`0x00683F4D` -> `0x005BF500(1)`) and `ExitPause` resumes it
 /// (`0x0068403C`). Not `MatchState::paused`, which holds the clip's own
 /// action-117 pause.
-pub(crate) fn playback_active(state: &AppState) -> bool {
-    state.platform.window_active && !state.match_state.match_presentation.in_game_menu.is_open()
+fn playback_settings(shared: bool, focused: bool, menu: bool, voice: f32) -> (bool, f32) {
+    // Local focus affects audibility, not a peer's ability to leave the hold.
+    let audible = focused && !menu;
+    (shared || audible, if audible { voice.clamp(0.0, 1.0) } else { 0.0 })
+}
+
+fn settings(state: &AppState) -> (bool, f32) {
+    let ui = &state.match_state.match_presentation;
+    playback_settings(
+        ui.narrative_sync.radar_waiting(),
+        state.platform.window_active,
+        ui.in_game_menu.is_open(),
+        state.persistence.options_profile.voice_volume,
+    )
+}
+
+pub(crate) fn sync_playback(state: &mut AppState) {
+    let (active, volume) = settings(state);
+    if let Some(player) = state.match_state.match_presentation.radar_movies.playing.as_mut() {
+        player.set_voice_volume(volume);
+        player.set_active(active);
+    }
+}
+
+// Wall time is independent of the world clock stopped by action 117.
+// Only a *stalled* local player can time out here, never a long healthy clip.
+const RADAR_STALL_MS: u64 = 10_000;
+
+#[derive(Default)]
+struct RadarProgress(Option<(usize, u64)>);
+
+impl RadarProgress {
+    fn stalled(&mut self, frame: usize, now: u64) -> bool {
+        match self.0 {
+            Some((last, since)) if last == frame => now.saturating_sub(since) >= RADAR_STALL_MS,
+            _ => {
+                self.0 = Some((frame, now));
+                false
+            }
+        }
+    }
 }
 
 struct QueuedMovie {
+    shared: bool,
     surface: Option<BinkMovieSurface>,
     subtitles: Option<SubtitleTrack>,
     pause_simulation: bool,
@@ -94,6 +134,7 @@ struct QueuedMovie {
 pub(crate) struct RadarMovies {
     queue: VecDeque<QueuedMovie>,
     playing: Option<MoviePlayback>,
+    progress: RadarProgress,
     /// This FIFO's actual684060 credit, independent of other pause callers.
     scenario_hold: bool,
 }
@@ -118,6 +159,7 @@ impl RadarMovies {
     fn finish_playing(&mut self) -> (bool, Option<ScenarioServiceInput>) {
         self.playing = None;
         self.queue.pop_front();
+        self.progress = RadarProgress::default();
         let has_next = !self.queue.is_empty();
         //657BFA..657C37 keeps the finishing clip's pause through a queued
         //transition. The next head draw decides whether that credit changes.
@@ -127,11 +169,6 @@ impl RadarMovies {
             self.set_scenario_pause(false)
         };
         (has_next, service)
-    }
-    pub(crate) fn set_active(&mut self, active: bool) {
-        if let Some(player) = self.playing.as_mut() {
-            player.set_active(active);
-        }
     }
 }
 
@@ -204,6 +241,7 @@ pub(crate) fn enqueue_file(state: &mut AppState, stem: &str, pause_simulation: b
                 .radar_movies
                 .queue
                 .push_back(QueuedMovie {
+                    shared: false,
                     surface: Some(surface),
                     subtitles,
                     pause_simulation,
@@ -215,6 +253,21 @@ pub(crate) fn enqueue_file(state: &mut AppState, stem: &str, pause_simulation: b
             false
         }
     }
+}
+
+pub(crate) fn enqueue_shared(state: &mut AppState, index: i32) -> bool {
+    let before = state.match_state.match_presentation.radar_movies.queue.len();
+    enqueue(state, index, false);
+    let queue = &mut state.match_state.match_presentation.radar_movies.queue;
+    if queue.len() == before {
+        return false;
+    }
+    queue.back_mut().expect("new radar clip").shared = true;
+    true
+}
+
+pub(crate) fn shared_pending(state: &AppState) -> bool {
+    state.match_state.match_presentation.radar_movies.queue.iter().any(|clip| clip.shared)
 }
 
 /// Whether the retail aperture still owes the player a clip: one is queued or
@@ -248,8 +301,25 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
     if state.frontend.screen != crate::ui::game_screen::GameScreen::InGame {
         return;
     }
-    if ai_runs(state) {
-        radar_ai(state, wall_ms);
+    let ui = &mut state.match_state.match_presentation;
+    let shared = ui.narrative_sync.radar_waiting();
+    if shared && !ui.radar_movies.queue.is_empty() {
+        let movies = &mut ui.radar_movies;
+        let frame = movies.playing.as_ref().map_or(0, |p| p.surface().next_frame() as usize);
+        let voted = ui.narrative_sync.skip_radar()
+            && movies.queue.front().is_some_and(|clip| clip.shared);
+        if voted || movies.progress.stalled(frame, wall_ms) {
+            if !voted {
+                log::warn!("Synchronized radar stream stalled at frame {frame}. Retiring local media.");
+            }
+            // This only retires the head. NarrativeSync still requires every
+            // endpoint's Ready and an ordered Release to resume the world.
+            finish_head(state, wall_ms);
+            return;
+        }
+    }
+    if shared || ai_runs(state) {
+        radar_ai(state, wall_ms, shared);
     }
     if state
         .match_state
@@ -346,13 +416,14 @@ fn wind_down_retired(state: &mut AppState, wall_ms: u64) {
 /// 4, the prelude (`0x006539A2` -> `0x006578F0`). Every other pass resumes
 /// EVA unless ChronoScreen holds the screen (`0x006539AE..0x006539B7`), so
 /// a prelude's suspend, or one a retired movie left, lifts on the next pass.
-fn radar_ai(state: &mut AppState, wall_ms: u64) {
+fn radar_ai(state: &mut AppState, wall_ms: u64, shared: bool) {
     let queued = !state
         .match_state
         .match_presentation
         .radar_movies
         .queue
         .is_empty();
+    let mut fresh = false;
     let prelude = state
         .match_state
         .match_presentation
@@ -360,7 +431,7 @@ fn radar_ai(state: &mut AppState, wall_ms: u64) {
         .as_mut()
         .is_some_and(|radar| {
             if queued {
-                radar.admit_movie();
+                fresh = radar.admit_movie();
             }
             radar.movie_prelude()
         });
@@ -378,15 +449,24 @@ fn radar_ai(state: &mut AppState, wall_ms: u64) {
     let Some(radar) = state.match_state.match_presentation.radar_anim.as_mut() else {
         return;
     };
-    let command = radar.movie_command(selected_done, streams_ready);
-    apply_prelude_audio(
-        command,
-        &mut state.audio,
-        eva,
-        catalog.and_then(|catalog| catalog.index()),
-        state.process_assets.manager(),
-        wall_ms,
-    );
+    // A synchronized 117 acquires the scenario hold *before* local media.
+    // Vox cannot dequeue IncomingTransmission under that hold. Do not queue
+    // a line we cannot play, or wait for a paused stream to finish fading.
+    let command = radar.movie_command(selected_done, streams_ready, shared);
+    if shared && fresh && command == RadarMovieCommand::StartPlayback {
+        // No Announce, hence no SuspendEVA credit to release. Don't consume
+        // an unrelated suspension belonging to e.g. a nuclear flash.
+        state.audio.set_movie_audio_held(true, wall_ms);
+    } else {
+        apply_prelude_audio(
+            command,
+            &mut state.audio,
+            eva,
+            catalog.and_then(|catalog| catalog.index()),
+            state.process_assets.manager(),
+            wall_ms,
+        );
+    }
     if command == RadarMovieCommand::StartPlayback {
         //6578F0 stage2: SetRadarMode(3), EndLooping, then MovieOn.
         play_radar_sound_loop(state, true);
@@ -492,12 +572,7 @@ fn play_head(state: &mut AppState, wall_ms: u64) {
         crate::app::match_runtime::scenario_pause::apply_service(state, input);
     }
     reconcile_pause_clock(state, wall_ms);
-    let voice_volume = state
-        .persistence
-        .options_profile
-        .voice_volume
-        .clamp(0.0, 1.0);
-    let active = playback_active(state);
+    let (active, voice_volume) = settings(state);
     if state
         .match_state
         .match_presentation
@@ -580,34 +655,40 @@ fn play_head(state: &mut AppState, wall_ms: u64) {
         crate::app::input::messages::post_movie_subtitle(state, &text, duration);
     }
     if completed {
-        let (has_next, service) = state
-            .match_state
-            .match_presentation
-            .radar_movies
-            .finish_playing();
-        state
-            .match_state
-            .match_presentation
-            .radar_anim
-            .as_mut()
-            .expect("radar retirement")
-            .finish_movie(has_next);
-        if has_next {
-            //657BB9..657BE1: EndLooping, MovieOn, phase4 frame25.
-            play_radar_sound_loop(state, true);
-        }
-        if let Some(input) = service {
-            crate::app::match_runtime::scenario_pause::apply_service(state, input);
-        }
-        if !has_next {
-            //657C2C..657C5B: ResumeAfterMovie, EndLooping, MovieOff.
-            state.audio.retire_movie_audio(wall_ms);
-            play_radar_sound_loop(state, false);
-            set_detail_floor(state, false);
-            reconcile_pause_clock(state, wall_ms);
-        }
+        finish_head(state, wall_ms);
     }
     state.platform.window.request_redraw();
+}
+
+fn finish_head(state: &mut AppState, wall_ms: u64) {
+    let (has_next, service) = state
+        .match_state
+        .match_presentation
+        .radar_movies
+        .finish_playing();
+    if let Some(radar) = state.match_state.match_presentation.radar_anim.as_mut() {
+        if radar.movie_prelude() {
+            // A vote or deadline can finish before playback ever began.
+            radar.retire_movies();
+            resume_eva_outside_prelude(state);
+        } else {
+            radar.finish_movie(has_next);
+        }
+    }
+    if has_next {
+        //657BB9..657BE1: EndLooping, MovieOn, phase4 frame25.
+        play_radar_sound_loop(state, true);
+    }
+    if let Some(input) = service {
+        crate::app::match_runtime::scenario_pause::apply_service(state, input);
+    }
+    if !has_next {
+        //657C2C..657C5B: ResumeAfterMovie, EndLooping, MovieOff.
+        state.audio.retire_movie_audio(wall_ms);
+        play_radar_sound_loop(state, false);
+        set_detail_floor(state, false);
+        reconcile_pause_clock(state, wall_ms);
+    }
 }
 
 /// The detail floor a radar movie sets: `PlayRadarMovie` stage 2 calls
@@ -646,6 +727,7 @@ pub(crate) fn retire_for_load(state: &mut AppState, wall_ms: u64) {
     let movies = &mut state.match_state.match_presentation.radar_movies;
     movies.queue.clear();
     movies.playing = None;
+    movies.progress = RadarProgress::default();
     state.audio.retire_movie_audio(wall_ms);
 }
 
@@ -703,6 +785,46 @@ mod tests {
     use crate::sim::replay::{ReplayHeader, ReplayLog};
     use crate::sim::trigger_runtime::TriggerEffect;
     use crate::sim::world::Simulation;
+
+    #[test]
+    fn only_network_radar_keeps_advancing_muted_behind_a_menu_or_in_background() {
+        for (focus, menu) in [(false, false), (true, true), (false, true)] {
+            assert_eq!(playback_settings(true, focus, menu, 0.75), (true, 0.0));
+            assert_eq!(playback_settings(false, focus, menu, 0.75), (false, 0.0));
+        }
+        assert_eq!(playback_settings(true, true, false, 0.75), (true, 0.75));
+    }
+
+    #[test]
+    fn radar_watchdog_uses_last_progress_not_length_or_simulation_time() {
+        let mut progress = RadarProgress::default();
+        for n in 0..60 {
+            assert!(!progress.stalled(n, n as u64 * 9_000));
+        }
+        let last = 59 * 9_000;
+        assert!(!progress.stalled(59, last + RADAR_STALL_MS - 1));
+        assert!(progress.stalled(59, last + RADAR_STALL_MS));
+        assert!(!progress.stalled(60, last + RADAR_STALL_MS + 1));
+    }
+
+    #[test]
+    fn shared_head_retirement_keeps_next_clip_and_owns_no_scenario_resume() {
+        let mut movies = RadarMovies::default();
+        for shared in [true, false] {
+            movies.queue.push_back(QueuedMovie {
+                shared,
+                surface: None,
+                subtitles: None,
+                pause_simulation: false,
+            });
+        }
+        assert!(!movies.progress.stalled(0, 0));
+        let (next, service) = movies.finish_playing();
+        assert!(next && service.is_none());
+        assert_eq!(movies.queue.len(), 1);
+        assert!(!movies.queue[0].shared);
+        assert!(!movies.progress.stalled(0, RADAR_STALL_MS));
+    }
 
     /// Rules+6F8/+6FC (`0x0066AB5F..0x0066ABC7`) name the static that
     /// `PlayRadarMovie 0x006578F0` and `PerFrameMovieUpdate 0x006579E0` play.
@@ -834,6 +956,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .map(|pause| QueuedMovie {
+                        shared: false,
                         surface: None,
                         subtitles: None,
                         pause_simulation: pause.as_bool().unwrap(),
