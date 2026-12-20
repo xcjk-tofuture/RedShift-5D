@@ -1,3 +1,30 @@
+# RedShift-5D · dev
+
+[当前版本 / Current release](https://github.com/xcjk-tofuture/RedShift-5D/tree/v1.0.1) · [模型库 / Model library](https://github.com/xcjk-tofuture/RedShift-5D-Assets)
+
+## TODO
+
+1. 完善超级武器建筑模型的启动效果和就绪动画。
+2. 替换初版中表现较差的阵营建筑和单位模型，补充更多建筑互动动画。
+3. 改善射击与近战的命中反馈。
+4. 让 AI 辅助系统更贴近真人队友的操作与配合（持续训练中）。
+5. 探索与其他大型 MOD 的合作，推进兼容与适配工作。
+
+<details>
+<summary>English</summary>
+
+1. Add activation effects and ready-state animations to superweapon buildings.
+2. Replace lower-quality early faction buildings and unit models, and animate more building interactions.
+3. Improve hit feedback for ranged and melee attacks.
+4. Make the AI assistant respond and coordinate more like a human teammate. Training is ongoing.
+5. Explore collaborations with other large mods and improve compatibility.
+
+</details>
+
+---
+
+## 上游项目说明 / Upstream documentation
+
 <img src="docs/images/new-conscirpt-hero-image.png" alt="VERA20K hero image" width="100%">
 
 <p align="center" dir="ltr">
