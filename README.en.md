@@ -53,7 +53,7 @@ You can omit `assets_3d_dir` if you have no external models. New Windows setting
 | Unit control | **V** / **E** or middle mouse | Take or release control / switch to the highlighted candidate |
 | 3D camera | **~** above Tab | Toggle camera lock and cursor release |
 | Ghost view | **Space** / **C** | Rise / descend |
-| Driving | **W S** / **A D** | Move forward or reverse along the hull / steer |
+| Driving | **W S** / **A D** | Hold W to turn and drive toward the reticle, S to reverse along the hull / steer manually |
 | Combat | **Left mouse** | Fire. Fixed guns turn the hull toward the target. Manual steering takes priority |
 | Unit actions | **F** / **G** / **R** | Interact, deploy or use a context-specific action |
 | Unit help | **?** or **/** | Show or hide instructions for the current unit |

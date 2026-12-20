@@ -390,7 +390,7 @@ fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
 }
 
 #[test]
-fn fps_mouse_steering_only_aims_the_turret_while_w_and_s_follow_the_hull() {
+fn fps_w_tracks_aim_without_strafing_and_s_keeps_the_hull() {
     let (mut sim, rules, registry) = fps_shore_fixture();
     let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
     sim.set_fps_controlled_entity(Some(tank));
@@ -399,20 +399,47 @@ fn fps_mouse_steering_only_aims_the_turret_while_w_and_s_follow_the_hull() {
     unit.barrel_facing = Some(crate::sim::movement::FacingClass::new(0x4000, 8));
     let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
         &s.entities().get(tank).unwrap().position);
-    for (frame, aim, throttle) in [(0, 0, 1.), (1, 0x8000, -1.), (2, 0xc000, 1.), (3, 0, 0.)] {
+    let heading = |sim: &Simulation| sim.entities().get(tank).unwrap()
+        .body_facing.current(sim.session.binary_frame());
+    let drive = |sim: &mut Simulation, frame, aim, throttle| {
         sim.session.set_binary_frame_for_test(frame);
         let [x, z] = Simulation::fps_hull_axis(aim);
         sim.set_fps_direct_move(Some((x * throttle, z * throttle, aim)));
-        let before = xy(&sim);
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    };
+    let start = xy(&sim);
+    drive(&mut sim, 0, 0xc000, 0.);
+    assert_eq!(heading(&sim), 0x4000);
+    assert_eq!(xy(&sim), start);
+    drive(&mut sim, 1, 0xc000, 1.);
+    assert_ne!(heading(&sim), 0x4000);
+    assert_eq!(xy(&sim), start, "do not drive away while turning around");
+    for frame in 2..52 {
+        let before = xy(&sim);
+        drive(&mut sim, frame, 0xc000, 1.);
         let after = xy(&sim);
-        let unit = sim.entities().get(tank).unwrap();
-        assert_eq!(unit.body_facing.current(frame), 0x4000);
-        assert_eq!(unit.body_facing.destination(), 0x4000);
-        assert_eq!(unit.barrel_facing.as_ref().unwrap().destination(), aim);
-        assert_eq!(after[1], before[1]);
-        assert_eq!((after[0] - before[0]).signum(), throttle as i32);
+        let [x, z] = Simulation::fps_hull_axis(heading(&sim));
+        let dx = (after[0] - before[0]) as f32;
+        let dz = (after[1] - before[1]) as f32;
+        assert!((dx*z - dz*x).abs() < 1.);
     }
+    assert_eq!(heading(&sim), 0xc000);
+    let before = xy(&sim);
+    assert!(before[0] < start[0]);
+    drive(&mut sim, 52, 0, -1.);
+    assert_eq!(heading(&sim), 0xc000);
+    assert!(xy(&sim)[0] > before[0]);
+    assert_eq!(sim.entities().get(tank).unwrap().barrel_facing.as_ref().unwrap().destination(), 0);
+    drive(&mut sim, 53, 0x4000, 0.);
+    assert_eq!(heading(&sim), 0xc000);
+    // Facing west, looking north: W+A must turn left despite the reticle
+    // being to the right. Releasing A immediately restores mouse steering.
+    sim.set_fps_direct_move(Some((-0.707, -0.707, 0)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let manual = heading(&sim);
+    assert!(manual < 0xc000);
+    drive(&mut sim, 54, 0, 1.);
+    assert!(heading(&sim) > manual);
 }
 
 #[test]

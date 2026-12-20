@@ -481,6 +481,17 @@ mod tests {
             assert!(sim.apply_network_input(0,actor,look,&rules,Some(&registry),&mut FrameEffects::empty()));
             sim.step_network_drivers(&rules,Some(&registry),&mut FrameEffects::empty());
             assert_eq!(heading(sim),0x8000);
+            // W updates the simulated heading through ordinary Move on each
+            // peer, even without a trigger or a second input record.
+            let forward = FpsInput::Move { x: 1., z: 0., facing: 0x4000 };
+            assert!(sim.apply_network_input(0, actor, forward, &rules, Some(&registry), &mut FrameEffects::empty()));
+            sim.step_network_drivers(&rules, Some(&registry), &mut FrameEffects::empty());
+            assert!((0x4000..0x8000).contains(&heading(sim)));
+            for _ in 0..24 {
+                sim.step_network_drivers(&rules, Some(&registry), &mut FrameEffects::empty());
+            }
+            assert_eq!(heading(sim), 0x4000);
+            assert!(sim.fps_bullets.is_empty());
         }
         assert_eq!(world.state_hash(),other.state_hash());
     }
