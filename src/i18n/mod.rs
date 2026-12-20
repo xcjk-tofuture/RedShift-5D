@@ -520,12 +520,13 @@ pub(crate) fn installed_language_dir() -> Option<PathBuf> {
 
 /// Where each installer puts the languages that are not compiled in, from the
 /// folder holding the game's program: beside it on Windows, in the app bundle's
-/// Resources on macOS, in the AppImage's `usr/share/vera20k` on Linux. The
+/// Resources on macOS, in the AppImage's `usr/share/RedShift-5D` on Linux. The
 /// last two are sealed, so there a language is removed before packaging.
 fn packaged_language_dir(program_dir: &Path) -> Option<PathBuf> {
     [
         "languages",
         "../Resources/languages",
+        "../share/RedShift-5D/languages",
         "../share/vera20k/languages",
     ]
     .into_iter()
@@ -1542,6 +1543,7 @@ mod tests {
                 "VERA20K.app/Contents/Resources/languages",
             ),
             ("AppDir/usr/bin", "AppDir/usr/share/vera20k/languages"),
+            ("Current/usr/bin", "Current/usr/share/RedShift-5D/languages"),
         ] {
             let program = root.join(program);
             let folder = root.join(folder);

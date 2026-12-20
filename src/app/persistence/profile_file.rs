@@ -19,23 +19,41 @@ pub(crate) fn path(directory: &Path) -> PathBuf {
 /// Import once, before any of the profile's owners load their sections. Keep
 /// the old files byte-for-byte, including profiles outside the retail folder.
 pub(crate) fn import_legacy(paths: &PathsConfig) -> io::Result<()> {
+    import_from(paths, paths.previous_user_dir().as_deref())
+}
+
+fn import_from(paths: &PathsConfig, previous: Option<&Path>) -> io::Result<()> {
     let destination = path(paths.settings_dir());
     if crate::util::file_system::try_exists(&destination)? {
         return Ok(());
     }
-    let sources = [paths.legacy_settings_dir(), paths.ra2_dir.as_path()];
-    let mut profile = read_legacy(&sources, "RA2MD.INI")?.unwrap_or_default();
-    if let Some(keyboard) = read_legacy(&sources, "KeyboardMD.ini")? {
-        let ini = IniFile::from_bytes(&keyboard)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-        if let Some(hotkeys) = ini.section("Hotkey") {
-            profile = replace_ini_section(
-                &profile,
-                "Hotkey",
-                &hotkeys.raw_entries().collect::<Vec<_>>(),
-            );
+    let sources: Vec<_> = previous
+        .into_iter()
+        .chain([paths.legacy_settings_dir(), paths.ra2_dir.as_path()])
+        .collect();
+    // A previous desktop profile already contains the player's hotkeys.
+    // Never replace them with the retail installation's KeyboardMD.ini.
+    let existing = match previous {
+        Some(dir) => read_legacy(&[dir], FILENAME)?,
+        None => None,
+    };
+    let profile = if let Some(profile) = existing {
+        profile
+    } else {
+        let mut profile = read_legacy(&sources, "RA2MD.INI")?.unwrap_or_default();
+        if let Some(keyboard) = read_legacy(&sources, "KeyboardMD.ini")? {
+            let ini = IniFile::from_bytes(&keyboard)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+            if let Some(hotkeys) = ini.section("Hotkey") {
+                profile = replace_ini_section(
+                    &profile,
+                    "Hotkey",
+                    &hotkeys.raw_entries().collect::<Vec<_>>(),
+                );
+            }
         }
-    }
+        profile
+    };
     crate::util::file_system::create_dir_all(paths.settings_dir())?;
     // These retain their own schemas and owners, but move out of the retail
     // folder with the options they accompany.
@@ -122,6 +140,34 @@ mod tests {
     use crate::app::input::hotkeys::HotkeyCommand;
     use crate::app::persistence::{keyboard, options_profile::RetailOptionsLoad};
     use crate::util::config::GameConfig;
+
+    #[test]
+    fn previous_profile_wins_over_retail_and_never_replaces_current_settings() {
+        let root = crate::map::source::test_support::TestDirectory::new("previous-profile");
+        let previous = root.path().join("VERA20K");
+        let current = root.path().join("RedShift-5D");
+        std::fs::create_dir(&previous).unwrap();
+        let original = b"[Hotkey]\nStopObject=88\n";
+        std::fs::write(previous.join(FILENAME), original).unwrap();
+        std::fs::create_dir(root.path().join("game")).unwrap();
+        std::fs::write(
+            root.path().join("game/KeyboardMD.ini"),
+            b"[Hotkey]\nStopObject=83\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("config.toml"),
+            "[paths]\nra2_dir='game'\nsettings_dir='RedShift-5D'\n",
+        )
+        .unwrap();
+        let config = GameConfig::load_from(root.path(), &root.path().join("app")).unwrap();
+        import_from(&config.paths, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(current.join(FILENAME)).unwrap(), original);
+        std::fs::write(current.join(FILENAME), b"changed").unwrap();
+        import_from(&config.paths, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(current.join(FILENAME)).unwrap(), b"changed");
+        assert_eq!(std::fs::read(previous.join(FILENAME)).unwrap(), original);
+    }
 
     #[test]
     fn imports_once_without_changing_retail_files_and_preserves_all_sections() {

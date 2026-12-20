@@ -235,6 +235,10 @@ impl App {
             .repository
             .browser_entries()
             .into_iter()
+            .filter(|(entry, _)| {
+                mode == SavedSeedMode::Load
+                    || state.persistence.repository.writable_slot(&entry.path)
+            })
             // The base game and expansion have incompatible fixed art.
             // Openings are not overwrite slots. Delete still lists both editions.
             .filter(|(entry, _)| {

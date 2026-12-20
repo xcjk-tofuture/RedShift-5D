@@ -236,7 +236,7 @@ impl Mods {
         selected: Option<usize>,
     ) -> Option<(String, Option<PathBuf>)> {
         let row = self.page.as_ref()?.get(selected?)?;
-        let dir = find_folder(&paths.mods_dir(), row.folder.as_deref()?).map(|(_, dir)| dir);
+        let dir = find_folder(paths, row.folder.as_deref()?).map(|(_, dir)| dir);
         Some((row.title().into_owned(), dir))
     }
 }
@@ -285,7 +285,7 @@ fn version_serves(current: &str, needs: &str) -> bool {
 /// The folder in `mods_dir` that `name` names, whatever its case: its own
 /// spelling and its path. A name that is not one plain folder name (empty, a
 /// path, `..`) names nothing.
-fn find_folder(mods_dir: &Path, name: &str) -> Option<(String, PathBuf)> {
+pub(super) fn find_folder(paths: &PathsConfig, name: &str) -> Option<(String, PathBuf)> {
     let mut components = Path::new(name).components();
     let plain = matches!(components.next(), Some(std::path::Component::Normal(_)))
         && components.next().is_none()
@@ -293,7 +293,10 @@ fn find_folder(mods_dir: &Path, name: &str) -> Option<(String, PathBuf)> {
     if !plain {
         return None;
     }
-    let dir = crate::util::case_insensitive_path::find(mods_dir, name)
+    let dir = crate::util::case_insensitive_path::find(&paths.mods_dir(), name)
+        .or_else(|| {
+            crate::util::case_insensitive_path::find(&paths.previous_user_dir()?.join("Mods"), name)
+        })
         .filter(|path| file_system::is_dir(path))?;
     let folder = dir.file_name()?.to_str()?.to_owned();
     Some((folder, dir))
@@ -315,7 +318,7 @@ fn resolve(
     prepared: Option<&Path>,
 ) -> Result<ActiveMod, String> {
     let mods_dir = paths.mods_dir();
-    let Some((folder, dir)) = find_folder(&mods_dir, wanted) else {
+    let Some((folder, dir)) = find_folder(paths, wanted) else {
         log::warn!("Mod {wanted:?} is not a folder in {}", mods_dir.display());
         return Err(crate::i18n::tr_fill(
             "VERA:ModNotFound",
@@ -438,7 +441,14 @@ impl Listed {
 /// What the Mods screen lists: the original game, then every folder in `Mods`
 /// by the name it shows. A packaged mod can supply more metadata at launch.
 pub(crate) fn installed(paths: &PathsConfig) -> Vec<Listed> {
-    let folders = crate::util::case_insensitive_path::native_listing(&paths.mods_dir());
+    // A mod installed under RedShift-5D shadows an older folder of that name.
+    let mut roots: Vec<_> = paths
+        .previous_user_dir()
+        .into_iter()
+        .map(|dir| dir.join("Mods"))
+        .collect();
+    roots.push(paths.mods_dir());
+    let folders = crate::util::case_insensitive_path::native_listing_over(&roots);
     let mut mods: Vec<Listed> = folders
         .unwrap_or_default()
         .into_iter()

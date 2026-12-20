@@ -1,11 +1,11 @@
-//! Starting VERA20k from its macOS app bundle or its Linux AppImage.
+//! Starting RedShift-5D from its macOS app bundle or its Linux AppImage.
 //!
 //! Finder starts an app in `/`, and the bundle can be read-only: a mounted disk
 //! image, or a downloaded copy that macOS runs from a randomized location (App
 //! Translocation). An AppImage runs from a read-only mount, started from
 //! wherever the player opened it. A launch from either therefore works in the
-//! app's data folder, `~/Library/Application Support/VERA20k` on macOS and
-//! `~/.local/share/VERA20k` on Linux, the way the Windows shortcuts start the
+//! app's data folder, `~/Library/Application Support/RedShift-5D` on macOS and
+//! `~/.local/share/RedShift-5D` on Linux, the way the Windows shortcuts start the
 //! game in its install folder: config.toml, VERA.INI, logs, saves and replays
 //! all live there.
 //!
@@ -169,6 +169,9 @@ mod first_launch {
         let asked = (|| -> Result<bool> {
             let data_folder = std::env::current_dir()?;
             let executable = std::env::current_exe()?;
+            if let Err(error) = GameConfig::import_bundle_config(&data_folder, &executable) {
+                log::warn!("Could not reuse the previous app configuration: {error:#}");
+            }
             let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
             let mut dialogs = SystemDialogs::new()?;
             #[cfg(target_os = "macos")]

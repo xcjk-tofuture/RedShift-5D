@@ -387,7 +387,7 @@ impl App {
             log::info!("Local LAN window {} uses {}", local_seat + 1, config.paths.settings_dir().display());
         }
         if let Some(config) = &game_config {
-            crate::map::source::set_downloaded_maps_dir(config.paths.downloaded_maps_dir());
+            crate::map::source::set_downloaded_map_folders(&config.paths);
             crate::render::locomotor_visual::set_high_terrain_building_lift(
                 config.graphics.high_terrain_building_lift,
             );
@@ -1464,6 +1464,15 @@ impl App {
             ),
         };
 
+                if capture_dimensions.is_none()
+                    && let Some(config) = &state.platform.game_config
+                    && let Some(previous) = config.paths.previous_user_dir()
+                {
+                    state
+                        .persistence
+                        .repository
+                        .include_previous_saves(&previous);
+                }
                 // The saved cursor-lock choice; the first focus applies it.
                 state.platform.cursor_confined = state.persistence.options_profile.lock_cursor;
                 // Project all three retained profile gains before any player can start
