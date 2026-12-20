@@ -1138,6 +1138,15 @@ up to five players on the mission's side with at most four FPS pilots.
 A roster with only pilots delegates RTS to the computer. Internet games
 need two or more people. Each peer reads its own verified map.
 
+For stock missions the Internet lobby lists the validated stage filename in
+`room_summary.map` and in the scenario field of `ex_info`. Clients resolve
+the localized title on their own installation. Deploy the service first.
+Rolling the service back can leave the row pending until the next upgrade.
+A missing or invalid stage never falls back to the last skirmish map.
+LAN advertisements store `RS5D`, one length byte, and a 5–25 byte ASCII
+alphanumeric mission ID in the unused colour and participant area. Older
+clients ignore the extension. Refreshing a classic room clears the stage.
+
 Stock mission options use the `stock_campaign_rooms` capability. The optional
 `room.fps` value carries the six numeric FPS settings from CoopOptions.
 The optional operator_ai field selects Easy, Normal or Hard and defaults to
