@@ -278,6 +278,28 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
     None
 }
 
+// A pilot can cross a shoreline between native SHP action updates. Resolve
+// travel from the displayed terrain and actual movement, keeping one-shots.
+fn pilot_ground_pose(doing: i32, moving: bool, swimming: bool) -> i32 {
+    match (moving, swimming, doing) {
+        (_, _, 4 | 8 | 22 | 26 | 40 | 41) => doing,
+        (true, true, _) => 17,
+        (false, true, 18 | 19) => doing,
+        (false, true, _) => 16,
+        (true, false, 2 | 6) => 6,
+        (true, false, 37) => 37,
+        (true, false, _) => 3,
+        (false, false, 6) => 2,
+        (false, false, 3 | 16..=19 | 24 | 37) => 0,
+        _ => doing,
+    }
+}
+
+fn pilot_stride_clock(seconds: f64, id: u64) -> u32 {
+    // Avoid locking six-frame loops to a repeated pose at 1 or 2 draws/s.
+    ((seconds * 11.0) as u32).wrapping_add((id as u32).wrapping_mul(7))
+}
+
 fn wall_clock_secs() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
@@ -2567,7 +2589,7 @@ pub(super) fn render_3d_tactical_pass(
                     && !is_parachuted_air
                     && !is_jumpjet_air
                     && entity_world_y <= ground_y_center + 0.08
-                    && (doing_swim || (can_swim && is_water_cell));
+                    && ((doing_swim && !pilot_infantry) || (can_swim && is_water_cell));
                 let inf_prone = inf_prone && !inf_in_water;
                 let inf_water_submerge_frac: f32 = if inf_in_water {
                     if is_beach_cell && !is_water_cell {
@@ -2641,6 +2663,10 @@ pub(super) fn render_3d_tactical_pass(
                         33
                     } else if is_jumpjet_air && !matches!(doing, 25 | 26) {
                         if inf_firing { 26 } else if is_jumpjet_moving { 24 } else { 23 }
+                    } else if pilot_infantry && !is_jumpjet_air && !inf_firing
+                        && !matches!(doing, 11..=15 | 20 | 21 | 25 | 34..=36 | 38 | 39)
+                    {
+                        pilot_ground_pose(doing, inf_moving, inf_in_water && is_water_cell)
                     } else if inf_in_water && is_water_cell && !matches!(doing, 16..=22) {
                         if inf_firing { 22 } else if inf_moving { 17 } else { 16 }
                     } else if is_fps_self_ctrl && inf_firing && !matches!(doing, 4 | 8 | 40 | 41) {
@@ -2653,9 +2679,15 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         doing
                     };
+                    let pilot_stride = (pilot_infantry || is_fps_self_ctrl) && inf_moving
+                        && matches!(selected, 3 | 6 | 17 | 24 | 37);
                     let (progress, length) = if is_fps_self_ctrl && cam_state.arm_fire_pose
                         && !matches!(doing, 4 | 8 | 22 | 26 | 27 | 29 | 31 | 40 | 41) {
                         (0,1)
+                    } else if pilot_stride {
+                        // Use the continuous presentation clock for pilot
+                        // gait. A held/restarted SHP stage cannot freeze a stride.
+                        (0, 0)
                     } else if selected == doing {
                         (stage, span(doing))
                     } else {
@@ -2663,7 +2695,13 @@ pub(super) fn render_3d_tactical_pass(
                     };
                     if let Some((key, sample)) = world_3d.infantry_pose_frame(
                         lookup_id, selected, progress, length,
-                        if !animate_pose || (cam_state.arm_fire_pose && is_fps_self_ctrl && selected != doing) { 0 } else { anim_frame },
+                        if !animate_pose || (cam_state.arm_fire_pose && is_fps_self_ctrl && selected != doing) {
+                            0
+                        } else if pilot_stride {
+                            pilot_stride_clock(now_secs, entity.stable_id())
+                        } else {
+                            anim_frame
+                        },
                         if animate_pose { motion_tick } else { 0 },
                     ) {
                         upper_id = key;
@@ -5164,6 +5202,14 @@ pub(super) fn render_3d_tactical_pass(
                 + 1.5;
             in_view(Vec3::new(cx, cy, cz), 4.5)
         };
+        // All trees of a species share this frame's HVA pose. Resolve snow
+        // variants, mesh keys and local transforms only once per species.
+        enum TerrainModel {
+            Voxels(Vec<(VoxelMeshKey, Mat4)>),
+            Glb(String),
+        }
+        let mut species = std::collections::HashMap::new();
+        let frame_idx = (now_secs * 10.0) as u32;
         for obj in sim.terrain_objects().objects().values() {
             if !obj.is_live() {
                 continue;
@@ -5172,57 +5218,46 @@ pub(super) fn render_3d_tactical_pass(
             if !inside_board(rx, ry) || !tree_in_frustum(rx, ry) {
                 continue;
             }
-            let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
-            let frame_idx = (now_secs * 10.0) as u32;
-            let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
-            let resolved_vxl = [snow_upper.as_deref(), Some(upper_id.as_str())]
-                .into_iter()
-                .flatten()
-                .find_map(|k| {
-                    world_3d
-                        .custom_vxl_limbs_at_frame(device, k, frame_idx)
-                        .map(|(limbs, _, _)| (k, limbs))
-                });
-            if let Some((vxl_id, limbs)) = resolved_vxl {
-                let ox = rx as f32 + 0.5;
-                let oz = ry as f32 + 0.5;
-                let oy = sample_terrain_world_y(live_terrain, ox, oz);
-                let tint = lighting_grid.techno_tint_at((rx, ry));
-                let anchor = Mat4::from_translation(Vec3::new(ox, oy, oz))
-                    * crate::render::world_3d::tree_basis(vxl_id);
-                let tree_mesh = VoxelMeshKey::new(vxl_id, 0, 0, 0);
-                for (limb_idx, local) in limbs.into_iter().enumerate() {
-                    let key = VoxelMeshKey { limb_idx, ..tree_mesh };
-                    voxel_draws.push((
-                        key,
-                        VoxelInstanceGpu {
+            let model = species.entry(obj.type_ref()).or_insert_with(|| {
+                let id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
+                let snow = is_snow_theater.then(|| format!("{id}_SNO"));
+                for name in [snow.as_deref(), Some(id.as_str())].into_iter().flatten() {
+                    if let Some((limbs, _, _)) = world_3d.custom_vxl_limbs_at_frame(device, name, frame_idx) {
+                        let basis = crate::render::world_3d::tree_basis(name);
+                        let mesh = VoxelMeshKey::new(name, 0, 0, 0);
+                        return Some(TerrainModel::Voxels(limbs.into_iter().enumerate()
+                            .map(|(limb_idx, local)| (VoxelMeshKey { limb_idx, ..mesh }, basis * local))
+                            .collect()));
+                    }
+                }
+                world_3d.custom_glb_max_y(device, queue, batch_renderer, &id)
+                    .map(|_| TerrainModel::Glb(id))
+            });
+            let Some(model) = model.as_ref() else { continue };
+            let x = f32::from(rx) + 0.5;
+            let z = f32::from(ry) + 0.5;
+            let y = sample_terrain_world_y(live_terrain, x, z);
+            let anchor = Mat4::from_translation(Vec3::new(x, y, z));
+            let tint = lighting_grid.techno_tint_at((rx, ry));
+            let tint_alpha = [tint[0], tint[1], tint[2], 1.0];
+            match model {
+                TerrainModel::Voxels(limbs) => {
+                    for &(key, local) in limbs {
+                        voxel_draws.push((key, VoxelInstanceGpu {
                             model: (anchor * local).to_cols_array_2d(),
-                            tint_alpha: [tint[0], tint[1], tint[2], 1.0],
+                            tint_alpha,
                             remap_and_pal: [0, 0],
                             slice_params: [1.0, 0.0, 1.0, 0.0],
-                        },
-                    ));
+                        }));
+                    }
                 }
-                replaced_terrain_ids.insert(obj.stable_id());
-            } else if world_3d
-                .custom_glb_max_y(device, queue, batch_renderer, &upper_id)
-                .is_some()
-            {
-                let tree_x = rx as f32 + 0.5;
-                let tree_z = ry as f32 + 0.5;
-                let tree_y = sample_terrain_world_y(live_terrain, tree_x, tree_z);
-                let tint = lighting_grid.techno_tint_at((rx, ry));
-                mesh_draws.push((
-                    upper_id,
-                    MeshInstanceGpu {
-                        model: Mat4::from_translation(Vec3::new(tree_x, tree_y, tree_z))
-                            .to_cols_array_2d(),
-                        tint_alpha: [tint[0], tint[1], tint[2], 1.0],
-                        house_rgb: [0.0; 4],
-                    },
-                ));
-                replaced_terrain_ids.insert(obj.stable_id());
+                TerrainModel::Glb(id) => mesh_draws.push((id.clone(), MeshInstanceGpu {
+                    model: anchor.to_cols_array_2d(),
+                    tint_alpha,
+                    house_rgb: [0.0; 4],
+                })),
             }
+            replaced_terrain_ids.insert(obj.stable_id());
         }
 
         // 1. Damage smoke & embers on burning / heavily damaged buildings & units
@@ -7992,6 +8027,25 @@ fn terrain_billboard_replaced(
 #[cfg(all(test, tests_app_presentation_render))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tanya_pilot_walks_on_land_swims_in_water_and_stops_without_a_stale_pose() {
+        assert_eq!(pilot_ground_pose(0, true, false), 3);
+        assert_eq!(pilot_ground_pose(17, true, true), 17);
+        assert_eq!(pilot_ground_pose(17, true, false), 3);
+        assert_eq!(pilot_ground_pose(3, true, true), 17);
+        assert_eq!(pilot_ground_pose(3, false, false), 0);
+        assert_eq!(pilot_ground_pose(17, false, false), 0);
+        assert_eq!(pilot_ground_pose(17, false, true), 16);
+        assert_eq!(pilot_ground_pose(6, true, false), 6);
+        assert_eq!(pilot_ground_pose(22, true, true), 22);
+        for hz in [1, 2, 20, 44, 60] {
+            let seen: std::collections::BTreeSet<_> = (0..hz * 6)
+                .map(|frame| pilot_stride_clock(f64::from(frame) / f64::from(hz), 1337) % 6)
+                .collect();
+            assert_eq!(seen.len(), 6);
+        }
+    }
 
     #[test]
     fn civilian_building_uses_the_garrison_color_until_the_last_occupant_leaves() {
