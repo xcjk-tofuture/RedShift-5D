@@ -1661,7 +1661,7 @@ pub(super) fn append_3d_tactical_aids(
             hud_add_verts,
             cx,
             cy,
-            "VIEW LOCKED [TAB] | 2D HOTKEYS",
+            "VIEW LOCKED  ~  2D HOTKEYS",
             1.8,
             [0.04, 0.07, 0.11, 0.88],
             [0.32, 0.82, 1.0, 0.92],
@@ -1802,7 +1802,7 @@ pub(super) fn append_3d_tactical_aids(
             }
             let hint = if cam_3d_hud.waiting_for_pilot() { "SYNC" }
                 else if !aim_is_hijackable { "WAIT" }
-                else if aimed { "E  POSSESS" } else { "E  NEAREST" };
+                else if aimed { "V  POSSESS" } else { "V  NEAREST" };
             screen_hud.text(hud_solid_verts, hud_add_verts, hint, x, lay.card_y1 - (17. * s).max(14.),
                 (1.7 * s).max(1.25), 0.02, 0.01, accent);
             screen_hud.rect(hud_solid_verts, lay.hp_bar_x0, lay.card_y1 - 7.,
@@ -2025,7 +2025,7 @@ fn append_fps_crosshair(
             let action = if ghost { "GHOST   RESPAWN" } else { "HERO   SWITCH" };
             format!("{action}   {}S", remaining)
         } else if ghost {
-            "GHOST   E   POSSESS".to_owned()
+            "GHOST   V   POSSESS".to_owned()
         } else {
             format!("HERO   DMG {}%   ARM {}%", settings.damage_percent, settings.armor_percent)
         };
@@ -2161,7 +2161,7 @@ fn append_fps_crosshair(
         } else {
             0.0
         };
-        let held_pulse = if firing_held || state.match_state.input.keys_held.contains(&winit::keyboard::KeyCode::Space) {
+        let held_pulse = if firing_held {
             (now_secs as f32 * 22.0).sin().max(0.0) * 0.45
         } else {
             0.0
@@ -4301,6 +4301,7 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
         '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '~' => [0b000, 0b010, 0b101, 0b000, 0b000],
         '_' => [0b000, 0b000, 0b000, 0b000, 0b111],
         '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         '+' => [0b000, 0b010, 0b111, 0b010, 0b000],

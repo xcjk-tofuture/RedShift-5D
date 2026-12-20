@@ -1,13 +1,20 @@
 # FPS control modes
 
 Open **Esc → Game Controls** during an offline skirmish to change mode.
-`F3` changes the tactical view, `V` enters or leaves first person, and `E` attaches
-to a unit. In first person, `Tab` releases the pointer so the player can click
-the sidebar or map.
+Use `V` to take control or release your unit to ghost view in solo and
+network games. A pilot in ghost view can press `V` again to take a unit.
+`E` or a middle click switches units without releasing first. Use `F3` for
+the tactical map and `F5` to switch first/third person. The physical key
+above Tab (`~`, no Shift needed) locks the tactical 3D camera or frees
+the FPS pointer. Left click fires. Space and C only change ghost height
+while in role view. The 2D event and cheer keys are unchanged.
 
-After taking over a unit, RTS orders skip it until the player releases it.
-Aiming at a unit and pressing `E` changes the attachment. Scrolling in FPS
-keeps the current unit.
+The Boomer automatically uses torpedoes against water targets and cruise
+missiles against land targets. R does not switch its weapons. A Chrono
+Commando can plant a timed charge on a valid enemy building at close range
+with F or the fire button. The Siege Chopper must have a valid landing
+site to deploy. A deployed construction yard returns to RTS control.
+The Slave Miner keeps its pilot through deployment and packing up.
 
 In first or third person, hold W to steer a tracked or wheeled vehicle
 toward the reticle. For a sharp turn the hull slows and pivots before
@@ -33,8 +40,8 @@ orders. **Give RTS to AI** hands those duties back to the AI. Active production
 and accepted unit orders continue through the handoff. The unit the player directly
 controls keeps its separate control assignment.
 
-While the AI owns RTS, the four order buttons appear beside the bottom-left
-FPS minimap. Use `Tab` to free the pointer and click a button. Green marks
+While the AI owns RTS, the order buttons appear beside the bottom-left
+FPS minimap. Use `~` to free the pointer and click a button. Green marks
 the current order, and amber marks an order that still needs a target.
 
 The local input mode routes controls and resolves cursor targets. The simulation
@@ -85,7 +92,7 @@ Other pilots keep exclusive control of their heroes. E takes the unit under
 the cursor or the single selected unit when pointing at clear ground. It
 returns to 3D subject to the same ownership, cooldown and visibility rules.
 F3 returns to direct control and cancels your hero's remaining route.
-F5 changes the attached camera, G deploys or packs up, and C releases
+F5 changes the attached camera, G deploys or packs up, and V releases
 the unit. Releasing does not clear the switch cooldown. If the operator
 leaves while pilots remain, AI takes over.
 

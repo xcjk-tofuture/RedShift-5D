@@ -113,16 +113,6 @@ pub(crate) fn fps_pip_hud_layout(viewport_rect: [u32; 4]) -> FpsPipHudLayout {
     }
 }
 
-/// A deploy/undeploy conversion that replaces the piloted entity with a new
-/// stable id (Slave Miner `<->` deployed refinery). The camera keeps the view
-/// on the origin cell until the successor type appears, then re-attaches.
-#[derive(Debug, Clone)]
-pub(crate) struct FpsDeploySuccessor {
-    pub(crate) source_id: u64,
-    pub(crate) target_type_upper: String,
-    pub(crate) rx: u16,
-    pub(crate) ry: u16,
-}
 
 /// Free-camera state for the 3D perspective tactical pass (`F3` toggle).
 #[derive(Debug, Clone)]
@@ -145,10 +135,10 @@ pub(crate) struct Camera3DState {
     pub(crate) fog_enabled: bool,
     /// Whether floating 3D enemy damage numbers (`-XX`) are displayed (`F6` toggle).
     pub(crate) damage_popups_enabled: bool,
-    /// Whether 3D RTS camera movement/rotation is locked (`Tab` toggle in non-FPS 3D mode),
+    /// Whether 3D RTS camera movement/rotation is locked (`~` in non-FPS 3D mode),
     /// freezing the viewport and restoring 2D RTS keyboard shortcuts.
     pub(crate) rts_view_locked: bool,
-    /// Constant terrain level captured when locking 3D RTS view (`Tab`) so 2D XY panning
+    /// Constant terrain level captured when locking 3D RTS view (`~`) so 2D XY panning
     /// glides smoothly without vertical jumping or height-feedback oscillation.
     pub(crate) rts_locked_level: f32,
     // Standalone 3D FPS mode (`V` key)
@@ -216,10 +206,6 @@ pub(crate) struct Camera3DState {
     /// Recovery time for the next chrono-walk step, scaled by the distance of
     /// the last successful hop (`fps_chrono_walk_cooldown_secs`).
     pub(crate) fps_cleg_cooldown_secs: f64,
-    /// Deploy/undeploy conversion in flight (`SMIN` <-> `YAREFN`): the sim
-    /// retires the old entity and spawns the successor with a new stable id,
-    /// so the camera re-attaches when that id shows up near the origin cell.
-    pub(crate) fps_deploy_successor: Option<FpsDeploySuccessor>,
     /// Last C4 building the FPS fire button ordered the unit to walk to, so a
     /// held trigger does not re-issue `Command::PlantC4` every shot interval.
     pub(crate) fps_c4_order_target: Option<u64>,
@@ -334,7 +320,6 @@ impl Default for Camera3DState {
             fps_smooth_pitch_lean: 0.0,
             fps_cleg_last_warp_secs: -10.0,
             fps_cleg_cooldown_secs: 0.25,
-            fps_deploy_successor: None,
             fps_c4_order_target: None,
             fps_shot_count: 0,
             fps_use_model_fp: true,
@@ -452,7 +437,6 @@ impl Camera3DState {
         self.pilot_map = false;
         self.ghost_target = None;
         self.fps_was_moving_keys = false;
-        self.fps_deploy_successor = None;
         self.fps_c4_order_target = None;
         self.pending_network_actor = None;
         self.reset_network_inputs();
@@ -698,7 +682,9 @@ fn toggle_pilot_map(state: &mut AppState, source: i8) {
             }
         }
         sync_2d_camera_to_target(state);
-    } else if let Some(actor) = attached {
+    } else if let Some(actor) = attached
+        && !matches!(state.match_state.input.camera_3d.pending_network_actor, Some((None, _)))
+    {
         // Cancel the current route as direct control resumes. A native
         // Move staged later in this turn is reconciled by the input pump.
         let facing = state.match_state.sim_runtime.presentation()
@@ -735,7 +721,7 @@ fn toggle_pilot_map(state: &mut AppState, source: i8) {
     } else {
         super::dispatch::queue_selection_snapshot_command(state, attached.into_iter().collect(), false);
         crate::app::input::messages::post_selection_navigation_text(
-            state, "战术地图 · 选中本方单位移动，E 附身，F3 返回战场",
+            state, "战术地图 · E 附身，V 接管或脱离，F3 返回战场",
         );
     }
     crate::app::input::cursor::reassert_cursor_confinement(state);
@@ -806,19 +792,12 @@ pub(crate) fn toggle_3d_mode(state: &mut AppState) {
         let lz = ((target_world_y / ELEVATION_TO_WORLD)
             * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
             .round() as i32;
+        if state.match_state.input.camera_3d.fps_active {
+            exit_fps_roleplay(state, true);
+        }
         state.match_state.input.camera_3d.enabled = false;
         state.match_state.input.camera_3d.rts_view_locked = false;
-        state.match_state.input.camera_3d.fps_active = false;
-        state.match_state.input.camera_3d.fps_unit_id = None;
-        state.match_state.input.camera_3d.fps_unit_owner = None;
-        state.match_state.input.camera_3d.fps_base_world_y = None;
-        state.match_state.input.camera_3d.fps_ghost_y_offset = 0.0;
-        state.match_state.input.camera_3d.fps_was_moving_keys = false;
-        state.match_state.input.camera_3d.fps_prev_hp_unit = None;
-        state.match_state.input.camera_3d.fps_prev_vet_rank = None;
-        state.match_state.input.camera_3d.fps_promote_banner = None;
         state.match_state.input.camera_3d.clear_drag();
-        sync_sim_fps_control(state, None);
         let lx = (target[0] * 256.0).round() as i32;
         let ly = (target[1] * 256.0).round() as i32;
         crate::app::input::camera::center_camera_on_lepton_point(state, lx, ly, lz);
@@ -832,11 +811,38 @@ pub(crate) fn is_fps_input_captured(state: &AppState) -> bool {
     state.match_state.input.camera_3d.fps_pointer_captured() && !state.match_state.paused()
 }
 
+/// Camera shortcuts are physical keys. In direct control C and Space belong
+/// only to the ghost's vertical axis, even if an RTS command shares a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewKey {
+    Lock,
+    Possession,
+    Vertical,
+}
+
+impl Camera3DState {
+    pub(crate) fn view_key(&self, key: KeyCode) -> Option<ViewKey> {
+        match key {
+            KeyCode::Backquote if self.enabled => Some(ViewKey::Lock),
+            KeyCode::KeyV => Some(ViewKey::Possession),
+            KeyCode::Space | KeyCode::KeyC if self.fps_active => Some(ViewKey::Vertical),
+            _ => None,
+        }
+    }
+}
+
+/// The same physical key below Escape locks the active type of 3D camera.
+pub(crate) fn toggle_view_lock(state: &mut AppState) {
+    if state.match_state.input.camera_3d.fps_active {
+        toggle_fps_cursor_unlock(state, true);
+    } else {
+        toggle_rts_view_lock(state);
+    }
+}
+
 /// Toggle FPS pointer capture vs free UI cursor (`~` key in FPS mode).
 pub(crate) fn toggle_fps_cursor_unlock(state: &mut AppState, post_message: bool) {
-    if pilot_source(state).is_some() {
-        sync_sim_fps_firing_held(state, false);
-    }
+    sync_sim_fps_firing_held(state, false);
     let cam = &mut state.match_state.input.camera_3d;
     cam.fps_free_cursor_look = !cam.fps_free_cursor_look;
     let locked = cam.fps_free_cursor_look;
@@ -1259,7 +1265,7 @@ pub(crate) fn start_network_camera(state: &mut AppState) {
         cam.fps_free_cursor_look = true;
         cam.clear_drag();
         crate::app::input::cursor::reassert_cursor_confinement(state);
-        "FPS 席 · E 附身，C 脱离，F3 战术地图，F5 人称，灵魂视角滚轮缩放。"
+        "FPS 席 · V 接管或脱离，E / 中键换人，~ 锁定视角，F3 地图，F5 人称。"
     } else {
         "联机协作 · RTS 运营席。金色标记表示由 FPS 队友操控的英雄。"
     };
@@ -1337,7 +1343,7 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
             let message = if cooldown > 0 {
                 format!("已回到灵魂形态，{} 秒后可再次附身", cooldown)
             } else {
-                "已回到灵魂形态，按 E 附身".into()
+                "已回到灵魂形态，按 V 或 E 附身".into()
             };
             crate::app::input::messages::post_selection_navigation_text(state, &message);
         }
@@ -1500,24 +1506,36 @@ pub(super) fn apply_play_mode(state: &mut AppState, previous: PlayMode) {
     }
 }
 
-/// Enter or exit Standalone 3D FPS Mode (`V` key).
-/// Picks hovered/selected unit of ANY faction (or nearest AI combat unit in Observer mode),
-/// or starts in Ghost Free-Roam if no mobile units exist yet.
+/// V toggles possession. Only F3 switches tactical views. When the map is
+/// open, the simulated pilot slot is authoritative even after an unseen death.
 pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
-    if state.match_state.session_mode().is_network() {
-        if state.match_state.input.camera_3d.pilot_map {
-            toggle_3d_mode(state);
-        } else if pilot_source(state).is_none() {
-            crate::app::input::messages::post_selection_navigation_text(state, "仅联机 FPS 席可以附身");
-        } else if state.match_state.input.camera_3d.fps_unit_id.is_some() {
+    let cam = &state.match_state.input.camera_3d;
+    if state.match_state.session_mode().is_network() && pilot_source(state).is_none() {
+        crate::app::input::messages::post_selection_navigation_text(state, "仅联机 FPS 席可以附身");
+        return;
+    }
+    if cam.pilot_map {
+        let Some(source) = pilot_source(state) else { return; };
+        let attached = state.match_state.sim_runtime.presentation()
+            .and_then(|rt| rt.simulation.network_pilot_actor(source));
+        if attached.is_some() {
+            if request_network_actor(state, None) {
+                toggle_pilot_map(state, source);
+            }
+        } else {
+            attach_from_pilot_map(state);
+        }
+        return;
+    }
+    if cam.fps_active {
+        if cam.fps_unit_id.is_some() {
             eject_to_fps_ghost(state);
         } else {
             hijack_aimed_or_nearest_unit(state);
         }
         return;
     }
-    if state.match_state.input.camera_3d.fps_active {
-        exit_fps_roleplay(state, true);
+    if state.match_state.session_mode().is_network() {
         return;
     }
 
@@ -1717,7 +1735,7 @@ pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
     possess_fps_unit(state, next_id, aimed.is_none(), true)
 }
 
-/// Eject from the currently piloted unit into FPS Ghost Free-Roam (`C` key when piloting).
+/// Release the piloted unit and stay in FPS ghost view (V).
 pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
     if state.match_state.session_mode().is_network() {
         return request_network_actor(state, None);
@@ -1737,6 +1755,9 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
         );
     }
     let cam = &mut state.match_state.input.camera_3d;
+    cam.clear_drag();
+    cam.fps_magnet_active = false;
+    cam.fps_magnet_target_world = None;
     cam.fps_unit_id = None;
     cam.fps_unit_owner = None;
     cam.fps_garrison_host_id = None;
@@ -1814,92 +1835,24 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return;
     };
-    // Deploy/undeploy conversion in flight: the sim retires the old entity and
-    // spawns its `DeploysInto=`/`UndeploysInto=` successor with a new stable
-    // id. Keep the view on the origin cell and re-attach as soon as that type
-    // appears instead of ejecting to the ghost camera.
-    if state
-        .match_state
-        .input
-        .camera_3d
-        .fps_deploy_successor
-        .is_some()
-    {
-        let successor = {
-            let Some(rt) = state.match_state.sim_runtime.presentation() else {
-                return;
-            };
-            let Some(frame) = state.match_state.sim_runtime.frame() else {
-                return;
-            };
-            let pending = state
-                .match_state
-                .input
-                .camera_3d
-                .fps_deploy_successor
-                .as_ref()
-                .expect("checked above")
-                .clone();
-            let source_alive = frame
-                .object(pending.source_id)
-                .is_some_and(|e| e.is_object_alive() && !e.in_limbo() && e.health.current() > 0);
-            if source_alive {
-                None
-            } else {
-                let sim = &rt.simulation;
-                let mut found = None;
-                for candidate in frame.objects() {
-                    if !candidate.is_object_alive()
-                        || candidate.in_limbo()
-                        || candidate.health.current() <= 0
-                    {
-                        continue;
-                    }
-                    if !sim
-                        .interner()
-                        .resolve(candidate.type_ref())
-                        .eq_ignore_ascii_case(&pending.target_type_upper)
-                    {
-                        continue;
-                    }
-                    let dx = i32::from(candidate.position.rx()) - i32::from(pending.rx);
-                    let dy = i32::from(candidate.position.ry()) - i32::from(pending.ry);
-                    if dx.abs() > 8 || dy.abs() > 8 {
-                        continue;
-                    }
-                    if !can_attach_to_unit(state, candidate) {
-                        continue;
-                    }
-                    found = Some(candidate.stable_id());
-                    break;
-                }
-                Some(found)
-            }
-        };
-        if let Some(found) = successor {
-            if let Some(new_id) = found {
-                let cam = &mut state.match_state.input.camera_3d;
-                cam.fps_deploy_successor = None;
-                cam.fps_unit_id = Some(new_id);
-                cam.fps_unit_owner = None;
-                cam.fps_ghost_y_offset = 0.0;
-                cam.fps_was_moving_keys = false;
-                if play_mode(state).controls_unit() {
-                    sync_sim_fps_control(state, Some(new_id));
-                }
-                sync_fps_camera_pose(state);
-            }
-            // The conversion has not produced its successor yet, or it has
-            // just been re-attached; in both cases there is no ghost ejection.
-            return;
-        }
-    }
     let Some(rt) = state.match_state.sim_runtime.presentation() else {
         return;
     };
     let Some(frame) = state.match_state.sim_runtime.frame() else {
         return;
     };
+    // The simulation carries the exact successor id across the conversion.
+    // Its entity store can be lent to a tick; only the frame owns draw records.
+    if !state.match_state.session_mode().is_network()
+        && play_mode(state).controls_unit()
+        && let Some(successor) = rt.simulation.fps_controlled_entity()
+        && successor != unit_id
+        && !frame.object(unit_id).is_some_and(|unit| unit.is_object_alive())
+        && frame.object(successor).is_some()
+    {
+        possess_fps_unit(state, successor, false, false);
+        return;
+    }
     let sim = &rt.simulation;
     let raw_ent = frame.object(unit_id);
     let alive_ent = raw_ent.filter(|ent| can_attach_to_unit(state, ent));
@@ -2344,7 +2297,7 @@ pub(crate) fn fps_uses_target_lock(state: &AppState) -> bool {
     let cam = &state.match_state.input.camera_3d;
     cam.fps_active && cam.fps_unit_id.is_some_and(|id| {
         state.match_state.sim_runtime.presentation().is_some_and(|rt| {
-            if rt.simulation.is_network_hero(id) {
+            if rt.simulation.is_network_hero(id) || state.match_state.sim_runtime.is_lent() {
                 state.match_state.sim_runtime.frame().and_then(|f| f.object(id))
                     .is_some_and(|e| e.pilot_lock())
             } else {
@@ -2522,8 +2475,7 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
     }
     let (aim_target_id, aim_world_pt) = crosshair_point(state, ray_orig, ray_dir);
     if state.match_state.session_mode().is_network() {
-        let held = state.match_state.input.camera_3d.fps_firing_held
-            || state.match_state.input.keys_held.contains(&KeyCode::Space);
+        let held = state.match_state.input.camera_3d.fps_firing_held;
         let point = aim_world_pt.to_array();
         let input = if held {
             FpsInput::HoldFire { target: aim_target_id, point, force: ctrl_held }
@@ -2612,7 +2564,7 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
         state
             .match_state
             .sim_runtime
-            .presentation()
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
             .map(|rt| {
                 crate::sim::world::fps_specials_b::fps_click_action(
                     &rt.simulation,
@@ -2644,6 +2596,14 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             crate::app::input::messages::post_selection_navigation_text(state, "C4 就位");
             state.platform.window.request_redraw();
             return true;
+        }
+        if unit_type_upper == "CCOMAND" {
+            // Retail FakeC4 has no RTS PlantC4 walk-in order.
+            if now_secs - state.match_state.input.camera_3d.fps_last_shot_secs >= 0.6 {
+                state.match_state.input.camera_3d.fps_last_shot_secs = now_secs;
+                crate::app::input::messages::post_selection_navigation_text(state, "靠近建筑后安放 C4");
+            }
+            return false;
         }
         if state.match_state.input.camera_3d.fps_c4_order_target != Some(target_id) {
             state.match_state.input.camera_3d.fps_c4_order_target = Some(target_id);
@@ -2870,25 +2830,11 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
     let is_sniper = state.match_state.input.camera_3d.is_sniper_unit();
     let third_person = state.match_state.input.camera_3d.fps_third_person;
     let ads_held = state.match_state.input.camera_3d.fps_ads_held;
-    let aim_is_water = {
-        let terrain = state
-            .match_state
-            .sim_runtime
-            .presentation()
-            .and_then(|v| v.simulation.resolved_terrain());
-        let rx = aim_world_pt.x.max(0.0) as u16;
-        let ry = aim_world_pt.z.max(0.0) as u16;
-        terrain.is_some_and(|t| {
-            t.cell(rx, ry)
-                .is_some_and(|c| c.land_type == crate::rules::terrain_rules::LandType::Water as u8)
-        })
-    };
-    let boomer_cruise = state
-        .match_state
-        .sim_runtime
-        .presentation()
-        .is_some_and(|rt| rt.simulation.fps_boomer_is_cruise_mode(unit_id));
-    let bsub_torpedo = unit_type_upper == "BSUB" && !boomer_cruise && aim_is_water;
+    let bsub_torpedo = unit_type_upper == "BSUB"
+        && state.match_state.sim_runtime.presentation().is_some_and(|rt|
+            !rt.simulation.fps_boomer_uses_cruise(
+                unit_id, aim_target_id, aim_world_pt.to_array(), &rt.resources.rules,
+            ));
     let is_ballistic_missile =
         !bsub_torpedo && matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "VLAD" | "BSUB" | "V3");
     let _right_vec = ray_dir.cross(Vec3::Y).normalize_or(Vec3::X);
@@ -3061,66 +3007,22 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
         return sent;
     }
 
-    // Classify the G action from rules: ChronoTeleport / InfantryDeploy /
-    // UnitDeployFire, plus the stream-A `SMIN` <-> refinery conversion whose
-    // successor has a new stable id.
-    let Some((action, successor, chrono_miner, chrono_jump, raw_upper)) = state
-        .match_state
-        .sim_runtime
-        .presentation()
-        .and_then(|rt| {
-            let sim = &rt.simulation;
-            let rules = &rt.resources.rules;
-            let entity = sim.entities().get(unit_id)?;
-            let raw_type = sim.interner().resolve(entity.type_ref()).to_owned();
-            let object = rules.object(&raw_type)?;
-            let action = crate::sim::world::fps_specials_b::fps_deploy_action(sim, unit_id, rules);
-            let special = crate::sim::world::fps_specials_a::fps_deploy_special(
-                object,
-                entity.category(),
-                rules,
-            );
-            let successor = match &special {
-                Some(crate::sim::world::fps_specials_a::FpsDeploySpecial::UnitDeploysInto(target))
-                | Some(
-                    crate::sim::world::fps_specials_a::FpsDeploySpecial::BuildingUndeploysInto(
-                        target,
-                    ),
-                ) => Some((
-                    target.to_ascii_uppercase(),
-                    entity.position.rx(),
-                    entity.position.ry(),
-                )),
-                _ => None,
-            };
-            let chrono_miner = object.teleporter && object.harvester;
-            let chrono_jump = crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
-                sim, unit_id, rules,
-            );
-            Some((
-                action,
-                successor,
-                chrono_miner,
-                chrono_jump,
-                raw_type.to_ascii_uppercase(),
-            ))
-        })
-    else {
-        return false;
-    };
-
-    if action == crate::sim::world::fps_specials_b::FpsDeployAction::ChronoTeleport
-        || (!chrono_miner && chrono_jump)
-    {
-        if !chrono_miner {
-            // Chrono Legionnaire / Commando / Ivan move with WASD/arrow
-            // chrono-walks; G must not fling them to the crosshair.
-            return true;
-        }
-        // Chrono Miner G: manual dump only when beside a friendly refinery
-        // (distinct from R automatic return-home). Falls through to deploy handler.
+    // This is a unit command. Reclaim the live simulation before checking
+    // the actor so a deploy edge cannot disappear during a lent tick.
+    let Some(rt) = state.match_state.sim_runtime
+        .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+    else { return false; };
+    let sim = &rt.simulation;
+    let rules = &rt.resources.rules;
+    let Some(entity) = sim.entities().get(unit_id) else { return false; };
+    let raw_upper = sim.interner().resolve(entity.type_ref()).to_ascii_uppercase();
+    let Some(object) = rules.object(&raw_upper) else { return false; };
+    let chrono_miner = object.teleporter && object.harvester;
+    if !chrono_miner && crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(sim, unit_id, rules) {
+        // Chrono infantry use directional jumps. G must not jump to the reticle.
+        return true;
     }
-    let is_manual_harvester_g = (chrono_miner || raw_upper == "HARV") && successor.is_none();
+    let is_manual_harvester_g = chrono_miner || raw_upper == "HARV";
 
     // Chaos Drone G releases its nerve gas; Yuri/Yuri Prime emit the psi
     // shockwave. Both route through the Soviet/Yuri adapter owners.
@@ -3201,18 +3103,6 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
     let Some(res) = outcome else {
         return false;
     };
-    if res.is_ok()
-        && let Some((target_type_upper, rx, ry)) = successor
-    {
-        // The sim retires the old entity and spawns the successor later; the
-        // camera follows that new id instead of ejecting to the ghost.
-        state.match_state.input.camera_3d.fps_deploy_successor = Some(FpsDeploySuccessor {
-            source_id: unit_id,
-            target_type_upper,
-            rx,
-            ry,
-        });
-    }
     sync_fps_camera_pose(state);
     match res {
         Ok(true) => {
@@ -3465,7 +3355,7 @@ fn fps_chrono_deploy_to_aim(state: &mut AppState, unit_id: u64) -> bool {
     }
 }
 
-/// Toggle 3D RTS camera view & hotkey lock (`Tab` in non-FPS 3D mode).
+/// Toggle 3D RTS camera view and hotkey lock (~ in non-FPS 3D mode).
 pub(crate) fn toggle_rts_view_lock(state: &mut AppState) {
     let state_ref = state;
     let locked_level = {
@@ -3654,7 +3544,7 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     }
     if state.match_state.input.camera_3d.fps_active && !state.match_state.paused() {
         // When `fps_free_cursor_look` is active, raw DeviceEvent::MouseMotion drives mouselook;
-        // only fall back to RMB drag when cursor is unlocked via Tab.
+        // only fall back to RMB drag when the pointer is released via ~.
         if state.match_state.input.camera_3d.fps_free_cursor_look {
             return false;
         }
@@ -3993,7 +3883,6 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             cam.fps_vm_ads_t += ads_delta * (dt * 14.0).min(1.0);
             if moving
                 || cam.fps_firing_held || cam.pending_trigger.is_some()
-                || held.contains(&KeyCode::Space)
                 || (now_secs - cam.fps_last_shot_secs) < 0.25
                 || turn_err.abs() > 0.002
                 || aim_err.abs() > 0.002
@@ -4081,9 +3970,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 cam.pending_trigger = None;
             }
             let tapped = cam.pending_trigger.is_some();
-            let fire_held = combat_capable
-                && (tapped || state.match_state.input.camera_3d.fps_firing_held
-                    || state.match_state.input.keys_held.contains(&KeyCode::Space));
+            let fire_held = combat_capable && (tapped || cam.fps_firing_held);
             let ctrl_held = state
                 .match_state
                 .input
@@ -5122,7 +5009,19 @@ pub(crate) fn fps_pip_aim_target(state: &AppState) -> Option<([f32; 3], bool, bo
         .object(raw_type)
         .and_then(|obj| {
             let tier = unit_ent.veterancy.rank();
-            let wname = if upper == "BORIS" && sim.fps_boris_is_airstrike_mode(unit_id) {
+            let secondary = (upper == "BORIS" && sim.fps_boris_is_airstrike_mode(unit_id))
+                || (upper == "BSUB" && if state.match_state.sim_runtime.is_lent() {
+                    // While the authoritative world is on its worker, read the
+                    // target's current displayed cell instead of its empty store.
+                    let seen = hit.and_then(|id| frame.object(id));
+                    let (x, y) = seen.map_or((target_pt[0] as u16, target_pt[2] as u16),
+                        |obj| (obj.position.rx(), obj.position.ry()));
+                    seen.is_some_and(|o| o.on_bridge())
+                        || sim.fps_boomer_land_cell(x, y)
+                } else {
+                    sim.fps_boomer_uses_cruise(unit_id, hit, target_pt, &rt.resources.rules)
+                });
+            let wname = if secondary {
                 crate::sim::combat::combat_weapon::secondary_for_tier(obj, tier)
                     .or_else(|| obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY))
                     .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(obj, tier))
@@ -5175,6 +5074,25 @@ pub(crate) fn entity_in_screen_box(
 #[cfg(all(test, tests_app_input_a_c))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn possession_lock_and_altitude_use_distinct_physical_keys() {
+        let mut cam = Camera3DState::default();
+        assert_eq!(cam.view_key(KeyCode::Space), None);
+        assert_eq!(cam.view_key(KeyCode::KeyC), None);
+        assert_eq!(cam.view_key(KeyCode::KeyV), Some(ViewKey::Possession));
+        cam.enabled = true;
+        assert_eq!(cam.view_key(KeyCode::Tab), None);
+        assert_eq!(cam.view_key(KeyCode::Backquote), Some(ViewKey::Lock));
+        cam.fps_active = true;
+        for actor in [None, Some(42)] {
+            cam.fps_unit_id = actor;
+            assert_eq!(cam.view_key(KeyCode::KeyV), Some(ViewKey::Possession));
+            assert_eq!(cam.view_key(KeyCode::KeyC), Some(ViewKey::Vertical));
+            assert_eq!(cam.view_key(KeyCode::Space), Some(ViewKey::Vertical));
+            assert_eq!(cam.view_key(KeyCode::Backquote), Some(ViewKey::Lock));
+        }
+    }
 
     #[test]
     fn manual_fire_preserves_the_ray_at_a_building_edge() {

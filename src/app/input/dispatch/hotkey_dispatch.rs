@@ -199,26 +199,21 @@ fn handle_hotkey_pressed_inner(
         return;
     }
     let mods = state.match_state.input.hotkey_modifiers;
-    if physical_code == KeyCode::KeyV && !mods.control_key() && !mods.alt_key() {
-        crate::app::input::camera_3d::toggle_fps_roleplay(state);
-        return;
+    use crate::app::input::camera_3d::{self, ViewKey};
+    match state.match_state.input.camera_3d.view_key(physical_code) {
+        Some(ViewKey::Lock) if !mods.control_key() && !mods.alt_key() => {
+            return camera_3d::toggle_view_lock(state);
+        }
+        Some(ViewKey::Possession) if !mods.control_key() && !mods.alt_key() => {
+            return camera_3d::toggle_fps_roleplay(state);
+        }
+        Some(ViewKey::Vertical) => return,
+        _ => {}
     }
     if state.match_state.input.camera_3d.fps_active {
         match physical_code {
-            KeyCode::Backquote => {
-                crate::app::input::camera_3d::toggle_fps_cursor_unlock(state, true);
-                return;
-            }
             KeyCode::KeyE => {
                 crate::app::input::camera_3d::hijack_aimed_or_nearest_unit(state);
-                return;
-            }
-            KeyCode::KeyC if state.match_state.input.camera_3d.fps_unit_id.is_some() => {
-                crate::app::input::camera_3d::eject_to_fps_ghost(state);
-                return;
-            }
-            KeyCode::Space => {
-                crate::app::input::camera_3d::handle_fps_fire(state);
                 return;
             }
             KeyCode::KeyG => {
@@ -271,16 +266,6 @@ fn handle_hotkey_pressed_inner(
             }
             _ => {}
         }
-    }
-    if state.match_state.input.camera_3d.enabled
-        && !state.match_state.input.camera_3d.fps_active
-        && physical_code == KeyCode::Tab
-        && !mods.control_key()
-        && !mods.alt_key()
-        && !is_offline_skirmish_observer(state)
-    {
-        crate::app::input::camera_3d::toggle_rts_view_lock(state);
-        return;
     }
     if state.match_state.input.camera_3d.enabled
         && !state.match_state.input.camera_3d.rts_view_locked

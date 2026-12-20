@@ -1468,22 +1468,8 @@ impl ApplicationHandler for App {
                                     crate::app::input::camera_3d::hijack_aimed_or_nearest_unit(state);
                                     return;
                                 }
-                                KeyCode::KeyC
-                                    if state.match_state.input.camera_3d.fps_unit_id.is_some() =>
-                                {
-                                    crate::app::input::camera_3d::eject_to_fps_ghost(state);
-                                    return;
-                                }
-                                KeyCode::Backquote
-                                    if state.match_state.input.camera_3d.fps_active =>
-                                {
-                                    crate::app::input::camera_3d::toggle_fps_cursor_unlock(
-                                        state, false,
-                                    );
-                                    return;
-                                }
-                                KeyCode::Space if state.match_state.input.camera_3d.fps_active => {
-                                    crate::app::input::camera_3d::handle_fps_fire(state);
+                                KeyCode::Backquote if state.match_state.input.camera_3d.enabled => {
+                                    crate::app::input::camera_3d::toggle_view_lock(state);
                                     return;
                                 }
                                 KeyCode::KeyG if state.match_state.input.camera_3d.fps_active => {

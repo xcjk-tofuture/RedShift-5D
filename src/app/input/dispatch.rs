@@ -329,7 +329,7 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
     match button {
         MouseButton::Left => {
             // The FPS crosshair owns the left button only while the pointer is
-            // captured. `Tab`/`~` hands it back to the interface, so cameo
+            // captured. `~` hands it back to the interface, so cameo
             // clicks and a ready building's map placement work in first person.
             if state.match_state.input.camera_3d.fps_unit_id.is_some()
                 && state.match_state.input.camera_3d.fps_pointer_captured()

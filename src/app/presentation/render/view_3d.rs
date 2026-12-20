@@ -1634,7 +1634,7 @@ pub(super) fn render_3d_tactical_pass(
         }
     }
 
-    // Build 3D camera matrices centered on target_cell's terrain height (or fixed plane when Tab locked)
+    // Build 3D camera matrices centered on target_cell's terrain height (or fixed plane when ~ locked)
     let cam_state = &state.match_state.input.camera_3d;
     let target_level = if !cam_state.fps_active && cam_state.rts_view_locked {
         cam_state.rts_locked_level

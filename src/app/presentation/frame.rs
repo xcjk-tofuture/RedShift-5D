@@ -236,7 +236,8 @@ impl Answers {
             // answers before lending so eligibility cannot blink between ticks.
             pilot_candidate: at.sim.network_local_fps_source()
                 .is_some_and(|source| at.sim.network_pilot_candidate(source, id)),
-            pilot_lock: at.sim.is_network_hero(id) && at.sim.fps_uses_target_lock(id, rules),
+            pilot_lock: (at.sim.is_network_hero(id) || at.sim.fps_controlled_entity() == Some(id))
+                && at.sim.fps_uses_target_lock(id, rules),
             fps_has_chrono_jump: crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
                 at.sim, id, rules,
             ),
