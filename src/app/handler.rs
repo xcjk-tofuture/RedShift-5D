@@ -887,10 +887,25 @@ impl App {
             }
             _ => {}
         }
+        // A synchronized radar clip owns its vote keys before the local pause
+        // filter. Chat and the menu keep their own Escape/Space behavior.
+        let radar_input = in_game
+            && !state.match_state.match_presentation.in_game_menu.is_open()
+            && crate::app::match_runtime::narrative_sync::radar_vote_active(state);
+        if radar_input
+            && matches!(code, KeyCode::Escape | KeyCode::Space)
+            && !state.match_state.match_presentation.message_list.editing()
+        {
+            if fresh_press {
+                crate::app::match_runtime::narrative_sync::request_skip(state);
+            }
+            state.match_state.input.keys_held.remove(&code);
+            return;
+        }
         // Shared pause still admits chat. The keyboard owner consumes chat
         // first, then blocks gameplay hotkeys.
         if !crate::app::input::hotkeys::input_admitted_while_paused(
-            locally_paused_at_event,
+            locally_paused_at_event && !radar_input,
             &event.logical_key,
         ) || (screen == ScreenPage::Skirmish
             && pressed

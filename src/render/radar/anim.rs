@@ -380,6 +380,22 @@ impl RadarPresentation {
             Some(MovieStage::Announce | MovieStage::WaitAnnouncement | MovieStage::WaitStreams)
         )
     }
+    fn prelude_command(
+        &mut self,
+        selected_done: bool,
+        streams_ready: bool,
+        synchronized: bool,
+    ) -> RadarMovieCommand {
+        // RedShift's action 117 pauses Vox before the prelude. Do not issue an
+        // announcement to a stopped queue or wait on its stream fade.
+        if synchronized && self.movie_prelude() {
+            // Enter playback atomically: a skip between PrepareStreams and
+            // taking the hold would strand the music fade at zero.
+            self.movie = Some(MovieStage::WaitStreams);
+            return self.movie_step(true, true);
+        }
+        self.movie_step(selected_done, streams_ready)
+    }
     fn movie_step(&mut self, selected_done: bool, streams_ready: bool) -> RadarMovieCommand {
         match self.movie {
             Some(MovieStage::Announce) => {
@@ -646,8 +662,13 @@ impl RadarAnimState {
     pub fn admit_movie(&mut self) -> bool {
         self.presentation.admit_movie()
     }
-    pub fn movie_command(&mut self, selected_done: bool, streams_ready: bool) -> RadarMovieCommand {
-        self.presentation.movie_step(selected_done, streams_ready)
+    pub fn movie_command(
+        &mut self,
+        selected_done: bool,
+        streams_ready: bool,
+        synchronized: bool,
+    ) -> RadarMovieCommand {
+        self.presentation.prelude_command(selected_done, streams_ready, synchronized)
     }
     pub fn movie_ready_to_draw(&self) -> bool {
         self.presentation.movie == Some(MovieStage::Playback)
@@ -950,6 +971,40 @@ mod tests {
         }
         assert_eq!(radar.animation.frame, 10);
     }
+    #[test]
+    fn campaign_117_reaches_playback_while_vox_and_fade_are_frozen() {
+        // ALL01UMD Start_Timer, movie 3 (A01_P02e). Both participants
+        // must complete even if a local announcement never reports done.
+        for has_radar in [false, true] {
+            let mut radar = RadarPresentation::new(&housing(), 2, 1).unwrap();
+            radar.restore_availability(has_radar);
+            assert!(radar.admit_movie());
+            assert_eq!(
+                radar.prelude_command(false, false, true),
+                RadarMovieCommand::StartPlayback,
+            );
+            assert!(matches!(radar.movie, Some(MovieStage::Playback)));
+            for i in 1..80 {
+                radar.draw(1, i * 100);
+            }
+            assert_eq!(radar.phase(), RadarAnimPhase::Online);
+            radar.finish_movie(false);
+            assert!(radar.movie.is_none());
+        }
+    }
+
+    #[test]
+    fn local_radar_keeps_announcement_and_stream_waits() {
+        let mut radar = RadarPresentation::new(&housing(), 2, 1).unwrap();
+        assert!(radar.admit_movie());
+        use RadarMovieCommand::*;
+        assert_eq!(radar.prelude_command(false, false, false), Announce);
+        assert_eq!(radar.prelude_command(false, true, false), None);
+        assert_eq!(radar.prelude_command(true, false, false), PrepareStreams);
+        assert_eq!(radar.prelude_command(true, false, false), None);
+        assert_eq!(radar.prelude_command(true, true, false), StartPlayback);
+    }
+
     /// Executed6531DB controls for native phase4/5: at100+3 buckets no
     ///movement; at100+4,25->26 and31->32/phase1. Synthetic colors here only
     ///exercise the owner, never certify retail shape/pixel equivalence.

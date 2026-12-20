@@ -261,12 +261,7 @@ impl App {
         if active {
             state.platform.clear_attention();
         }
-        let movie_active = crate::app::radar_movie::playback_active(state);
-        state
-            .match_state
-            .match_presentation
-            .radar_movies
-            .set_active(movie_active);
+        crate::app::radar_movie::sync_playback(state);
         state.match_state.input.keys_held.clear();
         // VERA formation line: its held key's release may never arrive.
         state.match_state.input.formation_line.clear_key();
@@ -431,12 +426,7 @@ impl App {
             }
         }
         state.match_state.match_presentation.in_game_menu = next;
-        let movie_active = crate::app::radar_movie::playback_active(state);
-        state
-            .match_state
-            .match_presentation
-            .radar_movies
-            .set_active(movie_active);
+        crate::app::radar_movie::sync_playback(state);
         state.match_state.match_presentation.dialog_ui = Default::default();
         state.match_state.match_presentation.diplomacy_page = Default::default();
         state.match_state.match_presentation.sound_dialog = None;
