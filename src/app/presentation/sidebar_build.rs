@@ -473,6 +473,12 @@ pub(crate) fn superweapon_status_label<'a>(
     })
 }
 
+fn charged_cameo(item: &crate::ui::sidebar::SidebarItem) -> bool {
+    item.is_superweapon && item.enabled && item.is_ready && !item.is_on_hold
+        && item.super_weapon_display.is_some_and(|d|
+            d.status == Some(crate::sim::superweapon::SuperWeaponStatus::Ready))
+}
+
 /// The same status selection sizes the dark strip and draws its text.
 fn cameo_status_text<'a>(
     item: &crate::ui::sidebar::SidebarItem,
@@ -790,10 +796,11 @@ pub(crate) fn build_sidebar_cameo_instances(
     let gclock_frames: &[SidebarChromeEntry] =
         chrome.map(|a| a.gclock_frames.as_slice()).unwrap_or(&[]);
     let mut hover = Vec::new();
+    let read_only = crate::app::input::control_modes::production_read_only(state);
     let hovered_slot = hovered_cameo_slot(
         &state.match_state.match_presentation.in_game_gadgets,
         view.items.len(),
-        crate::app::input::campaign_input::is_locked(state),
+        read_only || crate::app::input::campaign_input::is_locked(state),
     );
     // SetSidebarTextColor72F440 writes B0FA1C, which Draw packs at 6A9A4F.
     let hover_tint = crate::render::sidebar_text::native_radar_outline_color(
@@ -828,6 +835,21 @@ pub(crate) fn build_sidebar_cameo_instances(
                 ..Default::default()
             });
         }
+        // A two-pixel inset keeps the outer hover and targeting frame free.
+        if charged_cameo(item) {
+            for pad in [1.0, 2.0] {
+                push_rect_outline(
+                    &mut hover,
+                    Rect {
+                        x: slot.x + co[0] + pad,
+                        y: slot.y + co[1] + pad,
+                        w: slot.w - pad * 2.0,
+                        h: slot.h - pad * 2.0,
+                    },
+                    super::ui_overlays::SUPER_READY_GOLD,
+                );
+            }
+        }
         if hovered_slot == Some(slot_index) {
             push_rect_outline(
                 &mut hover,
@@ -848,7 +870,7 @@ pub(crate) fn build_sidebar_cameo_instances(
         if let Some(mask) = chrome.and_then(|atlas| atlas.darken.as_ref()) {
             // View owns admission: linked E2 clears BL even when its last
             // producer is Selling, while unlinked FLAKT can remain shaded.
-            if !item.enabled
+            if (read_only || !item.enabled)
                 && let Some(instance) = build_darken_instance(mask, slot, co, 1)
             {
                 unavailable.push(instance);
@@ -1067,8 +1089,13 @@ pub(crate) fn build_sidebar_text_instances(
             } else {
                 &mut instances
             };
+            let tint = if charged_cameo(item) {
+                super::ui_overlays::SUPER_READY_GOLD
+            } else {
+                ready_tint
+            };
             glyphs.extend(font.fitted(fit, |font| {
-                font.build_text(status_text, text_x, text_y, 1.0, 0.00042, ready_tint, co)
+                font.build_text(status_text, text_x, text_y, 1.0, 0.00042, tint, co)
             }));
         }
 
@@ -1296,6 +1323,14 @@ mod tests {
         let mut item = project(display, true);
         assert_eq!(item.super_weapon_display, Some(display));
         assert!(item.is_ready && super::shows_build_clock(&item));
+        assert!(!super::charged_cameo(&item));
+        let charged = SuperWeaponDisplay {
+            status: Some(SuperWeaponStatus::Ready),
+            draw_progress: false,
+            ..display
+        };
+        assert!(super::charged_cameo(&project(charged, true)));
+        assert!(!super::charged_cameo(&project(charged, false)));
         assert_eq!(
             super::cameo_status_text(&item, labels),
             Some("Firestorm On")

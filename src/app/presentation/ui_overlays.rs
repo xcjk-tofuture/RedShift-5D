@@ -1377,6 +1377,43 @@ pub(crate) fn build_control_group_status_instances(
     )
 }
 
+/// The model, tactical label and 3D badge share the same per-provider
+/// readiness. A post-click ability or an ordinary support power is excluded.
+pub(crate) fn super_ready_material(
+    kind: Option<crate::rules::superweapon_type::SuperWeaponKind>,
+) -> Option<u8> {
+    use crate::rules::superweapon_type::SuperWeaponKind::*;
+    match kind? {
+        MultiMissile => Some(1),
+        IronCurtain => Some(2),
+        LightningStorm => Some(3),
+        ChronoSphere => Some(4),
+        PsychicDominator => Some(5),
+        GeneticConverter => Some(6),
+        _ => None,
+    }
+}
+
+pub(crate) const SUPER_READY_GOLD: [f32; 3] = [1.0, 0.86, 0.25];
+
+fn charge_rows(
+    lines: &[crate::sim::superweapon::SuperChargeLine],
+    visible: bool,
+    allied: bool,
+    timers: bool,
+) -> &[crate::sim::superweapon::SuperChargeLine] {
+    if !visible {
+        &[]
+    } else if timers {
+        lines
+    } else if allied {
+        lines.iter().find(|line| super_ready_material(line.ready_kind).is_some())
+            .map_or(&[], std::slice::from_ref)
+    } else {
+        &[]
+    }
+}
+
 /// Building43E7B0 -> Techno70AA60 Power/Drain and PRIMARY, called from
 /// Tactical6D957A after Ground2. The caller supplies this frame's native +99 body
 /// opportunities; successful glyph/body pixels are not the admission fact.
@@ -1439,12 +1476,13 @@ pub(crate) fn build_building_status_render_instances(
             entity.position.ry(),
             sim.session().game_options().fog_of_war,
         );
-        let lines: &[crate::sim::superweapon::SuperChargeLine] =
-            if superweapon_building_timers && visible {
-                entity.hud.super_charges()
-            } else {
-                &[]
-            };
+        let lines = charge_rows(
+            entity.hud.super_charges(),
+            visible,
+            entity.owner() == current_house_id
+                || sim.house_alliances().is_allied(sim.interner(), current_house_id, entity.owner()),
+            superweapon_building_timers,
+        );
         // VERA's convenience status rows (reload, building repair): the same
         // frozen capture, gated by ConvenienceHelp, drawn for every visible friendly
         // building like the Super lines. `allied` is true for the local house
@@ -1494,11 +1532,17 @@ pub(crate) fn build_building_status_render_instances(
             // `*` marks a Super this building charges itself (the Superweapon
             // Limit's per-building shots) rather than the House's one shared
             // charge that a radar or a battle lab provides.
-            let text = format!(
-                "{}{name} {}",
-                if line.own { "*" } else { "" },
-                crate::app::presentation::super_timers::time_text(seconds),
-            );
+            let charged = super_ready_material(line.ready_kind).is_some();
+            let text = if charged {
+                format!("{}{name}  {}", if line.own { "*" } else { "" }, csf.text("TXT_READY"))
+            } else {
+                format!(
+                    "{}{name} {}",
+                    if line.own { "*" } else { "" },
+                    crate::app::presentation::super_timers::time_text(seconds),
+                )
+            };
+            let tint = if charged { SUPER_READY_GOLD } else { tint };
             let anchor = [
                 anchor[0],
                 anchor[1].wrapping_add(line_height.wrapping_mul(row as i32 + 1)),
@@ -3467,6 +3511,26 @@ mod mind_control_pip_tests;
 
 #[cfg(all(test, tests_app_presentation))]
 mod tests {
+
+    #[test]
+    fn super_ready_badge_respects_vision_and_the_actual_shot() {
+        use crate::rules::superweapon_type::SuperWeaponKind;
+        let mut names = crate::sim::intern::StringInterner::default();
+        let mut lines = [crate::sim::superweapon::SuperChargeLine {
+            super_id: names.intern("NukeSpecial"),
+            own: true,
+            left: 0,
+            ready_kind: None,
+        }];
+        assert!(super::charge_rows(&lines, true, true, false).is_empty());
+        lines[0].ready_kind = Some(SuperWeaponKind::MultiMissile);
+        assert_eq!(super::charge_rows(&lines, true, true, false), &lines);
+        assert!(super::charge_rows(&lines, false, true, true).is_empty());
+        assert!(super::charge_rows(&lines, true, false, false).is_empty());
+        assert_eq!(super::charge_rows(&lines, true, false, true), &lines);
+        lines[0].ready_kind = Some(SuperWeaponKind::GenericWarhead);
+        assert!(super::charge_rows(&lines, true, true, false).is_empty());
+    }
 
     #[test]
     fn crew_bearing_is_camera_relative_even_behind_the_viewer() {

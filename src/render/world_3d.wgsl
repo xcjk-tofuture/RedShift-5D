@@ -621,7 +621,7 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let is_key_blue = tex.r < 0.14 && tex.g < 0.16 && tex.b > 0.25 && tex.b > (tex.g * 2.1 + 0.12);
     var rgb = tex.rgb;
     if tex.a < 0.96 || is_key_blue {
-        let fb = textureSample(t_terrain, s_terrain, in.fallback_uv);
+        let fb = textureSampleLevel(t_terrain, s_terrain, in.fallback_uv, 0.0);
         let fb_blue = fb.r < 0.14 && fb.g < 0.16 && fb.b > 0.25 && fb.b > (fb.g * 2.1 + 0.12);
         if fb.a >= 0.96 && !fb_blue {
             rgb = fb.rgb;
@@ -850,11 +850,12 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             case 6u: { charge = vec3<f32>(0.42, 1.0, 0.22); } // genetic
             default: {}
         }
-        let crown = smoothstep(0.62, 0.88, h);
-        let pulse = 0.92 + 0.08 * sin(cam.sky_params.x * 2.8);
-        let rim = 1.0 - smoothstep(0.008, 0.04, abs(h - 0.79));
-        let intensity = (0.30 * crown + 0.43 * rim) * pulse * field.x;
-        lit += charge * intensity * (vec3<f32>(1.0) - clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)));
+        let crown = smoothstep(0.54, 0.85, h);
+        let pulse = 0.80 + 0.20 * sin(cam.sky_params.x * 3.6);
+        let rim = 1.0 - smoothstep(0.016, 0.064, abs(h - 0.76));
+        let intensity = clamp((0.50 * crown + 0.52 * rim) * pulse * field.x, 0.0, 0.90);
+        // Keep the band saturated even on already bright concrete or snow.
+        lit = mix(lit, charge, intensity * 0.64) + charge * intensity * 0.35;
     }
     lit = mist_color(in.world_pos.xz, combat_light(in.world_pos,n,lit,kind,field.x * field.y), field);
     alpha *= field.w;
@@ -935,7 +936,7 @@ fn vs_billboard(
 fn fs_billboard(in: BillboardVertexOut) -> @location(0) vec4<f32> {
     var encoded: vec4<f32>;
     if in.source_palette == 0u {
-        encoded = textureSample(t_shp_palette, s_shp, in.uv);
+        encoded = textureSampleLevel(t_shp_palette, s_shp, in.uv, 0.0);
         if encoded.a < 0.05 {
             discard;
         }
