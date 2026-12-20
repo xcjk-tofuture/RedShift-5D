@@ -416,22 +416,48 @@ fn fps_mouse_steering_only_aims_the_turret_while_w_and_s_follow_the_hull() {
 }
 
 #[test]
-fn fps_turretless_drive_cannot_turn_by_holding_fire() {
+fn fps_fixed_gun_turns_for_fire_and_drives_on_the_new_heading() {
     let (mut sim, rules, registry) = fps_shore_fixture();
     let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
     sim.set_fps_controlled_entity(Some(tank));
-    let unit = sim.substrate.entities.get_mut(tank).unwrap();
-    unit.body_facing.snap(0, 0);
-    unit.barrel_facing = None;
+    let unit=sim.substrate.entities.get_mut(tank).unwrap();
+    unit.body_facing.snap(0,0);
+    unit.barrel_facing=None;
+    let xy=|s:&Simulation|crate::sim::movement::ground_pose::position_world_xy(&s.entities().get(tank).unwrap().position);
+    let heading=|s:&Simulation|s.entities().get(tank).unwrap().body_facing.current(s.session.binary_frame());
+    let origin=xy(&sim);
+    sim.set_fps_direct_move(Some((0.,0.,0x4000)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    assert_eq!(heading(&sim),0);
     sim.set_fps_firing_held(true);
-    sim.set_fps_direct_move(Some((1., 0., 0x4000)));
-    sim.step_fps_direct_control(Some(&rules), Some(&registry));
-    assert_eq!(sim.entities().get(tank).unwrap().body_facing.destination(), 0);
-    // A from due north wraps across the heading boundary by exactly one turn.
-    sim.set_fps_direct_move(Some((-1., 0., 0)));
-    sim.step_fps_direct_control(Some(&rules), Some(&registry));
-    let step = u16::from(fps_body_rot_from(rules.object("MTNK"))) * 224;
-    assert_eq!(sim.entities().get(tank).unwrap().body_facing.current(0), 0u16.wrapping_sub(step));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    assert!((1..0x4000).contains(&heading(&sim)));
+    for _ in 0..32 {sim.step_fps_direct_control(Some(&rules),Some(&registry));}
+    assert_eq!(heading(&sim),0x4000);
+    assert_eq!(xy(&sim),origin);
+    // A moving trigger uses the same turn and forward axis, including reverse.
+    sim.set_fps_direct_move(Some((0.,-1.,0)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    let h=heading(&sim);
+    assert!(h>0 && h<0x4000);
+    let [x,z]=Simulation::fps_hull_axis(h);
+    let pos=xy(&sim);
+    assert!(((pos[0]-origin[0]) as f32*z-(pos[1]-origin[1]) as f32*x).abs()<1.);
+    sim.set_fps_firing_held(false);
+    sim.set_fps_direct_move(Some((0.,0.,0x8000)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    assert_eq!(heading(&sim),h);
+    // Network turn intent alone does not fire and takes the short arc through zero.
+    sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0xff00,0);
+    sim.set_fps_direct_move(Some((0.,0.,0x0100)));
+    sim.step_pilot_motion(Some(&rules),Some(&registry),&mut FrameEffects::default(),true);
+    assert_eq!(heading(&sim),0x0100);
+    assert!(sim.fps_bullets.is_empty());
+    sim.set_fps_firing_held(true);
+    sim.set_fps_direct_move(Some((-1.,0.,0)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    let step=u16::from(fps_body_rot_from(rules.object("MTNK")))*224;
+    assert_eq!(heading(&sim),0x0100u16.wrapping_sub(step));
 }
 
 #[test]

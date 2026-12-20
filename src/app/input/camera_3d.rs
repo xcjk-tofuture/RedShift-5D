@@ -235,6 +235,7 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_magnet_target_world: Option<Vec3>,
     pub(crate) fps_magnet_next_emit_secs: f64,
     last_sent_direct_move: Option<(f32, f32, u16)>,
+    last_sent_turn_for_shot: bool,
     last_sent_firing_held: Option<bool>,
     // Client-only intent. An accepted source assignment owns the actual camera.
     pending_network_actor: Option<(Option<u64>, u64)>,
@@ -345,6 +346,7 @@ impl Default for Camera3DState {
             fps_magnet_target_world: None,
             fps_magnet_next_emit_secs: 0.0,
             last_sent_direct_move: None,
+            last_sent_turn_for_shot:false,
             last_sent_firing_held: None,
             pending_network_actor: None,
             network_move_frame: None,
@@ -1151,8 +1153,12 @@ fn world_yaw_to_ra2_facing(yaw_rad: f32) -> u16 {
 }
 
 fn sync_sim_fps_direct_move(state: &mut AppState, mv: Option<(f32, f32, u16)>) {
+    sync_pilot_motion(state,mv,false)
+}
+
+fn sync_pilot_motion(state:&mut AppState,mv:Option<(f32,f32,u16)>,turn_for_shot:bool) {
     let cam = &state.match_state.input.camera_3d;
-    if cam.last_sent_direct_move == mv {
+    if cam.last_sent_direct_move == mv && cam.last_sent_turn_for_shot==turn_for_shot {
         // A cell Move is staged until the end of the sender's turn. An
         // immediate F3 can therefore be applied before that last Move. Keep
         // refreshing steering until its cancellation commits on every peer.
@@ -1166,9 +1172,11 @@ fn sync_sim_fps_direct_move(state: &mut AppState, mv: Option<(f32, f32, u16)>) {
         let Some(frame) = state.match_state.sim_runtime.presentation()
             .map(|rt| rt.simulation.session().binary_frame()) else { return };
         let Some((x, z, facing)) = mv else { return };
+        let motion=if turn_for_shot {FpsInput::AimMove{x,z,facing}} else {FpsInput::Move{x,z,facing}};
         if state.match_state.input.camera_3d.network_move_frame != Some(frame)
-            && schedule_fps_input(state, actor, FpsInput::Move { x, z, facing }).is_some()
+            && schedule_fps_input(state, actor, motion).is_some()
         {
+            state.match_state.input.camera_3d.last_sent_turn_for_shot=turn_for_shot;
             state.match_state.input.camera_3d.last_sent_direct_move = mv;
             state.match_state.input.camera_3d.network_move_frame = Some(frame);
         }
@@ -3970,7 +3978,6 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                     sync_fps_camera_pose(state);
                 }
             }
-            sync_sim_fps_direct_move(state, Some((vx, vz, aim_facing)));
 
             // Continuous weapon fire & Magnetron (`TELE`) hold-to-levitate / release-to-drop beam.
             // Support units with no combat weapon never fire at all.
@@ -3985,6 +3992,14 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             }
             let tapped = cam.pending_trigger.is_some();
             let fire_held = combat_capable && (tapped || cam.fps_firing_held);
+            // Heading intent precedes any Fire command, including a short tap.
+            // Do not wait for the gun to be aligned before asking it to turn.
+            let free_launch = matches!(cam.fps_unit_type_upper.as_str(),
+                "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "AEGIS" | "ZEP"
+                | "CARRIER" | "CAOS" | "DISK") || cam.fps_garrison_host_id.is_some();
+            let turn_for_shot = fire_held && unit_category==EntityCategory::Unit
+                && !sim_has_turret && !free_launch;
+            sync_pilot_motion(state,Some((vx,vz,aim_facing)),turn_for_shot);
             let ctrl_held = state
                 .match_state
                 .input
@@ -4006,10 +4021,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                     .is_some_and(|p|p.pulse);
             let aligned = pulse || turret_ready && {
                 // Deck launchers, dropped ordnance and area effects have no trainable barrel.
-                let fixed = matches!(cam.fps_unit_type_upper.as_str(),
-                    "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "AEGIS" | "ZEP"
-                    | "CARRIER" | "CAOS" | "DISK") || cam.fps_garrison_host_id.is_some();
-                fixed || cam.rendered_heading.is_some_and(|(id,body,turret)| {
+                free_launch || cam.rendered_heading.is_some_and(|(id,body,turret)| {
                     let (actual, drawn) = if sim_has_turret && !is_aircraft {
                         (sim_turret_yaw, turret)
                     } else {

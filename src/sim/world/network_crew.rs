@@ -454,6 +454,38 @@ mod tests {
     use crate::sim::house_state::HouseState;
 
     #[test]
+    fn network_fixed_gun_aligns_before_a_shot_without_firing_or_moving() {
+        use crate::sim::command::FpsInput;
+        let (mut world,rules,registry)=crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[VehicleTypes]\n0=TNKD\n[TNKD]\nStrength=300\nSpeed=5\nROT=6\nTurret=no\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n");
+        let owner=world.interner.intern("Americans");
+        world.houses.register(HouseState::new(owner,0,None,true,0,10));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.crew.options=Some(CoopOptions::default());
+        world.crew.seats.insert(0,Seat{owner,pilot:true,ready_at:0,retired:false});
+        let actor=world.spawn_object("TNKD",owner,15,15,0,&rules).unwrap();
+        assert!(world.apply_network_possession(0,owner,Some(actor)));
+        world.substrate.entities.get_mut(actor).unwrap().body_facing.snap(0,0);
+        let heading=|sim:&Simulation|sim.entities().get(actor).unwrap().body_facing.current(sim.session.binary_frame());
+        let mut other=world.clone();
+        for sim in [&mut world,&mut other] {
+            let aim=FpsInput::AimMove{x:0.,z:0.,facing:0x8000};
+            let record=aim.encode(0,10,actor).unwrap();
+            let (_,input)=FpsInput::decode(&record).unwrap();
+            assert!(sim.apply_network_input(0,actor,input,&rules,Some(&registry),&mut FrameEffects::empty()));
+            for _ in 0..32 {sim.step_network_drivers(&rules,Some(&registry),&mut FrameEffects::empty());}
+            assert_eq!(heading(sim),0x8000);
+            assert!(sim.fps_bullets.is_empty());
+            assert_eq!(sim.entities().get(actor).unwrap().position.rx(),15);
+            let look=FpsInput::Move{x:0.,z:0.,facing:0x4000};
+            assert!(sim.apply_network_input(0,actor,look,&rules,Some(&registry),&mut FrameEffects::empty()));
+            sim.step_network_drivers(&rules,Some(&registry),&mut FrameEffects::empty());
+            assert_eq!(heading(sim),0x8000);
+        }
+        assert_eq!(world.state_hash(),other.state_hash());
+    }
+
+    #[test]
     fn chrono_commando_pilot_plants_from_the_perimeter_without_firing_a_round() {
         use crate::sim::command::FpsInput;
         let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
