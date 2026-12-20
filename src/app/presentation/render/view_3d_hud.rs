@@ -54,17 +54,9 @@ pub(super) fn ready_super_palette(
     entity: &crate::app::presentation::frame::ObjectRecord,
     visible: bool,
 ) -> Option<u8> {
-    use crate::rules::superweapon_type::SuperWeaponKind::*;
     if !visible || entity.category() != EntityCategory::Structure { return None; }
-    entity.hud.super_charges().iter().find_map(|line| match line.ready_kind? {
-        MultiMissile => Some(1),
-        IronCurtain => Some(2),
-        LightningStorm => Some(3),
-        ChronoSphere => Some(4),
-        PsychicDominator => Some(5),
-        GeneticConverter => Some(6),
-        _ => None,
-    })
+    entity.hud.super_charges().iter().find_map(|line|
+        crate::app::presentation::ui_overlays::super_ready_material(line.ready_kind))
 }
 
 fn screen_to_ndc(viewport_rect: [u32; 4], px: f32, py: f32, ndc_z: f32) -> Vec3 {
@@ -535,13 +527,18 @@ pub(super) fn append_3d_tactical_aids(
                               entity: &crate::app::presentation::frame::ObjectRecord,
                               text: &str,
                               cx: f32,
-                              cy: f32| {
-        let tint = crate::app::presentation::ui_overlays::status_text_tint(
-            sim,
-            entity,
-            house_color_map,
-            &rules.house_color_ramps,
-        );
+                              cy: f32,
+                              charged: bool| {
+        let tint = if charged {
+            crate::app::presentation::ui_overlays::SUPER_READY_GOLD
+        } else {
+            crate::app::presentation::ui_overlays::status_text_tint(
+                sim,
+                entity,
+                house_color_map,
+                &rules.house_color_ramps,
+            )
+        };
         let anchor = [cx.round() as i32, cy.round() as i32];
         let measure = bit_font.compute_text_rect(text, anchor, 0x149, [4, 2]);
         let clipped = crate::util::rect::clip_rect(measure, tactical_clip);
@@ -884,17 +881,17 @@ pub(super) fn append_3d_tactical_aids(
                             }
                         }
                     };
-                    push_2d_status_box(badges, entity, &text, sx, stack_y - 9.0);
+                    push_2d_status_box(badges, entity, &text, sx, stack_y - 9.0, false);
                     stack_y -= 18.0;
                 }
 
-                // The model carries the ready colour at all times. Only
-                // label a focused provider, using the sidebar's own text.
-                if in_screen && (anchor.selected || is_aimed)
+                // Friendly supers remain legible without hovering. Hostile
+                // providers still require the prior visibility and focus gates.
+                if in_screen && (is_local_owner || anchor.is_friendly || anchor.selected || is_aimed)
                     && ready_super_palette(entity, anchor.fog_visible).is_some()
                 {
                     let ready = csf_opt.map_or(std::borrow::Cow::Borrowed("READY"), |c| c.text("TXT_READY"));
-                    push_2d_status_box(badges, entity, &ready, sx, stack_y - 9.);
+                    push_2d_status_box(badges, entity, &ready, sx, stack_y - 9., true);
                     stack_y -= 18.;
                 }
 
@@ -1017,7 +1014,7 @@ pub(super) fn append_3d_tactical_aids(
                         badges.white_rects.extend(label.rectangles);
                         badges.font_glyphs.extend(label.text);
                     } else {
-                        push_2d_status_box(badges, entity, name, sx, stack_y - 11.);
+                        push_2d_status_box(badges, entity, name, sx, stack_y - 11., false);
                     }
                 }
             }
@@ -1785,7 +1782,7 @@ pub(super) fn append_3d_tactical_aids(
                 0.012, accent);
             let label = if bit_font.compute_text_rect(&name, [0, 0], 0x149, [4, 2])[2] as f32
                 <= lay.st_x1 - lay.st_x0 { name.as_str() } else { raw };
-            push_2d_status_box(badges, ent, label, x, y);
+            push_2d_status_box(badges, ent, label, x, y, false);
             if presentation.sidebar_cameo_atlas.as_ref()
                 .is_none_or(|atlas| atlas.cameo(raw, false).is_none())
             {
