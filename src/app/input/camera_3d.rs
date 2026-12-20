@@ -1183,6 +1183,7 @@ fn sync_pilot_motion(state:&mut AppState,mv:Option<(f32,f32,u16)>,turn_for_shot:
         return;
     }
     state.match_state.input.camera_3d.last_sent_direct_move = mv;
+    state.match_state.input.camera_3d.last_sent_turn_for_shot = turn_for_shot;
     if let Some(rt) = state
         .match_state
         .sim_runtime

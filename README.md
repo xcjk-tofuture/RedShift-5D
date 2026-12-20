@@ -6,6 +6,10 @@
 
 RedShift-5D is an independent, modified fork of [VERA20K](https://github.com/YuriPlanet/vera20k). It is not an official release and is not affiliated with or endorsed by the upstream developers or Electronic Arts. See [notices and changes](NOTICE.md), the [upstream legal notice](LEGAL.md) and [GPLv3](LICENSE-GPL).
 
+[三维模型库](https://github.com/xcjk-tofuture/RedShift-5D-Assets) · [模型索引网页](https://github.com/xcjk-tofuture/RedShift-5D-Assets/blob/main/index.html) · [来源与修改记录](NOTICE.md)
+
+模型库包括建筑、树木、矿物和人物静态模型。下载模型库后用浏览器打开 index.html，可按名称或代码检索。人物动作和第一人称装备由本地资源包单独提供。
+
 ## 运行
 
 使用自己的《红色警戒 2：尤里的复仇》安装。客户端不含原版游戏、第三方模型、音乐或地图包。将 RedShift-5D.exe 和 config.toml 放在同一目录。配置文件中的相对路径以该文件为基准。默认示例假设安装在原游戏目录的下一级。
@@ -19,7 +23,7 @@ assets_3d_dir = "."
 profile = "yr"
 ```
 
-使用已有模型的玩家将 assets_3d_dir 指向同时包含 assets_3d 与 assets_3d_parts 的目录。分发新版本时请自行确认第三方资源的授权范围。Windows 用户设置写入 %LOCALAPPDATA%\RedShift-5D。旧版配置和存档保留在原处。
+使用已有模型的玩家将 assets_3d_dir 指向同时包含 assets_3d 与 assets_3d_parts 的目录。分发新版本时请自行确认第三方资源的授权范围。Windows 用户设置写入 %LOCALAPPDATA%\RedShift-5D。找不到新配置时会尝试读取旧版 VERA20K 目录。旧存档可读取，原文件保留在原处。
 
 ## 直控与联机
 
@@ -38,7 +42,7 @@ profile = "yr"
 
 雷鸣潜艇按当前目标自动选择鱼雷或巡航导弹。超时空突击队可在敌方建筑边缘使用 C4。基地车展开后交还 RTS，奴隶矿场形态转换时保留控制权。
 
-履带和轮式车辆用 W/S 沿车身前进或倒车，A/D 转动车身。鼠标控制视角和独立炮塔，转动准星不会改变行驶方向。
+履带和轮式车辆用 W/S 沿车身前进或倒车，A/D 转动车身。鼠标控制视角和独立炮塔，正常行驶时转动准星不会带动车身。固定炮车辆按住开火会转动车身对准目标，手动 A/D 转向优先。
 
 ## 互联网与局域网
 
