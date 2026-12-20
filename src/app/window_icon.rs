@@ -12,7 +12,11 @@ pub(super) struct WindowIcon {
 
 impl WindowIcon {
     pub(super) fn chosen(light: bool, _ra2_dir: Option<&Path>) -> Option<Self> {
-        if cfg!(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")) {
+        if cfg!(all(
+            feature = "wasm",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )) {
             return None;
         }
         let file: &'static [u8] = if light {
@@ -22,7 +26,8 @@ impl WindowIcon {
         };
         let rgba = image::load_from_memory_with_format(file, image::ImageFormat::Png)
             .inspect_err(|err| log::warn!("RedShift-5D icon unreadable: {err}"))
-            .ok()?.into_rgba8();
+            .ok()?
+            .into_rgba8();
         Some(Self {
             #[cfg(target_os = "macos")]
             file,

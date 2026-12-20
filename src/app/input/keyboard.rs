@@ -73,6 +73,20 @@ pub(crate) fn in_game_key_edge(
     }
     let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
     let locked = crate::app::input::campaign_input::is_locked(state);
+    // Accept the physical /? key with or without Shift, plus other layouts'
+    // actual question marks. Chat and modal editors have already had priority.
+    let input = &mut state.match_state.input;
+    if !locked && !paused_at_event
+        && !input.hotkey_modifiers.control_key() && !input.hotkey_modifiers.alt_key()
+        && (edge.physical == KeyCode::Slash
+            || matches!(edge.logical, Key::Character(s) if matches!(s.as_str(), "?" | "？")))
+        && input.camera_3d.toggle_unit_help(edge.state.is_pressed(), edge.repeat)
+    {
+        if edge.state.is_pressed() && !edge.repeat {
+            state.platform.window.request_redraw();
+        }
+        return;
+    }
     let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
     let mut resolution = state.match_state.input.hotkey_bindings.resolve_event(
         binding_key,

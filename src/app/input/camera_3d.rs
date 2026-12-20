@@ -145,6 +145,8 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_active: bool,
     pub(crate) fps_hud_radar_visible: bool,
     pub(crate) fps_unit_id: Option<u64>,
+    /// Local HUD only. Never enters network commands or the simulation checksum.
+    pub(crate) unit_help_open: bool,
     pub(crate) fps_unit_owner: Option<String>,
     /// Host container id + kind when the piloted entity is garrisoned inside a building, bunker, or transport.
     pub(crate) fps_garrison_host_id: Option<u64>,
@@ -266,6 +268,7 @@ impl Default for Camera3DState {
             fps_active: false,
             fps_hud_radar_visible: true,
             fps_unit_id: None,
+            unit_help_open: false,
             fps_unit_owner: None,
             fps_garrison_host_id: None,
             fps_embarked_kind: None,
@@ -430,6 +433,7 @@ impl Camera3DState {
         self.rts_view_locked = false;
         self.fps_active = false;
         self.fps_unit_id = None;
+        self.unit_help_open = false;
         self.fps_unit_owner = None;
         self.fps_base_world_y = None;
         self.fps_ghost_y_offset = 0.0;
@@ -706,6 +710,7 @@ fn toggle_pilot_map(state: &mut AppState, source: i8) {
     cam.fps_was_moving_keys = false;
     cam.ghost_target = None;
     cam.last_step_secs = None;
+    cam.unit_help_open = false;
     cam.pilot_map = entering;
     cam.enabled = !entering;
     cam.fps_active = !entering;
@@ -821,6 +826,16 @@ pub(crate) enum ViewKey {
 }
 
 impl Camera3DState {
+    pub(crate) fn toggle_unit_help(&mut self, pressed: bool, repeat: bool) -> bool {
+        if !self.fps_active || self.fps_unit_id.is_none() {
+            return false;
+        }
+        if pressed && !repeat {
+            self.unit_help_open = !self.unit_help_open;
+        }
+        true
+    }
+
     pub(crate) fn view_key(&self, key: KeyCode) -> Option<ViewKey> {
         match key {
             KeyCode::Backquote if self.enabled => Some(ViewKey::Lock),
@@ -1319,6 +1334,7 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
     if previous != actor {
         cam.clear_drag();
         cam.reset_network_inputs();
+        cam.unit_help_open = false;
         cam.fps_unit_id = None;
         cam.fps_unit_owner = None;
         cam.fps_garrison_host_id = None;
@@ -1415,6 +1431,7 @@ pub(crate) fn possess_fps_unit(
     cam.enabled = true;
     cam.rts_view_locked = false;
     cam.fps_active = true;
+    cam.unit_help_open = false;
     cam.fps_unit_id = Some(unit_id);
     cam.ghost_target = None;
     cam.fps_pitch = cam.fps_pitch.clamp(-0.78, 0.92);
@@ -1758,6 +1775,7 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
     cam.clear_drag();
     cam.fps_magnet_active = false;
     cam.fps_magnet_target_world = None;
+    cam.unit_help_open = false;
     cam.fps_unit_id = None;
     cam.fps_unit_owner = None;
     cam.fps_garrison_host_id = None;
@@ -1795,6 +1813,7 @@ pub(crate) fn exit_fps_roleplay(state: &mut AppState, stop_moving: bool) {
     state.match_state.input.camera_3d.fps_garrison_host_id = None;
     state.match_state.input.camera_3d.fps_embarked_kind = None;
     state.match_state.input.camera_3d.fps_active = false;
+    state.match_state.input.camera_3d.unit_help_open = false;
     state.match_state.input.camera_3d.fps_base_world_y = None;
     state.match_state.input.camera_3d.fps_ghost_y_offset = 0.0;
     state.match_state.input.camera_3d.fps_was_moving_keys = false;
@@ -1924,6 +1943,7 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         }
         // Stay in standalone FPS mode as Ghost Spectator instead of exiting 3D/FPS!
         let cam = &mut state.match_state.input.camera_3d;
+        cam.unit_help_open = false;
         cam.fps_unit_id = None;
         cam.fps_unit_owner = None;
         cam.fps_garrison_host_id = None;
@@ -5092,6 +5112,20 @@ mod tests {
             assert_eq!(cam.view_key(KeyCode::Space), Some(ViewKey::Vertical));
             assert_eq!(cam.view_key(KeyCode::Backquote), Some(ViewKey::Lock));
         }
+    }
+
+    #[test]
+    fn help_only_toggles_once_per_press_for_an_attached_actor() {
+        let mut cam = Camera3DState::default();
+        cam.fps_active = true;
+        assert!(!cam.toggle_unit_help(true, false));
+        cam.fps_unit_id = Some(42);
+        assert!(cam.toggle_unit_help(true, false));
+        cam.toggle_unit_help(true, true);
+        cam.toggle_unit_help(false, false);
+        assert!(cam.unit_help_open);
+        cam.toggle_unit_help(true, false);
+        assert!(!cam.unit_help_open);
     }
 
     #[test]

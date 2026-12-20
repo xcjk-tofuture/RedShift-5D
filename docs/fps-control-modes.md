@@ -8,6 +8,9 @@ the tactical map and `F5` to switch first/third person. The physical key
 above Tab (`~`, no Shift needed) locks the tactical 3D camera or frees
 the FPS pointer. Left click fires. Space and C only change ghost height
 while in role view. The 2D event and cheer keys are unchanged.
+Press `?` (the slash key, with or without Shift) to open or close the current
+unit's ability card. It does not pause the match. Switching units or opening
+the tactical map closes it. Chat retains the key while editing a message.
 
 The Boomer automatically uses torpedoes against water targets and cruise
 missiles against land targets. R does not switch its weapons. A Chrono

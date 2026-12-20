@@ -820,9 +820,8 @@ impl LiveRoundFlow {
                 if self.online_config().start.is_some() && !core.start_selection_admitted(state) {
                     return Ok(());
                 }
-                // The guest's game accepts the received map and options by
-                // itself, and again after each echoed choice, so the run only
-                // makes its choices and stays in editable setup until Start.
+                // The modern room now requires an explicit Ready click. Finish
+                // the guest's choices before touching its normal toggle.
                 let country_was_selected = core.country_selected;
                 core.select_country(state)?;
                 if !country_was_selected && core.country_selected {
@@ -834,6 +833,16 @@ impl LiveRoundFlow {
                         frame,
                         "Configured authored start selected through the local Start combo",
                     );
+                    return Ok(());
+                }
+                let accept = crate::ui::multiplayer_setup::ACCEPT;
+                let session = &state.match_state.session;
+                if let Some(launch) = session.network_setup()
+                    && !session.network_player_ready(launch.local_player_index)
+                    && setup::view(state).is_some_and(|v| v.dialog.manual_ready() && v.enabled(accept))
+                {
+                    setup_button(state, accept)?;
+                    self.record(frame, "Guest pressed Ready after map and choices were verified");
                 }
             }
             RoundPhase::HostReady | RoundPhase::GuestSetup | RoundPhase::QuickMatch
