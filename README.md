@@ -1,6 +1,6 @@
 # RedShift-5D
 
-**0.9.2 · Windows x64 · 2026-12-20**
+**1.0.0 · Windows x64 · 2026-12-20**
 
 从二维战术地图切入三维战场。指挥官经营基地，队友直接接管战场上的单位。一个阵营由一名真人或电脑负责运营，可再加入最多四名 FPS 玩家。不同阵营仍可结盟。
 
@@ -44,7 +44,7 @@ profile = "yr"
 
 互联网和局域网均在新建游戏的「游戏模式」下拉框中选择「精简模式」或「战役模式」。战役房固定五人上限，关闭观战。房主进入房间后点击右侧的「选择战役」，在系列和关卡列表中查看缩略图与任务目标。确定后全员同步，取消则保留原关卡。
 
-精简房间中，按队伍的「加入 RTS」申请运营席，按某位运营者下方的「加入 FPS」进入该阵营。已入队的玩家可以直接换队，不必先退回观察者。战役房间共用任务指定的一方，提供 1 个 RTS 席和最多 4 个 FPS 席。房主选择当前游戏版本中的战役和关卡。玩家需在本机安装一致的任务数据。公网至少两人开局。最上方的 RTS 运营席可选玩家或简单、中等、冷酷电脑。下方四个 FPS 子席点击即可加入或换位。四人以内可全部选 FPS，电脑自动接管 RTS。五人满房须保留一位真人运营。准备页可调游戏速度、战役难度、伤害、减伤、射速、射程、换人冷却和阵亡冷却。电脑运营默认使用中等难度，可在 RTS 席位下拉菜单中调整。战役专用 AI 尚未接入。
+精简房间中，按队伍的「加入 RTS」申请运营席，按某位运营者下方的「加入 FPS」进入该阵营。已入队的玩家可以直接换队，不必先退回观察者。战役房间共用任务指定的一方，提供 1 个 RTS 席和最多 4 个 FPS 席。房主选择当前游戏版本中的战役和关卡。玩家需在本机安装一致的任务数据。公网至少两人开局。最上方的 RTS 运营席可选玩家或简单、中等、冷酷电脑。下方四个 FPS 子席点击即可加入或换位。四人以内可全部选 FPS，电脑自动接管 RTS。五人满房须保留一位真人运营。准备页可调游戏速度、战役难度、伤害、减伤、射速、射程、换人冷却和阵亡冷却。电脑运营默认使用中等难度，可在 RTS 席位下拉菜单中调整。战役电脑托管以基地发展和防守为主，会避开关联失败触发器的目标，并将额外基地车的展开留给玩家。
 
 全屏战役影片按 Esc 或空格跳过。联机时每位玩家可投一票，右上角显示已投票数和所需票数。超过半数同意后全员一起跳过。两人需要两票，三人需要两票，四人和五人需要三票。未通过时继续播放，看到结尾后照常进入游戏。
 
@@ -68,4 +68,4 @@ cargo +stable-x86_64-pc-windows-gnu build --locked --profile fast --bin RedShift
 
 ## Source and licensing
 
-Use your own licensed game installation. The desktop build requires the stable Rust toolchain. The command above builds the Windows client directly from the source archive, without a Git checkout. Set ra2_dir in config.toml to your game directory. The companion source archive is RedShift-5D-0.9.2-source.zip. This distribution is provided without warranty.
+Use your own licensed game installation. The desktop build requires the stable Rust toolchain. The command above builds the Windows client directly from the source archive, without a Git checkout. Set ra2_dir in config.toml to your game directory. The companion source archive is RedShift-5D-1.0.0-source.zip. This distribution is provided without warranty.

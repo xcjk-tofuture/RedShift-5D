@@ -1,4 +1,6 @@
-# RedShift-5D 0.9.2
+# RedShift-5D 1.0.0
+
+Version 1.0.0 integrates the campaign assistance and tactical AI changes developed in the Gemini worktree, including base management, mission protection, garrison orders and corrections to structure weapon origins. The same mission policy applies to Internet and LAN campaign commanders.
 
 Windows release artwork and both taskbar variants use the original RedShift-5D mark. Windows version fields follow the package version.
 

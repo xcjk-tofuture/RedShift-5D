@@ -1,6 +1,6 @@
 [package]
 name = "vera20k-core"
-version = "0.9.2"
+version = "1.0.0"
 edition = "2024"
 description = "RedShift-5D headless engine: assets, rules, map, simulation, lockstep and the headless scenario"
 publish = false

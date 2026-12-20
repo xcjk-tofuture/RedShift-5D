@@ -16,6 +16,12 @@ const accounts=new Accounts(env.VERA_ACCOUNT_DB);
 const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD,env.VERA_LEGACY_BUILD,accounts);
 // Keep the previously distributed same-version client available in isolated rooms.
 if(env.VERA_PREVIOUS_PATCH) lobby.builds.add(env.VERA_PREVIOUS_PATCH);
+// Explicit rollout pins keep older releases in their own room pools.
+for (const pin of [env.VERA_COMPAT_091,env.VERA_COMPAT_092]) {
+  if (!pin) continue;
+  if (!/^\d+\.\d+\.\d+:[0-9a-f]{64}$/.test(pin)) throw new Error("Invalid client build pin");
+  lobby.builds.add(pin);
+}
 setInterval(()=>lobby.sweep(),5000).unref();
 
 async function body(req,limit=65536) {

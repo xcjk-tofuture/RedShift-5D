@@ -1,4 +1,4 @@
-# RedShift-5D 0.9.2
+# RedShift-5D 1.0.0
 
 [中文项目介绍、操作说明与构建命令](README.md) · [来源与修改说明](NOTICE.md) · [GPLv3](LICENSE-GPL)
 
