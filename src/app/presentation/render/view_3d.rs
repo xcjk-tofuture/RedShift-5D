@@ -1797,6 +1797,7 @@ pub(super) fn render_3d_tactical_pass(
     let mut moving_ships = Vec::new();
     let mut wake_sprites = HashMap::new();
     let mut unit_muzzle_tips: HashMap<u64, crate::render::world_3d_fx::MuzzleTips> = HashMap::new();
+    let mut structure_beam_tips: Vec<(Vec3, Vec3, bool)> = Vec::new();
     let mut rendered_entity_bounds: Vec<(u64, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     let mut fps_cover = crate::sim::world::FpsCover::default();
     let expand_aabb_xform =
@@ -2877,6 +2878,7 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         upper_id.as_str()
                     };
+                    let mut slot1_xf = Mat4::IDENTITY;
                     for (slot, limb_idx, local, pivot_vxl) in split_parts {
                         let part_xf = if slot == 0 {
                             Mat4::IDENTITY
@@ -2984,6 +2986,9 @@ pub(super) fn render_3d_tactical_pass(
                             to_piv * motion * from_piv
                         };
                         let key = VoxelMeshKey::new(&upper_id, 10 + slot, 0, limb_idx);
+                        if slot == 1 {
+                            slot1_xf = part_xf;
+                        }
                         let part_mat = anchor * part_xf * local;
                         if let Some((lmin, lmax)) = world_3d.voxel_limb_local_bounds(&key) {
                             expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, part_mat, lmin, lmax);
@@ -2999,12 +3004,39 @@ pub(super) fn render_3d_tactical_pass(
                         ));
                     }
                     entity_max_y = entity_max_y.max(entity_world_y + model_h);
+                    let raw_split_upper = raw_type.to_ascii_uppercase();
+                    if let Some(cal) = world_3d
+                        .unit_muzzle_calibration(&raw_split_upper)
+                        .or_else(|| world_3d.unit_muzzle_calibration(canonical_id))
+                    {
+                        let turret_xf = if cal.anchor.eq_ignore_ascii_case("body") {
+                            Mat4::IDENTITY
+                        } else {
+                            slot1_xf
+                        };
+                        let m_world = anchor * turret_xf;
+                        let p1 = m_world.transform_point3(Vec3::from_array(cal.primary));
+                        let p2 = cal.alt.map(|a| m_world.transform_point3(Vec3::from_array(a)));
+                        let p3 = cal.third.map(|a| m_world.transform_point3(Vec3::from_array(a)));
+                        unit_muzzle_tips.insert(entity.stable_id(), (p1, p2, p3));
+                        unit_turret_tips.insert(entity.stable_id(), p1);
+                        structure_beam_tips.push((
+                            Vec3::new(entity_cx, entity_world_y, entity_cz),
+                            p1,
+                            canonical_id == "ATESLA",
+                        ));
+                    }
                     replaced = true;
                     // Animated 3D charge glow / arcs / beacon effects for key online structures
                     if online && fog_visible {
                         match canonical_id {
                             "ATESLA" => {
-                                let apex = Vec3::new(entity_cx, entity_world_y + model_h * 0.88, entity_cz);
+                                let apex = unit_turret_tips
+                                    .get(&entity.stable_id())
+                                    .copied()
+                                    .unwrap_or_else(|| {
+                                        Vec3::new(entity_cx, entity_world_y + model_h * 0.88, entity_cz)
+                                    });
                                 let attacking = rec_active
                                     || (i64::from(sim.session().binary_frame())
                                         - entity.last_fire_frame.frame())
@@ -3697,6 +3729,13 @@ pub(super) fn render_3d_tactical_pass(
                         ));
                         unit_muzzle_tips.insert(entity.stable_id(), (p1, p2, None));
                         unit_turret_tips.insert(entity.stable_id(), p1);
+                        if cat == EntityCategory::Structure {
+                            structure_beam_tips.push((
+                                Vec3::new(entity_cx, entity_world_y, entity_cz),
+                                p1,
+                                upper_id == "ATESLA",
+                            ));
+                        }
                     }
                     if let Some(flag_mesh) = national_flag
                         && world_3d.custom_glb_max_y(device, queue, batch_renderer, flag_mesh).is_some()
@@ -4100,6 +4139,70 @@ pub(super) fn render_3d_tactical_pass(
                             let local_cupola = basis.transform_vector3(Vec3::new(-23.2, -11.4, 2.9));
                             let tpos = Vec3::new(entity_cx, entity_world_y, entity_cz) + local_cupola;
                             Mat4::from_translation(tpos) * basis
+                        } else if raw_type.eq_ignore_ascii_case("CAOUTP") {
+                            // Seat OUTP missile turret flush atop CAOUTP.vxl's flat octagonal tower
+                            // pedestal (VXL x≈-57.1, y≈-9.9, z≈75.6). Note: OUTP is stored in the
+                            // barrel slot (`("CAOUTP", None, Some("OUTP"))`), so check both slots
+                            // — otherwise turret_min_z falls back to 0.0 and OUTP floats +59.73 VXL!
+                            let turret_index = object_voxel_turret_index(
+                                drawn_object_type,
+                                entity.current_turret_index(),
+                            );
+                            let (turret_part, barrel_part) = model.gun_parts(turret_index);
+                            let gun_part = turret_part.or(barrel_part);
+                            let part_frame = entity.turret_anim_frame.frame().max(0) as u32;
+                            let turret_min_z = gun_part
+                                .and_then(|t| {
+                                    t.vxl()
+                                        .limbs
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(li, _)| {
+                                            world_voxel_limb_pose(t, li, part_frame, None)
+                                                .transform_point3(Vec3::ZERO)
+                                                .z
+                                        })
+                                        .reduce(f32::min)
+                                })
+                                .unwrap_or(0.0);
+                            let local_mount = basis.transform_vector3(Vec3::new(
+                                -57.1,
+                                -9.9,
+                                75.6 - turret_min_z,
+                            ));
+                            let tpos = Vec3::new(entity_cx, entity_world_y, entity_cz) + local_mount;
+                            Mat4::from_translation(tpos) * basis
+                        } else if raw_type.eq_ignore_ascii_case("CAEAST02") {
+                            // Seat CAHEAD cleanly atop CAEAST02.vxl's top red collar ring (z≈79.9)
+                            // so it doesn't sink down into the chest louvers (legacy ty=-45 -> z≈52).
+                            let turret_index = object_voxel_turret_index(
+                                drawn_object_type,
+                                entity.current_turret_index(),
+                            );
+                            let (turret_part, barrel_part) = model.gun_parts(turret_index);
+                            let gun_part = turret_part.or(barrel_part);
+                            let part_frame = entity.turret_anim_frame.frame().max(0) as u32;
+                            let turret_min_z = gun_part
+                                .and_then(|t| {
+                                    t.vxl()
+                                        .limbs
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(li, _)| {
+                                            world_voxel_limb_pose(t, li, part_frame, None)
+                                                .transform_point3(Vec3::ZERO)
+                                                .z
+                                        })
+                                        .reduce(f32::min)
+                                })
+                                .unwrap_or(0.0);
+                            let local_mount = basis.transform_vector3(Vec3::new(
+                                -2.9,
+                                1.4,
+                                75.5 - turret_min_z,
+                            ));
+                            let tpos = Vec3::new(entity_cx, entity_world_y, entity_cz) + local_mount;
+                            Mat4::from_translation(tpos) * basis * Mat4::from_scale(Vec3::splat(0.78))
                         } else {
                             let tx = drawn_object_type.map_or(0, |o| o.turret_anim_x) as f32;
                             let ty = drawn_object_type.map_or(0, |o| o.turret_anim_y) as f32;
@@ -6399,11 +6502,34 @@ pub(super) fn render_3d_tactical_pass(
     world_3d.vfx.combat_lights(&mut cam_uniform.combat, shadow_focus.0, &beam_fog_visible);
     // Match the fire event's exact source. A nearby soldier's tip is never
     // a proxy for an unrelated beam, especially in packed formations.
-    let snap_beam_origin = |coord| world_3d.vfx.beam_tip(coord)
-        .unwrap_or_else(|| projectile_coord_to_world(coord));
+    let snap_structure_tip = |raw: Vec3, prism_only: bool, max_dist: f32| -> Option<Vec3> {
+        structure_beam_tips
+            .iter()
+            .filter(|(_, _, is_prism)| !prism_only || *is_prism)
+            .filter_map(|&(base, tip, _)| {
+                let dx = base.x - raw.x;
+                let dz = base.z - raw.z;
+                let d2 = dx * dx + dz * dz;
+                (d2 <= max_dist * max_dist).then_some((d2, tip))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, tip)| tip)
+    };
+    let snap_beam_origin = |coord| {
+        if let Some(tip) = world_3d.vfx.beam_tip(coord) {
+            return tip;
+        }
+        let raw = projectile_coord_to_world(coord);
+        snap_structure_tip(raw, false, 1.25).unwrap_or(raw)
+    };
     for (from_c, to_c, inner, outer, fade_t, width) in presentation.lasers.raw_beams() {
         let from = snap_beam_origin(from_c);
-        let to = projectile_coord_to_world(to_c);
+        let raw_to = projectile_coord_to_world(to_c);
+        let to = if raw_to.y > sample_terrain_world_y(live_terrain, raw_to.x, raw_to.z) + 0.5 {
+            snap_structure_tip(raw_to, true, 1.0).unwrap_or(raw_to)
+        } else {
+            raw_to
+        };
         if !beam_fog_visible(from) && !beam_fog_visible(to) {
             continue;
         }
