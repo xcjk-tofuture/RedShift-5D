@@ -529,17 +529,33 @@ impl App {
             ModalOutcome::Stay => {}
             ModalOutcome::Enter(next) => Self::enter_in_game_menu_state(state, next),
             ModalOutcome::LeaveMatch { destruct } => {
-                if destruct {
+                if destruct && crate::app::input::control_modes::pilot_source(state).is_none()
+                    && !crate::app::input::control_modes::pilot_observing(state)
+                {
                     Self::queue_local_destruct(state);
                 }
                 Self::exit_match_to_shell(state)
             }
             ModalOutcome::Observe => {
-                // 0x0048CAB2: DESTRUCT and the latch clear; no EXIT. The
-                // latch keeps every modal closed until the House is
-                // Defeated, which re-arms it (0x0048C911).
-                Self::queue_local_destruct(state);
-                state.match_state.match_presentation.modal_latch = false;
+                // 0x0048CAB2 clears the latch while a queued DESTRUCT waits for
+                // defeat. A pilot cannot issue that house-wide command. Their
+                // release keeps the house alive, so Escape must remain enabled.
+                let pilot = crate::app::input::control_modes::pilot_source(state).is_some();
+                let accepted = if pilot {
+                    crate::app::input::control_modes::observe_as_pilot(state)
+                } else {
+                    Self::queue_local_destruct(state)
+                };
+                state.match_state.match_presentation.modal_latch = pilot || !accepted;
+                if !accepted {
+                    crate::app::input::messages::post_selection_navigation_text(
+                        state, "观战请求未送出，请稍后重试",
+                    );
+                } else if pilot {
+                    crate::app::input::messages::post_selection_navigation_text(
+                        state, "已进入观战，按 Esc 打开菜单",
+                    );
+                }
                 Self::enter_in_game_menu_state(
                     state,
                     crate::ui::pause_menu::InGameMenuState::Closed,
@@ -560,11 +576,11 @@ impl App {
     /// Queue EVENT_DESTRUCT (type 8) for the local House: B6 results 3 and 4
     /// construct `EventClass(PlayerPtr->ArrayIndex, 8)` (`0x0048CA34`,
     /// `0x0048CAB2`) and add it to the ring only while it holds fewer than
-    /// 0x80 events; the latch is cleared either way.
-    fn queue_local_destruct(state: &mut AppState) {
+    /// 0x80 events. Keep Escape available if this request cannot be queued.
+    fn queue_local_destruct(state: &mut AppState) -> bool {
         let Some(owner) = crate::app::input::commands::preferred_local_owner(state) else {
             log::warn!("Abort DESTRUCT has no local command owner");
-            return;
+            return false;
         };
         if crate::app::input::commands::try_schedule_command(
             state,
@@ -574,7 +590,9 @@ impl App {
         .is_none()
         {
             log::warn!("Abort DESTRUCT event could not be queued for '{owner}'");
+            return false;
         }
+        true
     }
 
     /// Queue the running match's native graceful-exit event.

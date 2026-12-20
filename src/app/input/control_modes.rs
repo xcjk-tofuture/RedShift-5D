@@ -136,6 +136,9 @@ impl PendingOrder {
 #[derive(Default)]
 pub(crate) struct ControlModeState {
     mode: PlayMode,
+    // An FPS pilot can retire their controls without surrendering the
+    // operator's house. Cleared with all other inputs on world replacement.
+    pilot_observing: bool,
     pending: Option<PendingOrder>,
     pressed_order: Option<AiOrder>,
     /// A left press swallowed by the FPS PiP HUD, so only its own release is
@@ -178,8 +181,53 @@ pub(crate) fn network_crew(state: &AppState) -> bool {
             .is_some_and(|rt| rt.simulation.network_crew_active())
 }
 
+pub(crate) fn pilot_observing(state: &AppState) -> bool {
+    state.match_state.input.control_mode.pilot_observing
+}
+
+// The pilot map borrows the commander's HUD, never their production privileges.
+// Keep the local guard while the simulation snapshot is between frames.
+pub(crate) fn production_read_only(state: &AppState) -> bool {
+    state.match_state.input.camera_3d.pilot_map
+        || pilot_observing(state)
+        || pilot_source(state).is_some()
+}
+
+pub(crate) fn pilot_sidebar_action(action: &crate::ui::sidebar::SidebarAction) -> bool {
+    use crate::ui::sidebar::SidebarAction;
+    matches!(action, SidebarAction::None | SidebarAction::OpenPauseMenu
+        | SidebarAction::OpenDiplomacy | SidebarAction::Deploy)
+}
+
+pub(crate) fn observe_as_pilot(state: &mut AppState) -> bool {
+    if pilot_source(state).is_none() {
+        return false;
+    }
+    // Always submit the release, including when a pending possession has
+    // not reached this client yet. Keep control if the queue refuses it.
+    let Some(owner) = super::commands::preferred_command_owner(state) else {
+        return false;
+    };
+    if super::commands::schedule_fps_possess(state, &owner, None).is_none() {
+        return false;
+    }
+    cancel_pending_order(state);
+    let input = &mut state.match_state.input;
+    input.control_mode.pilot_observing = true;
+    input.keys_held.clear();
+    input.planning.reset();
+    input.formation_line.clear_key();
+    input.tactical_mouse.cancel_mouse_drag();
+    input.tactical_mouse.release();
+    input.follow_target = None;
+    input.cancel_building_placement();
+    super::dispatch::queue_selection_snapshot_command(state, Vec::new(), false);
+    camera_3d::reset_pilot_for_observation(state);
+    true
+}
+
 pub(crate) fn pilot_source(state: &AppState) -> Option<i8> {
-    if !state.match_state.session_mode().is_network()
+    if pilot_observing(state) || !state.match_state.session_mode().is_network()
         || state.match_state.match_diagnostics.is_replay_playback()
     {
         return None;
@@ -188,7 +236,9 @@ pub(crate) fn pilot_source(state: &AppState) -> Option<i8> {
 }
 
 pub(crate) fn play_mode(state: &AppState) -> PlayMode {
-    if network_crew(state) {
+    if pilot_observing(state) {
+        PlayMode::Observer
+    } else if network_crew(state) {
         PlayMode::Cooperative
     } else {
         state.match_state.input.control_mode.mode
@@ -662,8 +712,12 @@ pub(crate) fn is_campaign_scenario(state: &AppState) -> bool {
 /// In Campaign Cooperative mode, the player can still issue RTS commands directly
 /// without losing AI assistance.
 pub(crate) fn rts_blocks_player_commands(state: &AppState) -> bool {
-    pilot_source(state).is_some()
+    pilot_observing(state) || pilot_source(state).is_some()
         || (rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit()))
+}
+
+fn observer_command(payload: &Command) -> bool {
+    matches!(payload, Command::ExitMatch | Command::OpenOptions | Command::Select { .. })
 }
 
 fn pilot_command(payload: &Command) -> bool {
@@ -680,6 +734,9 @@ fn pilot_command(payload: &Command) -> bool {
 /// Keep player RTS commands on the existing issue path. Local selection and
 /// match controls stay usable while the AI is managing the house.
 pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
+    if pilot_observing(state) {
+        return observer_command(payload);
+    }
     if pilot_source(state).is_some() {
         // Camera state is local. The receiver separately validates the
         // synchronized source and actor for each tactical move.
@@ -1250,6 +1307,38 @@ mod tests {
             resolve_hud_button_click(None, AiOrder::RallyForce),
             HudClickAction::IssueOrder(AiOrder::RallyForce)
         );
+    }
+
+    #[test]
+    fn pilot_map_keeps_deployment_and_menu_but_blocks_base_actions() {
+        use crate::ui::sidebar::{SidebarAction, SidebarTab};
+        for action in [
+            SidebarAction::SelectTab(SidebarTab::all()[0]),
+            SidebarAction::CameoPress {
+                type_id: "E1".into(), right: false, shift: false, at_build_limit: false,
+            },
+            SidebarAction::ToggleRepairMode,
+            SidebarAction::ToggleSellMode,
+            SidebarAction::SuperWeaponPress { section: "Nuke".into(), right: false },
+        ] {
+            assert!(!pilot_sidebar_action(&action));
+        }
+        assert!(pilot_sidebar_action(&SidebarAction::Deploy));
+        assert!(pilot_sidebar_action(&SidebarAction::OpenPauseMenu));
+    }
+
+    #[test]
+    fn retired_pilot_can_open_the_menu_and_leave_but_never_reclaim_a_unit() {
+        let record = crate::sim::command::FpsPossessRecord {
+            entity_id: 42, house_id: 0, frame: 0,
+        }.encode().unwrap();
+        assert!(observer_command(&Command::OpenOptions));
+        assert!(observer_command(&Command::Select { entity_ids: Vec::new(), additive: false }));
+        assert!(observer_command(&Command::ExitMatch));
+        assert!(!observer_command(&Command::Destruct));
+        assert!(!observer_command(&Command::SynchronizedRecord { record }));
+        assert!(!observer_command(&Command::Move { entity_id: 42, target_rx: 3, target_ry: 4 }));
+        assert!(!ControlModeState::default().pilot_observing);
     }
 
     #[test]

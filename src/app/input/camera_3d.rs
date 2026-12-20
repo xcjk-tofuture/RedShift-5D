@@ -1054,6 +1054,9 @@ fn slave_can_be_possessed(state: &AppState, ent: &ObjectRecord) -> bool {
 }
 
 fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
+    if super::control_modes::pilot_observing(state) {
+        return false;
+    }
     if !(is_valid_fps_entity(ent) || is_deployed_miner_structure(state, ent)) {
         return false;
     }
@@ -1797,6 +1800,21 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
     crate::app::input::messages::post_selection_navigation_text(state, "已脱离");
     state.platform.window.request_redraw();
     true
+}
+
+/// Return to the tactical camera without changing the shared simulation.
+pub(super) fn reset_pilot_for_observation(state: &mut AppState) {
+    let cam = &mut state.match_state.input.camera_3d;
+    let was_3d = cam.enabled;
+    cam.reset_for_world_start();
+    cam.enabled = was_3d;
+    cam.fps_garrison_host_id = None;
+    cam.fps_embarked_kind = None;
+    cam.fps_free_cursor_look = false;
+    cam.pitch = DEFAULT_PITCH;
+    cam.distance = cam.distance.clamp(MIN_DISTANCE, 16.0);
+    crate::app::input::cursor::reassert_cursor_confinement(state);
+    state.platform.window.request_redraw();
 }
 
 /// Exit Standalone 3D FPS mode cleanly back into 3D tactical camera (never exits 3D to 2D).
@@ -3824,9 +3842,8 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             } else {
                 (0.0, 0.0)
             };
-            // Ground hulls follow the sim's real body heading (its own `ROT`
-            // turn limits), never the crosshair. Ballistic ships especially
-            // keep the hull locked to the actual ship facing.
+            // Display the actual hull as it steers toward W's aim heading.
+            // Ballistic ships keep their independent facing.
             let (sim_body_yaw, sim_turret_yaw, sim_body_rot, sim_has_turret) = state
                 .match_state
                 .sim_runtime

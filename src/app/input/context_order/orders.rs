@@ -600,6 +600,11 @@ pub(super) fn finish_order(
     rally_announce: bool,
     clicked_cell: Option<(u16, u16)>,
 ) -> bool {
+    // Pre-encoded right-click and formation batches bypass the single
+    // command scheduler, including a drag begun before entering Observe.
+    if crate::app::input::control_modes::pilot_observing(state) {
+        return false;
+    }
     let planning = state.match_state.input.planning.active();
     if let Some(runtime) = state.match_state.sim_runtime.runtime() {
         let proposed = !queued.is_empty();
