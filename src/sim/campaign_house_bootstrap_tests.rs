@@ -743,6 +743,8 @@ fn stock_campaign_ai_has_no_command_source_and_respects_the_four_pilot_limit() {
     let crew = start.clone().with_stock_crew(vec![true; 4], ai, Default::default()).unwrap();
     let world = construct_authored_campaign(&crew, Some(3));
     assert!(world.network_ai_operator(world.interner.get("One").unwrap()));
+    assert_eq!(world.session.game_mode(), ScenarioGameMode::Wol);
+    assert!(world.is_campaign_mode(), "network commanders must respect mission triggers");
     assert_eq!(world.network_local_fps_source(), Some(3));
     assert_eq!(world.session.network_source_house(4), None);
     assert!(start.clone().with_stock_crew(vec![true; 4], None, Default::default()).is_err());

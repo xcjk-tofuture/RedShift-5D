@@ -645,7 +645,7 @@ impl Simulation {
         if !self.player_rts_directive_admits(directive) {
             return false;
         }
-        let is_campaign = self.session.game_mode() == ScenarioGameMode::Campaign;
+        let is_campaign = self.is_campaign_mode();
         let Some(controller) = self.player_rts.as_mut() else {
             return false;
         };
@@ -866,7 +866,7 @@ impl Simulation {
             rts.next_visit = now.saturating_add(rts.tier.pass_frames());
             let execute = now.saturating_add(1);
             let mut send = |payload| generated.push(CommandEnvelope::new(owner, execute, payload));
-            let has_campaign_base = self.session.game_mode() != ScenarioGameMode::Campaign
+            let has_campaign_base = !self.is_campaign_mode()
                 || !self.houses[&owner].build_const_order().is_empty()
                 || self
                     .substrate
@@ -1008,7 +1008,7 @@ impl Simulation {
             if house.base_plan().nodes().is_empty() {
                 self.initialize_house_base_from_build_const(owner, rules, registry, effects);
             }
-            let is_campaign = self.session.game_mode() == ScenarioGameMode::Campaign;
+            let is_campaign = self.is_campaign_mode();
             // Drive and deploy any extra expansion MCV toward an unserved outer
             // ore field (or a nearby open site if no outer ore is reachable)
             // so a 2nd MCV ALWAYS deploys and expands instead of sitting idle!
@@ -1685,7 +1685,7 @@ impl Simulation {
                     && self.order_actor_admits(actor.stable_id())
                     && actor.building_down()
             });
-        let is_campaign_prod = self.session.game_mode() == ScenarioGameMode::Campaign;
+        let is_campaign_prod = self.is_campaign_mode();
         let allow_dry_sell = self.overlay_grid.is_none();
         if !is_campaign_prod && !any_building_selling && live_refineries.len() > max_refineries_usize {
             if let Some(&(_, _, _, surplus_id)) = live_refineries[max_refineries_usize..]
@@ -3566,7 +3566,7 @@ impl Simulation {
         // Default autonomous mode (before any explicit order): Skirmish hunts
         // with the mobile half and defends home/mining lines; Campaign defends
         // nearby assets without dragging starting units across mission triggers.
-        let is_campaign = self.session.game_mode() == ScenarioGameMode::Campaign;
+        let is_campaign = self.is_campaign_mode();
         let auto_hunt = rts.directive.is_none() && rts.attack.is_none() && rts.reserve.is_none();
         if auto_hunt {
             if is_campaign {
@@ -3893,8 +3893,10 @@ impl Simulation {
         }
     }
 
-    fn is_campaign_mode(&self) -> bool {
-        self.session.game_mode() == ScenarioGameMode::Campaign
+    // Stock co-op missions use the LAN/WOL transport. The scenario
+    // rule owner decides whether the map is a campaign in every topology.
+    pub(crate) fn is_campaign_mode(&self) -> bool {
+        self.session.uses_campaign_world()
     }
 
     /// True when destroying/attacking `id` in a Campaign mission is wired to a
