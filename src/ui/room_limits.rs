@@ -77,11 +77,13 @@ pub(crate) fn widgets(limits: RoomLimits, players: u16, spectators: u16) -> [Nod
     [
         NodeSpec::new(NodeKind::Trackbar)
             .id(players.into())
+            .with(Prop::DisabledColor,Value::Rgba(vera20k_gui::Rgba(222,222,206,255)))
             .with(Prop::Min, Value::Int(PLAYERS.min))
             .with(Prop::Max, Value::Int(PLAYERS.max))
             .with(Prop::Pos, Value::Int(limits.players.into())),
         NodeSpec::new(NodeKind::Checkbox)
             .id(spectators.into())
+            .with(Prop::DisabledColor,Value::Rgba(vera20k_gui::Rgba(193,193,175,255)))
             .with(Prop::Checked, Value::Bool(limits.spectators))
             .label("VERA:AllowSpectators"),
     ]

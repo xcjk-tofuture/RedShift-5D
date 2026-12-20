@@ -1132,6 +1132,23 @@ by the room agreement before either side can enter a continuation.
 
 ### Multiplayer Campaign rooms
 
+For a built-in campaign, choose Campaign in the LAN or Internet Create Game
+mode list. The host selects a mission with the map browser. The room admits
+up to five players on the mission's side with at most four FPS pilots.
+A roster with only pilots delegates RTS to the computer. Internet games
+need two or more people. Each peer reads its own verified map.
+
+Stock mission options use the `stock_campaign_rooms` capability. The optional
+`room.fps` value carries the six numeric FPS settings from CoopOptions.
+The RTS/FPS roster alone assigns roles, so the crew row masks must be zero
+and leader and difficulty arrays are omitted. A missing value selects
+default bonuses and cooldowns. Speed remains the room game_speed. Publish
+the matching lobby validator before admitting the client build. Roll back
+the client pin with the validator. Clients with different pins use
+separate rooms.
+
+#### External mission series
+
 Choose an installed series and stage in the room’s mode and map controls. The
 host sets the difficulty and assigns a distinct role to every playing
 connection. Clients check the stage’s minimum and effective maximum player

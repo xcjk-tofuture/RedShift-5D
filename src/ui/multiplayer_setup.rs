@@ -2152,7 +2152,11 @@ fn option_spec(
         .into_iter()
         .map(move |id| node(NodeKind::Checkbox, id).label(label(id)));
     let trackbars = trackbars.into_iter().map(|id| {
-        node(NodeKind::Trackbar, id).with(Prop::ShowValue, Value::Bool(id != DIFFICULTY))
+        let slider=node(NodeKind::Trackbar,id).with(Prop::ShowValue,Value::Bool(id!=DIFFICULTY));
+        if id==MISSION_SPEED || CREW_BARS.contains(&id) {
+            // Guests read the same numbers on a dark red value plaque.
+            slider.with(Prop::DisabledColor,Value::Rgba(vera20k_gui::Rgba(222,222,206,255)))
+        } else {slider}
     });
     checkboxes.chain(trackbars)
 }

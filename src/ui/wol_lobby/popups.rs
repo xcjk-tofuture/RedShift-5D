@@ -171,8 +171,8 @@ impl WolLobbyPopup {
 fn popup_spec(create: bool, room: Option<RoomLimits>) -> NodeSpec {
     let online = room.is_some();
     use crate::ui::shell::geom::ShellAlign;
-    // A greyed caption takes 0x612F5F's colour, as the buttons' do.
-    let grey = Value::Rgba(vera20k_gui::Rgba(0x48, 0, 0, 0xFF));
+    // Locked campaign choices must stay legible on the brown panel.
+    let grey = Value::Rgba(vera20k_gui::Rgba(193,193,175,255));
     let caption = |id: u16| {
         BOXES
             .iter()

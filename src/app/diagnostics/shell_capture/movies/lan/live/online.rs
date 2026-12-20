@@ -999,6 +999,7 @@ impl LiveRoundFlow {
                         "mission did not admit a local FPS seat and AI operator");
                     let launch=state.match_state.session.network_setup().context("mission launch")?;
                     ensure!(rules==launch.options.host_rules.coop && rules.damage_percent!=125,"FPS settings lost at load");
+                    ensure!(sim.session().game_options().game_speed==launch.options.game_speed,"mission speed did not match setup");
                     self.record(frame,&format!("AI operates, local FPS, damage {}%, speed {}",rules.damage_percent,launch.options.game_speed));
                 }
                 core.startup = Some(startup_receipt(state)?);
