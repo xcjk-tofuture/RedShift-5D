@@ -1,5 +1,30 @@
 # RedShift-5D 1.0.1
 
+> **EA has not endorsed and does not support this product.**<br>
+> This project is not endorsed by or affiliated with EA or its licensors.<br>
+> 本项目由社区独立维护，与 EA 及其授权方无隶属关系。EA 未认可或支持本项目。
+
+<a id="rights"></a>
+## 权利与反馈 / Rights and reports
+
+红移 5D 是为《红色警戒 2：尤里的复仇》社区维护的非官方、非商业项目。原游戏角色、建筑设计、美术及商标的相关权利归 Electronic Arts 或相应权利人所有。项目仅在有权许可的范围内授权使用自己的贡献。公开下载不代表已获准改编、商用或再分发原游戏或第三方素材。
+
+[代码许可](LICENSE-GPL)和[上游附加条款](LEGAL.md)继续适用。上述项目定位不改变代码许可。使用三维素材前，请核对[模型库条款](https://github.com/xcjk-tofuture/RedShift-5D-Assets/blob/main/LICENSE.md)及各文件的许可。
+
+如发现涉嫌侵权、来源标注错误或遗漏署名，请通过 [GitHub Issues](https://github.com/xcjk-tofuture/RedShift-5D/issues) 联系维护者，附上文件路径或链接及简要说明。我们会尽快核实，确认侵权后及时删除相关内容，并补正错误或遗漏的署名。请勿在公开留言中提交个人隐私信息。
+
+[《命令与征服》系列 MOD 指南](https://www.ea.com/games/command-and-conquer/news/modding-faq) · [EA 内容政策](https://help.ea.com/en/articles/security-and-rules/ea-content-policy/)
+
+RedShift-5D is an unofficial, noncommercial community project for Red Alert 2: Yuri’s Revenge. Electronic Arts and the respective rights holders retain their rights in the original characters, building designs, artwork and trademarks. The project can license only contributions it has the right to license. Public access alone grants no permission to adapt, commercialize or redistribute game or third-party assets.
+
+The [code license](LICENSE-GPL) and [upstream terms](LEGAL.md) remain unchanged. Check the [model terms](https://github.com/xcjk-tofuture/RedShift-5D-Assets/blob/main/LICENSE.md) and individual licenses before using 3D assets.
+
+For copyright or attribution concerns, [contact the maintainers](https://github.com/xcjk-tofuture/RedShift-5D/issues) with the file path or URL and a brief explanation. We will investigate promptly, remove material confirmed to infringe rights and correct missing or inaccurate credits. Please keep private information out of public issues.
+
+[Command & Conquer modding guidelines](https://www.ea.com/games/command-and-conquer/news/modding-faq) · [EA content policy](https://help.ea.com/en/articles/security-and-rules/ea-content-policy/)
+
+## 版本与署名 / Versions and credits
+
 Version 1.0.1 improves forest rendering, campaign synchronization and room return, pilot and observer controls, vehicle steering, refinery deliveries, infantry animation, superweapon indicators and Windows taskbar icons.
 
 Version 1.0.0 integrates the campaign assistance and tactical AI changes developed in the Gemini worktree, including base management, mission protection, garrison orders and corrections to structure weapon origins. The same mission policy applies to Internet and LAN campaign commanders.

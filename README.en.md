@@ -2,6 +2,10 @@
 
 <h1 align="center">RedShift-5D · 红移 5D</h1>
 
+> **EA has not endorsed and does not support this product.**<br>
+> This project is not endorsed by or affiliated with EA or its licensors.<br>
+> [Game and model rights, credits and removal requests](NOTICE.md#rights)
+
 <p align="center"><strong>Command an army from the tactical map. Step into the fight as one of its soldiers.</strong></p>
 <p align="center">Windows x64　·　1.0.1　·　Single-player / LAN / Internet　·　Rust</p>
 <p align="center"><a href="README.md">简体中文</a>　·　<strong>English</strong>　·　<a href="#start">Quick start</a>　·　<a href="#coop">Multiplayer</a>　·　<a href="#architecture">Architecture</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">Models ↗</a></p>
