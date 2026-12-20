@@ -184,10 +184,12 @@ pub(crate) fn render_lan_lobby(
                             if state.frontend.native_shell_ui {
                                 yellow(title)
                             } else {
-                                let campaign = state.match_state.lan_service.as_ref()
-                                    .is_some_and(|service| service.stock_campaign_game(game.id));
-                                let badge = if campaign { "[战役模式]" } else { "[精简模式]" };
-                                yellow(format!("{badge} {title}"))
+                                match state.match_state.lan_service.as_ref()
+                                    .and_then(|service| service.stock_game_title(state, game.id))
+                                {
+                                    Some(mission) => yellow(format!("[战役模式] {mission} · {title}")),
+                                    None => yellow(format!("[精简模式] {title}")),
+                                }
                             }
                         }
                     })

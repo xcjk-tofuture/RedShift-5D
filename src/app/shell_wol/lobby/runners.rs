@@ -27,6 +27,7 @@ pub(super) fn new_runner(
         runner,
         ui: WolLobbyState::new(observer, modern),
         games: Vec::new(),
+        stock_labels: Default::default(),
         lobbies: Vec::new(),
         members: Vec::new(),
         current: None,

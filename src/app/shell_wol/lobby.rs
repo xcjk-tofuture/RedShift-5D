@@ -403,6 +403,7 @@ pub(crate) struct WolLobby {
     pub(crate) runner: Runner,
     pub(crate) ui: WolLobbyState,
     games: Vec<WolChannel>,
+    stock_labels: crate::app::shell_network_setup::campaign_room::StockListingLabels,
     lobbies: Vec<WolChannel>,
     members: Vec<WolMember>,
     current: Option<WolChannel>,
@@ -1514,6 +1515,17 @@ fn refill_games(state: &mut AppState) {
     for row in &mut rows {
         let channel = &lobby.games[row.record];
         if lobby.ui.is_modern() {
+            if channel.game_flags & GAME_STOCK_CAMPAIGN != 0 {
+                let info = channel.ex_info();
+                let file = channel.summary.as_ref().and_then(|s| s.map.as_deref())
+                    .unwrap_or(&info.scenario);
+                let mission = lobby.stock_labels.title(state, file);
+                row.text = format!(
+                    "[战役模式] {mission} · {} {}/{}",
+                    channel.name, channel.users, channel.max_users
+                );
+                continue;
+            }
             let fallback_map = if channel
                 .summary
                 .as_ref()
@@ -1529,12 +1541,7 @@ fn refill_games(state: &mut AppState) {
             {
                 row.text = heading;
             }
-            let badge = if channel.game_flags & GAME_STOCK_CAMPAIGN != 0 {
-                "[战役模式] "
-            } else {
-                "[精简模式] "
-            };
-            row.text.insert_str(0, badge);
+            row.text.insert_str(0, "[精简模式] ");
         }
         if cooperative_campaign(state, channel).is_some() {
             row.tag = tag.clone();

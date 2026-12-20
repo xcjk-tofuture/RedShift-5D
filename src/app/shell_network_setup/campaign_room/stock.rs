@@ -141,7 +141,7 @@ impl CampaignRoom {
     }
 }
 
-fn mission_id(name: &str, prefix: &str) -> bool {
+pub(super) fn mission_id(name: &str, prefix: &str) -> bool {
     name.len() >= 5
         && name.starts_with(prefix)
         && name.as_bytes()[3..5].iter().all(u8::is_ascii_digit)

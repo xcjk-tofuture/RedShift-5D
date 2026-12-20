@@ -200,7 +200,10 @@ test('built-in mission uses locally verified bytes, no upload, and fixed player 
   const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
   const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
   const host=sign('Zulu'), guest=sign('Alice');
-  srv.execute(host,'create',{channel:{name:'story',kind:41,max_users:30,game_flags:8192,ex_info:''}});
+  srv.execute(host,'create',{channel:{name:'story',kind:41,max_users:30,game_flags:8192,ex_info:'25,-123,0,0,0,Dustbowl.mmx'}});
+  const published=()=>srv.list(41).channels[0];
+  assert.equal(published().ex_info,'25,-123,0,0,0,');
+  assert.equal(published().room_summary,undefined);
   srv.execute(guest,'join',{channel:'story'});
   srv.execute(host,'advertise',{channel:{name:'story',kind:41,max_users:30}});
   assert.equal(host.room.info.max_users,5);
@@ -217,6 +220,17 @@ test('built-in mission uses locally verified bytes, no upload, and fixed player 
     playing_sources:[{player:'Alice',role:'FPS1'},{player:'Zulu',role:'RTS'}]};
   srv.execute(host,'options',{options:o});
   assert.equal(host.room.map,null);
+  srv.execute(host,'advertise',{channel:{name:'story',kind:41,max_users:5,ex_info:'wrong'}});
+  assert.equal(published().ex_info,'25,-123,0,0,0,ALL01UMD.MAP');
+  assert.equal(published().room_summary.map,'ALL01UMD.MAP');
+  const next=structuredClone(o);
+  next.campaign.stage='ALL02UMD';
+  assert.throws(()=>srv.execute(host,'options',{options:next}),/invalid_options/);
+  assert.equal(published().room_summary.map,'ALL01UMD.MAP');
+  next.launch.selected_map_file='ALL02UMD.MAP';
+  srv.execute(host,'options',{options:next});
+  assert.equal(published().room_summary.map,'ALL02UMD.MAP');
+  srv.execute(host,'options',{options:o});
   const proof={revision:host.room.revision,version:'local',rules_digest:digest('test'),
     map_digest:md.source_sha256,effective_map_digest:md.effective_digest,staging_digest:''};
   const start=()=>srv.execute(host,'start',{...proof,users:['Zulu','Alice']});

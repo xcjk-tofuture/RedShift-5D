@@ -280,6 +280,47 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
     series
 }
 
+/// One local catalogue per lobby visit. Discovery packets and lobby refreshes
+/// carry just the stage ID, never a host-provided display name or path.
+#[derive(Debug, Default)]
+pub(crate) struct StockListingLabels(
+    std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
+);
+
+impl StockListingLabels {
+    pub(crate) fn title(&self, state: &AppState, file: &str) -> String {
+        self.lookup(file, || stock::discover(state))
+    }
+
+    fn lookup(&self, file: &str, discover: impl FnOnce() -> Vec<CampaignSeries>) -> String {
+        let file = file.to_ascii_uppercase();
+        let stage = file.strip_suffix(".MAP").unwrap_or(&file);
+        if stage.len() > 25
+            || !["ALL", "SOV", "TRN"]
+                .iter()
+                .any(|side| stock::mission_id(stage, side))
+        {
+            return "待选关卡".to_owned();
+        }
+        let labels = self.0.get_or_init(|| {
+            let mut labels = std::collections::BTreeMap::new();
+            for series in discover() {
+                if let Some((caption, briefs)) = series.stock {
+                    let side = caption.rsplit('·').next().unwrap_or_default().trim();
+                    for (mission, brief) in series.manifest.stages.iter().zip(briefs) {
+                        labels.insert(
+                            mission.id.to_ascii_uppercase(),
+                            format!("{side} {}", brief.title),
+                        );
+                    }
+                }
+            }
+            labels
+        });
+        labels.get(stage).cloned().unwrap_or_else(|| stage.to_owned())
+    }
+}
+
 fn confined_manifest(root: &Path, series: &Path) -> Result<PathBuf> {
     let root = file_system::canonicalize(root)?;
     let series = file_system::canonicalize(series)?;
@@ -1232,6 +1273,30 @@ mod tests {
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].value, -1);
         assert_eq!(choices[0].text, crate::i18n::tr("VERA:CampaignOwnHouse"));
+    }
+
+    #[test]
+    fn stock_listing_resolves_local_mission_and_never_uses_skirmish_title() {
+        let labels = StockListingLabels::default();
+        let unused = || panic!("invalid or cached IDs must not read the catalogue");
+        assert_eq!(labels.lookup("Dustbowl.mmx", unused), "待选关卡");
+        assert_eq!(labels.lookup("../ALL01UMD.MAP", unused), "待选关卡");
+        let mission = labels.lookup("all01umd.map", || {
+            vec![CampaignSeries {
+                id: "RS5D_YR_ALL".into(),
+                stock: Some(("尤里的复仇 · 盟军".into(), vec![stock::Brief {
+                    title: "01  光陰似箭".into(),
+                    objective: String::new(),
+                }])),
+                manifest: CampaignManifest::read(
+                    "campaign.ini",
+                    &b"[Stage ALL01UMD]\nMap=ALL01UMD.MAP\n"[..],
+                ).unwrap(),
+            }]
+        });
+        assert_eq!(mission, "盟军 01  光陰似箭");
+        assert_eq!(labels.lookup("ALL01UMD", unused), mission);
+        assert_eq!(labels.lookup("SOV02UMD.MAP", unused), "SOV02UMD");
     }
 
     #[test]

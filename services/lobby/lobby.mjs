@@ -12,7 +12,18 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const now = () => Math.floor(Date.now()/1000);
 const campaignFlag=0x2000;
 const publicName = 'Lob_41_2';
-const channel = r => ({...r.info, users:r.players.size, flags:r.password ? 256 : 0});
+const channel = r => {
+  const out={...r.info, users:r.players.size, flags:r.password ? 256 : 0};
+  if(out.game_flags&campaignFlag){
+    // Only validated options identify a stock mission. Keep the original
+    // agreement fields, but never publish a stale skirmish selection.
+    const map=r.options?.launch.selected_map_file??'';
+    const fields=out.ex_info.split(',',5);
+    out.ex_info=fields.length===5?[...fields,map].join(','):'';
+    if(map)out.room_summary={map};
+  }
+  return out;
+};
 const member = s => ({name:s.name, player_id:s.id, flags:s.room?.host===s ? 1 : 0});
 function emit(s,kind,payload={}) {
   const event = {sequence:++s.seq,kind,payload};
