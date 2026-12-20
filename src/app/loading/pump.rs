@@ -1037,7 +1037,14 @@ impl LoadingSession {
         // Phobos SkirmishUnlimitedColors is a rules-owned conversion the caller
         // stamps on the request; a test or a load without rules keeps vanilla.
         let skirmish_colors = request.skirmish_colors().unwrap_or_default();
-        let native = match request.skirmish_launch_session() {
+        // A shared campaign intentionally exposes no skirmish projection
+        // to scenario construction. Its loading barrier still has one row
+        // per network connection, independent of the number of Houses.
+        let progress_roster = match request.startup() {
+            LoadingStartup::Network(network) => Some(network.launch_session()),
+            _ => request.skirmish_launch_session(),
+        };
+        let native = match progress_roster {
             Some(skirmish_launch_session) => {
                 let variant = if skirmish_launch_session.local_player().is_observer() {
                     Some(LoadingArtVariant::Observer)
@@ -2065,7 +2072,9 @@ fn pump_loading(state: &mut AppState, show_progress: bool) -> anyhow::Result<Loa
             if matches!(result.scenario.startup, LoadingStartup::Network(_))
                 && !crate::app::lan_service::online_restore(state)
             {
-                let native = native.expect("network load retains its source progress rows");
+                let native = native.ok_or_else(|| anyhow::anyhow!(
+                    "network load has no connection progress roster"
+                ))?;
                 let now = (crate::app::match_runtime::frame_pacer::wall_clock_ms() >> 4) as i32;
                 let wait =
                     NetworkLoadWait::new(now, native.progress_row.total_fraction(&native.progress));
