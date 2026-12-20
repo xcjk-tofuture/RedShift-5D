@@ -463,6 +463,71 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         let Some(index) = listing.shown_index(visible_row) else {
             break;
         };
+        if stock_campaign {
+            let room=session.campaign_room()?;
+            let player=room.seat_player(visible_row);
+            let human=player.and_then(|name|launch.humans.iter().enumerate()
+                .find(|(_,p)|p.name.eq_ignore_ascii_case(name)));
+            let operator=visible_row==0;
+            if !operator && player.is_none() {
+                crew_rows[visible_row]=Some(CrewRow::Join{
+                    leader:MISSION_PILOT+visible_row as u8-1,count:room.pilot_count(),
+                    enabled:placed && !starting,
+                });
+                continue;
+            }
+            crew_rows[visible_row]=Some(if operator{CrewRow::Operator}else{CrewRow::Pilot});
+            let raw=human.and_then(|(_,h)|h.raw_slot_index).unwrap_or(u8::MAX);
+            let is_local=raw!=u8::MAX && local.raw_slot_index==Some(raw);
+            let mut items=Vec::new();
+            let mut add=|value,text|items.push(SetupChoice{value,text,greyed:false,swatch:None});
+            let mut active=0;
+            if let Some((index,h))=human {
+                let owner=if host{is_local}else{host_name.or(lan_host.as_deref())
+                    .map_or(raw==0,|name| name.eq_ignore_ascii_case(&h.name))};
+                let ready=session.network_player_ready(index);
+                lan_status[visible_row]=Some(if owner{"房主"}else if ready{"已准备"}else{"未准备"});
+                row_icons[visible_row]=Some(SetupRowIcon{
+                    country:None,host:owner,local:is_local,accepted:ready,
+                    badge:dialog.wol().then(||player_badge(state,&h.name)).flatten()
+                });
+                let tag=if operator{"RTS"}else{"FPS"};
+                add(0,format!("[{tag}] {}",h.name));
+            }
+            if operator {
+                if room.computer_commands() {
+                    active=match room.operator_level(){AiDifficulty::Easy=>CREW_AI_EASY,AiDifficulty::Normal=>CREW_AI_NORMAL,AiDifficulty::Hard=>CREW_AI_HARD};
+                    lan_status[visible_row]=Some("电脑运营");
+                }
+                if (room.computer_commands() || room.pilot_count()<4) && (host || is_local || room.computer_commands()){
+                    for (code,label) in [(CREW_AI_EASY,"简单电脑"),(CREW_AI_NORMAL,"中等电脑"),(CREW_AI_HARD,"冷酷电脑")] {
+                        add(code,format!("[RTS] {label}"));
+                    }
+                }
+                if host {
+                    for other in &launch.humans {
+                        if let Some(id)=other.raw_slot_index && id!=raw {
+                            add(MISSION_COMMANDER+i32::from(id),format!("由 {} 运营 RTS",other.name));
+                        }
+                    }
+                } else if room.computer_commands() {
+                    add(CREW_OPERATOR,"接管本阵营 RTS".into());
+                }
+            }
+            if let Some((_,h))=human {
+                if !operator && (host || is_local && room.computer_commands()) {
+                    add(CREW_OPERATOR,if host {"由该玩家运营 RTS"}else{"接管本阵营 RTS"}.into());
+                }
+                if operator && (host||is_local) && room.pilot_count()<4 {
+                    add(CREW_AI,"电脑运营，全员 FPS".to_owned());
+                }
+                if host && !is_local {add(2,format!("移除 {}",h.name));}
+            }
+            combos.push(SetupCombo{id:SetupColumn::Player.control(visible_row),
+                row:raw,enabled:!starting && items.len()>1,visible:true,
+                selected:items.iter().position(|item|item.value==active),choices:items,list_w:0});
+            continue;
+        }
         let virtual_ai = matches!(listing.row_at(index), Some(Listed::AiOperator(_)));
         let row = match listing.row_at(index) {
             Some(Listed::AiOperator(row)) => row,
@@ -708,12 +773,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             });
         let ai_choices = [(4, "GUI:AIEasy"), (5, "GUI:AINormal"), (6, "GUI:AIHard")];
         let mut players = Vec::new();
-        if stock_campaign {
-            players.push(SetupChoice {value:slot_value,text:slot_label.clone(),swatch:None,greyed:false});
-            if host && !is_local && human.is_some() {
-                players.push(SetupChoice{value:2,text:crate::i18n::tr("VERA:Kick"),swatch:None,greyed:false});
-            }
-        } else if several && !campaign {
+        if several && !campaign {
             // VERA's host kicks a person to an Open seat, puts an AI in an
             // Open seat or retunes one, removes a seat (3, Closed), and
             // opens a removed one from the Add slot row.
@@ -921,19 +981,12 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             choices: players,
         });
         if campaign {
-            if stock_campaign && let Some((_,player))=human {
-                row_icons[visible_row]=Some(SetupRowIcon{
-                    local:is_local,host:lan_status[visible_row]==Some("房主"),
-                    accepted:lan_status[visible_row]!=Some("未准备"), country:None,
-                    badge:dialog.wol().then(||player_badge(state,&player.name)).flatten()
-                });
-            }
             if let Some((_, human)) = human.filter(|(_, human)| !human.is_observer()) {
                 let (choices, selected) = super::campaign_room::role_choices(state, &human.name);
                 combos.push(SetupCombo {
                     id: SetupColumn::Country.control(visible_row),
                     row,
-                    enabled: (host || is_local && session.campaign_room().is_some_and(|r|r.is_stock())) && choices.iter().any(|choice| choice.value >= 0),
+                    enabled: host && choices.iter().any(|choice| choice.value >= 0),
                     visible,
                     selected,
                     choices,

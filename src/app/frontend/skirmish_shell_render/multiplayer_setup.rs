@@ -447,7 +447,8 @@ pub(crate) fn render_multiplayer_setup(
                 if matches!(role, CrewRow::Pilot | CrewRow::Join { .. }) {
                     let x = (band.x + cells[0].x) / 2;
                     let center = band.y + band.h / 2;
-                    let h = if matches!(role, CrewRow::Pilot) { band.h } else { band.h / 2 };
+                    let h = if view.stock_campaign {if row==4{band.h/2}else{band.h}}
+                        else if matches!(role, CrewRow::Pilot) { band.h } else { band.h / 2 };
                     for line in [
                         RectPx::new(x, band.y, 1, h),
                         RectPx::new(x, center, (cells[0].x - x - 2).max(1), 1),
@@ -466,6 +467,7 @@ pub(crate) fn render_multiplayer_setup(
                             word, cells[0], ShellAlign::V_CENTER, rgb,
                             SHELL_CONTROL_TEXT_DEPTH, 0.9,
                         ));
+                        if view.stock_campaign { continue; }
                         texts.push(sized(
                             &format!("FPS {count}/4"),
                             RectPx::new(cells[1].x, band.y, band.x + band.w - cells[1].x - 5, band.h),
@@ -674,13 +676,11 @@ pub(crate) fn render_multiplayer_setup(
             let current=state.match_state.session.network_setup().map_or(0,|l|l.humans.len());
             let series=campaign_room::stock_label(state).unwrap_or("战役模式");
             let title=format!("{series}   {}", view.map_label);
-            let computer=state.match_state.session.campaign_room().is_some_and(|r|r.computer_commands());
+            let pilots=state.match_state.session.campaign_room().map_or(0,|r|r.pilot_count());
+            texts.push(sized(&format!("FPS  {pilots}/4"),panel.pilots,ShellAlign::H_RIGHT,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.91));
             texts.push(sized("游戏速度",panel.speed_label,middle,ROOM_TEXT_RGB,
                 SHELL_CONTROL_TEXT_DEPTH,0.92));
-            if computer {
-                texts.push(sized("电脑接管 RTS",panel.objective_label,middle|ShellAlign::H_RIGHT,ROOM_TEXT_RGB,
-                    SHELL_CONTROL_TEXT_DEPTH,0.9));
-            }
             let fit=panel.title.w as f32/(font.text_width(&title).max(1) as f32*scale.factor());
             texts.push(sized(&title,panel.title,middle,SHELL_LABEL_TEXT_RGB,
                 SHELL_CONTROL_TEXT_DEPTH,fit.clamp(0.78,1.0)));
@@ -1111,7 +1111,7 @@ fn push_roster_cell(
     let selectable=view.enabled(combo.id) && roster_cell_opens(combo);
     let lit = pointed && selectable;
     let mut rect=rect;
-    if view.stock_campaign && matches!(SetupColumn::decode(combo.id),Some((SetupColumn::Country,_))) {
+    if view.stock_campaign && selectable && matches!(SetupColumn::decode(combo.id),Some((SetupColumn::Player,_))) {
         let edge=if lit {[0.86,0.88,0.82]} else {ROSTER_BOX_RGB};
         let frame=scale.derive_rect(rect,|r|RectPx::new(r.x,r.y+1,r.w-2,r.h-2));
         push_rect_outline(controls,atlas,frame,edge,SHELL_SWATCH_DEPTH);
@@ -1123,7 +1123,7 @@ fn push_roster_cell(
     }
     let pilot = SetupColumn::decode(combo.id)
         .is_some_and(|(_, row)| matches!(view.crew_rows[row], Some(CrewRow::Pilot)));
-    let rgb = if !combo.enabled && team_add_ai_row(combo.id).is_some() {
+    let rgb = if view.stock_campaign && !lit {ROOM_TEXT_RGB} else if !combo.enabled && team_add_ai_row(combo.id).is_some() {
         ROOM_CLOSED_TEXT_RGB
     } else if lit { [1.0, 1.0, 1.0] } else if pilot && !combo.enabled {
         [0.45, 0.66, 0.42]

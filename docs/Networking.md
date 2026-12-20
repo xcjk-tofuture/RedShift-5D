@@ -1140,6 +1140,9 @@ need two or more people. Each peer reads its own verified map.
 
 Stock mission options use the `stock_campaign_rooms` capability. The optional
 `room.fps` value carries the six numeric FPS settings from CoopOptions.
+The optional operator_ai field selects Easy, Normal or Hard and defaults to
+Normal. CrewJoin requests 240–243 choose an empty FPS child seat. Codes
+244–246 delegate the sender's RTS seat or adjust an existing computer.
 The RTS/FPS roster alone assigns roles, so the crew row masks must be zero
 and leader and difficulty arrays are omitted. A missing value selects
 default bonuses and cooldowns. Speed remains the room game_speed. Publish

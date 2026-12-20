@@ -113,7 +113,8 @@ function groups(launch) {
 function checkMission(options, final, members) {
   const {campaign:c,launch:l,map_metadata:m} = options;
   fields(c,['series','stage','manifest_sha256','map_sha256','effective_map_digest',
-    'attempt','player_limit','difficulty','playing_sources','carry_over','fps']);
+    'attempt','player_limit','difficulty','playing_sources','carry_over','fps','operator_ai']);
+  if ('operator_ai' in c) check(levels.includes(c.operator_ai));
   if ('fps' in c) {
     fields(c.fps,['ai_rows','operator_rows','damage_percent','armor_percent','rof_percent','range_percent','switch_seconds','death_seconds']);
     checkCrew(c.fps,0);
@@ -260,9 +261,16 @@ export function validateChoices(options, nickname, payload) {
     const leader = slot.crew_leader;
     if (options.campaign) {
       const players=options.campaign.playing_sources;
-      check(!watching && !('crew_difficulty' in slot) && (leader===253
-        ? !players.some(p=>p.role==='RTS')
-        : leader===254 && players.length<5 && players.some(p=>p.player===nickname && p.role==='RTS')));
+      const commander=players.find(p=>p.role==='RTS');
+      const self=players.find(p=>p.player===nickname);
+      check(self && !watching && !('crew_difficulty' in slot));
+      if (isInt(leader,240,243)) {
+        check(!players.some(p=>p.role==='FPS'+(leader-239)));
+      } else if(isInt(leader,244,246)){
+        check(!commander || (commander===self && players.length<5));
+      } else {
+        check(leader===253 ? !commander : leader===254 && players.length<5 && commander===self);
+      }
       return true;
     }
     if (isInt(leader,224,239)) {

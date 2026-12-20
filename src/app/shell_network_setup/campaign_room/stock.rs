@@ -2,7 +2,6 @@
 //! localized text are sent by the host. Both peers verify the same map.
 use super::*;
 use crate::skirmish_launch::{AiDifficulty, CoopOptions};
-use crate::ui::multiplayer_setup::SetupChoice;
 
 pub(super) const LIMIT: u8 = 5;
 const ROLE_IDS: [&str; 5] = ["RTS", "FPS1", "FPS2", "FPS3", "FPS4"];
@@ -25,6 +24,65 @@ impl CampaignRoom {
                 .any(|p| p.role.starts_with("FPS"))
     }
 
+    pub(crate) fn seat_player(&self, seat: usize) -> Option<&str> {
+        let role = ROLE_IDS.get(seat)?;
+        self.playing_sources
+            .iter()
+            .find(|p| p.role == *role)
+            .map(|p| p.player.as_str())
+    }
+
+    pub(crate) fn pilot_count(&self) -> u8 {
+        self.playing_sources
+            .iter()
+            .filter(|p| p.role != "RTS")
+            .count() as u8
+    }
+
+    pub(crate) fn operator_level(&self) -> AiDifficulty {
+        self.operator_ai.unwrap_or(AiDifficulty::Normal)
+    }
+
+    /// The packet's source identifies the player. Its operation identifies
+    /// an empty child seat or a change to the shared operator.
+    pub(super) fn change_seat(&mut self, name: &str, request: u8, host: bool) -> Result<()> {
+        use crate::ui::multiplayer_setup::MISSION_PILOT;
+        ensure!(
+            self.is_stock() && self.source(name).is_some(),
+            "unknown mission player"
+        );
+        match request {
+            253 => return assign(self, name, true, host),
+            254 => return assign(self, name, false, host),
+            240..=243 => {
+                let slot = usize::from(request - MISSION_PILOT) + 1;
+                ensure!(self.seat_player(slot).is_none(), "FPS 席位已被占用");
+                let seat = self
+                    .playing_sources
+                    .iter_mut()
+                    .find(|s| s.player.eq_ignore_ascii_case(name))
+                    .context("unknown participant")?;
+                seat.role = ROLE_IDS[slot].into();
+            }
+            244..=246 => {
+                if let Some(controller) = self.seat_player(0).map(str::to_owned) {
+                    ensure!(
+                        host || controller.eq_ignore_ascii_case(name),
+                        "运营席已有玩家"
+                    );
+                    assign(self, &controller, false, host)?;
+                }
+                self.operator_ai = Some(match request {
+                    244 => AiDifficulty::Easy,
+                    245 => AiDifficulty::Normal,
+                    _ => AiDifficulty::Hard,
+                });
+            }
+            _ => anyhow::bail!("invalid mission seat command"),
+        }
+        self.validate()
+    }
+
     pub(crate) fn computer_commands(&self) -> bool {
         self.is_stock() && self.playing_sources.iter().all(|p| p.role != "RTS")
     }
@@ -34,6 +92,10 @@ impl CampaignRoom {
     }
 
     pub(super) fn check_stock(&self) -> Result<()> {
+        ensure!(
+            self.is_stock() || self.operator_ai.is_none(),
+            "unexpected stock commander"
+        );
         if let Some(fps) = self.fps {
             ensure!(
                 self.is_stock()
@@ -74,7 +136,7 @@ impl CampaignRoom {
             .iter()
             .map(|p| p.role != "RTS")
             .collect();
-        let ai = self.computer_commands().then_some(AiDifficulty::Normal);
+        let ai = self.computer_commands().then(|| self.operator_level());
         authored.with_stock_crew(pilots, ai, self.stock_fps())
     }
 }
@@ -294,25 +356,6 @@ pub(super) fn brief<'a>(state: &'a AppState, room: &CampaignRoom) -> Option<&'a 
         .get(series.manifest.stage_index(&room.stage)?)
 }
 
-pub(super) fn role_choices(state: &AppState, name: &str) -> (Vec<SetupChoice>, Option<usize>) {
-    let Some(room) = state.match_state.session.campaign_room() else {
-        return (vec![], None);
-    };
-    let Some(seat) = room
-        .playing_sources
-        .iter()
-        .find(|p| p.player.eq_ignore_ascii_case(name))
-    else {
-        return (vec![], None);
-    };
-    let mut choices = vec![choice(0, "RTS 运营".into()), choice(1, "FPS 直控".into())];
-    let is_rts = seat.role == "RTS";
-    let someone = room.playing_sources.iter().any(|p| p.role == "RTS");
-    choices[0].greyed = !is_rts && someone && !state.match_state.session.host();
-    choices[1].greyed = is_rts && room.playing_sources.len() == 5;
-    (choices, Some(usize::from(!is_rts)))
-}
-
 pub(super) fn assign(
     room: &mut CampaignRoom,
     name: &str,
@@ -359,6 +402,7 @@ mod tests {
             effective_map_digest: "2".repeat(64),
             player_limit: 5,
             fps: None,
+            operator_ai: None,
             difficulty: 1,
             attempt: 1,
             carry_over: Default::default(),
@@ -414,5 +458,16 @@ mod tests {
         assert!(joined.validate().is_err());
         assign(&mut r, "p3", true, false).unwrap();
         assert_eq!(r.playing_sources[3].role, "RTS");
+        assert!(r.change_seat("p0", 246, false).is_err());
+        r.change_seat("p3", 246, false).unwrap();
+        assert!(r.computer_commands());
+        assert_eq!(r.operator_level(), AiDifficulty::Hard);
+        r.change_seat("p0", 244, false).unwrap();
+        assert_eq!(r.operator_level(), AiDifficulty::Easy);
+        r.change_seat("p2", 253, false).unwrap();
+        let vacant = (1..5).find(|&s| r.seat_player(s).is_none()).unwrap();
+        r.change_seat("p2", 239 + vacant as u8, false).unwrap();
+        assert_eq!(r.seat_player(vacant), Some("p2"));
+        assert!(r.change_seat("p1", 239 + vacant as u8, false).is_err());
     }
 }

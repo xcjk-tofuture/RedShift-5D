@@ -601,6 +601,19 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
         combo.choices.iter().any(|choice| choice.value == value),
         "selection no longer belongs to this popup"
     );
+    if current.stock_campaign && value!=2 {
+        let launch=state.match_state.session.network_setup().context("no campaign setup")?;
+        let local=launch.local_player().raw_slot_index.context("missing local seat")?;
+        if combo.selected.and_then(|i|combo.choices.get(i)).is_some_and(|item|item.value==value){return Ok(());}
+        let (target,request)=match value {
+            CREW_AI_EASY..=CREW_AI_HARD => (local,244+(value-CREW_AI_EASY) as u8),
+            CREW_OPERATOR=>(if combo.row==u8::MAX{local}else{combo.row},253),
+            CREW_AI=>(combo.row,254),
+            n if n>=MISSION_COMMANDER && state.match_state.session.host()=>(u8::try_from(n-MISSION_COMMANDER)?,253),
+            _=>return Ok(()),
+        };
+        return super::campaign_room::request_stock(state,target,request);
+    }
     let room_role = state.match_state.session.campaign_room().is_some()
         && matches!(
             SetupColumn::decode(control),
@@ -821,6 +834,7 @@ fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
         let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n] else { return Ok(()) };
         let row = state.match_state.session.network_setup().context("no setup")?
             .local_player().raw_slot_index.context("no local seat")?;
+        if current.stock_campaign {return super::campaign_room::request_stock(state,row,leader);}
         return choose_crew(state, row, if leader == row { 254 } else { leader });
     }
     let group = current

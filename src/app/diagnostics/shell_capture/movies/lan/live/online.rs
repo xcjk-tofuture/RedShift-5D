@@ -254,12 +254,12 @@ impl LiveRoundFlow {
                     setup_click(state,r);
                 }
                 9=>{
-                    if !self.ai_input.select(state,SetupColumn::Country,0,1)? {return Ok(())}
+                    if !self.ai_input.select(state,SetupColumn::Player,0,crate::ui::multiplayer_setup::CREW_AI_HARD)? {return Ok(())}
                 }
                 _=>{
                     let room=state.match_state.session.campaign_room().context("lost room")?;
                     let launch=state.match_state.session.network_setup().context("lost launch")?;
-                    ensure!(room.computer_commands() && room.stock_fps().damage_percent!=125
+                    ensure!(room.computer_commands() && room.operator_level()==crate::skirmish_launch::AiDifficulty::Hard && room.stock_fps().damage_percent!=125
                         && launch.options.game_speed!=8,"campaign settings were not applied");
                     self.phase=RoundPhase::HostReady;
                 }
@@ -953,9 +953,21 @@ impl LiveRoundFlow {
                         || !state.match_state.session.campaign_room().is_some_and(|r|r.computer_commands() && r.stock_fps().damage_percent!=125)
                         || !state.match_state.session.network_setup().is_some_and(|l|l.options.game_speed!=8) {return Ok(());}
                     ensure!(state.frontend.skirmish_preview_texture.is_some(),"guest mission thumbnail missing");
-                    if self.mission_step==0{
-                        state.match_state.input.retail_screenshot_requested=true;
+                    let session=&state.match_state.session;
+                    let room=session.campaign_room().context("no guest campaign")?;
+                    ensure!(room.operator_level()==crate::skirmish_launch::AiDifficulty::Hard,"AI difficulty differs");
+                    if self.mission_step==0 {
+                        ensure!(room.seat_player(4).is_none(),"unexpected fourth pilot");
+                        setup_button(state,crate::ui::multiplayer_setup::CREW_JOIN+4)?;
                         self.mission_step=1;
+                        return Ok(());
+                    }
+                    if self.mission_step==1 {
+                        let local=&session.network_setup().context("guest setup")?.local_player().name;
+                        if room.seat_player(4)!=Some(local.as_str()){return Ok(());}
+                        self.record(frame,"Guest selected fourth pilot seat and received its assignment");
+                        state.match_state.input.retail_screenshot_requested=true;
+                        self.mission_step=2;
                         return Ok(());
                     }
                 } else {core.select_country(state)?;}

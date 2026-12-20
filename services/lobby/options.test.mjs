@@ -175,10 +175,18 @@ test('single campaign House allows one commander and four pilots without AI oppo
   bad(x=>x.campaign.fps.range_percent=301);
   bad(x=>x.campaign.fps.ai_rows=1);
   bad(x=>x.campaign.fps.crew_leaders=[]);
+  bad(x=>x.campaign.operator_ai="unknown");
   bad(x=>delete x.launch.pre_fill_house_roster);
   bad(x=>x.campaign.playing_sources[1].role='RTS');
   bad(x=>x.campaign.map_sha256='a'.repeat(64));
   bad(x=>x.campaign.carry_over.map_stage=8);
   bad(x=>x.launch.selected_map_file='other.map');
   bad(x=>x.launch.humans[2].role='Observer');
+  const choose=leader=>validateChoices(o,'Player1',{row:1,observer:false,slot:{...l.humans[1].slot,crew_leader:leader}});
+  invalid(()=>choose(246)); invalid(()=>choose(243));
+  l.humans.pop();o.campaign.playing_sources.pop();
+  assert.ok(choose(243));
+  o.campaign.playing_sources[0].role='FPS4';o.campaign.operator_ai="Hard";
+  assert.ok(publish(o)); assert.ok(choose(244)); assert.ok(choose(253));
+  invalid(()=>choose(247));
 });

@@ -79,6 +79,8 @@ pub(crate) const RTS_INDEPENDENT: u8 = 239;
 pub(crate) const CREW_BARS: [u16; 6] = [0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205];
 pub(crate) const CREW_RESET: u16 = 0x7206;
 pub(crate) const MISSION_SPEED:u16=0x7207;
+pub(crate) const MISSION_PILOT:u8=240;
+pub(crate) const MISSION_COMMANDER:i32=300;
 pub(crate) const CREW_JOIN: u16 = 0x7240;
 pub(crate) fn crew_join_row(control: u16) -> Option<usize> {
     page_row(control, CREW_JOIN)
@@ -1983,6 +1985,7 @@ impl MultiplayerSetupLayout {
 pub(crate) struct MissionLayout {
     pub roster:RectPx,
     pub status:RectPx,
+    pub pilots:RectPx,
     pub detail:RectPx,
     pub title:RectPx,
     pub count:RectPx,
@@ -2000,22 +2003,20 @@ impl MultiplayerSetupLayout {
         let x=area.x;
         let w=area.w;
         let place=|dx,y,width,height|scale.scale_rect(RectPx::new(x+dx,y,width,height));
-        let role_x=w*47/100;
         let status_x=w*76/100;
-        let name_w=role_x-30;
-        let role_w=status_x-role_x-5;
+        let name_w=status_x-30;
         let status_w=w-status_x-6;
         self.labels=vec![
-            ("GUI:Players",place(22,ROSTER_LABEL_Y,name_w,ROSTER_LABEL_H)),
-            ("VERA:CampaignRole",place(role_x,ROSTER_LABEL_Y,role_w,ROSTER_LABEL_H)),
+            ("GUI:Players",place(22,ROSTER_LABEL_Y,name_w-88,ROSTER_LABEL_H)),
         ];
         let row_top=ROSTER_TOP+4;
         let row_h=24;
         for i in 0..5 {
             let y=row_top+i as i32*row_h;
             self.roster_rows[i]=place(4,y,w-8,row_h);
-            self.combos[i][0]=place(22,y,name_w,row_h);
-            self.combos[i][1]=place(role_x,y,role_w,row_h);
+            let indent=if i==0 {0}else{22};
+            self.combos[i][0]=place(22+indent,y,name_w-indent,row_h);
+            self.combos[i][1]=RectPx::new(0,0,0,0); // No separate role control in the tree.
             self.combos[i][2]=place(status_x,y,status_w,row_h);
         }
         let end=row_top+5*row_h+4;
@@ -2032,6 +2033,7 @@ impl MultiplayerSetupLayout {
         self.mission=Some(MissionLayout{
             roster:place(0,area.y,w,end-area.y),
             status:place(status_x,ROSTER_LABEL_Y,status_w,ROSTER_LABEL_H),
+            pilots:place(status_x-96,ROSTER_LABEL_Y,88,ROSTER_LABEL_H),
             detail:place(0,panel_y,w,area.y+area.h-panel_y),
             title:place(inset,top,line-64,24),
             speed:place(slider_x,bar_y+54,slider_w,22),
@@ -2868,9 +2870,14 @@ mod tests {
                     assert!(m.levels[2].x+m.levels[2].w<=m.detail.x+m.detail.w);
                     for row in 0..5 {
                         let [name,role,status,..]=layout.combos[row];
-                        assert!(name.x+name.w<role.x && role.x+role.w<status.x);
-                        assert_eq!(name.x,layout.labels[0].1.x);
-                        assert_eq!(role.x,layout.labels[1].1.x);
+                        assert_eq!(role.w,0);
+                        assert_eq!(row==0,name.x==layout.labels[0].1.x);
+                        assert!(name.x+name.w<status.x);
+                        if row>0 {
+                            assert!(name.x>layout.combos[0][0].x);
+                            assert_eq!(name.x,layout.combos[1][0].x);
+                            assert!(layout.roster_rows[row-1].y+layout.roster_rows[row-1].h<=name.y);
+                        }
                         assert_eq!(status.x,m.status.x);
                         assert!(status.y+status.h<m.detail.y);
                     }

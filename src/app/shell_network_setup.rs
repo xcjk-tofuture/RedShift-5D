@@ -627,7 +627,7 @@ pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) 
     let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
     if state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {
         if start_phase(state).in_progress() || !state.frontend.network_setup_protocol.as_ref().is_some_and(|p|p.editable()) {return;}
-        if matches!(leader,253|254) && let Err(error)=campaign_room::assign_stock(state,row,leader==253,false) {
+        if matches!(leader,240..=246|253|254) && let Err(error)=campaign_room::assign_stock(state,row,leader,false) {
             log::warn!("Campaign seat request refused: {error:#}");
         }
         return;

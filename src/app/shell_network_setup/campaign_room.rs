@@ -35,6 +35,8 @@ pub(crate) struct CampaignRoom {
     difficulty: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fps: Option<crate::skirmish_launch::CoopOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_ai: Option<crate::skirmish_launch::AiDifficulty>,
     playing_sources: Vec<PlayingSource>,
     carry_over: StageCarryOver,
 }
@@ -536,6 +538,7 @@ fn selected_room(
         attempt,
         player_limit: stage_player_limit(stage),
         fps: previous.and_then(|room| room.fps),
+        operator_ai: previous.and_then(|room| room.operator_ai),
         difficulty,
         playing_sources,
         carry_over,
@@ -890,9 +893,7 @@ pub(super) fn role_choices(
     Option<usize>,
 ) {
     let room = state.match_state.session.campaign_room();
-    if room.is_some_and(CampaignRoom::is_stock) {
-        return stock::role_choices(state, name);
-    }
+
     let assigned = room.and_then(|room| {
         room.playing_sources
             .iter()
@@ -1059,6 +1060,7 @@ pub(crate) fn commit_stock_selection(
     let mut next = selected_room(state, &entry.id, &mission.id, None, Default::default())?;
     next.difficulty = previous.difficulty;
     next.fps = previous.fps;
+    next.operator_ai = previous.operator_ai;
     next.attempt = previous
         .attempt
         .checked_add(1)
@@ -1086,12 +1088,22 @@ pub(crate) fn objectives(state: &AppState) -> Option<&str> {
     Some(stock::brief(state, room)?.objective.as_str())
 }
 
-pub(super) fn assign_stock(
-    state: &mut AppState,
-    row: u8,
-    want_rts: bool,
-    host: bool,
-) -> Result<()> {
+pub(super) fn request_stock(state: &mut AppState, row: u8, request: u8) -> Result<()> {
+    let session = &state.match_state.session;
+    if session.host() {
+        return assign_stock(state, row, request, true);
+    }
+    let launch = session.network_setup().context("no roster")?;
+    ensure!(
+        launch.local_player().raw_slot_index == Some(row),
+        "another player's seat"
+    );
+    super::service::invalidate_local_acceptance(state)?;
+    super::actions::queue(state, super::NetworkSetupRequest::CrewJoin(request));
+    Ok(())
+}
+
+pub(super) fn assign_stock(state: &mut AppState, row: u8, request: u8, host: bool) -> Result<()> {
     let mut room = publication(state)?
         .filter(|r| r.is_stock())
         .context("no stock campaign")?;
@@ -1101,7 +1113,7 @@ pub(super) fn assign_stock(
         .network_setup()
         .and_then(|l| l.humans.iter().find(|h| h.raw_slot_index == Some(row)))
         .context("unknown player")?;
-    stock::assign(&mut room, &human.name, want_rts, host)?;
+    room.change_seat(&human.name, request, host)?;
     committed_room(state, Some(room))
 }
 
@@ -1110,33 +1122,6 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
 
     let session = &state.match_state.session;
     let stock = session.campaign_room().is_some_and(CampaignRoom::is_stock);
-    if stock && !matches!(control, CAMPAIGN_SERIES | CAMPAIGN_STAGE) {
-        ensure!(matches!(value, 0 | 1), "invalid role");
-        if session.host() {
-            return assign_stock(state, row, value == 0, true);
-        }
-        ensure!(
-            session
-                .network_setup()
-                .and_then(|l| l.local_player().raw_slot_index)
-                == Some(row),
-            "other player's slot"
-        );
-        if let (Some(room), Some(launch)) = (session.campaign_room(), session.network_setup())
-            && room.playing_sources.iter().any(|s| {
-                s.player.eq_ignore_ascii_case(&launch.local_player().name)
-                    && (s.role == "RTS") == (value == 0)
-            })
-        {
-            return Ok(());
-        }
-        super::service::invalidate_local_acceptance(state)?;
-        super::actions::queue(
-            state,
-            super::NetworkSetupRequest::CrewJoin(if value == 0 { 253 } else { 254 }),
-        );
-        return Ok(());
-    }
     ensure!(
         state.match_state.session.host(),
         "only the host assigns campaign roles"
@@ -1293,6 +1278,7 @@ mod tests {
             attempt: 1,
             player_limit: 2,
             fps: None,
+            operator_ai: None,
             difficulty: 2,
             playing_sources: vec![
                 PlayingSource {
@@ -1354,6 +1340,7 @@ mod tests {
             attempt: 1,
             player_limit: 2,
             fps: None,
+            operator_ai: None,
             difficulty: 1,
             playing_sources: Vec::new(),
             carry_over: Default::default(),
