@@ -10,6 +10,7 @@ const check = requireOk;
 const token = () => randomBytes(32).toString('base64url');
 const sha = data => createHash('sha256').update(data).digest('hex');
 const now = () => Math.floor(Date.now()/1000);
+const campaignFlag=0x2000;
 const publicName = 'Lob_41_2';
 const channel = r => ({...r.info, users:r.players.size, flags:r.password ? 256 : 0});
 const member = s => ({name:s.name, player_id:s.id, flags:s.room?.host===s ? 1 : 0});
@@ -68,21 +69,21 @@ export class Lobby {
   sessions=new Map();
   rooms=new Map();
   public={info:{name:publicName,kind:0,max_users:32},players:new Set()};
-  constructor(key,address,build,previousBuild) {
+  constructor(key,address,build,previousBuild,legacyBuild) {
     this.key=key; this.address=address;
-    this.builds=new Set([build,previousBuild].filter(Boolean));
+    this.builds=new Set([build,previousBuild,legacyBuild].filter(Boolean));
   }
-  login(body,build) {
+  login(body,build,accountId) {
     const {nickname:name,protocol}=body;
     check(protocol===4 && this.builds.has(build),'upgrade_required',426);
     check(Object.keys(body).every(k=>['nickname','protocol'].includes(k)),'no_account',404);
     check(typeof name==='string' && /^[a-z0-9_-]{1,24}$/i.test(name));
     check(this.sessions.size<32,'service_full',503);
     check(![...this.sessions.values()].some(p=>p.name.toLowerCase()===name.toLowerCase()),'name_unavailable',409);
-    const s={name,build,id:randomUUID(),bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
+    const s={name,build,id:accountId??randomUUID(),bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
       floor:0,requests:new Map(),room:null,locale:0};
     this.sessions.set(s.bearer,s);
-    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:[]};
+    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:['campaign_rooms']};
   }
   batch(s,after) {
     check(Number.isSafeInteger(after)&&after>=0&&after<=s.seq,'invalid_cursor',409);
@@ -103,8 +104,8 @@ export class Lobby {
   leave(s) {
     const r=s.room;
     if(!r)return;
-    if(r.match?.stage==='playing' && r.host!==s){
-      this.departGuest(r,s);
+    if(r.match?.stage==='playing'){
+      this.departPlayer(r,s);
       return;
     }
     if(r.host===s || r.match){this.close(r);return;}
@@ -112,13 +113,14 @@ export class Lobby {
     if(r.host)reset(r);
     each(r,'member_left',{name:s.name});
   }
-  departGuest(r,s) {
-    // Never renumber relay sources after launch. Detach only the lobby seat.
+  departPlayer(r,s) {
+    // Host and guests can leave independently. Never renumber relay sources
+    // or revoke the remaining players' grants when the original host leaves.
     r.match.ended.add(s);
     r.players.delete(s);
     s.room=null;
     emit(s,'channel_left');
-    if(r.match.ended.size===r.match.users.length)this.reopen(r);
+    if(!r.players.size)this.close(r);
   }
   reopen(r) {
     r.match=null;r.options=null;reset(r);
@@ -188,7 +190,8 @@ export class Lobby {
         check(info.kind===41 && Number.isInteger(info.max_users)&&info.max_users>=1&&info.max_users<=30);
         check(typeof (p.key??'')==='string' && (p.key??'').length<=128 && !p.ranked);
         check(typeof info.ex_info==='string' && info.ex_info.length<=2048);
-        dest={host:s,info:{kind:41,name,max_users:info.max_users,ex_info:info.ex_info},players:new Set(),revision:0,votes:new Map(),password:p.key?sha(p.key):null};
+        const game_flags=(info.game_flags??0)&campaignFlag;
+        dest={host:s,info:{kind:41,name,game_flags,max_users:game_flags?5:info.max_users,ex_info:info.ex_info},players:new Set(),revision:0,votes:new Map(),password:p.key?sha(p.key):null};
         this.rooms.set(name,dest);
       }
       check(dest && !dest.match,'room_unavailable',409);
@@ -203,6 +206,9 @@ export class Lobby {
       dest.players.add(s); joined(s,create?'created':'joined');
       return;
     }
+    // A late finish after departure is terminal, even if the user already
+    // joined another channel. Do not make this client retry the old match.
+    if(op==='finish'&&!r?.match)check(false,'unknown_match',409);
     check(r,'not_in_room',409);
     if(op==='chat') {
       check(typeof p.text==='string' && Buffer.byteLength(p.text)<=2048 && !p.visit);
@@ -220,7 +226,7 @@ export class Lobby {
     if(op==='advertise'){
       host();const c=p.channel;
       check(c?.name===r.info.name&&c.kind===41&&Number.isInteger(c.max_users)&&c.max_users>=names.length&&c.max_users<=30);
-      r.info={...r.info,max_users:c.max_users}; return;
+      r.info={...r.info,max_users:r.info.game_flags&campaignFlag?5:c.max_users}; return;
     }
     if(op==='kick'){
       host();const u=[...r.players].find(v=>v.name===p.name);
@@ -228,10 +234,13 @@ export class Lobby {
     }
     if(op==='options'){
       host();const o=p.options;
+      check(!!(r.info.game_flags&campaignFlag)===(o?.campaign!=null),'invalid_options');
       checked(validateOptions,o,names,s.name);
       const md=o.map_metadata;
       // Validate before publishing a new revision or invalidating anyone's vote.
-      if(r.map?.digest===md.source_sha256) {
+      if(o.campaign){
+        r.map=null;
+      } else if(r.map?.digest===md.source_sha256) {
         check(r.map.bytes.length===md.byte_length,'invalid_options');
       } else {
         let total=md.byte_length;
@@ -243,7 +252,7 @@ export class Lobby {
       r.options=o;
       for(const u of r.players)if(o.launch.humans.some(h=>h.name===u.name)){
         emit(u,'options',{revision:r.revision,options:o});
-        if(r.map.done)emit(u,'map_available',{digest:r.map.digest,byte_length:md.byte_length});
+        if(r.map?.done)emit(u,'map_available',{digest:r.map.digest,byte_length:md.byte_length});
       }
       return;
     }
@@ -299,7 +308,7 @@ export class Lobby {
       return;
     }
     if(op==='start'){
-      host();check(r.map?.done,'map_pending',409);
+      host();check(r.map?.done || r.options?.campaign,'map_pending',409);
       checked(validateOptions,r.options,names,s.name);
       checked(validateStart,r.options,p.users);
       check(p.users.length===names.length && names.length>=2,'not_ready',409);
@@ -307,7 +316,7 @@ export class Lobby {
       for(const u of users){
         const v=r.votes.get(u);
         check(v?.ready&&v.status===1,'not_ready',409);
-        check(isDeepStrictEqual(v.proof,proof({...p,map_digest:p.map_digest??r.map.digest})),'agreement_mismatch',409);
+        check(isDeepStrictEqual(v.proof,proof({...p,map_digest:p.map_digest??r.options.map_metadata.source_sha256})),'agreement_mismatch',409);
       }
       check([...this.rooms.values()].filter(v=>v.match).length<4,'service_full',503);
       const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users,payload:token(),
@@ -353,8 +362,8 @@ export class Lobby {
       if(m.stage!=='playing'){
         r.match=null;each(r,'start_rejected',{message:'A player cancelled the game start.'});return;
       }
-      if(m.ended.size===m.users.length)this.reopen(r);
-      else if(s!==r.host)this.departGuest(r,s);
+      if(m.ended.size===m.users.length && s===r.host && p.back_to_room===true)this.reopen(r);
+      else this.departPlayer(r,s);
     }
   }
 }

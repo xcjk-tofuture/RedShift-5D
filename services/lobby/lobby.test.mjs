@@ -72,7 +72,7 @@ async function hop(grant, sockets) {
   return {send,receive};
 }
 
-async function play(remote) {
+async function play(remote,hostExit='') {
   const server=new Lobby(randomBytes(32),'127.0.0.1:5000',version);
   const sockets=[], clients=[];
   const suffix=randomBytes(5).toString('hex');
@@ -156,6 +156,26 @@ async function play(remote) {
     const timing=assertEvent(await b.cmd('latency_ready',{...match,pings:[{source_index:0,round_trip_ms:60}]}),'timing_confirmed');
     assert.equal(timing.match_id,first.match_id);
     assertEvent(await a.cmd('renew_relay',match),'relay_renewed');
+    if(hostExit){
+      if(hostExit==='timeout'){
+        const host=server.rooms.get(channel.name).host;
+        host.seen-=601;
+        server.sweep();
+        assert.ok(!server.sessions.has(host.bearer));
+      }else if(hostExit==='logout'){
+        await a.cmd('logout');
+      }else{
+        assertEvent(await a.cmd('finish',{...match,back_to_room:true}),'channel_left');
+        assertEvent(await a.cmd('join',{channel:'Lob_41_2',key:''}),'joined');
+      }
+      const relay=assertEvent(await b.cmd('renew_relay',match),'relay_renewed');
+      assert.equal(relay.relay.source_index,1);
+      assertEvent(await b.cmd('finish',{...match,back_to_room:true}),'channel_left');
+      assert.equal(server.rooms.size,0);
+      assertEvent(await b.cmd('join',{channel:'Lob_41_2',key:''}),'joined');
+      await assert.rejects(b.cmd('finish',match),/unknown_match/);
+      return;
+    }
     assertEvent(await b.cmd('finish',{...match,back_to_room:true}),'channel_left');
     assertEvent(await b.cmd('join',{channel:'Lob_41_2',key:''}),'joined');
     assertEvent(await a.cmd('renew_relay',match),'relay_renewed');
@@ -167,4 +187,39 @@ async function play(remote) {
   }
 }
 test('two guests, map transfer, agreement, start, renewal and rematch',()=>play(false));
+for(const reason of ['finish','logout','timeout'])
+  test('guest can renew and leave after host '+reason,()=>play(false,reason));
 test('opt-in HTTPS and UDP round trip',{skip:!addr},()=>play(true));
+
+test('built-in mission uses locally verified bytes, no upload, and fixed player limit',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('Zulu'), guest=sign('Alice');
+  srv.execute(host,'create',{channel:{name:'story',kind:41,max_users:30,game_flags:8192,ex_info:''}});
+  srv.execute(guest,'join',{channel:'story'});
+  srv.execute(host,'advertise',{channel:{name:'story',kind:41,max_users:30}});
+  assert.equal(host.room.info.max_users,5);
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  assert.throws(()=>srv.execute(host,'options',{options:o}),/invalid_options/);
+  const l=o.launch, md=o.map_metadata;
+  l.humans.forEach((h,i)=>{h.name=i?'Alice':'Zulu'; h.raw_slot_index=i;});
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'Alice',role:'FPS1'},{player:'Zulu',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  assert.equal(host.room.map,null);
+  const proof={revision:host.room.revision,version:'local',rules_digest:digest('test'),
+    map_digest:md.source_sha256,effective_map_digest:md.effective_digest,staging_digest:''};
+  const start=()=>srv.execute(host,'start',{...proof,users:['Zulu','Alice']});
+  assert.throws(start,/not_ready/);
+  for(const user of [host,guest]){
+    srv.execute(user,'map_status',{...proof,status:1});
+    srv.execute(user,'ready',{...proof,ready:true});
+  }
+  start();
+  assert.deepEqual(host.room.match.users.map(u=>u.name),['Zulu','Alice']);
+});

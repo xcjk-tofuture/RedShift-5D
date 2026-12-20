@@ -8,6 +8,10 @@ Type=exec
 User=vera20k-lobby
 Group=vera20k-lobby
 WorkingDirectory=/opt/vera20k/lobby
+StateDirectory=vera20k-lobby
+StateDirectoryMode=0700
+UMask=0077
+Environment=VERA_ACCOUNT_DB=/var/lib/vera20k-lobby/accounts.sqlite
 EnvironmentFile=/etc/vera20k/lobby.env
 LoadCredential=relay-ticket-key:/etc/vera20k/relay-ticket-key
 ExecStart=/opt/vera20k/bin/node --max-old-space-size=160 /opt/vera20k/lobby/server.mjs

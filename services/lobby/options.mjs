@@ -108,6 +108,34 @@ function groups(launch) {
   return [...rooms.values()];
 }
 
+// A stock mission is already on every client. No user-supplied paths,
+// scripted overrides or carried state enter the shared player's House.
+function checkMission(options, final, members) {
+  const {campaign:c,launch:l,map_metadata:m} = options;
+  fields(c,['series','stage','manifest_sha256','map_sha256','effective_map_digest',
+    'attempt','player_limit','difficulty','playing_sources','carry_over']);
+  const side = typeof c.series==='string' && /^RS5D_(?:YR|RA2)_(ALL|SOV|TRN)$/.exec(c.series)?.[1];
+  check(side && typeof c.stage==='string' && c.stage.startsWith(side)
+    && /^[A-Z]{3}\d\d[A-Z0-9]{0,20}$/.test(c.stage) && l.selected_map_file===c.stage+'.MAP');
+  check(c.player_limit===5 && m.player_capacity===5 && sha(c.manifest_sha256)
+    && c.map_sha256===m.source_sha256 && c.effective_map_digest===m.effective_digest
+    && isInt(c.attempt,1,0xffffffff) && isInt(c.difficulty,0,2));
+  check(isDeepStrictEqual(c.carry_over,{globals:null,countdown_frames:null,map_stage:null,houses:[]}));
+  check(options.observer_row===null && !options.random_map && !options.cooperative_campaign
+    && !l.opponents.length && !l.ai_player_count && l.humans.length<=5 &&
+    l.humans.every(h=>!observer(h) && isInt(h.raw_slot_index,0,4)));
+  const roles=new Set(), names=l.humans.map(h=>h.name).sort((a,b)=>
+    a.toLowerCase() < b.toLowerCase() ? -1 : 1);
+  check(Array.isArray(c.playing_sources) && c.playing_sources.length===names.length);
+  c.playing_sources.forEach((p,i)=>{
+    fields(p,['player','role']);
+    check(p.player===names[i] && ['RTS','FPS1','FPS2','FPS3','FPS4'].includes(p.role)
+      && !roles.has(p.role));
+    roles.add(p.role);
+  });
+  if(final) check(names.length===members.size);
+}
+
 function inspect(options, members, hostName, final) {
   tickRate(options);
   const {launch, map_metadata: map, vacancies} = options;
@@ -165,6 +193,7 @@ function inspect(options, members, hostName, final) {
     rows.add(ai.raw_slot_index);
   }
   if ('coop' in hostRules) checkCrew(hostRules.coop, active);
+  if (options.campaign!=null) return checkMission(options,final,members);
   const crews = groups(launch);
   const houses = [...crews.map(g => g.leader.slot), ...opponents];
   const starts = new Set(houses.map((slot, i) =>
@@ -225,6 +254,18 @@ export function validateChoices(options, nickname, payload) {
   if (crewChange) {
     check(watching === observer(h));
     const leader = slot.crew_leader;
+    if (options.campaign) {
+      const players=options.campaign.playing_sources;
+      check(!watching && !('crew_difficulty' in slot) && (leader===253
+        ? !players.some(p=>p.role==='RTS')
+        : leader===254 && players.length<5 && players.some(p=>p.player===nickname && p.role==='RTS')));
+      return true;
+    }
+    if (isInt(leader,224,239)) {
+      const teams=launch.options.teams;
+      check(!('crew_difficulty' in slot) && (teams ? leader-224<teams : leader===239));
+      return true;
+    }
     const crews = groups(launch);
     const mine = crews.find(c => c.members.includes(h));
     if (watching) {

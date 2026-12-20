@@ -1,19 +1,24 @@
 import http from 'node:http';
 import {readFileSync} from 'node:fs';
-import {isIPv4} from 'node:net';
+import {isIP,isIPv4} from 'node:net';
+import {Accounts} from './accounts.mjs';
 import {Lobby,requireOk as check} from './lobby.mjs';
 
+// The state directory belongs to the service account. Fail closed if the
+// database is absent from configuration or cannot be read.
+process.umask(0o077);
 const env=process.env;
 const hex=readFileSync(env.CREDENTIALS_DIRECTORY+'/relay-ticket-key','utf8').trim();
 const [ip,port,...extra]=(env.RELAY_ADDRESS??'').split(':');
 if(!/^[\da-f]{64}$/i.test(hex)||!isIPv4(ip)||!/^\d+$/.test(port)||!+port||+port>65535||extra.length||!env.VERA_BUILD)
   throw new Error('Bad lobby configuration');
-const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD);
+const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD,env.VERA_LEGACY_BUILD);
+const accounts=new Accounts(env.VERA_ACCOUNT_DB);
 setInterval(()=>lobby.sweep(),5000).unref();
 
-async function body(req) {
+async function body(req,limit=65536) {
   let n=0;const data=[];
-  for await(const chunk of req){n+=chunk.length;check(n<=65536,'too_large',413);data.push(chunk);}
+  for await(const chunk of req){n+=chunk.length;check(n<=limit,'too_large',413);data.push(chunk);}
   const value=JSON.parse(Buffer.concat(data).toString('utf8'));
   check(value && typeof value==='object' && !Array.isArray(value));
   return value;
@@ -30,8 +35,18 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
     check(post||req.method==='GET');
     if(path==='/healthz')return send(200,{status:'ok'});
     if(path==='/v1/stats')return send(200,{online:lobby.sessions.size,in_game:[...lobby.sessions.values()].filter(s=>s.room?.match).length,open_games:lobby.list(41).channels.length,games_24h:0,games_total:0});
-    if(post&&path==='/v1/sessions'){
-      op='login';return send(200,lobby.login(await body(req),req.headers['vera-build']));
+    if(post&&(path==='/v1/sessions'||path.startsWith('/v1/accounts/'))){
+      // Only loopback nginx can reach this listener. It overwrites X-Real-IP.
+      const peer=req.headers['x-real-ip'];
+      const ip=typeof peer==='string'&&isIP(peer)?peer:req.socket.remoteAddress;
+      op='login';
+      const input=await body(req,2048);
+      if(path==='/v1/sessions'){
+        return send(200,await accounts.login(lobby,input,req.headers['vera-build'],ip));
+      }
+      op='account';
+      const route=path.slice('/v1/accounts/'.length);
+      return send(200,await accounts.request(lobby,route,input,ip));
     }
     const s=lobby.sessions.get(/^Bearer ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization??'')?.[1]);
     check(s,'unauthorized',401);
@@ -63,7 +78,9 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
     const status=Number.isInteger(e.status)?e.status:400;
     const code=e.status?e.code:'invalid_request';
     console.warn('rejected',op,status,code);
-    send(status,{error:{code,message:code==='no_account'?'Guest play only.':code}});
+    // Allow the client to translate these codes. Never echo request fields
+    // or a database error in the response or service journal.
+    send(status,{error:{code}});
   }
 });
 server.listen(8787,'127.0.0.1');

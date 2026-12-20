@@ -140,3 +140,38 @@ test('guests may take their own AI or yield their own RTS without replacing a hu
   assert.equal(validateChoices(o,'Player2',{row:2,observer:true,
     slot:{...o.launch.humans[2].slot,crew_leader:0}}),true);
 });
+
+test('a seated pilot and a spectator may request a different team, never another player’s seat',()=>{
+  const o=crew();
+  const h=o.launch.humans[1];
+  const move=code=>validateChoices(o,h.name,{row:1,observer:h.role==='Observer',slot:{...h.slot,crew_leader:code}});
+  assert.ok(move(239));
+  invalid(()=>move(224));
+  o.launch.options.teams=2;
+  assert.ok(move(225));
+  h.role='Observer';
+  assert.ok(move(224));
+  invalid(()=>move(226));
+  invalid(()=>move(239));
+});
+
+test('single campaign House allows one commander and four pilots without AI opponents',()=>{
+  const o=crew(5,false), l=o.launch;
+  l.opponents=[]; l.ai_player_count=0;
+  delete l.options.host_rules.coop;
+  l.selected_map_file='ALL01UMD.MAP';
+  o.observer_row=null;
+  o.map_metadata.player_capacity=5;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'f'.repeat(64),map_sha256:o.map_metadata.source_sha256,
+    effective_map_digest:o.map_metadata.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:names(o).map((player,i)=>({player,role:i?'FPS'+i:'RTS'}))};
+  assert.ok(validateStart(o,names(o)));
+  const bad=mutate=>{const x=structuredClone(o);mutate(x);invalid(()=>publish(x));};
+  bad(x=>x.campaign.playing_sources[1].role='RTS');
+  bad(x=>x.campaign.map_sha256='a'.repeat(64));
+  bad(x=>x.campaign.carry_over.map_stage=8);
+  bad(x=>x.launch.selected_map_file='other.map');
+  bad(x=>x.launch.humans[2].role='Observer');
+});
