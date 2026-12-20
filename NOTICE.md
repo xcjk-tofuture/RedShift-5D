@@ -1,4 +1,6 @@
-# RedShift-5D 1.0.0
+# RedShift-5D 1.0.1
+
+Version 1.0.1 improves forest rendering, campaign synchronization and room return, pilot and observer controls, vehicle steering, refinery deliveries, infantry animation, superweapon indicators and Windows taskbar icons.
 
 Version 1.0.0 integrates the campaign assistance and tactical AI changes developed in the Gemini worktree, including base management, mission protection, garrison orders and corrections to structure weapon origins. The same mission policy applies to Internet and LAN campaign commanders.
 
@@ -10,7 +12,7 @@ Independent modified desktop distribution, 2026-12-20. The upstream project is V
 
 Changes include direct FPS and third-person control, switching between tactical and unit views, cooperative multiplayer roles, lobby compatibility, water and terrain rendering, unit and combat effects, keyboard safety, automatic Boomer weapon selection, deployment handoff, Chrono Commando sabotage, and independent names, artwork and distribution settings.
 
-The modified code is licensed under the GNU General Public License version 3 with the applicable upstream additional terms. See LICENSE-GPL and LEGAL.md. The new RedShift-5D icon sources are in src/app and supplied under the same code license. This software comes without warranty. The source archive is provided with the executable.
+The modified code is licensed under the GNU General Public License version 3 with the applicable upstream additional terms. See LICENSE-GPL and LEGAL.md. The new RedShift-5D icon sources are in src/app and supplied under the same code license. This software comes without warranty. Download the matching source separately as RedShift-5D-1.0.1-source.zip from the client download page.
 
 This product includes software developed by the Ares Contributors. See LICENSES/Ares.txt.
 This product includes software developed by the Phobos Developers. See https://github.com/Phobos-developers/Phobos.
@@ -23,9 +25,11 @@ Red Alert and Command & Conquer are trademarks of Electronic Arts. Original game
 
 红移 5D 是基于 VERA20K 的独立桌面修改版。上游版权所有者为 Halvor Nikolai Rusten 和 VERA20K 贡献者，版权年份为 2026 年。本项目与上游开发者及 Electronic Arts 无隶属关系，未获得其赞助或背书。保留上游版权、许可和免责声明。[上游法律声明](LEGAL.md) 作为来源说明保留。
 
+1.0.1 改进密林渲染、战役同步与回房、FPS 席位与观战权限、车辆转向、矿车卸矿、步兵动作、超级武器就绪提示和 Windows 任务栏图标。
+
 1.0.0 合并了战役电脑运营和战术指令改进，涵盖基地管理、任务目标保护、驻军指令和建筑开火点。局域网与互联网战役使用相同的任务保护逻辑。此版本还包含第一与第三人称直控、战术视角切换、多人协作席位、持久账号、独立底盘转向、水体与地形表现、战斗特效、雷鸣潜艇自动选弹、部署交接及超时空突击队爆破。Windows 图标使用红移 5D 标志，版本号跟随软件包。
 
-修改版代码按 [GPLv3](LICENSE-GPL) 和适用的[上游附加条款](LEGAL.md) 提供。图标源文件随代码提供，适用同一代码许可。软件不提供担保。Windows 测试包附带对应源代码。
+修改版代码按 [GPLv3](LICENSE-GPL) 和适用的[上游附加条款](LEGAL.md) 提供。图标源文件随代码提供，适用同一代码许可。软件不提供担保。可在客户端下载页单独下载对应源码 RedShift-5D-1.0.1-source.zip。
 
 - 本项目包含 Ares 贡献者和 [Phobos 开发者](https://github.com/Phobos-developers/Phobos) 的工作。
 - Bink 解码器与 xBR 缩放器采用 FFmpeg 的部分代码，以 GPLv3 或更高版本分发。解码器版权属于 Peter Ross（2007–2011）、Daniel Verkamp（2009）及 Konstantin Shishkov（2009）。缩放器版权属于 Hyllian/Jararaca（2011–2012）及 Arwa Arif（2014）。
