@@ -3463,14 +3463,15 @@ impl Simulation {
             let steer = vz * ax - vx * az;
             let unit = self.substrate.entities.get_mut(id).expect("live pilot");
             let heading = unit.body_facing.current(binary_frame);
-            // Manual steering wins. A fixed barrel can line up even at
-            // rest, without converting mouse aim into a driving direction.
+            // Forward throttle steers toward the transmitted aim. A/D take
+            // priority. A reversing pilot can still aim an independent turret.
+            let follow_aim = throttle >= 0.20 && steer.abs() <= 0.20;
             let increment = u16::from(body_rot) * if speed_type == SpeedType::Track { 224 } else { 144 };
             let heading = if steer > 0.20 {
                 heading.wrapping_add(increment)
             } else if steer < -0.20 {
                 heading.wrapping_sub(increment)
-            } else if fixed_attack {
+            } else if follow_aim || fixed_attack {
                 let delta = i32::from(aim_facing.wrapping_sub(heading) as i16);
                 let limit = i32::from(increment).max(768);
                 heading.wrapping_add(delta.clamp(-limit,limit) as u16)
@@ -3479,7 +3480,15 @@ impl Simulation {
             };
             unit.body_facing.snap(heading, binary_frame);
             let [hx, hz] = Self::fps_hull_axis(heading);
-            let throttle = if throttle.abs() < 0.20 { 0. } else { throttle };
+            // Pivot first when the target is behind the vehicle. Ramp up
+            // speed through a tight turn and always drive along the tracks.
+            let throttle = if throttle.abs() < 0.20 {
+                0.
+            } else if follow_aim {
+                throttle * ((hx * ax + hz * az) * 2.0).clamp(0.0, 1.0)
+            } else {
+                throttle
+            };
             (hx * throttle, hz * throttle)
         } else {
             (vx, vz)

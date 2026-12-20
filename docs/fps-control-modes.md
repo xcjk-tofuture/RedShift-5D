@@ -19,8 +19,8 @@ with F or the fire button. The Siege Chopper must have a valid landing
 site to deploy. A deployed construction yard returns to RTS control.
 The Slave Miner keeps its pilot through deployment and packing up.
 
-In first or third person, tracked and wheeled vehicles use `W` and `S`
-for straight forward and reverse travel along the hull. `A` and `D` turn the
+In first or third person, hold `W` to steer tracked and wheeled vehicles toward
+the reticle. `S` reverses along the current heading. `A` and `D` turn the
 hull, either in place or while driving. The mouse aims an independent turret.
 A fixed gun pivots the chassis on attack and fires once aligned. Manual
 steering takes priority. Looking around by itself keeps the heading.
