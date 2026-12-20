@@ -180,6 +180,7 @@ struct SkipBallot {
     requested: bool,
     sent: bool,
     published: usize,
+    delivery: Option<(GlobalBatch, u64)>,
     tally: Option<(Point, usize)>,
     passed: bool,
 }
@@ -240,7 +241,7 @@ pub(crate) fn skip_status(state: &AppState) -> Option<(usize, usize, bool)> {
     ))
 }
 
-fn poll_skip(state: &mut AppState) {
+fn poll_skip(state: &mut AppState, now: u64) {
     let session = &state.match_state.session;
     let Some(local) = network_match::local_source(session) else {
         return;
@@ -253,13 +254,32 @@ fn poll_skip(state: &mut AppState) {
     let Some(b) = sync.barrier.as_ref() else {
         return;
     };
-    if !b.movie_pause || sync.skip.passed || !b.playing_sources.contains(&local) {
+    if !b.movie_pause || !b.playing_sources.contains(&local) {
         return;
     }
     let point = b.point;
     let Point { boundary, tick } = point;
     let threshold = b.playing_sources.len() / 2 + 1;
-    let send_vote = sync.skip.requested && !sync.skip.sent;
+    // Retain only the latest vote/tally. A reliable packet can expire
+    // during a long outage, even while the movie barrier remains active.
+    if let Some((batch, deadline)) = sync.skip.delivery {
+        if state
+            .match_state
+            .live_network
+            .as_ref()
+            .is_some_and(|live| live.global().batch_delivered(batch))
+        {
+            sync.skip.delivery = None;
+        } else if now >= deadline {
+            sync.skip.delivery = None;
+            if host {
+                sync.skip.published = 0;
+            } else {
+                sync.skip.sent = false;
+            }
+        }
+    }
+    let send_vote = sync.skip.requested && !sync.skip.sent && !sync.skip.passed;
     if host {
         if send_vote {
             sync.skip.record(local, point, &b.playing_sources);
@@ -278,34 +298,37 @@ fn poll_skip(state: &mut AppState) {
                 tick,
                 votes: count as u8,
             };
-            if !peers.is_empty()
-                && crate::app::lan_service::send_campaign_control(state, &peers, signal).is_none()
-            {
-                return;
-            }
+            let delivery = if peers.is_empty() {
+                None
+            } else {
+                let Some(CampaignControlSend::Queued(batch)) =
+                    crate::app::lan_service::send_campaign_control(state, &peers, signal)
+                else {
+                    return;
+                };
+                Some((batch, now.saturating_add(12_000)))
+            };
             let skip = &mut state.match_state.match_presentation.narrative_sync.skip;
+            skip.delivery = delivery;
             skip.report(point, count, peers.len() + 1);
             skip.published = count;
             log::info!("Campaign movie vote {boundary}: {count}/{threshold}");
         }
     } else if send_vote {
-        if crate::app::lan_service::send_campaign_control(
-            state,
-            &[host_source],
-            Signal::NarrativeSkipVote { boundary, tick },
-        )
-        .is_some()
+        if let Some(CampaignControlSend::Queued(batch)) =
+            crate::app::lan_service::send_campaign_control(
+                state,
+                &[host_source],
+                Signal::NarrativeSkipVote { boundary, tick },
+            )
         {
-            state
-                .match_state
-                .match_presentation
-                .narrative_sync
-                .skip
-                .sent = true;
+            let skip = &mut state.match_state.match_presentation.narrative_sync.skip;
+            skip.sent = true;
+            skip.delivery = Some((batch, now.saturating_add(12_000)));
         }
     }
     let sync = &mut state.match_state.match_presentation.narrative_sync;
-    if sync.skip.votes(point) >= threshold {
+    if !sync.skip.passed && sync.skip.votes(point) >= threshold {
         sync.skip.passed = true;
         // Preserve scripted pauses, radar messages and unrelated future clips.
         sync.clips
@@ -419,7 +442,7 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
         }
         return;
     }
-    poll_skip(state);
+    poll_skip(state, wall_ms);
     play_next_clip(state);
     finish_or_wait(state, chrono, wall_ms);
 }

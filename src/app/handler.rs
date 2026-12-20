@@ -1384,10 +1384,13 @@ impl ApplicationHandler for App {
                 // while a movie plays, exactly as on every other platform.
                 #[cfg(target_os = "android")]
                 if matches!(touch.phase, winit::event::TouchPhase::Started)
-                    && let Some(movie) = state.frontend.fullscreen_movie.as_mut()
+                    && state.frontend.fullscreen_movie.is_some()
                 {
-                    log::info!("Touch skipped the movie");
-                    movie.abort();
+                    if crate::app::match_runtime::narrative_sync::owns_fullscreen(state) {
+                        crate::app::match_runtime::narrative_sync::request_skip(state);
+                    } else if let Some(movie)=state.frontend.fullscreen_movie.as_mut() {
+                        movie.abort();
+                    }
                     state.platform.window.request_redraw();
                     return;
                 }

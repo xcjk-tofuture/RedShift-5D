@@ -1172,6 +1172,15 @@ the same installed series and matching builds.
 
 #### Cutscenes and stage changes
 
+Esc or Space requests a skip for the current fullscreen sequence. On LAN and
+WOL the reliable campaign channel carries a vote (tag 9) to the host. The
+host counts each admitted playing source once per boundary and simulation
+tick and broadcasts the tally (tag 10, first facts byte, remaining bytes
+zero). A strict majority ends the sequence for everyone. The existing
+readiness barrier still applies. Duplicate votes and old tallies cannot
+release the next cutscene. Watchers have no vote. Single-player playback
+ends locally without waiting for network input.
+
 Campaign controls share the existing global channel. Each record
 carries a stage attempt and either the LAN room scope or the authenticated WOL
 match identity. Stage and narrative aborts are sent directly over that route
