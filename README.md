@@ -1,6 +1,6 @@
 # RedShift-5D
 
-**0.9.1 · Windows x64 · 2026-12-20**
+**0.9.2 · Windows x64 · 2026-12-20**
 
 从二维战术地图切入三维战场。指挥官经营基地，队友直接接管战场上的单位。一个阵营由一名真人或电脑负责运营，可再加入最多四名 FPS 玩家。不同阵营仍可结盟。
 
@@ -68,4 +68,4 @@ cargo +stable-x86_64-pc-windows-gnu build --locked --profile fast --bin RedShift
 
 ## Source and licensing
 
-Use your own licensed game installation. The desktop build requires the stable Rust toolchain. The command above builds the Windows client directly from the source archive, without a Git checkout. Set ra2_dir in config.toml to your game directory. The companion source archive is RedShift-5D-0.9.1-source.zip. This distribution is provided without warranty.
+Use your own licensed game installation. The desktop build requires the stable Rust toolchain. The command above builds the Windows client directly from the source archive, without a Git checkout. Set ra2_dir in config.toml to your game directory. The companion source archive is RedShift-5D-0.9.2-source.zip. This distribution is provided without warranty.

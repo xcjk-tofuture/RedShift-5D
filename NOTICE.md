@@ -1,4 +1,6 @@
-# RedShift-5D 0.9.1
+# RedShift-5D 0.9.2
+
+Windows release artwork and both taskbar variants use the original RedShift-5D mark. Windows version fields follow the package version.
 
 The December 20 update adds single-side campaign rooms, persistent lobby accounts, revised player seats and independent hull steering. Campaign files are read from each player’s own installation.
 

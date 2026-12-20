@@ -36,13 +36,27 @@ impl WindowIcon {
     }
 
     fn icon(&self) -> Option<Icon> {
-        Icon::from_rgba(
-            self.rgba.as_raw().clone(),
-            self.rgba.width(),
-            self.rgba.height(),
-        )
-        .inspect_err(|err| log::warn!("Window icon rejected: {err}"))
-        .ok()
+        #[cfg(windows)]
+        let pixels =
+            image::imageops::resize(&self.rgba, 24, 24, image::imageops::FilterType::Lanczos3);
+        #[cfg(not(windows))]
+        let pixels = &self.rgba;
+        Self::from_pixels(&pixels)
+    }
+
+    // WM_SETICON has two slots. Supply a crisp large image to the taskbar
+    // instead of reusing a title-bar bitmap on high-DPI displays.
+    #[cfg(windows)]
+    fn taskbar(&self) -> Option<Icon> {
+        let pixels =
+            image::imageops::resize(&self.rgba, 64, 64, image::imageops::FilterType::Lanczos3);
+        Self::from_pixels(&pixels)
+    }
+
+    fn from_pixels(pixels: &image::RgbaImage) -> Option<Icon> {
+        Icon::from_rgba(pixels.as_raw().clone(), pixels.width(), pixels.height())
+            .inspect_err(|err| log::warn!("Window icon rejected: {err}"))
+            .ok()
     }
 
     /// The window icon, and on Windows the taskbar icon. winit ignores both on
@@ -54,7 +68,7 @@ impl WindowIcon {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes.with_taskbar_icon(Some(icon.clone()))
+            attributes.with_taskbar_icon(self.taskbar().or_else(|| Some(icon.clone())))
         };
         attributes.with_window_icon(Some(icon))
     }
@@ -66,7 +80,7 @@ impl WindowIcon {
             #[cfg(windows)]
             {
                 use winit::platform::windows::WindowExtWindows;
-                window.set_taskbar_icon(Some(icon.clone()));
+                window.set_taskbar_icon(self.taskbar().or_else(|| Some(icon.clone())));
             }
             window.set_window_icon(Some(icon));
         }

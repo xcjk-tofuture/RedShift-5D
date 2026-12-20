@@ -1,6 +1,6 @@
 [package]
 name = "redshift-5d"
-version = "0.9.1"
+version = "0.9.2"
 license = "GPL-3.0-only"
 default-run = "RedShift-5D"
 edition = "2024"
