@@ -577,8 +577,13 @@ impl App {
         window.set_cursor_visible(false);
         #[cfg(windows)]
         if show_when_placed {
+            super::window_icon::WindowIcon::install_class_icons(&window);
             black_window_background(&window, true);
             window.set_visible(true);
+            // Refresh the shell button once the hidden startup window is shown.
+            if let Some(icon) = &window_icon {
+                icon.show_on(&window);
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(icon) = &window_icon {

@@ -68,9 +68,51 @@ impl WindowIcon {
         #[cfg(windows)]
         let attributes = {
             use winit::platform::windows::WindowAttributesExtWindows;
-            attributes.with_taskbar_icon(self.taskbar().or_else(|| Some(icon.clone())))
+            attributes
+                .with_class_name("RedShift5D.GameWindow")
+                .with_taskbar_icon(self.taskbar().or_else(|| Some(icon.clone())))
         };
         attributes.with_window_icon(Some(icon))
+    }
+
+    /// Explorer can consult the class before the per-window icons are available.
+    /// Keep both class slots valid for the lifetime of the executable module.
+    #[cfg(windows)]
+    pub(super) fn install_class_icons(window: &Window) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GCLP_HICON, GCLP_HICONSM, GWLP_HINSTANCE, GetSystemMetrics, GetWindowLongPtrW,
+            IMAGE_ICON, LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+            SetClassLongPtrW,
+        };
+        let Ok(handle) = window.window_handle() else { return };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+        let hwnd = handle.hwnd.get() as *mut std::ffi::c_void;
+        // SAFETY: the UI thread owns this live HWND. The executable embeds icon
+        // group 1. MAKEINTRESOURCEW(1) is a resource identifier, not a string.
+        // LR_SHARED leaves ownership with Windows across window recreation.
+        unsafe {
+            let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as *mut std::ffi::c_void;
+            if module.is_null() {
+                return;
+            }
+            for (slot, width, height) in [
+                (GCLP_HICON, SM_CXICON, SM_CYICON),
+                (GCLP_HICONSM, SM_CXSMICON, SM_CYSMICON),
+            ] {
+                let icon = LoadImageW(
+                    module,
+                    1usize as *const u16,
+                    IMAGE_ICON,
+                    GetSystemMetrics(width),
+                    GetSystemMetrics(height),
+                    LR_SHARED,
+                );
+                if !icon.is_null() {
+                    SetClassLongPtrW(hwnd, slot, icon as isize);
+                }
+            }
+        }
     }
 
     /// [`Self::apply`] and [`Self::set_dock_icon`] for a window that is already
