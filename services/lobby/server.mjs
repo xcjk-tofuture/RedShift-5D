@@ -14,6 +14,8 @@ if(!/^[\da-f]{64}$/i.test(hex)||!isIPv4(ip)||!/^\d+$/.test(port)||!+port||+port>
   throw new Error('Bad lobby configuration');
 const accounts=new Accounts(env.VERA_ACCOUNT_DB);
 const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD,env.VERA_LEGACY_BUILD,accounts);
+// Keep the previously distributed same-version client available in isolated rooms.
+if(env.VERA_PREVIOUS_PATCH) lobby.builds.add(env.VERA_PREVIOUS_PATCH);
 setInterval(()=>lobby.sweep(),5000).unref();
 
 async function body(req,limit=65536) {

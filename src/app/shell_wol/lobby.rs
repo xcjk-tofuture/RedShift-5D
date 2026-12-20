@@ -1530,9 +1530,9 @@ fn refill_games(state: &mut AppState) {
                 row.text = heading;
             }
             let badge = if channel.game_flags & GAME_STOCK_CAMPAIGN != 0 {
-                "[战役] "
+                "[战役模式] "
             } else {
-                "[经典] "
+                "[精简模式] "
             };
             row.text.insert_str(0, badge);
         }

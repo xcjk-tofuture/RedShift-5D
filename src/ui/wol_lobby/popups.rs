@@ -30,6 +30,7 @@ pub(crate) const CREATE_RANKED: u16 = 0x7FF1;
 /// VERA's online popup's Watching box (no gamemd control).
 pub(crate) const CREATE_WATCHING: u16 = 0x7FF2;
 pub(crate) const CREATE_CAMPAIGN: u16 = 0x7FF3;
+pub(crate) const CAMPAIGN_CAPTION: u16 = 0x7FD3;
 /// VERA's online popup's Max players trackbar and Allow spectators box.
 pub(crate) const CREATE_PLAYERS: u16 = 0x7FE0;
 pub(crate) const CREATE_SPECTATORS: u16 = 0x7FE1;
@@ -47,14 +48,13 @@ pub(crate) const STATUS: u16 = 0x695;
 /// `0xC3`'s boxes and their captions; VERA's online popup shows each
 /// caption as a title left of its box ([`TITLE`] + the box's index) and
 /// the box's value beside it.
-pub(crate) const BOXES: [(u16, &str); 7] = [
+pub(crate) const BOXES: [(u16, &str); 6] = [
     (CREATE_CLAN, "GUI:BattleClanTournament"),
     (CREATE_LIMIT, "WOL:LimitScreenResolution"),
     (CREATE_OBSERVE, "GUI:Observe"),
     (CREATE_SPECTATORS, "VERA:AllowSpectators"),
     (CREATE_RANKED, "VERA:RankedGame"),
     (CREATE_WATCHING, "VERA:Watching"),
-    (CREATE_CAMPAIGN, "GUI:GameType"),
 ];
 pub(crate) const TITLE: u16 = 0x7FD8;
 
@@ -215,7 +215,10 @@ fn popup_spec(create: bool, room: Option<RoomLimits>) -> NodeSpec {
                     .with(Prop::ByteOnly, Value::Bool(true))
                     .with(Prop::Rejected, Value::Text(c1)),
             )
-            .children([CREATE_RANKED, CREATE_WATCHING, CREATE_CAMPAIGN].map(checkbox))
+            .children([CREATE_RANKED, CREATE_WATCHING].map(checkbox))
+            .children(crate::ui::room_limits::mode_widgets(
+                CAMPAIGN_CAPTION, CREATE_CAMPAIGN, ShellAlign::V_CENTER,
+            ))
             .children(crate::ui::room_limits::widgets(
                 limits,
                 CREATE_PLAYERS,
@@ -230,7 +233,6 @@ fn popup_spec(create: bool, room: Option<RoomLimits>) -> NodeSpec {
                     CREATE_NAME,
                     CREATE_RANKED,
                     CREATE_WATCHING,
-                    CREATE_CAMPAIGN,
                 ]
                 .map(|id| {
                     let label = NodeSpec::new(NodeKind::Text)
@@ -278,6 +280,7 @@ pub(crate) fn create_rect(layout: &WolCreateGameLayout, id: u16) -> Option<RectP
         PASSWORD_CAPTION => return Some(layout.password_label),
         PLAYERS_CAPTION => return layout.room.map(|room| room.players_label),
         NAME_CAPTION => return layout.name.map(|(caption, _)| caption),
+        CAMPAIGN_CAPTION => return layout.campaign_label,
         STATUS => return Some(layout.status),
         POPUP_OK => Some(layout.ok),
         POPUP_CANCEL => Some(layout.cancel),
@@ -401,6 +404,9 @@ impl WolLobbyState {
 
     /// Box `id` is checked in the popup.
     pub(crate) fn popup_checked(&self, id: u16) -> bool {
+        if id == CREATE_CAMPAIGN {
+            return self.popup.is_some() && self.int(id, Prop::Selected) == Some(1);
+        }
         self.popup.is_some() && self.flag(id, Prop::Checked) == Some(true)
     }
 
@@ -449,6 +455,9 @@ impl WolLobbyState {
         let ranked = self.popup_checked(CREATE_RANKED);
         let Some(popup) = self.popup.as_mut() else { return };
         let Some(watching) = popup.watching() else { return };
+        if stock == popup.classic.is_some() {
+            return;
+        }
         let (limits, ranked, watching) = if stock {
             popup.classic = Some((current, ranked, watching));
             (RoomLimits { players: 5, spectators: false }, false, RoomWatching::Off)
@@ -551,8 +560,21 @@ mod tests {
     fn stock_campaign_switch_limits_people_and_restores_classic_before_submit() {
         let limits = RoomLimits { players: 12, spectators: true };
         let mut popup = create(1024, false, 0, true, Some((limits, "Coop", true, RoomWatching::Live)));
-        assert!(toggle(&mut popup, CREATE_CAMPAIGN));
+        let click = |lobby: &mut WolLobbyState, rect: RectPx| {
+            let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+            lobby.pointer(x, y, Some(true));
+            lobby.pointer(x, y, Some(false));
+        };
+        let mode = popup.node(CREATE_CAMPAIGN).unwrap();
+        let layout = crate::ui::shell::modal::wol_create_game_layout(800, 600, true);
+        assert_eq!(popup.int(CREATE_CAMPAIGN, Prop::Selected), Some(0));
+        click(&mut popup, layout.campaign.unwrap());
+        let list = popup.gui.combo_drop_down(mode).unwrap().popup;
+        click(&mut popup, list.row_rect(1).unwrap());
+        assert!(popup.popup_checked(CREATE_CAMPAIGN));
+        assert!(popup.gui.combo_drop_down(mode).is_none());
         assert!(!popup.popup_enabled(CREATE_PLAYERS));
+        assert!(!popup.popup_enabled(CREATE_SPECTATORS));
         assert!(matches!(
             popup.popup_activate(POPUP_OK),
             Some(WolPopupAction::CreateConfirmed {
@@ -561,7 +583,10 @@ mod tests {
                 watching: Some(RoomWatching::Off), ..
             })
         ));
-        assert!(toggle(&mut popup, CREATE_CAMPAIGN));
+        click(&mut popup, layout.campaign_label.unwrap());
+        let list = popup.gui.combo_drop_down(mode).unwrap().popup;
+        click(&mut popup, list.row_rect(0).unwrap());
+        assert!(!popup.popup_checked(CREATE_CAMPAIGN));
         assert!(popup.popup_enabled(CREATE_PLAYERS));
         assert_eq!(popup.room_limits(), Some(limits));
         assert!(popup.popup_checked(CREATE_RANKED));

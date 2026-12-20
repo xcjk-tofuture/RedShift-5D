@@ -33,7 +33,8 @@ fn paint_create_box(
     overlay: &mut ShellFrameOverlay,
 ) {
     use crate::app::shell_lan::{
-        CANCEL, MODAL, OK, ROOM_CAMPAIGN, ROOM_PLAYERS, ROOM_PLAYERS_CAPTION, ROOM_SPECTATORS,
+        CANCEL, MODAL, OK, ROOM_CAMPAIGN, ROOM_MODE_CAPTION, ROOM_PLAYERS, ROOM_PLAYERS_CAPTION,
+        ROOM_SPECTATORS,
     };
     let layout = crate::app::shell_lan::create_box_layout(state);
     overlay.controls.extend(super::wol_lobby::online_box(
@@ -51,13 +52,20 @@ fn paint_create_box(
         ROOM_PLAYERS,
         ROOM_PLAYERS_CAPTION,
         ROOM_SPECTATORS,
+        ROOM_MODE_CAPTION,
         ROOM_CAMPAIGN,
     ];
-    let style = super::gui_paint::GuiStyle::popup();
+    let art = |id| (id == i32::from(ROOM_MODE_CAPTION)).then_some(super::gui_paint::ButtonArt::Caption);
+    let style = super::gui_paint::GuiStyle {
+        art_of: Some(&art),
+        ..super::gui_paint::GuiStyle::popup()
+    };
     let widgets =
         super::gui_paint::paint_gui_ids(state, controller.gui(), root, ids, layout.scale, style);
     overlay.controls.extend(widgets.controls);
+    overlay.controls.extend(widgets.popup);
     overlay.texts.extend(widgets.texts);
+    overlay.texts.extend(widgets.popup_texts);
 }
 
 pub(crate) fn render_lan_lobby(
@@ -178,7 +186,7 @@ pub(crate) fn render_lan_lobby(
                             } else {
                                 let campaign = state.match_state.lan_service.as_ref()
                                     .is_some_and(|service| service.stock_campaign_game(game.id));
-                                let badge = if campaign { "[战役]" } else { "[经典]" };
+                                let badge = if campaign { "[战役模式]" } else { "[精简模式]" };
                                 yellow(format!("{badge} {title}"))
                             }
                         }

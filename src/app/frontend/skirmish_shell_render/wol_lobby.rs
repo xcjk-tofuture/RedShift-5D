@@ -410,14 +410,12 @@ pub(crate) fn paint_wol_lobby_popup(
             .zip(TITLE..)
             .find(|((control, _), title)| i32::from(*control) == id || i32::from(*title) == id)
     };
-    // Online, a box shows its value beside it: Yes or No, or Watching's.
+    let mode_open = ui.node(CREATE_CAMPAIGN)
+        .is_some_and(|node| ui.gui().combo_drop_down(node).is_some());
+    // The drop-down occupies the status strip until the choice is made.
     let text_of = |id: i32| match u16::try_from(id).ok()? {
+        STATUS if mode_open => Some(String::new()),
         STATUS => Some(status.to_owned()),
-        CREATE_CAMPAIGN if modern => Some(if ui.popup_checked(CREATE_CAMPAIGN) {
-            "战役 · 1 RTS + 4 FPS"
-        } else {
-            "经典"
-        }.to_owned()),
         CREATE_WATCHING if modern => {
             let key = popup.watching()?.label_key();
             Some(state.csf_label(key, key))
@@ -443,7 +441,9 @@ pub(crate) fn paint_wol_lobby_popup(
             .and_then(|id| u16::try_from(id).ok())
             .is_some_and(|id| ui.popup_caret_visible(id))
     };
+    let art = |id| (id == i32::from(CAMPAIGN_CAPTION)).then_some(ButtonArt::Caption);
     let style = GuiStyle {
+        art_of: Some(&art),
         text_of: Some(&text_of),
         enabled_of: Some(&enabled_of),
         caret_of: Some(&caret_of),
@@ -476,6 +476,13 @@ pub(crate) fn paint_wol_lobby_popup(
         .controls
         .extend(paint_ids(sprites.collect::<Vec<_>>()).controls);
     paint.texts = paint_ids(texts.collect::<Vec<_>>()).texts;
+    if modern && popup.create.is_some() {
+        let mode = paint_ids(vec![CAMPAIGN_CAPTION, CREATE_CAMPAIGN]);
+        paint.controls.extend(mode.controls);
+        paint.controls.extend(mode.popup);
+        paint.texts.extend(mode.texts);
+        paint.texts.extend(mode.popup_texts);
+    }
     paint
 }
 
