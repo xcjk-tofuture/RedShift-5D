@@ -186,7 +186,7 @@ fn start(
     request: &MapPictureRequest,
     mod_args: &[std::ffi::OsString],
 ) -> Result<std::process::Child> {
-    let executable = std::env::current_exe().context("find VERA20k's executable")?;
+    let executable = std::env::current_exe().context("find RedShift-5D's executable")?;
     let mut command = std::process::Command::new(executable);
     command
         .args(request.args())

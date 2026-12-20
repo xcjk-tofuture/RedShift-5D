@@ -1,7 +1,7 @@
 //! Hot-reloaded 3D muzzle origin & unit-model first-person camera calibration.
 //!
 //! Reads `assets_3d/unit_3d_calibration.json` from the active 3D asset root
-//! (default `F:/Vera20k3DAssets/assets_3d/unit_3d_calibration.json`).
+//! configured by the local game profile.
 //! All coordinates use RA2 VXL local units `(vx, vy, vz)` where:
 //! - `+vx` = forward along the unit / turret / barrel
 //! - `+vy` = left

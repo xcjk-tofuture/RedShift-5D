@@ -2455,6 +2455,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "redshift-5d"
+version = "0.9.0-beta"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64 0.22.1",
+ "bytemuck",
+ "console_error_panic_hook",
+ "console_log",
+ "getrandom 0.3.4",
+ "glam",
+ "icu_locale_core",
+ "icu_plurals",
+ "image",
+ "js-sys",
+ "libc",
+ "log",
+ "mimalloc",
+ "naga",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "parley",
+ "raw-window-handle",
+ "rayon",
+ "ring",
+ "rodio",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1 0.10.6",
+ "smol_str",
+ "swash",
+ "sys-locale",
+ "thiserror 2.0.18",
+ "tungstenite",
+ "ureq",
+ "vera20k-core",
+ "vera20k-gui",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-rayon",
+ "web-sys",
+ "webpki-roots",
+ "wgpu",
+ "windows",
+ "windows-sys 0.61.2",
+ "winit",
+ "winresource",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3261,58 +3313,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
-name = "vera20k"
-version = "0.4.1"
-dependencies = [
- "anyhow",
- "arboard",
- "base64 0.22.1",
- "bytemuck",
- "console_error_panic_hook",
- "console_log",
- "getrandom 0.3.4",
- "glam",
- "icu_locale_core",
- "icu_plurals",
- "image",
- "js-sys",
- "libc",
- "log",
- "mimalloc",
- "naga",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "parley",
- "raw-window-handle",
- "rayon",
- "ring",
- "rodio",
- "rustls",
- "serde",
- "serde_json",
- "sha1 0.10.6",
- "smol_str",
- "swash",
- "sys-locale",
- "thiserror 2.0.18",
- "tungstenite",
- "ureq",
- "vera20k-core",
- "vera20k-gui",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasm-bindgen-rayon",
- "web-sys",
- "webpki-roots",
- "wgpu",
- "windows",
- "windows-sys 0.61.2",
- "winit",
- "winresource",
-]
-
-[[package]]
 name = "vera20k-android"
 version = "0.4.1"
 dependencies = [
@@ -3321,13 +3321,13 @@ dependencies = [
  "jni 0.21.1",
  "log",
  "ndk-context",
- "vera20k",
+ "redshift-5d",
  "winit",
 ]
 
 [[package]]
 name = "vera20k-core"
-version = "0.4.1"
+version = "0.9.0-beta"
 dependencies = [
  "anyhow",
  "bytemuck",

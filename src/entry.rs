@@ -54,7 +54,7 @@ pub fn init_logging() -> Option<PathBuf> {
 /// The start-up banner: build identity, compiled capabilities, log location.
 pub fn log_banner(log_path: Option<&Path>) {
     log::info!(
-        "VERA20k {} starting ({}/{})",
+        "RedShift-5D {} starting ({}/{})",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -196,7 +196,7 @@ fn run_with(
                 crate::util::single_instance::SingleInstance::Acquired(guard) => Some(guard),
                 crate::util::single_instance::SingleInstance::AlreadyRunning => {
                     anyhow::bail!(
-                        "cannot start an external session or replay while another VERA20k instance is running"
+                        "cannot start an external session or replay while another RedShift-5D instance is running"
                     );
                 }
             }
@@ -266,7 +266,7 @@ fn run_with(
     let spawn_status = app.finish_spawn_launch();
     app.finish_capture()?;
 
-    log::info!("VERA20k shut down cleanly");
+    log::info!("RedShift-5D shut down cleanly");
     Ok(spawn_status.unwrap_or(0))
 }
 
@@ -275,7 +275,7 @@ fn run_with(
 /// down in the ordinary way starts the next one when the Mods page asked.
 pub fn finish(result: Result<i32>) -> Result<()> {
     if let Err(error) = &result {
-        log::error!("VERA20k exited with an error: {error:#}");
+        log::error!("RedShift-5D exited with an error: {error:#}");
     }
     log::logger().flush();
     // docs/spawn.md: a `-SPAWN` launch exits with its result's status.

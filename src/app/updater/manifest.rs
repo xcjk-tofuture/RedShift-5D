@@ -50,7 +50,7 @@ impl Version {
 
     /// This program's version.
     pub(crate) fn current() -> Self {
-        Self::parse(env!("CARGO_PKG_VERSION"))
+        Self::parse(crate::app::numeric_package_version())
             .expect("Cargo.toml holds a MAJOR.MINOR.PATCH version")
     }
 }

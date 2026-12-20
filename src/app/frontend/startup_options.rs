@@ -318,7 +318,7 @@ fn scan_i32(text: &str) -> (Option<i32>, &str) {
 /// result yet, so advertising them would promise behaviour that does not exist.
 pub fn usage_text() -> String {
     [
-        "Usage: vera20k [options]",
+        "Usage: RedShift-5D [options]",
         "",
         "  -CD             Use the wildcard media-archive branch.",
         "  -WIN            No effect: full screen is a choice on the Options page.",

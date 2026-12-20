@@ -7,8 +7,7 @@
 //! Version or Later, beside what changed (`notes`). Update downloads it with
 //! progress in the box, checks its size and SHA-256, installs it and restarts
 //! into it. A release this program cannot install, after an updater or key
-//! change, is offered the same way as a download by hand: from vera20k.org,
-//! or after a key change from the GitHub releases (`manifest::Offer`).
+//! change, is offered the same way as a download by hand (`manifest::Offer`).
 //! Nothing is asked during a match, and a check that fails, offline
 //! included, stays silent. Vera Options' Check for Updates checks when the
 //! player asks, offers a skipped version too, and says what it found, a
@@ -30,7 +29,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use crate::app::App;
 use crate::app::frontend::state::ShellMessageBoxPurpose;
 use crate::app::state::AppState;
-use crate::app::web_link::{DOWNLOAD_PAGE, open_in_browser};
 use crate::ui::shell::modal::ShellBox;
 use crate::util::time::{Duration, Instant};
 
@@ -45,10 +43,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// its runners have no retail game data, so no main menu to ask on, and the
 /// test build updates as soon as it finds a release it can install.
 const UNATTENDED: bool = option_env!("VERA20K_UPDATE_UNATTENDED").is_some();
-
-/// Where [`Offer::NewKey`] sends the player: not vera20k.org, whose download
-/// links follow the download server's `latest.json`.
-const GITHUB_RELEASES: &str = "https://github.com/YuriPlanet/vera20k/releases";
 
 /// The updater's single owner of its progress through one run of the game.
 #[derive(Default)]
@@ -78,7 +72,7 @@ impl Updater {
     /// said this version is behind.
     fn found(&mut self, package: Package, offer: Offer, skipped: Option<Version>) {
         self.phase = if skipped == Some(offer.version()) && !self.lobby_outdated {
-            log::info!("Updater: VERA20k {} was skipped", offer.version());
+            log::info!("Updater: RedShift-5D {} was skipped", offer.version());
             Phase::Finished
         } else {
             Phase::Found { package, offer }
@@ -138,7 +132,7 @@ pub(crate) fn poll(state: &mut AppState) -> Option<Instant> {
                     Offer::Manual { .. } => "needs a download by hand",
                     Offer::NewKey { .. } => "is signed by another key",
                 };
-                log::info!("Updater: VERA20k {} {what}", offer.version());
+                log::info!("Updater: RedShift-5D {} {what}", offer.version());
                 if asked {
                     state.frontend.updater.phase = Phase::Offered { package, offer };
                     // The checking box gives way to the offer.
@@ -259,7 +253,7 @@ pub(crate) fn poll(state: &mut AppState) -> Option<Instant> {
 /// Start the check when this is a release build running from its package;
 /// otherwise the label of what Check for Updates says instead.
 fn start(asked: bool) -> Result<Phase, &'static str> {
-    if option_env!("VERA20K_COMMIT").is_none_or(str::is_empty) {
+    if !fetch::configured() || option_env!("VERA20K_COMMIT").is_none_or(str::is_empty) {
         return Err("VERA:UpdateFromSource");
     }
     let (Some(platform), Some(package)) = (manifest::platform(), install::package()) else {
@@ -408,8 +402,9 @@ pub(crate) fn answer_offer(state: &mut AppState, answer: usize) {
     state.frontend.updater.phase = Phase::Finished;
     match (answer, offer) {
         (0, Offer::Update(release)) => download(state, package, release),
-        (0, Offer::Manual { .. }) => open_in_browser(DOWNLOAD_PAGE),
-        (0, Offer::NewKey { .. }) => open_in_browser(GITHUB_RELEASES),
+        (0, Offer::Manual { .. } | Offer::NewKey { .. }) => {
+            show_notice(state, crate::i18n::tr("VERA:UpdateByHand"));
+        }
         (2, offer @ (Offer::Update(_) | Offer::Manual { .. })) => {
             let profile = &mut state.persistence.options_profile;
             profile.skipped_update = offer.version().to_string();
@@ -515,7 +510,7 @@ fn restart(state: &mut AppState, release: &Release, finish: &mut Command) {
             // The macOS and Linux helper starts the new version when its
             // standard input ends, which this process's exit closes.
             std::mem::forget(child);
-            log::info!("Updater: restarting into VERA20k {}", release.version);
+            log::info!("Updater: restarting into RedShift-5D {}", release.version);
             App::confirm_quit(state);
         }
         Err(error) => {

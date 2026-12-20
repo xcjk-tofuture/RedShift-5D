@@ -19,7 +19,7 @@
 /// the native name would make either process treat the other as a second copy
 /// of itself. VERA-internal deviation; the native gate's shape is unchanged.
 #[cfg(windows)]
-const INSTANCE_MUTEX_NAME: &str = "VERA20K-SINGLE-INSTANCE";
+const INSTANCE_MUTEX_NAME: &str = "REDSHIFT-5D-SINGLE-INSTANCE";
 
 /// `ERROR_ALREADY_EXISTS` — the only status native treats as "another copy owns
 /// the gate". Every other failure falls through into a normal launch.

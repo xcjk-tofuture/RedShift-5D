@@ -145,6 +145,23 @@ pub(crate) mod web_link;
 mod window_icon;
 pub(crate) mod worker;
 
+/// Numeric version for the updater and mod minimum-version checks only.
+/// Protocols and saved metadata keep the full Cargo prerelease version.
+fn numeric_package_version() -> &'static str {
+    env!("CARGO_PKG_VERSION").split('-').next().unwrap_or_default()
+}
+
+macro_rules! desktop_stamp {
+    ($suffix:literal) => {
+        concat!(
+            "RedShift-5D ",
+            env!("CARGO_PKG_VERSION_MAJOR"), ".",
+            env!("CARGO_PKG_VERSION_MINOR"), ".",
+            env!("CARGO_PKG_VERSION_PATCH"), " Beta", $suffix
+        )
+    };
+}
+
 /// Main window title. The single-instance gate finds a running copy's window by
 /// this exact title, so `main` hands the same constant to
 /// `util::single_instance::acquire`.
@@ -153,20 +170,20 @@ pub const WINDOW_TITLE: &str = match (
     crate::rules::NPATCH_ENABLED,
     crate::rules::NPBUG_ENABLED,
 ) {
-    (true, true, false) => "VERA20K [Phobos+NPatch]",
-    (true, false, false) => "VERA20K [Phobos]",
-    (false, true, false) => "VERA20K [NPatch]",
-    (false, false, false) => "VERA20K",
-    (true, true, true) => "VERA20K [Phobos+NPatch+NPBug]",
-    (true, false, true) => "VERA20K [Phobos+NPBug]",
-    (false, true, true) => "VERA20K [NPatch+NPBug]",
-    (false, false, true) => "VERA20K [NPBug]",
+    (true, true, false) => desktop_stamp!(" [Phobos+NPatch]"),
+    (true, false, false) => desktop_stamp!(" [Phobos]"),
+    (false, true, false) => desktop_stamp!(" [NPatch]"),
+    (false, false, false) => BUILD_STAMP,
+    (true, true, true) => desktop_stamp!(" [Phobos+NPatch+NPBug]"),
+    (true, false, true) => desktop_stamp!(" [Phobos+NPBug]"),
+    (false, true, true) => desktop_stamp!(" [NPatch+NPBug]"),
+    (false, false, true) => desktop_stamp!(" [NPBug]"),
 };
 
 /// Identity stamp shared by the status screen and the telemetry capture. Not a
 /// retail build string, and not the tactical view's version description —
 /// that one is Phobos's own text ([`phobos_version`]).
-pub(crate) const BUILD_STAMP: &str = concat!("VERA20K ", env!("CARGO_PKG_VERSION"));
+pub(crate) const BUILD_STAMP: &str = desktop_stamp!("");
 
 pub(crate) use shell_random_map::RandomMapGenerationRetention;
 pub(crate) use state::{AppState, PlatformState, reset_scenario_exit_runtime};

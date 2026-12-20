@@ -40,7 +40,7 @@ where
         let path = PathBuf::from(args.next().context("--replay-verify needs a replay file")?);
         ensure!(
             args.next().as_deref() == Some(OsStr::new("--ra2-dir")),
-            "usage: vera20k --replay-verify <replay.json> --ra2-dir <retail-directory>"
+            "usage: RedShift-5D --replay-verify <replay.json> --ra2-dir <retail-directory>"
         );
         let retail_dir = PathBuf::from(args.next().context("--ra2-dir needs a retail directory")?);
         ensure!(
@@ -96,7 +96,7 @@ where
     Some((|| {
         let path = PathBuf::from(
             args.next()
-                .context("usage: vera20k --check-language <vera20k.<tag>.ini>")?,
+                .context("usage: RedShift-5D --check-language <vera20k.<tag>.ini>")?,
         );
         ensure!(args.next().is_none(), "--check-language takes one file");
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
@@ -124,7 +124,7 @@ where
         return None;
     }
     Some((|| {
-        ensure!(args.next().is_none(), "usage: vera20k --version");
+        ensure!(args.next().is_none(), "usage: RedShift-5D --version");
         print_version()
     })())
 }
@@ -156,7 +156,7 @@ where
     let args: Vec<OsString> = args.collect();
     if args.iter().any(|arg| arg == OsStr::new("--version")) {
         return Some((|| {
-            ensure!(args.len() == 1, "usage: vera20k --probe --version");
+            ensure!(args.len() == 1, "usage: RedShift-5D --probe --version");
             print_version()
         })());
     }
@@ -190,7 +190,7 @@ where
 fn parse_probe_args(
     args: impl Iterator<Item = OsString>,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
-    const USAGE: &str = "usage: vera20k --probe [--ra2-dir <retail-directory>] [--map <map-file>]";
+    const USAGE: &str = "usage: RedShift-5D --probe [--ra2-dir <retail-directory>] [--map <map-file>]";
     let mut args = args;
     let (mut ra2_dir, mut map) = (None, None);
     while let Some(flag) = args.next() {
@@ -253,7 +253,7 @@ enum GenerateMapInput {
 fn parse_generate_map_args(
     args: impl Iterator<Item = OsString>,
 ) -> Result<(GenerateMapInput, PathBuf)> {
-    const USAGE: &str = "usage: vera20k --generate-map (--code <VR1-…> | --sed <file>) \
+    const USAGE: &str = "usage: RedShift-5D --generate-map (--code <VR1-…> | --sed <file>) \
                          --output <map-file> [--no-mod]";
     let mut args = args;
     let (mut input, mut output) = (None, None);
@@ -343,7 +343,7 @@ fn parse_replay_args(args: Vec<OsString>) -> Result<AppLaunchMode> {
     let path = PathBuf::from(args.next().context("--replay needs a replay file")?);
     ensure!(
         args.next().as_deref() == Some(OsStr::new("--ra2-dir")),
-        "usage: vera20k --replay <replay.json> --ra2-dir <retail-directory> [--replay-capture <new.png>]"
+        "usage: RedShift-5D --replay <replay.json> --ra2-dir <retail-directory> [--replay-capture <new.png>]"
     );
     let retail_dir = PathBuf::from(args.next().context("--ra2-dir needs a retail directory")?)
         .canonicalize()

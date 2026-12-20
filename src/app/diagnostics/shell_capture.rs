@@ -1406,7 +1406,7 @@ where
     };
     ensure!(
         first == CAPTURE_FLAG,
-        "unknown argument {:?}; ordinary VERA20k launch takes no arguments",
+        "unknown argument {:?}; ordinary RedShift-5D launch takes no arguments",
         first
     );
 

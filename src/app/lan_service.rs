@@ -1911,7 +1911,7 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .accept_setup_keepalive(&state.match_state.session, &incoming, &message, now)?;
                 let differs = match keepalive {
                     SetupKeepalive::OtherBuild(name) => Some(format!(
-                        "direct participant {name} runs another VERA20k build"
+                        "direct participant {name} runs another RedShift-5D build"
                     )),
                     SetupKeepalive::OtherRules(name) => Some(format!(
                         "direct participant {name}: {}",

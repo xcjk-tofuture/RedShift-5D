@@ -19,7 +19,7 @@ fn main() {
     if let Some(argument) = game_stack_link_arg(&target_os, &target_env) {
         // Only the game needs the larger startup stack. Leave resource tools,
         // tests, libraries and non-Windows targets at their existing defaults.
-        println!("cargo::rustc-link-arg-bin=vera20k={argument}");
+        println!("cargo::rustc-link-arg-bin=RedShift-5D={argument}");
     }
     if target_os == "windows" {
         embed_windows_resources();
@@ -88,23 +88,11 @@ fn multiplayer_build_identity() {
     );
 }
 
-/// Where the startup splash's license notice says this build's source is: the
-/// commit a release build was made from (`VERA20K_COMMIT`, which the Release
-/// workflow and a launcher's engine build set), otherwise the repository. The
-/// commit is also `VERA20K_BUILD_COMMIT`, which `--version` reports (empty
-/// when unset). Neither is in the network build: the sources are.
+/// The matching source ships next to the executable, even in offline builds.
 fn source_location() {
-    println!("cargo::rerun-if-env-changed=VERA20K_COMMIT");
-    let commit = std::env::var("VERA20K_COMMIT")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let source = if commit.is_empty() {
-        "github.com/YuriPlanet/vera20k".to_owned()
-    } else {
-        format!("github.com/YuriPlanet/vera20k/tree/{commit}")
-    };
-    println!("cargo::rustc-env=VERA20K_SOURCE={source}");
+    println!("cargo::rerun-if-env-changed=REDSHIFT_COMMIT");
+    let commit = std::env::var("REDSHIFT_COMMIT").unwrap_or_default();
+    println!("cargo::rustc-env=VERA20K_SOURCE=RedShift-5D-{}-source.zip", env!("CARGO_PKG_VERSION"));
     println!("cargo::rustc-env=VERA20K_BUILD_COMMIT={commit}");
 }
 
@@ -298,20 +286,21 @@ fn mapped_ranges(font: &[u8]) -> Vec<(u32, u32)> {
 }
 
 /// The game's icon and version details, which Explorer, the Start menu and
-/// Task Manager show for vera20k.exe. `winresource` compiles them with the
+/// Task Manager show for RedShift-5D.exe. `winresource` compiles them with the
 /// Windows SDK's resource compiler, which only a Windows host has; a build on
 /// another host leaves them out.
 #[cfg(windows)]
 fn embed_windows_resources() {
-    // Red Alert 2's own icon: the 32-bit images of retail game.exe's icon group.
-    const ICON: &str = r".github\release\windows\vera20k.ico";
+    const ICON: &str = r"src\app\RedShift-5D.ico";
     println!("cargo::rerun-if-changed={ICON}");
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon(ICON)
-        .set("ProductName", "VERA20k")
-        .set("FileDescription", "VERA20k")
-        .set("OriginalFilename", "vera20k.exe")
+        .set("ProductName", "RedShift-5D")
+        .set("FileDescription", "RedShift-5D 0.9.0 Beta")
+        .set("InternalName", "RedShift-5D")
+        .set("ProductVersion", "0.9.0 Beta")
+        .set("OriginalFilename", "RedShift-5D.exe")
         .set(
             "LegalCopyright",
             "Copyright © 2026 Halvor Nikolai Rusten and VERA20k contributors. \
@@ -321,8 +310,8 @@ fn embed_windows_resources() {
     // Only the game, like the stack size. It runs without them, so a missing
     // resource compiler costs a warning rather than the build; the Release
     // workflow checks that the shipped program has them.
-    if let Err(error) = resource.compile_for("vera20k") {
-        println!("cargo::warning=vera20k.exe has no icon or version details: {error}");
+    if let Err(error) = resource.compile_for("RedShift-5D") {
+        println!("cargo::warning=RedShift-5D.exe has no icon or version details: {error}");
     }
 }
 

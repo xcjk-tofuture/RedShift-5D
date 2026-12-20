@@ -1920,11 +1920,11 @@ impl App {
                                         // Another generator may build another
                                         // map from the same options; say so.
                                         log::info!(
-                                            "Map code from VERA20k {made_by}; this is {this}"
+                                            "Map code from RedShift-5D {made_by}; this is {this}"
                                         );
                                         (
                                             "VERA:RandomMapExtraCodeOtherVersion",
-                                            "Code read. It is from another VERA20k version, so the map may differ",
+                                            "Code read. It is from another RedShift-5D version, so the map may differ",
                                         )
                                     }
                                 }

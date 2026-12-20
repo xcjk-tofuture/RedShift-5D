@@ -1,4 +1,4 @@
-//! VERA20k — client library root.
+//! RedShift-5D — client library root.
 //!
 //! Re-exports all modules so the game and the tool binaries in `src/bin/`
 //! can access the engine's functionality. The binary entry point (main.rs)
@@ -31,22 +31,22 @@ pub use vera20k_core::{
 // capability; the capability is enabled through the client package.
 const _: () = assert!(
     cfg!(feature = "phobos") == rules::PHOBOS_ENABLED,
-    "enable Phobos through the vera20k package's phobos feature"
+    "enable Phobos through the redshift-5d package's phobos feature"
 );
 // The same boundary for the NPatch placeholder.
 const _: () = assert!(
     cfg!(feature = "npatch") == rules::NPATCH_ENABLED,
-    "enable NPatch through the vera20k package's npatch feature"
+    "enable NPatch through the redshift-5d package's npatch feature"
 );
 // The same boundary for VERA20K's own VeraX extension capability.
 const _: () = assert!(
     cfg!(feature = "verax") == rules::VERAX_ENABLED,
-    "enable VeraX through the vera20k package's verax feature"
+    "enable VeraX through the redshift-5d package's verax feature"
 );
 // The same boundary for the NPBUG bug-fix capability.
 const _: () = assert!(
     cfg!(feature = "npbug") == rules::NPBUG_ENABLED,
-    "enable NPBUG through the vera20k package's npbug feature"
+    "enable NPBUG through the redshift-5d package's npbug feature"
 );
 
 // Opaque process-RNG cursor receipt shared by map generation and simulation.

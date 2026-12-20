@@ -548,7 +548,7 @@ fn only_a_line_shown_from_the_lobbys_phrases_is_localized() {
         let (text, localized) = chat.shown_text();
         (String::from_utf16(&text).unwrap(), localized)
     };
-    let hidden = "1 game is hidden because it runs another VERA20k version.";
+    let hidden = "1 game is hidden because it runs another RedShift-5D version.";
     assert_eq!(
         line(json!([{"key": "GamesHidden", "values": {"count": 1}}])),
         (hidden.to_owned(), true)
@@ -564,13 +564,13 @@ fn lobby_upgrade_notice_names_the_download_once_per_sign_in() {
     let reason = "Online play needs VERA20k 0.3.0 or newer.";
     assert_eq!(
         service.outdated_notice(Some(reason)).as_deref(),
-        Some(format!("{reason} https://vera20k.org/").as_str())
+        Some(format!("{reason} Get the matching RedShift-5D build from the host.").as_str())
     );
     assert_eq!(service.outdated_notice(Some(reason)), None);
     service.auth_attempt += 1;
     assert_eq!(
         service.outdated_notice(None).as_deref(),
-        Some("Update VERA20k to use secure online multiplayer. https://vera20k.org/")
+        Some("New RedShift-5D version required. Get the matching RedShift-5D build from the host.")
     );
 }
 

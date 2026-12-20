@@ -499,7 +499,7 @@ impl App {
         // A hidden run's window has a title of its own, so a second launch's
         // single-instance search (`util::single_instance`) finds the player's.
         let title = if capture {
-            concat!("VERA20K hidden run ", env!("CARGO_PKG_VERSION"))
+            concat!("RedShift-5D hidden run ", env!("CARGO_PKG_VERSION"))
         } else {
             super::WINDOW_TITLE
         };
@@ -530,7 +530,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland as _;
-            window_attrs = window_attrs.with_name("vera20k", "vera20k");
+            window_attrs = window_attrs.with_name("redshift-5d", "redshift-5d");
         }
         // macOS full screen hides the menu bar and Dock instead of revealing
         // them at the edges the player scrolls against, where the system would

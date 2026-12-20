@@ -98,7 +98,7 @@ pub(super) const PUBLIC_LOBBY_NAME: &str = "Lob_41_2";
 /// The modern UI's name for `PUBLIC_LOBBY_NAME` in place of its base name
 /// `TXT_LOB_3` (index `2 % 8`, retail "German Bunker"); the legacy UI keeps
 /// the retail names.
-const PUBLIC_LOBBY_TITLE: &str = "VERA20K Online";
+const PUBLIC_LOBBY_TITLE: &str = "RedShift-5D Online";
 const PUBLIC_LOBBY_BASE: usize = 2;
 /// `0x00788800`/`0x00789B60`: at most 150 x 100 ms for the leave.
 const LEAVE_WAIT: Duration = Duration::from_millis(15_000);

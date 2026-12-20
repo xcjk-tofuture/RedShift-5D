@@ -551,7 +551,7 @@ mod first_launch {
                 // closing the window do.
                 Some(DialogTool::Zenity) => {
                     let output = Command::new("zenity")
-                        .args(["--question", "--no-wrap", "--no-markup", "--title=VERA20k"])
+                        .args(["--question", "--no-wrap", "--no-markup", "--title=RedShift-5D"])
                         .arg(format!("--text={question}"))
                         .arg(format!("--ok-label={}", text.use_folder))
                         .arg(format!("--cancel-label={}", text.quit))
@@ -569,7 +569,7 @@ mod first_launch {
                 }
                 Some(DialogTool::Kdialog) => {
                     let status = Command::new("kdialog")
-                        .args(["--title", "VERA20k", "--yes-label", &text.use_folder])
+                        .args(["--title", "RedShift-5D", "--yes-label", &text.use_folder])
                         .args([
                             "--no-label",
                             &text.choose_another,

@@ -1,4 +1,4 @@
-//! VERA20k — entry point.
+//! RedShift-5D — entry point.
 //!
 //! Runs the CLI-only switches (replay verification, retail data check, language
 //! file check, the version, the headless spawn probe and random-map file), then delegates

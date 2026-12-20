@@ -36,7 +36,7 @@ use crate::util::file_system;
 /// start, `<api> <vendor:device> <adapter name>`, after a comment that says
 /// what it is.
 const RECORD: &str = "GraphicsLostAtStart.txt";
-const RECORD_HEADER: &str = "# VERA20k lost its graphics device, or never finished starting, on these\n\
+const RECORD_HEADER: &str = "# RedShift-5D lost its graphics device, or never finished starting, on these\n\
                              # graphics APIs, so it starts on the other one. Delete this file to try them\n\
                              # again; WGPU_BACKEND=vulkan or dx12 overrides it for one start.\n";
 /// The marker a start leaves beside VERA.INI from its adapter choice until
@@ -380,7 +380,7 @@ mod tests {
         );
         assert_eq!(read_lines(&dir).len(), 1);
         let text = std::fs::read_to_string(dir.join(RECORD)).unwrap();
-        assert!(text.starts_with("# VERA20k"), "{text}");
+        assert!(text.starts_with("# RedShift-5D"), "{text}");
         assert!(
             text.contains("\nvulkan 10de:139a GeForce GTX 950M\n"),
             "{text}"

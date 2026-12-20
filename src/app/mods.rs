@@ -333,13 +333,13 @@ fn resolve(
     };
     let info = ModDefinition::read(&dir)?;
     let title = info.title(&folder);
-    let version = env!("CARGO_PKG_VERSION");
+    let version = super::numeric_package_version();
     if let Some(needs) = info
         .needs
         .as_deref()
         .filter(|needs| !version_serves(version, needs))
     {
-        log::warn!("Mod {folder} needs VERA20k {needs}; this is {version}");
+        log::warn!("Mod {folder} needs RedShift-5D {needs}; this is {version}");
         return Err(crate::i18n::tr_fill(
             "VERA:ModNeedsNewer",
             &[("mod", &title), ("needs", &needs), ("version", &version)],
@@ -458,7 +458,7 @@ pub(crate) fn installed(paths: &PathsConfig) -> Vec<Listed> {
                 terms: info.terms,
                 needs: info
                     .needs
-                    .filter(|needs| !version_serves(env!("CARGO_PKG_VERSION"), needs)),
+                    .filter(|needs| !version_serves(super::numeric_package_version(), needs)),
             })
         })
         .collect();

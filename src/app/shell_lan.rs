@@ -1455,7 +1455,7 @@ mod tests {
         let csf = crate::assets::csf_file::test_csf(&[("TXT_REQUEST_DENIED", "Request denied")]);
         assert_eq!(
             crate::i18n::label(Some(&csf), denial_modal(8, false).unwrap(), ""),
-            "VERA20k build or enabled gameplay features differ."
+            "RedShift-5D build or enabled gameplay features differ."
         );
         assert_eq!(
             crate::i18n::label(Some(&csf), "TXT_REQUEST_DENIED", ""),

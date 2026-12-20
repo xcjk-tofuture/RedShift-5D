@@ -84,7 +84,7 @@ impl MapPictureSession {
             .platform
             .game_config
             .as_ref()
-            .context("VERA20k has no game folder")?;
+            .context("RedShift-5D has no game folder")?;
         let assets = state
             .process_assets
             .manager()

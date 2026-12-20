@@ -124,7 +124,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
         App::fail_external_launch(
             state,
             "a direct participant did not respond (unreachable, or its spawn.ini, \
-             Options rules or VERA20k build differ)",
+             Options rules or RedShift-5D build differ)",
         );
         return Ok(());
     }

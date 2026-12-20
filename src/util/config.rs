@@ -207,19 +207,19 @@ pub fn default_settings_dir() -> Result<PathBuf> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
         {
-            return Ok(path.join("VERA20k"));
+            return Ok(path.join("RedShift-5D"));
         }
         let home =
-            std::env::var_os("USERPROFILE").context("Cannot locate VERA's user settings folder")?;
-        return Ok(PathBuf::from(home).join("AppData/Local/VERA20k"));
+            std::env::var_os("USERPROFILE").context("Cannot locate RedShift-5D settings folder")?;
+        return Ok(PathBuf::from(home).join("AppData/Local/RedShift-5D"));
     }
     let home = PathBuf::from(
-        std::env::var_os("HOME").context("Cannot locate VERA's user settings folder")?,
+        std::env::var_os("HOME").context("Cannot locate RedShift-5D settings folder")?,
     );
     if cfg!(target_os = "macos") {
-        Ok(home.join("Library/Application Support/VERA20k"))
+        Ok(home.join("Library/Application Support/RedShift-5D"))
     } else {
-        Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("VERA20k"))
+        Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("RedShift-5D"))
     }
 }
 

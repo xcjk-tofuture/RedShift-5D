@@ -97,8 +97,9 @@ const LOADING_FALLBACK: &str = "Loading...";
 /// decoder and the sidebar's xBR scaler, ported from FFmpeg, are under the GPLv3
 /// too, as section 3 of FFmpeg's LGPL 2.1 allows, so FFmpeg's copyright needs no
 /// line of its own here.
-fn legal_notice() -> [String; 3] {
+fn legal_notice() -> [String; 4] {
     [
+        format!("{} - {}", crate::app::BUILD_STAMP, crate::i18n::tr("VERA:ForkNotice")),
         crate::i18n::tr("VERA:LegalCopyright"),
         crate::i18n::tr("VERA:LegalShare"),
         crate::i18n::tr_fill("VERA:LegalSource", &[("source", &env!("VERA20K_SOURCE"))]),
@@ -623,11 +624,12 @@ mod tests {
             .collect();
         left.sort_by_key(|&(_, y)| y);
 
-        let [copyright, share, source] = legal_notice();
+        let [fork, copyright, share, source] = legal_notice();
         assert_eq!(
             left,
             [
                 (LOADING_FALLBACK, 10),
+                (fork.as_str(), 520),
                 (copyright.as_str(), 540),
                 (share.as_str(), 560),
                 (source.as_str(), 580),
@@ -644,7 +646,7 @@ mod tests {
         let find = |text: &str| lines.iter().find(|line| line.text == text).expect(text);
 
         let ea_copyright = find(COPYRIGHT_FALLBACK);
-        let [_, share, _] = legal_notice();
+        let [_, _, share, _] = legal_notice();
         assert!(find(&share).y < ea_copyright.y);
         for ea in [ea_copyright, find(BRAND_FALLBACK)] {
             for notice in lines.iter().filter(|line| line.x == 10 && line.y == ea.y) {
