@@ -9435,7 +9435,7 @@ impl Simulation {
     fn plan_harvester_safety(&self, rts: &mut PlayerRts, rules: &RuleSet) -> Vec<PlannedOrder> {
         let territory =
             crate::sim::miner::ore_scan::EnemyTerritoryAvoidance::for_owner(self, rts.owner);
-        let mut safe_refineries: Vec<(u16, u16)> = self
+        let mut safe_refineries: Vec<_> = self
             .substrate
             .entities
             .values_of_category(EntityCategory::Structure)
@@ -9448,9 +9448,9 @@ impl Simulation {
                 {
                     return None;
                 }
-                self.entity_object_type(actor, rules)
-                    .is_some_and(|ty| is_refinery_building(rules, ty) || ty.resource_destination)
-                    .then_some((actor.position.rx(), actor.position.ry()))
+                let ty = self.entity_object_type(actor, rules)?;
+                (is_refinery_building(rules, ty) || ty.resource_destination)
+                    .then_some(((actor.position.rx(), actor.position.ry()), id, ty.id.as_str()))
             })
             .collect();
         safe_refineries.sort();
@@ -9473,11 +9473,18 @@ impl Simulation {
             live_harvesters.insert(id);
             let pos = (actor.position.rx(), actor.position.ry());
             let mission = actor.mission.effective().known();
-            let miner_state = actor.miner_state();
-
-            // Active unloading or digging resets the stall watchdog.
-            if miner_state == Some(MinerState::Harvest)
-                || miner_state == Some(MinerState::Dock)
+            // Only Harvest owns the miner cursor. Mission_Harvest state 2
+            // (0x0073EB2C) targets a queue cell, deliberately off the ore.
+            // Leave that route and the wait for a free bay to the miner FSM.
+            let miner_state = if actor.mission.current().known() == Some(MissionType::Harvest) {
+                actor.miner_state()
+            } else {
+                None
+            };
+            let loaded = actor.miner.as_ref().is_some_and(|m| !m.cargo().is_empty());
+            let full = loaded && actor.miner.as_ref().is_some_and(|m| m.is_full());
+            if matches!(miner_state, Some(MinerState::Harvest | MinerState::ReturnToRefinery | MinerState::Dock))
+                || (full && miner_state == Some(MinerState::SearchOre))
                 || matches!(mission, Some(MissionType::Enter | MissionType::Unload))
             {
                 rts.harvester_watch.insert(id, (pos, 0, 0));
@@ -9502,12 +9509,48 @@ impl Simulation {
                     .is_some_and(|t| t.is_hostile_cell(cell))
             });
             let pos_hostile = territory.as_ref().is_some_and(|t| t.is_hostile_cell(pos));
+            // A previous move can leave a loaded War Miner guarding just
+            // outside the refinery. Enter the building by ID so the dock's
+            // normal HELLO, queuing and payment logic owns the visit.
+            let idle = actor.navigation.nav_com().is_none() && matches!(
+                mission,
+                None | Some(MissionType::Guard | MissionType::AreaGuard | MissionType::Stop
+                    | MissionType::Sleep | MissionType::Move)
+            );
+            if loaded && !nav_hostile && !pos_hostile
+                && (idle || miner_state == Some(MinerState::WaitNoOre)
+                || (stuck_visits >= 10 && mission == Some(MissionType::Move)))
+            {
+                let Some(ty) = self.entity_object_type(actor, rules) else { continue };
+                let Some(&(cell, bay, _)) = safe_refineries.iter()
+                    .filter(|(_, bay, name)| {
+                        ty.dock.iter().any(|d| d.eq_ignore_ascii_case(name))
+                            && crate::sim::miner::miner_system::accepts_miner_return(
+                                self, rules, id, *bay,
+                            )
+                    })
+                    .min_by_key(|(cell, _, _)| squads::cell_distance(pos, *cell))
+                else {
+                    // Retry next visit if all valid bays are busy. A Move
+                    // onto an occupied foundation cannot transfer cargo.
+                    continue;
+                };
+                rts.harvester_watch.insert(id, (pos, 0, 0));
+                orders.push(PlannedOrder {
+                    unit: id,
+                    task: IssuedTask::RetreatHarvester,
+                    objective: Some(bay),
+                    post: Some(cell),
+                    command: Command::clicked_mission(id, MissionType::Enter, TargetKind::Entity(bay)),
+                });
+                continue;
+            }
             if nav_hostile || pos_hostile {
                 let fallback = safe_ore
                     .or_else(|| {
                         safe_refineries
                             .iter()
-                            .copied()
+                            .map(|&(cell, _, _)| cell)
                             .min_by_key(|&r| squads::cell_distance(pos, r))
                     })
                     .or_else(|| {
@@ -9574,10 +9617,9 @@ impl Simulation {
             if stalled_idle {
                 let nearest_ref = safe_refineries
                     .iter()
-                    .copied()
+                    .map(|&(cell, _, _)| cell)
                     .min_by_key(|&r| squads::cell_distance(pos, r));
-                let alternate_to_ref = (miner_state == Some(MinerState::ReturnToRefinery)
-                    || mission == Some(MissionType::Return)
+                let alternate_to_ref = (mission == Some(MissionType::Return)
                     || (stuck_visits >= 10 && retries % 2 == 1))
                     && nearest_ref.is_some_and(|r| squads::cell_distance(pos, r) > 4);
                 let ore_pick = if safe_ore.is_some() && safe_ore != nav_cell {
@@ -13005,6 +13047,70 @@ mod tests {
             5,
             "unarmed capturable tech structure is deprioritized to tier 5"
         );
+    }
+
+    #[test]
+    fn loaded_truck_avoids_an_offline_dock_and_waits_when_all_are_busy() {
+        let mut s = crate::sim::world::refinery_dock_cycle_tests::returning_scene();
+        let owner = s.sim.interner.get("Americans").unwrap();
+        let mut ai = PlayerRts::network_operator(owner, crate::skirmish_launch::AiDifficulty::Normal);
+        let now = s.sim.session.binary_frame();
+        s.sim.substrate.mission_assign_exact(
+            s.miner, crate::sim::mission::MissionId::from_known(MissionType::Guard), now,
+        ).unwrap();
+        s.sim.substrate.entities.get_mut(s.refinery).unwrap().set_temporal_for_test(
+            crate::sim::temporal::TemporalState::warped_by_for_test(s.other),
+        );
+        let orders = s.sim.plan_harvester_safety(&mut ai, &s.rules);
+        assert!(orders.iter().any(|o| o.unit == s.miner && o.objective == Some(s.other)));
+        s.sim.substrate.entities.get_mut(s.other).unwrap().seldom.radio_contacts
+            .set_slot(0, s.refinery);
+        let orders = s.sim.plan_harvester_safety(&mut ai, &s.rules);
+        assert!(orders.iter().all(|o| o.unit != s.miner));
+    }
+
+    #[test]
+    fn network_operator_lets_loaded_miners_queue_dock_and_pay() {
+        use crate::sim::world::refinery_dock_cycle_tests::{frame, returning_scene};
+        use crate::sim::mission::MissionId;
+        for stranded in [false, true] {
+            let mut s = returning_scene();
+            let owner = s.sim.interner.get("Americans").unwrap();
+            let mut ai = PlayerRts::network_operator(owner, crate::skirmish_launch::AiDifficulty::Hard);
+            if stranded {
+                let now = s.sim.session.binary_frame();
+                s.sim.substrate.mission_assign_exact(
+                    s.miner, MissionId::from_known(MissionType::Guard), now,
+                ).unwrap();
+                let orders = s.sim.plan_harvester_safety(&mut ai, &s.rules);
+                let order = orders.iter().find(|o| o.unit == s.miner)
+                    .expect("a stranded loaded truck needs a dock order");
+                assert_eq!(order.command, Command::clicked_mission(
+                    s.miner, MissionType::Enter, TargetKind::Entity(s.refinery),
+                ));
+                assert!(s.sim.apply_command("Americans", &order.command, Some(&s.rules)));
+            }
+            let mut staged = false;
+            let mut paid = 0;
+            for i in 0..1500 {
+                paid = frame(&mut s);
+                if paid == 1000 { break; }
+                let truck = s.sim.substrate.entities.get(s.miner).unwrap();
+                let returning = truck.mission.current().known() == Some(MissionType::Harvest)
+                    && truck.miner_state() == Some(MinerState::ReturnToRefinery);
+                let queue_cell = returning && matches!(truck.navigation.nav_com(),
+                    Some(crate::sim::components::NavTargetRef::Cell { .. }));
+                if (queue_cell && !staged) || i % 15 == 0 {
+                    staged |= queue_cell;
+                    let orders = s.sim.plan_harvester_safety(&mut ai, &s.rules);
+                    assert!(!orders.iter().any(|o| o.unit == s.miner),
+                        "planner interrupted the ore trip on frame {i}, queued={queue_cell}");
+                }
+            }
+            if !stranded { assert!(staged, "must exercise the non-ore queue cell"); }
+            assert_eq!(paid, 1000, "40 bales must reach the house, stranded={stranded}");
+            assert!(s.sim.substrate.entities.get(s.miner).unwrap().miner.as_ref().unwrap().cargo().is_empty());
+        }
     }
 
     #[test]
