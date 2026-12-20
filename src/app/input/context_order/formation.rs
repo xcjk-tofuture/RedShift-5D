@@ -92,7 +92,9 @@ pub(crate) fn queue_formation_line(
     state: &mut AppState,
     path: &crate::app::input::formation_line::FormationPath,
 ) -> bool {
-    if crate::app::input::control_modes::rts_delegated(state) {
+    if crate::app::input::control_modes::pilot_observing(state)
+        || crate::app::input::control_modes::rts_delegated(state)
+    {
         return false;
     }
     let order_mode = state.match_state.input.queued_order_mode;

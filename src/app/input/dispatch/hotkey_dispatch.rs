@@ -344,6 +344,9 @@ fn handle_hotkey_pressed_inner(
 /// their completed-building tail; a tab that is already active still runs it,
 /// because native only skips the switch, not the tail.
 fn select_sidebar_tab_command(state: &mut AppState, index: i32) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     if crate::app::input::campaign_input::is_locked(state) {
         return;
     }
@@ -569,7 +572,8 @@ fn dispatch_retail_hotkey(state: &mut AppState, command: HotkeyCommand) {
         }
         #[cfg(feature = "phobos")]
         HotkeyCommand::ToggleSwSidebar => {
-            if state
+            if !crate::app::input::control_modes::production_read_only(state)
+                && state
                 .rules()
                 .is_some_and(|rules| rules.sw_sidebar.toggle_key_enabled)
                 && crate::app::presentation::sw_sidebar::toggle(state)
@@ -704,6 +708,9 @@ pub(super) fn press_super_weapon(
     right: bool,
     gui_sound: bool,
 ) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     let ares = state
         .rules()
         .is_some_and(crate::rules::ruleset::RuleSet::ares_form);
