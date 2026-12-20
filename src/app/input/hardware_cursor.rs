@@ -71,7 +71,8 @@ enum Shown {
 pub(crate) struct HardwareCursor {
     /// This run reads its frames back, and they must hold the cursor.
     frames_read_back: bool,
-    /// The shape this draw offered, until [`show`] takes it.
+    /// The shape this draw offered, until [`show`] takes it. A `Cell`: the
+    /// draw offers it through `&AppState`.
     offered: Cell<Option<(CursorId, usize)>>,
     shown: Shown,
     /// Images made so far: one mouse.sha load at one size. A new image of
@@ -95,9 +96,17 @@ impl HardwareCursor {
     }
 }
 
+/// True when FPS mouselook owns an active window and must hide the OS/game cursor.
+pub(crate) fn hidden_for_fps_capture(owns_pointer: bool, fps_input_captured: bool) -> bool {
+    owns_pointer && fps_input_captured
+}
+
 /// Whether the window system shows this draw's cursor, `frame` of `id`, so
 /// the draw paints no sprite for it. A true answer is remembered for [`show`].
 pub(crate) fn takes_cursor(state: &AppState, id: CursorId, frame: usize) -> bool {
+    if crate::app::input::camera_3d::is_fps_input_captured(state) {
+        return false;
+    }
     let cursor = &state.platform.hardware_cursor;
     let takes = WINDOW_SYSTEM_DRAWS_CURSORS
         && !cursor.frames_read_back
@@ -134,6 +143,13 @@ fn zoom_scale(state: &AppState) -> f32 {
 /// else the `arrow`, else nothing.
 pub(crate) fn show(state: &mut AppState, event_loop: &ActiveEventLoop, arrow: bool) {
     let offered = state.platform.hardware_cursor.offered.take();
+    if hidden_for_fps_capture(
+        state.platform.owns_pointer(),
+        crate::app::input::camera_3d::is_fps_input_captured(state),
+    ) {
+        apply(state, Shown::Hidden);
+        return;
+    }
     let next = match offered
         .filter(|_| !arrow)
         .and_then(|(id, frame)| prepare_image(state, event_loop, id, frame))
@@ -280,7 +296,7 @@ fn apply(state: &mut AppState, next: Shown) {
 #[cfg(all(test, tests_app_input_d_z))]
 mod tests {
     use super::*;
-    use crate::render::upscale_pass::{FrameShape, ZoomGeometry};
+    use crate::ui::main_menu_dialogs::options::{FrameShape, ZoomGeometry};
 
     /// A 200% 4:3 frame in a 1600x900 window has side bars. The frame's last
     /// column, which the zoom clamps a pixel short of the pointer, keeps the
@@ -301,5 +317,13 @@ mod tests {
             "the frame's last column keeps the OS image"
         );
         assert!(!on(last_column + 20.0), "the side bar is off the cursor");
+    }
+
+    #[test]
+    fn fps_capture_hides_cursor_only_while_pointer_owned_and_captured() {
+        assert!(hidden_for_fps_capture(true, true));
+        assert!(!hidden_for_fps_capture(true, false));
+        assert!(!hidden_for_fps_capture(false, true));
+        assert!(!hidden_for_fps_capture(false, false));
     }
 }

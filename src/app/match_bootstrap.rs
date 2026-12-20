@@ -4,9 +4,9 @@
 //! sessions, reads the ordinary Windows seed once, and observes an already
 //! initialized `Simulation` without mutating it.
 
-use crate::rules::rule_policy::RulePolicy;
+use crate::rules::rule_policy::{BootstrapRuleProfile, RulePolicy};
 use crate::sim::campaign_carry_over::CampaignCarryOver;
-use crate::sim::scenario_session::ExecutionTopology;
+use crate::sim::scenario_session::{ExecutionTopology, ScenarioGameMode};
 use crate::sim::world::{Simulation, SimulationRngState};
 use crate::skirmish_launch::{LaunchStartPosition, SKIRMISH_AI_SLOT_COUNT, SkirmishLaunchSession};
 
@@ -89,6 +89,7 @@ pub struct PreparedMatchStartup {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedNetworkStartup {
     launch: SkirmishLaunchSession,
+    authored_campaign: Option<PreparedCampaignStart>,
     /// Physical local bytes, independent of the logical map name folded into
     /// shared scenario state. Cache paths differ legitimately across machines.
     local_map_source: Option<crate::map::source::LoadedMapSource>,
@@ -105,6 +106,20 @@ pub struct PreparedNetworkStartup {
     carry_over: Option<CampaignCarryOver>,
 }
 
+/// The verified map and admitted rules for a network campaign. The source
+/// and path belong to this client and never enter the replay blueprint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreparedCampaignStart {
+    pub(crate) authored: crate::sim::scenario_bootstrap::AuthoredCampaignStart,
+    /// The exact map House for each admitted command source, in source order.
+    pub(crate) primary_houses: Vec<String>,
+    pub(crate) map_source: crate::map::source::LoadedMapSource,
+    pub(crate) map_effective_digest: String,
+    pub(crate) map_name: String,
+    pub(crate) local_source: Option<i8>,
+    pub(crate) game_speed: i32,
+}
+
 impl PreparedNetworkStartup {
     pub(crate) fn new(
         launch: SkirmishLaunchSession,
@@ -118,6 +133,7 @@ impl PreparedNetworkStartup {
             crate::sim::native_identity::network_native_id_prefix(mode, launch.humans.len());
         Self {
             launch,
+            authored_campaign: None,
             local_map_source: None,
             local_map_effective_digest: None,
             local_random_map_preview: None,
@@ -138,6 +154,17 @@ impl PreparedNetworkStartup {
     pub(crate) fn with_carry_over(mut self, record: CampaignCarryOver) -> Self {
         self.carry_over = Some(record);
         self
+    }
+
+    pub(crate) fn with_campaign(mut self, start: PreparedCampaignStart) -> Self {
+        self.authored_campaign = Some(start);
+        // Map House and Super constructors spend the prefix during the load.
+        self.native_id_prefix = None;
+        self
+    }
+
+    pub(crate) fn authored_campaign(&self) -> Option<&PreparedCampaignStart> {
+        self.authored_campaign.as_ref()
     }
 
     pub(crate) fn with_local_map_source(
@@ -161,10 +188,14 @@ impl PreparedNetworkStartup {
         self.local_random_map_preview.as_ref()
     }
     pub(crate) fn effective_map_digest(&self) -> Option<&str> {
-        self.local_map_effective_digest.as_deref()
+        self.authored_campaign()
+            .map(|start| start.map_effective_digest.as_str())
+            .or(self.local_map_effective_digest.as_deref())
     }
     pub(crate) fn local_map_source(&self) -> Option<&crate::map::source::LoadedMapSource> {
-        self.local_map_source.as_ref()
+        self.authored_campaign()
+            .map(|start| &start.map_source)
+            .or(self.local_map_source.as_ref())
     }
 
     pub(crate) fn carry_over(&self) -> Option<&CampaignCarryOver> {
@@ -362,6 +393,14 @@ impl PreparedCampaignStartup {
         self.launch_options.as_ref()?.scenario_directory.as_deref()
     }
 
+    /// Direct entry to an installed mission for a new opening save. No
+    /// previous mission was played, so there is no campaign carry-over.
+    pub(crate) fn for_opening_save(mut self, number: u8) -> Self {
+        self.mission_counter = i32::from(number);
+        self.play_action_movie = false;
+        self
+    }
+
     pub fn mission_counter(&self) -> i32 {
         self.mission_counter
     }
@@ -524,9 +563,19 @@ pub enum LoadingStartup {
     /// Exact immutable recorded launch. The diagnostics owner retains and
     /// validates its log; this variant never installs a live network service.
     Replay {
-        session: SkirmishLaunchSession,
+        launch: Box<crate::sim::scenario_bootstrap::MatchLaunchDescriptor>,
         seed: MatchSeed,
-        game_mode: crate::sim::scenario_session::ScenarioGameMode,
+        game_mode: ScenarioGameMode,
+        native_id_prefix: u32,
+    },
+    AuthoredCampaignReplay {
+        start: Box<crate::sim::scenario_bootstrap::AuthoredCampaignStart>,
+        logical_map: String,
+        local_map: String,
+        map_sha256: String,
+        seed: MatchSeed,
+        game_mode: ScenarioGameMode,
+        game_speed: i32,
         native_id_prefix: u32,
     },
     Campaign(PreparedCampaignStartup),
@@ -559,12 +608,75 @@ impl MatchSpec {
 }
 
 impl LoadingStartup {
+    pub(crate) fn authored_campaign(
+        &self,
+    ) -> Option<crate::sim::scenario_bootstrap::AuthoredCampaignLaunch<'_>> {
+        let (start, local_source) = match self {
+            Self::Network(network) => {
+                let start = network.authored_campaign()?;
+                (&start.authored, start.local_source)
+            }
+            Self::AuthoredCampaignReplay { start, .. } => (start.as_ref(), Some(0)),
+            _ => return None,
+        };
+        Some(crate::sim::scenario_bootstrap::AuthoredCampaignLaunch {
+            start,
+            mode: self.session_mode(),
+            local_source,
+        })
+    }
+
+    pub(crate) fn authored_campaign_speed(&self) -> Option<i32> {
+        match self {
+            Self::Network(startup) => startup.authored_campaign().map(|start| start.game_speed),
+            Self::AuthoredCampaignReplay { game_speed, .. } => Some(*game_speed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_replay(&self) -> bool {
+        matches!(
+            self,
+            Self::Replay { .. } | Self::AuthoredCampaignReplay { .. }
+        )
+    }
+
     pub(crate) fn match_spec(&self) -> MatchSpec {
-        let mode = self.session_mode();
+        let mut spec =
+            self.match_spec_for_construction(self.session_mode().bootstrap_rule_profile());
+        if let Self::Replay { launch, .. } = self
+            && let Some(policy) = launch.rule_policy_override()
+        {
+            spec.rules = policy;
+        }
+        spec
+    }
+
+    /// The admitted map family controls construction even when a replay's
+    /// recorded session mode is different. Execution still follows the record.
+    pub(crate) fn match_spec_for_construction(&self, profile: BootstrapRuleProfile) -> MatchSpec {
         let class = self.launch_session().map(|launch| launch.mode.class);
+        let mode = self.session_mode();
+        if let Some(authored) = self.authored_campaign() {
+            return MatchSpec {
+                topology: mode.execution_topology(),
+                rules: authored.start.rule_policy(),
+            };
+        }
+        let rule_override = match self {
+            Self::Replay { launch, .. } => launch.rule_policy_override(),
+            Self::Network(_)
+            | Self::AuthoredCampaignReplay { .. }
+            | Self::Campaign(_)
+            | Self::Accepted(_)
+            | Self::UnverifiedLegacy { .. }
+            | Self::Generic { .. } => None,
+        };
         MatchSpec {
             topology: mode.execution_topology(),
-            rules: mode.stock_rule_policy(class),
+            rules: rule_override
+                .map(|policy| policy.with_bootstrap(profile))
+                .unwrap_or_else(|| mode.stock_rule_policy_for_bootstrap(profile, class)),
         }
     }
 
@@ -573,7 +685,9 @@ impl LoadingStartup {
     pub(crate) fn match_seed(&self) -> Option<u32> {
         match self {
             Self::Network(startup) => Some(startup.seed.value),
-            Self::Replay { seed, .. } | Self::UnverifiedLegacy { seed, .. } => Some(seed.value),
+            Self::Replay { seed, .. }
+            | Self::AuthoredCampaignReplay { seed, .. }
+            | Self::UnverifiedLegacy { seed, .. } => Some(seed.value),
             Self::Campaign(startup) => Some(startup.seed.value),
             Self::Accepted(startup) => Some(startup.seed.value),
             Self::Generic { .. } => None,
@@ -591,6 +705,9 @@ impl LoadingStartup {
     }
 
     pub(crate) fn physical_map_file(&self) -> &str {
+        if let Self::AuthoredCampaignReplay { local_map, .. } = self {
+            return local_map;
+        }
         if let Self::Network(startup) = self
             && let Some(crate::map::source::LoadedMapSource::Loose { path, .. }) =
                 startup.local_map_source()
@@ -604,16 +721,23 @@ impl LoadingStartup {
     pub fn selected_map_file(&self) -> &str {
         match self {
             Self::Network(startup) => startup
-                .launch
-                .selected_map_file
-                .as_deref()
-                .expect("accepted network map"),
+                .authored_campaign()
+                .map(|start| start.map_name.as_str())
+                .unwrap_or_else(|| {
+                    startup
+                        .launch
+                        .selected_map_file
+                        .as_deref()
+                        .expect("accepted network map")
+                }),
             Self::Campaign(startup) => startup.selected_map_file(),
             Self::Accepted(startup) => startup.session.selected_map_file(),
-            Self::Replay { session, .. } => session
+            Self::Replay { launch, .. } => launch
+                .session()
                 .selected_map_file
                 .as_deref()
                 .expect("validated replay map"),
+            Self::AuthoredCampaignReplay { logical_map, .. } => logical_map,
             Self::UnverifiedLegacy { session, .. } => {
                 session.selected_map_file.as_deref().unwrap_or("auto")
             }
@@ -621,12 +745,33 @@ impl LoadingStartup {
         }
     }
 
+    /// VERA: the AI INI this load reads (`retail_sources::match_ai_file`):
+    /// the original game's for a network match that seats no computer. A
+    /// launch says whether it seats one
+    /// (`SkirmishLaunchSession::seats_computers`); a load without a launch,
+    /// a campaign's or a campaign room's, always does. The room's rules
+    /// agreement answers alike (`MatchSession::network_seats_computers`).
+    pub(crate) fn ai_file(
+        &self,
+        assets: &crate::assets::asset_manager::AssetManager,
+    ) -> crate::rules::retail_sources::AiFile {
+        crate::rules::retail_sources::match_ai_file(
+            assets,
+            self.session_mode().is_network(),
+            self.launch_session()
+                .is_none_or(SkirmishLaunchSession::seats_computers),
+        )
+    }
+
     pub fn launch_session(&self) -> Option<&SkirmishLaunchSession> {
         match self {
-            Self::Network(startup) => Some(startup.launch_session()),
-            Self::Campaign(_) => None,
+            Self::Network(startup) => startup
+                .authored_campaign()
+                .is_none()
+                .then(|| startup.launch_session()),
+            Self::Campaign(_) | Self::AuthoredCampaignReplay { .. } => None,
             Self::Accepted(startup) => Some(startup.session.launch_session()),
-            Self::Replay { session, .. } => Some(session),
+            Self::Replay { launch, .. } => Some(launch.session()),
             Self::UnverifiedLegacy { session, .. } => Some(session),
             Self::Generic { .. } => None,
         }
@@ -638,6 +783,7 @@ impl LoadingStartup {
             Self::Network(_)
             | Self::Campaign(_)
             | Self::Replay { .. }
+            | Self::AuthoredCampaignReplay { .. }
             | Self::UnverifiedLegacy { .. }
             | Self::Generic { .. } => None,
         }
@@ -652,13 +798,15 @@ impl LoadingStartup {
 
     /// The `GameMode` admitted before construction: campaign 0 (`0x0052E175`),
     /// offline Battle 5 (`0x0052E10F`), or the exact network/recorded mode.
-    /// A generic map load has no campaign, matching the simulation's own
-    /// `game_mode_nonzero = campaign.is_none()` classification.
+    /// A generic map load uses skirmish mode; the admitted map family
+    /// separately sets the rules for fresh construction.
     pub(crate) fn session_mode(&self) -> crate::app::match_runtime::session::SessionMode {
         use crate::app::match_runtime::session::SessionMode;
         match self {
             Self::Network(startup) => startup.mode(),
-            Self::Replay { game_mode, .. } => *game_mode,
+            Self::Replay { game_mode, .. } | Self::AuthoredCampaignReplay { game_mode, .. } => {
+                *game_mode
+            }
             Self::Campaign(_) => SessionMode::Campaign,
             Self::Accepted(_) | Self::UnverifiedLegacy { .. } | Self::Generic { .. } => {
                 SessionMode::Skirmish
@@ -673,6 +821,7 @@ impl LoadingStartup {
             Self::Campaign(startup) => startup.seed.value,
             Self::Accepted(startup) => startup.seed.value,
             Self::Replay { seed, .. } => seed.value,
+            Self::AuthoredCampaignReplay { seed, .. } => seed.value,
             Self::UnverifiedLegacy { seed, .. } => seed.value,
             Self::Generic { .. } => unverified_fallback(),
         }
@@ -1038,32 +1187,53 @@ mod tests {
     #[test]
     fn stock_startups_project_rules_independently_of_live_transport() {
         use crate::app::match_runtime::session::{SessionMode, WolStartTerms};
-        use crate::rules::rule_policy::BootstrapRuleProfile;
 
-        let offline = LoadingStartup::Accepted(prepared(73)).match_spec();
-        assert_eq!(offline.topology(), ExecutionTopology::LocalOffline);
+        let offline_startup = LoadingStartup::Accepted(prepared(73));
         assert_eq!(
-            offline.rules().bootstrap(),
-            BootstrapRuleProfile::Multiplayer
+            offline_startup.session_mode(),
+            SessionMode::from_game_mode(5)
         );
-        assert!(!offline.rules().shared_allied_victory());
+        assert!(crate::app::mod_additions::reach(&offline_startup));
+        let offline = offline_startup.match_spec();
+        assert_eq!(offline.topology(), ExecutionTopology::LocalOffline);
+        assert_eq!(offline.rules(), RulePolicy::stock_multiplayer());
 
         let mut session = explicit_session();
-        let replay = LoadingStartup::Replay {
-            session: session.clone(),
+        let replay = |game_mode| LoadingStartup::Replay {
+            launch: Box::new(
+                crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(
+                    session.clone(),
+                )
+                .unwrap(),
+            ),
             seed: MatchSeed {
                 value: 73,
                 source: MatchSeedSource::SavedScenario,
                 seed_authority_certifying: false,
             },
-            game_mode: SessionMode::Wol,
+            game_mode,
             native_id_prefix: 0,
         };
+        let wol_replay = replay(SessionMode::Wol);
         assert_eq!(
-            replay.match_spec().topology(),
+            wol_replay.match_spec().topology(),
             ExecutionTopology::LockstepNetwork
         );
-        assert_eq!(replay.match_spec().rules(), offline.rules());
+        assert_eq!(
+            wol_replay.match_spec().rules(),
+            offline.rules().with_allows_ownerless_terrain_logic(false)
+        );
+
+        let mode_zero_replay = replay(SessionMode::Campaign);
+        assert_eq!(
+            mode_zero_replay.match_spec().rules(),
+            RulePolicy::stock_campaign()
+        );
+        assert_eq!(
+            mode_zero_replay.match_spec_for_construction(BootstrapRuleProfile::Multiplayer),
+            offline,
+            "the recorded mode zero does not turn an authored skirmish map into a campaign"
+        );
 
         session.mode = SkirmishLaunchMode::stock(3).unwrap();
         let network = LoadingStartup::Network(std::sync::Arc::new(PreparedNetworkStartup::new(
@@ -1079,6 +1249,11 @@ mod tests {
         assert_eq!(co_op.rules().bootstrap(), BootstrapRuleProfile::Multiplayer);
         assert!(co_op.rules().shared_allied_victory());
         assert!(co_op.rules().skips_network_score_dialog());
+        assert_eq!(
+            co_op.rules(),
+            co_op.rules().with_ares_psychic_reveal_exclusions(false)
+        );
+        assert!(!crate::app::mod_additions::reach(&network));
 
         let spec = serde_json::to_value(co_op).unwrap();
         assert_eq!(spec.as_object().unwrap().len(), 2);
@@ -1533,7 +1708,7 @@ mod tests {
         let startup = prepared(7);
         let mut simulation = Simulation::with_seed(7);
         simulation.scenario_rng_mut_for_test().next_u32();
-        simulation.main_rng().next_u32();
+        simulation.main_rng_mut_for_test().next_u32();
         simulation.mapgen_rng_mut_for_test().next_u32();
         let expected = simulation.rng_state();
         let receipt = RustL0Observation {

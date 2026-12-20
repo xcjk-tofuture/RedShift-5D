@@ -27,7 +27,7 @@ import tomllib
 # Package name -> (manifest, crate root file), relative to the checkout.
 CRATES = {
     'vera20k-core': ('src/Cargo.toml', 'src/core_lib.rs'),
-    'vera20k': ('Cargo.toml', 'src/lib.rs'),
+    'redshift-5d': ('Cargo.toml', 'src/lib.rs'),
 }
 FOCUS_FEATURE = 'test-focus'
 # A test module that code outside every group uses keeps a cfg without a group

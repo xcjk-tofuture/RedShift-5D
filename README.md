@@ -1,141 +1,144 @@
-<img src="docs/images/new-conscirpt-hero-image.png" alt="VERA20K hero image" width="100%">
+<p align="center"><img src="src/app/redshift.png" width="92" alt="RedShift-5D"></p>
 
-<p align="center" dir="ltr">
-  <a href="README.vi.md" lang="vi">Tiếng Việt</a> · <a href="README.sv.md" lang="sv">Svenska</a> · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a> · <a href="README.de.md" lang="de">Deutsch</a> · <a href="README.ar.md" lang="ar" dir="rtl">العربية</a> · <a href="README.es.md" lang="es">Español</a> · <a href="README.ja.md" lang="ja">日本語</a> · <a href="README.ru.md" lang="ru">Русский</a> · <a href="README.th.md" lang="th">ไทย</a> · <a href="README.tr.md" lang="tr">Türkçe</a> · <strong>English</strong>
-</p>
-<p align="center" dir="ltr">
-  <a href="https://github.com/YuriPlanet/vera20k/actions/workflows/linux.yml?query=branch%3Amain" title="Latest Linux library test run (run manually)"><img src="https://github.com/YuriPlanet/vera20k/actions/workflows/linux.yml/badge.svg?branch=main" alt="Linux library tests" height="23" align="middle"></a>
-  <a href="https://github.com/YuriPlanet/vera20k/actions/workflows/windows.yml?query=branch%3Amain" title="Latest Windows library test run (run manually)"><img src="https://github.com/YuriPlanet/vera20k/actions/workflows/windows.yml/badge.svg?branch=main" alt="Windows library tests" height="23" align="middle"></a>
-  <a href="https://discord.gg/kmjRUn5m5F"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Fv10%2Finvites%2FkmjRUn5m5F%3Fwith_counts%3Dtrue&amp;query=%24.approximate_presence_count&amp;suffix=%20online&amp;label=VERA20K%20Discord&amp;color=5865F2&amp;style=flat&amp;logo=discord&amp;logoColor=white" alt="Join Discord" height="23" align="middle"></a>
-  <img src="https://img.shields.io/badge/VERA20K_QQ-1097193563-1EBAFC?style=flat&amp;logo=qq&amp;logoColor=white" alt="QQ group (VERA20K)" height="23" align="middle">
-  <img src="https://img.shields.io/badge/ra20k.com_QQ-319832195-1EBAFC?style=flat&amp;logo=qq&amp;logoColor=white" alt="QQ group (ra20k.com)" height="23" align="middle">
-</p>
+<h1 align="center">红移 5D · RedShift-5D</h1>
 
-<!-- Keep all translated READMEs in sync when changing the text below. -->
+<p align="center"><strong>在战术地图上指挥一支部队，下一秒就能从其中一名士兵的视角参战。</strong></p>
+<p align="center">Windows x64　·　1.0.1　·　单人 / 局域网 / 互联网　·　Rust</p>
+<p align="center"><strong>简体中文</strong>　·　<a href="README.en.md">English</a>　·　<a href="#start">快速开始</a>　·　<a href="#coop">联机协作</a>　·　<a href="#architecture">系统架构</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">模型库 ↗</a></p>
 
-# VERA20K
+---
 
-VERA20K is a new engine for Red Alert 2: Yuri's Revenge. It plays like the original, with the same
-units, maps and look, and runs on Windows, macOS and Linux. It's built for bigger battles, with up
-to 30 players and 20,000 units on one map.
+**RedShift-5D** 基于 [VERA20K](https://github.com/YuriPlanet/vera20k) 二次开发，让即时战略指挥和第一、第三人称操控共享同一场《红色警戒 2：尤里的复仇》对局。部队的位置、交火结果和基地的生产进度都会延续到切换后的视角。
 
-VERA20K is made by gamers, for gamers, and gamers have the final say in where it goes.
+比如队友正在经营基地，你可以接管一辆坦克，从第三人称绕开障碍，换到第一人称瞄准。需要判断增援方向时，按 **F3** 回到战术地图。另一名队友可以同时操作步兵，指挥官继续生产和调兵。
 
-<img src="docs/images/vera20k-screenshots.png" alt="VERA20K skirmish setup screen and in-game view" width="100%">
+> **运行前请准备自己的原版游戏安装。** 本仓库提供桌面客户端和联机服务源码。原版游戏数据、三维模型、人物动作与第一人称装备分开管理。本项目由独立团队维护，与上游开发者及 Electronic Arts 无隶属或背书关系。
 
-## Download and play
+## 选择你的玩法
 
-1. Install Red Alert 2: Yuri's Revenge from Steam or the EA app.
-2. Download VERA20K for your system from the [releases page](https://github.com/YuriPlanet/vera20k/releases).
-3. Open the file you downloaded. It finds your game and sets up VERA20K in its own folder.
+| 模式 | 谁负责运营 | 你可以做什么 |
+| --- | --- | --- |
+| 单人遭遇战 | 自己或电脑 | 从全局指挥切到一线操控，测试不同单位的战术和技能 |
+| 单人战役 | 玩家或辅助托管 | 使用本机安装的战役数据，在任务进行中切换视角 |
+| 精简模式联机 | 每个阵营一名玩家或一台电脑 | 多个阵营对战或结盟，每方可再加入最多 4 名 FPS 玩家 |
+| 战役模式联机 | 全队共享一个运营席 | 最多 5 人共同完成同一方的任务，房主选关、调难度和直控增益 |
 
-Stuck? See the [help page](https://vera20k.org/help).
+## TODO
 
-## Project goals
+1. 完善超级武器建筑模型的启动效果和就绪动画。
+2. 替换初版中表现较差的阵营建筑和单位模型，补充更多建筑互动动画。
+3. 改善射击与近战的命中反馈。
+4. 让 AI 辅助系统更贴近真人队友的操作与配合（持续训练中）。
+5. 探索与其他大型 MOD 的合作，推进兼容与适配工作。
 
-1. Keep the gameplay, visuals and atmosphere of the original Red Alert 2: Yuri's Revenge.
-2. Support bigger battles: up to **30 players** and **20,000 units** on 500×500 maps.
-3. Incorporate known RTS features and some never seen before.
-4. Integrated multiplayer client
+<a id="start"></a>
+## 快速开始
 
-## Contributing
+### 已有 Windows 测试包
 
-Contributors can take responsibility for engine areas, with broad freedom to make changes that
-move VERA20K forward.
+1. 将 `RedShift-5D-1.0.1-win64-player.zip` 解压到独立目录。保留程序旁的 `languages`、`config.toml` 和许可文件。
+2. 打开 `config.toml`，将 `ra2_dir` 指向包含 `ra2.mix` 和 `ra2md.mix` 的游戏目录。已有完整三维包时，将 `assets_3d_dir` 指向包含 `assets_3d` 和 `assets_3d_parts` 的父目录。相对路径以配置文件为基准。
+3. 启动 `RedShift-5D.exe`，先进入一局遭遇战。按 **F3** 检查视角切换，再按 **V** 体验单位直控。
 
-Maintainers will help with review, integration and merging. You'll keep full credit for your
-contribution.
+```toml
+[paths]
+ra2_dir = "D:/Games/RA2"
+assets_3d_dir = "D:/Games/RedShift-5D-Assets"
 
-Discussion is on [Discord](https://discord.gg/kmjRUn5m5F) and in the QQ group (1097193563).
-
-## Architecture
-
-The engine has three main parts:
-
-- **Simulation:** Owns gameplay state and logic.
-- **Rendering:** Draws terrain, units and buildings on the GPU using the original game's art.
-- **Application:** Handles input, menus, audio, and platform integration, connecting the systems.
-
-This separation supports deterministic gameplay.
-
-Arrows show data flow:
-
-![Application sends commands to simulation, which returns world state; application sends draw data to rendering.](docs/images/architecture.png)
-
-## Build and run
-
-You need:
-
-- **Rust and Git:** [Rust](https://rustup.rs/) 1.97 or later, installed with rustup, and
-  [Git](https://git-scm.com/).
-- **Build tools:** on Windows, the Visual Studio C++ build tools, which the Rust installer offers
-  to install; on macOS, `xcode-select --install`; on Debian and Ubuntu,
-  `sudo apt install build-essential libasound2-dev libxkbcommon-x11-0 pkg-config`.
-
-```sh
-git clone https://github.com/YuriPlanet/vera20k.git
-cd vera20k
-cp config.toml.example config.toml
-# Edit config.toml and set ra2_dir to your game folder before running:
-cargo run --release --bin vera20k
+[ini]
+profile = "yr"
 ```
 
-## How we work
+没有外部模型时可省略 `assets_3d_dir`。默认用户目录为 `%LOCALAPPDATA%\RedShift-5D`。程序兼容读取旧版 VERA20K 配置和存档。旧位置的存档保留原件，另存时请选择新槽位。
 
-Most of the code is written by AI coding agents. They use Ghidra to study the original
-engine, then port its behavior to Rust and check it with [comparison tools](tools/native_oracle.md)
-and playtesting. Agents follow [AGENTS.md](AGENTS.md).
+**只有源码？** GitHub 的 Download ZIP 是源码归档，需要按[构建步骤](#build)编译。
 
-## Customization
+### 操作速查
 
-VERA20K uses the original Yuri's Revenge rules by default. In **Options**, you can change
-sound, graphics and controls or turn on VERA features. The game saves your preferences in
-`VERA.INI`, with VERA-specific options under `[VERA]`.
+| 场景 | 按键 | 功能 |
+| --- | --- | --- |
+| 查看战场 | **F3** / **F5** | 切换二维与三维 / 切换第一与第三人称 |
+| 接管单位 | **V** / **E** 或中键 | 接管或脱离 / 切换到当前候选单位 |
+| 三维镜头 | **~**（Tab 上方） | 切换镜头锁定和释放鼠标 |
+| 灵魂视角 | **空格** / **C** | 上升 / 下降 |
+| 载具直控 | **W S** / **A D** | 按住 W 向准星方向转弯前进，S 沿车身倒车 / 手动左右转向 |
+| 攻击 | **左键** | 开火。固定炮车辆会自动转向目标，手动转向优先 |
+| 单位技能 | **F** / **G** / **R** | 交互、部署或特殊指令，取决于当前单位 |
+| 查看技能 | **?** 或 **/** | 打开或收起当前单位说明 |
 
-Lobby settings, mods and maps can change the rules for a match. Mods and maps can enable supported
-[Ares](docs/ares.md) and [Phobos](docs/phobos.md) features through their INI files. A mod can also
-enable Ares by including `ares.mix`. Some Phobos features still require a build with `--features phobos`.
+雷鸣潜艇按目标自动选择鱼雷或巡航导弹。超时空突击队可在敌方建筑边缘使用 C4。基地车展开后交还运营方。按 **?** 可在操作时查阅更多单位说明。
 
-To create a mod, start with the [modding guide](docs/modding.md).
+<a id="coop"></a>
+## 和朋友开一局
 
-## Support
+在「多人游戏」选择「局域网」或「互联网」。互联网支持访客和注册账号。房主创建游戏时从下拉框选择模式。
 
-<a href="https://paypal.me/vera20k"><img src="https://img.shields.io/badge/Donate_via_PayPal-FFC439?style=flat&amp;logo=paypal&amp;logoColor=003087" alt="Support VERA20K via PayPal" height="23"></a>
+- **FPS 席位**　按 **F3** 打开战术地图，可移动和攻击。生产、维修、出售与超级武器由运营方控制。战役结算后可返回原房间，公网房间需要大厅服务同步更新。
+- **两人搭档**　一个人坐 RTS 运营席，另一个人点该席下的「加入 FPS」。也可以两人都选 FPS，将运营交给电脑。
+- **组队对战**　先选择运营席，再选择该阵营下的 FPS 子席。FPS 玩家跟随运营方的国家。可以直接换队。联盟关系在阵营之间设置。
+- **合作战役**　在房间右侧「选择战役」查看关卡缩略图与任务目标。房间列表同步显示选中的任务。最多 4 人可以全选 FPS，满 5 人时需要一位真人运营。联机战役关闭观战，公网至少两人开局。
+- **开局前**　房主可调游戏速度、电脑难度、伤害、减伤、射速、射程以及换人和阵亡冷却。所有人准备后开始。播放战役影片时按 **Esc** 或 **空格** 投票，超过半数同意后全员跳过。
 
-All donations received are distributed
-to contributors according to the [TIBTRE contribution ledger](https://github.com/YuriPlanet/tibtre-ledger).
+联机需要匹配的客户端构建、规则、地图和任务数据。版本号相同也可能使用不同构建。先让所有玩家运行同一测试包，用 `RedShift-5D.exe --version` 比对完整的 `network_build`。
 
-Payouts to contributors:
+<details>
+<summary>账号、大厅和自建服务</summary>
 
-<p><img src="https://img.shields.io/badge/PayPal-003087?style=flat&amp;logo=paypal&amp;logoColor=white" alt="PayPal" height="23"> <img src="https://img.shields.io/badge/China_UnionPay-E21836?style=flat&amp;logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii02IC02IDI2OCAxNzIiPjxwYXRoIGQ9Ik01MC4wNDE2MzEsMC4wMDA2Njc1NjMzMDUgTDExMy44MjAyMTEsMC4wMDA2Njc1NjMzMDUgQzEyMi43MjMxMjcsMC4wMDA2Njc1NjMzMDUgMTI4LjI2MDQzOCw3LjI1NzMxMzQ1IDEyNi4xODM1NTgsMTYuMTg5NzY1NyBMOTYuNDkwMDcxNSwxNDMuNjc1NDE2IEM5NC4zOTQ1MzY1LDE1Mi41NzY3NzcgODUuNDgwNzM5LDE1OS44Mzk2NDEgNzYuNTcxNjA1LDE1OS44Mzk2NDEgTDEyLjc5OTI0MzMsMTU5LjgzOTY0MSBDMy45MDg3NjQsMTU5LjgzOTY0MSAtMS42NDA5ODQ0NCwxNTIuNTc2Nzc3IDAuNDM1ODk2MjA4LDE0My42NzU0MTYgTDMwLjE0MTgxODYsMTYuMTg5NzY1NyBDMzIuMjE4Njk5Myw3LjI1NzMxMzQ1IDQxLjEyNzgzMzMsMC4wMDA2Njc1NjMzMDUgNTAuMDQxNjMxLDAuMDAwNjY3NTYzMzA1IiBmaWxsPSIjRTIxODM2IiBzdHJva2U9IiNmZmYiIHN0cm9rZS13aWR0aD0iOCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxwYXRoIGQ9Ik0xMDguNTEzMjgzLDAuMDAwNjY3NTYzMzA1IEwxODEuODU3MDE4LDAuMDAwNjY3NTYzMzA1IEMxOTAuNzU4Mzc4LDAuMDAwNjY3NTYzMzA1IDE4Ni43NDQ1MjcsNy4yNTczMTM0NSAxODQuNjUwNTQ2LDE2LjE4OTc2NTcgTDE1NC45NjE3MjQsMTQzLjY3NTQxNiBDMTUyLjg3ODYyNSwxNTIuNTc2Nzc3IDE1My41Mjg0MjcsMTU5LjgzOTY0MSAxNDQuNjA4NDExLDE1OS44Mzk2NDEgTDcxLjI2NDY3NzUsMTU5LjgzOTY0MSBDNjIuMzQ0NjYxNSwxNTkuODM5NjQxIDU2LjgyNDQ0OTUsMTUyLjU3Njc3NyA1OC45MTk5ODUsMTQzLjY3NTQxNiBMODguNjA3MjUyNSwxNi4xODk3NjU3IEM5MC43MTUyMjQsNy4yNTczMTM0NSA5OS42MDU3MDM1LDAuMDAwNjY3NTYzMzA1IDEwOC41MTMyODMsMC4wMDA2Njc1NjMzMDUiIGZpbGw9IiMwMDQ0N0MiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI4IiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8%2BPHBhdGggZD0iTTE3OC45NDc4MywwLjAwMDY2NzU2MzMwNSBMMjQyLjcyNjQwOSwwLjAwMDY2NzU2MzMwNSBDMjUxLjY0MTc2MiwwLjAwMDY2NzU2MzMwNSAyNTcuMTc5MDc0LDcuMjU3MzEzNDUgMjU1LjA4NTA5MywxNi4xODk3NjU3IEwyMjUuMzk2MjcxLDE0My42NzU0MTYgQzIyMy4zMDA3MzYsMTUyLjU3Njc3NyAyMTQuMzgwNzE5LDE1OS44Mzk2NDEgMjA1LjQ2NjkyMiwxNTkuODM5NjQxIEwxNDEuNzE3ODc5LDE1OS44Mzk2NDEgQzEzMi43OTc4NjMsMTU5LjgzOTY0MSAxMjcuMjY1MjE1LDE1Mi41NzY3NzcgMTI5LjM1NDUzMiwxNDMuNjc1NDE2IEwxNTkuMDQ4MDE3LDE2LjE4OTc2NTcgQzE2MS4xMjQ4OTksNy4yNTczMTM0NSAxNzAuMDI3ODE0LDAuMDAwNjY3NTYzMzA1IDE3OC45NDc4MywwLjAwMDY2NzU2MzMwNSIgZmlsbD0iIzAwN0I4NCIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjgiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48L3N2Zz4%3D" alt="China UnionPay" height="23"> <img src="https://img.shields.io/badge/Alipay-1677FF?style=flat&amp;logo=alipay&amp;logoColor=white" alt="Alipay" height="23"> <img src="https://img.shields.io/badge/Vipps-FF5B24?style=flat&amp;logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjQzLjUgMjEuNSAyNyAyNyI%2BPHBhdGggZD0iTTU3LjMsNDAuNmMzLjcsMCw1LjgtMS44LDcuOC00LjRjMS4xLTEuNCwyLjUtMS43LDMuNS0wLjlzMS4xLDIuMywwLDMuN2MtMi45LDMuOC02LjYsNi4xLTExLjMsNi4xIGMtNS4xLDAtOS42LTIuOC0xMi43LTcuN2MtMC45LTEuMy0wLjctMi43LDAuMy0zLjRzMi41LTAuNCwzLjQsMUM1MC41LDM4LjMsNTMuNSw0MC42LDU3LjMsNDAuNnogTTY0LjIsMjguM2MwLDEuOC0xLjQsMy0zLDMgcy0zLTEuMi0zLTNzMS40LTMsMy0zQzYyLjgsMjUuMyw2NC4yLDI2LjYsNjQuMiwyOC4zeiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg%3D%3D" alt="Vipps" height="23"> <img src="https://img.shields.io/badge/SEPA-2D4B9A?style=flat&amp;logo=sepa&amp;logoColor=white" alt="SEPA" height="23"> <img src="https://img.shields.io/badge/Bitcoin-F7931A?style=flat&amp;logo=bitcoin&amp;logoColor=white" alt="Bitcoin" height="23"></p>
+账号名支持 1–24 个英文字母、数字、下划线或短横线，忽略大小写。密码为 8–64 个可打印 ASCII 字符。目前没有邮箱找回功能。记住登录会保存最多 30 天的令牌，共用机器建议使用访客模式。
 
-## Credits and legal
+测试大厅通过 HTTPS 连接 `47.108.255.31`，对局中继使用 UDP 5000。启动前可通过 `VERA20K_LOBBY_URL` 指定独立的 HTTPS 大厅。自建服务需要 Node.js 24、可持久化的 SQLite 数据目录、HTTPS 反向代理和 UDP 中继。参考 [大厅协议](docs/lobby-protocol.md)、[大厅及部署模板](services/lobby/) 与 [中继说明](services/relay/README.md)。请自行配置凭据并备份账号数据库。
 
-Thanks to OpenRA, XCC Mixer, the ModEnc wiki, Project Perfect Mod, EA's GPL source release of
-Command & Conquer and Red Alert, World-Altering Editor, Final Alert, YRpp, Ares, Phobos and
-many others.
+</details>
 
-Copyright © 2026 Halvor Nikolai Rusten and VERA20K contributors.
-Licensed under the [GPLv3](LICENSE-GPL) with [additional terms](LEGAL.md#additional-terms).
-This repository contains no game files. Command &
-Conquer and Red Alert are trademarks of Electronic Arts Inc., and the screenshots and the app
-icon, Red Alert 2's red star, show game art owned by Electronic Arts. VERA20K is not affiliated
-with or endorsed by Electronic Arts.
+## 三维资源
 
-This product includes software developed by the [Ares Contributors](LICENSES/Ares.txt).
+[RedShift-5D Assets](https://github.com/xcjk-tofuture/RedShift-5D-Assets) 单独维护建筑、树木、矿物和人物静态模型。下载后打开 `index.html`，可按名称、单位 ID 或路径检索，查看原始尺寸、部件、雪地变体和校验值。网页展示压缩预览，最终精度以原文件为准。
 
-This product includes software developed by the [Phobos Developers](docs/phobos.md#original-project-and-authors).
+完整动画和第一人称装备单独分发。已有完整包的玩家请保留原来的资源路径。使用模型前请阅读[模型使用与署名条款](https://github.com/xcjk-tofuture/RedShift-5D-Assets/blob/main/LICENSE.md)。
 
-**Read the [legal notice](LEGAL.md) before you share, sell or fork VERA20K.**
+<a id="architecture"></a>
+## 系统架构
 
-## Documentation
+[![红移 5D 系统架构图，展示指令、规则资源和只读帧快照如何连接模拟与表现层](docs/architecture.png)](docs/architecture.png)
 
-- [WebAssembly preview](docs/wasm.md): an opt-in single-player build that runs in a browser.
-- [Modding guide](docs/modding.md): what mods can and can't do, and how VERA20K differs from the original game.
-- [INI profiles](docs/ini-roots.md): choosing rules, art and AI files.
-- [Ares](docs/ares.md), [Phobos](docs/phobos.md), [NPatch](docs/npatch.md) and [VeraX](docs/verax.md): extension support and limitations.
-- [Engine overview](docs/index.md): code layout and how the engine fits together.
-- [Developer tools](tools/README.md): builds, tests and asset inspection.
-- [Map testing](tools/map_observation.md): scripted scenarios, screenshots and match observations.
-- [Native comparisons](tools/native_oracle.md): comparing behavior with the original game.
-- [Ghidra workflow](docs/ghidra-workflow.md): inspecting the original engine.
+橙色箭头表示玩家指令，蓝色表示资源与规则，绿色表示世界状态到画面和音频的输出。点击图片可查看原图。
+
+| 从哪里读代码 | 对应职责 |
+| --- | --- |
+| [输入](src/app/input/) · [交互界面](src/ui/) | 处理镜头切换、接管、房间席位和快捷指令 |
+| [世界模拟](src/sim/world/) · [电脑运营](src/sim/world/player_rts.rs) | 推进单位行为、资源生产、战斗与任务决策 |
+| [对局运行时](src/app/match_runtime/) · [表现层](src/app/presentation/) | 从模拟状态取得帧数据，交给界面和场景渲染 |
+| [三维渲染](src/render/world_3d.rs) · [三维视图](src/app/presentation/render/view_3d.rs) | 解析模型、组装部件、计算视角和战场特效 |
+| [资源](src/assets/) · [规则](src/rules/) · [地图](src/map/) | 读取原版文件、地形、对象定义和任务数据 |
+| [网络](src/net/) · [联机直控](src/sim/world/network_crew.rs) · [服务端](services/) | 房间协商、控制权、指令同步和中继 |
+
+<a id="build"></a>
+## 从源码构建
+
+Windows x64 使用稳定版 Rust 和 MinGW-w64。先安装 Git、rustup，并将 `gcc` 和 `windres` 加入 PATH。在已有仓库根目录运行下面的 PowerShell 命令。首次构建需要联网下载锁定版本的依赖。
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu
+cargo +stable-x86_64-pc-windows-gnu build --locked --profile fast --bin RedShift-5D
+.\target\fast\RedShift-5D.exe --version
+if (-not (Test-Path .\target\fast\config.toml)) {
+    Copy-Item .\config.toml.example .\target\fast\config.toml
+}
+```
+
+按上面的路径示例修改配置，再进入 `target\fast` 运行程序。从源码构建时请保持默认功能集，同步修改客户端和服务端前先阅读[网络说明](docs/Networking.md)。内部部分 crate、协议字段和环境变量保留上游名称以兼容现有数据。
+
+## 常见问题与反馈
+
+| 现象 | 首先检查 |
+| --- | --- |
+| 无法加载菜单 | 确认 `ra2_dir` 指向游戏根目录，检查原版与资料片文件是否齐全 |
+| 二维正常，三维缺少单位或动作 | 检查资源路径是否多套一层目录，以及使用的是静态库还是完整包 |
+| 看不到同伴的房间 | 确认双方进入相同的联网入口并比对完整构建标识 |
+| 能进大厅，开局超时 | 检查游戏中继的 UDP 5000 连通性。能访问 HTTPS 大厅只验证了登录链路 |
+
+提交问题时请附上构建标识、地图或关卡、房主或客机身份、视角、复现步骤和预期结果。同步问题请尽量提供双方同一时段的日志，先移除令牌、密码和个人路径。请勿提交原版游戏文件或未获授权的资源。
+
+## 来源与许可
+
+代码基于 [VERA20K](https://github.com/YuriPlanet/vera20k)，保留上游版权及许可声明。请一并阅读 [GPLv3](LICENSE-GPL)、[上游附加条款](LEGAL.md) 和 [修改与第三方声明](NOTICE.md)。原版游戏、商标和外部资源的权利分别归其权利人所有。Windows 测试包附带对应源码归档。

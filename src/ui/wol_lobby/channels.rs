@@ -32,6 +32,8 @@ const LOBBY_CROWDED: i32 = 0x1A;
 pub(crate) const CHANNEL_KEYED: u32 = 0x100;
 /// `+0x20` bits written by the create path `0x00789B60`.
 pub(crate) const GAME_CLAN: u32 = 0x100;
+/// RedShift's own stock mission flag, distinct from ranked bits 0x1800.
+pub(crate) const GAME_STOCK_CAMPAIGN: u32 = 0x2000;
 pub(crate) const GAME_LIMIT_640: u32 = 0x200;
 pub(crate) const GAME_LIMIT_800: u32 = 0x400;
 /// Quick Match / World Domination games (`>> 0xB & 1`, `>> 0xC & 1`).
@@ -63,6 +65,20 @@ pub(crate) struct WolChannel {
     pub(crate) name: String,
     /// `+0xE0`: `"%d,%d,%d,%d,%d,%s"` (`0x0077E7A0`).
     pub(crate) ex_info: String,
+    /// Descriptive fields returned by VERA's public game list.
+    pub(crate) summary: Option<WolRoomSummary>,
+}
+
+/// A read-only view of a host's published setup, or of a running match's start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct WolRoomSummary {
+    pub(crate) map: Option<String>,
+    /// Occupied seats per team number (index + 1). An empty list means FFA.
+    pub(crate) teams: Option<Vec<u8>>,
+    #[serde(default)]
+    pub(crate) forming: bool,
+    pub(crate) observers: Option<u8>,
+    pub(crate) computers: Option<u8>,
 }
 
 /// `0x0077E820`: the exInfo fields, each a CRT `strtok(",")` token through

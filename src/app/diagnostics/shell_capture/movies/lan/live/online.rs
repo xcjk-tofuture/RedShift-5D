@@ -43,6 +43,8 @@ pub(super) struct LiveRoundFlow {
     config: Option<LiveOnlineConfig>,
     random_map_input: Option<RandomMapInput>,
     phase: RoundPhase,
+    mission_step:u8,
+    chosen_file:Option<String>,
     rounds: Vec<Value>,
     current_round: Option<Value>,
     // The first round whose latency measurement was incomplete. Its receipt is
@@ -90,6 +92,8 @@ impl LiveRoundFlow {
             config,
             random_map_input: None,
             phase,
+            mission_step:0,
+            chosen_file:None,
             rounds: Vec::new(),
             current_round: None,
             latency_failure: None,
@@ -119,7 +123,6 @@ impl LiveRoundFlow {
         }
         let host = self.online_config().host.clone();
         let present = crate::app::shell_wol::lobby::member_names(state)
-            .iter()
             .any(|name| name.eq_ignore_ascii_case(&host));
         let (since, seen, left) =
             self.quick_match_wait
@@ -215,6 +218,84 @@ impl LiveRoundFlow {
             "Requested retail mode, map and human slots configured",
         );
         Ok(true)
+    }
+
+    // Some maps start with scripted actors and no movable skirmish unit.
+    // Use an explicit observation-only prefix so tactical tests stay strict.
+    fn observe_map(&self)->Option<&str>{
+        self.config.as_ref()?.map.as_deref()?.strip_prefix("observe:")
+    }
+
+    /// Exercise the controls a player uses, including the handoff back to
+    /// the room. The output stays inside this capture's isolated client root.
+    fn campaign_picker_step(&mut self, state:&mut AppState, frame:u32)->Result<()> {
+        let shot = |s:&mut AppState|s.match_state.input.retail_screenshot_requested=true;
+        if self.mission_step==2 {
+            if online_setup_settled(state,true) {
+                setup_button(state,crate::ui::multiplayer_setup::CHOOSE_MAP)?;
+                self.mission_step+=1;
+            }
+            return Ok(());
+        }
+        if self.mission_step>=7 {
+            if !online_setup_settled(state,true){return Ok(());}
+            let file=setup::campaign_room::stock_file(state).context("missing mission after selection")?;
+            ensure!(self.chosen_file.as_deref()==Some(file),"room did not keep the chosen mission");
+            ensure!(state.frontend.skirmish_preview_texture.is_some(),"host mission thumbnail missing");
+            use crate::ui::multiplayer_setup::{CREW_BARS,MISSION_SPEED};
+            match self.mission_step {
+                7=>{
+                    self.record(frame,&format!("Host selected mission {file}"));
+                    let r=setup_input::layout(state).control_rect(CREW_BARS[0]).context("FPS damage")?;
+                    setup_click(state,RectPx::new(r.x+r.w/3,r.y,2,r.h));
+                }
+                8=>{
+                    let r=setup_input::layout(state).control_rect(MISSION_SPEED).context("campaign speed")?;
+                    setup_click(state,r);
+                }
+                9=>{
+                    if !self.ai_input.select(state,SetupColumn::Player,0,crate::ui::multiplayer_setup::CREW_AI_HARD)? {return Ok(())}
+                }
+                _=>{
+                    let room=state.match_state.session.campaign_room().context("lost room")?;
+                    let launch=state.match_state.session.network_setup().context("lost launch")?;
+                    ensure!(room.computer_commands() && room.operator_level()==crate::skirmish_launch::AiDifficulty::Hard && room.stock_fps().damage_percent!=125
+                        && launch.options.game_speed!=8,"campaign settings were not applied");
+                    self.phase=RoundPhase::HostReady;
+                }
+            }
+            self.mission_step+=1;
+            return Ok(());
+        }
+        if !MoviesCapture::slide_settled(state, ShellSlideKind::ChooseMap) {return Ok(());}
+        let layout=crate::app::frontend::shell_layout::choose_map_layout(state);
+        let Some(modal)=state.frontend.skirmish_shell_state.choose_map_modal.as_ref()
+            .filter(|m|m.statics.is_terminal()) else {return Ok(())};
+        ensure!(modal.is_campaign(),"room opened the skirmish list");
+        match self.mission_step {
+            3 => {
+                let point=list_row_point(modal.mode_geometry(&layout),1,modal.mode_top_index);
+                chooser_press(state,point);
+            }
+            4 => {
+                ensure!(modal.campaign_selection().is_some_and(|(s,_)|s==1),"series click missed");
+                let point=list_row_point(modal.map_geometry(&layout),1,modal.map_top_index);
+                chooser_press(state,point);
+                shot(state);
+            }
+            5 => {
+                ensure!(modal.campaign_selection()==Some((1,1)),"mission click missed");
+                self.chosen_file=Some(modal.campaign_file().context("selected mission")?.to_owned());
+                shot(state);
+            }
+            6=>{
+                let rect=layout.rect(0x6C5);
+                chooser_press(state,(rect.x+rect.w/2,rect.y+rect.h/2));
+            }
+            _=>anyhow::bail!("invalid campaign picker step"),
+        }
+        self.mission_step+=1;
+        Ok(())
     }
 
     fn online_config(&self) -> &LiveOnlineConfig {
@@ -321,7 +402,7 @@ impl LiveRoundFlow {
                 WolPage::Message { .. } => "message",
                 WolPage::Lobby => "lobby",
                 WolPage::Options(_) => "options",
-                WolPage::AutoLoginQuery(_) => "auto_login",
+                WolPage::AutoLoginQuery => "auto_login",
                 WolPage::Locale(_) => "locale",
                 WolPage::MyInformation(_) => "my_information",
                 WolPage::Buddy(_) => "buddy",
@@ -432,12 +513,12 @@ impl LiveRoundFlow {
                     .iter()
                     .position(|row| row.locale != 0)
                     .unwrap_or(0);
-                let geometry = persona::list_geometry(&layout, page);
+                let (geometry, top) = persona::list_view(state).context("online location list")?;
                 ensure!(
-                    row >= page.top && row < page.top + geometry.visible_rows,
+                    row >= top && row < top + geometry.visible_rows,
                     "online location choice is outside the visible list"
                 );
-                let row_rect = geometry.row(row - page.top);
+                let row_rect = geometry.row(row - top);
                 click(state, row_rect);
                 click(
                     state,
@@ -480,6 +561,21 @@ impl LiveRoundFlow {
         frame: u32,
     ) -> Result<()> {
         self.heartbeat(state, rendered);
+        if self.observe_map()==Some("campaign") && rendered==PresentedShell::FullscreenMovie {
+            // The host votes first. The guest must receive the tally and
+            // still see the film before it consents on a different key.
+            if let Some((count,need,false))=crate::app::match_runtime::narrative_sync::skip_status(state) {
+                let shown=state.frontend.fullscreen_movie.as_ref().map_or(0,|m|m.displayed_frame());
+                if core.host() || (count>0 && shown>=45) {
+                    use winit::keyboard::KeyCode;
+                    let key=if core.host(){KeyCode::Escape}else{KeyCode::Space};
+                    App::fullscreen_movie_key(state,key,true);
+                    App::fullscreen_movie_key(state,key,false);
+                    self.record(frame,&format!("Movie vote {key:?} with {count}/{need} at frame {shown}"));
+                }
+            }
+            return Ok(());
+        }
         if self.profile.is_none()
             && core
                 .config
@@ -597,29 +693,24 @@ impl LiveRoundFlow {
                 if rendered == PresentedShell::WolLogin
                     && MoviesCapture::slide_settled(state, ShellSlideKind::WolLogin) =>
             {
-                // The page's form starts from the last username: replace it.
-                let username = crate::app::shell_wol::login_layout(state)
-                    .online
-                    .context("the online sign-in form")?
-                    .fields[0]
-                    .1;
-                click(state, username);
-                App::handle_wol_key(state, Some(KeyCode::Home), true, None);
-                for _ in 0..32 {
-                    App::handle_wol_key(state, Some(KeyCode::Delete), true, None);
-                }
-                App::handle_wol_key(state, None, true, Some(&self.online_config().account));
+                let chooser = crate::app::shell_wol::login_layout(state)
+                    .entry_choice()
+                    .context("online entry chooser")?;
+                click(state, chooser.guest);
+                // The live clients locate each other's games by their agreed
+                // command-line names. Set that fixture identity before the
+                // normal slide-out commits the guest's Connect request.
                 ensure!(
-                    state
-                        .frontend
-                        .wol
-                        .as_ref()
-                        .and_then(|visit| visit.login())
-                        .is_some_and(|login| login.button_enabled(crate::ui::wol_login::PLAY)),
-                    "the online username did not enable Play"
+                    state.frontend.shell_exit.is_some(),
+                    "Play as Guest did not start the login slide-out"
                 );
-                App::handle_wol_key(state, Some(KeyCode::Enter), true, None);
-                self.record(frame, "Username submitted through Play");
+                let identity = &mut state.frontend.wol_account;
+                identity.nickname.clone_from(&self.online_config().account);
+                identity.generated_guest = false;
+                self.record(
+                    frame,
+                    "Play as Guest selected; using coordinated capture nickname",
+                );
                 self.phase = RoundPhase::Lobby;
             }
             RoundPhase::Lobby if lobby_ready(state, rendered) => {
@@ -668,12 +759,31 @@ impl LiveRoundFlow {
                     .and_then(|visit| visit.lobby())
                     .is_some_and(|lobby| lobby.ui.popup.is_some());
                 if open {
-                    let size = &state.renderer.gpu.config;
-                    let layout = crate::ui::shell::modal::wol_create_game_layout(
-                        size.width as i32,
-                        size.height as i32,
-                        true,
-                    );
+                    let layout = crate::app::shell_wol::lobby::create_layout(state);
+                    if self.observe_map()==Some("campaign") {
+                        use vera20k_gui::shell::combobox::{ComboPopup,combo_face_rect};
+                        let control=layout.campaign.context("campaign mode combo")?;
+                        let scale=crate::app::shell_wol::lobby::popup_scale(state);
+                        let face=combo_face_rect(control,scale);
+                        if self.mission_step==0 {
+                            click(state,face);
+                            state.match_state.input.retail_screenshot_requested=true;
+                            self.mission_step=1;
+                            return Ok(());
+                        }
+                        if self.mission_step==1 {
+                            let list=ComboPopup::new(face,scale,2,2,0);
+                            click(state,list.row_rect(1).context("campaign row")?);
+                            let lobby=state.frontend.wol.as_ref().and_then(|v|v.lobby()).context("online popup")?;
+                            ensure!(lobby.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)
+                                && lobby.ui.room_limits().is_some_and(|l|l.players==5 && !l.spectators),"campaign selection did not lock five seats");
+                            self.record(frame,"Campaign selected from mode list");
+                            state.match_state.input.retail_screenshot_requested=true;
+                            self.mission_step=2;
+                            return Ok(());
+                        }
+                    }
+                    if self.observe_map()==Some("campaign"){state.match_state.input.retail_screenshot_requested=true;}
                     click(state, layout.ok);
                     self.record(frame, "Create Game confirmed");
                     self.phase = RoundPhase::HostSetup;
@@ -722,8 +832,11 @@ impl LiveRoundFlow {
                     self.phase = RoundPhase::HostReady;
                 }
             }
+            RoundPhase::HostSetup if self.observe_map()==Some("campaign") => {
+                self.campaign_picker_step(state,frame)?;
+            }
             RoundPhase::HostSetup => {
-                let selected = self.online_config().map.clone();
+                let selected = self.observe_map().map(str::to_owned).or_else(||self.online_config().map.clone());
                 if self.prepare_host_map(core, state, rendered, frame, selected.as_deref())? {
                     self.phase = if self.online_config().ai.is_some() {
                         RoundPhase::HostAi
@@ -815,6 +928,11 @@ impl LiveRoundFlow {
                     && core.start_matches(state, start)
                     && core.choices_made(state, start.is_some())
                 {
+                    if self.observe_map()==Some("campaign") && self.mission_step<13 {
+                        state.match_state.input.retail_screenshot_requested=true;
+                        self.mission_step+=1;
+                        return Ok(());
+                    }
                     setup_button(state, crate::ui::multiplayer_setup::START)?;
                     self.record(
                         frame,
@@ -826,11 +944,33 @@ impl LiveRoundFlow {
                 if self.online_config().start.is_some() && !core.start_selection_admitted(state) {
                     return Ok(());
                 }
-                // The guest's game accepts the received map and options by
-                // itself, and again after each echoed choice, so the run only
-                // makes its choices and stays in editable setup until Start.
+                // The modern room now requires an explicit Ready click. Finish
+                // the guest's choices before touching its normal toggle.
                 let country_was_selected = core.country_selected;
-                core.select_country(state)?;
+                if self.observe_map()==Some("campaign") {
+                    if !setup::campaign_room::stock_file(state).is_some_and(|f|f.starts_with("SOV02")) {return Ok(());}
+                    if setup::campaign_room::local_map_verified(&state.match_state.session)!=Some(true)
+                        || !state.match_state.session.campaign_room().is_some_and(|r|r.computer_commands() && r.stock_fps().damage_percent!=125)
+                        || !state.match_state.session.network_setup().is_some_and(|l|l.options.game_speed!=8) {return Ok(());}
+                    ensure!(state.frontend.skirmish_preview_texture.is_some(),"guest mission thumbnail missing");
+                    let session=&state.match_state.session;
+                    let room=session.campaign_room().context("no guest campaign")?;
+                    ensure!(room.operator_level()==crate::skirmish_launch::AiDifficulty::Hard,"AI difficulty differs");
+                    if self.mission_step==0 {
+                        ensure!(room.seat_player(4).is_none(),"unexpected fourth pilot");
+                        setup_button(state,crate::ui::multiplayer_setup::CREW_JOIN+4)?;
+                        self.mission_step=1;
+                        return Ok(());
+                    }
+                    if self.mission_step==1 {
+                        let local=&session.network_setup().context("guest setup")?.local_player().name;
+                        if room.seat_player(4)!=Some(local.as_str()){return Ok(());}
+                        self.record(frame,"Guest selected fourth pilot seat and received its assignment");
+                        state.match_state.input.retail_screenshot_requested=true;
+                        self.mission_step=2;
+                        return Ok(());
+                    }
+                } else {core.select_country(state)?;}
                 if !country_was_selected && core.country_selected {
                     // One normal control edit per frame.
                     return Ok(());
@@ -840,6 +980,16 @@ impl LiveRoundFlow {
                         frame,
                         "Configured authored start selected through the local Start combo",
                     );
+                    return Ok(());
+                }
+                let accept = crate::ui::multiplayer_setup::ACCEPT;
+                let session = &state.match_state.session;
+                if let Some(launch) = session.network_setup()
+                    && !session.network_player_ready(launch.local_player_index)
+                    && setup::view(state).is_some_and(|v| v.dialog.manual_ready() && v.enabled(accept))
+                {
+                    setup_button(state, accept)?;
+                    self.record(frame, "Guest pressed Ready after map and choices were verified");
                 }
             }
             RoundPhase::HostReady | RoundPhase::GuestSetup | RoundPhase::QuickMatch
@@ -853,6 +1003,17 @@ impl LiveRoundFlow {
                     self.phase != RoundPhase::QuickMatch || self.quick_match_room.is_some(),
                     "Quick Match reached gameplay before its room was checked"
                 );
+                if self.observe_map()==Some("campaign") {
+                    let sim=&state.match_state.sim_runtime.runtime().context("mission world")?.simulation;
+                    let owner=sim.session().current_house().context("mission house")?;
+                    let rules=sim.network_hero_settings().context("mission bonuses")?;
+                    ensure!(sim.network_local_fps_source().is_some() && sim.network_ai_operator(owner),
+                        "mission did not admit a local FPS seat and AI operator");
+                    let launch=state.match_state.session.network_setup().context("mission launch")?;
+                    ensure!(rules==launch.options.host_rules.coop && rules.damage_percent!=125,"FPS settings lost at load");
+                    ensure!(sim.session().game_options().game_speed==launch.options.game_speed,"mission speed did not match setup");
+                    self.record(frame,&format!("AI operates, local FPS, damage {}%, speed {}",rules.damage_percent,launch.options.game_speed));
+                }
                 core.startup = Some(startup_receipt(state)?);
                 if let Some(run) = core.cooperative.as_mut() {
                     run.match_loaded(state);
@@ -915,8 +1076,17 @@ impl LiveRoundFlow {
                     self.phase = RoundPhase::Finished;
                 }
             }
+            RoundPhase::Running if self.observe_map().is_some() => {
+                core.observe_run(state,frame,self.players(),true)?;
+                if core.phase == Phase::Finished {
+                    let mut receipt=core.observed_receipt(state)?;
+                    receipt["scope"]=json!("Map observation only, no scripted orders or rematch");
+                    self.rounds.push(receipt);
+                    self.phase=RoundPhase::Finished;
+                }
+            }
             RoundPhase::Running => {
-                core.observe_run(state, frame, self.players())?;
+                core.observe_run(state, frame, self.players(),false)?;
                 if core.failure.as_ref().is_some_and(|failure| failure.armed()) {
                     self.write_prefix(core, state, frame)?;
                 }
@@ -1054,7 +1224,7 @@ impl LiveRoundFlow {
                         .frontend
                         .score_page
                         .as_ref()
-                        .is_some_and(|page| page.reveals_terminal()) =>
+                        .is_some_and(|page| page.statics.is_terminal()) =>
             {
                 let page = state.frontend.score_page.as_ref().context("score page")?;
                 let visible = page.visible_row_texts();
@@ -1085,9 +1255,9 @@ impl LiveRoundFlow {
                         .paging_button(crate::ui::score_shell::NEXT_PAGE)
                         .context("score Next")?;
                     set_window_pointer_to_rect_center(state, rect);
-                    App::handle_score_shell_mouse_move(state);
-                    App::handle_score_shell_mouse_down(state);
-                    App::handle_score_shell_mouse_up(state);
+                    App::handle_score_shell_mouse(state, None);
+                    App::handle_score_shell_mouse(state, Some(true));
+                    App::handle_score_shell_mouse(state, Some(false));
                     MoviesCapture::restore_neutral_pointer(state);
                     self.record(frame, "Next results page displayed through normal button");
                     return Ok(());
@@ -1115,9 +1285,9 @@ impl LiveRoundFlow {
                     .button_rect(crate::ui::score_shell::CONTINUE_BUTTON)
                     .context("score Continue")?;
                 set_window_pointer_to_rect_center(state, rect);
-                App::handle_score_shell_mouse_move(state);
-                App::handle_score_shell_mouse_down(state);
-                App::handle_score_shell_mouse_up(state);
+                App::handle_score_shell_mouse(state, None);
+                App::handle_score_shell_mouse(state, Some(true));
+                App::handle_score_shell_mouse(state, Some(false));
                 MoviesCapture::restore_neutral_pointer(state);
                 self.record(frame, "Real multiplayer results acknowledged");
                 self.phase = RoundPhase::Returning;
@@ -1292,13 +1462,26 @@ impl LiveRoundFlow {
                 if rendered == PresentedShell::WolLogin
                     && MoviesCapture::slide_settled(state, ShellSlideKind::WolLogin) =>
             {
-                let rect = crate::app::shell_wol::login_layout(state)
+                let layout = crate::app::shell_wol::login_layout(state);
+                let rect = layout
                     .page
                     .button_rect(crate::ui::wol_login::BACK)
                     .context("WOL sign-in Back button")?;
                 click(state, rect);
-                self.record(frame, "WOL sign-in Back clicked through ordinary input");
-                self.phase = RoundPhase::MainReturn;
+                if layout.entry_choice().is_some() {
+                    self.record(
+                        frame,
+                        "Online entry chooser Back clicked through ordinary input",
+                    );
+                    self.phase = RoundPhase::MainReturn;
+                } else {
+                    ensure!(
+                        crate::app::shell_wol::login_layout(state)
+                            .entry_choice()
+                            .is_some(),
+                        "Back did not return to the online entry chooser"
+                    );
+                }
             }
             RoundPhase::MainReturn
                 if rendered == PresentedShell::MainMenu
@@ -1359,6 +1542,10 @@ impl LiveRoundFlow {
     }
 
     pub(super) fn receipt(&self, state: &AppState) -> Result<Value> {
+        if let Some(map)=self.observe_map(){
+            ensure!(self.ready() && self.rounds.len()==1,"incomplete map observation");
+            return Ok(json!({"target":"online-map-observation","map":map,"route":self.route,"rounds":self.rounds}));
+        }
         if let Some(watch) = &self.watch {
             return self.watch_receipt(state, watch);
         }
@@ -1400,6 +1587,7 @@ impl LiveRoundFlow {
 
 fn reset_round(core: &mut LiveLanCapture) {
     core.phase = Phase::Main;
+    core.rematch_ready_since = None;
     core.route.clear();
     core.checksums.clear();
     core.simulation_hashes.clear();
@@ -1487,12 +1675,15 @@ fn join_game_row(state: &mut AppState, row: usize) -> Result<bool> {
         .as_ref()
         .and_then(|visit| visit.lobby())
         .context("online lobby")?;
-    let geometry =
-        lobby
-            .ui
-            .game_list
-            .geometry(layout.games, lobby.ui.game_rows.len(), layout.page.scale);
-    let top = lobby.ui.game_list.top_index;
+    let geometry = lobby.ui.shown_geometry(
+        crate::ui::wol_lobby::GAMES,
+        layout
+            .control_rect(crate::ui::wol_lobby::GAMES)
+            .unwrap_or_default(),
+        lobby.ui.game_rows.len(),
+        layout.page.scale,
+    );
+    let top = lobby.ui.list_top(crate::ui::wol_lobby::GAMES);
     if row < top || row >= top + geometry.visible_rows {
         let rect = if let Some(bar) = geometry.scrollbar {
             let y = if row < top {
@@ -1509,7 +1700,10 @@ fn join_game_row(state: &mut AppState, row: usize) -> Result<bool> {
                 top > geometry.max_top,
                 "offscreen online game has no ordinary scroll input"
             );
-            RectPx::new(layout.games.x, layout.games.y, layout.games.w, 1)
+            let games = layout
+                .control_rect(crate::ui::wol_lobby::GAMES)
+                .unwrap_or_default();
+            RectPx::new(games.x, games.y, games.w, 1)
         };
         click(state, rect);
         return Ok(false);

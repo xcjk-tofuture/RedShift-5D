@@ -49,7 +49,7 @@ fn build(sim: &mut Simulation, rules: &RuleSet, name: &str, x: u16) -> u64 {
         .spawn_object_at_height(name, OWNER, x, 10, 0, 0, rules)
         .unwrap();
     let owner = sim.interner.get(OWNER).unwrap();
-    sim.recheck_house_tech_tree(owner, rules, Default::default());
+    sim.recheck_house_tech_tree(owner, rules, &mut Default::default());
     id
 }
 
@@ -75,9 +75,9 @@ fn recharge(rules: &RuleSet) -> i32 {
 /// A building leaves the map: its charges leave with it. Limbo is what the
 /// live-building walk reads, and the tech tree recheck syncs the charges.
 fn remove(sim: &mut Simulation, rules: &RuleSet, id: u64) {
-    sim.techno_limbo_with_rules(id, rules, None);
+    sim.techno_limbo_with_rules(id, rules);
     let owner = sim.interner.get(OWNER).unwrap();
-    sim.recheck_house_tech_tree(owner, rules, Default::default());
+    sim.recheck_house_tech_tree(owner, rules, &mut Default::default());
 }
 
 /// [`rules`] with the charge animations a silo plays, and a `ChargedAnimTime`
@@ -115,14 +115,22 @@ fn reveal(sim: &Simulation) -> &SuperWeaponInstance {
 fn fire(sim: &mut Simulation, rules: &RuleSet, name: &str, cell: (u16, u16)) -> bool {
     let owner = sim.interner.get(OWNER).unwrap();
     let id = sim.interner.get(name).unwrap();
-    sim.fire_super_weapon(rules, owner, id, cell, None, FrameEffects::default(), false)
+    sim.fire_super_weapon(
+        rules,
+        owner,
+        id,
+        cell,
+        None,
+        &mut FrameEffects::default(),
+        false,
+    )
 }
 
 /// One SuperClass::AI frame for the house's Supers at `frame`.
 fn tick(sim: &mut Simulation, rules: &RuleSet, frame: u32) {
     sim.session.set_binary_frame_for_test(frame);
     let owner = sim.interner.get(OWNER).unwrap();
-    tick_house_superweapon_instances(sim, rules, owner, Default::default());
+    tick_house_superweapon_instances(sim, rules, owner, &mut Default::default());
 }
 
 #[test]
@@ -271,7 +279,8 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 30,
-            own: true
+            own: true,
+            ready_kind: None,
         }]
     );
     assert_eq!(
@@ -279,7 +288,8 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 7,
-            own: true
+            own: true,
+            ready_kind: None,
         }]
     );
     // A Battle Lab keeps the House's one charge, the native timer's, as its
@@ -289,7 +299,8 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 30,
-            own: false
+            own: false,
+            ready_kind: None,
         }]
     );
     // A radar brings no `SuperWeapon=`, so it has no line to draw.
@@ -303,9 +314,33 @@ fn each_building_reports_the_lines_it_draws() {
         [SuperChargeLine {
             super_id: reveal,
             left: 7,
-            own: true
+            own: true,
+            ready_kind: None,
         }]
     );
+}
+
+#[test]
+fn silhouette_readiness_follows_each_silo_and_disappears_on_hold_or_launch() {
+    let rules = rules();
+    let mut sim = world(&rules);
+    let a = build(&mut sim, &rules, "NUKES", 10);
+    let b = build(&mut sim, &rules, "NUKES", 12);
+    let ready = |sim: &Simulation, id| building_super_charges(sim, &rules, id)[0].ready_kind;
+    let sw = super_of_mut(&mut sim, "NukeSpecial");
+    sw.set_building_charge_left_for_test(a, 0, 0);
+    sw.set_building_charge_left_for_test(b, 40, 0);
+    // A timer reaching zero is not itself the ready flag.
+    assert_eq!(ready(&sim, a), None);
+    super_of_mut(&mut sim, "NukeSpecial").set_is_ready_for_test(true);
+    assert_eq!(ready(&sim, a), Some(crate::rules::superweapon_type::SuperWeaponKind::MultiMissile));
+    assert_eq!(ready(&sim, b), None);
+    super_of_mut(&mut sim, "NukeSpecial").set_is_suspended_for_test(true);
+    assert_eq!(ready(&sim, a), None);
+    let sw = super_of_mut(&mut sim, "NukeSpecial");
+    sw.set_is_suspended_for_test(false);
+    sw.set_is_ready_for_test(false);
+    assert_eq!(ready(&sim, a), None);
 }
 
 #[test]
@@ -462,13 +497,13 @@ fn an_enemy_draws_only_the_lines_its_timer_list_draws() {
     let enemy_silo = sim
         .spawn_object_at_height("SILO", "SOVIETS", 14, 10, 0, 0, &rules)
         .unwrap();
-    sim.recheck_house_tech_tree(enemy, &rules, Default::default());
+    sim.recheck_house_tech_tree(enemy, &rules, &mut Default::default());
     assert!(lines(&sim, enemy_silo).is_empty());
 
     let enemy_nukes = sim
         .spawn_object_at_height("NUKES", "SOVIETS", 16, 10, 0, 0, &rules)
         .unwrap();
-    sim.recheck_house_tech_tree(enemy, &rules, Default::default());
+    sim.recheck_house_tech_tree(enemy, &rules, &mut Default::default());
     let nuke_lines = lines(&sim, enemy_nukes);
     assert_eq!(nuke_lines.len(), 1, "{nuke_lines:?}");
     assert_eq!(nuke_lines[0].super_id, nuke);
@@ -490,6 +525,6 @@ fn an_enemy_draws_only_the_lines_its_timer_list_draws() {
     let friend_silo = sim
         .spawn_object_at_height("SILO", "ALLIES", 18, 10, 0, 0, &rules)
         .unwrap();
-    sim.recheck_house_tech_tree(friend, &rules, Default::default());
+    sim.recheck_house_tech_tree(friend, &rules, &mut Default::default());
     assert_eq!(lines(&sim, friend_silo).len(), 1);
 }

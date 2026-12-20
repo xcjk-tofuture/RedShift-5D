@@ -9,9 +9,8 @@
 //! at `VoiceVolume`. Frames are copied unscaled, centered in the client area
 //! with the origin clamped at zero (`0x004328BD..0x00432A32`). VERA keeps
 //! that copy at gamemd's own window sizes and scales the movie to fit any
-//! other window, like the fitted shell ([`movie_rect`]). Only a bare
-//! Escape release (`Keyboard::Get() == 0x081B`) aborts; other keys and mouse
-//! buttons are consumed and ignored. Afterwards the screen is cleared again,
+//! other window, like the fitted shell ([`movie_rect`]). Campaign clips
+//! accept Escape or Space. Network scenarios require a majority vote. Afterwards the screen is cleared again,
 //! paused audio resumes, and the caller's dialog is recreated.
 
 use anyhow::Result;
@@ -22,7 +21,8 @@ use crate::render::bink_movie::BinkMovieSurface;
 use crate::render::bit_font::BitFont;
 use crate::render::native_surface_format::{ACTIVE_RETAIL_RGB565_PRESENTATION, RGB565};
 use crate::render::shell_paint::{MOVIE_DEPTH, TEXT_DEPTH};
-use crate::render::shell_text::{ScissorRect, ShellAlign, ShellTextDraw, TextRect};
+use crate::render::shell_text::{ScissorRect, ShellTextDraw, TextRect};
+use crate::ui::shell::geom::ShellAlign;
 
 /// `Init_Game` `0x0052C5E2..0x0052C5EE`: the logo Play_Movie plays on every
 /// launch, before the startup splash (name `0x825F20`).
@@ -101,6 +101,11 @@ pub(crate) fn movie_rect(screen_w: i32, screen_h: i32, movie_w: i32, movie_h: i3
     [(screen_w - w) / 2, (screen_h - h) / 2, w, h]
 }
 
+/// Hidden windows park the fullscreen renderer even if the platform still reports focus.
+pub(crate) fn playback_active(state: &crate::app::AppState) -> bool {
+    state.platform.window_active && !state.platform.window_hidden
+}
+
 pub(crate) struct FullscreenMovie {
     playback: crate::app::movie_playback::MoviePlayback,
     return_to: MovieReturn,
@@ -113,6 +118,7 @@ impl FullscreenMovie {
         voice_volume: f32,
         subtitles: Option<SubtitleTrack>,
         return_to: MovieReturn,
+        active: bool,
     ) -> Self {
         Self {
             playback: crate::app::movie_playback::MoviePlayback::new(
@@ -120,6 +126,7 @@ impl FullscreenMovie {
                 mixer,
                 voice_volume,
                 subtitles,
+                active,
             ),
             return_to,
         }
@@ -127,10 +134,30 @@ impl FullscreenMovie {
     pub(crate) fn into_return(self) -> MovieReturn {
         self.return_to
     }
+    pub(crate) fn is_scenario_clip(&self) -> bool {
+        matches!(
+            self.return_to(),
+            MovieReturn::RunningScenario
+                | MovieReturn::CampaignStart(_)
+                | MovieReturn::CampaignLoaded(_)
+                | MovieReturn::CampaignResult(_)
+                | MovieReturn::CampaignVictory(_)
+                | MovieReturn::CampaignDefeat(_)
+        )
+    }
+
+    pub(crate) fn return_to(&self) -> &MovieReturn {
+        &self.return_to
+    }
     pub(crate) fn set_active(&mut self, active: bool) {
         self.playback.set_active(active);
     }
-    pub(crate) fn step(&mut self, gpu: &crate::render::gpu::GpuContext) -> Result<bool> {
+    pub(crate) fn step(
+        &mut self,
+        gpu: &crate::render::gpu::GpuContext,
+        voice_volume: f32,
+    ) -> Result<bool> {
+        self.playback.set_voice_volume(voice_volume);
         self.playback.step(gpu)
     }
     pub(crate) fn abort(&mut self) {

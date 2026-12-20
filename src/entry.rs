@@ -54,10 +54,18 @@ pub fn init_logging() -> Option<PathBuf> {
 /// The start-up banner: build identity, compiled capabilities, log location.
 pub fn log_banner(log_path: Option<&Path>) {
     log::info!(
-        "VERA20k {} starting ({}/{})",
+        "RedShift-5D {} starting ({}/{})",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
+    );
+    // The build two games must share to play together. A release's
+    // downloads.yml reads this line from its Linux program for latest.json,
+    // and the release's Linux test checks it (docs/Networking.md, "Build
+    // check").
+    log::info!(
+        "Multiplayer build: {}",
+        crate::app::shell_network_setup::agreement::version()
     );
     log::info!(
         "Phobos support compiled in: {}",
@@ -160,7 +168,7 @@ fn run_with(
     launch_mode: AppLaunchMode,
     app_bundle: bool,
     event_loop: EventLoop<()>,
-    mod_switch: Option<crate::app::mods::ModSwitch>,
+    mut mod_switch: Option<crate::app::mods::ModSwitch>,
 ) -> Result<i32> {
     // A player started this launch and may have no console: a failure that
     // ends it shows a message box. Spawn, replay and capture launches come
@@ -178,30 +186,18 @@ fn run_with(
         return Ok(print_exit(exit));
     }
 
-    // Native claims its single-instance gate before it creates a window: a
-    // second copy raises and restores the running one and exits, so the two
-    // never both write VERA.INI on quit. Capture modes are automation-only and
-    // are deliberately left ungated so parallel captures still run —
-    // VERA-internal exemption, native has no capture mode.
+    // Interactive Windows clients share game data but each owns its
+    // settings and UDP pair. Launchers and replay admission stay exclusive.
     let _instance_guard = match &launch_mode {
-        AppLaunchMode::Interactive(_) | AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_) => {
+        #[cfg(windows)]
+        AppLaunchMode::Interactive(_) => Some(crate::util::single_instance::acquire_interactive()?),
+        AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_) => {
             match crate::util::single_instance::acquire(crate::app::WINDOW_TITLE) {
                 crate::util::single_instance::SingleInstance::Acquired(guard) => Some(guard),
                 crate::util::single_instance::SingleInstance::AlreadyRunning => {
-                    if matches!(
-                        &launch_mode,
-                        AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_)
-                    ) {
-                        anyhow::bail!(
-                            "cannot start an external session or replay while another VERA20k instance is running"
-                        );
-                    }
-                    // Recorded gap: native also exits with a success status
-                    // here, so a live-smoke harness that only checks the exit
-                    // code reads "already running" as a clean run. Anything
-                    // asserting on a window must assert on the window.
-                    log::info!("VERA20k is already running — raised the existing window");
-                    return Ok(0);
+                    anyhow::bail!(
+                        "cannot start an external session or replay while another RedShift-5D instance is running"
+                    );
                 }
             }
         }
@@ -228,7 +224,14 @@ fn run_with(
         AppLaunchMode::Replay(request) => crate::app::App::new_replay(request),
         // A hidden map-picture run is desktop automation the menus start; it
         // watches its parent's lifetime and never reaches Android.
-        AppLaunchMode::MapPicture(request) => {
+        AppLaunchMode::MapPicture(mut request) => {
+            if let Some(prepared) = request.prepared_mod.take() {
+                use crate::app::mods::ModSwitch;
+                let Some(ModSwitch::Use(folder)) = mod_switch.take() else {
+                    anyhow::bail!("--prepared-mod needs a selected mod");
+                };
+                mod_switch = Some(ModSwitch::Picture { folder, prepared });
+            }
             crate::app::map_picture::watch_lifetime();
             crate::app::App::new_map_picture(request)
         }
@@ -263,7 +266,7 @@ fn run_with(
     let spawn_status = app.finish_spawn_launch();
     app.finish_capture()?;
 
-    log::info!("VERA20k shut down cleanly");
+    log::info!("RedShift-5D shut down cleanly");
     Ok(spawn_status.unwrap_or(0))
 }
 
@@ -272,7 +275,7 @@ fn run_with(
 /// down in the ordinary way starts the next one when the Mods page asked.
 pub fn finish(result: Result<i32>) -> Result<()> {
     if let Err(error) = &result {
-        log::error!("VERA20k exited with an error: {error:#}");
+        log::error!("RedShift-5D exited with an error: {error:#}");
     }
     log::logger().flush();
     // docs/spawn.md: a `-SPAWN` launch exits with its result's status.

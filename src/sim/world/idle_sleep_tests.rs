@@ -83,6 +83,21 @@ fn a_sleeping_building_matches_its_awake_twin_hash_by_hash() {
 }
 
 #[test]
+fn the_admitted_sleep_policy_keeps_an_eligible_skirmish_building_awake() {
+    let rules = rules();
+    let mode = ScenarioGameMode::Skirmish;
+    let stock = mode.stock_rule_policy(None);
+    for (policy, expected) in [(stock, 1), (stock.with_allows_idle_object_sleep(false), 0)] {
+        let (mut sim, grid) = power_plant(&rules, true);
+        sim.session.install_admission(mode, None, policy);
+        for _ in 0..40 {
+            tick(&mut sim, &rules, &grid);
+        }
+        assert_eq!(sim.idle_sleep_counts().0, expected);
+    }
+}
+
+#[test]
 fn every_turn_sleeping_would_skip_changes_only_the_owed_counters() {
     let rules = rules();
     let (mut sim, grid) = power_plant(&rules, true);
@@ -94,7 +109,8 @@ fn every_turn_sleeping_would_skip_changes_only_the_owed_counters() {
 }
 
 #[test]
-fn a_write_wakes_a_sleeper_with_its_owed_visits() {
+fn starting_repair_wakes_the_building_with_its_owed_visits() {
+    use crate::sim::production::{RepairControl, toggle_repair};
     let rules = rules();
     let (mut asleep, grid) = power_plant(&rules, true);
     let (mut awake, awake_grid) = power_plant(&rules, false);
@@ -103,18 +119,16 @@ fn a_write_wakes_a_sleeper_with_its_owed_visits() {
         tick(&mut awake, &rules, &awake_grid);
     }
     assert_eq!(asleep.idle_sleep_counts().0, 1, "the plant is asleep");
+    assert!(toggle_repair(&mut asleep, &rules, 1, RepairControl::Start));
+    assert!(toggle_repair(&mut awake, &rules, 1, RepairControl::Start));
+    assert_eq!(asleep.idle_sleep_counts().0, 0, "repair wakes the building");
     let woken = asleep
         .substrate
         .entities
-        .get_mut(1)
+        .get(1)
         .unwrap()
         .mission
         .ai_counter();
-    assert_eq!(
-        asleep.idle_sleep_counts().0,
-        0,
-        "a mutable hand-out wakes it"
-    );
     assert_eq!(
         woken,
         awake
@@ -190,7 +204,7 @@ fn frame(sim: &mut Simulation, rules: &RuleSet) {
         rules,
         33,
         super::TickLane::Ordinary,
-        super::FrameEffects::default(),
+        &mut super::FrameEffects::default(),
     )
     .expect("an ordinary frame");
 }
@@ -275,6 +289,7 @@ fn a_building_in_a_sleeping_gis_cell_wakes_it() {
                 .entities
                 .get(prop)
                 .unwrap()
+                .seldom
                 .type_facts
                 .building_hidden_occupancy()
                 .is_none_or(|profile| !profile.can_hide_things),

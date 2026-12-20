@@ -22,6 +22,7 @@ use super::{SHELL_PREVIEW_SURFACE_DEPTH, START_MARKER_OFFSET_X, START_MARKER_OFF
 
 pub(crate) struct SkirmishPreviewTexture {
     pub selected_map_idx: usize,
+    campaign_key: Option<String>,
     pub texture: BatchTexture,
     /// The size the preview box fits: the texture's own, or for VERA's
     /// picture of the map the size of the map's own preview whose place it
@@ -64,6 +65,34 @@ const ZOOM_FRAME_RGB: [f32; 3] = [0.55, 0.55, 0.55];
 /// Above every shell draw but the cursor; shell draws keep their order.
 const ZOOM_DEPTH: f32 = 0.00020;
 
+impl SkirmishPreviewTexture {
+    /// `source` as a texture of its own size, a chooser map's thumbnail by
+    /// default; none when the device cannot hold it.
+    fn upload(state: &AppState, source: DecodedPreview) -> Option<Self> {
+        let limit = state.renderer.gpu.device.limits().max_texture_dimension_2d;
+        if !preview_fits_texture(source.width, source.height, source.rgba.len(), limit) {
+            return None;
+        }
+        let (gpu, (width, height)) = (&state.renderer.gpu, (source.width, source.height));
+        let texture =
+            (state.renderer.batch_renderer).create_texture(gpu, &source.rgba, width, height);
+        Some(Self {
+            selected_map_idx: usize::MAX,
+            campaign_key: None,
+            texture,
+            width,
+            height,
+            setup_preview_generation: None,
+            received_preview: None,
+            hd_setting: false,
+            hd_picture: None,
+            source,
+            zoom: None,
+            briefing: OnceCell::new(),
+        })
+    }
+}
+
 fn preview_fits_texture(width: u32, height: u32, rgba_len: usize, maximum_side: u32) -> bool {
     width != 0
         && height != 0
@@ -87,17 +116,6 @@ pub(super) fn ensure_received_preview_texture(state: &mut AppState) {
         state.frontend.skirmish_preview_texture = None;
         return;
     };
-    // Network admission bounds the format; the live device can request a
-    // smaller edge limit. Refuse an unavailable surface before wgpu validation.
-    if !preview_fits_texture(
-        preview.width,
-        preview.height,
-        preview.rgba.len(),
-        state.renderer.gpu.device.limits().max_texture_dimension_2d,
-    ) {
-        state.frontend.skirmish_preview_texture = None;
-        return;
-    }
     if state
         .frontend
         .skirmish_preview_texture
@@ -106,27 +124,15 @@ pub(super) fn ensure_received_preview_texture(state: &mut AppState) {
     {
         return;
     }
-    let texture = state.renderer.batch_renderer.create_texture(
-        &state.renderer.gpu,
-        &preview.rgba,
-        preview.width,
-        preview.height,
-    );
-    let (width, height) = (preview.width, preview.height);
-    let source = preview.clone();
-    state.frontend.skirmish_preview_texture = Some(SkirmishPreviewTexture {
-        selected_map_idx: usize::MAX,
-        texture,
-        width,
-        height,
-        setup_preview_generation: None,
-        received_preview: Some(arrival),
-        hd_setting: false,
-        hd_picture: None,
-        source,
-        zoom: None,
-        briefing: OnceCell::from(None),
-    });
+    // Network admission bounds the format; the live device can request a
+    // smaller edge limit, and an unavailable surface is refused.
+    let preview = preview.clone();
+    state.frontend.skirmish_preview_texture =
+        SkirmishPreviewTexture::upload(state, preview).map(|texture| SkirmishPreviewTexture {
+            received_preview: Some(arrival),
+            briefing: OnceCell::from(None),
+            ..texture
+        });
 }
 
 pub(super) fn push_start_marker_sprites(
@@ -182,8 +188,8 @@ pub(crate) fn start_marker_picture(
         .collect::<Option<Vec<_>>>()?;
     let spacing = crate::render::bit_font::CHAR_SPACING as i32;
     let text_w = font.text_width(label) as i32;
-    let sprite = start_marker_top_left(0, 0, ShellScale::RETAIL);
-    let text = super::text::start_marker_label_origin(0, 0, ShellScale::RETAIL);
+    let sprite = start_marker_top_left(0, 0, crate::ui::shell::geom::RETAIL_SCALE);
+    let text = super::text::start_marker_label_origin(0, 0, crate::ui::shell::geom::RETAIL_SCALE);
     let (left, top) = (sprite.0.min(text.0), sprite.1.min(text.1));
     let right = (sprite.0 + art.width as i32).max(text.0 + text_w);
     let bottom = (sprite.1 + art.height as i32).max(text.1 + font.bitmap_rows as i32);
@@ -205,8 +211,7 @@ pub(crate) fn start_marker_picture(
         }
     };
     put(&art.rgba, art.width, sprite.0 - left, sprite.1 - top, None);
-    let tint =
-        super::text::start_marker_label_color().map(|channel| (channel * 255.0).round() as u8);
+    let tint = super::SHELL_LABEL_TEXT_RGB.map(|channel| (channel * 255.0).round() as u8);
     let mut x = text.0 - left;
     for glyph in glyphs {
         put(&glyph.rgba, glyph.width, x, text.1 - top, Some(tint));
@@ -255,16 +260,6 @@ pub(super) fn project_preview_start_positions(
         .unwrap_or_default()
 }
 
-pub(super) fn build_start_marker_instances(
-    atlas: &SkirmishShellChromeAtlas,
-    projected_positions: &[(i32, i32)],
-    scale: ShellScale,
-) -> Vec<SpriteInstance> {
-    let mut instances = Vec::new();
-    push_start_marker_sprites(&mut instances, atlas, projected_positions, scale, 0.00056);
-    instances
-}
-
 pub(super) fn selected_preview_texture_is_current(
     state: &AppState,
     selected_map_idx: usize,
@@ -280,6 +275,7 @@ pub(super) fn selected_preview_texture_is_current(
             // generated image standing in for the chooser's own thumbnail.
             cached.setup_preview_generation.is_none()
                 && cached.received_preview.is_none()
+                && cached.campaign_key.is_none()
                 && cached.selected_map_idx == selected_map_idx
                 && cached.hd_setting == state.hd_map_previews()
                 && cached
@@ -409,15 +405,6 @@ pub(super) fn ensure_random_map_setup_preview_texture(state: &mut AppState) -> b
         state.frontend.skirmish_preview_texture = None;
         return true;
     };
-    if !preview_fits_texture(
-        preview.width,
-        preview.height,
-        preview.rgba.len(),
-        state.renderer.gpu.device.limits().max_texture_dimension_2d,
-    ) {
-        state.frontend.skirmish_preview_texture = None;
-        return true;
-    }
     let generation = modal.preview_generation;
     let already_current = state
         .frontend
@@ -427,31 +414,19 @@ pub(super) fn ensure_random_map_setup_preview_texture(state: &mut AppState) -> b
     if already_current {
         return true;
     }
-
-    let texture = state.renderer.batch_renderer.create_texture(
-        &state.renderer.gpu,
-        &preview.rgba,
-        preview.width,
-        preview.height,
-    );
     let source = DecodedPreview {
         width: preview.width,
         height: preview.height,
         rgba: preview.rgba.clone(),
     };
-    state.frontend.skirmish_preview_texture = Some(SkirmishPreviewTexture {
-        selected_map_idx: state.frontend.skirmish_shell_state.selected_map_idx,
-        texture,
-        width: source.width,
-        height: source.height,
-        setup_preview_generation: Some(generation),
-        received_preview: None,
-        hd_setting: false,
-        hd_picture: None,
-        source,
-        zoom: None,
-        briefing: OnceCell::from(None),
-    });
+    let selected_map_idx = state.frontend.skirmish_shell_state.selected_map_idx;
+    state.frontend.skirmish_preview_texture =
+        SkirmishPreviewTexture::upload(state, source).map(|texture| SkirmishPreviewTexture {
+            selected_map_idx,
+            setup_preview_generation: Some(generation),
+            briefing: OnceCell::from(None),
+            ..texture
+        });
     true
 }
 
@@ -459,12 +434,17 @@ pub(super) fn ensure_random_map_setup_preview_texture(state: &mut AppState) -> b
 /// (the loop callback `0x005E66F0` reloads the preview for every new
 /// highlight and restores the session's map afterwards); otherwise the
 /// committed one.
-pub(super) fn preview_map_idx(state: &AppState) -> usize {
+pub(super) fn preview_map_idx(state: &AppState) -> Option<usize> {
     let shell = &state.frontend.skirmish_shell_state;
-    shell
+    let chooser = shell
         .choose_map_modal
         .as_ref()
-        .filter(|_| shell.random_map_setup_modal.is_none() && shell.saved_seed_browser.is_none())
+        .filter(|_| shell.random_map_setup_modal.is_none() && shell.saved_seed_browser.is_none());
+    // A saved seed has no picture until the generator runs.
+    if chooser.is_some_and(|modal| modal.random_maps_selected() || modal.is_campaign()) {
+        return None;
+    }
+    chooser
         .and_then(|modal| modal.selected_record_index())
         .and_then(|record| state.frontend.scenario_catalog.records().get(record))
         .and_then(|record| {
@@ -475,15 +455,137 @@ pub(super) fn preview_map_idx(state: &AppState) -> usize {
                 .iter()
                 .position(|map| map.file_name.eq_ignore_ascii_case(&record.file_name))
         })
-        .unwrap_or(shell.selected_map_idx)
+        .or(Some(shell.selected_map_idx))
 }
 
 pub(super) fn ensure_selected_preview_texture(state: &mut AppState, preview_box: RectPx) {
     if ensure_random_map_setup_preview_texture(state) {
         return;
     }
-    let selected_map_idx = preview_map_idx(state);
+    if ensure_campaign_preview_texture(state, true) {
+        return;
+    }
+    let Some(selected_map_idx) = preview_map_idx(state) else {
+        state.frontend.skirmish_preview_texture = None;
+        return;
+    };
     ensure_map_preview_texture(state, selected_map_idx, preview_box);
+}
+
+fn campaign_thumbnail(
+    root: &Path,
+    file: &str,
+    assets: &AssetManager,
+) -> Option<DecodedPreview> {
+    // Load the same local winner the campaign agreement uses, including
+    // loose-map overrides. Never borrow a skirmish catalog index.
+    let loaded = crate::map::source::load_network_map_ini(root, file, assets).ok()?;
+    if let Some(preview) = decode_preview_from_ini(&loaded.ini, file)
+        && preview.width > 1 && preview.height > 1
+        && preview.rgba.chunks_exact(4).any(|pixel| pixel != &preview.rgba[..4])
+    {
+        return Some(preview);
+    }
+    let map = crate::map::map_file::MapFile::from_ini(loaded.ini).ok()?;
+    crate::map::theater::campaign_terrain_preview(&map, assets)
+}
+
+#[cfg(all(test, tests_app_frontend))]
+mod campaign_tests {
+    use super::*;
+
+    #[test]
+    fn campaign_maps_have_distinct_local_terrain_previews_in_both_editions() {
+        use crate::assets::asset_manager::MediaArchiveMode;
+        use crate::util::ini_roots::IniRoots;
+        let Some(root) = std::env::var_os("RA2_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        for ra2 in [false,true] {
+            let assets=if ra2 {
+                AssetManager::with_mod_and_ares(&root,None,MediaArchiveMode::CdWildcard,
+                    Default::default(),&crate::util::archive_names::ArchiveNames::ra2())
+                    .unwrap().with_selected_ini_roots(IniRoots::ra2())
+            } else {
+                AssetManager::new(&root,MediaArchiveMode::STOCK_DIGITAL).unwrap()
+            };
+            let missions = crate::rules::retail_sources::select_ini(
+                &assets, assets.ini_roots().mission(),
+            ).unwrap();
+            let mut previous = None;
+            for prefix in ["ALL01", "SOV01", "SOV02"] {
+                let name = missions.ini.section_names().into_iter()
+                    .map(|s| s.to_ascii_uppercase())
+                    .find(|s| s.starts_with(prefix) && s.ends_with(".MAP")).unwrap();
+                let image = campaign_thumbnail(&root, &name, &assets).unwrap_or_else(|| panic!("missing preview for {name}"));
+                let loaded = crate::map::source::load_network_map_ini(&root, &name, &assets).unwrap();
+                let map = crate::map::map_file::MapFile::from_ini(loaded.ini).unwrap();
+                let terrain = crate::map::theater::campaign_terrain_preview(&map, &assets)
+                    .expect("mission without an embedded thumbnail needs a radar image");
+                assert!(terrain.rgba.chunks_exact(4).any(|p| p != &terrain.rgba[..4]));
+                assert!(image.width > 1 && image.height > 1);
+                assert_ne!(previous.as_ref(), Some(&image), "{name}");
+                previous = Some(image);
+            }
+        }
+    }
+}
+
+/// Returns true when the campaign owns this box, even if the highlighted
+/// mission disappeared or a search temporarily has no rows.
+pub(super) fn ensure_campaign_preview_texture(state: &mut AppState, chooser: bool) -> bool {
+    let file = if chooser {
+        let Some(modal) = state.frontend.skirmish_shell_state.choose_map_modal.as_ref()
+            .filter(|modal| modal.is_campaign()) else { return false };
+        modal.campaign_file()
+    } else {
+        if !state.match_state.session.campaign_room().is_some_and(|room| room.is_stock()) {
+            return false;
+        }
+        let session=&state.match_state.session;
+        if !session.host() && crate::app::shell_network_setup::campaign_room::local_map_verified(session)!=Some(true) {
+            state.frontend.skirmish_preview_texture=None;
+            return true;
+        }
+        crate::app::shell_network_setup::campaign_room::stock_file(state)
+    };
+    let (Some(file), Some(root), Some(assets)) =
+        (file, state.ra2_dir(), state.process_assets.manager())
+    else {
+        state.frontend.skirmish_preview_texture = None;
+        return true;
+    };
+    let (source,effective) = if chooser { ("","") } else {
+        state.match_state.session.campaign_room().map(crate::app::shell_network_setup::campaign_room::online_agreement).unwrap_or_default()
+    };
+    let key = format!("{}|{:?}|{}|{}|{source}|{effective}", root.display(), assets.mod_dir(), assets.ini_roots().mission(), file);
+    if state.frontend.skirmish_preview_texture.as_ref()
+        .is_some_and(|texture| texture.campaign_key.as_ref() == Some(&key))
+    {
+        return true;
+    }
+    let cached = state.frontend.campaign_thumbnails.iter().find(|(name, _)| name == &key);
+    let source = if let Some((_, preview)) = cached {
+        preview.clone()
+    } else {
+        let preview = campaign_thumbnail(root, file, assets);
+        // The GPU keeps only the displayed mission. Retain up to eight small
+        // CPU previews so keyboard browsing and guest refreshes don't reparse.
+        let cache = &mut state.frontend.campaign_thumbnails;
+        if preview.as_ref().is_none_or(|p| p.rgba.len() <= 4 * 1024 * 1024) {
+            cache.truncate(7);
+            cache.push_front((key.clone(), preview.clone()));
+        }
+        preview
+    };
+    state.frontend.skirmish_preview_texture = source
+        .and_then(|preview| SkirmishPreviewTexture::upload(state, preview))
+        .map(|texture| SkirmishPreviewTexture {
+            campaign_key: Some(key),
+            briefing: OnceCell::from(None),
+            ..texture
+        });
+    true
 }
 
 /// Shared map preview cache used by offline and network setup/chooser pages,
@@ -552,6 +654,7 @@ pub(super) fn ensure_map_preview_texture(
         let texture = picture_texture(state, &picture, (fitted.w, fitted.h));
         state.frontend.skirmish_preview_texture = Some(SkirmishPreviewTexture {
             selected_map_idx,
+            campaign_key: None,
             texture,
             width: fit_w,
             height: fit_h,
@@ -566,39 +669,13 @@ pub(super) fn ensure_map_preview_texture(
         return;
     }
 
-    let Some(decoded) = decoded else {
-        state.frontend.skirmish_preview_texture = None;
-        return;
-    };
-    if !preview_fits_texture(
-        decoded.width,
-        decoded.height,
-        decoded.rgba.len(),
-        state.renderer.gpu.device.limits().max_texture_dimension_2d,
-    ) {
-        state.frontend.skirmish_preview_texture = None;
-        return;
-    }
-
-    let texture = state.renderer.batch_renderer.create_texture(
-        &state.renderer.gpu,
-        &decoded.rgba,
-        decoded.width,
-        decoded.height,
-    );
-    state.frontend.skirmish_preview_texture = Some(SkirmishPreviewTexture {
-        selected_map_idx,
-        texture,
-        width: decoded.width,
-        height: decoded.height,
-        setup_preview_generation: None,
-        received_preview: None,
-        hd_setting,
-        hd_picture: None,
-        source: decoded,
-        zoom: None,
-        briefing: OnceCell::new(),
-    });
+    state.frontend.skirmish_preview_texture = decoded
+        .and_then(|decoded| SkirmishPreviewTexture::upload(state, decoded))
+        .map(|texture| SkirmishPreviewTexture {
+            selected_map_idx,
+            hd_setting,
+            ..texture
+        });
 }
 
 /// A texture of `picture` for drawing it `size` large: shrunk here by area
@@ -783,28 +860,20 @@ pub(super) fn ensure_zoom_texture(
 }
 
 /// The enlarged preview's draws, made before the pass that draws them
-/// ([`draw_zoom`]): the screen darkened behind a framed picture, with the
-/// box's start markers placed over it as the box places them, and over them
-/// the map's briefing in a darkened, framed box.
-pub(super) struct ZoomDraws {
-    /// The darkening and the picture's frame, from the shell atlas.
-    backdrop: Vec<SpriteInstance>,
-    picture: SpriteInstance,
-    /// The markers from the shell atlas, their numbers in the bit font.
-    markers: Vec<SpriteInstance>,
-    numbers: Vec<SpriteInstance>,
-    /// The briefing's box from the shell atlas, its lines in the bit font.
-    briefing: Vec<SpriteInstance>,
-    briefing_text: Vec<SpriteInstance>,
-}
+/// ([`draw_zoom`]), in order, each from its texture: the screen darkened
+/// behind a framed picture, with the box's start markers placed over it as
+/// the box places them, and over them the map's briefing in a darkened,
+/// framed box.
+pub(super) struct ZoomDraws(Vec<(ZoomTexture, Vec<SpriteInstance>)>);
 
-pub(super) struct ZoomBuffers {
-    backdrop: Option<(wgpu::Buffer, u32)>,
-    picture: Option<(wgpu::Buffer, u32)>,
-    markers: Option<(wgpu::Buffer, u32)>,
-    numbers: Option<(wgpu::Buffer, u32)>,
-    briefing: Option<(wgpu::Buffer, u32)>,
-    briefing_text: Option<(wgpu::Buffer, u32)>,
+pub(super) struct ZoomBuffers(Vec<(ZoomTexture, Option<(wgpu::Buffer, u32)>)>);
+
+/// The texture a layer of the enlarged preview draws from.
+#[derive(Clone, Copy)]
+pub(super) enum ZoomTexture {
+    Atlas,
+    Picture,
+    Font,
 }
 
 /// The enlarged preview as `layout` places it, with the start markers of
@@ -878,37 +947,26 @@ pub(super) fn zoom_draws(
             ));
         }
     }
-    ZoomDraws {
-        backdrop,
-        picture: SpriteInstance {
-            position: [fitted.x as f32, fitted.y as f32],
-            size: [fitted.w as f32, fitted.h as f32],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            depth: ZOOM_DEPTH,
-            tint: [1.0, 1.0, 1.0],
-            alpha: 1.0,
-            ..Default::default()
-        },
-        markers,
-        numbers,
-        briefing,
-        briefing_text,
-    }
+    use ZoomTexture::{Atlas, Font, Picture};
+    ZoomDraws(vec![
+        (Atlas, backdrop),
+        (Picture, vec![picture_instance(fitted, ZOOM_DEPTH)]),
+        (Atlas, markers),
+        (Font, numbers),
+        (Atlas, briefing),
+        (Font, briefing_text),
+    ])
 }
 
 impl ZoomDraws {
     pub(super) fn buffers(&self, state: &AppState) -> ZoomBuffers {
-        let batch = &state.renderer.batch_renderer;
-        let gpu = &state.renderer.gpu;
-        ZoomBuffers {
-            backdrop: batch.create_instance_buffer(gpu, &self.backdrop),
-            picture: batch.create_instance_buffer(gpu, &[self.picture]),
-            markers: batch.create_instance_buffer(gpu, &self.markers),
-            numbers: batch.create_instance_buffer(gpu, &self.numbers),
-            briefing: batch.create_instance_buffer(gpu, &self.briefing),
-            briefing_text: batch.create_instance_buffer(gpu, &self.briefing_text),
-        }
+        let (batch, gpu) = (&state.renderer.batch_renderer, &state.renderer.gpu);
+        let layers = self.0.iter();
+        ZoomBuffers(
+            layers
+                .map(|(texture, layer)| (*texture, batch.create_instance_buffer(gpu, layer)))
+                .collect(),
+        )
     }
 }
 
@@ -929,15 +987,12 @@ pub(super) fn draw_zoom<'a>(
     else {
         return;
     };
-    let font = state.renderer.bit_font.atlas();
-    for (buffer, texture) in [
-        (&buffers.backdrop, &atlas.texture),
-        (&buffers.picture, zoom),
-        (&buffers.markers, &atlas.texture),
-        (&buffers.numbers, font),
-        (&buffers.briefing, &atlas.texture),
-        (&buffers.briefing_text, font),
-    ] {
+    for (texture, buffer) in &buffers.0 {
+        let texture = match texture {
+            ZoomTexture::Atlas => &atlas.texture,
+            ZoomTexture::Picture => zoom,
+            ZoomTexture::Font => state.renderer.bit_font.atlas(),
+        };
         if let Some((buffer, count)) = buffer {
             batch.draw_with_buffer_passthrough(pass, texture, buffer, *count);
         }
@@ -998,20 +1053,21 @@ pub(super) fn build_preview_surface_instance(
     preview_height: u32,
 ) -> Option<SpriteInstance> {
     let fitted = aspect_fit_rect(dst, preview_width, preview_height);
-    if fitted.w <= 0 || fitted.h <= 0 {
-        return None;
-    }
+    (fitted.w > 0 && fitted.h > 0).then(|| picture_instance(fitted, SHELL_PREVIEW_SURFACE_DEPTH))
+}
 
-    Some(SpriteInstance {
-        position: [fitted.x as f32, fitted.y as f32],
-        size: [fitted.w as f32, fitted.h as f32],
+/// A whole picture texture drawn over `rect`.
+fn picture_instance(rect: RectPx, depth: f32) -> SpriteInstance {
+    SpriteInstance {
+        position: [rect.x as f32, rect.y as f32],
+        size: [rect.w as f32, rect.h as f32],
         uv_origin: [0.0, 0.0],
         uv_size: [1.0, 1.0],
-        depth: SHELL_PREVIEW_SURFACE_DEPTH,
+        depth,
         tint: [1.0, 1.0, 1.0],
         alpha: 1.0,
         ..Default::default()
-    })
+    }
 }
 
 #[cfg(all(test, tests_app_frontend))]

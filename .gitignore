@@ -25,7 +25,8 @@ Thumbs.db
 !/src/i18n/vera20k.*.subtitles.txt
 !.github/release/macos/requirements.txt
 !.github/release/icon.png
-!/src/app/vera_icon.png
+!/src/app/redshift.png
+!/src/app/redshift_light.png
 !/android/app/src/main/res/mipmap-*/*.png
 *.tmp
 *.map
@@ -50,6 +51,7 @@ Thumbs.db
 !/docs/ares-country-presentation.md
 !/docs/ares-country-paradrop.md
 !/docs/ares-country-powerplants.md
+!/docs/skirmish-cheats.md
 !/docs/sidebar-columns.md
 !/docs/phobos.md
 !/docs/phobos-custom-radiation.md
@@ -67,6 +69,8 @@ Thumbs.db
 !/docs/phobos-missing-cameo.md
 !/docs/phobos-power-plant-enhancer.md
 !/docs/phobos-building-queue.md
+!/docs/convenience-help.md
+!/docs/smart-command.md
 !/docs/phobos-ai-dehardcode.md
 !/docs/phobos-parallel-ai-queues.md
 !/docs/phobos-power-surplus.md
@@ -99,6 +103,7 @@ Thumbs.db
 !/docs/dormant-stock-rules.md
 !/docs/_config.yml
 !/docs/index.md
+!/docs/menu-reference.md
 !/docs/Networking.md
 !/docs/ares-unit-delivery.md
 !/docs/ares-superweapon-building-gates.md
@@ -108,12 +113,14 @@ Thumbs.db
 !/docs/ini-commander-personalities.md
 !/docs/ini-end-game-screens.md
 !/docs/health-bars.md
+!/docs/ra2-mode.md
 !/docs/jumpjet-smooth-facing.md
 !/docs/ai-nearest-enemy.md
 !/docs/jumpjet-land-nearby.md
 !/docs/formation-line.md
 !/docs/ferry.md
 !/docs/auto-repair.md
+!/docs/level-bridge-decks.md
 !/docs/minimap-beacons.md
 !/docs/primary-rotation.md
 !/docs/relation-colours.md
@@ -123,6 +130,7 @@ Thumbs.db
 !/docs/script-action-56.md
 !/docs/interface-layout.md
 !/docs/skirmish-colors.md
+!/docs/behavior-rule-engine-roadmap.md
 !/docs/examples/
 !/docs/ar/
 !/docs/de/
@@ -153,10 +161,13 @@ Thumbs.db
 tools/vendor-eval/
 
 /*.md
+!/NOTICE.md
+!/docs/fps-control-modes.md
 !/README.md
 !/README.sv.md
 !/README.de.md
 !/README.zh-CN.md
+!/README.zh-TW.md
 !/README.ar.md
 !/README.es.md
 !/README.ja.md
@@ -191,3 +202,6 @@ tools/vendor-eval/
 /android/local.properties
 /android/**/build/
 /android/app/src/main/jniLibs/
+
+# Local VXL previews extracted by the unit calibrator
+/tools/unit_calibrator/.vxl_cache/

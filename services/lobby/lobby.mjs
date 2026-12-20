@@ -1,0 +1,399 @@
+// v4 private playtest lobby. A room owns one ordered roster, map and vote revision.
+import { randomUUID, randomBytes, randomInt, createHash, createHmac } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { validateOptions, validateStart, validateChoices, tickRate } from './options.mjs';
+
+export function requireOk(ok, code='invalid_request', status=400) {
+  if (!ok) throw Object.assign(new Error(code), {code, status});
+}
+const check = requireOk;
+const token = () => randomBytes(32).toString('base64url');
+const sha = data => createHash('sha256').update(data).digest('hex');
+const now = () => Math.floor(Date.now()/1000);
+const campaignFlag=0x2000;
+const publicName = 'Lob_41_2';
+const channel = r => {
+  const out={...r.info, users:r.players.size, flags:r.password ? 256 : 0};
+  if(out.game_flags&campaignFlag){
+    // Only validated options identify a stock mission. Keep the original
+    // agreement fields, but never publish a stale skirmish selection.
+    const map=r.options?.launch.selected_map_file??'';
+    const fields=out.ex_info.split(',',5);
+    out.ex_info=fields.length===5?[...fields,map].join(','):'';
+    if(map)out.room_summary={map};
+  }
+  return out;
+};
+const member = s => ({name:s.name, player_id:s.id, flags:s.room?.host===s ? 1 : 0});
+function emit(s,kind,payload={}) {
+  const event = {sequence:++s.seq,kind,payload};
+  const size = Buffer.byteLength(JSON.stringify(event));
+  s.events.push({event,size});
+  s.bytes += size;
+  while (s.bytes>1048576 || s.events.length>512) {
+    const old=s.events.shift();
+    s.bytes-=old.size;
+    s.floor=old.event.sequence;
+  }
+}
+function each(r,kind,payload) {
+  for(const p of r.players) emit(p,kind,payload);
+}
+function joined(s,kind) {
+  emit(s,kind,{channel:channel(s.room),members:Array.from(s.room.players,member)});
+}
+function reset(r) {
+  r.revision++;
+  r.votes=new Map();
+}
+function proof(p) {
+  return [p.version,p.rules_digest,p.map_digest,p.effective_map_digest,p.staging_digest];
+}
+function checked(fn,...args) {
+  try {fn(...args);} catch {check(false,'invalid_options');}
+}
+
+// Match identity, actor generation and source order never come from ticket requests.
+// Layout shared with services/relay-protocol (Ticket v2 and VO1C).
+function grant(key,address,m,s,ttl) {
+  const sign=(domain,data)=>createHmac('sha256',key).update(domain+'\0').update(data).digest();
+  const bytes=id=>Buffer.from(id.replaceAll('-',''),'hex');
+  const index=m.users.indexOf(s);
+  check(index>=0,'unknown_match',409);
+  const t=Buffer.alloc(98);
+  t[0]=2; bytes(m.id).copy(t,1); t[17]=index;
+  t.writeBigUInt64LE(BigInt(now()+ttl),18);
+  randomBytes(16).copy(t,26); bytes(s.id).copy(t,42);
+  t.writeBigUInt64LE(BigInt(s.generation),58);
+  sign('VERA20k relay ticket v2',t.subarray(0,66)).copy(t,66);
+  const c=Buffer.alloc(66);
+  c.write('VO1C'); bytes(m.id).copy(c,4);
+  c.writeUInt32LE(2**m.users.length-1,20); c.writeUInt16LE(m.rate,24);
+  c.writeBigUInt64LE(BigInt(m.created+86400),26);
+  sign('VERA20k relay ordering certificate v1',c.subarray(0,34)).copy(c,34);
+  return {address,source_index:index,ticket:t.toString('base64url'),payload_key:m.payload,
+    packet_key:sign('VERA20k relay packet key v2',t).toString('base64url'),
+    ordering_certificate:c.toString('base64url')};
+}
+
+export class Lobby {
+  sessions=new Map();
+  rooms=new Map();
+  public={info:{name:publicName,kind:0,max_users:32},players:new Set()};
+  constructor(key,address,build,previousBuild,legacyBuild,accounts) {
+    this.accounts=accounts;
+    this.key=key; this.address=address;
+    this.builds=new Set([build,previousBuild,legacyBuild].filter(Boolean));
+  }
+  login(body,build,accountId) {
+    const {nickname:name,protocol}=body;
+    check(protocol===4 && this.builds.has(build),'upgrade_required',426);
+    check(Object.keys(body).every(k=>['nickname','protocol'].includes(k)),'no_account',404);
+    check(typeof name==='string' && /^[a-z0-9_-]{1,24}$/i.test(name));
+    check(this.sessions.size<32,'service_full',503);
+    check(![...this.sessions.values()].some(p=>p.name.toLowerCase()===name.toLowerCase()),'name_unavailable',409);
+    const s={name,build,id:accountId??randomUUID(),registered:!!accountId,bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
+      floor:0,requests:new Map(),room:null,locale:0};
+    this.sessions.set(s.bearer,s);
+    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:['stock_campaign_rooms']};
+  }
+  batch(s,after) {
+    check(Number.isSafeInteger(after)&&after>=0&&after<=s.seq,'invalid_cursor',409);
+    check(after>=s.floor,'history_expired',409);
+    const events=[];let bytes=0;
+    for(const item of s.events) {
+      if(item.event.sequence<=after) continue;
+      if(bytes+item.size>240*1024)break;
+      bytes+=item.size;events.push(item.event);
+    }
+    return {events,cursor:events.at(-1)?.sequence??after};
+  }
+  close(r) {
+    this.rooms.delete(r.detachedKey??r.info.name);
+    for(const s of r.players){s.room=null;emit(s,'channel_left');}
+    r.players.clear();
+  }
+  leave(s) {
+    const r=s.room;
+    if(!r)return;
+    if(r.match?.stage==='playing'){
+      this.endPlayer(r,s,false);
+      return;
+    }
+    if(r.host===s || r.match){this.close(r);return;}
+    r.players.delete(s);s.room=null;emit(s,'channel_left');
+    if(r.host)reset(r);
+    each(r,'member_left',{name:s.name});
+  }
+  endPlayer(r,s,backToRoom) {
+    // Host and guests can leave independently. Never renumber relay sources
+    // or revoke the remaining players' grants when the original host leaves.
+    const m=r.match;
+    m.ended.add(s);
+    const done=m.ended.size===m.users.length;
+    // In stock missions, finished players stay in join order until the last
+    // finish or departure. Other modes keep their host-only rematch.
+    const canReturn=r.options?.campaign ? r.players.has(r.host) : s===r.host && done;
+    if(!backToRoom || !canReturn){
+      const drop=u=>{r.players.delete(u);u.room=null;emit(u,'channel_left');};
+      drop(s);
+      // No handover: release waiting guests as soon as their host leaves.
+      if(s===r.host)for(const u of r.players)if(m.ended.has(u))drop(u);
+    }
+    if(!r.players.size)this.close(r);
+    else if(done)this.reopen(r);
+    else if(s===r.host&&!r.players.has(s)){
+      // Keep expiry, ticket renewal and resource accounting for survivors,
+      // but allow the host to reuse their default room name immediately.
+      this.rooms.delete(r.info.name);
+      r.detachedKey=Symbol();
+      this.rooms.set(r.detachedKey,r);
+    }
+  }
+  reopen(r) {
+    r.match=null;r.options=null;reset(r);
+    for(const u of r.players){
+      u.initialChoice=true;
+      joined(u,'room_reopened');
+    }
+  }
+  sweep() {
+    for(const r of this.rooms.values()) {
+      const m=r.match;
+      if(m && now()>m.deadline) {
+        if(m.stage==='playing'){this.close(r);continue;}
+        r.match=null; each(r,'start_rejected',{message:'A player could not complete the peer latency check.'});
+      }
+    }
+    for(const s of this.sessions.values()) {
+      if(now()-s.seen>(s.room?.match?600:120)){
+        this.leave(s); this.sessions.delete(s.bearer);
+      }
+    }
+  }
+  list(kind,viewer) {
+    const rooms=kind===0?[this.public]:[...this.rooms.values()].filter(r=>
+      !r.match && (!viewer || r.host.build===viewer.build));
+    return {kind,channels:rooms.map(channel)};
+  }
+  map(s,digest,offset) {
+    const m=s.room?.map;
+    check(m && m.digest===digest,'map_changed',409);
+    check(m.done,'map_pending',409);
+    check(Number.isInteger(offset)&&offset>=0&&offset<m.bytes.length&&offset%32768===0);
+    const chunk=m.bytes.subarray(offset,offset+32768);
+    return {digest,byte_length:m.bytes.length,offset,data:chunk.toString('base64url'),complete:offset+chunk.length===m.bytes.length};
+  }
+  command(s,b) {
+    const {operation:op,payload:p,request_id:id,after}=b;
+    check(typeof id==='string' && id.length>0 && id.length<=64 && typeof op==='string' && p && typeof p==='object' && !Array.isArray(p));
+    if(op==='logout') {
+      this.leave(s);this.sessions.delete(s.bearer);
+      return {events:[],cursor:0};
+    }
+    this.batch(s,after);
+    const signature=sha(JSON.stringify([op,p]));
+    if(s.requests.has(id)) check(s.requests.get(id)===signature,'request_conflict',409);
+    else {
+      this.execute(s,op,p);
+      s.requests.set(id,signature);
+      if(s.requests.size>2048)s.requests.delete(s.requests.keys().next().value);
+    }
+    return this.batch(s,after);
+  }
+  execute(s,op,p) {
+    const r=s.room;
+    if(op==='leave'){this.leave(s);return;}
+    if(op==='set_locale'){check(Number.isInteger(p.locale));s.locale=p.locale;return;}
+    if(op==='ping')return;
+    if(op==='ladder')return emit(s,'ladder',{season:null,records:[],high_scores:[]});
+    if(op==='buddies')return emit(s,'buddies',{names:[]});
+    if(op==='locales')return emit(s,'locales',{locales:[...(r?.players??[])].map(v=>({name:v.name,locale:v.locale}))});
+    if(op==='create'||op==='join') {
+      check(!r || r===this.public,'match_active',409);
+      const create=op==='create';
+      const info=p.channel;
+      const name=create?info?.name:info;
+      check(typeof name==='string'&&name.length>0&&name.length<=48&&!/[\x00-\x1f]/.test(name));
+      let dest=name===publicName?this.public:this.rooms.get(name);
+      if(create) {
+        check(!dest,'name_unavailable',409);
+        check(info.kind===41 && Number.isInteger(info.max_users)&&info.max_users>=1&&info.max_users<=30);
+        check(typeof (p.key??'')==='string' && (p.key??'').length<=128 && !p.ranked);
+        check(typeof info.ex_info==='string' && info.ex_info.length<=2048);
+        const game_flags=(info.game_flags??0)&campaignFlag;
+        dest={host:s,info:{kind:41,name,game_flags,max_users:game_flags?5:info.max_users,ex_info:info.ex_info},players:new Set(),revision:0,votes:new Map(),password:p.key?sha(p.key):null};
+        this.rooms.set(name,dest);
+      }
+      check(dest && !dest.match,'room_unavailable',409);
+      // During a rollout, old and new clients may chat but never share a simulation.
+      check(!dest.host || dest.host.build===s.build,'upgrade_required',426);
+      check(!dest.password||typeof p.key==='string'&&sha(p.key)===dest.password,'room_password',403);
+      check(dest.players.size<dest.info.max_users,'room_full',409);
+      if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
+      s.room=dest;s.initialChoice=true;
+      if(dest.host) reset(dest);
+      each(dest,'member_joined',{member:member(s)});
+      dest.players.add(s); joined(s,create?'created':'joined');
+      return;
+    }
+    // A late finish after departure is terminal, even if the user already
+    // joined another channel. Do not make this client retry the old match.
+    if(op==='finish'&&!r?.match)check(false,'unknown_match',409);
+    check(r,'not_in_room',409);
+    if(op==='chat') {
+      check(typeof p.text==='string' && Buffer.byteLength(p.text)<=2048 && !p.visit);
+      check(Array.isArray(p.to));
+      for(const u of r.players) if(!p.to.length||p.to.includes(u.name)||u===s) {
+        emit(u,'chat',{from:member(s),text:p.text,private:!!p.to.length,action:!!p.action,sent_at:now()});
+      }
+      return;
+    }
+    check(r.host,'not_in_room',409);
+    if(['relay_ready','latency_ready','renew_relay','finish'].includes(op))return this.matchCommand(s,op,p);
+    check(!r.match,'match_active',409);
+    const host=()=>check(r.host===s,'not_host',403);
+    const names=Array.from(r.players,v=>v.name);
+    if(op==='advertise'){
+      host();const c=p.channel;
+      check(c?.name===r.info.name&&c.kind===41&&Number.isInteger(c.max_users)&&c.max_users>=names.length&&c.max_users<=30);
+      r.info={...r.info,max_users:r.info.game_flags&campaignFlag?5:c.max_users}; return;
+    }
+    if(op==='kick'){
+      host();const u=[...r.players].find(v=>v.name===p.name);
+      check(u&&u!==s);this.leave(u);return;
+    }
+    if(op==='options'){
+      host();const o=p.options;
+      check(!!(r.info.game_flags&campaignFlag)===(o?.campaign!=null),'invalid_options');
+      checked(validateOptions,o,names,s.name);
+      const md=o.map_metadata;
+      // Validate before publishing a new revision or invalidating anyone's vote.
+      if(o.campaign){
+        r.map=null;
+      } else if(r.map?.digest===md.source_sha256) {
+        check(r.map.bytes.length===md.byte_length,'invalid_options');
+      } else {
+        let total=md.byte_length;
+        for(const room of this.rooms.values())if(room!==r)total+=room.map?.bytes.length??0;
+        check(total<=64*1024*1024,'service_full',503);
+        r.map={digest:md.source_sha256,bytes:Buffer.alloc(md.byte_length),size:0,done:false};
+      }
+      if(!isDeepStrictEqual(o,r.options))reset(r);
+      r.options=o;
+      for(const u of r.players)if(o.launch.humans.some(h=>h.name===u.name)){
+        emit(u,'options',{revision:r.revision,options:o});
+        if(r.map?.done)emit(u,'map_available',{digest:r.map.digest,byte_length:md.byte_length});
+      }
+      return;
+    }
+    if(op==='choices'){
+      // A guest's first automatic preferences can race the host assigning a
+      // different row. Resolve that one message by membership, never by row.
+      const initial=s.initialChoice && p.slot?.start_position==='Auto' && p.slot?.team==='None'
+        && !Object.hasOwn(p.slot,'crew_leader') && !Object.hasOwn(p.slot,'crew_difficulty');
+      const seat=r.options?.launch.humans.find(h=>h.name===s.name)?.raw_slot_index;
+      if(initial && Number.isInteger(seat))p.row=seat;
+      checked(validateChoices,r.options,s.name,p);
+      s.initialChoice=false;
+      const vote=r.votes.get(s);
+      if(vote?.ready){
+        vote.ready=false;
+        each(r,'ready',{from:s.name,ready:false,revision:r.revision});
+      }
+      emit(r.host,'choices',{...p,from:s.name});return;
+    }
+    if(op==='map_upload'){
+      host();const m=r.map;
+      check(m && m.digest===p.digest && p.byte_length===m.bytes.length,'map_changed',409);
+      check(typeof p.data==='string' && (!p.resource||p.resource==='map') && Number.isInteger(p.offset)
+        && p.offset>=0 && p.offset<=m.size && p.offset%32768===0);
+      const data=Buffer.from(p.data,'base64url');
+      check(data.length>0 && data.length===Math.min(32768,p.byte_length-p.offset));
+      if(p.offset<m.size){check(data.equals(m.bytes.subarray(p.offset,p.offset+data.length)));return;}
+      data.copy(m.bytes,p.offset);m.size+=data.length;
+      if(m.size===m.bytes.length){
+        if(sha(m.bytes)!==m.digest){m.size=0;check(false,'hash_mismatch');}
+        m.done=true;each(r,'map_available',{digest:m.digest,byte_length:m.size});
+      }
+      return;
+    }
+    check(r.options && p.revision===r.revision,'stale_revision',409);
+    if(op==='map_status'||op==='ready'){
+      if(op==='ready')check(typeof p.ready==='boolean');
+      else check([0,1,2].includes(p.status));
+      const vote=r.votes.get(s)??{};
+      const positive=op==='ready'?p.ready:p.status===1;
+      if(positive){
+        const map=r.options.map_metadata;
+        check(p.version===s.build && s.build===r.host.build && typeof p.rules_digest==='string'&&p.rules_digest.length>0
+          && p.map_digest===map.source_sha256 && p.effective_map_digest===map.effective_digest
+          && p.staging_digest==='','agreement_mismatch',409);
+        if(vote.proof && !isDeepStrictEqual(vote.proof,proof(p)))vote.ready=false;
+        vote.proof=proof(p);
+      }
+      if(op==='ready')vote.ready=p.ready;
+      else {vote.status=p.status;if(p.status!==1)vote.ready=false;}
+      r.votes.set(s,vote);
+      each(r,op,{from:s.name,ready:vote.ready,status:vote.status,revision:r.revision});
+      return;
+    }
+    if(op==='start'){
+      host();check(r.map?.done || r.options?.campaign,'map_pending',409);
+      checked(validateOptions,r.options,names,s.name);
+      checked(validateStart,r.options,p.users);
+      check(p.users.length===names.length && names.length>=2,'not_ready',409);
+      const users=p.users.map(name=>[...r.players].find(u=>u.name===name));
+      for(const u of users){
+        const v=r.votes.get(u);
+        check(v?.ready&&v.status===1,'not_ready',409);
+        check(isDeepStrictEqual(v.proof,proof({...p,map_digest:p.map_digest??r.options.map_metadata.source_sha256})),'agreement_mismatch',409);
+      }
+      check([...this.rooms.values()].filter(v=>v.match).length<4,'service_full',503);
+      const generations=users.some(u=>u.registered) ? this.accounts.reserve(users) : users.map(u=>u.generation+1);
+      const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users,payload:token(),
+        stage:'relay',deadline:now()+35,ready:new Set(),latencies:new Map(),ended:new Set()};
+      const roster=users.map((u,source_index)=>({...member(u),source_index}));
+      const seed=randomInt(1,2147483647);
+      for(const [i,u] of users.entries()){
+        u.generation=generations[i];
+        emit(u,'game_started',{match_id:m.id,revision:r.revision,version:p.version,rules_digest:p.rules_digest,
+          users:roster,seed,relay:grant(this.key,this.address,m,u,120)});
+      }
+      return;
+    }
+    check(false,'unsupported_operation');
+  }
+  matchCommand(s,op,p) {
+    const r=s.room,m=r.match;
+    check(m && m.id===p.match_id && m.users.includes(s),'unknown_match',409);
+    const match_id=m.id;
+    if(op==='relay_ready'){
+      check(m.stage==='relay','not_ready',409);
+      m.ready.add(s);
+      if(m.ready.size===m.users.length){m.stage='latency';m.deadline=now()+35;each(r,'start_confirmed',{match_id});}
+    }else if(op==='latency_ready'){
+      check(m.stage==='latency' && Array.isArray(p.pings) && p.pings.length===m.users.length-1);
+      const seen=new Set();
+      for(const {source_index:i,round_trip_ms:ms} of p.pings){
+        check(Number.isInteger(i)&&m.users[i]&&m.users[i]!==s&&!seen.has(i)&&Number.isInteger(ms)&&ms>=0&&ms<=60000);
+        seen.add(i);
+      }
+      m.latencies.set(s,p.pings);
+      if(m.latencies.size===m.users.length){
+        const pings=m.users.map(()=>0);
+        for(const messages of m.latencies.values())for(const v of messages)pings[v.source_index]=Math.max(pings[v.source_index],v.round_trip_ms);
+        m.stage='playing';m.deadline=m.created+86400;
+        for(const u of m.users)emit(u,'timing_confirmed',{match_id,pings,relay:grant(this.key,this.address,m,u,300)});
+      }
+    }else if(op==='renew_relay'){
+      check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
+      emit(s,'relay_renewed',{match_id,relay:grant(this.key,this.address,m,s,300)});
+    }else{
+      if(m.stage!=='playing'){
+        r.match=null;each(r,'start_rejected',{message:'A player cancelled the game start.'});return;
+      }
+      if(!m.ended.has(s))this.endPlayer(r,s,p.back_to_room===true);
+    }
+  }
+}

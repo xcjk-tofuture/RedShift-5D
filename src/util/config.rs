@@ -9,6 +9,17 @@
 //! ## Dependency rules
 //! - config.rs is part of util/ â€” no dependencies on game modules.
 
+// Outside data reaches this module: it refuses bad input, never panics.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable
+    )
+)]
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -78,6 +89,33 @@ pub struct PathsConfig {
 }
 
 impl PathsConfig {
+    /// Keep one private VERA.INI per Windows LAN client. Maps and mods
+    /// remain shared; the machine config and the original profile stay put.
+    pub fn use_local_seat(&mut self, seat: u8) -> std::io::Result<()> {
+        if seat == 0 {
+            return Ok(());
+        }
+        let child = self.settings_dir.join(format!("LAN-Player-{}", seat + 1));
+        std::fs::create_dir_all(&child)?;
+        let original = self.settings_dir.join("VERA.INI");
+        let profile = child.join("VERA.INI");
+        if !profile.try_exists()? && original.is_file() {
+            let data = std::fs::read(original)?;
+            use std::io::Write;
+            std::fs::File::create_new(profile)?.write_all(&data)?;
+        }
+        self.settings_dir = child;
+        Ok(())
+    }
+
+    fn shared_game_files(&self) -> &Path {
+        let seat = crate::util::single_instance::local_seat();
+        if seat != 0 && self.settings_dir.ends_with(format!("LAN-Player-{}", seat + 1)) {
+            return self.settings_dir.parent().unwrap_or(&self.settings_dir);
+        }
+        &self.settings_dir
+    }
+
     /// VERA.INI and ancillary profile files belong to this writable root.
     pub fn settings_dir(&self) -> &Path {
         &self.settings_dir
@@ -87,11 +125,23 @@ impl PathsConfig {
         &self.legacy_settings_dir
     }
 
+    /// Read-only compatibility root. A custom profile must never pick up
+    /// another player's settings, mods or maps from the system profile.
+    pub fn previous_user_dir(&self) -> Option<PathBuf> {
+        previous_user_dir(self.shared_game_files(), &default_settings_dir().ok()?)
+    }
+
+    /// Use the current folder for writes. For reads, look in both locations.
+    pub fn map_search_dirs(&self) -> impl Iterator<Item = PathBuf> {
+        std::iter::once(self.downloaded_maps_dir())
+            .chain(self.previous_user_dir().map(|dir| dir.join("Maps")))
+    }
+
     /// VERA's own folder for maps it downloads or receives and for the
     /// random-map dialog's files, so nothing is written into the retail
     /// installation (`map::source::keep_received_map`, `random_map_dir`).
     pub fn downloaded_maps_dir(&self) -> PathBuf {
-        self.settings_dir.join("Maps")
+        self.shared_game_files().join("Maps")
     }
 
     /// VERA's folder of mods, one subfolder each (docs/modding.md).
@@ -102,7 +152,7 @@ impl PathsConfig {
         if cfg!(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")) {
             return PathBuf::from(WEB_MODS_DIR);
         }
-        self.settings_dir.join("Mods")
+        self.shared_game_files().join("Mods")
     }
 
     /// The mod folder's name this launch asks for; `None` is the original game.
@@ -116,6 +166,21 @@ impl PathsConfig {
         self.settings_dir.join("MapPreviews")
     }
 
+    /// VERA's folder of player-supplied background music. Files here are
+    /// auto-indexed for in-match theme playback when `musics/music.ini`
+    /// enables it (`audio::custom_music`). Kept beside VERA.INI, never in the
+    /// retail installation, like [`Self::downloaded_maps_dir`].
+    pub fn musics_dir(&self) -> PathBuf {
+        let current = self.settings_dir.join("musics");
+        if !crate::util::file_system::is_dir(&current)
+            && let Some(previous) = self.previous_user_dir().map(|dir| dir.join("musics"))
+            && crate::util::file_system::is_dir(&previous)
+        {
+            return previous;
+        }
+        current
+    }
+
     fn separate_settings_from_assets(&mut self) -> Result<()> {
         if resolved_directory(&self.settings_dir).starts_with(resolved_directory(&self.ra2_dir)) {
             self.settings_dir = default_settings_dir()?;
@@ -126,6 +191,17 @@ impl PathsConfig {
         );
         Ok(())
     }
+}
+
+fn previous_user_dir(settings: &Path, default: &Path) -> Option<PathBuf> {
+    if settings != default || !default.ends_with("RedShift-5D") {
+        return None;
+    }
+    // Check both spellings on case-sensitive filesystems.
+    ["VERA20K", "VERA20k"]
+        .into_iter()
+        .map(|name| default.with_file_name(name))
+        .find(|path| crate::util::file_system::is_dir(path))
 }
 
 /// The browser build's Mods folder in its in-memory file system.
@@ -161,19 +237,19 @@ pub fn default_settings_dir() -> Result<PathBuf> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
         {
-            return Ok(path.join("VERA20k"));
+            return Ok(path.join("RedShift-5D"));
         }
         let home =
-            std::env::var_os("USERPROFILE").context("Cannot locate VERA's user settings folder")?;
-        return Ok(PathBuf::from(home).join("AppData/Local/VERA20k"));
+            std::env::var_os("USERPROFILE").context("Cannot locate RedShift-5D settings folder")?;
+        return Ok(PathBuf::from(home).join("AppData/Local/RedShift-5D"));
     }
     let home = PathBuf::from(
-        std::env::var_os("HOME").context("Cannot locate VERA's user settings folder")?,
+        std::env::var_os("HOME").context("Cannot locate RedShift-5D settings folder")?,
     );
     if cfg!(target_os = "macos") {
-        Ok(home.join("Library/Application Support/VERA20k"))
+        Ok(home.join("Library/Application Support/RedShift-5D"))
     } else {
-        Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("VERA20k"))
+        Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("RedShift-5D"))
     }
 }
 
@@ -261,6 +337,41 @@ pub const fn default_input_delay_ticks() -> u32 {
 }
 
 impl GameConfig {
+    /// Packaged macOS/Linux launches change into the new user directory.
+    /// Rebase relative asset paths before the first local config is created.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    pub fn import_bundle_config(directory: &Path, executable: &Path) -> Result<()> {
+        if Self::path_for(directory, executable)?.try_exists()? {
+            return Ok(());
+        }
+        let Some(previous) = previous_user_dir(directory, directory) else {
+            return Ok(());
+        };
+        let path = previous.join(CONFIG_FILE_NAME);
+        if !path.is_file() {
+            return Ok(());
+        }
+        let contents = std::fs::read_to_string(&path)?;
+        let paths = Self::parse_from(&contents, &path)?.paths;
+        let settings = if paths.settings_dir() == previous {
+            Path::new(".")
+        } else {
+            paths.settings_dir()
+        };
+        let mut text = contents;
+        for (key, value) in [
+            ("ra2_dir", Some(paths.ra2_dir.as_path())),
+            ("settings_dir", Some(settings)),
+            ("assets_3d_dir", paths.assets_3d_dir.as_deref()),
+        ] {
+            if let Some(value) = value {
+                text = set_paths_key(&text, key, value.to_str().context("invalid path")?);
+            }
+        }
+        crate::util::file_system::write_new(directory.join(CONFIG_FILE_NAME), text.as_bytes())?;
+        Ok(())
+    }
+
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     pub fn load() -> Result<Self> {
         let path = Path::new("/config.toml");
@@ -322,31 +433,58 @@ impl GameConfig {
 
     /// [`GameConfig::load`] for a process with this working directory and executable.
     pub fn load_from(working_dir: &Path, executable: &Path) -> Result<Self> {
-        for path in config_candidates(working_dir, executable)? {
-            match crate::util::file_system::read(&path) {
-                Ok(bytes) => {
-                    let contents = String::from_utf8(bytes)
-                        .map_err(|error| {
-                            anyhow::anyhow!(
-                                "the file is not UTF-8 text (invalid byte at offset {}); \
-                                 save it as UTF-8",
-                                error.utf8_error().valid_up_to()
-                            )
-                        })
-                        .context(ConfigFileError::read(&path))?;
-                    return Self::parse_from(&contents, &path);
+        let mut config = 'load: {
+            for path in config_candidates(working_dir, executable)? {
+                match crate::util::file_system::read(&path) {
+                    Ok(bytes) => {
+                        let contents = String::from_utf8(bytes)
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "the file is not UTF-8 text (invalid byte at offset {}); \
+                                     save it as UTF-8",
+                                    error.utf8_error().valid_up_to()
+                                )
+                            })
+                            .context(ConfigFileError::read(&path))?;
+                        break 'load Self::parse_from(&contents, &path)?;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err).context(ConfigFileError::read(&path)),
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err).context(ConfigFileError::read(&path)),
             }
+            let root = retail_asset_root_from_executable(executable)?;
+            log::info!(
+                "No {}; using retail executable directory: {}",
+                CONFIG_FILE_NAME,
+                root.display()
+            );
+            Self::from_retail_asset_root(root)?
+        };
+        config.apply_ra2_launch();
+        Ok(config)
+    }
+
+    /// VERA: RA2 mode for this launch, once VERA.INI has been read: the
+    /// `-ra2` switch already recorded, or the player's saved Options choice
+    /// (`[VERA] RA2Mode=`, `saved_choice`). Either turns it on for the whole
+    /// process (`util::ra2_launch`) and selects its INI roots.
+    pub fn use_ra2_mode(&mut self, saved_choice: bool) {
+        if saved_choice {
+            crate::util::ra2_launch::set(true);
         }
-        let root = retail_asset_root_from_executable(executable)?;
-        log::info!(
-            "No {}; using retail executable directory: {}",
-            CONFIG_FILE_NAME,
-            root.display()
-        );
-        Self::from_retail_asset_root(root)
+        self.apply_ra2_launch();
+    }
+
+    /// RA2 mode replaces the whole `[ini]` policy with the fixed non-md roots.
+    /// It wins over anything in config.toml so a single switch is sufficient.
+    fn apply_ra2_launch(&mut self) {
+        if crate::util::ra2_launch::enabled() {
+            log::info!("-ra2 launch: selecting original RA2 non-md INI roots");
+            self.ini = crate::util::ini_roots::IniRootConfig {
+                profile: crate::util::ini_roots::IniProfile::Ra2,
+                ..Default::default()
+            };
+        }
     }
 
     fn parse_from(contents: &str, path: &Path) -> Result<Self> {
@@ -458,6 +596,14 @@ impl GameConfig {
                 ("ini", "eva") => parse_string(value).map(|name| ini.eva = Some(name)),
                 ("ini", "theater_suffix") => {
                     parse_string(value).map(|suffix| ini.theater_suffix = Some(suffix))
+                }
+                ("ini", "theme") => parse_string(value).map(|name| ini.theme = Some(name)),
+                ("ini", "battle") => parse_string(value).map(|name| ini.battle = Some(name)),
+                ("ini", "mission") => parse_string(value).map(|name| ini.mission = Some(name)),
+                ("ini", "mapsel") => parse_string(value).map(|name| ini.mapsel = Some(name)),
+                ("ini", "modes") => parse_string(value).map(|name| ini.modes = Some(name)),
+                ("ini", "map_catalog") => {
+                    parse_string(value).map(|name| ini.map_catalog = Some(name))
                 }
                 _ => Ok(()),
             };
@@ -707,6 +853,7 @@ fn retail_asset_root_from_executable(executable: &Path) -> Result<PathBuf> {
 #[cfg(all(test, tests_util))]
 mod tests {
     use super::*;
+    use crate::util::ini_roots::IniProfile;
 
     #[test]
     fn ini_roots_config_defaults_and_profiles_are_explicit() {
@@ -715,13 +862,8 @@ mod tests {
             GameConfig::parse(base).unwrap().ini.profile,
             crate::util::ini_roots::IniProfile::Yr
         );
-        for (name, expected) in [
-            ("mo", crate::util::ini_roots::IniProfile::Mo),
-            ("auto", crate::util::ini_roots::IniProfile::Auto),
-        ] {
-            let config = GameConfig::parse(&format!("{base}[ini]\nprofile='{name}'\n")).unwrap();
-            assert_eq!(config.ini.profile, expected);
-        }
+        let auto = GameConfig::parse(&format!("{base}[ini]\nprofile='auto'\n")).unwrap();
+        assert_eq!(auto.ini.profile, crate::util::ini_roots::IniProfile::Auto);
         let custom = GameConfig::parse(&format!(
             "{base}[ini]\nprofile='custom'\nrules='r.ini'\nart='a.ini'\nai='i.ini'\n"
         ))
@@ -731,12 +873,6 @@ mod tests {
         assert_eq!(
             (custom_roots.sound(), custom_roots.eva()),
             ("soundmd.ini", "evamd.ini")
-        );
-        let mo = GameConfig::parse(&format!("{base}[ini]\nprofile='mo'\n")).unwrap();
-        let mo_roots = mo.ini.resolve(|_| true).unwrap();
-        assert_eq!(
-            (mo_roots.sound(), mo_roots.eva()),
-            ("soundmo.ini", "evamo.ini")
         );
         // Optional presentation roots for any profile; they keep the shared
         // names when omitted.
@@ -749,24 +885,64 @@ mod tests {
             (audio_roots.sound(), audio_roots.eva()),
             ("my-sound.ini", "my-eva.ini")
         );
-        let theater = GameConfig::parse(&format!("{base}[ini]\ntheater_suffix='mo'\n")).unwrap();
+        let theater = GameConfig::parse(&format!("{base}[ini]\ntheater_suffix='x2'\n")).unwrap();
         let theater_roots = theater.ini.resolve(|_| true).unwrap();
-        assert_eq!(theater_roots.theater_ini("snow"), "snowmo.ini");
+        assert_eq!(theater_roots.theater_ini("snow"), "snowx2.ini");
         for bad in [
             "profile='other'",
             "profile='custom'\nrules='r.ini'",
-            "profile='mo'\nai='aimd.ini'",
-            "profile=mo",
+            "profile='yr'\nai='aimd.ini'",
+            "profile=yr",
             "profile='custom'\nrules='../r.ini'\nart='a.ini'\nai='i.ini'",
             "sound='../my-sound.ini'",
             "eva='a.map'",
-            "theater_suffix='../mo'",
+            "theater_suffix='../custom'",
         ] {
             assert!(
                 GameConfig::parse(&format!("{base}[ini]\n{bad}\n")).is_err(),
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn ra2_launch_flag_overrides_ini_policy() {
+        // A config that explicitly selects custom YR-ish roots; RA2 mode must
+        // win wholesale.
+        let mut config = GameConfig::parse(
+            "[paths]\nra2_dir='retail'\n[ini]\n\
+             profile='custom'\nrules='r.ini'\nart='a.ini'\nai='i.ini'\n",
+        )
+        .unwrap();
+        crate::util::ra2_launch::set(true);
+        config.apply_ra2_launch();
+        assert_eq!(config.ini.profile, IniProfile::Ra2);
+        let roots = config.ini.resolve(|_| true).unwrap();
+        assert_eq!(roots.names(), ["rules.ini", "art.ini", "ai.ini"]);
+        assert_eq!(roots.theater_ini("snow"), "snow.ini");
+        crate::util::ra2_launch::set(false);
+    }
+
+    #[test]
+    fn ini_roots_config_passes_generic_catalogs_to_the_root_owner() {
+        let config = GameConfig::parse(
+            "[paths]\nra2_dir='retail'\n[ini]\n\
+             theme='music.ini'\nbattle='campaigns.ini'\nmission='missions.ini'\n\
+             mapsel='stages.ini'\nmodes='modes.ini'\nmap_catalog='maps.pkt'\n",
+        )
+        .unwrap();
+        let roots = config.ini.resolve(|_| panic!("YR must not probe")).unwrap();
+        assert_eq!(
+            [
+                roots.theme(),
+                roots.battle(),
+                roots.mission(),
+                roots.mapsel()
+            ],
+            ["music.ini", "campaigns.ini", "missions.ini", "stages.ini"]
+        );
+        assert_eq!(roots.modes(), "modes.ini");
+        assert_eq!(roots.map_catalog(), "maps.pkt");
     }
 
     struct ConfigFixture(PathBuf);
@@ -792,6 +968,38 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn old_user_directory_is_read_only_and_not_used_for_custom_profiles() {
+        let fixture = ConfigFixture::new();
+        let current = fixture.0.join("RedShift-5D");
+        let old = fixture.0.join("VERA20K");
+        std::fs::create_dir(&old).unwrap();
+        assert_eq!(previous_user_dir(&current, &current), Some(old));
+        assert_eq!(previous_user_dir(&fixture.0.join("custom"), &current), None);
+        assert!(!current.exists());
+    }
+
+    #[test]
+    fn bundle_config_preserves_old_relative_assets_but_writes_settings_here() {
+        let fixture = ConfigFixture::new();
+        let current = fixture.0.join("RedShift-5D");
+        let previous = fixture.0.join("VERA20K");
+        let executable = fixture.0.join("app/RedShift-5D");
+        std::fs::create_dir(&current).unwrap();
+        std::fs::create_dir(&previous).unwrap();
+        let contents = "[paths]\nra2_dir='retail'\nassets_3d_dir='models'\nsettings_dir='.'\n";
+        std::fs::write(previous.join(CONFIG_FILE_NAME), contents).unwrap();
+        GameConfig::import_bundle_config(&current, &executable).unwrap();
+        let config = GameConfig::load_from(&current, &executable).unwrap();
+        assert_eq!(config.paths.settings_dir(), current);
+        assert_eq!(config.paths.ra2_dir, previous.join("retail"));
+        assert_eq!(config.paths.assets_3d_dir, Some(previous.join("models")));
+        assert_eq!(
+            std::fs::read_to_string(previous.join(CONFIG_FILE_NAME)).unwrap(),
+            contents
+        );
     }
 
     #[test]

@@ -62,9 +62,7 @@ use crate::sim::movement::ground_pose::{
 use crate::sim::terrain_object::TerrainObjectState;
 use crate::sim::world::Simulation;
 use crate::util::fixed_math::SimFixed;
-use crate::util::lepton::{
-    BRIDGE_DECK_HEIGHT_LEPTONS, LEPTONS_PER_LEVEL, WEAPON_RANGE_ALWAYS_IN_RANGE_LEPTONS,
-};
+use crate::util::lepton::{LEPTONS_PER_LEVEL, WEAPON_RANGE_ALWAYS_IN_RANGE_LEPTONS};
 use crate::util::native_ballistics::{
     BallisticGravity, ballistic_can_reach, ballistic_launch_speed,
 };
@@ -98,6 +96,7 @@ fn reach_leptons(
     attacker: &GameEntity,
     target_flies_high: bool,
     weapon: &WeaponType,
+    base_range: i32,
     rules: &RuleSet,
     interner: &StringInterner,
     entities: Option<&crate::sim::entity_store::EntityStore>,
@@ -107,7 +106,7 @@ fn reach_leptons(
     let mut range_lep: i64 = i64::from(crate::sim::attach_effect::range_with_attach_effects(
         source,
         &weapon.id,
-        weapon.range_leptons,
+        base_range,
         rules,
     ));
     if target_flies_high
@@ -305,7 +304,13 @@ fn elevation_bonus_leptons(
     };
     let height = |[x, y]: [i32; 2]| {
         let cell = cells.lookup(((x / 256) as i16, (y / 256) as i16));
-        crate::sim::map::bridge_topology::CellBridgeView::from_query(cells, cell).effective_height()
+        let view = crate::sim::map::bridge_topology::CellBridgeView::from_query(cells, cell);
+        if view.is_anchor()
+            && let Some(deck) = cells.terrain().corrected_high_bridge_deck_at(cell)
+        {
+            return i32::from(deck);
+        }
+        view.effective_height()
     };
     let firer_height = height(object_center_xy(attacker));
     let drop = firer_height.wrapping_sub(height(target_xy)).max(0);
@@ -413,6 +418,7 @@ pub(crate) fn compute_in_range_in_query(
         src,
         RangeTarget::from_target(target, world, cells.terrain()),
         weapon,
+        world.pilot_tactical_range(attacker.stable_id(), weapon.range_leptons),
         rules,
         interner,
         cells,
@@ -463,6 +469,7 @@ pub(crate) fn cell_target_in_range(
     attacker: &GameEntity,
     target: NativeCellIdentity,
     weapon: &WeaponType,
+    base_range: i32,
     rules: &RuleSet,
     interner: &StringInterner,
     terrain: &ResolvedTerrainGrid,
@@ -473,7 +480,7 @@ pub(crate) fn cell_target_in_range(
     let target = RangeTarget::Cell(target);
     let source = fire_source_for_target(attacker, target, weapon, &cells, (rules, interner))?;
     Some(compute_range_target(
-        attacker, source, target, weapon, rules, interner, &cells, los, entities,
+        attacker, source, target, weapon, base_range, rules, interner, &cells, los, entities,
     ))
 }
 
@@ -482,6 +489,7 @@ pub(crate) fn compute_range_target(
     src: (i64, i64, i64),
     target: RangeTarget<'_>,
     weapon: &WeaponType,
+    base_range: i32,
     rules: &RuleSet,
     interner: &StringInterner,
     cells: &NativeCellQuery<'_>,
@@ -493,7 +501,7 @@ pub(crate) fn compute_range_target(
     let weapon_range_lep: i64 = i64::from(crate::sim::attach_effect::range_with_attach_effects(
         source,
         &weapon.id,
-        weapon.range_leptons,
+        base_range,
         rules,
     ));
 
@@ -514,6 +522,7 @@ pub(crate) fn compute_range_target(
         attacker,
         target_flies_high,
         weapon,
+        base_range,
         rules,
         interner,
         entities,
@@ -727,14 +736,11 @@ pub(crate) fn native_ground_target_z(x: i32, y: i32, cells: &NativeCellQuery<'_>
     )
     .ok()?;
     let cell = cells.lookup_world(x, y);
-    Some(
-        i64::from(ground)
-            + if cells.flags(cell) & 0x100 != 0 {
-                i64::from(BRIDGE_DECK_HEIGHT_LEPTONS)
-            } else {
-                0
-            },
-    )
+    Some(i64::from(if cells.flags(cell) & 0x100 != 0 {
+        crate::sim::movement::ground_pose::deck_surface_z(cells, cell, ground)
+    } else {
+        ground
+    }))
 }
 
 /// InRange6F7601 first reads source flags; only a structural span reaches
@@ -758,7 +764,9 @@ fn native_source_under_bridge(
     ) else {
         return false;
     };
-    let top = i64::from(ground) + i64::from(BRIDGE_DECK_HEIGHT_LEPTONS);
+    let top = i64::from(crate::sim::movement::ground_pose::deck_surface_z(
+        cells, cell, ground,
+    ));
     src.2 < top && target_z >= top
 }
 
@@ -858,16 +866,19 @@ pub(crate) fn fire_source_for_target(
         // 6F7821..6F7845 truncates signed world XY toward zero before the
         // packed CellCoord lookup5657A0. Source substitution is independent
         // of whether the target is an Abstract or retained Cell receiver.
-        let (cell_x, cell_y, cell_z) =
-            native_cell_own_coords(cells.lookup(((x / 256) as i16, (y / 256) as i16)), cells)?;
+        let cell = cells.lookup(((x / 256) as i16, (y / 256) as i16));
+        let (cell_x, cell_y, cell_z) = native_cell_own_coords(cell, cells)?;
         x = cell_x;
         y = cell_y;
-        z = cell_z
-            + if attacker.on_bridge() {
-                i64::from(BRIDGE_DECK_HEIGHT_LEPTONS)
-            } else {
-                0
-            };
+        z = if attacker.on_bridge() {
+            i64::from(crate::sim::movement::ground_pose::deck_surface_z(
+                cells,
+                cell,
+                cell_z as i32,
+            ))
+        } else {
+            cell_z
+        };
     }
 
     if is_high_flying_in_query(attacker, cells, Some(rules_context)) {
@@ -953,7 +964,7 @@ impl crate::sim::world::Simulation {
             .substrate
             .entities
             .get(id)
-            .filter(|entity| entity.fire_particle_system.system().is_some())
+            .filter(|entity| entity.seldom.fire_particle_system.system().is_some())
             .and_then(|entity| entity.attack_target.target())
         else {
             return;
@@ -1051,6 +1062,7 @@ pub fn can_fire_at_target_in_query(
         source,
         target,
         weapon,
+        world.pilot_tactical_range(attacker_id, weapon.range_leptons),
         rules,
         interner,
         cells,
@@ -1101,7 +1113,7 @@ pub fn mapless_in_range(
     };
     let flies_high =
         techno.is_some_and(|entity| is_high_flying(entity, None, Some((rules, interner))));
-    let range = reach_leptons(attacker, flies_high, weapon, rules, interner, entities);
+    let range = reach_leptons(attacker, flies_high, weapon, weapon.range_leptons, rules, interner, entities);
     let source = object_get_coords(attacker, None);
     let src = (
         i64::from(source.x),
@@ -1140,6 +1152,7 @@ mod tests {
     use crate::sim::movement::locomotor::LocomotorState;
     use crate::sim::world::Simulation;
     use crate::util::fixed_math::{SIM_ZERO, SimFixed};
+    use crate::util::lepton::BRIDGE_DECK_HEIGHT_LEPTONS;
     use crate::util::lepton::{HIGH_FLIGHT_THRESHOLD_LEPTONS, LEPTONS_PER_LEVEL};
 
     fn ground_entity_at_level(level: u8) -> GameEntity {
@@ -1398,7 +1411,7 @@ mod tests {
             let mut actor =
                 GameEntity::test_default(1, "ATKR", "Test", (x / 256) as u16, (y / 256) as u16);
             let category = if let Some(building) = input.get("building") {
-                actor.type_facts.set_foundation_for_test(
+                actor.seldom.type_facts.set_foundation_for_test(
                     rules.object("ATKR").unwrap().foundation.clone().into(),
                 );
                 actor
@@ -1566,6 +1579,7 @@ mod tests {
                 &actor,
                 identity,
                 &weapon,
+                weapon.range_leptons,
                 rules,
                 &interner,
                 &terrain,
@@ -2420,6 +2434,38 @@ mod tests {
             ),
             "attacker standing on the deck is above the strict source test"
         );
+    }
+
+    #[test]
+    fn fixed_deck_below_native_rise_drives_aim_and_the_inrange_source_gate() {
+        use crate::map::bridge_facts::{BRIDGE_FLAG_ANCHOR_SELF, BRIDGE_FLAG_STRUCTURAL};
+
+        let mut terrain = terrain_with_bridge_cells(&[(5, 5)]);
+        terrain.cell_mut_for_test(5, 5).unwrap().level = 6;
+        let anchor = terrain.native_cell_identity((5, 5));
+        terrain.write_native_cell_flags(anchor, BRIDGE_FLAG_ANCHOR_SELF | BRIDGE_FLAG_STRUCTURAL);
+        terrain.set_authored_high_bridge_deck(anchor, 8);
+        let aim = crate::sim::projectile::cell_target_coord(Some(&terrain), 5, 5);
+        assert_eq!(aim.z, 832);
+
+        let attacker = ground_attacker(5, 5, 6, "ATKR");
+        let target = TargetKind::Cell(5, 5);
+        let entities = Simulation::new();
+        let src = |z| (i64::from(aim.x), i64::from(aim.y), z);
+        assert!(!in_range_at(
+            &attacker,
+            src(831),
+            &target,
+            &terrain,
+            &entities
+        ));
+        assert!(in_range_at(
+            &attacker,
+            src(832),
+            &target,
+            &terrain,
+            &entities
+        ));
     }
 
     /// gamemd tests only the SOURCE cell's flag word. A bridge cell under the

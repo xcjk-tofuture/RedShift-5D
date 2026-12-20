@@ -34,7 +34,8 @@ use crate::render::shell_text::{ScissorRect, TextRect};
 pub(crate) struct WindowUi {
     camera_buffer: wgpu::Buffer,
     camera: wgpu::BindGroup,
-    /// The in-match page's text, laid out for the window.
+    /// The in-match page's text, laid out for the window. A `RefCell`, like
+    /// `drawn`: the window passes record into it through `&RendererState`.
     page_texts: RefCell<Vec<(ScissorRect, Option<(wgpu::Buffer, u32)>)>>,
     /// This frame's draws but the cursor's.
     drawn: RefCell<Vec<WindowDraw>>,
@@ -335,6 +336,8 @@ pub(crate) fn draw_battlefield(
         }
         // The timers keep the tactical view's clip.
         let tactical = window_rect(zoom, crate::app::input::camera::tactical_viewport_px(state));
+        layer(&mut pass, white, "identity_fill", tactical);
+        layer(&mut pass, Some(atlas), "identity_text", tactical);
         layer(&mut pass, white, "super_timer_fill", tactical);
         layer(&mut pass, Some(atlas), "super_timer_text", tactical);
         for (texture, key) in [

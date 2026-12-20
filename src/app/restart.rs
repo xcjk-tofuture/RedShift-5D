@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Whether the Mods page asked for a restart. Process-global because its
+/// reader, [`start_again_if_asked`] in `entry::finish`, runs after the event
+/// loop has returned and the app state that asked is gone; an atomic because
+/// a `static` must be `Sync`.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Start the game again when this copy has shut down. The caller then leaves
@@ -38,8 +42,8 @@ pub(crate) fn start_again_if_asked() {
         .spawn()
     });
     match started {
-        Ok(_) => log::info!("Starting VERA20k again"),
-        Err(error) => log::warn!("Could not start VERA20k again: {error}"),
+        Ok(_) => log::info!("Starting RedShift-5D again"),
+        Err(error) => log::warn!("Could not start RedShift-5D again: {error}"),
     }
     log::logger().flush();
 }

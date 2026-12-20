@@ -22,7 +22,7 @@ fn team_lookup_events_preserve_names_order_and_do_not_allocate() {
          [Actions]\nT=1,7,1,LATE,0,0,0,0,A\n"
     )))
     .unwrap();
-    let teams = TeamAiIniRegistry::from_sources(&fixed, &map.ini, true);
+    let teams = TeamAiIniRegistry::from_sources(&fixed, &map.ini, RulePolicy::stock_multiplayer());
     let definitions = RuntimeDefinitions::read_map(&map, &teams, None, None, None);
 
     // 6F19B0 constructs MISSING even though its section read fails; Event
@@ -41,13 +41,14 @@ fn team_lookup_events_preserve_names_order_and_do_not_allocate() {
     let event_names: Vec<_> = definitions.trigger_types[0]
         .events
         .iter()
-        .map(|event| event.team_name.as_deref())
+        .map(|event| event.condition.team_name.as_deref())
         .collect();
     assert_eq!(
         event_names,
         [None, Some("SECOND"), None, None, Some("FIRST")]
     );
 }
+use crate::rules::rule_policy::RulePolicy;
 use crate::sim::world::{DeferredDeleteQueue, DeferredDeleteTicket};
 use crate::util::save_codec;
 use serde_json::{Value, json};
@@ -182,7 +183,7 @@ fn loss_threshold_events_bind_retail_all04_reinforcement_operands() {
     let fixed_ai = crate::rules::retail_sources::select_ini(&assets, "AIMD.INI")
         .unwrap()
         .ini;
-    let teams = TeamAiIniRegistry::from_sources(&fixed_ai, &map.ini, false);
+    let teams = TeamAiIniRegistry::from_sources(&fixed_ai, &map.ini, RulePolicy::stock_campaign());
     let roster =
         crate::map::houses::parse_house_roster(&map.ini, &rules.color_schemes, Some(&rules));
     let mut sim = Simulation::with_seed(31);
@@ -566,7 +567,7 @@ fn naval_event_retail_all05_removal_enables_black_eagle_support_once() {
             assert_eq!(sim.houses[&owner].tracking().navy(), 1);
             sim.flush_pending_delete();
         }
-        sim.raise_house_tags(owner, &rules, None, FrameEffects::default());
+        sim.raise_house_tags(owner, &rules, None, &mut FrameEffects::default());
         sim.flush_pending_delete();
         assert_eq!(enabled(&sim, chain[1]), expected, "frame{frame}");
         assert_eq!(enabled(&sim, chain[2]), expected, "frame{frame}");
@@ -741,9 +742,14 @@ fn funds_events_match_original_house_logic_and_cleanup_histories() {
             if mixed {
                 // Logic runs before House; the original mixed trigger can
                 // succeed on frame3750, which is not an eighth-frame poll.
-                sim.advance_triggers(&rules, Some(&overlay), FrameEffects::default());
+                sim.advance_triggers(&rules, Some(&overlay), &mut FrameEffects::default());
             }
-            sim.raise_house_tags(houses[0], &rules, Some(&overlay), FrameEffects::default());
+            sim.raise_house_tags(
+                houses[0],
+                &rules,
+                Some(&overlay),
+                &mut FrameEffects::default(),
+            );
             let runtime = &sim.trigger_runtime;
             let trigger = runtime.trigger(live).unwrap();
             let actual = json!({
@@ -768,15 +774,14 @@ fn funds_events_match_original_house_logic_and_cleanup_histories() {
             }
         }
         if integer(&case["repeat"]) == 0 {
-            sim.process_pending_delete_with(
+            sim.process_pending_delete_with(&rules, &mut FrameEffects::default(), 0, false);
+            sim.session.set_binary_frame_for_test(40);
+            sim.raise_house_tags(
+                houses[0],
                 &rules,
                 Some(&overlay),
-                FrameEffects::default(),
-                0,
-                false,
+                &mut FrameEffects::default(),
             );
-            sim.session.set_binary_frame_for_test(40);
-            sim.raise_house_tags(houses[0], &rules, Some(&overlay), FrameEffects::default());
         }
         let cleanup = json!({
             "wallet": crate::sim::credit_income::available_money(&sim.houses, houses[0]),
@@ -876,7 +881,7 @@ fn funds_event_sov06_retail_cash_taunt_reaches_named_eva_once() {
             &mut Vec::new(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(
             sim.sound_events
@@ -1056,7 +1061,7 @@ fn building_loss_event_retail_all04_sets_the_rescue_route_local() {
             &mut Vec::new(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(sim.trigger_runtime.locals_set.contains(&10), expected);
     }
@@ -1221,7 +1226,7 @@ fn surviving_object_damage_tag_ingress_matches_original_call_admission() {
             victim,
             source,
             integer(&case["input"]["damage"]),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(
             json!(sim.substrate.entities.get(victim).unwrap().health.current()),
@@ -1404,7 +1409,7 @@ fn per_cell_arrival_uses_native_bridge_admission_and_keeps_the_cached_tag() {
             crate::sim::movement::PerCellReason::TurnComplete,
             &rules,
             Some(&overlays),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         assert!(sim.trigger_runtime.dispatch_trace.is_empty());
@@ -1413,7 +1418,7 @@ fn per_cell_arrival_uses_native_bridge_admission_and_keeps_the_cached_tag() {
             crate::sim::movement::PerCellReason::Arrival,
             &rules,
             Some(&overlays),
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         let native: Vec<_> = case["calls"]
@@ -1551,7 +1556,7 @@ fn fresh_line_marker_writer_and_arrival_consumers_match_original_sparse_cells() 
             crate::sim::movement::PerCellReason::Arrival,
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
         .unwrap();
         // Native starts at the line slice, after direct1/59. Remove only the
@@ -1709,7 +1714,7 @@ fn all01_due_charge_and_damage_share_the_production_house_power_phase() {
         Some(&map.ini),
     );
     let aimd = IniFile::from_bytes(assets.get_ref("AIMD.INI").unwrap()).unwrap();
-    let teams = TeamAiIniRegistry::from_sources(&aimd, &map.ini, false);
+    let teams = TeamAiIniRegistry::from_sources(&aimd, &map.ini, RulePolicy::stock_campaign());
     let audio = crate::rules::audio_sources::AudioDefinitions::select(&assets);
     sim.initialize_trigger_definitions(
         &map,
@@ -1766,8 +1771,14 @@ fn all01_due_charge_and_damage_share_the_production_house_power_phase() {
         .0;
     let identity = sim.super_weapons[&owner][&dominator].native_unique_id();
     for _ in 0..15 {
-        sim.advance_app_frame(&[], &rules, 67, TickLane::Ordinary, FrameEffects::default())
-            .unwrap();
+        sim.advance_app_frame(
+            &[],
+            &rules,
+            67,
+            TickLane::Ordinary,
+            &mut FrameEffects::default(),
+        )
+        .unwrap();
     }
     assert_eq!(sim.session.binary_frame(), 15);
     assert_eq!(sim.entities().get(reactor).unwrap().health.current(), 769);
@@ -1780,8 +1791,14 @@ fn all01_due_charge_and_damage_share_the_production_house_power_phase() {
     );
     assert!(!sim.super_weapons[&owner][&dominator].is_suspended());
     sim.trigger_runtime.action_trace.clear();
-    sim.advance_app_frame(&[], &rules, 67, TickLane::Ordinary, FrameEffects::default())
-        .unwrap();
+    sim.advance_app_frame(
+        &[],
+        &rules,
+        67,
+        TickLane::Ordinary,
+        &mut FrameEffects::default(),
+    )
+    .unwrap();
     assert_eq!(sim.trigger_runtime.action_trace, vec![(129, 7), (63, 364)]);
     let reactor = sim.entities().get(reactor).unwrap();
     assert_eq!(
@@ -1840,8 +1857,14 @@ fn all01_due_charge_and_damage_share_the_production_house_power_phase() {
     assert!(!before_pause.is_empty());
     assert!(before_pause.iter().all(|(_, _, paused)| !paused));
     sim.trigger_runtime.action_trace.clear();
-    sim.advance_app_frame(&[], &rules, 67, TickLane::Ordinary, FrameEffects::default())
-        .unwrap();
+    sim.advance_app_frame(
+        &[],
+        &rules,
+        67,
+        TickLane::Ordinary,
+        &mut FrameEffects::default(),
+    )
+    .unwrap();
     let paused = super_slots(&sim);
     assert!(!paused.is_empty());
     assert!(paused.iter().all(|(_, _, paused)| *paused));
@@ -2014,7 +2037,7 @@ fn native_all01_super_charge_dispatch_uses_retail_type_and_retained_operands() {
             &mut Vec::new(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(
             u8::from(returned),
@@ -2123,7 +2146,7 @@ fn native_damage_at_waypoint_dispatch_matches_original_controls() {
                 &mut Vec::new(),
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
         });
         assert_eq!(
@@ -2287,6 +2310,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
     );
     entity.set_native_unique_id_for_test(integer(&native["reactor_native_unique_id"]));
     entity
+        .seldom
         .type_facts
         .set_foundation_for_test(object.foundation.clone().into());
     entity.begin_building_body(BuildingBodyMode::Idle, 0);
@@ -2335,8 +2359,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
         &native["reactor_native_unique_id"],
     ) as u32));
     let rng_before = &native["rng_state_before"];
-    sim.main_rng =
-        SimRng::from_native_state_hex_for_test(rng_before["main"].as_str().unwrap()).into();
+    sim.main_rng = SimRng::from_native_state_hex_for_test(rng_before["main"].as_str().unwrap());
     sim.scenario_rng =
         SimRng::from_native_state_hex_for_test(rng_before["scenario"].as_str().unwrap());
     sim.mapgen_rng = SimRng::from_native_state_hex_for_test(rng_before["mapgen"].as_str().unwrap());
@@ -2347,7 +2370,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
             &mut Vec::new(),
             &rules,
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         )
     });
     assert!(returned);
@@ -2433,6 +2456,7 @@ fn native_all01_reactor_damage_uses_retail_rules_and_shared_power_owner() {
             .entities
             .get(1)
             .unwrap()
+            .seldom
             .damage_smoke_system_id
             .system(),
         Some(*id)
@@ -2581,7 +2605,7 @@ fn native_trigger_reveal_action_matches_original_controls() {
         sim.session.install_waypoints(&waypoints);
         sim.trigger_runtime.definitions = definitions;
         sim.scenario_rng = SimRng::new(31);
-        sim.main_rng = SimRng::new(31).into();
+        sim.main_rng = SimRng::new(31);
         sim.mapgen_rng = SimRng::new(31);
         let hashes = |sim: &Simulation| {
             json!({
@@ -2604,7 +2628,7 @@ fn native_trigger_reveal_action_matches_original_controls() {
                 &mut effects,
                 &rules,
                 None,
-                FrameEffects::default(),
+                &mut FrameEffects::default(),
             )
         });
         assert_eq!(
@@ -2722,7 +2746,7 @@ fn native_trigger_reveal_action_matches_original_controls() {
                 Some(&heights),
                 integer(&pass["final"]) != 0,
                 &config,
-                crate::sim::world::UninitContext::with_rules(&rules),
+                crate::sim::world::UninitContext::new(&rules),
                 crate::sim::vision::MapRevealProjection::Transient,
                 probe.session.current_house(),
             );
@@ -2935,7 +2959,7 @@ fn action_11_inline_labels_and_ordered_effects_match_original_controls() {
             &mut effects,
             crate::rules::ruleset::RuleSet::empty_for_test(),
             None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
         assert_eq!(json!(i32::from(result)), control["returned"]);
         let mut expected = vec![preceding];
@@ -3100,7 +3124,8 @@ fn physical_team_tag_references_match_original_retention_and_long_id_controls() 
                 format!("{MAP_PREFIX}{}", team_source(&control["values"][1]))
             };
             let map = crate::map::map_file::MapFile::from_bytes(scenario.as_bytes()).unwrap();
-            let teams = TeamAiIniRegistry::from_sources(&fixed, &map.ini, false);
+            let teams =
+                TeamAiIniRegistry::from_sources(&fixed, &map.ini, RulePolicy::stock_campaign());
             let definitions = RuntimeDefinitions::read_map(&map, &teams, None, None, None);
             assert_eq!(definitions.team_types, ["TT"]);
             assert_eq!(
@@ -3217,7 +3242,11 @@ fn team_member_tag_admission_and_removal_match_original_controls() {
                 "no"
             }
         ));
-        let registry = TeamAiIniRegistry::from_sources(&definitions, &IniFile::from_str(""), false);
+        let registry = TeamAiIniRegistry::from_sources(
+            &definitions,
+            &IniFile::from_str(""),
+            RulePolicy::stock_campaign(),
+        );
         sim.install_team_ai_registry(&registry, &rules);
         let author_type = sim.trigger_runtime.definitions.tag_type("author").unwrap();
         let team_type = sim.trigger_runtime.definitions.tag_type("team").unwrap();
@@ -3240,7 +3269,7 @@ fn team_member_tag_admission_and_removal_match_original_controls() {
                     0,
                     0,
                     &rules,
-                    crate::sim::world::FrameEffects::default(),
+                    &mut crate::sim::world::FrameEffects::default(),
                 )
             })
             .unwrap();
@@ -3287,13 +3316,12 @@ fn team_member_tag_admission_and_removal_match_original_controls() {
         let rng_before = &control["member_rng_before"];
         sim.scenario_rng =
             SimRng::from_native_state_hex_for_test(rng_before["scenario"].as_str().unwrap());
-        sim.main_rng =
-            SimRng::from_native_state_hex_for_test(rng_before["main"].as_str().unwrap()).into();
+        sim.main_rng = SimRng::from_native_state_hex_for_test(rng_before["main"].as_str().unwrap());
         sim.mapgen_rng =
             SimRng::from_native_state_hex_for_test(rng_before["mapgen"].as_str().unwrap());
         let (added, add_draws) = crate::sim::rng::trace_draws(|| {
             sim.with_object_placement_scope(|sim| {
-                sim.team_add_member(team, member, false, &rules, None, FrameEffects::default())
+                sim.team_add_member(team, member, false, &rules, &mut FrameEffects::default())
             })
         });
         assert_eq!(i32::from(added), integer(&control["added_al"]), "{input}");
@@ -3310,7 +3338,7 @@ fn team_member_tag_admission_and_removal_match_original_controls() {
             "{input}: retained attachments/membership through save"
         );
         let (_, remove_draws) = crate::sim::rng::trace_draws(|| {
-            sim.team_remove_member(team, member, false, &rules, FrameEffects::default());
+            sim.team_remove_member(team, member, false, &rules, &mut FrameEffects::default());
         });
         assert!(add_draws.is_empty() && remove_draws.is_empty(), "{input}");
         let rng_after = &control["member_rng_after"];
@@ -3515,7 +3543,7 @@ fn physical_retail_sov01_registration_and_enable_timers_match_original_at_all_di
     let teams = crate::rules::team_ai_ini::TeamAiIniRegistry::from_sources(
         &IniFile::from_bytes(&raw_ai).unwrap(),
         &map.ini,
-        false,
+        RulePolicy::stock_campaign(),
     );
     let eva =
         crate::rules::sound_ini::EvaRegistry::from_ini(&IniFile::from_bytes(&raw_eva).unwrap());
@@ -3623,7 +3651,7 @@ fn physical_retail_sov01_registration_and_enable_timers_match_original_at_all_di
                 json!(
                     typ.events
                         .iter()
-                        .map(|event| json!({"kind": event.kind, "value":event.value}))
+                        .map(|event| json!({"kind": event.condition.kind, "value":event.condition.value}))
                         .collect::<Vec<_>>()
                 ),
                 selected["events"]
@@ -3651,7 +3679,7 @@ fn physical_retail_sov01_registration_and_enable_timers_match_original_at_all_di
         compare_stock_state(&sim, draw_count, &row["history"][1]);
         sim.trigger_runtime.stop_before_action = Some(integer(&row["first_poll"]["action_kind"]));
         let boundary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            sim.advance_triggers(&rules, None, FrameEffects::default())
+            sim.advance_triggers(&rules, None, &mut FrameEffects::default())
         }))
         .expect_err("same original first gameplay-action boundary must stop the prefix");
         assert_eq!(*boundary.downcast::<i32>().unwrap(), 46);
@@ -3699,7 +3727,7 @@ fn physical_retail_sov01_registration_and_enable_timers_match_original_at_all_di
                         &mut Vec::new(),
                         &rules,
                         None,
-                        FrameEffects::default(),
+                        &mut FrameEffects::default(),
                     )
                 } else {
                     sim.register_live_trigger_event(
@@ -4046,8 +4074,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
             // fixed-map Simulation's process default Seed(0).
             sim.scenario_rng =
                 SimRng::from_native_state_hex_for_test(states["scenario"].as_str().unwrap());
-            sim.main_rng =
-                SimRng::from_native_state_hex_for_test(states["main"].as_str().unwrap()).into();
+            sim.main_rng = SimRng::from_native_state_hex_for_test(states["main"].as_str().unwrap());
             sim.mapgen_rng =
                 SimRng::from_native_state_hex_for_test(states["mapgen"].as_str().unwrap());
         }
@@ -4158,7 +4185,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                                     false,
                                 );
                             object.lifecycle.set_in_limbo_for_test(true);
-                            object.in_logic_vector.set_for_test(false);
+                            object.seldom.in_logic_vector.set_for_test(false);
                             sim.substrate.entities.insert(object);
                             objects.push(id);
                         } else {
@@ -4181,7 +4208,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                         assert!(sim.discard_constructed_limbo(
                             objects[integer(&args[1]) as usize],
                             &rules,
-                            FrameEffects::default(),
+                            &mut FrameEffects::default(),
                         ));
                     }
                     "supply_pending" => {
@@ -4226,12 +4253,12 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                             &mut effects,
                             &rules,
                             None,
-                            FrameEffects::default(),
+                            &mut FrameEffects::default(),
                         )));
                     }
                     "periodic_cell" => sim.dispatch_airborne_cell_tag_event(
                         periodic_actor.unwrap(),
-                        crate::sim::world::UninitContext::new(&rules, None),
+                        crate::sim::world::UninitContext::new(&rules),
                     ),
                     "global" | "local" => {
                         returned = Some(i32::from(
@@ -4264,7 +4291,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                             &mut effects,
                             &rules,
                             None,
-                            FrameEffects::default(),
+                            &mut FrameEffects::default(),
                         )));
                     }
                     "mark_tag" => crate::sim::world::Simulation::mark_live_tag_for_delete(
@@ -4286,8 +4313,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                     }
                     "drain" => sim.process_pending_delete_with(
                         &rules,
-                        None,
-                        FrameEffects::default(),
+                        &mut FrameEffects::default(),
                         integer(&flags[0]),
                         integer(&flags[1]) != 0,
                     ),
@@ -4312,7 +4338,7 @@ pub(super) fn replay_native_histories(rows: impl Iterator<Item = Value>) -> usiz
                         ]
                     }
                     "poll" => {
-                        effects = sim.advance_triggers(&rules, None, FrameEffects::default());
+                        effects = sim.advance_triggers(&rules, None, &mut FrameEffects::default());
                     }
                     kind => panic!("unhandled native operation {name}/{step}/{kind}"),
                 }
@@ -4501,23 +4527,23 @@ fn native_trigger_reveal_initial_event48_tags_receive_neutral_discovery_dispatch
         let events = &sim.trigger_runtime.definitions.trigger_types[trigger.type_index].events;
         assert_eq!(events.len(), 1);
         assert_eq!(
-            json!(events[0].kind),
+            json!(events[0].condition.kind),
             lead["native_trigger"]["events"][0]["kind"]
         );
-        assert_eq!(events[0].kind, 48);
+        assert_eq!(events[0].condition.kind, 48);
         let before = sim.trigger_runtime.clone();
         let (_, draws) = crate::sim::rng::trace_draws(|| {
             sim.with_object_placement_scope(|sim| {
-                assert!(sim.discover_techno(id, owner, UninitContext::with_rules(&rules)));
+                assert!(sim.discover_techno(id, owner, UninitContext::new(&rules)));
             });
             assert!(sim.trigger_runtime.dispatch_trace.is_empty());
-            assert!(sim.discover_techno(id, player, UninitContext::with_rules(&rules)));
+            assert!(sim.discover_techno(id, player, UninitContext::new(&rules)));
         });
         assert!(draws.is_empty());
         assert_eq!(sim.trigger_runtime.dispatch_trace, [(tag, 4)]);
         assert_eq!(sim.trigger_runtime, before);
         assert!(sim.drain_trigger_effects().is_empty());
-        assert!(!sim.discover_techno(id, player, UninitContext::with_rules(&rules)));
+        assert!(!sim.discover_techno(id, player, UninitContext::new(&rules)));
         assert_eq!(sim.trigger_runtime.dispatch_trace, [(tag, 4)]);
         compared += 1;
     }

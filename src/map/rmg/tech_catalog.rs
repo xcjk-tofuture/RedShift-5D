@@ -51,7 +51,6 @@ pub fn resolve(names: &[String], art: &IniFile) -> Vec<TechType> {
 /// authored towns of the theater use. The farms and landmarks of the
 /// Countryside and Landmark Extras are the buildings `extras` names
 /// (`RMGMD.INI [Extras] Farms=`, `Landmarks=`).
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_vera_urban(
     rules: &crate::rules::ruleset::RuleSet,
     art: &IniFile,
@@ -271,7 +270,16 @@ pub fn resolve_vera_urban(
         trees: street_trees(theater_name),
         farms: named(&extras.farms),
         landmarks: named(&extras.landmarks),
-        derelicts: named(&extras.derelicts),
+        derelicts: named(&if extras.derelicts.is_empty() {
+            crate::map::rmg::extras::derelict_types_from_lists(
+                rules.build_const_types(),
+                &rules.build_barracks_types,
+                &rules.build_tech_types,
+                &rules.build_weapons_types,
+            )
+        } else {
+            extras.derelicts.clone()
+        }),
         civilians: spawn_civilians(rules),
         animals: spawn_animals(rules),
         wild: spawn_wild(rules),
@@ -426,9 +434,10 @@ fn spawn_wild(rules: &RuleSet) -> SpawnFoots {
 /// their streets (the same survey): temperate kinds, snow-laden ones on Snow
 /// and palms and cacti on Desert.
 fn street_trees(theater_name: &str) -> Vec<String> {
-    let range = match theater_name.to_ascii_uppercase().as_str() {
-        "SNOW" => 20..=28,
-        "DESERT" => 31..=36,
+    use crate::rules::object_image::ImageTheater;
+    let range = match ImageTheater::from_name(theater_name) {
+        ImageTheater::Snow => 20..=28,
+        ImageTheater::Desert => 31..=36,
         _ => 1..=12,
     };
     range.map(|index| format!("TREE{index:02}")).collect()

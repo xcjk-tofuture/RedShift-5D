@@ -458,7 +458,7 @@ fn main() -> Result<(), String> {
                     .and_then(|owner| sim.ready_outcome_for_owner(owner))
                     .map(|outcome| outcome.kind),
                 // Mirrors the app's `BUILD_STAMP`; the crate path is private.
-                build_stamp: concat!("VERA20K ", env!("CARGO_PKG_VERSION")).to_owned(),
+                build_stamp: concat!("RedShift-5D ", env!("CARGO_PKG_VERSION")).to_owned(),
             });
             snapshot.profile = runtime.simulation.frame_profile().report();
             // A client that attached since the last publish needs the elevation

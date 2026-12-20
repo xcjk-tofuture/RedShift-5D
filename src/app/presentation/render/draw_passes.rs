@@ -19,7 +19,9 @@ use crate::render::overlay_atlas::OverlayAtlas;
 use crate::render::tactical_draw_plan::RenderZPolicy;
 
 use super::merge_passes;
-use super::terrain_picture::{GroundFrame, TERRAIN_STREAMS, TerrainInputs, TerrainStep};
+use super::terrain_picture::{
+    GroundFrame, TERRAIN_STREAMS, TerrainDraws, TerrainInputs, TerrainStep,
+};
 
 /// One isolated pass for the Phobos placement preview artwork. The texture is
 /// owned by a `RefCell` cache, so the pass must end inside this call and the
@@ -71,6 +73,8 @@ pub(super) struct DrawPassData<'a> {
     /// `SidebarInstances::smooth_chrome` and `smooth_command_bar`.
     pub smooth_chrome: bool,
     pub smooth_command_bar: bool,
+    /// Whether the FPS 2D PiP offscreen target should be re-rendered this frame.
+    pub fps_pip_redraw: bool,
 }
 
 /// Draw the sidebar into its own surface, as gamemd draws `g_SidebarSurface`
@@ -412,7 +416,8 @@ pub(super) fn dispatch_draw_passes(
             [tac_x, tac_y, tac_w, tac_h],
             data,
         );
-        if state.match_state.input.camera_3d.fps_active
+        if data.fps_pip_redraw
+            && state.match_state.input.camera_3d.fps_active
             && state.match_state.input.camera_3d.fps_hud_radar_visible
             && let Some(pip_targets) = state
                 .renderer
@@ -557,7 +562,6 @@ pub(super) fn dispatch_draw_passes(
         let overlay_atlas = presentation.overlay_atlas.as_ref();
         let inputs = TerrainInputs {
             streams: TERRAIN_STREAMS.map(|stream| pool.generation(stream)),
-            cell_bodies: data.cell_body_draws.to_vec(),
             camera: batch.camera_uniform(),
             camera_group: batch.camera_bind_group().clone(),
             a_plane: presentation
@@ -565,7 +569,6 @@ pub(super) fn dispatch_draw_passes(
                 .as_ref()
                 .map_or(0, |shroud| shroud.generation()),
             tactical: [tac_x, tac_y, tac_w, tac_h],
-            fogged_runs: data.fogged_objects.runs.clone(),
             fogged_sources: fogged_sources(presentation, batch, &data.fogged_objects.runs),
             atlases: [
                 presentation
@@ -581,10 +584,14 @@ pub(super) fn dispatch_draw_passes(
             ],
             targets: [view.texture().clone(), world_depth.texture().clone()],
         };
+        let draws = TerrainDraws {
+            cell_bodies: data.cell_body_draws,
+            fogged_runs: &data.fogged_objects.runs,
+        };
         state
             .renderer
             .terrain_picture
-            .step(&state.renderer.gpu.device, inputs, ground)
+            .step(&state.renderer.gpu.device, inputs, draws, ground)
     };
     let mut pass = match terrain_step {
         TerrainStep::Restore => {
@@ -1385,6 +1392,14 @@ pub(super) fn dispatch_draw_passes(
     // boxes, at the window's pixels after the zoom (`window_ui`); their
     // layers are left out of the frame.
     let text_in_frame = crate::app::presentation::window_ui::battlefield_raster(state).is_none();
+    if text_in_frame {
+        let white = state.match_state.match_presentation.selection_overlay.as_ref()
+            .map(|overlay| overlay.white_texture());
+        draw_pooled_ui_passthrough(&mut pass, &state.renderer.batch_renderer, pool,
+            white, "identity_fill");
+        draw_pooled_ui_passthrough(&mut pass, &state.renderer.batch_renderer, pool,
+            Some(state.renderer.bit_font.atlas()), "identity_text");
+    }
     // --- Step 10.6: timer lines ---
     // TacticalClass::Draw's Scenario, Super and blackout timers
     // (`0x006D4941..0x006D4B25`) follow the sparkles: black boxes, then text,
@@ -1616,6 +1631,18 @@ pub(super) fn dispatch_draw_passes(
                 .as_ref()
                 .map(|atlas| &atlas.texture),
             "fps_cameo_icon",
+        );
+    }
+    for (texture, key) in [
+        (solid, "ai_order_shapes"),
+        (Some(state.renderer.bit_font.atlas()), "ai_order_text"),
+    ] {
+        draw_pooled_ui_passthrough(
+            &mut pass,
+            &state.renderer.batch_renderer,
+            pool,
+            texture,
+            key,
         );
     }
     // State 7's 0xCF window over the live battlefield (0x0077D840).

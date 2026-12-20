@@ -473,6 +473,12 @@ pub(crate) fn superweapon_status_label<'a>(
     })
 }
 
+fn charged_cameo(item: &crate::ui::sidebar::SidebarItem) -> bool {
+    item.is_superweapon && item.enabled && item.is_ready && !item.is_on_hold
+        && item.super_weapon_display.is_some_and(|d|
+            d.status == Some(crate::sim::superweapon::SuperWeaponStatus::Ready))
+}
+
 /// The same status selection sizes the dark strip and draws its text.
 fn cameo_status_text<'a>(
     item: &crate::ui::sidebar::SidebarItem,
@@ -507,13 +513,18 @@ fn status_text_precedes_clock(item: &crate::ui::sidebar::SidebarItem) -> bool {
 /// hard-coded `BuildCat` 0 (`StripClass::Draw`, push at `0x006A9C52`, then
 /// Fetch_Factory `0x00500510`): every structure gets the Buildings Factory. A
 /// Building entry finds its own, which holds one build at a time, so its count
-/// is at most the held copy; a Defense entry never counts. Phobos'
-/// `StripClass_DrawStrip_FindFactoryDehardCode @ 0x006A9C54`
-/// (`src/Ext/Building/Hooks.cpp`) replaces that `BuildCat` with the building
-/// type's own, unconditionally — it is not gated on
-/// `[General] BuildingProductionQueue=`, which only decides whether a
-/// structure strip may stack copies at all.
-const STRUCTURE_QUEUE_BADGES: bool = cfg!(feature = "phobos");
+/// is at most the held copy; a Defense entry never counts. The de-hard-coded
+/// lookup (Phobos' `StripClass_DrawStrip_FindFactoryDehardCode @ 0x006A9C54`,
+/// `src/Ext/Building/Hooks.cpp`) uses the building type's own Factory. It is
+/// unconditional under the `phobos` feature; a default build takes it with
+/// `[General] BuildingProductionQueue=`, the switch that lets structure strips
+/// stack copies, so gamemd's single-count badge stays without it.
+fn structure_queue_badges(state: &crate::app::state::AppState) -> bool {
+    cfg!(feature = "phobos")
+        || state
+            .rules()
+            .is_some_and(|rules| rules.general.building_production_queue)
+}
 
 fn shows_queue_badge(item: &crate::ui::sidebar::SidebarItem, structure_badges: bool) -> bool {
     // VERA's Superweapon Limit: a superweapon cameo counts its charged shots
@@ -785,10 +796,11 @@ pub(crate) fn build_sidebar_cameo_instances(
     let gclock_frames: &[SidebarChromeEntry] =
         chrome.map(|a| a.gclock_frames.as_slice()).unwrap_or(&[]);
     let mut hover = Vec::new();
+    let read_only = crate::app::input::control_modes::production_read_only(state);
     let hovered_slot = hovered_cameo_slot(
         &state.match_state.match_presentation.in_game_gadgets,
         view.items.len(),
-        crate::app::input::campaign_input::is_locked(state),
+        read_only || crate::app::input::campaign_input::is_locked(state),
     );
     // SetSidebarTextColor72F440 writes B0FA1C, which Draw packs at 6A9A4F.
     let hover_tint = crate::render::sidebar_text::native_radar_outline_color(
@@ -823,6 +835,21 @@ pub(crate) fn build_sidebar_cameo_instances(
                 ..Default::default()
             });
         }
+        // A two-pixel inset keeps the outer hover and targeting frame free.
+        if charged_cameo(item) {
+            for pad in [1.0, 2.0] {
+                push_rect_outline(
+                    &mut hover,
+                    Rect {
+                        x: slot.x + co[0] + pad,
+                        y: slot.y + co[1] + pad,
+                        w: slot.w - pad * 2.0,
+                        h: slot.h - pad * 2.0,
+                    },
+                    super::ui_overlays::SUPER_READY_GOLD,
+                );
+            }
+        }
         if hovered_slot == Some(slot_index) {
             push_rect_outline(
                 &mut hover,
@@ -843,7 +870,7 @@ pub(crate) fn build_sidebar_cameo_instances(
         if let Some(mask) = chrome.and_then(|atlas| atlas.darken.as_ref()) {
             // View owns admission: linked E2 clears BL even when its last
             // producer is Selling, while unlinked FLAKT can remain shaded.
-            if !item.enabled
+            if (read_only || !item.enabled)
                 && let Some(instance) = build_darken_instance(mask, slot, co, 1)
             {
                 unavailable.push(instance);
@@ -855,7 +882,7 @@ pub(crate) fn build_sidebar_cameo_instances(
             }
         }
 
-        let has_queue_badge = shows_queue_badge(item, STRUCTURE_QUEUE_BADGES);
+        let has_queue_badge = shows_queue_badge(item, structure_queue_badges(state));
 
         // Dark strip overlay behind the cameo status text (alpha 0xAF).
         // It follows the label it backs, so only the Hold strip shifts.
@@ -1034,7 +1061,7 @@ pub(crate) fn build_sidebar_text_instances(
     for item in &view.items {
         let slot = item.rect;
 
-        let has_queue_badge = shows_queue_badge(item, STRUCTURE_QUEUE_BADGES);
+        let has_queue_badge = shows_queue_badge(item, structure_queue_badges(state));
 
         // Cameo status text ("Ready" / "On Hold") — at the top of the cameo.
         // Only the Hold label moves to the left edge, and only beside a queue
@@ -1062,8 +1089,13 @@ pub(crate) fn build_sidebar_text_instances(
             } else {
                 &mut instances
             };
+            let tint = if charged_cameo(item) {
+                super::ui_overlays::SUPER_READY_GOLD
+            } else {
+                ready_tint
+            };
             glyphs.extend(font.fitted(fit, |font| {
-                font.build_text(status_text, text_x, text_y, 1.0, 0.00042, ready_tint, co)
+                font.build_text(status_text, text_x, text_y, 1.0, 0.00042, tint, co)
             }));
         }
 
@@ -1291,6 +1323,14 @@ mod tests {
         let mut item = project(display, true);
         assert_eq!(item.super_weapon_display, Some(display));
         assert!(item.is_ready && super::shows_build_clock(&item));
+        assert!(!super::charged_cameo(&item));
+        let charged = SuperWeaponDisplay {
+            status: Some(SuperWeaponStatus::Ready),
+            draw_progress: false,
+            ..display
+        };
+        assert!(super::charged_cameo(&project(charged, true)));
+        assert!(!super::charged_cameo(&project(charged, false)));
         assert_eq!(
             super::cameo_status_text(&item, labels),
             Some("Firestorm On")
@@ -1353,12 +1393,15 @@ mod tests {
         let natural = font.text_width(text) as f32;
         let fits = natural + READY_PAD_X * 2.0;
         assert_eq!(status_label_fit(&font, text, fits, None), Fit::NONE);
-        let slot_w = natural * 0.9 + READY_PAD_X * 2.0;
+        // The narrowest letters are as far as a label squeezes; past them it is cut.
+        let tightest = font.fitted(Fit::TIGHTEST, |font| font.text_width(text)) as f32;
+        assert!(tightest < natural);
         for badge in [None, Some("3")] {
-            let fit = status_label_fit(&font, text, slot_w, badge);
             let badge_w = badge.map_or(0.0, |badge| {
                 font.text_width(badge) as f32 + QUEUE_COUNT_PAD_X
             });
+            let slot_w = tightest + READY_PAD_X * 2.0 + badge_w;
+            let fit = status_label_fit(&font, text, slot_w, badge);
             let width = font.fitted(fit, |font| font.text_width(text)) as f32;
             assert!(fit > Fit::NONE, "{badge:?}");
             assert!(

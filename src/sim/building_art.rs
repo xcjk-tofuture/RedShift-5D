@@ -381,7 +381,7 @@ impl Simulation {
         scenario_initialization: bool,
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) {
         #[cfg(any(test, feature = "test-support"))]
         GRAND_OPENING_CALLS.with_borrow_mut(|trace| {
@@ -492,11 +492,12 @@ impl Simulation {
         // renderer rebuilds from the vision owner.
         if object.reveal_to_all {
             if !captured
-                && (self.session.game_mode().is_network() || !self.house_is_human_player(owner))
+                && (self.session.execution_topology().is_lockstep()
+                    || !self.house_is_human_player(owner))
             {
                 self.reveal_sight_to_current_house(
                     id,
-                    crate::sim::world::UninitContext::new(rules, registry).with_effects(effects),
+                    crate::sim::world::UninitContext::new(rules).with_effects(effects),
                     None,
                 );
             }
@@ -543,7 +544,7 @@ impl Simulation {
         // 0x446EE2), where every reached opening resumes past the free unit:
         // the building's InitialPayload, once, when Ares plays.
         if rules.ares() {
-            self.create_ares_initial_payload(id, rules, registry, effects);
+            self.create_ares_initial_payload(id, rules, effects);
         }
     }
     fn building_anim_config(
@@ -1020,7 +1021,7 @@ impl Simulation {
             object.strength,
             rules.general.condition_yellow,
         );
-        let servicing = entity.radio_contacts.iter_live().next().is_some()
+        let servicing = entity.seldom.radio_contacts.iter_live().next().is_some()
             && entity.mission.effective()
                 == crate::sim::mission::MissionId::from_known(
                     crate::sim::mission::MissionType::Repair,
@@ -1764,7 +1765,7 @@ mod slot_tests {
                 placement: PlacementEvidence::MarkSucceeded,
                 logic_eligible: true,
             },
-            UninitContext::with_rules(&rules),
+            UninitContext::new(&rules),
         );
         assert!(matches!(outcome, RevealOutcome::Revealed { .. }));
         assert_eq!(
@@ -1777,7 +1778,7 @@ mod slot_tests {
         // SetHeight5F5FA0 re-enters BuildingMark43F738 without Unlimbo.
         // Move the retained slot after PlaceDown without restarting it.
         let old_z = sim.anim(replaced).unwrap().world_coord().z;
-        sim.set_object_height(id, 96, &rules, None, FrameEffects::default());
+        sim.set_object_height(id, 96, &rules, &mut FrameEffects::default());
         assert_eq!(sim.anim(replaced).unwrap().world_coord().z, old_z + 96);
         assert_eq!(
             sim.entities().get(id).unwrap().building_art.anim_slots[3],
@@ -1914,7 +1915,7 @@ mod slot_tests {
                 missing,
                 &rules,
                 None,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
             assert!(!sim.anim(missing).unwrap().runtime().first_ai_guard);
@@ -1925,7 +1926,7 @@ mod slot_tests {
                 missing,
                 &rules,
                 None,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
             .unwrap();
             assert!(sim.substrate.pending_delete.contains_object(&missing));
@@ -2075,7 +2076,7 @@ mod slot_tests {
             true,
             &rules,
             None,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         );
         let old = sim.entities().get(id).unwrap().building_art.anim_slots[3].unwrap();
         sim.substrate
@@ -2090,7 +2091,7 @@ mod slot_tests {
             true,
             &rules,
             None,
-            crate::sim::world::FrameEffects::default(),
+            &mut crate::sim::world::FrameEffects::default(),
         );
         assert_eq!(
             sim.entities().get(id).unwrap().building_art.anim_slots[3],

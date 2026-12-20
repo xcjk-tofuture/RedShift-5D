@@ -12,6 +12,9 @@ pub(crate) fn commit_prepared_load(
     prepared: crate::app::persistence::PreparedSavedGame,
     from_menu: bool,
 ) {
+    // Complete the outgoing frame with its live transport and before the
+    // radar FIFO publishes a service input between frames.
+    crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
     let wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
     crate::app::radar_movie::retire(state, wall_ms);
     crate::app::chrono_screen::retire(state, wall_ms);
@@ -32,13 +35,13 @@ pub(crate) fn commit_prepared_load(
         sfx.stop_all();
     }
     state.match_state.match_audio.reset_for_new_match();
-    crate::app::reset_scenario_exit_runtime(state);
     crate::app::input::dispatch::selection_navigation::reset_for_world_replacement(
         &mut state.match_state.input,
     );
     // The outgoing replay closes before the process dummy and runtime change.
     crate::app::match_runtime::sim_tick::close_replay_segment_for_new_timeline(state);
     state.match_state.match_diagnostics.replay_excluded_by_rts_delegation = false;
+    crate::app::reset_scenario_exit_runtime(state);
     let committed = prepared.commit_into(
         &mut state.process_assets,
         &state.frontend.frontend_main_rng,
@@ -77,6 +80,10 @@ pub(crate) fn commit_prepared_load(
     });
     state.match_state.startup.acknowledge_saved_load(campaign);
     if from_menu {
+        // Main_Game sets State_Machine's admission latch at 0x0048CE7E
+        // after shell admission, including a successful Load Saved Game.
+        // The previous match's Abort may have cleared it at 0x0048CAA1.
+        state.match_state.match_presentation.modal_latch = true;
         crate::app::loading::pump::present_game_mode_blank(state);
     }
 
@@ -143,6 +150,7 @@ pub(crate) fn commit_prepared_load(
         map,
         committed.presentation,
     );
+    crate::app::presentation::render::prewarm_3d_scene_for_match(state);
     // MouseLoad5BE092 restores the radar as saved, TacticalMapAvailable
     // included, so the rebuilt radar starts from the loaded House's radar.
     state.match_state.match_presentation.has_radar =
@@ -299,5 +307,6 @@ pub(crate) fn commit_prepared_load(
     // Apply after the incoming local view, so lock cleanup cannot be undone
     // by the saved targeting/cursor projection.
     super::sim_tick::apply_trigger_effects(state, &pause_effects);
+    crate::app::input::control_modes::apply_campaign_default_mode(state);
     log::info!("Load: restored simulation from {}", path.display());
 }

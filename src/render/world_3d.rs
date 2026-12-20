@@ -57,6 +57,18 @@ pub fn vxl_to_world_basis() -> Mat4 {
     )
 }
 
+/// TREE16..19 have foliage down to the ground in the SHP. The pack's short
+/// trunk would otherwise make them look like miniature trees at eye level.
+pub fn tree_basis(id: &str) -> Mat4 {
+    let base = vxl_to_world_basis();
+    if matches!(id.trim_end_matches("_SNO"), "TREE16" | "TREE17" | "TREE18" | "TREE19") {
+        Mat4::from_translation(-Vec3::Y * 0.085)
+            * Mat4::from_scale(Vec3::new(1.24, 0.84, 1.24)) * base
+    } else {
+        base
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Camera3DUniform {
@@ -66,8 +78,10 @@ pub struct Camera3DUniform {
     pub camera_up: [f32; 4],
     pub sun_dir: [f32; 4],
     pub params: [f32; 4],
-    pub fog_info: [f32; 4], // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = unused
+    pub fog_info: [f32; 4], // x = map_w, y = map_h, z = 0 off, 1 fog + bounds, -1 bounds only, w = viewmodel
     pub sky_params: [f32; 4], // x = time_secs
+    pub(crate) combat: super::world_3d_fx::CombatLights,
+    pub(crate) water: WaterView,
 }
 
 #[repr(C)]
@@ -78,6 +92,7 @@ pub struct TerrainVertex {
     pub uv: [f32; 2],
     pub tint: [f32; 3],
     pub fallback_uv: [f32; 2],
+    pub water: [f32; 2],
 }
 
 #[repr(C)]
@@ -110,6 +125,7 @@ pub struct MeshVertex {
 pub struct MeshInstanceGpu {
     pub model: [[f32; 4]; 4],
     pub tint_alpha: [f32; 4],
+    pub house_rgb: [f32; 4],
 }
 
 #[repr(C)]
@@ -148,12 +164,127 @@ impl VoxelMeshKey {
     }
 }
 
-struct GpuVoxelMesh {
+struct GpuVoxelBuffers {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
+}
+
+struct GpuVoxelMesh {
+    cover: Option<crate::sim::world::CoverGrid>,
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    gpu_bytes: usize,
+    lod1: Option<GpuVoxelBuffers>,
+    tree_far: Option<GpuVoxelBuffers>,
     twin_rail_tips: Option<[Vec3; 2]>,
     local_bounds: ([f32; 3], [f32; 3]),
+}
+
+// Overview frames include the prewarmed roster. Keep full-resolution meshes
+// on their own budget so the roster cannot evict close-ups on every frame.
+const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 192 * 1024 * 1024;
+const MAX_CLOSE_POSE_BYTES: usize = 128 * 1024 * 1024;
+const POSE_REUSE_FRAMES: u64 = 180;
+
+struct ClosePoseWorker {
+    requests: std::sync::mpsc::SyncSender<String>,
+    ready: std::sync::mpsc::Receiver<Vec<Option<PreparedVoxelMesh>>>,
+    pending: Option<String>,
+}
+
+impl ClosePoseWorker {
+    fn start(root: Option<std::path::PathBuf>) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = root;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Exactly one CPU job in flight. Dropping either end on asset-root
+            // change discards stale work. The worker never owns a GPU device.
+            let (requests, jobs) = std::sync::mpsc::sync_channel::<String>(1);
+            let (results, ready) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new().name("infantry-poses".into()).spawn(move || {
+                let mut cache = PoseCache::default();
+                for (serial, key) in jobs.into_iter().enumerate() {
+                    let now = serial as u64;
+                    let meshes = if let Some(pose) = cache.get(&key, now) {
+                        pose.meshes().collect()
+                    } else if let Some((mut vxl, _, palette)) = load_custom_vxl_from_disk(root.as_deref(), &key) {
+                        let mut pose = BakedPose { palette: palette.map(Box::new), ..Default::default() };
+                        let meshes = vxl.limbs.iter_mut().map(|limb| {
+                            animal_remap(&key, limb);
+                            let mut mesh = prepare_voxel_limb_mesh(limb, None, false);
+                            pose.limbs.push(mesh.as_mut().and_then(|m| m.baked.take()));
+                            mesh.map(|m| m.with_palette(pose.palette.as_deref()))
+                        }).collect();
+                        cache.insert(&key, now, pose, CLOSE_RAM_LIMIT);
+                        meshes
+                    } else { Vec::new() };
+                    if results.send(meshes).is_err() {
+                        break;
+                    }
+                }
+            }).ok()?;
+            Some(Self { requests, ready, pending: None })
+        }
+    }
+}
+
+/// Maximum newly uploaded infantry pose frames per render frame to prevent hitches.
+const MAX_NEW_POSE_LOADS_PER_FRAME: u32 = 2;
+
+/// Six unnormalized clip-space frustum planes (`-w<=x<=w, -w<=y<=w, 0<=z<=w`).
+struct Frustum3D {
+    planes: [glam::Vec4; 6],
+}
+
+impl Frustum3D {
+    fn from_view_proj(vp: Mat4) -> Self {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        Self {
+            planes: [
+                r3 + r0, // Left
+                r3 - r0, // Right
+                r3 + r1, // Bottom
+                r3 - r1, // Top
+                r2,      // Near (wgpu [0, 1] NDC Z)
+                r3 - r2, // Far
+            ],
+        }
+    }
+
+    fn intersects_local_aabb(&self, model: &[[f32; 4]; 4], (lmin, lmax): ([f32; 3], [f32; 3])) -> bool {
+        let m = Mat4::from_cols_array_2d(model);
+        let lc = Vec3::new(
+            (lmin[0] + lmax[0]) * 0.5,
+            (lmin[1] + lmax[1]) * 0.5,
+            (lmin[2] + lmax[2]) * 0.5,
+        );
+        let he = Vec3::new(
+            (lmax[0] - lmin[0]).max(0.0) * 0.5 + 0.35,
+            (lmax[1] - lmin[1]).max(0.0) * 0.5 + 0.35,
+            (lmax[2] - lmin[2]).max(0.0) * 0.5 + 0.35,
+        );
+        let center = m.transform_point3(lc);
+        let ax = m.x_axis.truncate() * he.x;
+        let ay = m.y_axis.truncate() * he.y;
+        let az = m.z_axis.truncate() * he.z;
+        for &p in &self.planes {
+            let n = p.truncate();
+            let r = n.dot(ax).abs() + n.dot(ay).abs() + n.dot(az).abs();
+            if n.dot(center) + p.w < -r {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct GpuMeshPrimitive {
@@ -163,6 +294,474 @@ struct GpuMeshPrimitive {
     texture: BatchTexture,
 }
 
+// Each panel is one cell long. The shared mesh pipeline reads (surface,
+// brightness) from the UV channel of these procedural sections. The SHP
+// projection is per instance, independent of the geometry and its materials.
+#[repr(u8)]
+#[derive(Copy, Clone)]
+enum BridgeFinish {
+    Plank = 1,
+    Timber = 2,
+    Runner = 3,
+    Iron = 4,
+    Concrete = 5,
+    Asphalt = 6,
+    Curb = 7,
+    Galvanized = 8,
+    White = 9,
+    Yellow = 10,
+    Joint = 11,
+    Pile = 12,
+}
+
+#[derive(Default)]
+struct BridgeGeometry {
+    verts: Vec<MeshVertex>,
+    indices: Vec<u32>,
+}
+impl BridgeGeometry {
+    fn face(&mut self, points: &[Vec3], normal: Vec3, finish: BridgeFinish, shade: f32) {
+        let start = self.verts.len() as u32;
+        for p in points {
+            self.verts.push(MeshVertex {
+                pos: p.to_array(),
+                normal: normal.to_array(),
+                uv: [finish as u8 as f32, shade],
+            });
+        }
+        for j in 2..points.len() as u32 {
+            self.indices
+                .extend_from_slice(&[start, start + j - 1, start + j]);
+        }
+    }
+
+    // Extrude a chamfered section in its own frame. Flat normals keep
+    // end-grain, beveled edges and broad faces distinct under the map sun.
+    fn beam(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        width: f32,
+        height: f32,
+        bevel: f32,
+        finish: BridgeFinish,
+        shade: f32,
+    ) {
+        let axis = (b - a).normalize();
+        let side = axis.cross(Vec3::Y).normalize_or(Vec3::Z);
+        let up = side.cross(axis);
+        let (w, h) = (width * 0.5, height * 0.5);
+        let c = bevel.min(w * 0.8).min(h * 0.8);
+        let ring = [
+            (-w + c, -h),
+            (w - c, -h),
+            (w, -h + c),
+            (w, h - c),
+            (w - c, h),
+            (-w + c, h),
+            (-w, h - c),
+            (-w, -h + c),
+        ];
+        let n = if c > 0. { 8 } else { 4 };
+        let mut left = [a; 8];
+        let mut right = [b; 8];
+        for i in 0..n {
+            let (x, y) = ring[i * 8 / n];
+            let d = side * x + up * y;
+            left[i] += d;
+            right[i] += d;
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let normal = axis.cross(left[j] - left[i]).normalize();
+            self.face(
+                &[left[i], right[i], right[j], left[j]],
+                normal,
+                finish,
+                shade,
+            );
+        }
+        self.face(&left[..n], -axis, finish, shade * 0.84);
+        right[..n].reverse();
+        self.face(&right[..n], axis, finish, shade * 0.84);
+    }
+
+    fn run(&mut self, y: f32, z: f32, w: f32, h: f32, bevel: f32, f: BridgeFinish, shade: f32) {
+        self.beam(
+            Vec3::new(-0.5, y, z),
+            Vec3::new(0.5, y, z),
+            w,
+            h,
+            bevel,
+            f,
+            shade,
+        );
+    }
+    fn timber_span(&mut self, half: f32, pier: bool) {
+        use BridgeFinish::*;
+        let p = Vec3::new;
+        // Three boards per native row. Separate left and right board ends
+        // meet over the middle stringer. Keep genuine gaps above the joists.
+        for (i, x) in [-1. / 3., 0., 1. / 3.].into_iter().enumerate() {
+            for sign in [-1., 1.] {
+                let height = [0.078, 0.082, 0.075][i];
+                self.beam(
+                    p(x, -0.083 + height / 2., sign * 0.014),
+                    p(x, -0.083 + height / 2., sign * (half - 0.012)),
+                    1. / 3. - 0.013,
+                    height,
+                    0.012,
+                    Plank,
+                    [0.92, 1.04, 0.98][i],
+                );
+                for z in [0.108, half - 0.15] {
+                    self.beam(
+                        p(x, -0.014, sign * z),
+                        p(x, 0.003, sign * z),
+                        0.029,
+                        0.029,
+                        0.009,
+                        Iron,
+                        1.,
+                    );
+                }
+            }
+        }
+        self.run(-0.168, 0., 0.24, 0.17, 0.012, Timber, 0.69);
+        for sign in [-1., 1.] {
+            // Low twin rubbing strips, no upright fence on a timber crossing.
+            for z in [0.044, half - 0.060] {
+                self.run(0.016, sign * z, 0.074, 0.049, 0.008, Runner, 1.0);
+                self.beam(
+                    p(0.28, 0.039, sign * z),
+                    p(0.28, 0.049, sign * z),
+                    0.031,
+                    0.031,
+                    0.009,
+                    Iron,
+                    1.,
+                );
+            }
+            for z in [0.49 * half, half - 0.16] {
+                self.run(-0.174, sign * z, 0.176, 0.18, 0.012, Timber, 0.85);
+            }
+            let edge = sign * (half - 0.059);
+            self.run(-0.133, edge, 0.06, 0.103, 0.006, Timber, 1.1);
+            self.beam(
+                p(0., -0.231, edge),
+                p(0., -0.06, edge),
+                0.083,
+                0.048,
+                0.004,
+                Iron,
+                0.87,
+            );
+        }
+        if !pier {
+            return;
+        }
+        self.beam(
+            p(0., -0.34, -half),
+            p(0., -0.34, half),
+            0.31,
+            0.16,
+            0.016,
+            Timber,
+            0.9,
+        );
+        for sign in [-1., 1.] {
+            let z = sign * half * 0.76;
+            self.beam(
+                p(0., -1.74, z * 1.11),
+                p(0., -0.41, z),
+                0.205,
+                0.205,
+                0.052,
+                Pile,
+                1.,
+            );
+            self.beam(
+                p(0., -1.74, z * 0.43),
+                p(0., -0.41, z * 0.43),
+                0.16,
+                0.16,
+                0.041,
+                Pile,
+                0.9,
+            );
+            for dx in [-1., 1.] {
+                self.beam(
+                    p(0., -0.91, z),
+                    p(dx * 0.48, -0.215, z),
+                    0.115,
+                    0.12,
+                    0.009,
+                    Timber,
+                    0.86,
+                );
+            }
+            self.beam(
+                p(sign * 0.14, -1.48, -half * 0.864 * sign),
+                p(sign * 0.14, -0.42, z),
+                0.085,
+                0.115,
+                0.006,
+                Timber,
+                1.,
+            );
+            for y in [-0.51, -1.37] {
+                self.beam(
+                    p(0., y - 0.037, z * (1.0 + (-y - 0.41) * 0.082)),
+                    p(0., y + 0.037, z * (1.0 + (-y - 0.41) * 0.082)),
+                    0.228,
+                    0.228,
+                    0.055,
+                    Iron,
+                    0.97,
+                );
+            }
+        }
+    }
+
+    fn road_span(&mut self, half: f32, pier: bool) {
+        use BridgeFinish::*;
+        let p = Vec3::new;
+        let lane = if half > 1.5 { 1.46 } else { 1.34 };
+        self.run(-0.135, 0., half * 2. - 0.04, 0.19, 0.018, Concrete, 0.90);
+        self.run(-0.021, 0., lane * 2., 0.046, 0., Asphalt, 1.);
+        for s in [-1., 1.] {
+            // Paint lives in the road plane and keeps a constant width.
+            self.run(0.003, s * 0.032, 0.031, 0.003, 0., Yellow, 1.);
+            self.run(0.003, s * (lane - 0.068), 0.017, 0.003, 0., Yellow, 0.86);
+            self.beam(
+                p(-0.295, 0.003, s * lane * 0.52),
+                p(0.295, 0.003, s * lane * 0.52),
+                0.034,
+                0.003,
+                0.,
+                White,
+                1.,
+            );
+            let walk = half - lane;
+            self.beam(
+                p(-0.497, 0., s * (lane + walk * 0.5)),
+                p(0.497, 0., s * (lane + walk * 0.5)),
+                walk - 0.008,
+                0.088,
+                0.009,
+                Curb,
+                1.,
+            );
+            self.run(
+                0.038,
+                s * (lane + 0.031),
+                0.06,
+                0.043,
+                0.009,
+                Concrete,
+                1.06,
+            );
+            let z = s * (half - 0.071);
+            self.run(-0.163, z, 0.154, 0.044, 0.006, Concrete, 1.09);
+            self.run(-0.098, z, 0.141, 0.027, 0.002, Joint, 1.);
+            // Pressed steel guard with two rolled highlights and a recessed
+            // centre. Its brackets bolt into shoes on the outer curb.
+            self.beam(
+                p(0., 0.042, z),
+                p(0., 0.067, z),
+                0.119,
+                0.147,
+                0.005,
+                Iron,
+                0.9,
+            );
+            self.beam(
+                p(0., 0.064, z),
+                p(0., 0.223, z),
+                0.064,
+                0.074,
+                0.004,
+                Galvanized,
+                0.7,
+            );
+            self.run(0.193, z - s * 0.043, 0.028, 0.081, 0.006, Galvanized, 0.92);
+            for y in [0.166, 0.219] {
+                self.run(y, z - s * 0.045, 0.046, 0.023, 0.009, Galvanized, 1.11);
+            }
+            self.beam(
+                p(0., 0.193, z - s * 0.072),
+                p(0., 0.193, z + s * 0.04),
+                0.022,
+                0.022,
+                0.006,
+                Iron,
+                1.,
+            );
+            // Recessed girder webs, lower flanges and stiffener plates.
+            for offset in [half - 0.175, half * 0.37] {
+                let g = s * offset;
+                self.run(-0.331, g, 0.067, 0.201, 0., Iron, 0.88);
+                self.run(-0.431, g, 0.177, 0.035, 0.006, Galvanized, 0.68);
+                self.beam(
+                    p(0., -0.411, g),
+                    p(0., -0.23, g),
+                    0.155,
+                    0.036,
+                    0.,
+                    Galvanized,
+                    0.78,
+                );
+            }
+        }
+        if !pier {
+            return;
+        }
+        self.beam(
+            p(0., -0.562, -half + 0.067),
+            p(0., -0.562, half - 0.067),
+            0.46,
+            0.185,
+            0.026,
+            Concrete,
+            0.88,
+        );
+        for sign in [-1., 1.] {
+            let z = sign * half * 0.65;
+            self.beam(
+                p(0., -1.74, z),
+                p(0., -1.428, z),
+                0.61,
+                0.65,
+                0.077,
+                Concrete,
+                0.73,
+            );
+            self.beam(
+                p(0., -1.43, z),
+                p(0., -0.635, z),
+                0.405,
+                0.428,
+                0.07,
+                Concrete,
+                0.95,
+            );
+            self.beam(
+                p(0., -1.467, z),
+                p(0., -1.39, z),
+                0.558,
+                0.58,
+                0.03,
+                Concrete,
+                1.,
+            );
+            for k in [-1., 1.] {
+                self.beam(
+                    p(0., -0.96, z),
+                    p(0., -0.612, z + k * 0.438),
+                    0.393,
+                    0.177,
+                    0.017,
+                    Concrete,
+                    0.86,
+                );
+            }
+            for g in [half - 0.175, half * 0.37] {
+                self.beam(
+                    p(0., -0.474, g * sign),
+                    p(0., -0.444, g * sign),
+                    0.257,
+                    0.31,
+                    0.005,
+                    Joint,
+                    1.,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BridgePanel {
+    pub wood: bool,
+    pub raised: bool,
+    pub along_x: bool,
+    pub pier: bool,
+    pub art: crate::render::overlay_atlas::OverlaySpriteEntry,
+}
+
+impl BridgePanel {
+    // Origin in the source atlas, signed width (orientation), shader family.
+    // Geometry can be shared across all live frame and damage variations.
+    pub(crate) fn material(self) -> [f32; 4] {
+        let art = self.art;
+        // Raised bridge entries keep their entire SHP canvas. Ordinary
+        // overlay entries are cropped and carry a draw-point displacement.
+        let (cx, cy) = if !self.raised {
+            (
+                art.draw_point_offset[0] as f32,
+                art.draw_point_offset[1] as f32 - if self.along_x { 12. } else { 11. },
+            )
+        } else if self.wood {
+            if self.along_x {
+                (133., 75.)
+            } else {
+                (120., 89.)
+            }
+        } else if self.along_x {
+            (90., 45.)
+        } else {
+            (90., 61.)
+        };
+        let half = if self.raised { 2.0 } else { 1.5 };
+        [
+            self.art.uv_origin[0] + cx * art.uv_size[0] / art.pixel_size[0],
+            self.art.uv_origin[1] + cy * art.uv_size[1] / art.pixel_size[1],
+            if self.along_x { half } else { -half },
+            if self.wood { 24.0 } else { 20.0 },
+        ]
+    }
+
+    fn mesh(self, device: &wgpu::Device, texture: &BatchTexture) -> GpuTexturedMesh {
+        let half = if self.raised { 2.0 } else { 1.5 };
+        let mut geometry = BridgeGeometry::default();
+        if self.wood {
+            geometry.timber_span(half, self.pier);
+        } else {
+            geometry.road_span(half, self.pier);
+        }
+        let BridgeGeometry { verts, indices } = geometry;
+        let buffer = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let primitive = GpuMeshPrimitive {
+            vbuf: buffer(
+                "bridge plank vertices",
+                bytemuck::cast_slice(&verts),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            ibuf: buffer(
+                "bridge plank indices",
+                bytemuck::cast_slice(&indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+            index_count: indices.len() as u32,
+            texture: texture.clone(),
+        };
+        GpuTexturedMesh {
+            primitives: vec![primitive],
+            max_local_y: 0.25,
+            local_bounds: (
+                [-0.5, if self.pier { -1.75 } else { -0.46 }, -half],
+                [0.5, 0.25, half],
+            ),
+        }
+    }
+}
+
 struct GpuTexturedMesh {
     primitives: Vec<GpuMeshPrimitive>,
     max_local_y: f32,
@@ -170,6 +769,7 @@ struct GpuTexturedMesh {
 }
 
 struct GlbNode {
+    right_mount: bool,
     mesh: Option<usize>,
     children: Vec<usize>,
     base_trans: Vec3,
@@ -196,6 +796,7 @@ struct GpuViewmodelPrimitive {
     index_count: u32,
     texture: BatchTexture,
     is_team_color: bool,
+    material: u8,
     is_blend: bool,
     alpha: f32,
 }
@@ -206,11 +807,31 @@ struct GlbHierarchyMesh {
     meshes: Vec<Vec<GpuViewmodelPrimitive>>,
     animations: HashMap<String, GlbAnimation>,
     muzzle_nodes: Vec<(String, usize)>,
-    payload_nodes: Vec<usize>,
+    /// Payload node indices with optional per-slot bay index (`Some(0)` left/first,
+    /// `Some(1)` right/second, or `None` when shared across all bays).
+    payload_nodes: Vec<(usize, Option<u8>)>,
+}
+
+pub(crate) fn viewmodel_projection(aspect: f32) -> Mat4 {
+    Mat4::perspective_rh(56.0_f32.to_radians(), aspect.max(0.2), 0.04, 18.0)
+}
+
+// In the eye-local pass, a line parallel to -Z converges to the centre
+// reticle. Rotate the weapon and its gripping hands together about the tip.
+// Authored lateral offsets, ADS, translation recoil and walking bob survive.
+fn sight_correction(socket: Mat4) -> Mat4 {
+    let axis = socket.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    if axis.z > -0.75 {
+        return Mat4::IDENTITY;
+    }
+    let pivot = socket.transform_point3(Vec3::ZERO);
+    let rot = glam::Quat::from_rotation_arc(axis, Vec3::NEG_Z);
+    Mat4::from_rotation_translation(rot, pivot - rot * pivot)
 }
 
 pub struct ViewmodelRenderInput<'a> {
     pub type_key: &'a str,
+    pub infantry: Option<&'a str>,
     pub team_rgb: [f32; 3],
     pub light_tint: [f32; 3],
     pub moving: bool,
@@ -222,6 +843,8 @@ pub struct ViewmodelRenderInput<'a> {
     pub rotor_speed: f32,
     pub sway_offset: [f32; 2],
     pub sun_dir_view: Vec3,
+    /// Live bitmask of `ReadyDocked` spawner bays for V3 / DRED / BSUB (`None` on non-spawner units).
+    pub payload_ready_mask: Option<u8>,
 }
 
 pub struct BillboardBatch<'a> {
@@ -230,8 +853,307 @@ pub struct BillboardBatch<'a> {
     pub count: u32,
 }
 
+/// Small, view-local list. Each wake is evaluated only by water fragments.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct WaterView {
+    pub eye: [f32; 4],
+    pub params: [f32; 4], // water height, reflection pass, active disturbances, reflection enabled
+    waves: [[[f32; 4]; 2]; 16],
+}
+
+impl WaterView {
+    pub fn disturb(&mut self, pos: Vec3, heading: Vec3, size: f32, moving: bool, phase: f32) {
+        // No halo for stopped, docked or sinking ships. Do not consume
+        // a slot either: a crowded port must not evict a moving hull's wake.
+        if !moving { return; }
+        let d2 = pos.distance_squared(Vec3::from_array([self.eye[0], self.eye[1], self.eye[2]]));
+        if d2 > 72.0 * 72.0 {
+            return;
+        }
+        let n = self.params[2] as usize;
+        let slot = if n < self.waves.len() {
+            self.params[2] += 1.0;
+            n
+        } else {
+            let (i, far) = self
+                .waves
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a[1][3].total_cmp(&b[1][3]))
+                .unwrap();
+            if d2 >= far[1][3] {
+                return;
+            }
+            i
+        };
+        let dir = Vec3::new(heading.x, 0., heading.z).normalize_or(Vec3::X);
+        self.waves[slot] = [
+            pos.extend(size).to_array(),
+            [dir.x, dir.z, phase, d2],
+        ];
+    }
+}
+
+#[derive(Default)]
+struct WaterField {
+    stride: usize,
+    shore: Vec<u8>,
+    wet: Vec<bool>,
+    // A single Shore TMP can have Beach and Rough subtiles. Both can
+    // contain part of the same waterline, regardless of passability.
+    beach_tiles: HashSet<i32>,
+    // Coarse patches are only used to choose the nearest visible reflection plane.
+    patches: Vec<(u16, u16, i8)>,
+}
+
+impl WaterField {
+    fn new(terrain: Option<&ResolvedTerrainGrid>, grid: &TerrainGrid) -> Self {
+        let Some(rt) = terrain else {
+            return Self::default();
+        };
+        let stride = rt.width() as usize + 1;
+        let rows = rt.height() as usize + 1;
+        let mut shore = vec![6u8; stride * rows];
+        let mut patches = HashSet::new();
+        let mut wet = vec![false; stride * rows];
+        let mut beach_tiles = HashSet::new();
+        use crate::rules::terrain_rules::LandType;
+        let water = LandType::Water as u8;
+        let bridge_water = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| {
+            if c.land_type == water || (c.base_land_type == water && c.slope_type == 0) {
+                return true;
+            }
+            // Bridge middle TMPs can encode the river bed as Rock or Rough.
+            // Require water on both sides at this exact level. Never extend
+            // water over an approach, a dry ravine or an elevated road.
+            if c.slope_type != 0 || !(c.has_bridge_deck || c.bridge_facts.has_structural_bridge()
+                || grid.bridge_middle_tiles.as_ref().is_some_and(|m|
+                    m.tile_ids.contains(&rt.presentation_tile(c).0))) {
+                return false;
+            }
+            let reaches = |dx: i32, dz: i32| {
+                for step in 1..=5 {
+                    let x = i32::from(c.rx) + dx*step;
+                    let z = i32::from(c.ry) + dz*step;
+                    let Some(n) = rt.cell(x as u16, z as u16) else { return false; };
+                    if n.level != c.level || n.slope_type != 0 { return false; }
+                    if n.land_type == water || n.base_land_type == water { return true; }
+                    if !n.has_bridge_deck && !n.bridge_facts.has_structural_bridge()
+                        && n.final_tile_index != c.final_tile_index { return false; }
+                }
+                false
+            };
+            (reaches(1, 0) && reaches(-1, 0)) || (reaches(0, 1) && reaches(0, -1))
+        };
+        for cell in &grid.cells {
+            let Some(c) = rt.cell(cell.rx, cell.ry) else {
+                continue;
+            };
+            let i = cell.ry as usize * stride + cell.rx as usize;
+            wet[i] = bridge_water(c);
+            if c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8 {
+                beach_tiles.insert(c.final_tile_index);
+            }
+            if wet[i] {
+                patches.insert((cell.rx / 8, cell.ry / 8, c.level as i8));
+            } else {
+                for j in [i, i + 1, i + stride, i + stride + 1] {
+                    shore[j] = 0;
+                }
+            }
+        }
+        if patches.is_empty() {
+            return Self::default();
+        }
+        // Manhattan distance on shared corners. The same point on both sides
+        // of a tile boundary has exactly the same depth and wave attenuation.
+        for y in 0..rows {
+            for x in 0..stride {
+                let i = y * stride + x;
+                if x > 0 {
+                    shore[i] = shore[i].min(shore[i - 1] + 1);
+                }
+                if y > 0 {
+                    shore[i] = shore[i].min(shore[i - stride] + 1);
+                }
+            }
+        }
+        for y in (0..rows).rev() {
+            for x in (0..stride).rev() {
+                let i = y * stride + x;
+                if x + 1 < stride {
+                    shore[i] = shore[i].min(shore[i + 1] + 1);
+                }
+                if y + 1 < rows {
+                    shore[i] = shore[i].min(shore[i + stride] + 1);
+                }
+            }
+        }
+        let mut patches: Vec<_> = patches.into_iter().collect();
+        patches.sort_unstable();
+        Self {
+            stride,
+            shore,
+            wet,
+            beach_tiles,
+            patches,
+        }
+    }
+    fn is_water(&self, x: u16, z: u16) -> bool {
+        let x = usize::from(x);
+        x < self.stride && self.wet.get(usize::from(z) * self.stride + x).copied().unwrap_or(false)
+    }
+
+    fn corners(&self, x: u16, z: u16, cell: Option<&crate::map::resolved_terrain::ResolvedTerrainCell>) -> [[f32; 2]; 4] {
+        use crate::rules::terrain_rules::LandType;
+        if self.stride == 0 {
+            return [[0.; 2]; 4];
+        }
+        let mode = if self.is_water(x, z) {
+            1.0
+        } else if cell.is_some_and(|c| {
+            c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8
+                || (c.land_type == LandType::Rough as u8 && self.beach_tiles.contains(&c.final_tile_index))
+        }) {
+            2.0
+        } else {
+            return [[0.; 2]; 4];
+        };
+        let i = z as usize * self.stride + x as usize;
+        [i, i + 1, i + self.stride + 1, i + self.stride].map(|j| [mode, self.shore[j] as f32])
+    }
+    fn reflection_level(&self, frustum: &Frustum3D, focus: Vec3) -> Option<f32> {
+        let mut best = None;
+        for &(x, z, h) in &self.patches {
+            let pos = Vec3::new(
+                x as f32 * 8.0 + 4.,
+                h as f32 * ELEVATION_TO_WORLD,
+                z as f32 * 8.0 + 4.,
+            );
+            let d = pos.distance_squared(focus);
+            if best.is_some_and(|(dist, _)| d >= dist) {
+                continue;
+            }
+            if frustum.intersects_local_aabb(
+                &Mat4::from_translation(pos).to_cols_array_2d(),
+                ([-4., -0.1, -4.], [4., 0.1, 4.]),
+            ) {
+                best = Some((d, pos.y))
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+}
+
+struct WaterReflection {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    camera: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    sampler: wgpu::Sampler,
+}
+impl WaterReflection {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layout: &wgpu::BindGroupLayout,
+        fog: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+    ) -> Self {
+        use wgpu::*;
+        let target = |format| {
+            device
+                .create_texture(&TextureDescriptor {
+                    label: Some("water reflection"),
+                    size: Extent3d {
+                        width: 768,
+                        height: 432,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let camera = device.create_buffer(&BufferDescriptor {
+            label: Some("water camera"),
+            size: std::mem::size_of::<Camera3DUniform>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("water camera"),
+            layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(fog),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(fog_sampler),
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            color: target(format),
+            depth: target(TextureFormat::Depth32Float),
+            camera,
+            group,
+            sampler,
+        }
+    }
+}
+
+// Compare the inputs baked into terrain vertices, shorelines and bridge
+// edges in slices. A static map used to re-upload the whole mesh every 30
+// frames and invalidate the fog boundary at the same time.
+#[derive(PartialEq)]
+struct TerrainSample {
+    base: (u16, u16, u16, u8, u8, u8),
+    tint: [f32; 3],
+    live: Option<((u16, u8), u8, i32, u8, u8, u8, u8, u32, bool, bool)>,
+}
+
+impl TerrainSample {
+    fn read(
+        cell: &crate::map::terrain::TerrainCell,
+        live: Option<&ResolvedTerrainGrid>,
+        lighting: Option<&CellLightGrid>,
+    ) -> Self {
+        let xy = (cell.rx, cell.ry);
+        Self {
+            base: (xy.0, xy.1, cell.tile_id, cell.sub_tile, cell.variant, cell.z),
+            tint: lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at(xy)),
+            live: live.and_then(|rt| {
+                let c = rt.cell(xy.0, xy.1)?;
+                Some((rt.presentation_tile(c), rt.tactical_draw_variant(xy.0, xy.1).unwrap_or(c.variant),
+                    c.final_tile_index, c.level, c.slope_type, c.land_type, c.base_land_type,
+                    c.bridge_facts.raw_flags, c.has_bridge_deck, c.high_bridge_deck_level().is_some()))
+            }),
+        }
+    }
+}
+
 struct TerrainMeshCache {
-    cell_count: usize,
+    water: WaterField,
+    samples: Vec<TerrainSample>,
+    checks: u64,
+    dirty: bool,
     frame_built: u64,
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -242,6 +1164,328 @@ struct CustomLimbInfo {
     bounds: [f32; 6],
     scale: f32,
     transform: [f32; 12],
+}
+
+// Some custom animals have no house indices at all. Assign the native
+// palette ramp on the collar or mantle before meshing, once per pose. Keep
+// the original shading and never recolor fur/skin via the building hue mask.
+fn animal_remap(key: &str, limb: &mut VxlLimb) {
+    let dog = matches!(key, "DOG" | "ADOG" | "YDOG" | "YADOG")
+        || key.contains("__DOG_") || key.contains("/DOG/") || key.contains("/ADOG/");
+    if !(dog || key == "SQD") || limb.voxels.iter().any(|v| (16..32).contains(&v.color_index)) {
+        return;
+    }
+    let width = f32::from(limb.size_x.max(1));
+    let height = f32::from(limb.size_z.max(1));
+    for v in &mut limb.voxels {
+        let x = (f32::from(v.x) + 0.5) / width;
+        let z = (f32::from(v.z) + 0.5) / height;
+        let mark = if dog {
+            // The forward head sits at +X, with the neck rising towards it.
+            let neck = x + 0.12 * (z - 0.67);
+            (0.719..0.786).contains(&neck) && z > 0.43
+        } else {
+            // On the stock mantle only the white collar behind the eyes
+            // carries house colour. Eye highlights finish at column 46.
+            (0.51..0.626).contains(&x) && (32..=43).contains(&v.color_index)
+        };
+        if mark {
+            v.color_index = 18 + ((1.0 - z) * 9.0).round() as u8;
+        }
+    }
+}
+
+// The supplied DRON is one rigid 96x96x64 BODY. Its four diagonal legs
+// have identical pivots. Coordinates below are in model space (+Z up).
+const DRONE_HIP: Vec3 = Vec3::new(4.80, 4.80, 7.55);
+const DRONE_KNEE: Vec3 = Vec3::new(9.95, 9.95, 9.55);
+const DRONE_FOOT: Vec3 = Vec3::new(12.95, 12.95, 0.0);
+const DRONE_STRIDE: f32 = 18.0;
+
+fn drone_limbs(original: &VxlLimb) -> Option<Vec<VxlLimb>> {
+    if (original.size_x, original.size_y, original.size_z) != (96, 96, 64)
+        || !original.bounds.iter().zip([-13.36, -13.36, 0.0, 13.36, 13.36, 17.75])
+            .all(|(actual, expected)| (actual - expected).abs() < 0.02)
+    {
+        return None;
+    }
+    let limbs = split_vxl_upper_groups(
+        original, 0, "BODY",
+        &["FL_UP", "FL_LOW", "FR_UP", "FR_LOW", "RL_UP", "RL_LOW", "RR_UP", "RR_LOW"],
+        |v, x, y| {
+            // The four small horizontal plates above the hips stay on the body.
+            let span = x.abs() + y.abs();
+            if span < 2.0 * DRONE_HIP.x || (v.z >= 38 && span < 12.0) {
+                return None;
+            }
+            let leg = usize::from(x < 0.0) * 2 + usize::from(y < 0.0);
+            Some(2 * leg + usize::from(span >= 2.0 * DRONE_KNEE.x))
+        },
+    );
+    limbs.iter().all(|part| !part.voxels.is_empty()).then_some(limbs)
+}
+
+#[derive(Default)]
+struct DroneGait {
+    last: Option<(u32, Vec3)>,
+    seen: u64,
+    phase: f32,
+    travel: Vec3,
+    weight: f32,
+}
+
+impl DroneGait {
+    // Advance on rendered displacement. Direct driving can strafe, back up or
+    // stop against terrain without setting the normal locomotor's walking flag.
+    fn advance(&mut self, tick: u32, pos: Vec3) {
+        let Some((prev, old)) = self.last.replace((tick, pos)) else { return; };
+        let step = pos - old;
+        let distance = step.length();
+        let ticks = tick.wrapping_sub(prev);
+        if ticks > 4 || distance > 0.75 {
+            self.phase = 0.0;
+            self.weight = 0.0;
+        } else if distance > 1e-5 {
+            self.travel = step / distance;
+            self.phase = (self.phase + distance / (VXL_TO_WORLD_SCALE * DRONE_STRIDE)).fract();
+            self.weight = (self.weight + distance / (VXL_TO_WORLD_SCALE * 3.0)).min(1.0);
+        } else if ticks > 0 {
+            self.weight = (self.weight - ticks as f32 * 0.5).max(0.0);
+        }
+    }
+
+    fn pose(&self, body: Mat4, limbs: &mut [Mat4]) {
+        if self.weight <= 0.0 || limbs.len() != 9 {
+            return;
+        }
+        let local = body.transpose().transform_vector3(self.travel);
+        let forward = Vec3::new(local.x, local.y, 0.0).normalize_or(Vec3::X);
+        let bob = (self.phase * std::f32::consts::TAU).sin().powi(2);
+        let heave = Vec3::Z * (0.48 * self.weight * bob);
+        limbs[0] = Mat4::from_translation(heave) * limbs[0];
+        for (leg, pair) in limbs[1..].chunks_exact_mut(2).enumerate() {
+            let mirror = Vec3::new(if leg < 2 { 1.0 } else { -1.0 },
+                                   if leg % 2 == 0 { 1.0 } else { -1.0 }, 1.0);
+            let hip = DRONE_HIP * mirror;
+            let knee = DRONE_KNEE * mirror;
+            let foot = DRONE_FOOT * mirror;
+            let phase = (self.phase + if matches!(leg, 1 | 2) { 0.5 } else { 0.0 }).fract();
+            // Translate back exactly as far as the hull travels during stance.
+            // The opposite diagonal clears the ground in a smooth return arc.
+            let (stride, lift) = if phase < 0.5 {
+                (0.25 - phase, 0.0)
+            } else {
+                let t = phase * 2.0 - 1.0;
+                let ease = t * t * (3.0 - 2.0 * t);
+                (0.5 * ease - 0.25, 3.2 * bob)
+            };
+            let goal = foot + self.weight * (forward * (stride * DRONE_STRIDE) + Vec3::Z * lift);
+            let root = hip + heave;
+            // Two rigid links. Choose the raised solution at the elbow and
+            // rotate both segments about their measured joints, never scaling.
+            let axis = (goal - root).normalize();
+            let upper = knee - hip;
+            let lower = foot - knee;
+            let d = goal.distance(root);
+            let along = (upper.length_squared() - lower.length_squared() + d * d) / (2.0 * d);
+            let rise = (upper.length_squared() - along * along).max(0.0).sqrt();
+            let joint = root + axis * along + (Vec3::Z - axis * axis.z).normalize() * rise;
+            let link = |pivot: Vec3, dir: Vec3, dst: Vec3, target: Vec3| {
+                let q = glam::Quat::from_rotation_arc(dir.normalize(), (target - dst).normalize());
+                Mat4::from_rotation_translation(q, dst - q * pivot)
+            };
+            pair[0] = link(hip, upper, root, joint) * pair[0];
+            pair[1] = link(knee, lower, joint, goal) * pair[1];
+        }
+    }
+}
+
+/// Match the 2D walk/firing counters; a resting animal has its own slow cycle.
+pub(crate) fn marine_pose(id: &str, moving: bool, walk: u32, firing: i32, idle: u32) -> Option<String> {
+    let (swim, action) = match id {
+        "SQD" => (20, 16),
+        "DLPH" => (6, 6),
+        _ => return None,
+    };
+    let (clip, frame) = if firing >= 0 {
+        ("ACTION", (action - 1_u32).saturating_sub(firing as u32 / 2))
+    } else if moving {
+        ("SWIM", walk % swim)
+    } else {
+        ("IDLE", idle % 12)
+    };
+    Some(format!("INFANTRY_POSES/SEA_{id}_{clip}_{frame:03}"))
+}
+
+/// Direct FPS driving bypasses a ship's normal locomotor. Retain the
+/// displacement for one simulation frame so extra render frames do not
+/// alternate between a wake and still water.
+#[derive(Default)]
+pub(crate) struct PilotWake {
+    sample: Option<(u64, u32, Vec3, Vec3)>,
+}
+
+impl PilotWake {
+    pub(crate) fn motion(&mut self, id: u64, frame: u32, pos: Vec3) -> Vec3 {
+        let delta = match self.sample {
+            Some((last, tick, _, dir)) if last == id && frame == tick => return dir,
+            Some((last, tick, prev, _)) if last == id && frame.wrapping_sub(tick) <= 5 => {
+                let d = Vec3::new(pos.x - prev.x, 0., pos.z - prev.z);
+                if d.length_squared() < 4.0 { d } else { Vec3::ZERO }
+            }
+            _ => Vec3::ZERO,
+        };
+        self.sample = Some((id, frame, pos, delta));
+        delta
+    }
+}
+
+/// ALL01UMD places the Golden Gate landmark in seven three-cell sections.
+/// Its eastern approach meets the middle lane at the first road cell beyond
+/// CASANF09. The VXL deck is at 128.35 local units, not at the model origin.
+pub(crate) fn golden_gate_origin(
+    terrain: Option<&ResolvedTerrainGrid>,
+    id: &str,
+    rx: u16,
+    ry: u16,
+) -> Option<f32> {
+    let distance = match id {
+        "CASANF09" => 3,
+        "CASANF10" => 6,
+        "CASANF11" => 9,
+        "CASANF04" => 12,
+        "CASANF12" => 15,
+        "CASANF13" => 18,
+        "CASANF14" => 21,
+        _ => return None,
+    };
+    let grid = terrain?;
+    let center = ry.checked_add(2)?;
+    let bank = rx.checked_add(distance)?;
+    let road = grid.cell(bank, center)?;
+    let bed = grid.cell(bank - 1, center)?;
+    if road.slope_type != 0 || (road.level as i8) <= (bed.level as i8) {
+        return None;
+    }
+    Some(f32::from(road.level as i8) * ELEVATION_TO_WORLD + 0.004 - 128.35 * VXL_TO_WORLD_SCALE)
+}
+
+/// Use the simulation's descending Z coordinate. All pieces of a ship
+/// share a single pivot, independent of turret heading and local bounds.
+pub(crate) fn sinking_transform(pivot: Vec3, forward: Vec3, exact_z: i32, top: f32) -> Mat4 {
+    let z_scale = ELEVATION_TO_WORLD / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32;
+    let depth = (pivot.y - exact_z as f32 * z_scale).max(0.);
+    let progress = (depth / (400. * z_scale)).clamp(0., 1.);
+    let f = Vec3::new(forward.x, 0., forward.z).normalize_or(Vec3::X);
+    // Pitch down, then settle the stern. At the last retained frame even
+    // the tallest part must clear the surface before the object disappears.
+    let rock = (std::f32::consts::PI * progress).sin();
+    let tilt = Mat4::from_axis_angle(f.cross(Vec3::Y), -0.17 * rock)
+        * Mat4::from_axis_angle(f, 0.115 * rock * progress);
+    let height = if top.is_finite() {
+        (top - pivot.y).max(0.)
+    } else {
+        0.
+    };
+    let travel = depth + (height + 0.045 - 400. * z_scale).max(0.) * progress.powi(2);
+    Mat4::from_translation(pivot - Vec3::Y * travel) * tilt * Mat4::from_translation(-pivot)
+}
+
+/// A body on the ground is a separate AnimClass chosen by the simulation.
+/// Never infer one from a missing unit, a camera change, or a limbo transition.
+pub(crate) fn infantry_effect_pose(name: &str, frame: i32) -> Option<(String, f32)> {
+    let frame = u32::try_from(frame).ok()?;
+    let (clip, index, opacity) = match name {
+        "DEATH_A" | "DEATH_B" | "DEATH_C" | "DEATH_D" | "DEATH_E" | "DEATH_F" =>
+            (name, frame.min(3), [1.0, 0.86, 0.60, 0.32][frame.min(3) as usize]),
+        "ELECTRO" if frame < 4 => ("ELECTRO", frame, 1.0),
+        // The supplied ending is ordered from collapsed to upright.
+        "ELECTRO" => ("ELECTRO_END", 3 - ((frame - 4) / 2).min(3),
+            (14_u32.saturating_sub(frame) as f32 * 0.25).min(1.0)),
+        "NUKEDIE" => ("NUKEDIE", frame.min(59), 1.0),
+        "YURIDIE" => ("YURIDIE", frame.min(29), 1.0),
+        _ => return None,
+    };
+    Some((format!("INFANTRY_POSES/FX_{clip}_{index:03}"), opacity))
+}
+
+pub(crate) fn infantry_death_action(doing: i32) -> bool {
+    matches!(doing, 11..=15 | 20 | 21 | 34..=36)
+}
+
+// An articulated infantry model shares one mesh per limb across all clips.
+// Its HVA is a contiguous sequence of complete poses, in local game units.
+const CAST_PREFIX: &str = "INFANTRY_POSES/CAST255_";
+
+#[derive(serde::Deserialize)]
+struct InfantryRig {
+    height: f32,
+    clips: HashMap<String, (u32, u32, bool)>,
+    ports: Vec<(usize, [f32; 3])>,
+}
+
+fn infantry_model(id: &str) -> &str {
+    match id {
+        "ENGI" | "ENGINEER" | "SENGINEER" => "YENGINEER",
+        "YURIX" => "YURIPR",
+        "TRST" => "TERROR",
+        "BRUT" => "BRUTE",
+        _ => id,
+    }
+}
+
+impl InfantryRig {
+    fn load(root: Option<&std::path::Path>) -> HashMap<String, Self> {
+        let Some(file) = resolve_custom_3d_path(root, "assets_3d/INFANTRY_POSES/CAST255.json",
+            |p| p.is_file()) else { return HashMap::new() };
+        let mut rigs = std::fs::read(&file).ok()
+            .and_then(|s| serde_json::from_slice::<HashMap<String, Self>>(&s).ok())
+            .unwrap_or_default();
+        rigs.retain(|id, rig| {
+            if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || !rig.height.is_finite() || rig.height <= 0. || !rig.clips.contains_key("READY")
+            {
+                return false;
+            }
+            let path = file.with_file_name(format!("CAST255_{id}"));
+            if !path.with_extension("vxl").is_file() { return false; }
+            use std::io::Read;
+            let mut header = [0; 24];
+            if std::fs::File::open(path.with_extension("hva"))
+                .and_then(|mut f| f.read_exact(&mut header)).is_err() { return false; }
+            let frames = u32::from_le_bytes(header[16..20].try_into().unwrap());
+            let bones = u32::from_le_bytes(header[20..24].try_into().unwrap());
+            bones > 0 && rig.ports.iter().all(|(i, _)| *i < bones as usize)
+                && rig.clips.values().all(|&(base, n, _)| n > 0 && base.checked_add(n).is_some_and(|end| end <= frames))
+        });
+        log::info!("Articulated infantry: {} models, {} clips from {}", rigs.len(),
+            rigs.values().map(|r| r.clips.len()).sum::<usize>(), file.display());
+        rigs
+    }
+
+    fn frame(&self, id: &str, action: i32, stage: i32, span: i32, tick: u32) -> Option<u32> {
+        let &(base, count, looping) = infantry_pose::unit_states(id, action).iter()
+            .find_map(|&state| self.clips.get(if state == "IDLE" { "READY" } else { state }))?;
+        // Loop endpoints duplicate the first pose. Locomotion and breathing
+        // run at the capture rate. Sync shots, transitions and deaths to the
+        // original action so the final pose cannot wrap to the first.
+        let local = if looping && matches!(action, -1..=3 | 6 | 16..=19 | 23..=25 | 28 | 30 | 33 | 35 | 37..=39) {
+            tick % count.saturating_sub(1).max(1)
+        } else if span > 1 {
+            infantry_pose::index(action, stage, span, count, tick)
+        } else if infantry_firing_action(action) {
+            count / 2
+        } else if looping {
+            tick % count.saturating_sub(1).max(1)
+        } else {
+            (stage.max(0) as u32).min(count - 1)
+        };
+        Some(base + local)
+    }
+}
+
+fn infantry_firing_action(action: i32) -> bool {
+    matches!(action, 4 | 8 | 22 | 26 | 29 | 40 | 41)
 }
 
 pub struct CustomVxlData {
@@ -264,17 +1508,182 @@ pub struct CustomSplitBuilding {
     has_native_remap: bool,
 }
 
+
+// Quantize the light-space center to whole shadow texels to keep vehicle
+// silhouettes stable when panning the camera across flat ground.
+fn sun_projection(sun: Vec3, center: Vec3, radius: f32, resolution: u32) -> Mat4 {
+    let light = Mat4::look_at_rh(sun.normalize() * 96.0, Vec3::ZERO, Vec3::Y);
+    let p = light.transform_point3(center);
+    let step = 2.0 * radius / resolution as f32;
+    let x = (p.x / step).round() * step;
+    let y = (p.y / step).round() * step;
+    Mat4::orthographic_rh(
+        x - radius,
+        x + radius,
+        y - radius,
+        y + radius,
+        -p.z - 72.0,
+        -p.z + 72.0,
+    ) * light
+}
+
+struct SunShadow {
+    size: u32,
+    depth: wgpu::TextureView,
+    camera: wgpu::Buffer,
+    caster: wgpu::BindGroup,
+    receiver: wgpu::BindGroup,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl SunShadow {
+    fn new(
+        device: &wgpu::Device,
+        cam_layout: &wgpu::BindGroupLayout,
+        reflection: &WaterReflection,
+        fog: &wgpu::TextureView,
+        fog_sampler: &wgpu::Sampler,
+    ) -> Self {
+        use wgpu::*;
+        // One reusable depth target. No allocation per object, split or frame.
+        let size = 1536.min(device.limits().max_texture_dimension_2d);
+        let depth = device
+            .create_texture(&TextureDescriptor {
+                label: Some("tactical sun depth"),
+                size: Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("tactical sun PCF"),
+            compare: Some(CompareFunction::LessEqual),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let camera = device.create_buffer(&BufferDescriptor {
+            label: Some("tactical sun camera"),
+            size: std::mem::size_of::<Camera3DUniform>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let caster = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun caster camera"),
+            layout: cam_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(fog),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(fog_sampler),
+                },
+            ],
+        });
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("sun receiver layout"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX,
+                    count: None,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Depth,
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: BindingType::Sampler(SamplerBindingType::Comparison),
+                },
+                BindGroupLayoutEntry {
+                    binding: 3, visibility: ShaderStages::FRAGMENT, count: None,
+                    ty: BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2, multisampled: false },
+                },
+                BindGroupLayoutEntry {
+                    binding: 4, visibility: ShaderStages::FRAGMENT, count: None,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                },
+            ],
+        });
+        let receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun receiver"),
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&depth),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&reflection.color) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
+        Self {
+            size,
+            depth,
+            camera,
+            caster,
+            receiver,
+            layout,
+        }
+    }
+}
+
 pub struct World3DRenderer {
+    shadows: SunShadow,
+    reflection: WaterReflection,
+    voxel_shadow_pipeline: wgpu::RenderPipeline,
+    mesh_shadow_pipeline: wgpu::RenderPipeline,
     cam_bgl: wgpu::BindGroupLayout,
     cam_buffer: wgpu::Buffer,
     cam_bind_group: wgpu::BindGroup,
     vm_cam_buffer: wgpu::Buffer,
     vm_cam_bind_group: wgpu::BindGroup,
+    _hud_cam_buffer: wgpu::Buffer,
+    hud_cam_bind_group: wgpu::BindGroup,
     fog_texture: wgpu::Texture,
     fog_view: wgpu::TextureView,
     fog_sampler: wgpu::Sampler,
     fog_tex_dims: (u32, u32),
     fog_bytes: Vec<u8>,
+    fog_cells: Vec<(u16, u16)>,
+    fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u64)>,
     terrain_pipeline: wgpu::RenderPipeline,
     skybox_pipeline: wgpu::RenderPipeline,
     voxel_pipeline: wgpu::RenderPipeline,
@@ -282,12 +1691,16 @@ pub struct World3DRenderer {
     mesh_pipeline: wgpu::RenderPipeline,
     mesh_blend_pipeline: wgpu::RenderPipeline,
     fx_solid_pipeline: wgpu::RenderPipeline,
+    fx_alpha_pipeline: wgpu::RenderPipeline,
     fx_additive_pipeline: wgpu::RenderPipeline,
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
+    pub(crate) pilot_wake: PilotWake,
+    drone_gaits: Option<HashMap<u64, DroneGait>>,
     voxel_meshes: HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
-    custom_vxls: HashMap<String, Option<CustomVxlData>>,
+    custom_vxls: HashMap<String, Option<std::sync::Arc<CustomVxlData>>>,
+    baked_poses: PoseCache,
     custom_splits: HashMap<String, Option<CustomSplitBuilding>>,
     custom_glbs: HashMap<String, Option<GpuTexturedMesh>>,
     viewmodels: HashMap<String, Option<GlbHierarchyMesh>>,
@@ -301,18 +1714,42 @@ pub struct World3DRenderer {
     vm_blend_draws: Vec<(usize, usize, MeshInstanceGpu)>,
     vm_fx_add_verts: Vec<crate::render::world_3d_fx::FxVertex3D>,
     infantry_pose_sequences: Option<HashMap<(String, String), (String, u32)>>,
+    infantry_rigs: HashMap<String, InfantryRig>,
+    pose_lru: HashMap<String, (u64, usize, usize)>,
+    pose_vram_bytes: usize,
+    close_pose_bytes: usize,
+    close_worker: Option<ClosePoseWorker>,
+    pose_loads_this_frame: u32,
     voxel_instance_buf: Option<(wgpu::Buffer, usize)>,
     billboard_instance_buf: Option<(wgpu::Buffer, usize)>,
     mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
     vm_mesh_instance_buf: Option<(wgpu::Buffer, usize)>,
     fx_solid_vbuf: Option<(wgpu::Buffer, usize)>,
+    fx_alpha_vbuf: Option<(wgpu::Buffer, usize)>,
     fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
     vm_fx_add_vbuf: Option<(wgpu::Buffer, usize)>,
     hud_solid_vbuf: Option<(wgpu::Buffer, usize)>,
     hud_add_vbuf: Option<(wgpu::Buffer, usize)>,
     custom_assets_root: Option<std::path::PathBuf>,
+    unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
     frame_counter: u64,
+}
+
+/// Two-pass city-block distance. The playable diamond's diagonal edges
+/// reach full opacity about four world cells inland.
+fn feather_playfield(bytes: &mut [u8], width: usize) {
+    let row = 4 * width;
+    for i in (2..bytes.len()).step_by(4) {
+        let left = if i % row >= 4 { bytes[i - 4] } else { 0 };
+        let up = if i >= row { bytes[i - row] } else { 0 };
+        bytes[i] = bytes[i].min(left.min(up).saturating_add(44));
+    }
+    for i in (2..bytes.len()).step_by(4).rev() {
+        let right = if i % row + 4 < row { bytes[i + 4] } else { 0 };
+        let down = if i + row < bytes.len() { bytes[i + row] } else { 0 };
+        bytes[i] = bytes[i].min(right.min(down).saturating_add(44));
+    }
 }
 
 impl World3DRenderer {
@@ -367,6 +1804,8 @@ impl World3DRenderer {
             params: [0.76, 0.30, 0.65, 0.42],
             fog_info: [1.0, 1.0, 0.0, 0.0],
             sky_params: [0.0; 4],
+            combat: Default::default(),
+            water: Default::default(),
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -376,6 +1815,23 @@ impl World3DRenderer {
         let vm_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_vm_cam_buf"),
             contents: bytemuck::bytes_of(&cam_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let hud_cam_uniform = Camera3DUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_right: [1.0, 0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0, 0.0],
+            sun_dir: [0.0, 1.0, 0.0, 0.0],
+            params: [0.76, 0.30, 1.0, 0.0],
+            fog_info: [1.0, 1.0, 0.0, 0.0],
+            sky_params: [0.0; 4],
+            combat: Default::default(),
+            water: Default::default(),
+        };
+        let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_hud_cam_buf"),
+            contents: bytemuck::bytes_of(&hud_cam_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let fog_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -388,7 +1844,7 @@ impl World3DRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -437,6 +1893,24 @@ impl World3DRenderer {
                 },
             ],
         });
+        let hud_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world_3d_hud_cam_bg"),
+            layout: &cam_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: hud_cam_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&fog_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                },
+            ],
+        });
 
         let depth_stencil = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
@@ -452,10 +1926,12 @@ impl World3DRenderer {
             write_mask: wgpu::ColorWrites::ALL,
         });
 
+        let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler);
+        let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler);
         // 1. Terrain pipeline
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_terrain_layout"),
-            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout()), Some(&shadows.layout)],
             immediate_size: 0,
         });
         let terrain_attrs = wgpu::vertex_attr_array![
@@ -464,6 +1940,7 @@ impl World3DRenderer {
             2 => Float32x2,
             3 => Float32x3,
             4 => Float32x2,
+            5 => Float32x2,
         ];
         let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_terrain_pipeline"),
@@ -515,30 +1992,56 @@ impl World3DRenderer {
             8 => Uint32x2,
             9 => Float32x4,
         ];
+        let voxel_buffers = &[
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<VoxelVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &voxel_vert_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<VoxelInstanceGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &voxel_inst_attrs,
+            }),
+        ];
         let voxel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_voxel_pipeline"),
             layout: Some(&voxel_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_voxel"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<VoxelVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &voxel_vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<VoxelInstanceGpu>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &voxel_inst_attrs,
-                    }),
-                ],
+                buffers: voxel_buffers,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_voxel"),
                 targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let voxel_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_voxel_shadow_pipeline"),
+            layout: Some(&voxel_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_voxel"),
+                buffers: voxel_buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow_voxel"),
+                targets: &[],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -614,6 +2117,19 @@ impl World3DRenderer {
             5 => Float32x4,
             6 => Float32x4,
             7 => Float32x4,
+            8 => Float32x4,
+        ];
+        let mesh_buffers = &[
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &mesh_vert_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &mesh_inst_attrs,
+            }),
         ];
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_mesh_pipeline"),
@@ -621,24 +2137,38 @@ impl World3DRenderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_mesh"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &mesh_vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &mesh_inst_attrs,
-                    }),
-                ],
+                buffers: mesh_buffers,
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_mesh"),
                 targets: &[color_target.clone()],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let mesh_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_mesh_shadow_pipeline"),
+            layout: Some(&mesh_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_mesh"),
+                buffers: mesh_buffers,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow_mesh"),
+                targets: &[],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -741,6 +2271,40 @@ impl World3DRenderer {
         let fx_add_depth = depth_stencil.clone().map(|mut ds| {
             ds.depth_write_enabled = Some(false);
             ds
+        });
+        let fx_alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_fx_alpha_pipeline"),
+            layout: Some(&fx_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fx"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
+                        as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &fx_attrs,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_fx_soft_smoke"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: fx_add_depth.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
         });
         let fx_additive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_fx_additive_pipeline"),
@@ -911,16 +2475,21 @@ impl World3DRenderer {
         });
 
         Self {
+            reflection, shadows, voxel_shadow_pipeline, mesh_shadow_pipeline,
             cam_bgl,
             cam_buffer,
             cam_bind_group,
             vm_cam_buffer,
             vm_cam_bind_group,
+            _hud_cam_buffer: hud_cam_buffer,
+            hud_cam_bind_group,
             fog_texture,
             fog_view,
             fog_sampler,
             fog_tex_dims: (1, 1),
             fog_bytes: Vec::new(),
+            fog_cells: Vec::new(),
+            fog_shape: None,
             terrain_pipeline,
             skybox_pipeline,
             voxel_pipeline,
@@ -928,12 +2497,16 @@ impl World3DRenderer {
             mesh_pipeline,
             mesh_blend_pipeline,
             fx_solid_pipeline,
+            fx_alpha_pipeline,
             fx_additive_pipeline,
             hud_solid_pipeline,
             hud_additive_pipeline,
             terrain_cache: None,
+            pilot_wake: PilotWake::default(),
+            drone_gaits: None,
             voxel_meshes: HashMap::new(),
             custom_vxls: HashMap::new(),
+            baked_poses: PoseCache::default(),
             custom_splits: HashMap::new(),
             custom_glbs: HashMap::new(),
             viewmodels: HashMap::new(),
@@ -947,16 +2520,24 @@ impl World3DRenderer {
             vm_blend_draws: Vec::new(),
             vm_fx_add_verts: Vec::new(),
             infantry_pose_sequences: None,
+            infantry_rigs: InfantryRig::load(None),
+            pose_lru: HashMap::new(),
+            pose_vram_bytes: 0,
+            close_pose_bytes: 0,
+            close_worker: None,
+            pose_loads_this_frame: 0,
             voxel_instance_buf: None,
             billboard_instance_buf: None,
             mesh_instance_buf: None,
             vm_mesh_instance_buf: None,
             fx_solid_vbuf: None,
+            fx_alpha_vbuf: None,
             fx_add_vbuf: None,
             vm_fx_add_vbuf: None,
             hud_solid_vbuf: None,
             hud_add_vbuf: None,
             custom_assets_root: None,
+            unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore::load_from_root(None),
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
         }
@@ -968,21 +2549,182 @@ impl World3DRenderer {
         if self.custom_assets_root != root {
             self.custom_assets_root = root;
             self.custom_vxls.clear();
+            self.baked_poses = PoseCache::default();
+            self.drone_gaits = None;
             self.custom_splits.clear();
             self.custom_glbs.clear();
             self.viewmodels.clear();
             self.infantry_pose_sequences = None;
+            self.infantry_rigs = InfantryRig::load(self.custom_assets_root.as_deref());
+            self.close_worker = None;
+            self.close_pose_bytes = 0;
+            for (key, (_, _, count)) in self.pose_lru.drain() {
+                for i in 0..count {
+                    self.voxel_meshes.remove(&VoxelMeshKey::new(&key, 0, 0, i));
+                }
+            }
+            self.pose_vram_bytes = 0;
+            self.unit_calibrations =
+                crate::render::unit_calibration::UnitCalibrationStore::load_from_root(
+                    self.custom_assets_root.as_deref(),
+                );
         }
+    }
+
+    /// Share HVA transforms and remap metadata with the ordinary mesh. Use
+    /// that pose at its original animation stage while the full mesh builds.
+    pub(crate) fn close_pose_mesh(&mut self, device: &wgpu::Device, key: &str) -> Option<String> {
+        if self.close_worker.is_none() {
+            self.close_worker = ClosePoseWorker::start(self.custom_assets_root.clone());
+        }
+        let worker = self.close_worker.as_mut()?;
+        if let Ok(meshes) = worker.ready.try_recv()
+            && let Some(id) = worker.pending.take()
+        {
+            let bytes = meshes.iter().flatten().map(PreparedVoxelMesh::bytes).sum::<usize>();
+            let count = meshes.len();
+            if bytes > 0 && self.close_pose_bytes + bytes <= MAX_CLOSE_POSE_BYTES {
+                for (i, mesh) in meshes.into_iter().enumerate() {
+                    self.voxel_meshes.insert(VoxelMeshKey::new(&id, 0, 0, i),
+                        mesh.map(|m| m.upload(device, None)));
+                }
+                self.close_pose_bytes += bytes;
+                self.pose_lru.insert(id, (self.frame_counter, bytes, count));
+            } else {
+                // Don't rebake a frame that won't fit on every pass through a loop.
+                self.pose_lru.insert(id, (self.frame_counter, 0, 0));
+            }
+        }
+        let near = format!("{key}#NEAR");
+        if let Some((last, bytes, _)) = self.pose_lru.get_mut(&near) {
+            if *bytes > 0 {
+                *last = self.frame_counter;
+                return Some(near);
+            }
+            if self.frame_counter.saturating_sub(*last) < POSE_REUSE_FRAMES
+                || self.close_pose_bytes > MAX_CLOSE_POSE_BYTES * 3 / 4
+            {
+                return None;
+            }
+        }
+        if worker.pending.is_none() && worker.requests.try_send(key.to_owned()).is_ok() {
+            worker.pending = Some(near);
+        }
+        None
+    }
+
+    pub(crate) fn pose_drone(
+        &mut self, id: u64, tick: u32, position: Vec3, body: Mat4, limbs: &mut [Mat4],
+    ) {
+        let Some(gaits) = &mut self.drone_gaits else { return; };
+        let gait = gaits.entry(id).or_default();
+        gait.seen = self.frame_counter;
+        gait.advance(tick, position);
+        gait.pose(body, limbs);
+    }
+
+    pub fn begin_3d_frame(&mut self) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        if self.frame_counter % 127 == 0 && let Some(gaits) = &mut self.drone_gaits {
+            gaits.retain(|_, gait| self.frame_counter.wrapping_sub(gait.seen) < 120);
+        }
+        self.pose_loads_this_frame = 0;
+        if self.pose_vram_bytes > MAX_INFANTRY_POSE_VRAM_BYTES {
+            self.evict_old_infantry_poses(false);
+        }
+        if self.close_pose_bytes > MAX_CLOSE_POSE_BYTES * 3 / 4 && self.frame_counter % 30 == 0 {
+            self.evict_old_infantry_poses(true);
+        }
+    }
+
+    fn evict_old_infantry_poses(&mut self, near: bool) {
+        let (used, limit) = if near {
+            (&mut self.close_pose_bytes, MAX_CLOSE_POSE_BYTES * 3 / 4)
+        } else {
+            (&mut self.pose_vram_bytes, MAX_INFANTRY_POSE_VRAM_BYTES)
+        };
+        let cur = self.frame_counter;
+        let mut candidates: Vec<_> = self.pose_lru.iter()
+            .filter(|(k, (last, _, _))| k.ends_with("#NEAR") == near
+                && (!near || cur.saturating_sub(*last) >= POSE_REUSE_FRAMES))
+            .map(|(k, &(last, bytes, limbs))| (k.clone(), last, bytes, limbs))
+            .collect();
+        // Prefer recently drawn clips over stale frame zeroes. Frame zero
+        // only breaks a tie between poses last used on the same frame.
+        candidates.sort_unstable_by_key(|(k, last, bytes, _)|
+            (*bytes != 0, *last, k.ends_with("/000") || k.ends_with("_000")));
+        for (key, _, bytes, limb_count) in candidates {
+            if *used <= limit {
+                break;
+            }
+            self.pose_lru.remove(&key);
+            self.custom_vxls.remove(&key);
+            for limb_idx in 0..limb_count {
+                self.voxel_meshes.remove(&VoxelMeshKey::new(&key, 0, 0, limb_idx));
+            }
+            *used = used.saturating_sub(bytes);
+        }
+    }
+
+    pub fn poll_unit_calibrations(&mut self, now_secs: f64) {
+        self.unit_calibrations.poll_hot_reload(now_secs);
+    }
+
+    pub fn unit_muzzle_calibration(
+        &self,
+        key: &str,
+    ) -> Option<&crate::render::unit_calibration::UnitMuzzleCalibration> {
+        self.unit_calibrations.muzzle_for(key)
+    }
+
+    pub fn unit_fp_camera_calibration(
+        &self,
+        key: &str,
+    ) -> Option<&crate::render::unit_calibration::UnitFpCameraCalibration> {
+        self.unit_calibrations.fp_camera_for(key)
     }
 
     pub fn invalidate_map_cache(&mut self) {
         self.terrain_cache = None;
+        self.fog_shape = None;
+        self.pilot_wake = PilotWake::default();
+        if let Some(gaits) = &mut self.drone_gaits {
+            gaits.clear();
+        }
+        self.custom_glbs.retain(|k, _| !k.starts_with("@DECK/"));
+    }
+
+    pub(crate) fn water_at(&self, x: u16, z: u16) -> bool {
+        self.terrain_cache.as_ref().is_some_and(|c| c.water.is_water(x, z))
+    }
+
+    pub(crate) fn infantry_pose_frame(
+        &mut self, unit: &str, action: i32, stage: i32, span: i32, old_clock: u32, tick_30: u32,
+    ) -> Option<(String, u32)> {
+        let canonical = infantry_model(unit);
+        if let Some(rig) = self.infantry_rigs.get(canonical)
+            && let Some(frame) = rig.frame(canonical, action, stage, span, tick_30)
+        {
+            return Some((format!("{CAST_PREFIX}{canonical}"), frame));
+        }
+        self.resolve_infantry_pose_key(unit, action, stage, span, old_clock).map(|key| (key, 0))
+    }
+
+    /// Socket coordinates are measured from each weapon limb's mesh origin.
+    pub(crate) fn infantry_ports(&self, key: &str, parts: &[Mat4]) -> Option<(Vec3, Option<Vec3>)> {
+        let rig = self.infantry_rigs.get(key.strip_prefix(CAST_PREFIX)?)?;
+        let local = |&(i, point): &(usize, [f32; 3])| {
+            parts.get(i).map(|part| part.transform_point3(Vec3::from_array(point)))
+        };
+        Some((local(rig.ports.first()?)?, rig.ports.get(1).and_then(local)))
     }
 
     pub fn resolve_infantry_pose_key(
         &mut self,
         upper_type_id: &str,
-        state: &str,
+        doing: i32,
+        stage: i32,
+        span: i32,
         anim_frame: u32,
     ) -> Option<String> {
         if self.infantry_pose_sequences.is_none() {
@@ -1008,6 +2750,9 @@ impl World3DRenderer {
                         );
                     }
                 }
+                if let Some(assets_3d_root) = path.parent().and_then(|p| p.parent()) {
+                    demote_prone_action_clips(&mut map, assets_3d_root);
+                }
                 log::info!(
                     "Loaded {} infantry keypose sequences from {}",
                     map.len(),
@@ -1018,18 +2763,65 @@ impl World3DRenderer {
         }
         let seqs = self.infantry_pose_sequences.as_ref()?;
         let unit = upper_type_id.to_ascii_uppercase();
-        let st = state.to_ascii_uppercase();
-        let (prefix, count) = seqs
-            .get(&(unit.clone(), st.clone()))
-            .or_else(|| {
-                if st != "IDLE" {
-                    seqs.get(&(unit, "IDLE".to_string()))
-                } else {
-                    None
+        let preferred = infantry_model(&unit);
+        let unit_alias = if preferred != unit && seqs.contains_key(&(preferred.to_owned(), "IDLE".to_owned())) {
+            preferred
+        } else if unit == "SEAL" && !seqs.contains_key(&("SEAL".to_string(), "IDLE".to_string())) {
+            "GHOST"
+        } else {
+            unit.as_str()
+        };
+        let (prefix, count) = infantry_pose::unit_states(unit_alias, doing).iter()
+            .find_map(|state| seqs.get(&(unit_alias.to_string(), (*state).to_string())))?;
+        // Keep the long-clip sampling budget while preserving both endpoints.
+        let death = infantry_death_action(doing);
+        let stride = if death || (unit_alias == "GGI" && doing == 27)
+            || prefix.starts_with("INFANTRY_POSES/SHP8_")
+            || prefix.starts_with("INFANTRY_POSES/FBX_") {
+            1 // Preserve individual SHP frames and the short GGI deployment clip.
+        } else if *count >= 20 { 3 } else if *count >= 10 { 2 } else { 1 };
+        let steps = (*count - 1).div_ceil(stride) + 1;
+        let idx = (infantry_pose::index(doing, stage, span, steps, anim_frame) * stride)
+            .min(*count - 1);
+        let key = |prefix: &str, i: u32| {
+            let sep = if prefix.ends_with('_') { "" } else { "/" };
+            format!("{prefix}{sep}{i:03}").to_ascii_uppercase()
+        };
+        let cand = key(prefix, idx);
+        // Rate-limit new disk loads per render frame so switching to 3D or panning over
+        // big infantry fights never freezes the main thread. Reuse cached frame 000 meantime.
+        if !death && !self.custom_vxls.contains_key(&cand)
+            && self.pose_loads_this_frame >= MAX_NEW_POSE_LOADS_PER_FRAME
+        {
+            // On a busy frame keep the gait, even if frame zero isn't
+            // resident. Don't substitute a standing pose for a moving actor.
+            if matches!(doing, 3 | 6 | 17 | 24 | 37) {
+                if let Some(resident) = infantry_pose::nearby_loaded(idx, *count, |i| {
+                    let candidate = key(prefix, i);
+                    self.custom_vxls.get(&candidate).is_some_and(Option::is_some)
+                        .then_some(candidate)
+                }) {
+                    return Some(resident);
                 }
-            })?;
-        let idx = anim_frame % (*count).max(1);
-        Some(format!("{prefix}/{idx:03}").to_ascii_uppercase())
+                // Reserve one extra cold load for a visible locomotion loop
+                // (not a standing/offscreen pose) before falling back to idle.
+                if anim_frame != 0 && self.pose_loads_this_frame == MAX_NEW_POSE_LOADS_PER_FRAME {
+                    return Some(cand);
+                }
+            } else {
+                let fallback = key(prefix, 0);
+                if self.custom_vxls.contains_key(&fallback) {
+                    return Some(fallback);
+                }
+            }
+            if let Some((idle_prefix, _)) = seqs.get(&(unit_alias.to_string(), "IDLE".to_string())) {
+                let idle0 = key(idle_prefix, 0);
+                if self.custom_vxls.contains_key(&idle0) {
+                    return Some(idle0);
+                }
+            }
+        }
+        Some(cand)
     }
 
     /// Update the bilinear-filtered 2D shroud/fog-of-war texture sampled by 3D shaders.
@@ -1039,17 +2831,15 @@ impl World3DRenderer {
         queue: &wgpu::Queue,
         fog: Option<&crate::sim::vision::FogState>,
         viewer: Option<crate::sim::intern::InternedId>,
-        width: u16,
-        height: u16,
+        terrain: Option<&ResolvedTerrainGrid>,
+        bounds: Option<crate::map::playfield::PlayfieldBounds>,
         fog_enabled: bool,
         fog_of_war: bool,
     ) -> [f32; 4] {
-        if !fog_enabled || width == 0 || height == 0 {
-            return [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
-        }
-        let (Some(fog), Some(viewer_id)) = (fog, viewer) else {
-            return [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0];
-        };
+        let Some(terrain) = terrain else { return [1., 1., 0., 0.] };
+        let (width, height) = (terrain.width(), terrain.height());
+        if width == 0 || height == 0 { return [1., 1., 0., 0.]; }
+        let vision = fog.zip(viewer).filter(|_| fog_enabled);
         let w = u32::from(width);
         let h = u32::from(height);
         if self.fog_tex_dims != (w, h) {
@@ -1063,7 +2853,7 @@ impl World3DRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -1088,26 +2878,75 @@ impl World3DRenderer {
                     },
                 ],
             });
+            self.reflection.group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world_3d_cam_bg"),
+                layout: &self.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.reflection.camera.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
+                    },
+                ],
+            });
+            self.shadows.caster = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sun caster camera"),
+                layout: &self.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.shadows.camera.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.fog_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.fog_sampler) },
+                ],
+            });
             self.fog_tex_dims = (w, h);
+            self.fog_shape = None;
         }
-        let need = (w * h) as usize;
-        self.fog_bytes.resize(need, 0);
-        for ry in 0..height {
-            let row_off = usize::from(ry) * usize::from(width);
-            for rx in 0..width {
-                let gap_dark = fog.is_cell_gap_covered(viewer_id, rx, ry);
-                let visible = !gap_dark && fog.is_cell_visible(viewer_id, rx, ry);
-                let revealed = !gap_dark && fog.is_cell_revealed(viewer_id, rx, ry);
-                let val = if visible || (!fog_of_war && revealed) {
-                    255_u8
-                } else if revealed {
-                    128_u8
-                } else {
-                    0_u8
-                };
-                self.fog_bytes[row_off + usize::from(rx)] = val;
+        // R/G are live visibility and exploration. B stores the distance
+        // to the boundary, A is the exact playable cell mask.
+        let shape = (bounds, self.terrain_cache.as_ref().map_or(0, |cache| cache.frame_built));
+        let stride = usize::from(width);
+        let mut changed = self.fog_shape != Some(shape);
+        if changed {
+            self.fog_shape = Some(shape);
+            self.fog_bytes.resize(stride * usize::from(height) * 4, 0);
+            self.fog_bytes.fill(0);
+            self.fog_cells.clear();
+            for cell in terrain.iter() {
+                let (x, z) = (cell.rx, cell.ry);
+                if bounds.is_some_and(|b| !b.contains_height_aware_packed(
+                    i32::from(x), i32::from(z), cell.level as i8, cell.slope_type,
+                )) {
+                    continue;
+                }
+                let at = 4 * (usize::from(z) * stride + usize::from(x));
+                self.fog_bytes[at + 2..at + 4].fill(255);
+                self.fog_cells.push((x, z));
+            }
+            feather_playfield(&mut self.fog_bytes, stride);
+        }
+        if let Some((fog, viewer_id)) = vision {
+            for &(x, z) in &self.fog_cells {
+                let at = 4 * (usize::from(z) * stride + usize::from(x));
+                let gap = fog.is_cell_gap_covered(viewer_id, x, z);
+                let seen = !gap && fog.is_cell_visible(viewer_id, x, z);
+                let known = seen || (!gap && fog.is_cell_revealed(viewer_id, x, z));
+                let visible = seen || (!fog_of_war && known);
+                let rg = [u8::from(visible) * 255, u8::from(known) * 255];
+                if self.fog_bytes[at..at + 2] != rg {
+                    self.fog_bytes[at..at + 2].copy_from_slice(&rg);
+                    changed = true;
+                }
             }
         }
+        let info = [w as f32, h as f32, if vision.is_some() { 1.0 } else { -1.0 }, 0.0];
+        if !changed { return info; }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.fog_texture,
@@ -1118,7 +2957,7 @@ impl World3DRenderer {
             &self.fog_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w),
+                bytes_per_row: Some(w * 4),
                 rows_per_image: Some(h),
             },
             wgpu::Extent3d {
@@ -1127,7 +2966,15 @@ impl World3DRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        [w as f32, h as f32, 1.0, 0.0]
+        info
+    }
+
+    pub(crate) fn bridge_panel(
+        &mut self, device: &wgpu::Device, texture: &BatchTexture, panel: BridgePanel,
+    ) -> String {
+        let key = format!("@DECK/{}/{}/{}", panel.wood as u8, panel.raised as u8, panel.pier as u8);
+        self.custom_glbs.entry(key.clone()).or_insert_with(|| Some(panel.mesh(device, texture)));
+        key
     }
 
     /// Look up (and lazily load from `assets_3d/<TYPE_ID>.glb`) a pre-baked textured 3D GLB mesh,
@@ -1167,19 +3014,69 @@ impl World3DRenderer {
         anim_frame: u32,
     ) -> Option<(Vec<Mat4>, f32, u32)> {
         let key = type_id.to_ascii_uppercase();
-        if !self.custom_vxls.contains_key(&key) {
-            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(vxl, hva)| {
+        let is_pose_clip = key.starts_with("INFANTRY_POSES/");
+        let resident = self.custom_vxls.contains_key(&key);
+        if !resident && is_pose_clip
+            && let Some(pose) = self.baked_poses.get(&key, self.frame_counter)
+            && let Some(model) = &pose.model
+        {
+            let mut bytes = 0;
+            let base = VoxelMeshKey::new(&key, 0, 0, 0);
+            for (limb_idx, prepared) in pose.meshes().enumerate() {
+                let uploaded = prepared.map(|m| m.upload(device, None));
+                bytes += uploaded.as_ref().map_or(0, |m| m.gpu_bytes);
+                self.voxel_meshes.insert(VoxelMeshKey { limb_idx, ..base }, uploaded);
+            }
+            self.pose_lru.insert(key.clone(), (self.frame_counter, bytes, pose.limbs.len()));
+            self.pose_vram_bytes += bytes;
+            self.custom_vxls.insert(key.clone(), Some(model.clone()));
+            self.pose_loads_this_frame = self.pose_loads_this_frame.saturating_add(1);
+        } else if !resident {
+            if is_pose_clip {
+                self.pose_loads_this_frame = self.pose_loads_this_frame.saturating_add(1);
+            }
+            let mut mesh_bytes_total = 0usize;
+            let mut limb_count = 0usize;
+            let mut pose = BakedPose::default();
+            let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(mut vxl, hva, palette)| {
+                // Leave replacement models with their own skeleton/animation intact.
+                if key == "DRON" && vxl.limbs.len() == 1
+                    && hva.as_ref().is_none_or(|h| h.frame_count == 1)
+                    && let Some(parts) = drone_limbs(&vxl.limbs[0])
+                {
+                    vxl.limbs = parts;
+                    vxl.limb_count = vxl.limbs.len() as u32;
+                    self.drone_gaits = Some(HashMap::new());
+                }
                 let mut infos = Vec::with_capacity(vxl.limbs.len());
                 let mut max_z_vxl = 16.0_f32;
                 let mut has_native_remap = false;
-                for (limb_idx, limb) in vxl.limbs.iter().enumerate() {
+                limb_count = vxl.limbs.len();
+                if is_pose_clip {
+                    pose.palette = palette.map(Box::new);
+                }
+                for (limb_idx, limb) in vxl.limbs.iter_mut().enumerate() {
+                    animal_remap(&key, limb);
                     if !has_native_remap
                         && limb.voxels.iter().any(|v| (16..32).contains(&v.color_index))
                     {
                         has_native_remap = true;
                     }
                     let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
-                    self.ensure_voxel_limb_mesh(device, mesh_key, limb);
+                    if is_pose_clip {
+                        // Poses above the LOD threshold are already downsampled
+                        // by max_dim, so neither a cover grid nor LOD1 is built.
+                        let limit = Some(overview_pose_limit(&key));
+                        let mut mesh = prepare_voxel_limb_mesh(limb, limit, false);
+                        pose.limbs.push(mesh.as_mut().and_then(|m| m.baked.take()));
+                        let mesh = mesh.map(|m| m.with_palette(palette.as_ref()).upload(device, None));
+                        self.voxel_meshes.insert(mesh_key, mesh);
+                    } else {
+                        self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, is_tree_mesh(&key));
+                    }
+                    if let Some(Some(m)) = self.voxel_meshes.get(&mesh_key) {
+                        mesh_bytes_total = mesh_bytes_total.saturating_add(m.gpu_bytes);
+                    }
                     // Estimate maximum VXL Z (world Y) across limb transforms & bounds
                     let base_z = limb.bounds[5] + limb.transform[11] * limb.scale;
                     max_z_vxl = max_z_vxl.max(base_z);
@@ -1189,6 +3086,10 @@ impl World3DRenderer {
                         transform: limb.transform,
                     });
                 }
+                if let Some(rig) = key.strip_prefix(CAST_PREFIX).and_then(|id| self.infantry_rigs.get(id)) {
+                    // Bone-local boxes have no absolute height until the HVA is applied.
+                    max_z_vxl = rig.height;
+                }
                 CustomVxlData {
                     limbs: infos,
                     hva,
@@ -1196,7 +3097,24 @@ impl World3DRenderer {
                     has_native_remap,
                 }
             });
+            if loaded.is_none() && let Some(id) = key.strip_prefix(CAST_PREFIX) {
+                // Subsequent draws can still use the previous baked poses.
+                self.infantry_rigs.remove(id);
+            }
+            let loaded = loaded.map(std::sync::Arc::new);
+            if is_pose_clip && loaded.is_some() {
+                pose.model = loaded.clone();
+                self.baked_poses.insert(&key, self.frame_counter, pose, POSE_RAM_LIMIT);
+                self.pose_vram_bytes = self.pose_vram_bytes.saturating_add(mesh_bytes_total);
+                self.pose_lru
+                    .insert(key.clone(), (self.frame_counter, mesh_bytes_total, limb_count));
+            }
             self.custom_vxls.insert(key.clone(), loaded);
+        } else if is_pose_clip && let Some(entry) = self.pose_lru.get_mut(&key)
+            && entry.0 != self.frame_counter
+        {
+            entry.0 = self.frame_counter;
+            let _ = self.baked_poses.get(&key, self.frame_counter);
         }
         let data = self.custom_vxls.get(&key).and_then(|v| v.as_ref())?;
         let frame_count = data.hva.as_ref().map_or(1, |h| h.frame_count.max(1));
@@ -1361,10 +3279,20 @@ impl World3DRenderer {
         key: VoxelMeshKey,
         limb: &VxlLimb,
     ) -> bool {
+        self.ensure_voxel_limb_mesh_ex(device, key, limb, false)
+    }
+
+    fn ensure_voxel_limb_mesh_ex(
+        &mut self,
+        device: &wgpu::Device,
+        key: VoxelMeshKey,
+        limb: &VxlLimb,
+        tree: bool,
+    ) -> bool {
         if let Some(entry) = self.voxel_meshes.get(&key) {
             return entry.is_some();
         }
-        let mesh = build_voxel_limb_mesh(device, limb);
+        let mesh = build_voxel_limb_mesh(device, limb, tree);
         let ok = mesh.is_some();
         self.voxel_meshes.insert(key, mesh);
         ok
@@ -1379,10 +3307,23 @@ impl World3DRenderer {
     }
 
     /// Query cached VXL limb occupied-voxel local bounds `(min_xyz, max_xyz)`.
+    /// The gameplay height has a half-cell minimum. A horizontal swim
+    /// frame can be only 0.15 cells tall, so use its actual silhouette.
+    pub fn swim_depth(&self, id: &str) -> f32 {
+        let key = VoxelMeshKey::new(id, 0, 0, 0);
+        self.voxel_limb_local_bounds(&key).map_or(0.075, |(min, max)| {
+            ((max[2] - min[2]) * VXL_TO_WORLD_SCALE * 0.43).clamp(0.045, 0.13)
+        })
+    }
+
     pub fn voxel_limb_local_bounds(&self, key: &VoxelMeshKey) -> Option<([f32; 3], [f32; 3])> {
         self.voxel_meshes
             .get(key)
             .and_then(|entry| entry.as_ref().map(|m| m.local_bounds))
+    }
+
+    pub(crate) fn cover_part(&self, key: &VoxelMeshKey, pose: Mat4) -> Option<crate::sim::world::CoverPart> {
+        self.voxel_meshes.get(key)?.as_ref()?.cover.as_ref()?.part(pose)
     }
 
     pub fn voxel_limb_twin_rail_tips(&self, key: &VoxelMeshKey) -> Option<[Vec3; 2]> {
@@ -1400,21 +3341,32 @@ impl World3DRenderer {
         lighting: Option<&CellLightGrid>,
         tile_atlas: &TileAtlas,
     ) {
-        self.frame_counter = self.frame_counter.wrapping_add(1);
-        let refresh = match &self.terrain_cache {
-            Some(c) => {
-                c.cell_count != grid.cells.len() || (self.frame_counter - c.frame_built) >= 30
+        // begin_3d_frame owns the pose clock. Prewarming may advance that
+        // clock without inspecting terrain, so the scan has its own cursor.
+        const INTERVAL: usize = 30;
+        let sample = |cell: &crate::map::terrain::TerrainCell| TerrainSample::read(cell, live_terrain, lighting);
+        if let Some(cache) = &mut self.terrain_cache
+            && cache.samples.len() == grid.cells.len()
+        {
+            let part = (cache.checks % INTERVAL as u64) as usize;
+            cache.checks += 1;
+            let start = grid.cells.len() * part / INTERVAL;
+            let end = grid.cells.len() * (part + 1) / INTERVAL;
+            if !cache.dirty {
+                cache.dirty = (start..end).any(|i| cache.samples[i] != sample(&grid.cells[i]));
             }
-            None => true,
-        };
-        if !refresh {
-            return;
+            if !cache.dirty || cache.checks < INTERVAL as u64 {
+                return;
+            }
         }
-        if let Some((vbuf, ibuf, index_count)) =
+        if let Some((vbuf, ibuf, index_count, water)) =
             build_terrain_mesh_buffers(device, grid, live_terrain, lighting, tile_atlas)
         {
             self.terrain_cache = Some(TerrainMeshCache {
-                cell_count: grid.cells.len(),
+                water,
+                samples: grid.cells.iter().map(sample).collect(),
+                checks: 0,
+                dirty: false,
                 frame_built: self.frame_counter,
                 vbuf,
                 ibuf,
@@ -1434,6 +3386,7 @@ impl World3DRenderer {
         depth_view: &wgpu::TextureView,
         viewport_rect: [u32; 4],
         camera: &Camera3DUniform,
+        shadow_focus: (Vec3, f32),
         tile_atlas: Option<&TileAtlas>,
         palette_set: Option<&PaletteSet>,
         unit_atlas: Option<&UnitAtlas>,
@@ -1442,6 +3395,7 @@ impl World3DRenderer {
         billboard_instances: &[BillboardInstanceGpu],
         billboard_batches: &[BillboardBatch<'_>],
         fx_solid_verts: &[crate::render::world_3d_fx::FxVertex3D],
+        fx_alpha_verts: &[crate::render::world_3d_fx::FxVertex3D],
         fx_add_verts: &[crate::render::world_3d_fx::FxVertex3D],
         hud_solid_verts: &[crate::render::world_3d_fx::FxVertex3D],
         hud_add_verts: &[crate::render::world_3d_fx::FxVertex3D],
@@ -1450,40 +3404,93 @@ impl World3DRenderer {
         if vw == 0 || vh == 0 {
             return;
         }
-        queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(camera));
 
-        // Sort/group voxel instances by mesh key for compact instanced draws while preserving mesh lookup
-        let mut sorted_voxels: Vec<(VoxelMeshKey, VoxelInstanceGpu)> = voxel_draws.to_vec();
-        sorted_voxels.sort_by_key(|(k, _)| (k.type_id_hash, k.part_tag, k.turret_index, k.limb_idx));
+        let frustum = Frustum3D::from_view_proj(Mat4::from_cols_array_2d(&camera.view_proj));
+        let water_level = self.terrain_cache.as_ref().and_then(|cache|
+            cache.water.reflection_level(&frustum, shadow_focus.0)
+        );
+        let mut scene = *camera;
+        scene.water.params[0] = water_level.unwrap_or(0.0);
+        scene.water.params[3] = if water_level.is_some() { 1.0 } else { 0.0 };
+        queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&scene));
+
+
+        // Sort/group voxel instances by mesh key and distance LOD, culling off-screen OBBs.
+        // Sort references, not 104-byte instances. Preserve equal-key order
+        // before gathering the one contiguous GPU upload.
+        let vp = Mat4::from_cols_array_2d(&camera.view_proj);
+        let focal_pixels = vp.row(1).truncate().length() * vh as f32 * 0.5;
+        let mut sorted_voxels: Vec<(VoxelMeshKey, u8, &VoxelInstanceGpu)> = voxel_draws
+            .iter()
+            .filter_map(|(k, inst)| {
+                let mesh = self.voxel_meshes.get(k).and_then(|m| m.as_ref())?;
+                if !frustum.intersects_local_aabb(&inst.model, mesh.local_bounds) {
+                    return None;
+                }
+                let lod_level = if mesh.lod1.is_some() {
+                    let lc = Vec3::new(
+                        (mesh.local_bounds.0[0] + mesh.local_bounds.1[0]) * 0.5,
+                        (mesh.local_bounds.0[1] + mesh.local_bounds.1[1]) * 0.5,
+                        (mesh.local_bounds.0[2] + mesh.local_bounds.1[2]) * 0.5,
+                    );
+                    let model = Mat4::from_cols_array_2d(&inst.model);
+                    let world_c = model.transform_point3(lc);
+                    let depth = (vp * world_c.extend(1.0)).w;
+                    if mesh.tree_far.is_some() {
+                        let extent = Vec3::from_array(mesh.local_bounds.1) - Vec3::from_array(mesh.local_bounds.0);
+                        let span = (model.x_axis.truncate().length() * extent.x)
+                            .max(model.y_axis.truncate().length() * extent.y)
+                            .max(model.z_axis.truncate().length() * extent.z);
+                        tree_lod(span * focal_pixels / depth.max(0.01))
+                    } else {
+                        u8::from(depth > 15.0)
+                    }
+                } else {
+                    0
+                };
+                Some((*k, lod_level, inst))
+            })
+            .collect();
+        sorted_voxels.sort_by_key(|(k, lod_level, _)| {
+            (
+                k.type_id_hash,
+                k.part_tag,
+                k.turret_index,
+                k.limb_idx,
+                *lod_level,
+            )
+        });
         let mut voxel_raw: Vec<VoxelInstanceGpu> = Vec::with_capacity(sorted_voxels.len());
-        let mut voxel_runs: Vec<(VoxelMeshKey, u32, u32)> = Vec::new();
-        for (key, inst) in sorted_voxels {
-            if self.voxel_meshes.get(&key).and_then(|m| m.as_ref()).is_none() {
-                continue;
-            }
+        let mut voxel_runs: Vec<(VoxelMeshKey, u8, u32, u32)> = Vec::new();
+        for (key, lod_level, inst) in sorted_voxels {
             let idx = voxel_raw.len() as u32;
-            voxel_raw.push(inst);
-            if let Some(last) = voxel_runs.last_mut().filter(|r| r.0 == key) {
-                last.2 += 1;
+            voxel_raw.push(*inst);
+            if let Some(last) = voxel_runs
+                .last_mut()
+                .filter(|r| r.0 == key && r.1 == lod_level)
+            {
+                last.3 += 1;
             } else {
-                voxel_runs.push((key, idx, 1));
+                voxel_runs.push((key, lod_level, idx, 1));
             }
         }
 
-        // Group textured GLB mesh instances by type_id key
-        let mut sorted_meshes: Vec<(&str, MeshInstanceGpu)> = mesh_draws
+        // Group textured GLB mesh instances by type_id key, culling off-screen OBBs.
+        let mut sorted_meshes: Vec<(&str, &MeshInstanceGpu)> = mesh_draws
             .iter()
-            .map(|(k, inst)| (k.as_str(), *inst))
+            .filter_map(|(k, inst)| {
+                let mesh = self.custom_glbs.get(k.as_str()).and_then(|m| m.as_ref())?;
+                frustum
+                    .intersects_local_aabb(&inst.model, mesh.local_bounds)
+                    .then_some((k.as_str(), inst))
+            })
             .collect();
         sorted_meshes.sort_by(|a, b| a.0.cmp(b.0));
         let mut mesh_raw: Vec<MeshInstanceGpu> = Vec::with_capacity(sorted_meshes.len());
         let mut mesh_runs: Vec<(&str, u32, u32)> = Vec::new();
         for (key, inst) in sorted_meshes {
-            if self.custom_glbs.get(key).and_then(|m| m.as_ref()).is_none() {
-                continue;
-            }
             let idx = mesh_raw.len() as u32;
-            mesh_raw.push(inst);
+            mesh_raw.push(*inst);
             if let Some(last) = mesh_runs.last_mut().filter(|r| r.0 == key) {
                 last.2 += 1;
             } else {
@@ -1528,6 +3535,15 @@ impl World3DRenderer {
                 fx_solid_verts,
             );
         }
+        if !fx_alpha_verts.is_empty() {
+            Self::upload_instance_slice(
+                device,
+                queue,
+                &mut self.fx_alpha_vbuf,
+                "world_3d_fx_alpha_vbuf",
+                fx_alpha_verts,
+            );
+        }
         if !fx_add_verts.is_empty() {
             Self::upload_instance_slice(
                 device,
@@ -1565,6 +3581,147 @@ impl World3DRenderer {
                 &vm_fx,
             );
             self.vm_fx_add_verts = vm_fx;
+        }
+
+        let sun = Vec3::new(camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2]);
+        let matrix = sun_projection(sun, shadow_focus.0, shadow_focus.1, self.shadows.size);
+        let sun_frustum = Frustum3D::from_view_proj(matrix);
+        let light = Camera3DUniform { view_proj: matrix.to_cols_array_2d(), ..*camera };
+        queue.write_buffer(&self.shadows.camera, 0, bytemuck::bytes_of(&light));
+        if tile_atlas.is_some() && self.terrain_cache.is_some() && camera.sky_params[2] > 0.28 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tactical sun shadows"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadows.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            // 2. 3D Voxels
+            if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
+                if !voxel_runs.is_empty() {
+                    pass.set_pipeline(&self.voxel_shadow_pipeline);
+                    pass.set_bind_group(0, &self.shadows.caster, &[]);
+                    pass.set_bind_group(1, &pal.bind_group, &[]);
+                    for (key, lod_level, start, count) in voxel_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
+                            if !voxel_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| sun_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, true);
+                            pass.set_vertex_buffer(0, vbuf.slice(..));
+                            pass.set_vertex_buffer(1, inst_buf.slice(..));
+                            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..index_count, 0, start..(start + count));
+                        }
+                    }
+                }
+            }
+
+            // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+            if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
+                if !mesh_runs.is_empty() {
+                    pass.set_pipeline(&self.mesh_shadow_pipeline);
+                    pass.set_bind_group(0, &self.shadows.caster, &[]);
+                    for (key, start, count) in mesh_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.custom_glbs.get(key) {
+                            if !mesh_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| sun_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            for prim in &mesh.primitives {
+                                pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                                pass.set_vertex_buffer(1, mesh_inst_buf.slice(..));
+                                pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..prim.index_count, 0, start..(start + count));
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+
+        if let Some(level) = water_level {
+            let mirror = Mat4::from_translation(Vec3::Y * (2.0 * level))
+                * Mat4::from_scale(Vec3::new(1.0,-1.0,1.0));
+            let reflected = Mat4::from_cols_array_2d(&camera.view_proj) * mirror;
+            let reflection_frustum = Frustum3D::from_view_proj(reflected);
+            let mut water_camera = scene;
+            water_camera.view_proj = reflected.to_cols_array_2d();
+            water_camera.water.params[1] = 1.0;
+            queue.write_buffer(&self.reflection.camera, 0, bytemuck::bytes_of(&water_camera));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("water: visible model reflections"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.reflection.color, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.reflection.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            // 2. 3D Voxels
+            if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
+                if !voxel_runs.is_empty() {
+                    pass.set_pipeline(&self.voxel_pipeline);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(1, &pal.bind_group, &[]);
+                    for (key, lod_level, start, count) in voxel_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
+                            if !voxel_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| reflection_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, true);
+                            pass.set_vertex_buffer(0, vbuf.slice(..));
+                            pass.set_vertex_buffer(1, inst_buf.slice(..));
+                            pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..index_count, 0, start..(start + count));
+                        }
+                    }
+                }
+            }
+
+            // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+            if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
+                if !mesh_runs.is_empty() {
+                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    for (key, start, count) in mesh_runs.iter().copied() {
+                        if let Some(Some(mesh)) = self.custom_glbs.get(key) {
+                            if !mesh_raw[start as usize..(start+count) as usize].iter()
+                                .any(|instance| reflection_frustum.intersects_local_aabb(&instance.model, mesh.local_bounds))
+                            {
+                                continue;
+                            }
+                            for prim in &mesh.primitives {
+                                pass.set_bind_group(1, &prim.texture.bind_group, &[]);
+                                pass.set_vertex_buffer(0, prim.vbuf.slice(..));
+                                pass.set_vertex_buffer(1, mesh_inst_buf.slice(..));
+                                pass.set_index_buffer(prim.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..prim.index_count, 0, start..(start + count));
+                            }
+                        }
+                    }
+                }
+            }
+
         }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1608,6 +3765,7 @@ impl World3DRenderer {
         if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
             if cache.index_count > 0 {
                 pass.set_pipeline(&self.terrain_pipeline);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
                 pass.set_vertex_buffer(0, cache.vbuf.slice(..));
@@ -1622,12 +3780,13 @@ impl World3DRenderer {
                 pass.set_pipeline(&self.voxel_pipeline);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &pal.bind_group, &[]);
-                for (key, start, count) in voxel_runs {
+                for (key, lod_level, start, count) in voxel_runs {
                     if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
-                        pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                        let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, false);
+                        pass.set_vertex_buffer(0, vbuf.slice(..));
                         pass.set_vertex_buffer(1, inst_buf.slice(..));
-                        pass.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..mesh.index_count, 0, start..(start + count));
+                        pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..index_count, 0, start..(start + count));
                     }
                 }
             }
@@ -1668,7 +3827,7 @@ impl World3DRenderer {
             }
         }
 
-        // 4. Solid 3D Debris & Volumetric Smoke Puffs
+        // 4. Solid 3D Debris & Field Walls
         if !fx_solid_verts.is_empty()
             && let Some((fx_sbuf, _)) = &self.fx_solid_vbuf
         {
@@ -1676,6 +3835,16 @@ impl World3DRenderer {
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
             pass.set_vertex_buffer(0, fx_sbuf.slice(..));
             pass.draw(0..(fx_solid_verts.len() as u32), 0..1);
+        }
+
+        // 4b. Soft Volumetric Smoke, Blackbody Fire Plumes, Flak Clouds, Toxic Mist & Water Spray
+        if !fx_alpha_verts.is_empty()
+            && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
+        {
+            pass.set_pipeline(&self.fx_alpha_pipeline);
+            pass.set_bind_group(0, &self.cam_bind_group, &[]);
+            pass.set_vertex_buffer(0, fx_albuf.slice(..));
+            pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
         }
 
         // 5. Additive Volumetric Weapon Beams, Lightning, Shockwaves & Fireballs
@@ -1695,8 +3864,9 @@ impl World3DRenderer {
             && let Some(Some(vm)) = self.viewmodels.get(vm_key)
         {
             let aspect = (vw as f32 / vh.max(1) as f32).max(0.2);
-            let vm_proj = Mat4::perspective_rh(56.0_f32.to_radians(), aspect, 0.04, 18.0);
+            let vm_proj = viewmodel_projection(aspect);
             let mut vm_cam = *camera;
+            vm_cam.combat = Default::default();
             vm_cam.view_proj = vm_proj.to_cols_array_2d();
             vm_cam.inv_view_proj = vm_proj.inverse().to_cols_array_2d();
             vm_cam.camera_right = [1.0, 0.0, 0.0, 0.0];
@@ -1704,7 +3874,7 @@ impl World3DRenderer {
             let sdv = self.vm_sun_dir_view.normalize_or(Vec3::new(0.35, 0.85, 0.38));
             vm_cam.sun_dir = [sdv.x, sdv.y, sdv.z, 0.0];
             vm_cam.params = [0.80, 0.32, 0.80, 0.32];
-            vm_cam.fog_info = [1.0, 1.0, 0.0, 0.0];
+            vm_cam.fog_info = [1.0, 1.0, 0.0, 1.0];
             queue.write_buffer(&self.vm_cam_buffer, 0, bytemuck::bytes_of(&vm_cam));
 
             let opaque_count = self.vm_opaque_draws.len();
@@ -1818,7 +3988,7 @@ impl World3DRenderer {
                 && let Some((h_sbuf, _)) = &self.hud_solid_vbuf
             {
                 hud_pass.set_pipeline(&self.hud_solid_pipeline);
-                hud_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                hud_pass.set_bind_group(0, &self.hud_cam_bind_group, &[]);
                 hud_pass.set_vertex_buffer(0, h_sbuf.slice(..));
                 hud_pass.draw(0..(hud_solid_verts.len() as u32), 0..1);
             }
@@ -1826,7 +3996,7 @@ impl World3DRenderer {
                 && let Some((h_abuf, _)) = &self.hud_add_vbuf
             {
                 hud_pass.set_pipeline(&self.hud_additive_pipeline);
-                hud_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                hud_pass.set_bind_group(0, &self.hud_cam_bind_group, &[]);
                 hud_pass.set_vertex_buffer(0, h_abuf.slice(..));
                 hud_pass.draw(0..(hud_add_verts.len() as u32), 0..1);
             }
@@ -1869,15 +4039,39 @@ impl World3DRenderer {
         let Some(inp) = input else {
             return false;
         };
-        let key = inp.type_key.to_ascii_uppercase();
+        let rig = inp.type_key.to_ascii_uppercase();
+        // Swimmers share an animation rig, but each keeps their own uniform.
+        let key = if let Some(actor) = inp.infantry {
+            format!("{rig}:{actor}")
+        } else {
+            rig.clone()
+        };
         if !self.viewmodels.contains_key(&key) {
-            let loaded = load_viewmodel_glb_from_disk(
-                device,
-                queue,
-                batch,
-                self.custom_assets_root.as_deref(),
-                &key,
+            let look = inp.infantry.and_then(|actor| {
+                let action = if rig.ends_with("_DEPLOYED") { 28 } else { 0 };
+                let pose = self.resolve_infantry_pose_key(actor, action, 0, 1, 0);
+                let root = self.custom_assets_root.as_deref();
+                pose.as_deref().and_then(|id| InfantryLook::sample(root, id))
+                    .or_else(|| InfantryLook::sample(root, actor))
+            });
+            // Keep mode-specific rigs (swim, deploy, targeting) ahead of
+            // the pilot. On foot prefer their own detailed hands and clothing.
+            let load = |id: &str| load_viewmodel_glb_from_disk(
+                device, queue, batch, self.custom_assets_root.as_deref(), id, look.as_ref(),
             );
+            let personal = inp.infantry.filter(|actor| {
+                !actor.eq_ignore_ascii_case(&rig)
+                    && rig != "INFANTRY_SWIM" && !rig.ends_with("_DEPLOYED") && rig != "BORIS_AIRSTRIKE"
+            });
+            let loaded = personal.and_then(load).or_else(|| load(&rig));
+            // Older packs supplied a single CLEG weapon under LUNR.glb.
+            // Keep its lunar clothing sample, but prefer two actual sockets.
+            let loaded = if rig == "LUNR" && !loaded.as_ref().is_some_and(|vm| {
+                ["muzzle_l", "muzzle_r"].iter().all(|side|
+                    vm.muzzle_nodes.iter().any(|(name, _)| name == *side))
+            }) {
+                load("JUMPJET").or(loaded)
+            } else { loaded };
             self.viewmodels.insert(key.clone(), loaded);
         }
         let Some(Some(vm)) = self.viewmodels.get(&key) else {
@@ -1940,7 +4134,10 @@ impl World3DRenderer {
         } else {
             self.vm_last_rotor_secs = None;
         }
-        if inp.firing_age_secs >= 0.0 {
+        let is_missile_spawner = matches!(rig.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB");
+        // Ballistic missile decks (`V3`/`DRED`/`DREAD`/`BSUB`) stay rock-steady instead of
+        // playing a pre-launch fire/kick animation clip on click.
+        if inp.firing_age_secs >= 0.0 && !is_missile_spawner {
             let fire_clip = if vm.animations.contains_key("Fire_L") && vm.animations.contains_key("Fire_R") {
                 if inp.shot_parity {
                     vm.animations.get("Fire_R")
@@ -1949,6 +4146,8 @@ impl World3DRenderer {
                 }
             } else {
                 vm.animations.get("Fire")
+                    .or_else(|| vm.animations.get("Use_Tool"))
+                    .or_else(|| vm.animations.get("Place"))
             };
             if let Some(anim) = fire_clip
                 && inp.firing_age_secs < anim.duration
@@ -1989,16 +4188,72 @@ impl World3DRenderer {
                 eval_tree(c, wm, nodes, trans, rots, scales, out);
             }
         }
-        let root_parent = Mat4::from_translation(Vec3::new(inp.sway_offset[0], inp.sway_offset[1], 0.0));
+        // Present the side profile of bulky equipment at rest. Move the
+        // whole rig, including both hands, and restore the authored ADS pose.
+        let rest = if inp.infantry.is_some() {
+            1.0 - inp.ads_t.clamp(0.0, 1.0)
+        } else { 0.0 };
+        let (right, down, turn) = match rig.as_str() {
+            "SHK" | "DESO" | "CLEG" | "FLAKT" => (0.32, 0.105, 0.16),
+            "E1" | "E2" | "SNIPE" | "VIRUS" | "GGI" | "GHOST" | "BORIS" => (0.235, 0.068, 0.115),
+            _ => (0.0, 0.0, 0.0),
+        };
+        let root_parent = Mat4::from_translation(Vec3::new(
+            inp.sway_offset[0] + right * rest, inp.sway_offset[1] - down * rest, 0.0,
+        )) * Mat4::from_rotation_y(turn * rest);
         for &r in &vm.roots {
             eval_tree(r, root_parent, &vm.nodes, &trans, &rots, &scales, &mut world_mats);
         }
 
-        let reloading_rocket_vm = (0.0..1.35).contains(&inp.firing_age_secs)
-            && matches!(key.as_str(), "V3" | "DRED" | "BSUB");
+        let pick_muzzle_pair = |list: &[(String, usize)]| -> (Option<usize>, Option<usize>) {
+            let find_pair = |a: &[&str], b: &[&str]| -> Option<(usize, usize)> {
+                let la = list.iter().find(|(n, _)| a.contains(&n.as_str())).map(|&(_, i)| i)?;
+                let lb = list.iter().find(|(n, _)| b.contains(&n.as_str())).map(|&(_, i)| i)?;
+                Some((la, lb))
+            };
+            if let Some((la, lb)) = find_pair(&["muzzle_l", "l_muzzle"], &["muzzle_r", "r_muzzle"])
+                .or_else(|| find_pair(&["emitter_l"], &["emitter_r"]))
+                .or_else(|| find_pair(&["launch_l"], &["launch_r"]))
+                .or_else(|| find_pair(&["emitter_0"], &["emitter_1"]))
+            {
+                return (Some(la), Some(lb));
+            }
+            let prim = list
+                .iter()
+                .find(|(n, _)| n == "muzzle")
+                .or_else(|| list.iter().find(|(n, _)| n.contains("muzzle")))
+                .or_else(|| list.iter().find(|(n, _)| n.contains("emitter")))
+                .or_else(|| list.iter().find(|(n, _)| n.contains("launch")))
+                .or_else(|| list.iter().find(|(n, _)| n.ends_with("_mount")))
+                .or_else(|| list.iter().find(|(n, _)| n == "sight"))
+                .map(|&(_, idx)| idx);
+            (prim, None)
+        };
+        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes);
+        if inp.infantry.is_some() && let Some(first) = prim_idx {
+            let left = sight_correction(world_mats[first]);
+            let right = alt_idx.map(|idx| sight_correction(world_mats[idx])).unwrap_or(left);
+            for (mat, node) in world_mats.iter_mut().zip(&vm.nodes) {
+                *mat = if node.right_mount { right } else { left } * *mat;
+            }
+        }
+
+        let reloading_rocket_vm = (0.0..1.35).contains(&inp.firing_age_secs) && is_missile_spawner;
         for (node_idx, node) in vm.nodes.iter().enumerate() {
-            if reloading_rocket_vm && vm.payload_nodes.contains(&node_idx) {
-                continue;
+            if is_missile_spawner
+                && let Some(&(_, slot_opt)) = vm.payload_nodes.iter().find(|&&(idx, _)| idx == node_idx)
+            {
+                let hidden = if let Some(ready_mask) = inp.payload_ready_mask {
+                    match slot_opt {
+                        Some(slot) => (ready_mask & (1 << slot)) == 0,
+                        None => ready_mask == 0,
+                    }
+                } else {
+                    reloading_rocket_vm
+                };
+                if hidden {
+                    continue;
+                }
             }
             let Some(m_idx) = node.mesh else {
                 continue;
@@ -2021,6 +4276,7 @@ impl World3DRenderer {
                 let inst = MeshInstanceGpu {
                     model: model_arr,
                     tint_alpha,
+                    house_rgb: [0., 0., 0., f32::from(prim.material) * 4.],
                 };
                 if prim.is_blend {
                     self.vm_blend_draws.push((m_idx, p_idx, inst));
@@ -2031,31 +4287,6 @@ impl World3DRenderer {
         }
 
         self.vm_sun_dir_view = inp.sun_dir_view;
-        let pick_muzzle_pair = |list: &[(String, usize)], parity: bool| -> (Option<usize>, Option<usize>) {
-            let find_pair = |a: &[&str], b: &[&str]| -> Option<(usize, usize)> {
-                let la = list.iter().find(|(n, _)| a.contains(&n.as_str())).map(|&(_, i)| i)?;
-                let lb = list.iter().find(|(n, _)| b.contains(&n.as_str())).map(|&(_, i)| i)?;
-                Some((la, lb))
-            };
-            if let Some((la, lb)) = find_pair(&["muzzle_l", "l_muzzle"], &["muzzle_r", "r_muzzle"])
-                .or_else(|| find_pair(&["emitter_l"], &["emitter_r"]))
-                .or_else(|| find_pair(&["launch_l"], &["launch_r"]))
-                .or_else(|| find_pair(&["emitter_0"], &["emitter_1"]))
-            {
-                return if parity { (Some(lb), Some(la)) } else { (Some(la), Some(lb)) };
-            }
-            let prim = list
-                .iter()
-                .find(|(n, _)| n == "muzzle")
-                .or_else(|| list.iter().find(|(n, _)| n.contains("muzzle")))
-                .or_else(|| list.iter().find(|(n, _)| n.contains("emitter")))
-                .or_else(|| list.iter().find(|(n, _)| n.contains("launch")))
-                .or_else(|| list.iter().find(|(n, _)| n.ends_with("_mount")))
-                .or_else(|| list.iter().find(|(n, _)| n == "sight"))
-                .map(|&(_, idx)| idx);
-            (prim, None)
-        };
-        let (prim_idx, alt_idx) = pick_muzzle_pair(&vm.muzzle_nodes, inp.shot_parity);
         if let Some(m_idx) = prim_idx
             && let Some(mat) = world_mats.get(m_idx)
         {
@@ -2136,29 +4367,235 @@ fn cell_corners_world_y(cell_level: f32, slope_type: u8) -> [f32; 4] {
     RAMP_LEVEL_OFFSETS[idx].map(|d| (cell_level + d) * ELEVATION_TO_WORLD)
 }
 
+// Each half of a TMP diamond is 30 pixels across. Its upper-left edge
+// runs SW -> NW, upper-right NW -> NE. The wall is painted on the LOW
+// cell above that edge, not in the middle of the plateau texture.
+#[derive(Clone, Copy)]
+struct RockFace {
+    uv: crate::render::tile_atlas::TileUV,
+    start: usize,
+    height: f32,
+}
+
+fn tile_pixel(uv: &crate::render::tile_atlas::TileUV, x: f32, y: f32) -> [f32; 2] {
+    let pixel = [x, y];
+    std::array::from_fn(|i| {
+        let size = uv.pixel_size[i].max(1.0);
+        let local = (pixel[i] - uv.draw_offset[i]).clamp(0.5, size - 0.5);
+        uv.uv_origin[i] + uv.uv_size[i] * local / size
+    })
+}
+
+impl RockFace {
+    fn sample(self, t: f32, rise: f32) -> [f32; 2] {
+        let x = self.start as f32 + (30.0 * t).clamp(0.5, 29.5);
+        let edge = ((x - 30.0).abs() * 0.5).floor();
+        let h = self.height.max(1.0);
+        tile_pixel(&self.uv, x, edge - 0.5 - rise * (h - 1.0))
+    }
+}
+
+// For a reverse view, where the isometric art has no painted rear wall,
+// reuse a complete face from a rock tile in the current theater.
+fn map_rock_face(
+    grid: &TerrainGrid, live: Option<&ResolvedTerrainGrid>, atlas: &TileAtlas,
+) -> Option<RockFace> {
+    let rt = live?;
+    for cell in &grid.cells {
+        let Some(c) = rt.cell(cell.rx, cell.ry) else { continue };
+        if c.slope_type != 0 || c.land_type != crate::rules::terrain_rules::LandType::Rock as u8 {
+            continue;
+        }
+        let (tile_id, sub_tile) = rt.presentation_tile(c);
+        let key = TileKey { tile_id, sub_tile, variant: rt.tactical_draw_variant(cell.rx, cell.ry).unwrap_or(c.variant) };
+        let Some(profile) = atlas.relief(key) else { continue };
+        for start in [0, 30] {
+            let height = *profile[start..start+30].iter().min()?;
+            if height >= 45 {
+                return Some(RockFace { uv: atlas.get_uv(key)?, start, height: f32::from(height) });
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_tmp_edge(
+    vertices: &mut Vec<TerrainVertex>, indices: &mut Vec<u32>,
+    a: Vec3, b: Vec3, high: [f32; 2], inward: Vec3,
+    uv: crate::render::tile_atlas::TileUV, start: usize, strip: Option<&[u8]>,
+    reverse: Option<RockFace>, tint: [f32; 3], fallback: [f32; 2],
+) {
+    // A TMP silhouette includes pixels that overlap neighboring diamonds.
+    // Only the map can create a height discontinuity. For crossing ramps,
+    // each cell owns exactly the part of the edge for which it is lower.
+    let da = high[0] - a.y;
+    let db = high[1] - b.y;
+    if da.max(db) <= 0.0001 {
+        return;
+    }
+    let start_t = if da < 0.0 { da / (da - db) } else { 0.0 };
+    let end_t = if db < 0.0 { da / (da - db) } else { 1.0 };
+    let required = da.max(db) * HEIGHT_STEP / ELEVATION_TO_WORLD;
+    // Never stretch a thin snow cap or a few isolated columns over a cliff.
+    // Choose a single continuous atlas region for both triangles.
+    let own = strip.and_then(|line| {
+        let height = f32::from(*line.iter().min()?);
+        (height >= 6.0 && height >= required * 0.72).then_some(RockFace {
+            uv, start, height: height.min(required.max(6.0)),
+        })
+    });
+    let face = own.or(reverse);
+    let normal = (inward + Vec3::Y * 0.42).normalize().to_array();
+    let mut edge = |t: f32| {
+        let foot = a.lerp(b, t);
+        let height = (da + (db - da) * t).max(0.0);
+        let mut top = foot;
+        top.y = high[0] + (high[1] - high[0]) * t;
+        let lower = vertices.len() as u32;
+        for (pos, amount) in [(foot, 0.0), (top, 1.0)] {
+            if amount > 0.0 && height <= 0.0001 {
+                return (lower, lower);
+            }
+            let tex = if let Some(face) = face {
+                // Anchor to the foot even where a ramp tapers to zero.
+                face.sample(t, amount * height / da.max(db))
+            } else {
+                tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * amount)
+            };
+            vertices.push(TerrainVertex {
+                pos: pos.into(), normal, uv: tex, tint, fallback_uv: fallback, water: [0.; 2],
+            });
+        }
+        (lower, lower + 1)
+    };
+    let (l, lt) = edge(start_t);
+    let (r, rt) = edge(end_t);
+    if r != rt {
+        indices.extend_from_slice(&[l, r, rt]);
+    }
+    if l != lt {
+        indices.extend_from_slice(&[l, rt, lt]);
+    }
+}
+
+/// Project a cell's `[NW, NE, SE, SW]` corners into its RA2 isometric `TileUV` region.
+fn clear_tile_diamond_uvs(u: &crate::render::tile_atlas::TileUV) -> ([[f32; 2]; 4], [f32; 2]) {
+    let pw = u.pixel_size[0].max(TILE_WIDTH);
+    let ph = u.pixel_size[1].max(TILE_HEIGHT);
+    let px_to_atlas = |dx: f32, dy: f32| -> [f32; 2] {
+        let uu = ((dx - u.draw_offset[0]) / pw).clamp(0.02, 0.98);
+        let vv = ((dy - u.draw_offset[1]) / ph).clamp(0.02, 0.98);
+        [u.uv_origin[0] + uu * u.uv_size[0], u.uv_origin[1] + vv * u.uv_size[1]]
+    };
+    let cx = TILE_WIDTH * 0.5;
+    let cy = TILE_HEIGHT * 0.5;
+    let keep = 0.74_f32;
+    let raw = [
+        [TILE_WIDTH * 0.5, 0.0],
+        [TILE_WIDTH, TILE_HEIGHT * 0.5],
+        [TILE_WIDTH * 0.5, TILE_HEIGHT],
+        [0.0, TILE_HEIGHT * 0.5],
+    ];
+    let corners = raw.map(|[dx, dy]| px_to_atlas(cx + (dx - cx) * keep, cy + (dy - cy) * keep));
+    (corners, px_to_atlas(cx, cy))
+}
+
+/// Sloped TMP tiles shift corners vertically by `-RAMP_LEVEL_OFFSETS[slope] * HEIGHT_STEP`,
+/// so sampling along the flat `[0..TILE_WIDTH, 0..TILE_HEIGHT]` diamond clips half the slope
+/// or hits transparent / key-blue pixels (`fs_terrain` fallback).
+fn terrain_cell_uv_coords(
+    uv: &crate::render::tile_atlas::TileUV,
+    slope_type: u8,
+    clear_fallback_uvs: [[f32; 2]; 4],
+) -> ([[f32; 2]; 4], [f32; 2], [[f32; 2]; 4]) {
+    let pw = uv.pixel_size[0].max(TILE_WIDTH);
+    let ph = uv.pixel_size[1].max(TILE_HEIGHT);
+    let px_to_atlas = |dx: f32, dy: f32| -> [f32; 2] {
+        let u = ((dx - uv.draw_offset[0]) / pw).clamp(0.015, 0.985);
+        let v = ((dy - uv.draw_offset[1]) / ph).clamp(0.015, 0.985);
+        [
+            uv.uv_origin[0] + u * uv.uv_size[0],
+            uv.uv_origin[1] + v * uv.uv_size[1],
+        ]
+    };
+
+    let ramp_idx = if (slope_type as usize) < RAMP_LEVEL_OFFSETS.len() {
+        slope_type as usize
+    } else {
+        0
+    };
+    let [h_nw, h_ne, h_se, h_sw] = RAMP_LEVEL_OFFSETS[ramp_idx];
+    let has_ramp = ramp_idx != 0;
+
+    let raw_corners = [
+        [TILE_WIDTH * 0.5, -h_nw * HEIGHT_STEP],
+        [TILE_WIDTH, TILE_HEIGHT * 0.5 - h_ne * HEIGHT_STEP],
+        [TILE_WIDTH * 0.5, TILE_HEIGHT - h_se * HEIGHT_STEP],
+        [0.0, TILE_HEIGHT * 0.5 - h_sw * HEIGHT_STEP],
+    ];
+    let cx = (raw_corners[0][0] + raw_corners[1][0] + raw_corners[2][0] + raw_corners[3][0]) * 0.25;
+    let cy = (raw_corners[0][1] + raw_corners[1][1] + raw_corners[2][1] + raw_corners[3][1]) * 0.25;
+    let min_y = raw_corners.iter().map(|c| c[1]).fold(f32::INFINITY, f32::min);
+    let max_y = raw_corners
+        .iter()
+        .map(|c| c[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let span_y = max_y - min_y;
+
+    let is_extra_tile = uv.draw_offset[1].abs() > 0.5 || ph > 32.0;
+    let tile_fits_ramp = min_y >= uv.draw_offset[1] - 2.0 && max_y <= uv.draw_offset[1] + ph + 2.0;
+    if has_ramp && (span_y < 3.0 || !tile_fits_ramp) {
+        // Flat artwork reused on a sloped cell is already packed as a diamond.
+        // Map that diamond onto the geometry without projecting it a second time.
+        let (own_uvs, own_mid) = clear_tile_diamond_uvs(uv);
+        return (own_uvs, own_mid, clear_fallback_uvs);
+    }
+
+    let keep = if has_ramp {
+        if span_y <= 16.0 { 0.90 } else { 0.97 }
+    } else if is_extra_tile {
+        0.96
+    } else {
+        0.94
+    };
+    let corner_uvs = raw_corners.map(|[dx, dy]| {
+        let sx = cx + (dx - cx) * keep;
+        let sy = cy + (dy - cy) * keep;
+        px_to_atlas(sx, sy)
+    });
+    let mid_uv = px_to_atlas(cx, cy);
+    // Always use per-vertex textured ground fallback UVs (`clear_fallback_uvs`) on
+    // sloped / extra-cutout tiles so transparent TMP corners never turn into flat
+    // single-texel monotone triangles.
+    let fallback_uvs = if has_ramp || is_extra_tile {
+        clear_fallback_uvs
+    } else {
+        [mid_uv; 4]
+    };
+    (corner_uvs, mid_uv, fallback_uvs)
+}
+
 fn build_terrain_mesh_buffers(
     device: &wgpu::Device,
     grid: &TerrainGrid,
     live_terrain: Option<&ResolvedTerrainGrid>,
     lighting: Option<&CellLightGrid>,
     tile_atlas: &TileAtlas,
-) -> Option<(wgpu::Buffer, wgpu::Buffer, u32)> {
+) -> Option<(wgpu::Buffer, wgpu::Buffer, u32, WaterField)> {
+    let water = WaterField::new(live_terrain, grid);
     let mut vertices: Vec<TerrainVertex> = Vec::with_capacity(grid.cells.len() * 6);
     let mut indices: Vec<u32> = Vec::with_capacity(grid.cells.len() * 10);
 
-    let clear_fallback_uv = tile_atlas
+    let (clear_fallback_uvs, clear_fallback_mid) = tile_atlas
         .get_uv(TileKey {
             tile_id: 0,
             sub_tile: 0,
             variant: 0,
         })
-        .map_or([0.0, 0.0], |u| {
-            [
-                u.uv_origin[0] + 0.5 * u.uv_size[0],
-                u.uv_origin[1] + 0.5 * u.uv_size[1],
-            ]
-        });
+        .map_or(([[0.0, 0.0]; 4], [0.0, 0.0]), |u| clear_tile_diamond_uvs(&u));
 
+    let reverse = map_rock_face(grid, live_terrain, tile_atlas);
     for cell in &grid.cells {
         let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
         let (tile_id, sub_tile, variant, level, slope_type) = match (live_terrain, live) {
@@ -2176,58 +4613,14 @@ fn build_terrain_mesh_buffers(
             ),
         };
 
-        let uv = tile_atlas
-            .get_uv(TileKey {
-                tile_id,
-                sub_tile,
-                variant,
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id: cell.tile_id,
-                    sub_tile: cell.sub_tile,
-                    variant: cell.variant,
-                })
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id,
-                    sub_tile,
-                    variant: 0,
-                })
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id: cell.tile_id,
-                    sub_tile: cell.sub_tile,
-                    variant: 0,
-                })
-            })
-            .or_else(|| {
-                tile_atlas.get_uv(TileKey {
-                    tile_id: 0,
-                    sub_tile: 0,
-                    variant: 0,
-                })
-            });
-        let Some(uv) = uv else {
+        let Some((key, uv)) = [
+            TileKey { tile_id, sub_tile, variant },
+            TileKey { tile_id: cell.tile_id, sub_tile: cell.sub_tile, variant: cell.variant },
+            TileKey { tile_id, sub_tile, variant: 0 },
+            TileKey { tile_id: cell.tile_id, sub_tile: cell.sub_tile, variant: 0 },
+            TileKey { tile_id: 0, sub_tile: 0, variant: 0 },
+        ].into_iter().find_map(|key| tile_atlas.get_uv(key).map(|uv| (key, uv))) else {
             continue;
-        };
-
-        let pw = uv.pixel_size[0].max(TILE_WIDTH);
-        let ph = uv.pixel_size[1].max(TILE_HEIGHT);
-        let u0 = ((-uv.draw_offset[0]).max(0.0) / pw).clamp(0.0, 1.0);
-        let u1 = (((-uv.draw_offset[0]) + TILE_WIDTH) / pw).clamp(0.0, 1.0);
-        let v0 = ((-uv.draw_offset[1]).max(0.0) / ph).clamp(0.0, 1.0);
-        let v1 = (((-uv.draw_offset[1]) + TILE_HEIGHT) / ph).clamp(0.0, 1.0);
-
-        let uv_map = |nu: f32, nv: f32| -> [f32; 2] {
-            let u = u0 + (u1 - u0) * nu;
-            let v = v0 + (v1 - v0) * nv;
-            [
-                uv.uv_origin[0] + u * uv.uv_size[0],
-                uv.uv_origin[1] + v * uv.uv_size[1],
-            ]
         };
 
         let tint = lighting.map_or(cell.tint, |l| l.terrain_tile_tint_at((cell.rx, cell.ry)));
@@ -2248,36 +4641,78 @@ fn build_terrain_mesh_buffers(
         }
         let n_arr = [n.x, n.y, n.z];
 
-        // On flat normal diamonds, map slightly inset diamond corners; on slopes/cliffs keep interior
-        // UVs and rely on clear_fallback_uv in fs_terrain so no transparent corner becomes a black hole.
-        let is_sloped_or_extra = slope_type != 0 || uv.draw_offset[1] != 0.0 || ph > 32.0;
-        let (uv_nw, uv_ne, uv_se, uv_sw) = if is_sloped_or_extra {
-            (
-                uv_map(0.5, 0.25),
-                uv_map(0.75, 0.5),
-                uv_map(0.5, 0.75),
-                uv_map(0.25, 0.5),
-            )
-        } else {
-            (
-                uv_map(0.5, 0.08),
-                uv_map(0.92, 0.5),
-                uv_map(0.5, 0.92),
-                uv_map(0.08, 0.5),
-            )
-        };
-        let fallback_uv = if is_sloped_or_extra {
-            clear_fallback_uv
-        } else {
-            uv_map(0.5, 0.5)
-        };
+        let (mut cell_clear_uvs, mut cell_clear_mid) = tile_atlas
+            .get_uv(TileKey {
+                tile_id: 0,
+                sub_tile: 0,
+                variant,
+            })
+            .map_or((clear_fallback_uvs, clear_fallback_mid), |cu| {
+                clear_tile_diamond_uvs(&cu)
+            });
+        use crate::rules::terrain_rules::LandType;
+        if slope_type != 0
+            && live.is_some_and(|c| c.land_type == LandType::Road as u8)
+            && let Some(terrain) = live_terrain
+        {
+            // A transparent shoulder must fall back to connected road art, not
+            // a grass diamond. Prefer the axis of the ramp and a flat neighbor.
+            let [nw, ne, se, sw] = corners;
+            let along_x = (ne + se - nw - sw).abs() >= (sw + se - nw - ne).abs();
+            let (dx, dz) = if along_x { (1_i32, 0_i32) } else { (0, 1) };
+            let offsets = [
+                (dx, dz),
+                (-dx, -dz),
+                (2 * dx, 2 * dz),
+                (-2 * dx, -2 * dz),
+                (3 * dx, 3 * dz),
+                (-3 * dx, -3 * dz),
+                (dz, dx),
+                (-dz, -dx),
+            ];
+            for (dx, dz) in offsets {
+                let x = u16::try_from(i32::from(cell.rx) + dx).ok();
+                let z = u16::try_from(i32::from(cell.ry) + dz).ok();
+                let Some(road) = x
+                    .zip(z)
+                    .and_then(|(x, z)| terrain.cell(x, z))
+                    .filter(|c| c.slope_type == 0 && c.land_type == LandType::Road as u8)
+                else {
+                    continue;
+                };
+                let (tile_id, sub_tile) = terrain.presentation_tile(road);
+                let variant = terrain
+                    .tactical_draw_variant(road.rx, road.ry)
+                    .unwrap_or(road.variant);
+                if let Some(road_uv) = tile_atlas
+                    .get_uv(TileKey {
+                        tile_id,
+                        sub_tile,
+                        variant,
+                    })
+                    .or_else(|| {
+                        tile_atlas.get_uv(TileKey {
+                            tile_id,
+                            sub_tile,
+                            variant: 0,
+                        })
+                    })
+                {
+                    (cell_clear_uvs, cell_clear_mid) = clear_tile_diamond_uvs(&road_uv);
+                    break;
+                }
+            }
+        }
+        let ([uv_nw, uv_ne, uv_se, uv_sw], _cell_mid_uv, [fb_nw, fb_ne, fb_se, fb_sw]) =
+            terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
+        let wet = water.corners(cell.rx, cell.ry, live);
         let base_idx = vertices.len() as u32;
         vertices.extend_from_slice(&[
-            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv },
-            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv },
-            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv },
-            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv },
+            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
+            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne, water: wet[1] },
+            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se, water: wet[2] },
+            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw, water: wet[3] },
         ]);
         indices.extend_from_slice(&[
             base_idx, base_idx + 1, base_idx + 2,
@@ -2299,35 +4734,18 @@ fn build_terrain_mesh_buffers(
             let c = rt.cell(rx, ry)?;
             Some((
                 cell_corners_world_y(f32::from(c.level as i8), c.slope_type),
-                c.land_type,
+                if water.is_water(rx, ry) { crate::rules::terrain_rules::LandType::Water as u8 } else { c.land_type },
                 is_bridge_like_cell(c),
             ))
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
-        let cell_mid_uv = uv_map(0.5, 0.5);
-        let cliff_tex_top = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
-            [
-                uv.uv_origin[0] + (u0 + (u1 - u0) * 0.35) * uv.uv_size[0],
-                uv.uv_origin[1] + (v0 * 0.45).max(0.08) * uv.uv_size[1],
-            ]
+        let cell_is_water = water.is_water(cell.rx, cell.ry);
+        // Ramps already project their extra pixels onto the sloping surface.
+        let profile = if slope_type == 0 && !cell_is_bridge {
+            tile_atlas.relief(key)
         } else {
-            uv_map(0.36, 0.36)
+            None
         };
-        let cliff_tex_bot = if ph > 32.0 || uv.draw_offset[1] < -1.0 {
-            [
-                uv.uv_origin[0] + (u0 + (u1 - u0) * 0.65) * uv.uv_size[0],
-                uv.uv_origin[1] + (v0 + (v1 - v0) * 0.35).min(0.88) * uv.uv_size[1],
-            ]
-        } else {
-            uv_map(0.64, 0.64)
-        };
-        let cliff_fb = if is_sloped_or_extra {
-            cell_mid_uv
-        } else {
-            clear_fallback_uv
-        };
-
-        // Beveled, multi-tier rocky cliff & shoreline skirts when adjacent cells drop below this edge
         let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), (usize, usize), Vec3); 4] = [
             // North edge (NW -> NE) meets (rx, ry - 1) SE/SW
             (
@@ -2361,217 +4779,25 @@ fn build_terrain_mesh_buffers(
             ),
         ];
 
-        for (edge_idx, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
-            let (low_a, low_b, adj_water, adj_bridge) = match adj {
-                Some((nc, lt, is_br)) => (nc[la].min(a.y), nc[lb].min(b.y), is_water_land(lt), is_br),
-                None => (
-                    (level * ELEVATION_TO_WORLD - 2.0).min(a.y),
-                    (level * ELEVATION_TO_WORLD - 2.0).min(b.y),
-                    false,
-                    false,
-                ),
+        for (side, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
+            let (a, b, high, can_use_rock) = if let Some((nc, land, bridge)) = adj {
+                (a, b, [nc[la], nc[lb]], !bridge && !cell_is_bridge
+                    && !cell_is_water && !is_water_land(land))
+            } else {
+                // Close the exterior below the map, including the ends of ramp edges.
+                let y = level * ELEVATION_TO_WORLD - 2.0;
+                (Vec3::new(a.x,y,a.z), Vec3::new(b.x,y,b.z), [a.y,b.y], false)
             };
-            let drop_a = a.y - low_a;
-            let drop_b = b.y - low_b;
-            let max_drop = drop_a.max(drop_b);
-            let skip_crags = cell_is_bridge || adj_bridge || (adj_water && max_drop < 1.05);
-            if max_drop > 0.02 {
-                if max_drop >= 0.35 && !skip_crags {
-                    // Protruding 3D rocky crag outcrops along steep cliff edges matching cliff rim textures.
-                    let mut h: u32 = u32::from(cell.rx)
-                        .wrapping_mul(73_856_093)
-                        ^ u32::from(cell.ry).wrapping_mul(19_349_663)
-                        ^ (edge_idx as u32).wrapping_mul(83_492_791);
-                    h ^= h >> 13;
-                    h = h.wrapping_mul(1_274_126_177);
-                    let r1 = ((h & 0xFF) as f32) / 255.0;
-                    let r2 = (((h >> 8) & 0xFF) as f32) / 255.0;
-                    let r3 = (((h >> 16) & 0xFF) as f32) / 255.0;
-                    let r4 = (((h >> 24) & 0xFF) as f32) / 255.0;
-
-                    let t1 = 0.26 + r1 * 0.14;
-                    let t2 = 0.58 + r2 * 0.14;
-                    let jut1 = 0.20 + r3 * 0.18;
-                    let jut2 = 0.18 + r4 * 0.18;
-                    let up1 = 0.22 + r2 * 0.12;
-                    let up2 = 0.18 + r1 * 0.12;
-
-                    let low1 = low_a + (low_b - low_a) * t1;
-                    let low2 = low_a + (low_b - low_a) * t2;
-                    let p1_base = a.lerp(b, t1);
-                    let p2_base = a.lerp(b, t2);
-                    let in1 = p1_base - wall_n * 0.20;
-                    let in2 = p2_base - wall_n * 0.18;
-                    let p1 = p1_base + wall_n * jut1 + Vec3::Y * up1;
-                    let p2 = p2_base + wall_n * jut2 + Vec3::Y * up2;
-
-                    let d1 = (p1.y - low1).max(0.05);
-                    let d2 = (p2.y - low2).max(0.05);
-                    // Keep edge endpoints a/b strictly at grid corners so neighboring cliff faces
-                    // share exact boundary vertices with zero vertical cracks/seams.
-                    let a_ledge = Vec3::new(a.x, a.y - drop_a * 0.34, a.z);
-                    let p1_ledge = Vec3::new(
-                        p1_base.x + wall_n.x * (jut1 + 0.08),
-                        p1.y - d1 * 0.34,
-                        p1_base.z + wall_n.z * (jut1 + 0.08),
-                    );
-                    let p2_ledge = Vec3::new(
-                        p2_base.x + wall_n.x * (jut2 + 0.07),
-                        p2.y - d2 * 0.34,
-                        p2_base.z + wall_n.z * (jut2 + 0.07),
-                    );
-                    let b_ledge = Vec3::new(b.x, b.y - drop_b * 0.34, b.z);
-                    let a_bot = Vec3::new(a.x, low_a, a.z);
-                    let p1_bot = Vec3::new(
-                        p1_base.x + wall_n.x * (jut1 * 0.70),
-                        low1,
-                        p1_base.z + wall_n.z * (jut1 * 0.70),
-                    );
-                    let p2_bot = Vec3::new(
-                        p2_base.x + wall_n.x * (jut2 * 0.70),
-                        low2,
-                        p2_base.z + wall_n.z * (jut2 * 0.70),
-                    );
-                    let b_bot = Vec3::new(b.x, low_b, b.z);
-
-                    let (rim_tint, mid_tint, bot_tint) = if ph <= 32.0 {
-                        (
-                            [tint[0] * 0.84, tint[1] * 0.74, tint[2] * 0.65],
-                            [tint[0] * 0.58, tint[1] * 0.41, tint[2] * 0.37],
-                            if adj_water {
-                                [tint[0] * 0.52 + 0.08, tint[1] * 0.48 + 0.09, tint[2] * 0.50 + 0.13]
-                            } else {
-                                [tint[0] * 0.41, tint[1] * 0.30, tint[2] * 0.28]
-                            },
-                        )
-                    } else {
-                        (
-                            [tint[0] * 0.90, tint[1] * 0.89, tint[2] * 0.88],
-                            [tint[0] * 0.72, tint[1] * 0.71, tint[2] * 0.70],
-                            if adj_water {
-                                [tint[0] * 0.64 + 0.08, tint[1] * 0.70 + 0.10, tint[2] * 0.78 + 0.14]
-                            } else {
-                                [tint[0] * 0.52, tint[1] * 0.51, tint[2] * 0.50]
-                            },
-                        )
-                    };
-                    let uv_top_l = cliff_tex_top;
-                    let uv_top_1 = [
-                        cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t1,
-                        cliff_tex_top[1],
-                    ];
-                    let uv_top_2 = [
-                        cliff_tex_top[0] + (cliff_tex_bot[0] - cliff_tex_top[0]) * t2,
-                        cliff_tex_top[1],
-                    ];
-                    let uv_top_r = [cliff_tex_bot[0], cliff_tex_top[1]];
-                    let uv_bot_l = [cliff_tex_top[0], cliff_tex_bot[1]];
-                    let uv_bot_1 = [uv_top_1[0], cliff_tex_bot[1]];
-                    let uv_bot_2 = [uv_top_2[0], cliff_tex_bot[1]];
-                    let uv_bot_r = cliff_tex_bot;
-
-                    // 1. Protruding volumetric 3D rock crag ridge connecting cliff terrace (a, in1, in2, b)
-                    //    outward and upward (~half-tank height) to crag peaks (a, p1, p2, b)
-                    let back_n = (Vec3::Y * 0.90 - wall_n * 0.44).normalize();
-                    let s_back = vertices.len() as u32;
-                    vertices.extend_from_slice(&[
-                        TerrainVertex { pos: a.into(), normal: back_n.into(), uv: uv_top_l, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: in1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: in2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b.into(), normal: back_n.into(), uv: uv_top_r, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: p1.into(), normal: back_n.into(), uv: uv_top_1, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: p2.into(), normal: back_n.into(), uv: uv_top_2, tint: rim_tint, fallback_uv: cliff_fb },
-                    ]);
-                    indices.extend_from_slice(&[
-                        s_back, s_back + 4, s_back + 1,
-                        s_back + 1, s_back + 4, s_back + 5,
-                        s_back + 1, s_back + 5, s_back + 2,
-                        s_back + 2, s_back + 5, s_back + 3,
-                    ]);
-
-                    // 2. Three faceted crag wall spans down to strata ledge & cliff base
-                    let spans = [
-                        (a, p1, a_ledge, p1_ledge, a_bot, p1_bot, uv_top_l, uv_top_1, uv_bot_l, uv_bot_1),
-                        (p1, p2, p1_ledge, p2_ledge, p1_bot, p2_bot, uv_top_1, uv_top_2, uv_bot_1, uv_bot_2),
-                        (p2, b, p2_ledge, b_ledge, p2_bot, b_bot, uv_top_2, uv_top_r, uv_bot_2, uv_bot_r),
-                    ];
-                    for (t0, t1v, l0, l1, b0, b1, uvt0, uvt1, uvb0, uvb1) in spans {
-                        let tangent = (t1v - t0).normalize_or(Vec3::X);
-                        let face_upper_n = (t1v - t0).cross(l0 - t0).normalize_or(wall_n);
-                        let upper_n = if face_upper_n.dot(wall_n) < 0.0 {
-                            -face_upper_n
-                        } else {
-                            face_upper_n
-                        };
-                        let upper_n = (upper_n * 0.82 + Vec3::Y * 0.35 + tangent * 0.05).normalize();
-                        let lower_n = (wall_n * 0.90 - Vec3::Y * 0.18 + (b1 - b0).normalize_or(tangent) * 0.12).normalize();
-                        let s = vertices.len() as u32;
-                        vertices.extend_from_slice(&[
-                            TerrainVertex { pos: t0.into(), normal: upper_n.into(), uv: uvt0, tint: rim_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: t1v.into(), normal: upper_n.into(), uv: uvt1, tint: rim_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: l1.into(), normal: upper_n.into(), uv: uvb1, tint: mid_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: l0.into(), normal: upper_n.into(), uv: uvb0, tint: mid_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: b1.into(), normal: lower_n.into(), uv: uvt1, tint: bot_tint, fallback_uv: cliff_fb },
-                            TerrainVertex { pos: b0.into(), normal: lower_n.into(), uv: uvt0, tint: bot_tint, fallback_uv: cliff_fb },
-                        ]);
-                        indices.extend_from_slice(&[
-                            s, s + 1, s + 2, s, s + 2, s + 3,
-                            s + 3, s + 2, s + 4, s + 3, s + 4, s + 5,
-                        ]);
-                    }
-                } else if max_drop >= 0.22 {
-                    // Beveled rocky cliff edge + mid strata ledge + dark base contact (corner-welded XZ)
-                    let top_lip_n = (wall_n * 0.72 + Vec3::Y * 0.69).normalize();
-                    let mid_face_n = (wall_n * 0.96 + Vec3::Y * 0.28).normalize();
-                    let lower_face_n = (wall_n * 0.94 - Vec3::Y * 0.16).normalize();
-                    let a_ledge = Vec3::new(a.x, a.y - drop_a * 0.34, a.z);
-                    let b_ledge = Vec3::new(b.x, b.y - drop_b * 0.34, b.z);
-                    let a_bot = Vec3::new(a.x, low_a, a.z);
-                    let b_bot = Vec3::new(b.x, low_b, b.z);
-
-                    let (rim_tint, mid_tint, bot_tint) = (
-                        [tint[0] * 0.90, tint[1] * 0.89, tint[2] * 0.88],
-                        [tint[0] * 0.72, tint[1] * 0.71, tint[2] * 0.70],
-                        if adj_water {
-                            [tint[0] * 0.64 + 0.08, tint[1] * 0.70 + 0.10, tint[2] * 0.78 + 0.14]
-                        } else {
-                            [tint[0] * 0.52, tint[1] * 0.51, tint[2] * 0.50]
-                        },
-                    );
-                    let uv_l0 = cliff_tex_top;
-                    let uv_r0 = [cliff_tex_bot[0], cliff_tex_top[1]];
-                    let uv_r1 = cliff_tex_bot;
-                    let uv_l1 = [cliff_tex_top[0], cliff_tex_bot[1]];
-                    let s = vertices.len() as u32;
-                    vertices.extend_from_slice(&[
-                        TerrainVertex { pos: a.into(), normal: top_lip_n.into(), uv: uv_l0, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b.into(), normal: top_lip_n.into(), uv: uv_r0, tint: rim_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b_ledge.into(), normal: mid_face_n.into(), uv: uv_r1, tint: mid_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: a_ledge.into(), normal: mid_face_n.into(), uv: uv_l1, tint: mid_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: b_bot.into(), normal: lower_face_n.into(), uv: uv_r0, tint: bot_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: a_bot.into(), normal: lower_face_n.into(), uv: uv_l0, tint: bot_tint, fallback_uv: cliff_fb },
-                    ]);
-                    indices.extend_from_slice(&[
-                        s, s + 1, s + 2, s, s + 2, s + 3,
-                        s + 3, s + 2, s + 4, s + 3, s + 4, s + 5,
-                    ]);
-                } else {
-                    let cliff_tint = if adj_water {
-                        [tint[0] * 0.76 + 0.06, tint[1] * 0.82 + 0.08, tint[2] * 0.88 + 0.12]
-                    } else {
-                        [tint[0] * 0.70, tint[1] * 0.69, tint[2] * 0.68]
-                    };
-                    let wn = [wall_n.x, wall_n.y, wall_n.z];
-                    let s = vertices.len() as u32;
-                    vertices.extend_from_slice(&[
-                        TerrainVertex { pos: [a.x, a.y, a.z], normal: wn, uv: cliff_tex_top, tint: cliff_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: [b.x, b.y, b.z], normal: wn, uv: cliff_tex_top, tint: cliff_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: [b.x, low_b, b.z], normal: wn, uv: cliff_tex_bot, tint: cliff_tint, fallback_uv: cliff_fb },
-                        TerrainVertex { pos: [a.x, low_a, a.z], normal: wn, uv: cliff_tex_bot, tint: cliff_tint, fallback_uv: cliff_fb },
-                    ]);
-                    indices.extend_from_slice(&[s, s + 1, s + 2, s, s + 2, s + 3]);
-                }
-            }
+            let start = if side == 0 { 30 } else { 0 };
+            let strip = match side {
+                0 | 3 if adj.is_some() => profile.map(|line| &line[start..start+30]),
+                _ => None,
+            };
+            let inward = if adj.is_some() { -wall_n } else { wall_n };
+            append_tmp_edge(
+                &mut vertices, &mut indices, a, b, high, inward, uv, start, strip,
+                if can_use_rock { reverse } else { None }, tint, cell_clear_mid,
+            );
         }
     }
 
@@ -2588,89 +4814,266 @@ fn build_terrain_mesh_buffers(
         contents: bytemuck::cast_slice(&indices),
         usage: wgpu::BufferUsages::INDEX,
     });
-    Some((vbuf, ibuf, indices.len() as u32))
+    Some((vbuf, ibuf, indices.len() as u32, water))
 }
 
-fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVoxelMesh> {
-    let sx = usize::from(limb.size_x);
-    let sy = usize::from(limb.size_y);
-    let sz = usize::from(limb.size_z);
-    if sx == 0 || sy == 0 || sz == 0 || limb.voxels.is_empty() {
-        return None;
+// A second tier for evicted VXL poses. Cache the greedy mesher's integer
+// rectangles, not the much larger voxel grid or expanded GPU streams.
+// Each axis has at most 255 cells (VXL dimensions are bytes). Endpoints
+// include 255. Re-expansion uses the same winding, scales and normal table.
+const POSE_RAM_LIMIT: usize = 192 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const CLOSE_RAM_LIMIT: usize = 64 * 1024 * 1024;
+
+// Sparse mesh-baked actors retain facial detail at eye level.
+fn overview_pose_limit(key: &str) -> usize {
+    if key.starts_with(CAST_PREFIX) {
+        48
+    } else if key.strip_prefix("INFANTRY_POSES/").is_some_and(|k|
+        ["SHP8_", "SEA_", "FBX_", "PACK_", "CIV1_", "CIV2_", "CIV3_"]
+            .iter().any(|id| k.starts_with(id)))
+    {
+        128
+    } else {
+        80
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PoseQuad {
+    key: u16,
+    face: u8,
+    plane: u8,
+    u0: u8,
+    u1: u8,
+    v0: u8,
+    v1: u8,
+}
+
+impl PoseQuad {
+    fn emit(self, scales: [f32; 3], normals_mode: u8, vertices: &mut Vec<VoxelVertex>, indices: &mut Vec<u32>) {
+        let d = usize::from(self.face / 2);
+        let positive = self.face & 1 != 0;
+        let [u, v] = [[1, 2], [0, 2], [0, 1]][d];
+        let color_index = u32::from(self.key >> 8);
+        let n = vxl_normals::get_normal(normals_mode, self.key as u8);
+        let normal = if n.length_squared() > 0.001 {
+            n.to_array()
+        } else {
+            let mut fallback = [0.; 3];
+            fallback[d] = if positive { 1. } else { -1. };
+            fallback
+        };
+        let x0 = f32::from(self.u0) * scales[u];
+        let x1 = f32::from(self.u1) * scales[u];
+        let mut y0 = f32::from(self.v0) * scales[v];
+        let mut y1 = f32::from(self.v1) * scales[v];
+        if positive == (d == 1) {
+            std::mem::swap(&mut y0, &mut y1);
+        }
+        let base = vertices.len() as u32;
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let mut pos = [0.; 3];
+            pos[d] = f32::from(self.plane) * scales[d];
+            pos[u] = x;
+            pos[v] = y;
+            vertices.push(VoxelVertex { pos, normal, color_index });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+struct PoseLimb {
+    quads: Box<[PoseQuad]>,
+    scales: [f32; 3],
+    normals_mode: u8,
+    twin_rail_tips: Option<[Vec3; 2]>,
+    local_bounds: ([f32; 3], [f32; 3]),
+}
+
+impl PoseLimb {
+    fn expand(&self, palette: Option<&[u32; 256]>) -> PreparedVoxelMesh {
+        let mut vertices = Vec::with_capacity(self.quads.len() * 4);
+        let mut indices = Vec::with_capacity(self.quads.len() * 6);
+        for q in &self.quads {
+            q.emit(self.scales, self.normals_mode, &mut vertices, &mut indices);
+        }
+        PreparedVoxelMesh {
+            vertices, indices, local_bounds: self.local_bounds,
+            twin_rail_tips: self.twin_rail_tips, lod_source: None, baked: None,
+        }.with_palette(palette)
+    }
+}
+
+#[derive(Default)]
+struct BakedPose {
+    model: Option<std::sync::Arc<CustomVxlData>>,
+    limbs: Vec<Option<PoseLimb>>,
+    palette: Option<Box<[u32; 256]>>,
+}
+
+impl BakedPose {
+    fn bytes(&self) -> usize {
+        let metadata = self.model.as_ref().map_or(0, |model| {
+            model.limbs.capacity() * size_of::<CustomLimbInfo>() + size_of::<CustomVxlData>()
+                + model.hva.as_ref().map_or(0, |h| {
+                    h.transforms.capacity() * size_of::<[f32; 12]>()
+                        + h.section_names.capacity() * size_of::<String>()
+                        + h.section_names.iter().map(String::capacity).sum::<usize>()
+                })
+        });
+        metadata + self.limbs.capacity() * size_of::<Option<PoseLimb>>()
+            + self.limbs.iter().flatten().map(|l| std::mem::size_of_val(&*l.quads)).sum::<usize>()
+            + self.palette.as_ref().map_or(0, |_| size_of::<[u32; 256]>())
     }
 
-    let mut grid = vec![0u16; sx * sy * sz];
-    for v in &limb.voxels {
-        let ix = usize::from(v.x);
-        let iy = usize::from(v.y);
-        let iz = usize::from(v.z);
-        if ix < sx && iy < sy && iz < sz && v.color_index != 0 {
-            grid[ix * sy * sz + iy * sz + iz] = (u16::from(v.color_index) << 8) | u16::from(v.normal_index);
-        }
+    fn meshes(&self) -> impl Iterator<Item = Option<PreparedVoxelMesh>> + '_ {
+        self.limbs.iter().map(|limb| limb.as_ref().map(|l| l.expand(self.palette.as_deref())))
+    }
+}
+
+#[derive(Default)]
+struct PoseCache {
+    entries: HashMap<String, (u64, usize, BakedPose)>,
+    used: usize,
+}
+
+impl PoseCache {
+    fn get(&mut self, key: &str, now: u64) -> Option<&BakedPose> {
+        let (last, _, pose) = self.entries.get_mut(key)?;
+        *last = now;
+        Some(pose)
     }
 
-    let scale_x = (limb.bounds[3] - limb.bounds[0]) / sx as f32;
-    let scale_y = (limb.bounds[4] - limb.bounds[1]) / sy as f32;
-    let scale_z = (limb.bounds[5] - limb.bounds[2]) / sz as f32;
-
-    let mut vertices: Vec<VoxelVertex> = Vec::with_capacity(limb.voxels.len() * 8);
-    let mut indices: Vec<u32> = Vec::with_capacity(limb.voxels.len() * 12);
-
-    let occupied = |x: isize, y: isize, z: isize| -> bool {
-        if x < 0 || y < 0 || z < 0 || x >= sx as isize || y >= sy as isize || z >= sz as isize {
-            return false;
+    fn insert(&mut self, key: &str, now: u64, pose: BakedPose, budget: usize) {
+        let bytes = pose.bytes() + key.len() + size_of::<(String, u64, usize, BakedPose)>();
+        if bytes > budget { return; }
+        if let Some((_, previous, _)) = self.entries.remove(key) {
+            self.used -= previous;
         }
-        grid[x as usize * sy * sz + y as usize * sz + z as usize] != 0
-    };
+        while self.used + bytes > budget {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (frame, _, _))| *frame)
+                .map(|(k, _)| k.clone()) else { break };
+            if let Some((_, previous, _)) = self.entries.remove(&oldest) {
+                self.used -= previous;
+            }
+        }
+        self.entries.insert(key.to_owned(), (now, bytes, pose));
+        self.used += bytes;
+    }
+}
 
-    const FACES: [([isize; 3], [f32; 3], [[f32; 3]; 4]); 6] = [
-        ([1, 0, 0], [1.0, 0.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
-        ([-1, 0, 0], [-1.0, 0.0, 0.0], [[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
-        ([0, 1, 0], [0.0, 1.0, 0.0], [[0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]]),
-        ([0, -1, 0], [0.0, -1.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]),
-        ([0, 0, 1], [0.0, 0.0, 1.0], [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
-        ([0, 0, -1], [0.0, 0.0, -1.0], [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
-    ];
+struct PreparedVoxelMesh {
+    baked: Option<PoseLimb>,
+    vertices: Vec<VoxelVertex>,
+    indices: Vec<u32>,
+    twin_rail_tips: Option<[Vec3; 2]>,
+    local_bounds: ([f32; 3], [f32; 3]),
+    lod_source: Option<(Vec<u16>, [usize; 3], [f32; 3])>,
+}
 
+fn is_tree_mesh(id: &str) -> bool {
+    matches!(id.trim_end_matches("_SNO").as_bytes(), [b'T', b'R', b'E', b'E', b'0'..=b'9', b'0'..=b'9'])
+}
+
+fn tree_lod(pixels: f32) -> u8 {
+    if pixels >= 150.0 { 0 } else if pixels >= 44.0 { 1 } else { 2 }
+}
+
+impl GpuVoxelMesh {
+    fn draw_buffers(&self, lod: u8, auxiliary: bool) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        // Near shadows and reflections use the medium silhouette. Distant
+        // trees never go back to full resolution for a secondary pass.
+        let buffers = if lod == 2 {
+            self.tree_far.as_ref()
+        } else if lod == 1 || (auxiliary && self.tree_far.is_some()) {
+            self.lod1.as_ref()
+        } else {
+            None
+        };
+        match buffers {
+            Some(b) => (&b.vbuf, &b.ibuf, b.index_count),
+            None => (&self.vbuf, &self.ibuf, self.index_count),
+        }
+    }
+}
+
+// Bin occupied voxels only. Point sampling an empty region can erase the
+// trunk entirely. Preserve each axis' physical extent even for odd sizes.
+fn tree_geometry(limb: &VxlLimb, limit: usize) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let size = [limb.size_x, limb.size_y, limb.size_z].map(usize::from);
+    let longest = *size.iter().max().unwrap();
+    let dims = size.map(|n| ((n * limit.min(longest) + longest / 2) / longest).max(1));
+    let scales = std::array::from_fn(|i| (limb.bounds[3 + i] - limb.bounds[i]) / dims[i] as f32);
+    let mut grid = vec![0u16; dims.iter().product()];
     for v in &limb.voxels {
-        if v.color_index == 0 {
+        if v.color_index == 0 || v.x >= limb.size_x || v.y >= limb.size_y || v.z >= limb.size_z {
             continue;
         }
-        let vx = isize::from(v.x);
-        let vy = isize::from(v.y);
-        let vz = isize::from(v.z);
-        let vxl_n = vxl_normals::get_normal(limb.normals_mode, v.normal_index);
-        let has_vxl_n = vxl_n.length_squared() > 0.001;
-        let color_index = u32::from(v.color_index);
-
-        for (dir, fallback_n, corners) in &FACES {
-            if occupied(vx + dir[0], vy + dir[1], vz + dir[2]) {
-                continue;
-            }
-            let normal = if has_vxl_n {
-                [vxl_n.x, vxl_n.y, vxl_n.z]
-            } else {
-                *fallback_n
-            };
-            let base = vertices.len() as u32;
-            for c in corners {
-                vertices.push(VoxelVertex {
-                    pos: [
-                        (vx as f32 + c[0]) * scale_x,
-                        (vy as f32 + c[1]) * scale_y,
-                        (vz as f32 + c[2]) * scale_z,
-                    ],
-                    normal,
-                    color_index,
-                });
-            }
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        let src = [v.x, v.y, v.z].map(usize::from);
+        let [x, y, z] = std::array::from_fn(|i| (2 * src[i] + 1) * dims[i] / (2 * size[i]));
+        let dst = &mut grid[(x * dims[1] + y) * dims[2] + z];
+        if *dst == 0 {
+            *dst = u16::from_be_bytes([v.color_index, v.normal_index]);
         }
     }
+    build_greedy_voxel_geometry(&grid, dims, scales, limb.normals_mode)
+}
 
-    if indices.is_empty() {
+fn build_voxel_limb_mesh(
+    device: &wgpu::Device,
+    limb: &VxlLimb,
+    tree: bool,
+) -> Option<GpuVoxelMesh> {
+    let mut mesh = prepare_voxel_limb_mesh(limb, None, true)?;
+    let cover = mesh.lod_source.as_ref()
+        .and_then(|(grid, size, scale)| crate::sim::world::CoverGrid::new(grid, *size, *scale));
+    let mut far = None;
+    let lod1 = mesh.lod_source.take().and_then(|(grid, [x, y, z], [dx, dy, dz])| {
+        if tree && x.max(y).max(z) > 26 {
+            let (verts, idx) = tree_geometry(limb, 11);
+            far = upload_voxel_lod(device, &verts, &idx);
+            let (verts, idx) = tree_geometry(limb, 26);
+            upload_voxel_lod(device, &verts, &idx)
+        } else {
+            build_voxel_lod1_buffers(device, limb, &grid, x, y, z, dx, dy, dz)
+        }
+    });
+    let mut mesh = mesh.upload(device, lod1);
+    if let Some(buffers) = far {
+        mesh.gpu_bytes += (buffers.vbuf.size() + buffers.ibuf.size()) as usize;
+        mesh.tree_far = Some(buffers);
+    }
+    mesh.cover = cover;
+    Some(mesh)
+}
+
+fn prepare_voxel_limb_mesh(
+    limb: &VxlLimb,
+    max_voxel_dim: Option<usize>,
+    allow_lod: bool,
+) -> Option<PreparedVoxelMesh> {
+    let raw_sx = usize::from(limb.size_x);
+    let raw_sy = usize::from(limb.size_y);
+    let raw_sz = usize::from(limb.size_z);
+    if raw_sx == 0 || raw_sy == 0 || raw_sz == 0 || limb.voxels.is_empty() {
         return None;
     }
+
+    let max_raw = raw_sx.max(raw_sy).max(raw_sz);
+    let ds_step = match max_voxel_dim {
+        Some(limit) if max_raw > limit || limb.voxels.len() > 24_000 => {
+            let dim_step = max_raw.div_ceil(limit.max(32));
+            let dens_step = if limb.voxels.len() > 120_000 { 3 } else { 2 };
+            dim_step.max(dens_step).clamp(2, 4)
+        }
+        _ => 1,
+    };
+
+    let sx = raw_sx.div_ceil(ds_step);
+    let sy = raw_sy.div_ceil(ds_step);
+    let sz = raw_sz.div_ceil(ds_step);
+    let mut grid = vec![0u16; sx * sy * sz];
     let mut min_vx = usize::MAX;
     let mut max_vx = 0_usize;
     let mut min_vy = usize::MAX;
@@ -2681,17 +5084,42 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
         if v.color_index == 0 {
             continue;
         }
-        let ix = usize::from(v.x);
-        let iy = usize::from(v.y);
-        let iz = usize::from(v.z);
-        min_vx = min_vx.min(ix);
-        max_vx = max_vx.max(ix);
-        min_vy = min_vy.min(iy);
-        max_vy = max_vy.max(iy);
-        min_vz = min_vz.min(iz);
-        max_vz = max_vz.max(iz);
+        let ix = usize::from(v.x) / ds_step;
+        let iy = usize::from(v.y) / ds_step;
+        let iz = usize::from(v.z) / ds_step;
+        if ix < sx && iy < sy && iz < sz {
+            let cell = &mut grid[ix * sy * sz + iy * sz + iz];
+            // Prefer team-remap colors (16..32) when downsampling so faction armor stripes stay vivid.
+            let packed = (u16::from(v.color_index) << 8) | u16::from(v.normal_index);
+            if *cell == 0 || ((16..32).contains(&v.color_index) && !((16..32).contains(&((*cell >> 8) as u8)))) {
+                *cell = packed;
+            }
+            min_vx = min_vx.min(ix);
+            max_vx = max_vx.max(ix);
+            min_vy = min_vy.min(iy);
+            max_vy = max_vy.max(iy);
+            min_vz = min_vz.min(iz);
+            max_vz = max_vz.max(iz);
+        }
     }
-    let twin_rail_tips = if min_vy <= max_vy && (max_vy - min_vy) >= 4 && min_vx <= max_vx {
+
+    let raw_scale_x = (limb.bounds[3] - limb.bounds[0]) / raw_sx as f32;
+    let raw_scale_y = (limb.bounds[4] - limb.bounds[1]) / raw_sy as f32;
+    let raw_scale_z = (limb.bounds[5] - limb.bounds[2]) / raw_sz as f32;
+    let scale_x = raw_scale_x * ds_step as f32;
+    let scale_y = raw_scale_y * ds_step as f32;
+    let scale_z = raw_scale_z * ds_step as f32;
+
+    let scales = [scale_x, scale_y, scale_z];
+    let mut quads = (!allow_lod).then(Vec::new);
+    let (vertices, indices) = mesh_greedy_faces(
+        &grid, [sx, sy, sz], scales, limb.normals_mode, quads.as_mut(),
+    );
+
+    if indices.is_empty() {
+        return None;
+    }
+    let twin_rail_tips = if ds_step == 1 && min_vy <= max_vy && (max_vy - min_vy) >= 4 && min_vx <= max_vx {
         let mid_y = 0.5 * (min_vy + max_vy) as f32;
         let half_y = 0.5 * (max_vy - min_vy) as f32;
         let min_z_band = min_vz + ((max_vz - min_vz) / 4);
@@ -2761,22 +5189,265 @@ fn build_voxel_limb_mesh(device: &wgpu::Device, limb: &VxlLimb) -> Option<GpuVox
             ],
         )
     };
+    // Close inspection is limited to seven cells. Its mesh can never hit
+    // the fifteen-cell LOD switch, so don't retain its grid or build LOD1.
+    let lod_source = (allow_lod && ds_step == 1)
+        .then_some((grid, [sx, sy, sz], [scale_x, scale_y, scale_z]));
+    let baked = quads.map(|quads| PoseLimb {
+        quads: quads.into_boxed_slice(), scales, normals_mode: limb.normals_mode,
+        twin_rail_tips, local_bounds,
+    });
+    Some(PreparedVoxelMesh { vertices, indices, twin_rail_tips, local_bounds, lod_source, baked })
+}
+
+impl PreparedVoxelMesh {
+    fn with_palette(mut self, palette: Option<&[u32; 256]>) -> Self {
+        if let Some(palette) = palette {
+            for vertex in &mut self.vertices {
+                vertex.color_index = palette[vertex.color_index as usize];
+            }
+        }
+        self
+    }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.vertices.as_slice()) + std::mem::size_of_val(self.indices.as_slice())
+    }
+
+    fn upload(self, device: &wgpu::Device, lod1: Option<GpuVoxelBuffers>) -> GpuVoxelMesh {
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_voxel_vbuf"),
+            contents: bytemuck::cast_slice(&self.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("world_3d_voxel_ibuf"),
+            contents: bytemuck::cast_slice(&self.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let lod1_bytes = lod1
+            .as_ref()
+            .map_or(0, |l| (l.index_count as usize) * 4 + (l.index_count as usize / 6) * 4 * 32);
+        GpuVoxelMesh {
+            cover: None,
+            vbuf,
+            ibuf,
+            index_count: self.indices.len() as u32,
+            gpu_bytes: self.bytes() + lod1_bytes,
+            lod1,
+            tree_far: None,
+            twin_rail_tips: self.twin_rail_tips,
+            local_bounds: self.local_bounds,
+        }
+    }
+}
+
+/// Greedy coplanar face merging across all 6 axis directions: adjacent exposed
+/// faces on the same slice with identical `(color_index, normal_index)` merge
+/// into a single quad, keeping flat-shaded color & normal output bit-identical
+/// while dramatically cutting triangle counts on large buildings & shipyards.
+fn build_greedy_voxel_geometry(
+    grid: &[u16],
+    dims: [usize; 3],
+    scales: [f32; 3],
+    normals_mode: u8,
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    mesh_greedy_faces(grid, dims, scales, normals_mode, None)
+}
+
+fn mesh_greedy_faces(
+    grid: &[u16],
+    dims: [usize; 3],
+    scales: [f32; 3],
+    normals_mode: u8,
+    mut baked: Option<&mut Vec<PoseQuad>>,
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    debug_assert!(dims.iter().all(|&d| d <= 255));
+    let [sx, sy, sz] = dims;
+    let mut vertices: Vec<VoxelVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let cell_at = |x: usize, y: usize, z: usize| -> u16 { grid[x * sy * sz + y * sz + z] };
+    let max_uv = (sy * sz).max(sx * sz).max(sx * sy);
+    let mut mask = vec![0u16; max_uv];
+
+    for (d, u, v, positive) in [
+        (0usize, 1usize, 2usize, true), (0, 1, 2, false),
+        (1, 0, 2, true), (1, 0, 2, false),
+        (2, 0, 1, true), (2, 0, 1, false),
+    ] {
+        let nu = dims[u];
+        let nv = dims[v];
+        let nd = dims[d];
+
+        for slice_d in 0..nd {
+            mask[..nu * nv].fill(0);
+            let has_neighbor_slice = if positive { slice_d + 1 < nd } else { slice_d > 0 };
+            let neighbor_d = if positive {
+                slice_d + 1
+            } else {
+                slice_d.saturating_sub(1)
+            };
+
+            let mut any_exposed = false;
+            for iv in 0..nv {
+                for iu in 0..nu {
+                    let mut c = [0usize; 3];
+                    c[d] = slice_d;
+                    c[u] = iu;
+                    c[v] = iv;
+                    let key = cell_at(c[0], c[1], c[2]);
+                    if key == 0 {
+                        continue;
+                    }
+                    if has_neighbor_slice {
+                        let mut nc = c;
+                        nc[d] = neighbor_d;
+                        if cell_at(nc[0], nc[1], nc[2]) != 0 {
+                            continue;
+                        }
+                    }
+                    mask[iv * nu + iu] = key;
+                    any_exposed = true;
+                }
+            }
+            if !any_exposed {
+                continue;
+            }
+
+            for iv in 0..nv {
+                let mut iu = 0usize;
+                while iu < nu {
+                    let key = mask[iv * nu + iu];
+                    if key == 0 {
+                        iu += 1;
+                        continue;
+                    }
+                    let mut w = 1usize;
+                    while iu + w < nu && mask[iv * nu + iu + w] == key {
+                        w += 1;
+                    }
+                    let mut h = 1usize;
+                    'grow_h: while iv + h < nv {
+                        let row = (iv + h) * nu + iu;
+                        for k in 0..w {
+                            if mask[row + k] != key {
+                                break 'grow_h;
+                            }
+                        }
+                        h += 1;
+                    }
+                    for dy in 0..h {
+                        let row = (iv + dy) * nu + iu;
+                        mask[row..row + w].fill(0);
+                    }
+
+                    let quad = PoseQuad {
+                        key,
+                        face: 2 * d as u8 + u8::from(positive),
+                        plane: slice_d as u8 + u8::from(positive),
+                        u0: iu as u8, u1: (iu + w) as u8,
+                        v0: iv as u8, v1: (iv + h) as u8,
+                    };
+                    if let Some(out) = &mut baked {
+                        out.push(quad);
+                    }
+                    quad.emit(scales, normals_mode, &mut vertices, &mut indices);
+
+                    iu += w;
+                }
+            }
+        }
+    }
+
+    (vertices, indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_voxel_lod1_buffers(
+    device: &wgpu::Device,
+    limb: &VxlLimb,
+    src_grid: &[u16],
+    sx: usize,
+    sy: usize,
+    sz: usize,
+    scale_x: f32,
+    scale_y: f32,
+    scale_z: f32,
+) -> Option<GpuVoxelBuffers> {
+    // Only dense high-res architectural/naval meshes (> 75k voxels) get a 2x2x2 LOD1;
+    // normal vehicles and units already render cheaply with LOD0 greedy merging.
+    if limb.voxels.len() <= 75_000 {
+        return None;
+    }
+    let lx = sx.div_ceil(2);
+    let ly = sy.div_ceil(2);
+    let lz = sz.div_ceil(2);
+    if lx == 0 || ly == 0 || lz == 0 {
+        return None;
+    }
+    let mut lod_grid = vec![0u16; lx * ly * lz];
+    for x in 0..lx {
+        for y in 0..ly {
+            for z in 0..lz {
+                let mut picked = 0u16;
+                'cell: for dx in 0..2 {
+                    let gx = x * 2 + dx;
+                    if gx >= sx {
+                        continue;
+                    }
+                    for dy in 0..2 {
+                        let gy = y * 2 + dy;
+                        if gy >= sy {
+                            continue;
+                        }
+                        for dz in 0..2 {
+                            let gz = z * 2 + dz;
+                            if gz >= sz {
+                                continue;
+                            }
+                            let v = src_grid[gx * sy * sz + gy * sz + gz];
+                            if v != 0 {
+                                picked = v;
+                                break 'cell;
+                            }
+                        }
+                    }
+                }
+                lod_grid[x * ly * lz + y * lz + z] = picked;
+            }
+        }
+    }
+    let (verts, idx) = build_greedy_voxel_geometry(
+        &lod_grid,
+        [lx, ly, lz],
+        [scale_x * 2.0, scale_y * 2.0, scale_z * 2.0],
+        limb.normals_mode,
+    );
+    upload_voxel_lod(device, &verts, &idx)
+}
+
+fn upload_voxel_lod(
+    device: &wgpu::Device,
+    verts: &[VoxelVertex],
+    idx: &[u32],
+) -> Option<GpuVoxelBuffers> {
+    if idx.is_empty() {
+        return None;
+    }
     let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("world_3d_voxel_vbuf"),
-        contents: bytemuck::cast_slice(&vertices),
+        label: Some("world_3d_voxel_lod1_vbuf"),
+        contents: bytemuck::cast_slice(verts),
         usage: wgpu::BufferUsages::VERTEX,
     });
     let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("world_3d_voxel_ibuf"),
-        contents: bytemuck::cast_slice(&indices),
+        label: Some("world_3d_voxel_lod1_ibuf"),
+        contents: bytemuck::cast_slice(idx),
         usage: wgpu::BufferUsages::INDEX,
     });
-    Some(GpuVoxelMesh {
+    Some(GpuVoxelBuffers {
         vbuf,
         ibuf,
-        index_count: indices.len() as u32,
-        twin_rail_tips,
-        local_bounds,
+        index_count: idx.len() as u32,
     })
 }
 
@@ -2881,6 +5552,7 @@ fn custom_vxl_asset_alias(upper_type_id: &str) -> Option<&'static str> {
         "TIBTRE" | "TIBTRE01" | "TIBTRE02" | "TIBTRE03" => Some("ORE_EXTRACTOR"),
         // Neutral tech & civilian building mappings from curated W3D pack.
         "CALAB" => Some("B_EINST_LAB"),
+        "CATHOSP" => Some("CAHOSP"),
         "CAPOWR" => Some("TECHPP"),
         "CAGAS01" => Some("G_PETROLST"),
         "CAFARM02" => Some("P_FARM_SILO"),
@@ -2899,8 +5571,11 @@ fn custom_vxl_asset_alias(upper_type_id: &str) -> Option<&'static str> {
 type VxlAndHva = (VxlFile, Option<HvaFile>);
 
 fn read_vxl_and_hva(vxl_path: &std::path::Path) -> Option<VxlAndHva> {
-    let vxl_bytes = std::fs::read(vxl_path).ok()?;
-    let vxl = match VxlFile::from_bytes(&vxl_bytes) {
+    parse_vxl_and_hva(vxl_path, &std::fs::read(vxl_path).ok()?)
+}
+
+fn parse_vxl_and_hva(vxl_path: &std::path::Path, vxl_bytes: &[u8]) -> Option<VxlAndHva> {
+    let vxl = match VxlFile::from_bytes(vxl_bytes) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("Failed to parse custom VXL {}: {e:?}", vxl_path.display());
@@ -2919,6 +5594,64 @@ fn read_vxl_and_hva(vxl_path: &std::path::Path) -> Option<VxlAndHva> {
         Err(_) => None,
     };
     Some((vxl, hva))
+}
+
+fn read_vxl_frame0_height(vxl_path: &std::path::Path) -> Option<f32> {
+    let bytes = std::fs::read(vxl_path).ok()?;
+    let vxl = VxlFile::from_bytes(&bytes).ok()?;
+    vxl.limbs
+        .iter()
+        .map(|l| (l.bounds[5] - l.bounds[2]).max(0.0))
+        .reduce(f32::max)
+}
+
+fn demote_prone_action_clips_with_heights(
+    map: &mut HashMap<(String, String), (String, u32)>,
+    height_of: impl Fn(&str) -> Option<f32>,
+) {
+    let candidates: Vec<(String, String, String)> = map
+        .iter()
+        .filter_map(|((unit, state), (action_pref, _))| {
+            if state != "ACTION" || action_pref.starts_with("INFANTRY_POSES/SHP8_") || action_pref.starts_with("INFANTRY_POSES/FBX_") {
+                return None;
+            }
+            let (idle_pref, _) = map.get(&(unit.clone(), "IDLE".to_string()))?;
+            Some((unit.clone(), action_pref.clone(), idle_pref.clone()))
+        })
+        .collect();
+    for (unit, action_pref, idle_pref) in candidates {
+        let (Some(action_h), Some(idle_h)) = (height_of(&action_pref), height_of(&idle_pref)) else {
+            continue;
+        };
+        // Only upright bipeds (IDLE >= 20 voxels) whose ACTION height drops into a lying/prone pose.
+        if idle_h >= 20.0
+            && action_h < idle_h * 0.65
+            && let Some(clip) = map.remove(&(unit.clone(), "ACTION".to_string()))
+        {
+            map.entry((unit, "PRONE".to_string())).or_insert(clip);
+        }
+    }
+}
+
+fn demote_prone_action_clips(
+    map: &mut HashMap<(String, String), (String, u32)>,
+    assets_3d_root: &std::path::Path,
+) {
+    demote_prone_action_clips_with_heights(map, |prefix| {
+        let p = if prefix.ends_with('_') {
+            assets_3d_root.join(format!("{prefix}000.vxl"))
+        } else {
+            assets_3d_root.join(prefix).join("000.vxl")
+        };
+        let p = if p.is_file() {
+            p
+        } else if let Some(rel) = prefix.strip_prefix("INFANTRY_POSES/") {
+            assets_3d_root.join("INFANTRY_POSES").join(rel).join("000.vxl")
+        } else {
+            return None;
+        };
+        read_vxl_frame0_height(&p)
+    });
 }
 
 fn resolve_custom_3d_path(
@@ -3078,7 +5811,8 @@ where
     let orig_sx = orig.size_x.max(1);
     let orig_sy = orig.size_y.max(1);
     let orig_sz = orig.size_z.max(1);
-    let split_z = split_z.min(orig_sz.saturating_sub(1)).max(1);
+    // A jointed leg can touch the bottom layer of the source grid.
+    let split_z = split_z.min(orig_sz.saturating_sub(1));
     let upper_sz = orig_sz.saturating_sub(split_z).max(1);
     let step_x = (orig.bounds[3] - orig.bounds[0]) / f32::from(orig_sx);
     let step_y = (orig.bounds[4] - orig.bounds[1]) / f32::from(orig_sy);
@@ -3324,10 +6058,23 @@ fn split_gawall_into_modular_limbs(orig: &VxlLimb) -> Vec<VxlLimb> {
     vec![post_limb, arm_limb, straight_limb]
 }
 
+// Cast VXLs place two remap limits before their own 8-bit RGB table.
+// Pack fixed colors into the existing vertex word. The two team shades
+// stay palette indices so a single mesh can serve every House.
+fn cast_palette(bytes: &[u8]) -> Option<[u32; 256]> {
+    let rgb = bytes.get(34..802)?;
+    Some(std::array::from_fn(|i| match i {
+        27 => 20, // 80% magenta
+        31 => 16, // full magenta
+        16..=30 => i as u32,
+        _ => u32::from_le_bytes([rgb[3*i], rgb[3*i+1], rgb[3*i+2], 255]),
+    }))
+}
+
 fn load_custom_vxl_from_disk(
     custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
-) -> Option<(VxlFile, Option<HvaFile>)> {
+) -> Option<(VxlFile, Option<HvaFile>, Option<[u32; 256]>)> {
     let mut names = vec![upper_type_id];
     if let Some(alias) = custom_vxl_asset_alias(upper_type_id) {
         names.push(alias);
@@ -3337,7 +6084,19 @@ fn load_custom_vxl_from_disk(
             p.is_file()
         })
     })?;
-    let (mut vxl, hva) = read_vxl_and_hva(&vxl_path)?;
+    let bytes = std::fs::read(&vxl_path).ok()?;
+    let (mut vxl, hva) = parse_vxl_and_hva(&vxl_path, &bytes)?;
+    let palette = if upper_type_id.starts_with(CAST_PREFIX) {
+        let animation = hva.as_ref()?;
+        if animation.section_count != vxl.limb_count || animation.frame_count == 0
+            || !vxl.limbs.iter().map(|l| &l.name).eq(animation.section_names.iter())
+            || animation.transforms.iter().flatten().any(|v| !v.is_finite())
+        {
+            log::warn!("Skipping incompatible infantry motion: {}", vxl_path.display());
+            return None;
+        }
+        Some(cast_palette(&bytes)?)
+    } else { None };
     // GAPILL.vxl / GAWALL.vxl encode a positive Z offset on bounds even though voxels start at z = 0,
     // which floats the model above terrain. Shift their Z bounds down so they sit flush at z = 0.
     if upper_type_id == "GAPILL" {
@@ -3458,7 +6217,7 @@ fn load_custom_vxl_from_disk(
         }
     }
     log::info!("Loaded custom 3D VXL asset: {}", vxl_path.display());
-    Some((vxl, hva))
+    Some((vxl, hva, palette))
 }
 
 fn load_custom_glb_from_disk(
@@ -3804,12 +6563,195 @@ fn sample_anim_quat(times: &[f32], vals: &[glam::Quat], t: f32) -> glam::Quat {
     vals[idx].slerp(vals[idx + 1], u)
 }
 
+// The animated first-person rig has separate material slots. The matching
+// infantry pose is a single indexed BODY, so sample the two regions once on load.
+struct InfantryLook {
+    cloth: Vec3,
+    gear: Vec3,
+    sleeve: f32,
+}
+
+impl InfantryLook {
+    fn sample(root: Option<&std::path::Path>, id: &str) -> Option<Self> {
+        let file = resolve_custom_3d_path(root, &format!("assets_3d/{id}.vxl"), |p| p.is_file())?;
+        let bytes = std::fs::read(file).ok()?;
+        let model = VxlFile::from_bytes(&bytes).ok()?;
+        let palette = bytes.get(33..801)?;
+        let body = model.limbs.iter().max_by_key(|l| l.voxels.len())?;
+        let mut torso = [0u32; 256];
+        let mut front = [0u32; 256];
+        for v in &body.voxels {
+            let index = usize::from(v.color_index);
+            // Team markings remain a live house ramp, never a baked color.
+            if index == 0 || (16..32).contains(&index) {
+                continue;
+            }
+            let z = f32::from(v.z) / f32::from(body.size_z.max(1));
+            let x = f32::from(v.x) / f32::from(body.size_x.max(1));
+            if (0.36..0.78).contains(&z) && x < 0.70 {
+                torso[index] += 1;
+            }
+            if z > 0.30 && x > 0.76 {
+                front[index] += 1;
+            }
+        }
+        let rgb = |i: usize| {
+            Vec3::new(
+                palette[i * 3] as f32,
+                palette[i * 3 + 1] as f32,
+                palette[i * 3 + 2] as f32,
+            ) / 63.
+        };
+        let pick = |counts: &[u32; 256], cloth: bool| {
+            (1..256)
+                .filter(|&i| {
+                    let c = rgb(i);
+                    counts[i] > 0
+                        && c.max_element() < 0.94
+                        && if cloth {
+                            c.max_element() >= 0.20 && c.min_element() < 0.68
+                        } else {
+                            c.max_element() - c.min_element() < 0.20 && c.max_element() < 0.74
+                        }
+                })
+                .max_by_key(|&i| counts[i])
+                .map(rgb)
+        };
+        let cloth = pick(&torso, true)?;
+        let gear = pick(&front, false).unwrap_or(Vec3::splat(0.32));
+        let width = (body.bounds[4] - body.bounds[1]).abs();
+        let height = (body.bounds[5] - body.bounds[2]).abs().max(1.);
+        Some(Self {
+            cloth,
+            gear,
+            sleeve: (0.77 + 0.73 * width / height).clamp(0.98, 1.22),
+        })
+    }
+
+    fn recolor(&self, slot: &str, src: [u8; 3]) -> [u8; 3] {
+        let base = Vec3::from_array(src.map(|v| v as f32 / 255.));
+        let (swatch, weight) = match slot {
+            "skin" | "white" | "cream" | "gold" | "wood" | "wood_dark" => return src,
+            "ally" | "soviet" | "yuri" => (self.gear, 0.66),
+            "steel" | "edge" | "dark" | "deep" => (self.gear, 0.38),
+            "wetsuit" | "cuff" => (self.cloth, 0.68),
+            s if s.ends_with("_fabric") => (self.cloth, 0.87),
+            _ => return src,
+        };
+        // Preserve authored hi/lo steps and keep very dark voxels readable at eye level.
+        let peak = base.max_element();
+        let tint = swatch / swatch.max_element().max(0.04);
+        let level = (peak * 0.68 + swatch.max_element().clamp(0.19, 0.72) * 0.32).max(0.09);
+        base.lerp(tint * level, weight)
+            .to_array()
+            .map(|c| (c * 255.).round() as u8)
+    }
+}
+
+/// Original units of the generated first-person rigs. This gives a palm
+/// roughly eleven cells across while leaving the fingers distinguishable.
+const GRIP_CELL: f32 = 0.012;
+
+#[derive(Default)]
+struct GripPart {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+    team: bool,
+}
+
+/// Bake a hand or sleeve once in its own GLB node space. All materials share
+/// one grid so a wrist band cannot flicker against a coplanar sleeve. The
+/// grip pivot, animation channels, equipment and muzzle transforms stay intact.
+fn voxelize_grip(parts: &mut [GripPart]) -> Option<()> {
+    if parts.is_empty() || parts.len() > 255 {
+        return None;
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for vertex in parts.iter().flat_map(|p| &p.vertices) {
+        let pos = Vec3::from_array(vertex.pos);
+        if !pos.is_finite() {
+            return None;
+        }
+        min = min.min(pos);
+        max = max.max(pos);
+    }
+    let dims = ((max - min) / GRIP_CELL).ceil();
+    if dims.min_element() < 1.0 || dims.max_element() > 128.0 {
+        return None;
+    }
+    let origin = (min + max - dims * GRIP_CELL) * 0.5;
+    let [sx, sy, sz] = dims.to_array().map(|d| d as usize);
+    let mut grid = vec![0u16; sx * sy * sz];
+    // Sub-cell sampling catches the thin cuffs, knuckle pads and straps.
+    // Bound the work for malformed or oversized external replacements.
+    let mut remaining = 400_000usize;
+    for (slot, part) in parts.iter().enumerate() {
+        let position = |index: u32| {
+            let p = part.vertices.get(index as usize)?.pos;
+            Some((Vec3::from_array(p) - origin) / GRIP_CELL)
+        };
+        for triangle in part.indices.chunks_exact(3) {
+            let a = position(triangle[0])?;
+            let b = position(triangle[1])?;
+            let c = position(triangle[2])?;
+            let steps = |length: f32| (length * 2.5).ceil().max(1.0) as usize;
+            let rows = steps(a.distance(c).max(b.distance(c)));
+            for row in 0..=rows {
+                let t = row as f32 / rows as f32;
+                let lo = a.lerp(c, t);
+                let hi = b.lerp(c, t);
+                let cols = steps(lo.distance(hi));
+                remaining = remaining.checked_sub(cols + 1)?;
+                for col in 0..=cols {
+                    let p = lo.lerp(hi, col as f32 / cols as f32);
+                    let [x, y, z] = p.to_array().map(|v| v as usize);
+                    let index = (x.min(sx - 1) * sy + y.min(sy - 1)) * sz + z.min(sz - 1);
+                    let cell = &mut grid[index];
+                    if *cell == 0 || !parts[usize::from(*cell >> 8) - 1].team {
+                        *cell = ((slot + 1) as u16) << 8;
+                    }
+                }
+            }
+        }
+    }
+    let (faces, _) = build_greedy_voxel_geometry(&grid, [sx, sy, sz], [GRIP_CELL; 3], 0);
+    if faces.is_empty() {
+        return None;
+    }
+    for part in &mut *parts {
+        part.vertices.clear();
+        part.indices.clear();
+    }
+    for quad in faces.chunks_exact(4) {
+        let slot = quad[0].color_index as usize - 1;
+        let part = &mut parts[slot];
+        let corner = |i: usize| Vec3::from_array(quad[i].pos);
+        let normal = (corner(1) - corner(0))
+            .cross(corner(3) - corner(0))
+            .normalize()
+            .to_array();
+        let base = part.vertices.len() as u32;
+        for v in quad {
+            part.vertices.push(MeshVertex {
+                pos: (origin + Vec3::from_array(v.pos)).to_array(),
+                normal,
+                uv: [0.5; 2],
+            });
+        }
+        part.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    Some(())
+}
+
 fn load_viewmodel_glb_from_disk(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     batch: &BatchRenderer,
     custom_root: Option<&std::path::Path>,
     upper_type_id: &str,
+    look: Option<&InfantryLook>,
 ) -> Option<GlbHierarchyMesh> {
     let glb_path = resolve_custom_3d_path(
         custom_root,
@@ -3939,8 +6881,19 @@ fn load_viewmodel_glb_from_disk(
         (s.clamp(0.0, 1.0) * 255.0).round() as u8
     };
 
+    let fitted_gloves = raw_nodes.first()
+        .and_then(|node| node.get("extras")?.get("detail")?.as_str())
+        == Some("anatomical sleeves and articulated grip");
     let mut meshes = Vec::with_capacity(raw_meshes.len());
-    for mesh in raw_meshes {
+    for (mesh_idx, mesh) in raw_meshes.iter().enumerate() {
+        let node = raw_nodes.iter().find(|node|
+            node.get("mesh").and_then(|m| m.as_u64()) == Some(mesh_idx as u64))
+            .and_then(|n| n.get("name")?.as_str()).unwrap_or("").to_ascii_lowercase();
+        let forearm = node.contains("forearm");
+        let hand = node.contains("hand_") || node.starts_with("arm_") || node == "arm";
+        let mut bake_grip = fitted_gloves && (forearm || hand);
+        let mut parts = Vec::new();
+        let mut surfaces = Vec::new();
         let mut prims_out = Vec::new();
         if let Some(prims) = mesh.get("primitives").and_then(|p| p.as_array()) {
             for prim in prims {
@@ -3971,7 +6924,13 @@ fn load_viewmodel_glb_from_disk(
                     .and_then(|e| e.get("teamColor"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
-                    || mat_name.starts_with("TeamColor");
+                    || mat_name.starts_with("TeamColor") || mat_name == "Team_Band";
+                let slot = mat_name.split("__").next().unwrap_or("").to_ascii_lowercase();
+                let material = if look.is_none() { 0 }
+                    else if forearm || hand || slot.ends_with("_fabric")
+                        || matches!(slot.as_str(), "skin" | "rubber" | "wood" | "wood_dark") { 1 }
+                    else if matches!(slot.as_str(), "lime" | "cyan" | "amber" | "purple") { 3 }
+                    else { 4 };
                 let is_blend = mat_obj
                     .and_then(|m| m.get("alphaMode"))
                     .and_then(|v| v.as_str())
@@ -4009,15 +6968,28 @@ fn load_viewmodel_glb_from_disk(
                     let r = arr[0].as_f64().map_or(255, lin_to_srgb);
                     let g = arr[1].as_f64().map_or(255, lin_to_srgb);
                     let b = arr[2].as_f64().map_or(255, lin_to_srgb);
+                    let [r, g, b] = look.map_or([r, g, b], |a| a.recolor(&slot, [r, g, b]));
                     (vec![r, g, b, 255], 1, 1)
                 } else {
                     (vec![255, 255, 255, 255], 1, 1)
                 };
 
+                // Widen the sleeve around the wrist-to-elbow axis, keeping
+                // grip points, finger positions and animation pivots fixed.
+                let sleeve = if forearm && !fitted_gloves && tex_bv_idx.is_none() {
+                    look.map_or(1.0, |a| a.sleeve)
+                } else { 1.0 };
+                let axis = if node.ends_with("_l") {
+                    Vec3::new(-0.50, -0.37, 0.67).normalize()
+                } else {
+                    Vec3::new(0.06, -0.30, 0.38).normalize()
+                };
                 let mut verts = Vec::with_capacity(positions.len());
                 for i in 0..positions.len() {
+                    let p = Vec3::from_array(positions[i]);
+                    let radial = p - axis * p.dot(axis);
                     verts.push(MeshVertex {
-                        pos: positions[i],
+                        pos: (p + radial * (sleeve - 1.0)).to_array(),
                         normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                         uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                     });
@@ -4051,27 +7023,40 @@ fn load_viewmodel_glb_from_disk(
                 if verts.is_empty() || indices.is_empty() {
                     continue;
                 }
+                bake_grip &= tex_bv_idx.is_none() && !is_blend;
                 let texture = batch.create_mipmapped_linear_texture_on_device(device, queue, &rgba, tw, th);
-                let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("world_3d_vm_vbuf"),
-                    contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("world_3d_vm_ibuf"),
-                    contents: bytemuck::cast_slice(&indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-                prims_out.push(GpuViewmodelPrimitive {
-                    vbuf,
-                    ibuf,
-                    index_count: indices.len() as u32,
-                    texture,
-                    is_team_color,
-                    is_blend,
-                    alpha,
-                });
+                parts.push(GripPart { vertices: verts, indices, team: is_team_color });
+                surfaces.push((texture, material, is_blend, alpha));
             }
+        }
+        if bake_grip {
+            // The original GLB remains usable if an unsupported mesh is encountered.
+            let _ = voxelize_grip(&mut parts);
+        }
+        for (part, (texture, material, is_blend, alpha)) in parts.into_iter().zip(surfaces) {
+            if part.indices.is_empty() {
+                continue;
+            }
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world_3d_vm_vbuf"),
+                contents: bytemuck::cast_slice(&part.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world_3d_vm_ibuf"),
+                contents: bytemuck::cast_slice(&part.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            prims_out.push(GpuViewmodelPrimitive {
+                vbuf,
+                ibuf,
+                index_count: part.indices.len() as u32,
+                texture,
+                is_team_color: part.team,
+                material,
+                is_blend,
+                alpha,
+            });
         }
         meshes.push(prims_out);
     }
@@ -4088,8 +7073,33 @@ fn load_viewmodel_glb_from_disk(
         if (name_lc.contains("rocket") || name_lc.contains("misl"))
             && (name_lc.contains("payload") || name_lc.contains("stabilizer"))
         {
-            payload_nodes.push(n_idx);
+            let slot_opt = if name_lc.ends_with("_l")
+                || name_lc.contains("_l_")
+                || name_lc.contains("left")
+                || name_lc.contains("port")
+                || name_lc.contains("slot0")
+                || name_lc.contains("_01_")
+                || name_lc.ends_with("_01")
+                || name_lc.ends_with("_0")
+                || name_lc.ends_with("_1")
+            {
+                Some(0)
+            } else if name_lc.ends_with("_r")
+                || name_lc.contains("_r_")
+                || name_lc.contains("right")
+                || name_lc.contains("starboard")
+                || name_lc.contains("slot1")
+                || name_lc.contains("_02_")
+                || name_lc.ends_with("_02")
+                || name_lc.ends_with("_2")
+            {
+                Some(1)
+            } else {
+                None
+            };
+            payload_nodes.push((n_idx, slot_opt));
         }
+        let right_mount = name_lc.starts_with("r_") || name_lc.ends_with("_r");
         if name_lc.contains("muzzle")
             || name_lc.contains("emitter")
             || name_lc.contains("launch")
@@ -4139,6 +7149,7 @@ fn load_viewmodel_glb_from_disk(
             (s, r, t)
         };
         nodes.push(GlbNode {
+            right_mount,
             mesh,
             children,
             base_trans,
@@ -4232,11 +7243,1284 @@ fn load_viewmodel_glb_from_disk(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, tests_render_s_z))]
 mod tests {
     use super::*;
     use crate::assets::hva_file::HvaFile;
     use crate::assets::vxl_file::VxlLimb;
+
+    #[test]
+    fn articulated_clips_keep_endpoints_and_share_engineer_poses() {
+        let rig = InfantryRig {
+            height: 25.5,
+            clips: HashMap::from([
+                ("READY".to_string(), (0, 31, true)),
+                ("MOVE".to_string(), (31, 22, true)),
+                ("FIREFLY".to_string(), (53, 31, true)),
+                ("DEATH".to_string(), (84, 46, false)),
+            ]),
+            ports: vec![],
+        };
+        assert_eq!(rig.frame("LUNR", 3, 0, 6, 20), Some(51));
+        assert_eq!(rig.frame("LUNR", 3, 0, 6, 21), Some(31));
+        assert_eq!(rig.frame("LUNR", 26, 3, 7, 6), Some(68));
+        assert_eq!(rig.frame("LUNR", 11, 7, 8, 2), Some(129));
+        for id in ["ENGINEER", "SENGINEER", "YENGINEER", "ENGI"] {
+            assert_eq!(infantry_model(id), "YENGINEER");
+        }
+    }
+
+    #[test]
+    fn cast_palette_keeps_bright_house_shades_and_fixed_rgb_separate() {
+        let mut data = [0u8; 802];
+        data[34 + 96..34 + 99].copy_from_slice(&[12, 44, 220]);
+        let colors = cast_palette(&data).unwrap();
+        assert_eq!((colors[27], colors[31]), (20, 16));
+        assert_eq!(colors[32].to_le_bytes(), [12, 44, 220, 255]);
+        assert!(cast_palette(&data[..801]).is_none());
+    }
+
+    #[test]
+    fn board_fade_is_symmetric_and_never_changes_visibility() {
+        let mut field = [0u8; 17 * 17 * 4];
+        for (i, cell) in field.chunks_exact_mut(4).enumerate() {
+            let inside = (i % 17).abs_diff(8) + (i / 17).abs_diff(8) <= 7;
+            cell.copy_from_slice(&[57, 121, 255 * u8::from(inside), 255 * u8::from(inside)]);
+        }
+        feather_playfield(&mut field, 17);
+        let at = |x, z| field[(z * 17 + x) * 4 + 2];
+        for (i, cell) in field.chunks_exact(4).enumerate() {
+            let (x, z) = (i % 17, i / 17);
+            assert_eq!(&cell[0..2], &[57, 121]);
+            assert_eq!(at(x, z), at(16 - x, 16 - z));
+            assert_eq!(at(x, z), at(z, x));
+            assert_eq!(cell[3] == 0, at(x, z) == 0);
+        }
+        assert_eq!(at(8, 8), 255);
+        assert_eq!(at(1, 8), 44);
+        assert_eq!(at(2, 8), 88);
+    }
+
+    #[test]
+    fn grip_keeps_the_team_patch_and_emits_flat_voxel_faces() {
+        let plate = |x: f32, team: bool| GripPart {
+            vertices: [[x, 0., 0.], [x + 0.028, 0., 0.012], [x, 0.048, 0.012]]
+                .map(|pos| MeshVertex { pos, normal: [0.; 3], uv: [0.; 2] }).to_vec(),
+            indices: vec![0, 1, 2],
+            team,
+        };
+        let mut parts = [plate(-0.016, true), plate(0.0, false)];
+        voxelize_grip(&mut parts).unwrap();
+        for part in &parts {
+            assert!(!part.indices.is_empty());
+            for v in &part.vertices {
+                let n = Vec3::from_array(v.normal);
+                assert!((n.abs().element_sum() - 1.0).abs() < 1e-6);
+                assert!((-0.0221..0.0341).contains(&v.pos[0]));
+            }
+        }
+        let mut invalid = [plate(0.0, false)];
+        invalid[0].indices[0] = 100;
+        assert!(voxelize_grip(&mut invalid).is_none());
+        assert_eq!(invalid[0].vertices.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn fps_palette_and_shadow_readback() {
+        render_asset_fixture(false);
+    }
+
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn forest_draw_and_terrain_refresh() {
+        render_asset_fixture(true);
+    }
+
+    fn render_asset_fixture(forest_bench: bool) {
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        let root = std::path::PathBuf::from(std::env::var_os("VERA_3D_ASSETS").unwrap());
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        let bytes = std::fs::read(root.join("assets_3d/TREE06.vxl")).unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry {
+                name: "Red".into(),
+                hsv: [0, 238, 247],
+            },
+            ColorSchemeEntry {
+                name: "Blue".into(),
+                hsv: [155, 221, 252],
+            },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device,
+            queue,
+            &pal,
+            &pal,
+            &ramps,
+            &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+        renderer.set_custom_assets_root(Some(root.clone()));
+        let tile = crate::map::theater::TileImage {
+            width: 60,
+            height: 30,
+            offset_x: 0,
+            offset_y: 0,
+            rgba: std::env::var_os("VERA_RENDER_GROUND")
+                .map(|path| std::fs::read(path).unwrap())
+                .unwrap_or_else(|| [117u8, 132, 83, 255].repeat(1800)),
+            depth: vec![0; 1800],
+        };
+        let key = TileKey {
+            tile_id: 0,
+            sub_tile: 0,
+            variant: 0,
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device,
+            queue,
+            &batch,
+            &HashMap::from([(key, tile)]),
+        );
+        let terrain = TerrainGrid {
+            cells: (0..32)
+                .flat_map(|x| {
+                    (0..32).map(move |z| crate::map::terrain::TerrainCell {
+                        screen_x: 0.,
+                        screen_y: 0.,
+                        tile_id: 0,
+                        sub_tile: 0,
+                        z: 0,
+                        rx: x,
+                        ry: z,
+                        variant: 0,
+                        tint: [1.; 3],
+                        radar_left: [0; 3],
+                        radar_right: [0; 3],
+                    })
+                })
+                .collect(),
+            world_width: 1920.,
+            world_height: 960.,
+            origin_x: 0.,
+            origin_y: 0.,
+            bridge_middle_tiles: None,
+            deformation_tiles: vec![],
+        };
+        renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+        if forest_bench {
+            let built = renderer.terrain_cache.as_ref().unwrap().frame_built;
+            let mut terrain = terrain;
+            for _ in 0..60 {
+                renderer.begin_3d_frame();
+                renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+            }
+            assert_eq!(renderer.terrain_cache.as_ref().unwrap().frame_built, built);
+            terrain.cells[0].tint[0] = 0.8;
+            for _ in 0..30 {
+                renderer.begin_3d_frame();
+                renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+            }
+            assert!(renderer.terrain_cache.as_ref().unwrap().frame_built > built);
+            let id = "TREE06";
+            let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let key = VoxelMeshKey::new(id, 0, 0, 0);
+            let mut forest = Vec::new();
+            for z in 1..=18 {
+                for x in 0..16 {
+                    let pos = Vec3::new(1.0 + 2.0 * x as f32, 0.0, 1.4 * z as f32);
+                    forest.push((key, VoxelInstanceGpu {
+                        model: (Mat4::from_translation(pos) * tree_basis(id) * limbs[0]).to_cols_array_2d(),
+                        tint_alpha: [1.; 4],
+                        remap_and_pal: [0, 0],
+                        slice_params: [1., 0., 1., 0.],
+                    }));
+                }
+            }
+            let size = [1600, 900];
+            let color = gpu.target(size, fmt);
+            let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+            let eye = Vec3::new(16., 5., 31.);
+            let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                * Mat4::look_at_rh(eye, Vec3::new(16., 0., 9.), Vec3::Y);
+            let cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [1., 0., 0., 0.],
+                camera_up: [0., 1., 0., 0.],
+                sun_dir: [-0.54, 0.78, 0.24, 0.],
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [0., 6., 1., 0.],
+                combat: Default::default(),
+                water: Default::default(),
+            };
+            let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
+            let mut medium = mesh.lod1.take();
+            let mut far = mesh.tree_far.take();
+            assert!(medium.is_some() && far.is_some());
+            for simplified in [false, true] {
+                if simplified {
+                    let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
+                    mesh.lod1 = medium.take();
+                    mesh.tree_far = far.take();
+                }
+                let mut times = Vec::new();
+                for frame in 0..15 {
+                    let start = std::time::Instant::now();
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    renderer.render_pass(
+                        device, queue, &mut enc, &color.create_view(&Default::default()),
+                        &depth.create_view(&Default::default()), [0, 0, size[0], size[1]],
+                        &cam, (Vec3::new(16., 0., 16.), 22.), Some(&atlas), Some(&palettes),
+                        None, &forest, &[], &[], &[], &[], &[], &[], &[], &[],
+                    );
+                    queue.submit([enc.finish()]);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if frame >= 4 { times.push(start.elapsed()); }
+                }
+                times.sort();
+                eprintln!("Tree draw 288 instances 1600x900 LOD={simplified} median={:?}", times[5]);
+            }
+            return;
+        }
+        let swimmer = Vec3::new(16.35, 0., 18.1);
+        let mut shore_draws = vec![];
+        for (id, pos) in [
+            ("TREE16", Vec3::new(15.05, 0., 14.55)),
+            ("TREE17", Vec3::new(17.45, 0., 14.55)),
+            ("INFANTRY_POSES/GHOST_SWIM_000", swimmer),
+        ] {
+            let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let swim = id.starts_with("INFANTRY");
+            let offset = if swim { renderer.swim_depth(id) } else { 0.0 };
+            let model = Mat4::from_translation(pos - Vec3::Y * offset) * tree_basis(id);
+            for (idx, limb) in limbs.iter().enumerate() {
+                shore_draws.push((VoxelMeshKey::new(id, 0, 0, idx), VoxelInstanceGpu {
+                    model: (model * *limb).to_cols_array_2d(),
+                    tint_alpha: [1.; 4],
+                    remap_and_pal: if swim { [1, 0x1000] } else { [0, 0] },
+                    slice_params: if swim { [0., -0.01, 0., 2.] } else { [1., 0., 1., 0.] },
+                }));
+            }
+        }
+        let mut draws = vec![];
+        for (id, x, z, row) in [
+            ("GAPOWR", 12.6, 12.7, 1),
+            ("GACNST", 17.0, 12.0, 2),
+            ("TREE01", 14.2, 14.4, 0),
+            ("TREE01", 19.5, 13.6, 0),
+            ("INFANTRY_POSES/R7/SHK/IDLE/000", 15.3, 17.4, 1),
+            ("INFANTRY_POSES/R5/E1/READY/000", 16.2, 17.3, 2),
+            ("INFANTRY_POSES/FLAKT_IDLE_000", 17.2, 17., 1),
+        ] {
+            let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let model = Mat4::from_translation(Vec3::new(x, 0., z))
+                * vxl_to_world_basis()
+                * Mat4::from_rotation_z(-1.1);
+            let first = draws.len();
+            for (idx, limb) in limbs.iter().enumerate() {
+                draws.push((
+                    VoxelMeshKey::new(id, 0, 0, idx),
+                    VoxelInstanceGpu {
+                        model: (model * *limb).to_cols_array_2d(),
+                        tint_alpha: [1.; 4],
+                        remap_and_pal: [row, if id.starts_with("INFANTRY") { 0x1000 } else if id.starts_with("GA") { 0x2000 } else { 0 }],
+                        slice_params: [1., 0., 1., 0.],
+                    },
+                ));
+            }
+            if z < 15.0 {
+                shore_draws.extend_from_slice(&draws[first..]);
+            }
+        }
+        use crate::render::world_3d_fx::{push_contact_shadow, push_electric_bolt_3d, push_beam_segment};
+        let mut contact = Vec::new();
+        for (x,z,w,h) in [(12.6,12.7,1.3,1.3),(17.,12.,2.25,2.2)] {
+            push_contact_shadow(&mut contact,None,Vec3::new(x,0.,z),[w,h],true,0.36);
+        }
+        if let Some(dir) = std::env::var_os("VERA_RENDER_VEHICLE") {
+            renderer.set_custom_assets_root(Some(dir.into()));
+            let ground = Vec3::new(14.55,0.,16.);
+            for id in ["MTNK","MTNKTUR","MTNKBARL"] {
+                let (limbs,_,_) = renderer.custom_vxl_limbs_at_frame(device,id,0).unwrap();
+                for (idx,local) in limbs.into_iter().enumerate() {
+                    let model = Mat4::from_translation(ground) * vxl_to_world_basis()
+                        * Mat4::from_rotation_z(-0.75) * local;
+                    draws.push((VoxelMeshKey::new(id,0,0,idx),VoxelInstanceGpu{
+                        model:model.to_cols_array_2d(), tint_alpha:[1.;4],
+                        remap_and_pal:[2,0x4000],slice_params:[1.,0.,1.,0.]
+                    }));
+                }
+            }
+            push_contact_shadow(&mut contact,None,ground,[0.67,0.58],false,0.46);
+        }
+        let size = [960, 540];
+        let color = gpu.target(size, fmt);
+        let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+        let eye = Vec3::new(16., 0.73, 20.);
+        let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+            * Mat4::look_at_rh(eye, eye - Vec3::Z, Vec3::Y);
+        let mut cam = Camera3DUniform {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            camera_right: [1., 0., 0., 0.],
+            camera_up: [0., 1., 0., 0.],
+            sun_dir: [-0.54, 0.78, 0.24, 0.],
+            params: [0.89, 0.14, 0.48, 0.68],
+            fog_info: [32., 32., 0., 0.],
+            sky_params: [0., 6., 1., 0.],
+            combat: Default::default(),
+            water: Default::default(),
+        };
+        let mut frames = Vec::new();
+        let rigs = [
+            ("INFANTRY_SWIM", "GHOST"), ("INFANTRY_SWIM", "TANY"),
+            ("E1", "E1"), ("SHK", "SHK"), ("DESO", "DESO"),
+            ("ENGINEER", "ENGINEER"), ("E1_DEPLOYED", "E1"),
+        ];
+        let bridges = [
+            ("bridge", 180, 180, true, false, true),
+            ("bridgb", 253, 242, true, true, true),
+            ("lobrdg01", 117, 70, false, true, true),
+            ("lobrdb10", 120, 70, false, false, false),
+        ];
+        let bridge_dir = std::env::var_os("VERA_RENDER_BRIDGE").map(std::path::PathBuf::from);
+        let first_bridge = 9 + rigs.len();
+        let mut crossing = Vec::new();
+        let count = if bridge_dir.is_some() { bridges.len() + 4 } else { 0 };
+        for index in 0..first_bridge + count {
+            let ambient = if index == 1 { 0.28 } else { 1.0 };
+            if index == 9 {
+                renderer.set_custom_assets_root(Some(root.clone()));
+            }
+            let mut panels = Vec::new();
+            if index >= first_bridge {
+                renderer.prepare_viewmodel(device, queue, &batch, None);
+                let shot = index - first_bridge;
+                let (name, width, height, raised, wood, along_x) = bridges[if shot < 4 { shot } else { shot % 2 }];
+                let bytes = std::fs::read(bridge_dir.as_ref().unwrap().join(format!("vera-{name}.rgba"))).unwrap();
+                let tex = batch.create_texture_on_device(device, queue, &bytes, width, height, None);
+                let art = crate::render::overlay_atlas::OverlaySpriteEntry {
+                    uv_origin: [0.;2], uv_size: [1.;2], pixel_size: [width as f32, height as f32],
+                    offset_x: -60., offset_y: -41., draw_point_offset: [60,41], extended: false,
+                };
+                let y = if raised { ELEVATION_TO_WORLD * 4.0 } else { 0.0 } + 0.04;
+                for x in 9..24 {
+                    let panel = BridgePanel { wood, raised, along_x, pier: raised && x % 4 == 0, art };
+                    let key = renderer.bridge_panel(device, &tex, panel);
+                    panels.push((key,MeshInstanceGpu {
+                        model: Mat4::from_translation(Vec3::new(x as f32+0.5,y,20.)).to_cols_array_2d(),
+                        tint_alpha:[1.;4],house_rgb:panel.material(),
+                    }));
+                }
+                if shot == 2 {
+                    for (row, (key, instance)) in panels.iter().enumerate() {
+                        let anchor = Vec3::new(14.5, y, 15.5 + row as f32);
+                        let model = Mat4::from_translation(anchor)
+                            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+                        crossing.push((key.clone(), MeshInstanceGpu {
+                            model: model.to_cols_array_2d(), ..*instance
+                        }));
+                    }
+                }
+                let (eye, aim) = match shot {
+                    4 | 5 => (Vec3::new(12.1, y+0.64, 21.16), Vec3::new(14.9, y-0.17, 20.74)),
+                    6 | 7 => (Vec3::new(14.2, 0.55, 23.35), Vec3::new(16.7, 0.97, 21.35)),
+                    _ => (Vec3::new(11.0, 4.8, 25.0), Vec3::new(15.5,y,20.)),
+                };
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16./9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, aim, Vec3::Y);
+                cam.view_proj=vp.to_cols_array_2d();
+                cam.inv_view_proj=vp.inverse().to_cols_array_2d();
+                cam.water.eye=eye.extend(1.).to_array();
+            } else if index >= 9 {
+                let (rig, actor) = rigs[index - 9];
+                let input = ViewmodelRenderInput {
+                    type_key: rig, infantry: Some(actor),
+                    team_rgb: [0.19, 0.46, 0.98], light_tint: [1.; 3],
+                    moving: index < 11, sprinting: false, firing_age_secs: -1.0,
+                    shot_parity: false, ads_t: 0., time_secs: 0.25, rotor_speed: 1.,
+                    sway_offset: [0.; 2], sun_dir_view: Vec3::new(-0.54,0.78,0.24),
+                    payload_ready_mask: None,
+                };
+                assert!(renderer.prepare_viewmodel(device, queue, &batch, Some(&input)), "{rig}");
+                let vm = renderer.viewmodels[renderer.vm_active_key.as_ref().unwrap()].as_ref().unwrap();
+                assert!(vm.meshes.iter().flatten().any(|p| p.material != 0), "no VXL match for {actor}");
+                assert!(vm.meshes.iter().flatten().any(|p| p.is_team_color), "no team slot for {actor}");
+            }
+            if index == 6 {
+                let coast = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+                    let mut cell = crate::map::resolved_terrain::test_flat_cell(x, z);
+                    use crate::rules::terrain_rules::LandType;
+                    if z >= 15 {
+                        cell.land_type = LandType::Water as u8;
+                    }
+                    if (9..24).contains(&x) && ((18..22).contains(&z) || z == 8) {
+                        cell.has_bridge_deck = true;
+                        cell.land_type = LandType::Road as u8;
+                        if z == 19 { cell.base_land_type = LandType::Water as u8; }
+                    }
+                    cell
+                });
+                renderer.invalidate_map_cache();
+                renderer.ensure_terrain_mesh(device, &terrain, Some(&coast), None, &atlas);
+                assert!(renderer.water_at(12, 19) && renderer.water_at(12, 21));
+                assert!(!renderer.water_at(12, 8), "dry bridge flooded");
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, eye - Vec3::Z - Vec3::Y * 0.22, Vec3::Y);
+                cam.view_proj = vp.to_cols_array_2d();
+                cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                cam.water.eye = eye.extend(1.).to_array();
+            }
+            if index >= 6 {
+                cam.sky_params[0] = if index >= 8 { 1.25 } else { 0.5 };
+                cam.water.params[2] = 0.;
+                cam.water.disturb(swimmer, vxl_to_world_basis().transform_vector3(Vec3::X),
+                    0.22, index >= 7, 0.31);
+            }
+            cam.sky_params[2] = ambient;
+            cam.combat = Default::default();
+            let mut additive = Vec::new();
+            let mut alpha = if index == 2 { Vec::new() } else { contact.clone() };
+            let mut solid = Vec::new();
+            let from = Vec3::new(15.32,0.50,17.46);
+            let to = Vec3::new(16.93,0.37,16.97);
+            if index == 3 || index == 5 {
+                renderer.vfx.register_explosion_if_new(1,Vec3::new(15.79,0.18,17.0),1.15,false);
+                renderer.vfx.combat_lights(&mut cam.combat,eye,|_|true);
+                if index == 5 {
+                    renderer.vfx.append_geometry(Vec3::X,Vec3::Y,&mut solid,&mut alpha,&mut additive);
+                }
+            } else if index == 4 {
+                cam.combat.add(eye,from,to,[0.24,0.57,1.],1.18,0.42);
+                push_electric_bolt_3d(&mut additive,from,to,Vec3::Z,3,65536,[0.24,0.57,1.],[0.9,0.98,1.]);
+                let p = Vec3::new(13.0,1.15,12.9);
+                let q = Vec3::new(16.7,0.36,14.1);
+                cam.combat.add(eye,p,q,[1.,0.16,0.15],1.,0.35);
+                push_beam_segment(&mut additive,p,q,Vec3::Z,0.032,[1.,0.16,0.15,0.85]);
+            }
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device,
+                queue,
+                &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &cam,
+                (Vec3::new(16., 0., 16.), 22.),
+                Some(&atlas),
+                Some(&palettes),
+                None,
+                if index >= 6 { &shore_draws } else { &draws },
+                &panels,
+                &[],
+                &[],
+                &solid,
+                &alpha,
+                &additive,
+                &[],
+                &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            frames.push(gpu.finish(enc, &[read], size).remove(0));
+        }
+        // Urban shore includes gray, green and violet texels in one water ramp.
+        // Keep the same unlit palette on both sides of a Water / Beach boundary.
+        if let Some(dir) = std::env::var_os("VERA_RENDER_COAST") {
+            use crate::rules::terrain_rules::LandType;
+            let mut tiles = HashMap::new();
+            for (id, name, n) in [
+                (0, "clear01", 1),
+                (1, "water01", 4),
+                (2, "shore01", 4),
+                (3, "shore02", 4),
+                (4, "shore03", 4),
+                (5, "shore05", 6),
+                (6, "shore06", 6),
+            ] {
+                for sub_tile in 0..n {
+                    let file =
+                        std::path::Path::new(&dir).join(format!("vera-urb-{name}-{sub_tile}.rgba"));
+                    tiles.insert(
+                        TileKey {
+                            tile_id: id,
+                            sub_tile,
+                            variant: 0,
+                        },
+                        crate::map::theater::TileImage {
+                            width: 60,
+                            height: 30,
+                            offset_x: 0,
+                            offset_y: 0,
+                            rgba: std::fs::read(file).unwrap(),
+                            depth: vec![0; 1800],
+                        },
+                    );
+                }
+            }
+            let beach_atlas = crate::render::tile_atlas::build_atlas(device, queue, &batch, &tiles);
+            let beach = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                let id = [2, 3, 5, 6, 4, 3][usize::from(x / 2) % 6];
+                let last = if id >= 5 { 17 } else { 16 };
+                if z > last {
+                    c.final_tile_index = 1;
+                    c.final_sub_tile = ((x % 2) + 2 * (z % 2)) as u8;
+                    c.land_type = if x >= 16 && z == 19 {
+                        LandType::Beach
+                    } else {
+                        LandType::Water
+                    } as u8;
+                } else if z >= 15 {
+                    c.final_tile_index = id;
+                    c.final_sub_tile = (x % 2 + 2 * (z - 15)) as u8;
+                    c.land_type = if z == 15
+                        || (id == 5 && c.final_sub_tile == 3)
+                        || (id == 6 && c.final_sub_tile == 2)
+                    {
+                        LandType::Rough
+                    } else {
+                        LandType::Beach
+                    } as u8;
+                }
+                c
+            });
+            // Change only the ground fixture. The low deck still uses the
+            // current map's bridge atlas and cached procedural geometry.
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &terrain, Some(&beach), None, &beach_atlas);
+            renderer.prepare_viewmodel(device, queue, &batch, None);
+            cam.water = Default::default();
+            cam.sky_params = [1.25, 6., 1., 3.];
+            let eye = Vec3::new(16., 4.8, 12.);
+            let vp = Mat4::perspective_rh(52f32.to_radians(), 16. / 9., 0.08, 100.)
+                * Mat4::look_at_rh(eye, Vec3::new(16., 0., 17.), Vec3::Y);
+            cam.view_proj = vp.to_cols_array_2d();
+            cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+            cam.water.eye = eye.extend(1.).to_array();
+            for (time, show_bridge) in [(1.25, false), (2.0, false), (1.25, true)] {
+                if show_bridge {
+                    if crossing.is_empty() { continue; }
+                    let eye = Vec3::new(20.2, 4.9, 13.1);
+                    let vp = Mat4::perspective_rh(52f32.to_radians(),16./9.,0.08,100.)
+                        * Mat4::look_at_rh(eye, Vec3::new(15.,0.,18.),Vec3::Y);
+                    cam.view_proj = vp.to_cols_array_2d();
+                    cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                    cam.water.eye = eye.extend(1.).to_array();
+                }
+                cam.sky_params[0] = time;
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    &color.create_view(&Default::default()),
+                    &depth.create_view(&Default::default()),
+                    [0, 0, size[0], size[1]],
+                    &cam,
+                    (Vec3::new(16., 0., 16.), 22.),
+                    Some(&beach_atlas),
+                    Some(&palettes),
+                    None,
+                    &[],
+                    if show_bridge { &crossing } else { &[] },
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let read = gpu.read(&mut enc, &color);
+                frames.push(gpu.finish(enc, &[read], size).remove(0));
+            }
+        }
+        // The fixed ground tint isolates the sun shadow below the horizon.
+        let shadow_pixels = frames[0]
+            .chunks_exact(4)
+            .zip(frames[1].chunks_exact(4))
+            .skip(960 * 285)
+            .filter(|(a, b)| b[1].saturating_sub(a[1]) > 12)
+            .count();
+        assert!(shadow_pixels > 150, "only {shadow_pixels} shaded pixels");
+        let differences = |idx: usize| frames[0].chunks_exact(4)
+            .zip(frames[idx].chunks_exact(4))
+            .filter(|(a,b)| a[0].abs_diff(b[0]) > 4).count();
+        assert!(differences(2)>100, "contact layer missing");
+        assert!(differences(3)>1000, "no explosion spill");
+        assert!(differences(4)>1000, "no beam spill");
+        if std::env::var_os("VERA_RENDER_ACTORS").is_some() {
+            renderer.invalidate_map_cache();
+            renderer.ensure_terrain_mesh(device, &terrain, None, None, &atlas);
+            cam.water = Default::default();
+            cam.sky_params = [0.25, 6., 1., 0.];
+            let pose_dir = root.join("assets_3d/INFANTRY_POSES");
+            let mut checked = 0;
+            for entry in std::fs::read_dir(&pose_dir).unwrap().flatten() {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy();
+                if !name.ends_with(".vxl") || !["SHP8_", "WEEDGUY_SUIT_", "SEA_", "CIV1_", "CIV2_", "CIV3_", "FBX_", "FX_", "R3_", "PACK_"]
+                    .iter().any(|prefix| name.starts_with(prefix)) { continue; }
+                let raw = std::fs::read(entry.path()).unwrap();
+                let model = VxlFile::from_bytes(&raw).unwrap_or_else(|e| panic!("{:?}: {e:?}", entry.path()));
+                assert!(model.limbs.iter().any(|l| !l.voxels.is_empty()), "{:?}", entry.path());
+                checked += 1;
+            }
+            eprintln!("Decoded {checked} reconstructed and adapted pose assets");
+            let extra_rigs = [
+                "SHK", "DESO", "TANY", "YURI", "BORIS", "LUNR", "CCOMAND", "EINS",
+                "VLADIMIR", "E2", "GHOST", "GGI", "CLEG", "VIRUS", "FLAKT", "SPY",
+            ];
+            let pose_start = 18 + extra_rigs.len();
+            let shots = pose_start + 10;
+            let mut swim_capture = std::env::var_os("VERA_RENDER_SWIM")
+                .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
+            let mut cases: Vec<_> = (0..shots).map(|shot| (shot, None)).collect();
+            if swim_capture.is_some() {
+                cases.splice(15..15, (0u32..60).map(|t| (14, Some(t))));
+            }
+            for (shot, capture) in cases {
+                let mut marks = Vec::new();
+                renderer.begin_3d_frame();
+                renderer.prepare_viewmodel(device, queue, &batch, None);
+                if capture.is_none() && matches!(shot, 5 | 7 | 13 | 14 | 17) {
+                    let river = crate::map::resolved_terrain::test_grid(32,32, |x,z| {
+                        let mut cell = crate::map::resolved_terrain::test_flat_cell(x,z);
+                        if (matches!(shot, 5 | 13) && x >= 16) || (shot == 14 && z > 15) {
+                            cell.land_type = crate::rules::terrain_rules::LandType::Water as u8;
+                        }
+                        cell
+                    });
+                    renderer.invalidate_map_cache();
+                    renderer.ensure_terrain_mesh(device, &terrain, Some(&river), None, &atlas);
+                }
+                cam.water = Default::default();
+                let mut specimens = vec![];
+                let mut eye = Vec3::new(16., 0.69, 20.);
+                let mut aim = Vec3::new(16., 0.41, 18.);
+                let mut actors = vec![];
+                if shot >= pose_start {
+                    let sample = shot - pose_start;
+                    if sample <= 3 {
+                        // The normal resolver must retain all death stages even
+                        // when other visible infantry spent the streaming budget.
+                        renderer.pose_loads_this_frame = MAX_NEW_POSE_LOADS_PER_FRAME;
+                        eye = Vec3::new(16.,1.10,20.9);
+                        aim = Vec3::new(16.,0.22,18.);
+                        for (i,id) in ["E1","SHK","EINS","MUMY","DOG","ADOG"].iter().enumerate() {
+                            let key = renderer.resolve_infantry_pose_key(id,11,[0,6,10,14][sample],15,0).unwrap();
+                            assert!(!key.contains("IDLE") && !key.contains("BONES"), "{id}: {key}");
+                            if sample == 3 { assert!(!key.ends_with("000"), "{id}: {key}"); }
+                            actors.push((key,13.85+i as f32*0.85,18.,2,0x1000,-0.7));
+                        }
+                    } else if sample <= 6 {
+                        eye = Vec3::new(16.,1.2,21.);
+                        aim = Vec3::new(16.,0.35,18.);
+                        for (i,id) in ["POLARB","COW","JOSH","CAML","ALL"].iter().enumerate() {
+                            let (doing,stage)=[(0,0),(3,3),(4,2)][sample-4];
+                            let key = renderer.resolve_infantry_pose_key(id,doing,stage,6,0).unwrap();
+                            actors.push((key,13.95+i as f32*1.0,18.,1,0x1000,-0.38));
+                        }
+                    } else {
+                        eye = Vec3::new(16.,1.08,20.4);
+                        aim = Vec3::new(16.,0.20,18.);
+                        for (i,name) in ["DEATH_A","ELECTRO","YURIDIE","NUKEDIE"].iter().enumerate() {
+                            let fr = [[0,1,1,2],[1,4,6,15],[2,9,17,33]][sample-7][i];
+                            let (key,_) = infantry_effect_pose(name,fr).unwrap();
+                            actors.push((key,14.5+i as f32,18.,1,0x1000,-0.6));
+                        }
+                    }
+                } else if shot < 3 || (9..=11).contains(&shot) || shot >= 18 {
+                    let rig = match shot {
+                        9 => "SSRV",
+                        10 => "SLAV",
+                        11 => "MUMY",
+                        n if n >= 18 => extra_rigs[n-18],
+                        _ => "JUMPJET",
+                    };
+                    let inp = ViewmodelRenderInput {
+                        type_key: rig,
+                        infantry: Some(rig),
+                        team_rgb: [0.12, 0.4, 1.],
+                        light_tint: [1.; 3],
+                        moving: shot != 0,
+                        sprinting: false,
+                        firing_age_secs: if shot == 0 { -1. } else { 0.07 },
+                        shot_parity: shot == 2,
+                        ads_t: 0.,
+                        time_secs: 0.32,
+                        rotor_speed: 1.,
+                        sway_offset: [0.; 2],
+                        sun_dir_view: Vec3::new(-0.54, 0.78, 0.24),
+                        payload_ready_mask: None,
+                    };
+                    assert!(
+                        renderer.prepare_viewmodel(device, queue, &batch, Some(&inp)),
+                        "{rig}"
+                    );
+                    if shot < 3 {
+                        let left = renderer.active_viewmodel_muzzle_view().unwrap();
+                        let right = renderer.active_viewmodel_muzzle_alt_view().unwrap();
+                        assert!(left.x * right.x < 0. && (left.x - right.x).abs() > 0.45);
+                        // Socket order stays stable. select_muzzle owns alternation.
+                        assert!(left.x < right.x);
+                        let picked = crate::render::world_3d_fx::select_muzzle(
+                            (left, Some(right), None), u32::from(shot == 2),
+                        );
+                        assert_eq!(picked.x > 0., shot == 2);
+                    }
+                    specimens.extend_from_slice(&draws);
+                    aim = eye - Vec3::Z;
+                } else if (14..=16).contains(&shot) {
+                    eye = Vec3::new(16.,1.45,20.7);
+                    aim = Vec3::new(16.,0.01,18.);
+                    for (i,id) in ["SQD","DLPH"].iter().enumerate() {
+                        let walk = capture.unwrap_or(if shot == 14 { 1 } else { 10 });
+                        let key = marine_pose(id, true, walk, if shot == 16 { 3 } else { -1 },0).unwrap();
+                        let x=15.13+1.88*i as f32;
+                        cam.sky_params[0] = 0.25 + capture.unwrap_or(0) as f32/15.0;
+                        actors.push((key,x,18.,2,0x4000,-0.12));
+                        cam.water.disturb(Vec3::new(x,0.,18.),Vec3::X,0.27,true,0.37);
+                    }
+                } else if shot == 17 {
+                    for (i,id) in ["CIV1","CIV2","CIV3","ARND","STLN","CLNT","LUNR"].iter().enumerate() {
+                        actors.push((id.to_string(),14.65+i as f32*0.45,18.,2,0x1000,-1.28));
+                    }
+                } else if shot == 12 {
+                    eye = Vec3::new(16., 1.0, 21.6);
+                    aim = Vec3::new(16., 0.35, 18.);
+                    for (i, id) in ["COW","CAML","JOSH","POLARB","ALL"].iter().enumerate() {
+                        actors.push((id.to_string(), 13.7 + i as f32 * 1.06, 18., 1, 0x1000, -0.05));
+                    }
+                } else if shot == 13 {
+                    eye = Vec3::new(16., 1.7, 22.);
+                    aim = Vec3::new(16., 0.75, 17.);
+                    actors.push(("DNOA".to_owned(), 13.9, 17., 1, 0x1000, 0.));
+                    actors.push(("DNOB".to_owned(), 17.2, 17., 1, 0x1000, 0.));
+                } else if shot == 3 || shot == 4 {
+                    for (i, id) in ["EINS", "VLADIMIR", "CIVBF", "SSRV", "CIVBBP", "RMNV"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let pose = renderer
+                            .resolve_infantry_pose_key(id, if shot == 3 { 0 } else { 3 }, 2, 6, 0)
+                            .unwrap();
+                        assert!(pose.contains(id), "{pose}");
+                        actors.push((pose, 14.75 + i as f32 * 0.50, 18.15, 1, 0x1000, -1.17));
+                    }
+                } else if shot == 5 || shot == 6 {
+                    let team = if shot == 5 { 1 } else { 2 };
+                    for (i, id) in ["DOG", "ADOG"].iter().enumerate() {
+                        let pose = renderer.resolve_infantry_pose_key(id, 3, 3, 6, 0).unwrap();
+                        actors.push((pose, 14.92 + i as f32 * 0.68, 18.32, team, 0x1000, 0.));
+                    }
+                    actors.push(("SQD".to_owned(), 17.02, 18.21, team, 0x4000, -0.15));
+                    eye = Vec3::new(16.2, 0.95, 20.58);
+                    cam.water.disturb(Vec3::new(17.02,0.,18.21),Vec3::X,0.5,false,0.2);
+                    aim = Vec3::new(16., 0.23, 18.);
+                } else {
+                    eye = Vec3::new(20.1, 3.4, 22.4);
+                    aim = Vec3::new(16., 1.65, 16.);
+                    for (i, id) in ["CAHSE01", "CACHIG03"].iter().enumerate() {
+                        let x = 13.6 + 4.3 * i as f32;
+                        actors.push((
+                            id.to_string(),
+                            x,
+                            16.,
+                            1,
+                            if shot == 7 { 0x2200 } else { 0x2400 },
+                            0.,
+                        ));
+                        if shot == 8 {
+                            let (hx,h,hz) = if i==0 {(1.17,1.53,0.91)} else {(1.61,4.18,1.28)};
+                            crate::render::world_3d_fx::push_occupied_marker(&mut marks,
+                                Vec3::new(x-hx,0.,16.-hz), Vec3::new(x+hx,h,16.+hz),0.,[0.98,0.13,0.07],0.91);
+                            actors.push((format!("{id}_GARRISON"), x, 16., 1, 0x2000, 0.));
+                        }
+                    }
+                }
+                cam.water.eye = eye.extend(1.).to_array();
+                for (id, x, z, row, material, yaw) in actors {
+                    let (limbs, _, _) = renderer
+                        .custom_vxl_limbs_at_frame(device, &id, 0)
+                        .unwrap_or_else(|| panic!("missing {id}"));
+                    if shot == 5 || shot == 6 {
+                        assert!(renderer.custom_vxl_has_native_remap(&id), "{id}");
+                    }
+                    for (i, limb) in limbs.into_iter().enumerate() {
+                        let offset = match id.as_str() {
+                            "SQD" => -0.082, "DNOB" => -0.075,
+                            name if name.starts_with("INFANTRY_POSES/SEA_SQD") => -0.082,
+                            name if name.starts_with("INFANTRY_POSES/SEA_DLPH") => -0.136,
+                            _ => 0.,
+                        };
+                        let model = Mat4::from_translation(Vec3::new(x, offset, z))
+                            * vxl_to_world_basis()
+                            * Mat4::from_rotation_z(yaw)
+                            * limb;
+                        specimens.push((
+                            VoxelMeshKey::new(&id, 0, 0, i),
+                            VoxelInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha: [1.; 4],
+                                remap_and_pal: [row, material],
+                                slice_params: [1., 0., 1., 0.],
+                            },
+                        ));
+                    }
+                }
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, aim, Vec3::Y);
+                cam.view_proj = vp.to_cols_array_2d();
+                cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    &color.create_view(&Default::default()),
+                    &depth.create_view(&Default::default()),
+                    [0, 0, size[0], size[1]],
+                    &cam,
+                    (aim, 22.),
+                    Some(&atlas),
+                    Some(&palettes),
+                    None,
+                    &specimens,
+                    &[],
+                    &[],
+                    &[],
+                    &marks,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let read = gpu.read(&mut enc, &color);
+                let frame = gpu.finish(enc, &[read], size).remove(0);
+                if capture.is_some() {
+                    use std::io::Write;
+                    swim_capture.as_mut().unwrap().write_all(&frame).unwrap();
+                } else {
+                    frames.push(frame);
+                }
+            }
+            let start = frames.len() - shots;
+            for (a, b) in [(1, 2), (3, 4), (5, 6), (7, 8), (14, 15), (15, 16)] {
+                assert!(
+                    frames[start + a]
+                        .chunks_exact(4)
+                        .zip(frames[start + b].chunks_exact(4))
+                        .filter(|(p, q)| p[0].abs_diff(q[0]) > 12)
+                        .count()
+                        > 200,
+                    "unchanged actor pass {a}"
+                );
+            }
+        }
+        if let Some(dir) = std::env::var_os("VERA_RENDER_NAVAL") {
+            use crate::rules::terrain_rules::LandType;
+            use std::io::Write;
+            let dir = std::path::PathBuf::from(dir);
+            let mut pixels =
+                std::io::BufWriter::new(std::fs::File::create(dir.join("vera-sinking.rgba")).unwrap());
+            let mut tiles = HashMap::new();
+            for sub in 0..10u8 {
+                let rgba = std::fs::read(dir.join(format!("vera-sf-{sub}.rgba"))).unwrap();
+                tiles.insert(
+                    TileKey {
+                        tile_id: 1174,
+                        sub_tile: sub,
+                        variant: 0,
+                    },
+                    crate::map::theater::TileImage {
+                        width: 60,
+                        height: 30,
+                        offset_x: 0,
+                        offset_y: 0,
+                        rgba,
+                        depth: vec![0; 1800],
+                    },
+                );
+            }
+            tiles.insert(
+                TileKey {
+                    tile_id: 0,
+                    sub_tile: 0,
+                    variant: 0,
+                },
+                crate::map::theater::TileImage {
+                    width: 60,
+                    height: 30,
+                    offset_x: 0,
+                    offset_y: 0,
+                    rgba: [124u8, 133, 84, 255].repeat(1800),
+                    depth: vec![0; 1800],
+                },
+            );
+            let local_atlas = crate::render::tile_atlas::build_atlas(device, queue, &batch, &tiles);
+            // Crop of ALL01UMD translated by (-54,-85). The end has two low
+            // outer corners and three level-four road lanes.
+            let bay = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                if x < 24 {
+                    c.land_type = LandType::Water as u8;
+                } else {
+                    c.level = 4;
+                }
+                if (24..26).contains(&x) && (14..19).contains(&z) {
+                    c.final_tile_index = 1174;
+                    c.final_sub_tile = ((z - 14) * 2 + x - 24) as u8;
+                    if c.final_sub_tile == 0 || c.final_sub_tile == 8 {
+                        c.level = 0;
+                    }
+                    if (15..18).contains(&z) {
+                        c.land_type = LandType::Road as u8;
+                    }
+                }
+                c
+            });
+            renderer.invalidate_map_cache();
+            renderer.prepare_viewmodel(device, queue, &batch, None);
+            renderer.set_custom_assets_root(Some(root.clone()));
+            renderer.ensure_terrain_mesh(device, &terrain, Some(&bay), None, &local_atlas);
+            let mut spans = Vec::new();
+            for (i, id) in [
+                "CASANF09", "CASANF10", "CASANF11", "CASANF04", "CASANF12", "CASANF13", "CASANF14",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 21 - 3 * i as u16;
+                let (limbs, _, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+                let y = golden_gate_origin(Some(&bay), id, x, 14).unwrap();
+                assert!((y + 128.35 * VXL_TO_WORLD_SCALE - 4. * ELEVATION_TO_WORLD).abs() < 0.01);
+                for (idx, local) in limbs.into_iter().enumerate() {
+                    let model = Mat4::from_translation(Vec3::new(x as f32 + 1.5, y, 16.5))
+                        * vxl_to_world_basis()
+                        * local;
+                    spans.push((
+                        VoxelMeshKey::new(id, 0, 0, idx),
+                        VoxelInstanceGpu {
+                            model: model.to_cols_array_2d(),
+                            tint_alpha: [1.; 4],
+                            remap_and_pal: [0, 0x2200],
+                            slice_params: [1., 0., 1., 0.],
+                        },
+                    ));
+                }
+            }
+            renderer.set_custom_assets_root(Some(
+                std::env::var_os("VERA_RENDER_VEHICLE").unwrap().into(),
+            ));
+            let id = "DRED";
+            let (limbs, h, _) = renderer.custom_vxl_limbs_at_frame(device, id, 0).unwrap();
+            let pivot = Vec3::new(16., 0., 23.);
+            let mut snapshots = Vec::new();
+            for frame in -4..=80 {
+                let mut ships = vec![];
+                let (eye, aim) = match frame {
+                    -4 => (Vec3::new(26.1, 3.5, 22.4), Vec3::new(23.8, 1.62, 16.5)),
+                    -3 => (Vec3::new(27.5, 2.32, 16.5), Vec3::new(21., 1.57, 16.5)),
+                    _ => (Vec3::new(16.45, 1.46, 26.6), Vec3::new(16., 0.32, 23.)),
+                };
+                let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 100.)
+                    * Mat4::look_at_rh(eye, aim, Vec3::Y);
+                cam.view_proj = vp.to_cols_array_2d();
+                cam.inv_view_proj = vp.inverse().to_cols_array_2d();
+                cam.water = Default::default();
+                cam.water.eye = eye.extend(1.).to_array();
+                cam.sky_params = [1.0 + (frame as f32).max(0.) / 15., 6., 1., 3.];
+                if frame >= -2 {
+                    cam.water.disturb(pivot, Vec3::X, 0.63, frame == -1, 0.28);
+                    let sink = sinking_transform(pivot, Vec3::X, -5 * frame.max(0), h);
+                    for (idx, local) in limbs.iter().enumerate() {
+                        let model =
+                            sink * Mat4::from_translation(pivot) * vxl_to_world_basis() * *local;
+                        ships.push((
+                            VoxelMeshKey::new(id, 0, 0, idx),
+                            VoxelInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha: [1.; 4],
+                                remap_and_pal: [1, 0x4000],
+                                slice_params: [0., -0.004, 0., 2.],
+                            },
+                        ));
+                    }
+                }
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device,
+                    queue,
+                    &mut enc,
+                    &color.create_view(&Default::default()),
+                    &depth.create_view(&Default::default()),
+                    [0, 0, size[0], size[1]],
+                    &cam,
+                    (aim, 22.),
+                    Some(&local_atlas),
+                    Some(&palettes),
+                    None,
+                    if frame < -2 { &spans } else { &ships },
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let read = gpu.read(&mut enc, &color);
+                let data = gpu.finish(enc, &[read], size).remove(0);
+                if frame >= 0 {
+                    pixels.write_all(&data).unwrap();
+                }
+                if matches!(frame, -4..=0 | 16 | 31 | 48 | 66 | 80) {
+                    snapshots.push(data);
+                }
+            }
+            pixels.flush().unwrap();
+            assert!(snapshots[2] == snapshots[4], "stopped hull made a wake");
+            assert!(snapshots[2] != snapshots[3], "moving hull missing wake");
+            frames.extend(snapshots);
+        }
+        if let Some(output) = std::env::var_os("VERA_RENDER_PROBE") {
+            std::fs::write(output, frames.concat()).unwrap();
+        }
+        if std::env::var_os("VERA_RENDER_COAST").is_some() {
+            let frame = &frames[first_bridge + count];
+            let mut rgb = [0u64; 3];
+            for pixel in frame.chunks_exact(4).skip(960 * 64).take(960 * 116) {
+                for k in 0..3 { rgb[k] += u64::from(pixel[k]); }
+            }
+            let mean = rgb.map(|c| c as f64 / (960. * 116.));
+            // Both the mixed tile and the adjacent open channel must animate.
+            let later = &frames[first_bridge + count + 1];
+            for x in [180, 660] {
+                let changes = (80..180).flat_map(|y| (x..x+120).map(move |u| (y*960+u)*4+2))
+                    .filter(|&i| frame[i].abs_diff(later[i]) > 2).count();
+                assert!(changes > 4800, "static water patch at x={x}");
+            }
+            if !crossing.is_empty() {
+                let joined = &frames[first_bridge + count + 2];
+                let wood_pixels = joined.chunks_exact(4)
+                    .filter(|p| p[0] > 76 && p[0] > p[1].saturating_add(17)
+                        && p[1] > p[2].saturating_add(12)).count();
+                assert!(wood_pixels > 25000, "missing low bridge on shore: {wood_pixels}");
+            }
+            eprintln!("Urban water RGB {mean:?}");
+            for (v, target) in mean.into_iter().zip([51., 57., 80.]) {
+                assert!((v-target).abs() < 3., "urban water cast: {mean:?}");
+            }
+        }
+        let water_changes = |a: usize, b: usize| frames[a].chunks_exact(4)
+            .zip(frames[b].chunks_exact(4)).skip(960 * 300)
+            .filter(|(a, b)| a[1].abs_diff(b[1]) > 4).count();
+        assert!(water_changes(6, 7) > 200, "swimmer wake missing");
+        assert!(water_changes(7, 8) > 10000, "surface stayed static");
+        assert!(frames[6][..960*160*4] == frames[7][..960*160*4], "wake reached the sky");
+        if count > 0 {
+            assert!(water_changes(first_bridge, first_bridge+1) > 1000, "identical high bridges");
+            assert!(water_changes(first_bridge+2, first_bridge+3) > 1000, "identical low bridges");
+        }
+        assert!(water_changes(9, 10) > 100, "swimmer skins identical");
+        // Detect accidental double sRGB decoding on the foreground rig.
+        for i in 11..=13 {
+            let bright = frames[i].chunks_exact(4).zip(frames[8].chunks_exact(4))
+                .skip(960 * 340).filter(|(p, q)| p != q && p[0] > 55 && p[1] > 55).count();
+            assert!(bright > 2500, "dark foreground rig {} ({bright})", rigs[i-9].0);
+        }
+        for i in 9..first_bridge {
+            assert!(water_changes(8, i) > 500, "missing rig {}", rigs[i-9].0);
+        }
+    }
+
+    #[test]
+    fn drone_walk_swaps_diagonals_and_keeps_planted_feet_on_the_ground() {
+        let mut gait = DroneGait::default();
+        gait.advance(0, Vec3::ZERO);
+        let mut feet = [Vec3::ZERO; 4];
+        for step in 1..=16 {
+            let travel = DRONE_STRIDE * step as f32 / 16.0;
+            let pos = Vec3::X * (travel * VXL_TO_WORLD_SCALE);
+            gait.advance(step, pos);
+            let mut pose = [Mat4::IDENTITY; 9];
+            gait.pose(Mat4::IDENTITY, &mut pose);
+            for (leg, prev) in feet.iter_mut().enumerate() {
+                let mirror = Vec3::new(if leg < 2 { 1.0 } else { -1.0 },
+                                       if leg % 2 == 0 { 1.0 } else { -1.0 }, 1.0);
+                let upper = pose[2 * leg + 1];
+                let lower = pose[2 * leg + 2];
+                let knee = DRONE_KNEE * mirror;
+                assert!(upper.transform_point3(knee).distance(lower.transform_point3(knee)) < 0.001);
+                let foot = lower.transform_point3(DRONE_FOOT * mirror) + Vec3::X * travel;
+                let planted = (step <= 8) == matches!(leg, 0 | 3);
+                if planted {
+                    assert!(foot.z.abs() < 0.001);
+                    if step > 3 {
+                        assert!(foot.distance(*prev) < 0.001);
+                    }
+                } else if step == 4 || step == 12 {
+                    assert!(foot.z > 3.0);
+                }
+                *prev = foot;
+            }
+        }
+    }
+
+    #[test]
+    fn drone_repeated_draws_hold_the_step_and_stopping_restores_the_asset() {
+        let mut gait = DroneGait::default();
+        let pos = -Vec3::Y * 0.12;
+        gait.advance(1, Vec3::ZERO);
+        gait.advance(2, pos);
+        let pose = |gait: &DroneGait| {
+            let mut parts = [Mat4::IDENTITY; 9];
+            gait.pose(Mat4::from_rotation_z(1.7), &mut parts);
+            parts
+        };
+        let moving = pose(&gait);
+        assert_ne!(moving, [Mat4::IDENTITY; 9]);
+        gait.advance(2, pos);
+        assert_eq!(pose(&gait), moving);
+        gait.advance(3, pos);
+        gait.advance(4, pos);
+        assert_eq!(pose(&gait), [Mat4::IDENTITY; 9]);
+        gait.advance(5, Vec3::X * 10.);
+        assert_eq!(pose(&gait), [Mat4::IDENTITY; 9]);
+    }
+
+    #[test]
+    fn wake_budget_and_sinking_follow_the_water_plane() {
+        let mut pilot = PilotWake::default();
+        assert_eq!(pilot.motion(7, 5, Vec3::X), Vec3::ZERO);
+        assert_eq!(pilot.motion(7, 6, Vec3::ZERO), -Vec3::X);
+        assert_eq!(pilot.motion(7, 6, Vec3::ZERO), -Vec3::X);
+        assert_eq!(pilot.motion(7, 7, Vec3::ZERO), Vec3::ZERO);
+        assert_eq!(pilot.motion(8, 8, Vec3::Z), Vec3::ZERO);
+        let mut water = WaterView::default();
+        let y = 4.0 * ELEVATION_TO_WORLD;
+        let origin = Vec3::new(18.,y,16.);
+        water.disturb(origin,Vec3::X,0.55,false,0.0);
+        assert_eq!(water.params[2],0.);
+        water.disturb(origin,Vec3::X,0.55,true,0.0);
+        assert_eq!(water.params[2],1.);
+        let top=origin+Vec3::Y*1.85;
+        let mut last=f32::INFINITY;
+        for step in 0..=80 {
+            let m=sinking_transform(origin,Vec3::X,416-step*5,top.y);
+            let mid=m.transform_point3(origin);
+            assert!(mid.y < last);
+            assert!((mid.x-origin.x).abs()<0.001 && (mid.z-origin.z).abs()<0.001);
+            if step == 80 { assert!(m.transform_point3(top).y < y); }
+            last=mid.y;
+        }
+    }
+
+    #[test]
+    fn only_the_live_effect_can_request_a_stock_corpse() {
+        for name in ["DOG","ADOG","YDOG","YADOG","COW","POLARB","WALK","S_BANG34"] {
+            assert!(infantry_effect_pose(name,0).is_none());
+        }
+        for variant in 'A'..='F' {
+            let name = format!("DEATH_{variant}");
+            for frame in 0..4 {
+                let (pose, _) = infantry_effect_pose(&name,frame).unwrap();
+                assert_eq!(pose, format!("INFANTRY_POSES/FX_{name}_{frame:03}"));
+            }
+        }
+        assert!(infantry_effect_pose("DEATH_A",-1).is_none());
+        assert_eq!(infantry_effect_pose("NUKEDIE",59).unwrap().0, "INFANTRY_POSES/FX_NUKEDIE_059");
+        assert_eq!(infantry_effect_pose("ELECTRO",14).unwrap().1,0.);
+    }
+
+    #[test]
+    fn marine_cycles_use_the_native_frame_counts() {
+        assert_eq!(marine_pose("SQD", true, 21, -1, 0).as_deref(), Some("INFANTRY_POSES/SEA_SQD_SWIM_001"));
+        assert_eq!(marine_pose("DLPH", true, 9, -1, 0).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_SWIM_003"));
+        assert_eq!(marine_pose("SQD", true, 7, 31, 0).as_deref(), Some("INFANTRY_POSES/SEA_SQD_ACTION_000"));
+        assert_eq!(marine_pose("DLPH", false, 0, -1, 13).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_IDLE_001"));
+        assert_eq!(marine_pose("DLPH", false, 0, 9, 0).as_deref(), Some("INFANTRY_POSES/SEA_DLPH_ACTION_001"));
+        assert!(marine_pose("SUB", false, 0, -1, 0).is_none());
+    }
+
+    #[test]
+    fn sunlight_projects_towards_ground_and_snaps_small_camera_motion() {
+        let sun = Vec3::new(-0.54, 0.78, 0.24).normalize();
+        let vp = sun_projection(sun, Vec3::ZERO, 24.0, 1536);
+        let roof = vp.transform_point3(sun);
+        let ground = vp.transform_point3(Vec3::ZERO);
+        assert!(roof.z < ground.z && roof.z >= 0.0 && ground.z <= 1.0);
+        assert!((roof.truncate() - ground.truncate()).length() < 0.00001);
+        let moved = sun_projection(sun, Vec3::X * 0.001, 24.0, 1536);
+        assert!(
+            (moved.transform_point3(Vec3::ZERO) - ground)
+                .truncate()
+                .length()
+                < 0.00001
+        );
+    }
+
+    #[test]
+    fn cliff_mesh_projects_the_low_tiles_right_half_and_preserves_its_rim() {
+        let uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0;2], uv_size: [1.0;2],
+            pixel_size: [60.0,90.0], draw_offset: [0.0,-60.0],
+        };
+        let mut vertices = vec![];
+        let mut indices = vec![];
+        let top = 4.0 * ELEVATION_TO_WORLD;
+        append_tmp_edge(&mut vertices,&mut indices,Vec3::ZERO,Vec3::X,
+            [top,top],Vec3::Z,uv,30,Some(&[60;30]),None,[1.0;3],[0.5;2]);
+        assert_eq!(indices.len(),6);
+        assert_eq!(vertices[0].pos,[0.0;3]);
+        assert_eq!(vertices[1].pos,[0.0,top,0.0]);
+        assert!(vertices[1].uv[0]>0.5 && vertices[1].uv[1]<0.01);
+        assert!(vertices[3].uv[0]>0.98 && vertices[3].uv[1]<0.17);
+    }
+
+    #[test]
+    fn painted_caps_do_not_extrude_on_level_or_higher_ground() {
+        let uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2],
+            pixel_size: [60.0, 90.0], draw_offset: [0.0, -60.0],
+        };
+        let mut vertices = vec![];
+        let mut indices = vec![];
+        for high in [[0.0, 0.0], [-1.0, -1.0], [0.0, -1.0]] {
+            append_tmp_edge(&mut vertices, &mut indices, Vec3::Z, Vec3::ZERO,
+                high, Vec3::X, uv, 0, Some(&[60; 30]), None, [1.0; 3], [0.5; 2]);
+        }
+        assert!(vertices.is_empty() && indices.is_empty());
+    }
+
+    #[test]
+    fn crossing_ramp_ends_at_shared_height_and_rejects_thin_art() {
+        let uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0; 2], uv_size: [1.0; 2],
+            pixel_size: [60.0, 90.0], draw_offset: [0.0, -60.0],
+        };
+        let mut vertices = vec![];
+        let mut indices = vec![];
+        let face = RockFace { uv, start: 30, height: 60.0 };
+        append_tmp_edge(&mut vertices, &mut indices, Vec3::ZERO, Vec3::X,
+            [-1.0, 1.0], Vec3::Z, uv, 0, Some(&[3; 30]), Some(face), [1.0; 3], [0.5; 2]);
+        assert_eq!(indices, [0, 1, 2]);
+        assert_eq!(vertices[0].pos, [0.5, 0.0, 0.0]);
+        assert_eq!(vertices[2].pos, [1.0, 1.0, 0.0]);
+        assert!(vertices.iter().all(|v| v.uv[0] > 0.5));
+    }
 
     #[test]
     fn limb_local_transform_rotates_around_limb_pivot_not_origin_corner() {
@@ -4397,5 +8681,405 @@ mod tests {
             "post Y voxel step must match source (got {post_step_y} vs {orig_step_y})"
         );
     }
+
+    #[test]
+    fn sloped_terrain_uvs_follow_projected_iso_ramp_corners() {
+        let fb = [[0.2, 0.1], [0.8, 0.1], [0.8, 0.9], [0.2, 0.9]];
+        // South/West raised ramp (slope 2 = [0, 0, 1, 1]): ramp sits entirely in y = 0..15 of 60x30 buffer
+        let flat_buf_uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            pixel_size: [60.0, 30.0],
+            draw_offset: [0.0, 0.0],
+        };
+        let (c2, mid2, fb2) = terrain_cell_uv_coords(&flat_buf_uv, 2, fb);
+        assert!(
+            c2.iter().all(|c| c[1] > 0.0 && c[1] < 0.49),
+            "slope 2 must stay inside upper half y=0..15 and never sample key-blue y>15: {c2:?}"
+        );
+        assert!((mid2[1] - 0.25).abs() < 1e-4, "slope 2 mid2={mid2:?}");
+        assert_eq!(fb2, fb, "sloped tile fallback must interpolate textured ground corners");
+
+        // North/West raised ramp (slope 4 = [1, 1, 0, 0]): extra_data reaches y = -15 (ph = 45)
+        let extra_uv = crate::render::tile_atlas::TileUV {
+            uv_origin: [0.0, 0.0],
+            uv_size: [1.0, 1.0],
+            pixel_size: [60.0, 45.0],
+            draw_offset: [0.0, -15.0],
+        };
+        let (c4, mid4, fb4) = terrain_cell_uv_coords(&extra_uv, 4, fb);
+        assert!(c4[0][1] < 0.15, "raised NW corner must sample top extra_data region: {:?}", c4[0]);
+        assert!(c4[2][1] > 0.75, "lower SE corner must sample bottom region: {:?}", c4[2]);
+        assert!((mid4[1] - 0.5).abs() < 1e-4);
+        assert_eq!(fb4, fb);
+
+        // Preserve the tile's own art when the projected diamond collapses.
+        let (c13, _, fb13) = terrain_cell_uv_coords(&flat_buf_uv, 13, fb);
+        assert_eq!(c13, clear_tile_diamond_uvs(&flat_buf_uv).0);
+        assert_eq!(fb13, fb);
+    }
+
+    #[test]
+    fn demote_prone_action_clips_rehomes_lying_action_to_prone() {
+        let mut map = HashMap::new();
+        map.insert(("GHOST".into(), "IDLE".into()), ("ghost_idle".into(), 10));
+        map.insert(("GHOST".into(), "ACTION".into()), ("ghost_ata".into(), 10));
+        map.insert(("E1".into(), "IDLE".into()), ("e1_idle".into(), 10));
+        map.insert(("E1".into(), "ACTION".into()), ("e1_ata".into(), 6));
+        map.insert(("DOG".into(), "IDLE".into()), ("dog_idle".into(), 10));
+        map.insert(("DOG".into(), "ACTION".into()), ("dog_pre".into(), 10));
+
+        demote_prone_action_clips_with_heights(&mut map, |pref| match pref {
+            "ghost_idle" => Some(25.5),
+            "ghost_ata" => Some(12.3),
+            "e1_idle" => Some(25.5),
+            "e1_ata" => Some(23.8),
+            "dog_idle" => Some(14.4),
+            "dog_pre" => Some(15.4),
+            _ => None,
+        });
+
+        assert!(
+            !map.contains_key(&("GHOST".into(), "ACTION".into())),
+            "lying-flat GHOST ACTION must not stay mapped as standing ACTION"
+        );
+        assert_eq!(
+            map.get(&("GHOST".into(), "PRONE".into())),
+            Some(&("ghost_ata".into(), 10))
+        );
+        assert_eq!(
+            map.get(&("E1".into(), "ACTION".into())),
+            Some(&("e1_ata".into(), 6))
+        );
+        assert_eq!(
+            map.get(&("DOG".into(), "ACTION".into())),
+            Some(&("dog_pre".into(), 10))
+        );
+    }
+
+    #[test]
+    fn evicted_pose_rebuilds_identical_vertices_and_indices_without_a_source_grid() {
+        let limb = VxlLimb {
+            name: "BODY".into(),
+            size_x: 1, size_y: 1, size_z: 255,
+            scale: 1.,
+            bounds: [0., 0., 0., 1.3, 0.8, 256.5],
+            transform: [0.; 12], normals_mode: 4,
+            voxels: vec![
+                VxlVoxel { x: 0, y: 0, z: 252, color_index: 15, normal_index: 1 },
+                VxlVoxel { x: 0, y: 0, z: 253, color_index: 17, normal_index: 2 },
+                VxlVoxel { x: 0, y: 0, z: 254, color_index: 17, normal_index: 2 },
+            ],
+            native_spans: None,
+        };
+        let mut palette = [0x102030u32; 256];
+        palette[17] = 0x80506070;
+        for limit in [None, Some(80)] {
+            let mut original = prepare_voxel_limb_mesh(&limb, limit, false)
+                .unwrap().with_palette(Some(&palette));
+            let pose = BakedPose {
+                limbs: vec![None, original.baked.take()],
+                palette: Some(Box::new(palette)),
+                ..Default::default()
+            };
+            let mut cache = PoseCache::default();
+            cache.insert("pose", 0, pose, POSE_RAM_LIMIT);
+            let mut restored = cache.get("pose", 1).unwrap().meshes();
+            assert!(restored.next().unwrap().is_none());
+            let mesh = restored.next().unwrap().unwrap();
+            assert_eq!(mesh.indices, original.indices);
+            assert_eq!(mesh.local_bounds, original.local_bounds);
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices),
+                bytemuck::cast_slice::<_, u8>(&original.vertices));
+        }
+        assert_eq!(size_of::<PoseQuad>(), 8);
+    }
+
+    // Replay historical pose *loads* through the overview RAM tier, not a
+    // frame-time benchmark. Accept a local ra2.log or a path per line. No
+    // test assets are accessed unless the caller supplies the trace.
+    #[test]
+    fn replay_vxl_pose_trace() {
+        let Some(trace) = std::env::var_os("VERA_POSE_TRACE") else { return };
+        use std::io::Read;
+        use std::path::Path;
+        let mut input = Vec::new();
+        std::fs::File::open(trace).unwrap().take(32 << 20).read_to_end(&mut input).unwrap();
+        let mut cache = PoseCache::default();
+        let mut distinct = HashSet::new();
+        let (mut hits, mut misses, mut read_bytes) = (0usize, 0usize, 0u64);
+        for (index, line) in String::from_utf8_lossy(&input).lines().enumerate() {
+            let path = line.rsplit("Loaded custom 3D VXL asset: ").next().unwrap().trim().replace('\\', "/");
+            if !path.ends_with(".vxl") || !path.contains("/INFANTRY_POSES/")
+                || path.starts_with("//") || !Path::new(&path).is_absolute() || path.contains("/../")
+                || path.len() > 1024 { continue; }
+            if hits + misses >= 100_000 { break; }
+            let key = path.rsplit_once("/INFANTRY_POSES/").unwrap().1.trim_end_matches(".vxl");
+            let key = format!("INFANTRY_POSES/{key}").to_ascii_uppercase();
+            let now = index as u64;
+            if cache.get(&path, now).is_some() {
+                hits += 1;
+                continue;
+            }
+            let path_ref = Path::new(&path);
+            let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+            let bytes = size(path_ref) + size(&path_ref.with_extension("hva"));
+            if bytes > 16 << 20 || read_bytes + bytes > 1024 << 20 { break; }
+            let raw = std::fs::read(path_ref).expect("missing local trace asset");
+            let (mut vxl, hva) = parse_vxl_and_hva(path_ref, &raw).unwrap();
+            read_bytes += bytes;
+            misses += 1;
+            distinct.insert(path.clone());
+            let mut pose = BakedPose::default();
+            if key.starts_with(CAST_PREFIX) {
+                pose.palette = cast_palette(&raw).map(Box::new);
+            }
+            let mut limbs = Vec::new();
+            for limb in &mut vxl.limbs {
+                animal_remap(&key, limb);
+                let mesh = prepare_voxel_limb_mesh(limb, Some(overview_pose_limit(&key)), false);
+                pose.limbs.push(mesh.and_then(|m| m.baked));
+                limbs.push(CustomLimbInfo {
+                    bounds: limb.bounds, scale: limb.scale, transform: limb.transform,
+                });
+            }
+            pose.model = Some(std::sync::Arc::new(CustomVxlData {
+                limbs, hva, has_native_remap: false, max_height_world: 0.,
+            }));
+            cache.insert(&path, now, pose, POSE_RAM_LIMIT);
+            assert!(cache.used <= POSE_RAM_LIMIT);
+        }
+        assert!(misses > 0, "trace needs absolute local INFANTRY_POSES VXL paths");
+        eprintln!("VXL overview trace: events={} distinct={} hits={hits} misses={misses} read_bytes={read_bytes} cache_bytes={} limit={POSE_RAM_LIMIT}",
+            hits + misses, distinct.len(), cache.used);
+    }
+
+    #[test]
+    fn baked_pose_budget_keeps_recent_frames_and_rejects_oversize_entries() {
+        let mut cache = PoseCache::default();
+        cache.insert("001", 1, BakedPose::default(), POSE_RAM_LIMIT);
+        let budget = 2 * cache.used;
+        cache.insert("000", 2, BakedPose::default(), budget);
+        assert!(cache.get("001", 3).is_some());
+        cache.insert("002", 4, BakedPose::default(), budget);
+        assert_eq!(cache.used, budget);
+        assert!(cache.get("000", 5).is_none());
+        assert!(cache.get("001", 5).is_some());
+        cache.insert("003", 6, BakedPose { palette: Some(Box::new([0; 256])), ..Default::default() }, budget);
+        assert!(cache.get("003", 7).is_none());
+        assert_eq!(cache.used, budget);
+    }
+
+    #[test]
+    fn close_pose_keeps_adjacent_voxels_at_full_resolution_without_lod_grid() {
+        let limb = VxlLimb {
+            name: "BODY".into(),
+            size_x: 1, size_y: 1, size_z: 255,
+            scale: 1.0,
+            bounds: [0.0, 0.0, 0.0, 1.0, 1.0, 255.0],
+            transform: [0.0; 12],
+            normals_mode: 4,
+            voxels: vec![
+                VxlVoxel { x: 0, y: 0, z: 252, color_index: 40, normal_index: 1 },
+                VxlVoxel { x: 0, y: 0, z: 253, color_index: 41, normal_index: 1 },
+            ],
+            native_spans: None,
+        };
+        let near = prepare_voxel_limb_mesh(&limb, None, false).unwrap();
+        assert!(near.lod_source.is_none());
+        assert!(near.vertices.iter().any(|v| v.color_index == 41));
+        assert_eq!(near.local_bounds.1[2], 254.0);
+        let overview = prepare_voxel_limb_mesh(&limb, Some(80), true).unwrap();
+        assert!(overview.vertices.iter().all(|v| v.color_index == 40));
+        assert!(overview.bytes() < near.bytes());
+    }
+
+    #[test]
+    fn tree_lod_uses_screen_size_and_keeps_near_and_non_tree_models() {
+        assert!(is_tree_mesh("TREE33_SNO"));
+        assert!(is_tree_mesh("TREE06"));
+        assert!(!is_tree_mesh("TREEHOUSE"));
+        assert_eq!([180.0, 85.0, 30.0].map(tree_lod), [0, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires local VERA_3D_ASSETS root"]
+    fn tree_lod_on_installed_assets() {
+        let root = std::env::var_os("VERA_3D_ASSETS").unwrap();
+        for id in ["TREE06", "TREE01_SNO", "TREE33"] {
+            let (vxl, _, _) = load_custom_vxl_from_disk(Some(std::path::Path::new(&root)), id).unwrap();
+            let limb = &vxl.limbs[0];
+            let full = prepare_voxel_limb_mesh(limb, None, true).unwrap().indices.len() / 3;
+            let mid = tree_geometry(limb, 26).1.len() / 3;
+            let far = tree_geometry(limb, 11).1.len() / 3;
+            eprintln!("Tree triangles {id}: full={full} medium={mid} far={far}");
+            assert!(full > mid && mid > far && far > 0);
+        }
+    }
+
+    #[test]
+    fn greedy_voxel_geometry_merges_uniform_cube_faces_to_six_quads() {
+        let grid = vec![(12u16 << 8) | 5u16; 4 * 4 * 4];
+        let (verts, idx) = build_greedy_voxel_geometry(&grid, [4, 4, 4], [0.25, 0.25, 0.25], 2);
+        // 6 faces * 1 merged quad per face = 24 vertices, 36 indices (vs 96 unmerged quads = 576 indices).
+        assert_eq!(verts.len(), 24);
+        assert_eq!(idx.len(), 36);
+        assert!(verts.iter().all(|v| v.color_index == 12));
+    }
+
+    #[test]
+    fn frustum_culling_accepts_visible_obb_and_rejects_offscreen_obb() {
+        let proj = Mat4::perspective_rh(60.0_f32.to_radians(), 1.5, 0.5, 100.0);
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 20.0, 20.0), Vec3::ZERO, Vec3::Y);
+        let frustum = Frustum3D::from_view_proj(proj * view);
+        let box_bounds = ([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+        assert!(frustum.intersects_local_aabb(&Mat4::IDENTITY.to_cols_array_2d(), box_bounds));
+        let far_right = Mat4::from_translation(Vec3::new(120.0, 0.0, 0.0)).to_cols_array_2d();
+        assert!(!frustum.intersects_local_aabb(&far_right, box_bounds));
+        let behind = Mat4::from_translation(Vec3::new(0.0, 40.0, 40.0)).to_cols_array_2d();
+        assert!(!frustum.intersects_local_aabb(&behind, box_bounds));
+    }
 }
 
+
+mod infantry_pose {
+    // Bound lookups even for very long imported clips. Try the previous
+    // displayed step first and wrap through the cycle in either direction.
+    pub(super) fn nearby_loaded<T>(
+        idx: u32, count: u32, mut loaded: impl FnMut(u32) -> Option<T>,
+    ) -> Option<T> {
+        if count <= 1 { return None; }
+        for d in 1..=count.min(8) / 2 {
+            let prev = if idx >= d { idx - d } else { count - (d - idx) };
+            let next = if idx >= count - d { idx - (count - d) } else { idx + d };
+            if let Some(v) = loaded(prev) { return Some(v); }
+            if next != prev && let Some(v) = loaded(next) { return Some(v); }
+        }
+        if count > 8 && idx != 0 { return loaded(0); }
+        None
+    }
+
+    pub(crate) fn unit_states(unit: &str, doing: i32) -> &'static [&'static str] {
+        match (unit, doing) {
+            // Only the GI needs the static transition model. The Guardian GI
+            // clip carries house colors, while the legacy GGI.vxl does not.
+            ("E1", 27..=31) => &[],
+            // GuardianGISequence uses the same two frames (180,2,2) for
+            // Undeploy and Up. Prefer an explicit clip if the pack has one.
+            ("GGI", 31) => &["UNDEPLOY", "UP", "IDLE"],
+            _ => states(doing),
+        }
+    }
+
+    // Presentation only. Doing order follows rules/infantry_sequence.rs (0x8255C8).
+    pub(crate) fn states(doing: i32) -> &'static [&'static str] {
+        match doing {
+            2 => &["PRONE", "IDLE"],
+            3 => &["MOVE", "IDLE"],
+            40 => &["SECONDARYFIRE", "ACTION", "IDLE"],
+            4 => &["ACTION", "IDLE"],
+            5 => &["DOWN", "PRONE", "IDLE"],
+            6 => &["CRAWL", "MOVE", "PRONE", "IDLE"],
+            7 => &["UP", "IDLE"],
+            41 => &["SECONDARYPRONE", "FIREPRONE", "ACTION", "PRONE", "IDLE"],
+            8 => &["FIREPRONE", "ACTION", "PRONE", "IDLE"],
+            9 => &["IDLE1", "IDLE"],
+            10 => &["IDLE2", "IDLE1", "IDLE"],
+            12 => &["DIE2", "DEATH"],
+            11 | 13..=15 => &["DEATH"],
+            16 => &["TREAD", "IDLE"],
+            17 => &["SWIM", "MOVE", "IDLE"],
+            18 => &["WETIDLE1", "TREAD", "IDLE"],
+            19 => &["WETIDLE2", "TREAD", "IDLE"],
+            20 => &["WETDIE1", "DEATH"],
+            21 => &["WETDIE2", "WETDIE1", "DEATH"],
+            22 => &["WETATTACK", "ACTION", "IDLE"],
+            23 => &["HOVER", "IDLE"],
+            24 => &["FLY", "MOVE", "IDLE"],
+            25 => &["TUMBLE", "FLY", "IDLE"],
+            26 => &["FIREFLY", "ACTION", "HOVER", "IDLE"],
+            27 => &["DEPLOY", "IDLE"],
+            28 | 30 => &["DEPLOYED"],
+            29 => &["DEPLOYEDFIRE", "DEPLOYED"],
+            31 => &["UNDEPLOY", "IDLE"],
+            32 => &["CHEER", "IDLE"],
+            33 => &["PARADROP", "CHEER", "IDLE"],
+            34 => &["AIRDEATHSTART", "DEATH"],
+            35 => &["AIRDEATHFALLING", "DEATH"],
+            36 => &["AIRDEATHFINISH", "DEATH"],
+            37 => &["PANIC", "MOVE", "IDLE"],
+            38 => &["SHOVEL", "HARVEST", "ACTION", "IDLE"],
+            39 => &["CARRY", "MOVE", "IDLE"],
+            _ => &["READY", "IDLE"],
+        }
+    }
+
+    // Draw-frame selector 0x518D80 supplies Stage in SHP units. Resample to
+    // the clip length without starting a one-shot at a random wall-clock offset.
+    pub(crate) fn index(doing: i32, stage: i32, span: i32, count: u32, clock: u32) -> u32 {
+        if count <= 1 {
+            return 0;
+        }
+        let stage = stage.max(0) as u64;
+        if matches!(doing, -1..=1 | 2 | 16 | 23 | 28 | 30 | 33 | 35) {
+            return clock % count;
+        }
+        if matches!(doing, 3 | 6 | 17 | 24 | 37..=39) {
+            return if span > 1 {
+                ((stage % span as u64) * count as u64 / span as u64) as u32
+            } else {
+                clock % count
+            };
+        }
+        if super::infantry_death_action(doing) && span <= 1 {
+            return (stage as u32).min(count - 1);
+        }
+        if span == 0 {
+            return clock % count;
+        }
+        if span <= 1 {
+            return (stage as u32).min(count - 1);
+        }
+        let end = (span - 1) as u64;
+        ((stage.min(end) * (count - 1) as u64 + end / 2) / end) as u32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn pilot_walk_cycles_when_shp_stage_is_static_and_uses_cached_stride_under_load() {
+            for action in [3, 6, 17, 24, 37] {
+                let sample: Vec<_> = (0..7).map(|clock| index(action, 0, 0, 6, clock)).collect();
+                assert_eq!(sample, [0, 1, 2, 3, 4, 5, 0]);
+            }
+            assert_eq!(nearby_loaded(0, 6, |i| (i == 5).then_some(i)), Some(5));
+            assert_eq!(nearby_loaded(2, 6, |i| (i == 3).then_some(i)), Some(3));
+            assert_eq!(nearby_loaded(1, 6, |_| None::<u32>), None);
+        }
+
+        #[test]
+        fn one_shots_start_and_finish_with_the_actor() {
+            assert_eq!(index(4, 0, 6, 10, 83), 0);
+            assert_eq!(index(11, 14, 15, 10, 83), 9);
+            assert_eq!(index(27, 15, 15, 10, 83), 9);
+        }
+        #[test]
+        fn guardian_transition_uses_team_colored_clips_and_keeps_gi_static() {
+            assert_eq!(unit_states("GGI", 27), ["DEPLOY", "IDLE"]);
+            assert_eq!(unit_states("GGI", 31), ["UNDEPLOY", "UP", "IDLE"]);
+            assert_eq!(unit_states("GGI", 29), ["DEPLOYEDFIRE", "DEPLOYED"]);
+            assert!(unit_states("E1", 27).is_empty());
+            assert_eq!(unit_states("DESO", 31), ["UNDEPLOY", "IDLE"]);
+        }
+
+        #[test]
+        fn missing_clips_keep_the_action_family() {
+            assert_eq!(states(6)[..2], ["CRAWL", "MOVE"]);
+            assert_eq!(states(41)[1..3], ["FIREPRONE", "ACTION"]);
+            assert_eq!(states(29), ["DEPLOYEDFIRE", "DEPLOYED"]);
+            assert!(!states(12).contains(&"IDLE"));
+            assert_eq!(index(3, 6, 6, 10, 23), 0);
+        }
+    }
+}

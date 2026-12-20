@@ -48,7 +48,11 @@ mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
 mod view_3d;
+pub(crate) use view_3d::prewarm_3d_scene_for_match;
+mod view_3d_bridges;
 mod view_3d_hud;
+mod ai_order_hud;
+mod ai_order_markers;
 #[cfg(test)]
 pub(crate) use draw_passes::{draw_bridge_shadows, draw_pooled_cell_bodies};
 pub(crate) use draw_passes::{draw_software_cursor, draw_world_window_copy};
@@ -173,10 +177,13 @@ impl RenderPhases {
 
 /// Output retained from one production game render.
 ///
-/// `sidebar_view` is the existing UI handoff. The counts are observation-only
-/// evidence derived from the same vectors uploaded and dispatched this frame.
+/// The counts are observation-only evidence derived from the same vectors
+/// uploaded and dispatched this frame.
 pub(crate) struct GameRenderOutput {
-    pub sidebar_view: Option<SidebarView>,
+    /// The revision of the sidebar view this render drew, `None` when it drew
+    /// none. The view stays with its owner ([`Self::drawn_sidebar_view`]).
+    sidebar_view_revision: Option<u64>,
+    pub rendered_verdict: Option<crate::sim::house_state::HouseOutcomeKind>,
     pub instance_counts: GameRenderInstanceCounts,
     pub times: GameRenderTimes,
     pub particle_draws: Option<Vec<crate::app::presentation::instances::ParticleDrawObservation>>,
@@ -187,6 +194,16 @@ pub(crate) struct GameRenderOutput {
     pub software_cursor: Option<crate::app::presentation::ui_overlays::SoftwareCursorDraw>,
 }
 
+impl GameRenderOutput {
+    /// The sidebar view this render drew, read from the retained projection:
+    /// `None` when the render drew no sidebar, or when the projection's view
+    /// has changed since and the drawn one is gone.
+    pub(crate) fn drawn_sidebar_view<'s>(&self, state: &'s AppState) -> Option<&'s SidebarView> {
+        let projection = &state.match_state.match_presentation.sidebar_projection;
+        projection.view_at(self.sidebar_view_revision?)
+    }
+}
+
 /// Actual HUD update inputs observed by the frame owner, and the radar draw
 /// input consumed here. The distinct ordinary clock epochs remain unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +211,76 @@ pub(crate) struct GameRenderTimes {
     pub radar_ms: u64,
     pub tooltip_ms: u64,
     pub message_ms: Option<u64>,
+}
+
+/// The frame's render pass and bounded submission counts, in the log while
+/// they are news: the first frames of the process, every frame that sets a
+/// new maximum, and one line a minute. A render pass is what an integrated
+/// GPU pays for most, loading and storing its attachments through shared
+/// memory each time; a frame of hundreds is slow there and invisible on a
+/// desktop card, and an Intel HD 620 whose frames took a second each lost
+/// its device to Windows' timeout seconds into every match.
+#[derive(Default)]
+pub(crate) struct FramePassLog {
+    frames: u64,
+    max_passes: usize,
+    /// The slowest GPU frame the startup probe has seen, in milliseconds.
+    slowest_gpu_ms: f32,
+    last_logged: Option<Instant>,
+}
+
+impl FramePassLog {
+    const FIRST_FRAMES: u64 = 3;
+    /// On a GPU that draws from the system's memory, the GPU timer runs for
+    /// this many frames of the process (half a minute at the native rate) and
+    /// the log carries each frame's GPU time, so a slow start says whether
+    /// the GPU or the processor is the slow one.
+    const PROBE_FRAMES: u64 = 450;
+    const SUMMARY_EVERY: Duration = Duration::from_secs(60);
+
+    pub(crate) fn note(
+        &mut self,
+        gpu: &crate::render::gpu::GpuContext,
+        overlay: &mut crate::app::diagnostics::performance_overlay::PerformanceOverlay,
+        passes: usize,
+        submissions: usize,
+        recording: Option<Duration>,
+    ) {
+        self.frames += 1;
+        let probing = gpu.shared_memory_graphics() && self.frames <= Self::PROBE_FRAMES;
+        overlay.set_startup_probe(probing);
+        // The panel takes its own sample while it shows.
+        let gpu_ms = (probing && !overlay.is_visible())
+            .then(|| gpu.timer.take_frame_ms())
+            .flatten();
+        let slower = gpu_ms.is_some_and(|ms| ms > self.slowest_gpu_ms);
+        let now = Instant::now();
+        let since = self.last_logged.map(|last| now.duration_since(last));
+        let rested = since.is_none_or(|since| since >= Duration::from_secs(1));
+        let first = self.frames <= Self::FIRST_FRAMES;
+        let grew = (passes > self.max_passes || slower) && rested;
+        let due = since.is_some_and(|since| since >= Self::SUMMARY_EVERY);
+        if let Some(ms) = gpu_ms {
+            self.slowest_gpu_ms = self.slowest_gpu_ms.max(ms);
+        }
+        if !(first || grew || due) {
+            return;
+        }
+        self.max_passes = self.max_passes.max(passes);
+        self.last_logged = Some(now);
+        let recorded = recording.map_or(String::new(), |recording| {
+            format!(", recorded in {:.1} ms", recording.as_secs_f64() * 1e3)
+        });
+        let timed = gpu_ms.map_or(String::new(), |ms| {
+            format!(", GPU {ms:.0} ms (slowest {:.0})", self.slowest_gpu_ms)
+        });
+        log::info!(
+            "Frame {}: {passes} render passes in {} submissions (most so far {}){recorded}{timed}",
+            self.frames,
+            submissions + 1,
+            self.max_passes
+        );
+    }
 }
 
 /// Names of the render phases, in the same order as [`RenderPhases::spans`].
@@ -246,6 +333,9 @@ pub(crate) fn render_game(
     let (sw, sh) = (state.render_width() as f32, state.render_height() as f32);
     // What this picture draws of the world (`presentation::frame`).
     state.match_state.sim_runtime.ensure_frame();
+    // The sidebar chrome of the side the local player draws, built on the
+    // frame that first needs it (`SidebarChromeSet::ensure_side`).
+    crate::app::presentation::sidebar_render::ensure_current_sidebar_chrome(state);
     let after_snapshot = render_started.map(|_| Instant::now());
 
     // Trigger action 0x28 mutates scroll/radar authority inside the committed
@@ -362,8 +452,42 @@ pub(crate) fn render_game(
             )
         })
     });
-    let mut world =
-        build_instances::build_world_instances(state, vsw, vsh, bracket_palette, &cursor_targets);
+    let rw = state.render_width();
+    let rh = state.render_height();
+    let is_3d = state.match_state.input.camera_3d.enabled;
+    let fps_pip_active = is_3d
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible;
+    let pip_cam = if fps_pip_active {
+        let (px, py) =
+            crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32);
+        let pip = crate::app::renderer_state::FpsPip2dTarget::ensure(
+            &mut state.renderer.fps_pip_2d_target,
+            &state.renderer.gpu,
+            &state.renderer.batch_renderer,
+            rw.max(1),
+            rh.max(1),
+        );
+        pip.should_redraw([px, py]).then_some((px, py))
+    } else {
+        None
+    };
+    let mut world = build_instances::build_world_instances(
+        state,
+        vsw,
+        vsh,
+        bracket_palette,
+        &cursor_targets,
+        pip_cam,
+    );
+    // The skip table the bodies just built name, before any of this picture's
+    // command buffers (`PassSubmission` submits inside the draw passes).
+    state
+        .match_state
+        .match_presentation
+        .zshape_skips
+        .borrow_mut()
+        .upload(&state.renderer.batch_renderer, &state.renderer.gpu.queue);
     for layer in &mut world.object_layers {
         object_extras::defer_health_to_frame(layer, world_camera.camera_pos, z);
     }
@@ -376,18 +500,11 @@ pub(crate) fn render_game(
     // Phase 3: Recompose the shroud ABuffer on the GPU, recorded into this
     // frame's encoder ahead of every reader: world blitters, surface lines
     // and A-gated surface stores all sample the same plane.
-    let rw = state.render_width();
-    let rh = state.render_height();
-    let fps_pip_active = state.match_state.input.camera_3d.enabled
-        && state.match_state.input.camera_3d.fps_active
-        && state.match_state.input.camera_3d.fps_hud_radar_visible;
-    let pip_cam = fps_pip_active.then(|| {
-        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32)
-    });
     // F10 cone: the render feed reads through SimView getters. This site
     // holds `&mut state.shroud_buffer`, so it keeps the field chain and views
     // the runtime directly for split borrows.
-    if let Some(ref mut shroud_buf) = state.match_state.match_presentation.shroud_buffer
+    if (!is_3d || pip_cam.is_some())
+        && let Some(ref mut shroud_buf) = state.match_state.match_presentation.shroud_buffer
         && !state.match_state.sandbox_full_visibility
         && let (Some(rt), Some(owner)) =
             (state.match_state.sim_runtime.presentation(), &local_owner)
@@ -408,11 +525,12 @@ pub(crate) fn render_game(
                 .is_some_and(|house| house.is_defeated()),
         };
         let rules = &rt.resources.rules;
-        shroud_buf.set_alpha_shapes(view.simulation().alpha_shapes().filter_map(
-            |(origin, image)| {
+        shroud_buf.set_alpha_shapes(view.simulation().alpha_shape_draws(rules).filter_map(
+            |shape| {
                 Some(crate::render::shroud_buffer::AlphaShapeDraw {
-                    origin,
-                    image: rules.alpha_image(image)?.clone(),
+                    origin: shape.origin,
+                    image: rules.alpha_image(shape.image)?.clone(),
+                    frame: shape.frame,
                 })
             },
         ));
@@ -505,8 +623,9 @@ pub(crate) fn render_game(
     let sidebar = build_instances::build_sidebar_instances(state);
     let after_sidebar = render_started.map(|_| Instant::now());
 
+    crate::app::input::camera_3d::refresh_ghost_target(state);
     // Phase 6: Upload all instances to GPU buffer pool.
-    upload_to_gpu(state, encoder, &world, &debug, &ui, &sidebar);
+    let rendered_verdict = upload_to_gpu(state, encoder, &world, &debug, &ui, &sidebar);
     let after_upload = render_started.map(|_| Instant::now());
     state
         .match_state
@@ -917,12 +1036,25 @@ pub(crate) fn render_game(
             viewport_rect: &sidebar.viewport_rect,
             smooth_chrome: sidebar.smooth_chrome,
             smooth_command_bar: sidebar.smooth_command_bar,
+            fps_pip_redraw: pip_cam.is_some(),
         },
     );
     let finished = render_started.map(|_| Instant::now());
     // The bounded submissions made while recording belong to the hand-off;
     // the frame owner adds its final submission and present.
     let submitted = state.renderer.terrain_draw_renderer.frame_submit_time();
+    {
+        let renderer = &mut state.renderer;
+        renderer.pass_log.note(
+            &renderer.gpu,
+            &mut renderer.performance_overlay,
+            renderer.terrain_draw_renderer.closed_passes(),
+            renderer.terrain_draw_renderer.submissions(),
+            render_started
+                .zip(finished)
+                .map(|(started, finished)| finished.duration_since(started)),
+        );
+    }
     let phases = render_started.map(|render_started| RenderPhases {
         snapshot: after_snapshot.unwrap().duration_since(render_started),
         terrain: world.spans.terrain,
@@ -958,7 +1090,8 @@ pub(crate) fn render_game(
         .cached_terrain_instances = std::mem::take(&mut world.terrain.normal);
     Ok(GameRenderOutput {
         instance_counts: sidebar.emitted_instance_counts(),
-        sidebar_view: sidebar.view,
+        sidebar_view_revision: sidebar.view_revision,
+        rendered_verdict,
         times,
         particle_draws: world.particle_draws,
         phases,
@@ -1045,7 +1178,7 @@ fn upload_to_gpu(
     debug: &DebugInstances,
     ui: &UiInstances,
     sidebar: &SidebarInstances,
-) {
+) -> Option<crate::sim::house_state::HouseOutcomeKind> {
     // A zoomed match draws the battlefield's screen-fixed text below, with
     // the boxes and frames behind it, at the window's pixels
     // (`window_ui`): its producers lay out in the frame and emit for the
@@ -1061,7 +1194,11 @@ fn upload_to_gpu(
     // raw-wall reveal and requests typing audio once per successful paint.
     // Keep the row's existing opaque black background behind its glyphs.
     let (message_fill, message_text) = crate::app::input::messages::build_message_instances(state);
-    let (outcome_shape, outcome_text) = crate::app::presentation::outcome_banner::instances(state);
+    let verdict = crate::app::presentation::outcome_banner::visible_verdict(state);
+    let (outcome_shape, outcome_text) = verdict
+        .map(|kind| crate::app::presentation::outcome_banner::instances(state, kind))
+        .unwrap_or_default();
+    let rendered_verdict = verdict.filter(|_| !outcome_shape.is_empty() || !outcome_text.is_empty());
 
     // A4 in-game tooltip: built before the pool borrow (it reads &AppState);
     // fill (darken texture) + text (GAME.FNT atlas), drawn after the chat
@@ -1170,6 +1307,7 @@ fn upload_to_gpu(
     // The sidebar's streams scroll with the UI camera, and its text with it
     // unless a raster already placed that on the surface.
     let ui_camera = state.renderer.batch_renderer.ui_camera_uniform().camera_pos;
+    let (ai_order_shapes, ai_order_text) = ai_order_hud::instances(state, ui_camera);
     let text_camera = if matches!(
         crate::app::presentation::sidebar_surface::column_text(state),
         crate::app::presentation::sidebar_surface::ColumnText::Surface(Some(_))
@@ -1193,7 +1331,8 @@ fn upload_to_gpu(
         let rad_h = lay.rad_h;
         let pip_x = ui_camera[0] + lay.rad_x0;
         let pip_y = ui_camera[1] + lay.rad_y0;
-        if let Some(uid) = state.match_state.input.camera_3d.fps_unit_id
+        let cam = &state.match_state.input.camera_3d;
+        if let Some(uid) = cam.fps_unit_id.or_else(|| cam.ghost_target.map(|(id, _)| id))
             && let (Some(rt), Some(frame), Some(atlas)) = (
                 state.match_state.sim_runtime.presentation(),
                 state.match_state.sim_runtime.frame(),
@@ -1232,23 +1371,443 @@ fn upload_to_gpu(
         });
         let pcx = pip_x + rad_w * 0.5;
         let pcy = pip_y + rad_h * 0.5;
-        let fwd = state.match_state.input.camera_3d.flat_forward();
-        let iso_dx = fwd.x - fwd.z;
-        let iso_dy = (fwd.x + fwd.z) * 0.5;
-        let iso_len = (iso_dx * iso_dx + iso_dy * iso_dy).sqrt().max(1e-4);
-        let fx = iso_dx / iso_len;
-        let fy = iso_dy / iso_len;
-        // Clean center (crosshair removed); keep subtle facing pip offset forward
-        fps_pip_overlay.push(crate::render::batch::SpriteInstance {
-            position: [pcx + fx * 15.0 - 2.0, pcy + fy * 15.0 - 2.0],
-            size: [4.0, 4.0],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            depth: 0.0,
-            tint: [1.0, 0.92, 0.25],
-            alpha: 0.85,
-            ..Default::default()
-        });
+        let push_pip_dot = |out: &mut Vec<crate::render::batch::SpriteInstance>,
+                            px_pos: [f32; 2],
+                            sz: f32,
+                            tint: [f32; 3],
+                            alpha: f32| {
+            out.push(crate::render::batch::SpriteInstance {
+                position: [px_pos[0] - sz * 0.5, px_pos[1] - sz * 0.5],
+                size: [sz, sz],
+                uv_origin: [0.0, 0.0],
+                uv_size: [1.0, 1.0],
+                depth: 0.0,
+                tint,
+                alpha,
+                ..Default::default()
+            });
+        };
+        let (pip_cam_px, pip_cam_py) = state
+            .renderer
+            .fps_pip_2d_target
+            .as_ref()
+            .and_then(|p| {
+                (p.last_cam_pos[0].is_finite() && p.last_cam_pos[1].is_finite())
+                    .then_some((p.last_cam_pos[0], p.last_cam_pos[1]))
+            })
+            .unwrap_or_else(|| {
+                crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32)
+            });
+        let crop_ox = pip_cam_px + (rw as f32 - sc_w as f32) * 0.5;
+        let crop_oy = pip_cam_py + (rh as f32 - sc_h as f32) * 0.5;
+        let project_world_to_pip = |wx: f32, wy: f32, wz: f32| -> Option<[f32; 2]> {
+            let lx = (wx * 256.0).round() as i32;
+            let ly = (wz * 256.0).round() as i32;
+            let lz = ((wy / crate::map::terrain::ELEVATION_TO_WORLD)
+                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                .round() as i32;
+            let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(lx, ly, lz);
+            let u = (sx - crop_ox) / sc_w.max(1) as f32;
+            let v = (sy - crop_oy) / sc_h.max(1) as f32;
+            ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v))
+                .then_some([pip_x + u * rad_w, pip_y + v * rad_h])
+        };
+        // Piloted unit / parasite host marker. The old yellow heading blocks
+        // were direction-identification squares that obscured the bottom-left
+        // 2D map, so they are gone; only a tiny subtle non-yellow pip remains
+        // while riding a parasite host.
+        let riding_parasite = state
+            .match_state
+            .input
+            .camera_3d
+            .fps_unit_id
+            .zip(state.match_state.sim_runtime.frame())
+            .is_some_and(|(uid, frame)| frame.fps_parasite_host(uid).is_some());
+        if riding_parasite {
+            push_pip_dot(
+                &mut fps_pip_overlay,
+                [pcx, pcy],
+                2.5,
+                [0.55, 0.92, 1.0],
+                0.55,
+            );
+        }
+        if let Some((aim_w, locked, in_range)) =
+            crate::app::input::camera_3d::fps_pip_aim_target(state)
+        {
+            let col = if locked {
+                if in_range {
+                    [1.0, 0.28, 0.16]
+                } else {
+                    [0.72, 0.42, 0.42]
+                }
+            } else if in_range {
+                [0.35, 1.0, 0.62]
+            } else {
+                [0.98, 0.72, 0.22]
+            };
+            let lx = (aim_w[0] * 256.0).round() as i32;
+            let ly = (aim_w[2] * 256.0).round() as i32;
+            let lz = ((aim_w[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+                * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                .round() as i32;
+            let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(lx, ly, lz);
+            let u = (sx - crop_ox) / sc_w.max(1) as f32;
+            let v = (sy - crop_oy) / sc_h.max(1) as f32;
+            let in_pip = (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+            let tp = if in_pip {
+                [pip_x + u * rad_w, pip_y + v * rad_h]
+            } else {
+                let du = u - 0.5;
+                let dv = v - 0.5;
+                let max_c = du.abs().max(dv.abs()).max(1e-4);
+                let s = 0.46 / max_c;
+                [pip_x + (0.5 + du * s) * rad_w, pip_y + (0.5 + dv * s) * rad_h]
+            };
+            // Subtle dotted sightline from the piloted center to the aimed point.
+            for step in 1..=5 {
+                let t = step as f32 / 6.0;
+                push_pip_dot(
+                    &mut fps_pip_overlay,
+                    [pcx + (tp[0] - pcx) * t, pcy + (tp[1] - pcy) * t],
+                    2.0,
+                    col,
+                    if in_range { 0.48 } else { 0.28 },
+                );
+            }
+            let dot_sz = if locked { 5.8 } else { 4.6 };
+            push_pip_dot(&mut fps_pip_overlay, tp, dot_sz, col, 0.96);
+            if locked || in_pip {
+                let arm = if locked { 5.0 } else { 3.5 };
+                for (ox, oy) in [(-arm, 0.0), (arm, 0.0), (0.0, -arm), (0.0, arm)] {
+                    push_pip_dot(&mut fps_pip_overlay, [tp[0] + ox, tp[1] + oy], 2.2, col, 0.88);
+                }
+            }
+        }
+        // Linked live markers on the bottom-left minimap: airstrike laser targets,
+        // live FPS missiles/tracers, active virus clouds, and autopilot waypoints.
+        if let (Some(rt), Some(frame)) = (
+            state.match_state.sim_runtime.presentation(),
+            state.match_state.sim_runtime.frame(),
+        ) {
+            let sim = &rt.simulation;
+            let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD
+                / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32;
+            for ent in frame.line_sources() {
+                if let Some(air) = ent.place.airstrike_designation {
+                    let from_w = [
+                        air.coords[0].x as f32 / 256.0,
+                        air.coords[0].z as f32 * elev_scale,
+                        air.coords[0].y as f32 / 256.0,
+                    ];
+                    let to_w = [
+                        air.coords[1].x as f32 / 256.0,
+                        air.coords[1].z as f32 * elev_scale,
+                        air.coords[1].y as f32 / 256.0,
+                    ];
+                    if let Some(p1) = project_world_to_pip(to_w[0], to_w[1], to_w[2]) {
+                        push_pip_dot(&mut fps_pip_overlay, p1, 6.5, [1.0, 0.18, 0.14], 0.95);
+                        if let Some(p0) = project_world_to_pip(from_w[0], from_w[1], from_w[2]) {
+                            for step in 1..=7 {
+                                let t = step as f32 / 8.0;
+                                push_pip_dot(
+                                    &mut fps_pip_overlay,
+                                    [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t],
+                                    2.4,
+                                    [1.0, 0.30, 0.20],
+                                    0.85,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Real trajectory pips are colour-coded by weapon kind: red/orange for
+            // ballistic spawner missiles, cyan-white for AA, amber for Orca/BEAG
+            // ordnance, lime/cyan for torpedoes.
+            let pip_style = |proj_name: &str,
+                             source_name: &str,
+                             fallback: [f32; 3]|
+             -> ([f32; 3], f32) {
+                let n = proj_name.to_ascii_uppercase();
+                let s = source_name.to_ascii_uppercase();
+                if n.contains("TORP") {
+                    ([0.35, 1.0, 0.62], 4.5)
+                } else if n.contains("V3ROCKET")
+                    || n.contains("DMISL")
+                    || n.contains("CMISL")
+                {
+                    ([1.0, 0.30, 0.14], 5.5)
+                } else if s == "ORCA" || s == "BEAG" {
+                    ([1.0, 0.78, 0.20], 4.8)
+                } else if matches!(s.as_str(), "FV" | "HTK" | "GGI" | "AEGIS" | "DEST")
+                    || n.contains("MISSILE")
+                    || n.contains("SAM")
+                {
+                    ([0.76, 0.96, 1.0], 4.3)
+                } else if n.contains("HORNET") || n.contains("ASW") {
+                    ([1.0, 0.78, 0.20], 5.0)
+                } else {
+                    (fallback, 3.4)
+                }
+            };
+            let push_pip_trail = |out: &mut Vec<crate::render::batch::SpriteInstance>,
+                                  pos: [f32; 3],
+                                  dir: [f32; 3],
+                                  tint: [f32; 3]| {
+                let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                if len_sq <= 1e-8 {
+                    return;
+                }
+                for (i, dist) in [0.42_f32, 0.84_f32].into_iter().enumerate() {
+                    let tail = [
+                        pos[0] - dir[0] * dist,
+                        pos[1] - dir[1] * dist,
+                        pos[2] - dir[2] * dist,
+                    ];
+                    if let Some(tp) = project_world_to_pip(tail[0], tail[1], tail[2]) {
+                        push_pip_dot(
+                            out,
+                            tp,
+                            2.4 - i as f32 * 0.7,
+                            tint,
+                            0.60 - i as f32 * 0.20,
+                        );
+                    }
+                }
+            };
+            let shooter_type = |id: u64| -> String {
+                sim.entities()
+                    .get(id)
+                    .map(|e| sim.interner().resolve(e.type_ref()).to_ascii_uppercase())
+                    .unwrap_or_default()
+            };
+            // FPS stand-alone bullets / rockets already carry their own world
+            // position and velocity.
+            for b in sim.fps_bullets() {
+                let (col, sz) = pip_style(&b.projectile_name, &shooter_type(b.shooter_id), b.color);
+                if let Some(bp) = project_world_to_pip(b.pos[0], b.pos[1], b.pos[2]) {
+                    push_pip_dot(&mut fps_pip_overlay, bp, sz, col, 0.94);
+                }
+                let vl = (b.vel[0] * b.vel[0] + b.vel[1] * b.vel[1] + b.vel[2] * b.vel[2]).sqrt();
+                if vl > 1e-4 {
+                    push_pip_trail(
+                        &mut fps_pip_overlay,
+                        b.pos,
+                        [b.vel[0] / vl, b.vel[1] / vl, b.vel[2] / vl],
+                        col,
+                    );
+                }
+            }
+            // Real simulation projectiles: lepton positions/velocities mapped to
+            // world cells, then projected onto the 2D PiP crop.
+            for (_, projectile) in sim.projectiles().iter() {
+                let coord = projectile.position();
+                let world = [
+                    coord.x as f32 / 256.0,
+                    coord.z as f32 * elev_scale,
+                    coord.y as f32 / 256.0,
+                ];
+                let pname = projectile
+                    .payload()
+                    .projectile_type()
+                    .map(|id| sim.interner().resolve(id).to_ascii_uppercase())
+                    .unwrap_or_default();
+                let (col, sz) =
+                    pip_style(&pname, &shooter_type(projectile.source_id()), [1.0, 0.55, 0.25]);
+                if let Some(pp) = project_world_to_pip(world[0], world[1], world[2]) {
+                    push_pip_dot(&mut fps_pip_overlay, pp, sz * 0.85, col, 0.90);
+                }
+                let vel = projectile.velocity();
+                let vworld = [
+                    (f64::from_bits(vel.x.bits()) as f32) / 256.0,
+                    (f64::from_bits(vel.z.bits()) as f32) * elev_scale,
+                    (f64::from_bits(vel.y.bits()) as f32) / 256.0,
+                ];
+                let vl = (vworld[0] * vworld[0]
+                    + vworld[1] * vworld[1]
+                    + vworld[2] * vworld[2])
+                    .sqrt();
+                if vl > 1e-4 {
+                    push_pip_trail(
+                        &mut fps_pip_overlay,
+                        world,
+                        [vworld[0] / vl, vworld[1] / vl, vworld[2] / vl],
+                        col,
+                    );
+                }
+            }
+            // Airborne spawner children that live as real entities
+            // (`V3ROCKET`/`DMISL`/`CMISL`/`HORNET`/`ASW`).
+            for ent in frame.objects() {
+                if !ent.is_object_alive() || ent.in_limbo() {
+                    continue;
+                }
+                if !matches!(
+                    ent.category(),
+                    crate::map::entities::EntityCategory::Aircraft
+                        | crate::map::entities::EntityCategory::Unit
+                ) {
+                    continue;
+                }
+                let raw = sim.interner().resolve(ent.type_ref()).to_ascii_uppercase();
+                let (col, sz) = match raw.as_str() {
+                    "V3ROCKET" | "DMISL" | "CMISL" => ([1.0, 0.30, 0.14], 5.5),
+                    "HORNET" => ([1.0, 0.78, 0.20], 5.0),
+                    "ASW" => ([0.45, 0.95, 1.0], 5.0),
+                    _ => continue,
+                };
+                let pos = ent.position;
+                let wx = f32::from(pos.rx()) + pos.sub_x().to_num::<f32>() / 256.0;
+                let wz = f32::from(pos.ry()) + pos.sub_y().to_num::<f32>() / 256.0;
+                let z_lep = pos.exact_z_leptons().unwrap_or_else(|| {
+                    i32::from(pos.z() as i8) * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS
+                });
+                let wy = z_lep as f32 * elev_scale;
+                if let Some(pp) = project_world_to_pip(wx, wy, wz) {
+                    push_pip_dot(&mut fps_pip_overlay, pp, sz, col, 0.95);
+                }
+            }
+            for (cx, cy) in sim.fps_virus_cloud_cells() {
+                if let Some(cp) = project_world_to_pip(
+                    f32::from(cx) + 0.5,
+                    0.2,
+                    f32::from(cy) + 0.5,
+                ) {
+                    push_pip_dot(&mut fps_pip_overlay, cp, 5.5, [0.35, 1.0, 0.35], 0.72);
+                }
+            }
+            if let Some(target_cell) = sim.fps_aircraft_rtb_target()
+                && let Some(wp) = project_world_to_pip(
+                    f32::from(target_cell.0) + 0.5,
+                    0.2,
+                    f32::from(target_cell.1) + 0.5,
+                )
+            {
+                push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.28, 0.96, 0.65], 0.90);
+            }
+            if let Some(bay_id) = sim.fps_miner_auto_return_bay()
+                && let Some(bay) = sim.entities().get(bay_id)
+                && let Some(wp) = project_world_to_pip(
+                    f32::from(bay.position.rx()) + 0.5,
+                    0.2,
+                    f32::from(bay.position.ry()) + 0.5,
+                )
+            {
+                push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.98, 0.85, 0.25], 0.90);
+            }
+            // Active AI directive on the bottom-left PiP: area directives show
+            // their real radius outline, unit directives a pulsing cross lock.
+            if let Some(marker) = ai_order_markers::active_marker(state)
+                && let Some((cx, cz, _ground_y)) = ai_order_markers::marker_world_center(
+                    &marker,
+                    Some(frame),
+                    sim.resolved_terrain(),
+                )
+            {
+                let rgb = marker.rgb();
+                let tint = [
+                    f32::from(rgb[0]) / 255.0,
+                    f32::from(rgb[1]) / 255.0,
+                    f32::from(rgb[2]) / 255.0,
+                ];
+                let elev = |x: f32, z: f32| -> f32 {
+                    sim.resolved_terrain()
+                        .and_then(|terrain| {
+                            terrain.cell(
+                                x.floor().max(0.0) as u16,
+                                z.floor().max(0.0) as u16,
+                            )
+                        })
+                        .map_or(0.0, |cell| {
+                            f32::from(cell.level) * crate::map::terrain::ELEVATION_TO_WORLD
+                        })
+                };
+                let pulse = 0.68
+                    + 0.32
+                        * (crate::app::match_runtime::frame_pacer::wall_clock_ms() as f32
+                            * 0.001
+                            * std::f32::consts::TAU)
+                            .cos();
+                let area = !marker.unit_target
+                    && marker.kind != ai_order_markers::MarkerKind::Rally;
+                if area {
+                    let (rings, count): ([(f32, bool); 2], usize) = match marker.kind {
+                        ai_order_markers::MarkerKind::Strike => (
+                            [
+                                (marker.inner.max(0.8), false),
+                                (marker.outer.max(2.0), true),
+                            ],
+                            2,
+                        ),
+                        ai_order_markers::MarkerKind::Occupy => (
+                            [
+                                (marker.inner.max(2.0), false),
+                                (marker.outer.max(marker.inner + 1.0), true),
+                            ],
+                            2,
+                        ),
+                        ai_order_markers::MarkerKind::Rally => ([(0.0, false); 2], 0),
+                    };
+                    for &(radius, dashed) in &rings[..count] {
+                        let steps = 32usize;
+                        for index in 0..steps {
+                            if dashed && index % 2 != 0 {
+                                continue;
+                            }
+                            let angle =
+                                index as f32 / steps as f32 * std::f32::consts::TAU;
+                            let x = cx + angle.cos() * radius;
+                            let z = cz + angle.sin() * radius;
+                            if let Some(point) =
+                                project_world_to_pip(x, elev(x, z), z)
+                            {
+                                push_pip_dot(
+                                    &mut fps_pip_overlay,
+                                    point,
+                                    if dashed { 2.0 } else { 2.6 },
+                                    tint,
+                                    if dashed { 0.82 } else { 0.95 },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(center) = project_world_to_pip(cx, elev(cx, cz), cz) {
+                        push_pip_dot(
+                            &mut fps_pip_overlay,
+                            center,
+                            3.2 + 2.2 * pulse,
+                            tint,
+                            1.0,
+                        );
+                    }
+                } else if let Some(center) = project_world_to_pip(cx, elev(cx, cz), cz) {
+                    for (dx, dy) in [(0.0, -6.0), (0.0, 6.0), (-6.0, 0.0), (6.0, 0.0)] {
+                        push_pip_dot(
+                            &mut fps_pip_overlay,
+                            [center[0] + dx, center[1] + dy],
+                            2.4,
+                            tint,
+                            0.92,
+                        );
+                    }
+                    push_pip_dot(
+                        &mut fps_pip_overlay,
+                        center,
+                        3.4 + 2.6 * pulse,
+                        tint,
+                        1.0,
+                    );
+                    push_pip_dot(
+                        &mut fps_pip_overlay,
+                        center,
+                        1.8,
+                        [1.0, 1.0, 1.0],
+                        0.9,
+                    );
+                }
+            }
+        }
     }
 
     // Recorded ahead of every pass that draws them (`InstanceBufferPool::
@@ -1287,6 +1846,8 @@ fn upload_to_gpu(
     // Residual effects keep their existing uploads and pass ownership.
     pool.upload("cell_sparkles", &world.cell_sparkles);
     pool.upload("layout_field_art", &layout_field_art);
+    pool.upload("identity_fill", &world.identity.rectangles);
+    pool.upload("identity_text", &world.identity.text);
     pool.upload("super_timer_fill", &super_timer_fill);
     pool.upload("super_timer_text", &super_timer_text);
     pool.upload("build_text_fill", &build_text_fill);
@@ -1354,6 +1915,9 @@ fn upload_to_gpu(
     pool.upload_following("fps_cameo_icon", &fps_cameo_icon, ui_camera);
     pool.upload_following("fps_pip_minimap", &fps_pip_minimap, ui_camera);
     pool.upload_following("fps_pip_overlay", &fps_pip_overlay, ui_camera);
+    pool.upload_following("ai_order_shapes", &ai_order_shapes, ui_camera);
+    pool.upload_following("ai_order_text", &ai_order_text, ui_camera);
+    rendered_verdict
 }
 
 #[cfg(all(test, tests_app_presentation_render))]

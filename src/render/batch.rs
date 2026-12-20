@@ -694,8 +694,21 @@ impl InstanceBufferPool {
                     wgpu::util::StagingBelt::new(device.clone(), UPLOAD_CHUNK_BYTES)
                 });
                 let size = wgpu::BufferSize::new(byte_data.len() as u64).expect("instances");
-                belt.write_buffer(encoder, &entry.buffer, 0, size)
-                    .copy_from_slice(byte_data);
+                // `StagingBelt::write_buffer` without its panic: a chunk made
+                // on a lost device can't be mapped, and the frame it belongs
+                // to never shows (`GpuContext::device_lost`).
+                let alignment = wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("4");
+                let slice = belt.allocate(size, alignment);
+                encoder.copy_buffer_to_buffer(
+                    slice.buffer(),
+                    slice.offset(),
+                    &entry.buffer,
+                    0,
+                    size.get(),
+                );
+                if let Ok(mut view) = slice.get_mapped_range_mut() {
+                    view.copy_from_slice(byte_data);
+                }
             }
         }
     }
@@ -737,6 +750,7 @@ impl InstanceBufferPool {
 }
 
 /// Exact world and UI uniforms uploaded this frame, owned together.
+#[derive(Clone, Copy)]
 struct UploadedCameras {
     world: CameraUniform,
     ui: CameraUniform,
@@ -768,10 +782,15 @@ pub struct BatchRenderer {
     /// WebGL2, which has no such interval.
     zsprite_counted_pipelines: Option<[wgpu::RenderPipeline; 2]>,
     /// Bind group layout for the z-shape texture (group 2 of the zsprite
-    /// pipelines): one `R8Unorm` texture read with `textureLoad`.
+    /// pipelines): one `R8Unorm` texture read with `textureLoad`, and the
+    /// skip table beside it.
     zshape_bind_group_layout: wgpu::BindGroupLayout,
     /// 1x1 neutral z-shape used when no BUILDNGZ.SHA is loaded.
     default_zshape_bind_group: wgpu::BindGroup,
+    /// The skip table (`render::zshape_skips`), written once per picture and
+    /// bound at binding 1 of every z-shape group.
+    zshape_skips: wgpu::Texture,
+    zshape_skips_view: wgpu::TextureView,
     /// Render pipeline with per-pixel Z-depth (frag_depth output, LessEqual
     /// compare like `TMP_TileBlitter`'s `base + zdata <= zbuf`).
     /// Used for terrain tiles with TMP Z-data.
@@ -821,8 +840,10 @@ pub struct BatchRenderer {
     // Exact bytes last written by the camera owner; scissor consumers read
     // this record instead of independently reconstructing scroll/zoom/origin.
     // It is what the two buffers hold, from their creation on, so a write of
-    // the same bytes is skipped.
-    uploaded_camera: std::sync::RwLock<UploadedCameras>,
+    // the same bytes is skipped. A `Cell`: every shell, loading and match
+    // pass writes the camera through the `&BatchRenderer` it draws with,
+    // beside textures it borrows from the same state; one thread only.
+    uploaded_camera: std::cell::Cell<UploadedCameras>,
     camera_buffer: wgpu::Buffer,
     /// World blitters use the shared A texture for source palette selection.
     camera_bind_group: wgpu::BindGroup,
@@ -1285,21 +1306,49 @@ impl BatchRenderer {
                 cache: None,
             });
 
-        // Z-shape bind group layout (group 2 of the zsprite pipelines).
+        // Z-shape bind group layout (group 2 of the zsprite pipelines): the
+        // z-shape and the skip table.
         let zshape_bind_group_layout: wgpu::BindGroupLayout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("ZShape BGL"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
             });
+        let zshape_skips: wgpu::Texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ZShape skip table"),
+            size: wgpu::Extent3d {
+                width: super::zshape_skips::SKIP_TABLE_ROWS,
+                height: super::zshape_skips::SKIP_TABLE_SLOTS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let zshape_skips_view: wgpu::TextureView = zshape_skips.create_view(&Default::default());
         let default_zshape_view: wgpu::TextureView = create_r8_texture_view_on_device(
             device,
             queue,
@@ -1312,10 +1361,16 @@ impl BatchRenderer {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Default ZShape BG"),
                 layout: &zshape_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&default_zshape_view),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&default_zshape_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&zshape_skips_view),
+                    },
+                ],
             });
 
         // Per-pixel Z-tested SHP pipelines: native row Z + optional z-shape.
@@ -1550,6 +1605,8 @@ impl BatchRenderer {
             zsprite_counted_pipelines,
             zshape_bind_group_layout,
             default_zshape_bind_group,
+            zshape_skips,
+            zshape_skips_view,
             zdepth_pipeline,
             overlay_passthrough_pipeline,
             smooth_chrome_pipeline,
@@ -1567,7 +1624,7 @@ impl BatchRenderer {
             voxel_passthrough_pipeline,
             camera_bind_group_layout,
             camera_buffer,
-            uploaded_camera: std::sync::RwLock::new(UploadedCameras {
+            uploaded_camera: std::cell::Cell::new(UploadedCameras {
                 world: camera_uniform,
                 ui: ui_camera(camera_uniform),
             }),
@@ -2121,10 +2178,11 @@ impl BatchRenderer {
             zoom,
             depth_axis,
         );
-        let mut guard = self.uploaded_camera.write().expect("camera owner lock");
-        if bytemuck::bytes_of(&guard.world) != bytemuck::bytes_of(&uniform) {
+        let mut uploaded = self.uploaded_camera.get();
+        if bytemuck::bytes_of(&uploaded.world) != bytemuck::bytes_of(&uniform) {
             queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
-            guard.world = uniform;
+            uploaded.world = uniform;
+            self.uploaded_camera.set(uploaded);
         }
     }
 
@@ -2166,8 +2224,7 @@ impl BatchRenderer {
     /// scrolling, with the rows the Z seed has panned. The origin uses
     /// unscaled native rows, not target pixels.
     pub(crate) fn update_native_z_origin(&self, queue: &wgpu::Queue, origin_y: f32, pan: i32) {
-        let mut guard = self.uploaded_camera.write().expect("camera owner lock");
-        let uploaded = &mut *guard;
+        let mut uploaded = self.uploaded_camera.get();
         let fields = [origin_y, pan as f32];
         // Each queue write costs a staging buffer, and a frame's origin is
         // usually the one `write_camera` already uploaded.
@@ -2180,30 +2237,29 @@ impl BatchRenderer {
         for camera in [&mut uploaded.world, &mut uploaded.ui] {
             [camera.native_z_origin_y, camera.native_z_pan] = fields;
         }
+        self.uploaded_camera.set(uploaded);
         let offset = std::mem::offset_of!(CameraUniform, native_z_origin_y) as u64;
         queue.write_buffer(&self.camera_buffer, offset, bytemuck::bytes_of(&fields));
         queue.write_buffer(&self.ui_camera_buffer, offset, bytemuck::bytes_of(&fields));
     }
 
     pub(crate) fn camera_uniform(&self) -> CameraUniform {
-        self.uploaded_camera
-            .read()
-            .expect("camera owner lock")
-            .world
+        self.uploaded_camera.get().world
     }
 
     /// The UI camera's exact uploaded viewport, independent of world resolution.
     pub(crate) fn ui_camera_uniform(&self) -> CameraUniform {
-        self.uploaded_camera.read().expect("camera owner lock").ui
+        self.uploaded_camera.get().ui
     }
 
     /// Render the world at native texel resolution while UI keeps frame pixels.
     /// These are distinct GPU buffers; no camera is rewritten between encoded
     /// passes, since queue writes would otherwise affect every draw this frame.
     pub(crate) fn set_native_world_resolution(&self, queue: &wgpu::Queue, size: [u32; 2]) {
-        let mut uploaded = self.uploaded_camera.write().expect("camera owner lock");
+        let mut uploaded = self.uploaded_camera.get();
         uploaded.world.screen_size = size.map(|v| v as f32);
         uploaded.world.zoom = 1.0;
+        self.uploaded_camera.set(uploaded);
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uploaded.world));
     }
 
@@ -2274,8 +2330,7 @@ impl BatchRenderer {
     }
 
     pub(crate) fn write_camera(&self, queue: &wgpu::Queue, uniform: CameraUniform) {
-        let mut guard = self.uploaded_camera.write().expect("camera owner lock");
-        let uploaded = &mut *guard;
+        let mut uploaded = self.uploaded_camera.get();
         let ui = ui_camera(uniform);
         // Each queue write costs a staging buffer; a camera that has not
         // moved is already in its buffer.
@@ -2288,6 +2343,7 @@ impl BatchRenderer {
                 *held = camera;
             }
         }
+        self.uploaded_camera.set(uploaded);
     }
 
     /// Create a standalone instance buffer (not stored in the renderer).
@@ -2723,11 +2779,47 @@ impl BatchRenderer {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ZShape BG"),
             layout: &self.zshape_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.zshape_skips_view),
+                },
+            ],
         })
+    }
+
+    /// Write this picture's skip table: `rows` holds whole slots of
+    /// `SKIP_TABLE_ROWS` bytes (`ZShapeSkips::upload`). Slots past the ones
+    /// written keep stale rows, which no body of this picture names.
+    pub(crate) fn write_zshape_skips(&self, queue: &wgpu::Queue, rows: &[u8]) {
+        let per_slot = super::zshape_skips::SKIP_TABLE_ROWS;
+        let slots = (rows.len() / per_slot as usize) as u32;
+        if slots == 0 {
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.zshape_skips,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rows[..(slots * per_slot) as usize],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(per_slot),
+                rows_per_image: Some(slots),
+            },
+            wgpu::Extent3d {
+                width: per_slot,
+                height: slots,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// Neutral 1x1 z-shape for draws that carry no BUILDNGZ.

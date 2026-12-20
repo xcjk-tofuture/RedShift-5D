@@ -262,10 +262,10 @@ pub(crate) fn scan(
     id: u64,
     rules: &RuleSet,
     mask: ScanMission,
-    ctx: ObjectAiCtx<'_>,
+    ctx: &mut ObjectAiCtx<'_>,
     scan_coord: Option<[i32; 3]>,
 ) -> bool {
-    if sim.fps_controlled_entity == Some(id) || !sim.substrate.entities.contains(id) {
+    if sim.fps_owns_steering(id) || !sim.substrate.entities.contains(id) {
         return false;
     }
     retaliate_and_scan(
@@ -273,7 +273,7 @@ pub(crate) fn scan(
             sim,
             rules,
             id,
-            ctx,
+            ctx: ctx.reborrow(),
             scan_coord,
         },
         mask,
@@ -296,9 +296,9 @@ pub(super) fn passive_acquire_step(
     sim: &mut Simulation,
     id: u64,
     rules: &RuleSet,
-    ctx: ObjectAiCtx<'_>,
+    ctx: &mut ObjectAiCtx<'_>,
 ) {
-    if sim.fps_controlled_entity == Some(id) {
+    if sim.fps_owns_steering(id) {
         return;
     }
     let Some(entity) = sim.substrate.entities.get(id) else {
@@ -337,7 +337,7 @@ pub(super) fn targeting_slot(
 
 /// [`targeting_slot`] once the targeting timer has run out.
 fn targeting_slot_when_due(entity: &crate::sim::game_entity::GameEntity) -> TargetingSlot {
-    if entity.mega_mission.is_attack_move() {
+    if entity.seldom.mega_mission.is_attack_move() {
         return TargetingSlot::ArrivalHandler;
     }
     let mission = entity.passive_acquire_mission();
@@ -360,7 +360,7 @@ pub(in crate::sim::world) fn passive_block_acts(
     id: u64,
     rules: &RuleSet,
 ) -> bool {
-    if sim.fps_controlled_entity == Some(id) {
+    if sim.fps_owns_steering(id) {
         return false;
     }
     let Some(entity) = sim.substrate.entities.get(id) else {
@@ -386,7 +386,7 @@ pub(crate) fn passive_target_acquire(
     sim: &mut Simulation,
     id: u64,
     rules: &RuleSet,
-    ctx: ObjectAiCtx<'_>,
+    ctx: &mut ObjectAiCtx<'_>,
 ) -> bool {
     let Some(mission) = sim
         .substrate
@@ -439,7 +439,7 @@ pub(super) fn passive_acquire_gate(
     rules: &RuleSet,
     mission: MissionType,
 ) -> bool {
-    if sim.fps_controlled_entity == Some(id) {
+    if sim.fps_owns_steering(id) {
         return false;
     }
     let Some(entity) = sim.substrate.entities.get(id) else {
@@ -479,7 +479,7 @@ pub(super) fn passive_acquire_gate(
     }
     let (slot, _) = combat_weapon::deploy_weapon(obj, entity.veterancy.rank());
     let target = entity.attack_target.target();
-    let area_fire = fire_subject(sim, rules, id, target, slot, None)
+    let area_fire = fire_subject(sim, rules, id, target, slot)
         .and_then(|subject| subject.weapon_at(slot).map(|weapon| weapon.area_fire))
         .unwrap_or(false);
     !(area_fire && select_weapon(sim, rules, id, target) == slot)
@@ -568,7 +568,7 @@ pub(super) fn can_acquire_target(sim: &Simulation, id: u64, rules: &RuleSet) -> 
     if rules.ares() && entity.driver_killed() {
         return false;
     }
-    if entity.slave.owner().is_some() {
+    if entity.seldom.slave.owner().is_some() {
         return false;
     }
     let Some(obj) = sim.interner.object_type(entity.type_ref(), rules) else {
@@ -601,14 +601,12 @@ fn fire_subject<'a>(
     id: u64,
     target: Option<TargetKind>,
     weapon_index: i32,
-    overlay_registry: Option<&'a OverlayTypeRegistry>,
 ) -> Option<FireSubject<'a>> {
     let firer = sim.substrate.entities.get(id)?;
     let obj = sim.interner.object_type(firer.type_ref(), rules)?;
     Some(FireSubject {
         world: sim,
         rules,
-        overlay_registry,
         fog: Some(sim.fog.fire_view(&sim.house_alliances)),
         firer,
         obj,
@@ -625,7 +623,7 @@ pub(crate) fn weapon_at_index<'r>(
     id: u64,
     index: i32,
 ) -> Option<&'r WeaponType> {
-    let subject = fire_subject(sim, rules, id, None, index, None)?;
+    let subject = fire_subject(sim, rules, id, None, index)?;
     // `weapon_at` borrows the subject; re-resolve through the rules so the
     // weapon outlives it.
     rules.weapon(&subject.weapon_at(index)?.id)
@@ -672,9 +670,8 @@ pub(crate) fn can_fire_at(
     id: u64,
     target: TargetKind,
     weapon_index: i32,
-    overlay_registry: Option<&OverlayTypeRegistry>,
 ) -> bool {
-    fire_subject(sim, rules, id, Some(target), weapon_index, overlay_registry)
+    fire_subject(sim, rules, id, Some(target), weapon_index)
         .is_some_and(|subject| subject.in_range())
 }
 
@@ -688,12 +685,10 @@ pub(super) fn fire_error_at(
     target: Option<TargetKind>,
     weapon_index: i32,
     check_range: bool,
-    overlay_registry: Option<&OverlayTypeRegistry>,
 ) -> FireError {
-    fire_subject(sim, rules, id, target, weapon_index, overlay_registry)
-        .map_or(FireError::Illegal, |subject| {
-            subject.fire_error(check_range)
-        })
+    fire_subject(sim, rules, id, target, weapon_index).map_or(FireError::Illegal, |subject| {
+        subject.fire_error(check_range)
+    })
 }
 
 impl Simulation {
@@ -710,18 +705,9 @@ impl Simulation {
         id: u64,
         target: TargetKind,
         check_range: bool,
-        overlay_registry: Option<&OverlayTypeRegistry>,
     ) -> FireError {
         let weapon = select_weapon(self, rules, id, Some(target));
-        fire_error_at(
-            self,
-            rules,
-            id,
-            Some(target),
-            weapon,
-            check_range,
-            overlay_registry,
-        )
+        fire_error_at(self, rules, id, Some(target), weapon, check_range)
     }
 }
 
@@ -797,15 +783,7 @@ impl<'r> ScanHost for WorldScan<'_, 'r> {
     fn fire_error(&mut self, target: Option<TargetKind>, weapon: i32) -> FireError {
         // Original7098DA PUSH1 before7098E6 GetFireError(vt+3C0): the
         // held passive target must pass the live wall-aware range query.
-        fire_error_at(
-            self.sim,
-            self.rules,
-            self.id,
-            target,
-            weapon,
-            true,
-            self.ctx.overlay_registry,
-        )
+        fire_error_at(self.sim, self.rules, self.id, target, weapon, true)
     }
 
     /// The SpawnManager `+0x2D0` that `Retaliate_And_Scan @ 0x00709820` tests.
@@ -818,19 +796,14 @@ impl<'r> ScanHost for WorldScan<'_, 'r> {
             self.sim,
             self.id,
             self.rules,
-            None,
-            self.ctx.effects,
+            &mut self.ctx.effects,
         );
     }
 
     fn assign_target(&mut self, target: Option<TargetKind>) {
-        let _ = self.sim.assign_target_represented(
-            self.id,
-            target,
-            self.rules,
-            self.ctx.overlay_registry,
-            self.ctx.effects,
-        );
+        let _ =
+            self.sim
+                .assign_target_represented(self.id, target, self.rules, &mut self.ctx.effects);
     }
 
     /// Through the object's `+0x3C4` override, or this pass's batched answer
@@ -840,16 +813,15 @@ impl<'r> ScanHost for WorldScan<'_, 'r> {
     /// sim-scale deviation.
     fn greatest_threat(&mut self, mask: ScanMission) -> Option<TargetKind> {
         let (rules, registry) = (self.rules, self.ctx.overlay_registry);
-        let outcome =
-            match self
+        let outcome = match self
+            .sim
+            .take_batched_scan(rules, self.id, mask, self.scan_coord)
+        {
+            Some(outcome) => outcome,
+            None => self
                 .sim
-                .take_batched_scan(rules, registry, self.id, mask, self.scan_coord)
-            {
-                Some(outcome) => outcome,
-                None => self
-                    .sim
-                    .threat_scan(rules, registry, self.id, mask, self.scan_coord),
-            };
+                .threat_scan(rules, registry, self.id, mask, self.scan_coord),
+        };
         Simulation::commit_threat_scan(
             &mut self.sim.scenario_rng,
             &mut self.sim.substrate,
@@ -985,6 +957,7 @@ impl Simulation {
             && let Some(entity) = substrate.entities.get_mut(id)
         {
             entity
+                .seldom
                 .foot_retarget_after_stop
                 .finish_scan(result.target().is_some());
         }
@@ -1070,11 +1043,11 @@ mod tests {
                 .passive_scan
                 .timer_mut_for_test()
                 .clear();
-            let ctx = ObjectAiCtx {
+            let mut ctx = ObjectAiCtx {
                 overlay_registry: Some(&registry),
                 ..ObjectAiCtx::default()
             };
-            passive_acquire_step(&mut sim, scanner, rules, ctx);
+            passive_acquire_step(&mut sim, scanner, rules, &mut ctx);
             let actor = sim.substrate.entities.get(scanner).unwrap();
             assert_eq!(
                 actor.attack_target.target(),
@@ -1094,7 +1067,6 @@ mod tests {
             let subject = FireSubject {
                 world: &sim,
                 rules,
-                overlay_registry: Some(&registry),
                 fog: Some(sim.fog.fire_view(&sim.house_alliances)),
                 firer: actor,
                 obj: rules.object("E1").unwrap(),
@@ -1117,7 +1089,7 @@ mod tests {
             let jitter = expected_scenario.next_range_u32_inclusive(0, 2);
             let main = sim.main_rng.state();
             let mapgen = sim.mapgen_rng.state();
-            passive_acquire_step(&mut sim, scanner, rules, ctx);
+            passive_acquire_step(&mut sim, scanner, rules, &mut ctx);
             let actor = sim.substrate.entities.get(scanner).unwrap();
             assert_eq!(actor.passive_scan.last_scan_frame(), 100);
             assert_eq!(actor.passive_scan.timer().start_frame(), 100);
@@ -1135,7 +1107,7 @@ mod tests {
             );
             assert_eq!(actor.passive_scan.acquired(), !blocked);
             let after_scan = sim.scenario_rng.state();
-            passive_acquire_step(&mut sim, scanner, rules, ctx);
+            passive_acquire_step(&mut sim, scanner, rules, &mut ctx);
             assert_eq!(
                 sim.scenario_rng.state(),
                 after_scan,
@@ -1192,6 +1164,7 @@ mod tests {
                 .entities
                 .get_mut(scanner)
                 .unwrap()
+                .seldom
                 .foot_retarget_after_stop
                 .mark_stopped_cannot_fire();
             let held = scan(
@@ -1199,7 +1172,7 @@ mod tests {
                 scanner,
                 &rules,
                 mask,
-                ObjectAiCtx::default(),
+                &mut ObjectAiCtx::default(),
                 None,
             );
             let entity = sim.substrate.entities.get(scanner).unwrap();

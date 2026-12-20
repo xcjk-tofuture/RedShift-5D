@@ -3,6 +3,17 @@
 //   2. True 3D VXL+HVA voxel meshes (PaletteSet theater/UNITSNO + house ramp + N·L shading)
 //   3. 3D SHP Billboards (SpriteAtlas R8Uint + palette rows for buildings, infantry, trees, FX)
 
+struct CombatLight {
+    start_radius: vec4<f32>,
+    end_power: vec4<f32>,
+    color: vec4<f32>,
+};
+
+struct Wake {
+    position_size: vec4<f32>,
+    dir_phase: vec4<f32>,
+};
+
 struct Camera3DUniform {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -10,8 +21,13 @@ struct Camera3DUniform {
     camera_up: vec4<f32>,
     sun_dir: vec4<f32>,
     params: vec4<f32>, // x = terrain_ambient, y = terrain_diffuse, z = voxel_ambient, w = voxel_diffuse
-    fog_info: vec4<f32>, // x = map_w, y = map_h, z = fog_enabled (1.0/0.0), w = unused
-    sky_params: vec4<f32>, // x = time_secs
+    fog_info: vec4<f32>, // x = map_w, y = map_h, z = 0 off, 1 fog + bounds, -1 bounds only, w = first-person GLB pass
+    sky_params: vec4<f32>, // time, style, map ambient, theater
+    light_count: vec4<u32>,
+    lights: array<CombatLight,12>,
+    water_eye: vec4<f32>,
+    water_params: vec4<f32>,
+    waves: array<Wake,16>,
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera3DUniform;
@@ -42,8 +58,13 @@ fn vs_skybox(@builtin(vertex_index) idx: u32) -> SkyVertexOut {
 }
 
 fn sky_hash(p: vec2<f32>) -> f32 {
-    let h = dot(p, vec2<f32>(127.1, 311.7));
-    return fract(sin(h) * 43758.5453);
+    // Every cell sharing a lattice point must produce the same value, even
+    // when the backend fuses floating point operations at different corners.
+    let cell = bitcast<vec2<u32>>(vec2<i32>(p));
+    var h = (cell.x * 0x9e3779b9u) ^ (cell.y * 0x85ebca6bu);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return f32((h ^ (h >> 16u)) >> 8u) / 16777216.0;
 }
 
 fn sky_noise(p: vec2<f32>) -> f32 {
@@ -63,7 +84,7 @@ fn sky_fbm(p: vec2<f32>) -> f32 {
     var q = p;
     for (var i = 0; i < 4; i = i + 1) {
         v = v + amp * sky_noise(q);
-        q = q * 2.03 + vec2<f32>(17.3, 9.7);
+        q = vec2<f32>(0.8*q.x - 0.6*q.y, 0.6*q.x + 0.8*q.y) * 2.03 + vec2<f32>(17.3, 9.7);
         amp = amp * 0.5;
     }
     return v;
@@ -74,49 +95,125 @@ fn fs_skybox(in: SkyVertexOut) -> @location(0) vec4<f32> {
     let p_near = cam.inv_view_proj * vec4<f32>(in.ndc, 0.1, 1.0);
     let p_far = cam.inv_view_proj * vec4<f32>(in.ndc, 0.9, 1.0);
     let ray = normalize(p_far.xyz / p_far.w - p_near.xyz / p_near.w);
-    let elev = clamp(ray.y, -1.0, 1.0);
-
-    // Clear atmospheric blue zenith blending through warm daylight horizon
-    let zenith_col = vec3<f32>(0.16, 0.41, 0.76);
-    let mid_col = vec3<f32>(0.42, 0.66, 0.89);
-    let horizon_col = vec3<f32>(0.76, 0.83, 0.89);
-    let nadir_col = vec3<f32>(0.22, 0.28, 0.36);
-
-    var sky = select(
-        mix(horizon_col, nadir_col, clamp((-elev) * 2.6, 0.0, 1.0)),
-        mix(horizon_col, mix(mid_col, zenith_col, pow(elev, 0.68)), smoothstep(0.0, 0.42, elev)),
-        elev >= 0.0
-    );
-
-    // Sun disc + warm atmospheric scattering corona
-    let sun = normalize(cam.sun_dir.xyz);
-    let sun_dot = max(dot(ray, sun), 0.0);
-    let sun_halo = pow(sun_dot, 8.0) * 0.26 + pow(sun_dot, 48.0) * 0.45;
-    let sun_disc = smoothstep(0.9985, 0.9996, sun_dot) * 1.15;
-    sky = sky + vec3<f32>(1.0, 0.92, 0.74) * (sun_halo + sun_disc);
-
-    // Drifting sunlit cumulus cloud wisps above horizon
-    if elev > 0.015 {
-        let plane_uv = (ray.xz / (elev + 0.14)) * 0.85 + vec2<f32>(cam.sky_params.x * 0.008, cam.sky_params.x * 0.003);
-        let c_raw = sky_fbm(plane_uv);
-        let c_mask = smoothstep(0.49, 0.78, c_raw) * smoothstep(0.015, 0.22, elev) * (1.0 - smoothstep(0.68, 0.98, elev) * 0.45);
-        let cloud_col = mix(vec3<f32>(0.90, 0.93, 0.96), vec3<f32>(1.0, 0.97, 0.90), pow(sun_dot, 3.0) * 0.55);
-        sky = mix(sky, cloud_col, c_mask * 0.68);
-    }
-
-    return vec4<f32>(srgb_decode(clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+    return vec4<f32>(srgb_decode(sky_radiance(ray)), 1.0);
 }
 
-fn sample_fog_factor(world_xz: vec2<f32>) -> f32 {
-    if cam.fog_info.z < 0.5 {
-        return 1.0;
+fn sky_radiance(ray: vec3<f32>) -> vec3<f32> {
+    let elev = clamp(ray.y, -1.0, 1.0);
+
+    // The same map ambient controls the horizon, clouds and sun. No independent clock.
+    let daylight = smoothstep(0.34, 0.98, cam.sky_params.z);
+    let snow = cam.sky_params.w == 1.0;
+    let desert = cam.sky_params.w == 2.0;
+    let urban = cam.sky_params.w == 3.0;
+    let lunar = cam.sky_params.w == 4.0;
+    let height = max(elev, 0.0);
+    var zenith = vec3<f32>(0.22, 0.48, 0.77);
+    var horizon = vec3<f32>(0.87, 0.89, 0.88);
+    if snow {
+        zenith = vec3<f32>(0.43, 0.59, 0.75);
+        horizon = vec3<f32>(0.88, 0.93, 0.98);
+    } else if desert {
+        zenith = vec3<f32>(0.32, 0.53, 0.74);
+        horizon = vec3<f32>(0.98, 0.82, 0.62);
+    } else if urban {
+        zenith = vec3<f32>(0.29, 0.43, 0.58);
+        horizon = vec3<f32>(0.82, 0.81, 0.78);
     }
-    let uv = clamp(world_xz / max(cam.fog_info.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-    let raw = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0).r;
-    if raw < 0.5 {
-        return smoothstep(0.24, 0.42, raw) * 0.44;
+    let day = mix(horizon, zenith, pow(height, 0.61));
+    let night = mix(vec3<f32>(0.22,0.29,0.42), vec3<f32>(0.025,0.052,0.13), sqrt(height));
+    var sky = select(mix(night, day, daylight), vec3<f32>(0.015,0.019,0.042), lunar);
+    let sun = normalize(cam.sun_dir.xyz);
+    let facing = max(dot(ray, sun), 0.0);
+    let halo = select(0.15 * pow(facing, 12.0) + 0.26 * pow(facing, 84.0), 0.0, lunar);
+    let disc = smoothstep(0.99958, 0.99992, facing);
+    sky += vec3<f32>(1.0,0.91,0.72) * (halo + disc) * select(daylight, 1.0, lunar);
+    if (daylight < 0.94 || lunar) && elev > 0.0 {
+        let q = ray * 155.0;
+        let star = sky_hash(floor(q.xy) + floor(q.z)*vec2<f32>(61.0,17.0));
+        let pin = 1.0 - smoothstep(0.04,0.24,length(fract(q)-vec3<f32>(0.5)));
+        sky += vec3<f32>(0.74,0.83,1.0) * step(0.965,star) * pin
+            * smoothstep(0.02,0.28,height) * select(1.0-daylight,1.0,lunar);
     }
-    return mix(0.44, 1.0, (raw - 0.5) * 2.0);
+    if elev > 0.01 && !lunar {
+        let plane = ray.xz / (height + 0.11) + vec2<f32>(0.005,0.0018)*cam.sky_params.x;
+        let cloud = smoothstep(select(0.49,0.39,snow),0.75,sky_fbm(plane + vec2<f32>(3.7, 7.2)))
+            * smoothstep(0.01,0.20,height);
+        let silver = vec3<f32>(0.90,0.94,0.99) + vec3<f32>(0.12,0.06,0.0)*pow(facing,4.0);
+        sky = mix(sky, mix(vec3<f32>(0.24,0.30,0.41),silver,daylight),cloud*0.72);
+    }
+    sky *= 1.0 - 0.42 * smoothstep(0.0, 0.5, -elev);
+
+    return clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// The filtered layer never grants vision. An unexplored texel always
+// hides its material, a gap generator can still black out one single cell,
+// and out-of-bounds pixels expose only the already rendered sky.
+fn vision_cell(p: vec2<f32>) -> vec4<f32> {
+    if cam.fog_info.z == 0.0 { return vec4<f32>(1.0); }
+    if any(p < vec2<f32>(0.0)) || any(p >= cam.fog_info.xy) { return vec4<f32>(0.0); }
+    let cell = textureLoad(t_fog_map, vec2<i32>(p), 0);
+    if cam.fog_info.z < 0.0 { return vec4<f32>(cell.aa, cell.ba); }
+    return cell;
+}
+
+// x = visibility, y = exploration, z = distance into the map, w = opacity.
+fn field_at(p: vec2<f32>) -> vec4<f32> {
+    if cam.fog_info.z == 0.0 { return vec4<f32>(1.0); }
+    let cell = vision_cell(p);
+    if cell.a < 0.5 { return vec4<f32>(0.0); }
+    let step_uv = 1.0 / cam.fog_info.xy;
+    let uv = p * step_uv;
+    let mid = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0);
+    let edge = smoothstep(0.12, 1.0, mid.b);
+    let opacity = smoothstep(0.10, 0.52, mid.b);
+    if cam.fog_info.z < 0.0 { return vec4<f32>(1.0, 1.0, edge, opacity); }
+    if cell.g < 0.5 { return vec4<f32>(0.0, 0.0, edge, opacity); }
+
+    // Four bilinear taps cover an approximately 3x3 Gaussian kernel.
+    // Blend the core back in to leave isolated vision sources readable.
+    let d = step_uv * vec2<f32>(0.68, 0.68);
+    let corners = textureSampleLevel(t_fog_map, s_fog_map, uv + d, 0.0).rg
+        + textureSampleLevel(t_fog_map, s_fog_map, uv - d, 0.0).rg
+        + textureSampleLevel(t_fog_map, s_fog_map, uv + vec2<f32>(d.x,-d.y), 0.0).rg
+        + textureSampleLevel(t_fog_map, s_fog_map, uv + vec2<f32>(-d.x,d.y), 0.0).rg;
+    let coverage = 0.48 * mid.rg + 0.13 * corners;
+    let known = smoothstep(0.48, 0.91, coverage.y);
+    let clear = smoothstep(0.12, 0.94, coverage.x);
+    return vec4<f32>(clear, known, edge, opacity);
+}
+
+fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
+    if min(min(field.x, field.y), field.z) >= 0.999 { return rgb; }
+    let day = smoothstep(0.22, 1.0, cam.sky_params.z);
+    let snow = cam.sky_params.w == 1.0;
+    let desert = cam.sky_params.w == 2.0;
+    let lunar = cam.sky_params.w == 4.0;
+    let time = cam.sky_params.x;
+    let bank = sky_noise(p * 0.19 + vec2<f32>(0.014, -0.009) * time);
+    let dark = mix(vec3<f32>(0.020,0.034,0.061), vec3<f32>(0.065,0.090,0.138), bank);
+    let grey = dot(rgb, vec3<f32>(0.26,0.64,0.10));
+    let memory = mix(vec3<f32>(grey), rgb, 0.52) * vec3<f32>(0.41,0.47,0.56)
+        + dark * 0.63;
+    let local = mix(dark, mix(memory, rgb, field.x), field.y);
+    var haze = mix(vec3<f32>(0.16,0.22,0.33), vec3<f32>(0.64,0.71,0.76), day);
+    if snow { haze = mix(haze, vec3<f32>(0.79,0.86,0.92), day); }
+    if desert { haze = mix(haze, vec3<f32>(0.86,0.72,0.55), day); }
+    if lunar { haze = vec3<f32>(0.05,0.06,0.13); }
+    return mix(haze * (0.90 + bank * 0.10), local, field.z);
+}
+
+// World VFX use exact visibility. The HUD and the held weapon have their
+// own camera with the fog field disabled.
+fn effect_visibility(p: vec2<f32>) -> f32 {
+    let cell = vision_cell(p);
+    return cell.r * cell.a * smoothstep(0.10, 0.56, cell.b);
+}
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let high = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(high, c * 12.92, c <= vec3<f32>(0.0031308));
 }
 
 fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
@@ -132,12 +229,19 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
 @group(1) @binding(0) var t_terrain: texture_2d<f32>;
 @group(1) @binding(1) var s_terrain: sampler;
 
+@group(2) @binding(0) var<uniform> sunlight: Camera3DUniform;
+@group(2) @binding(1) var shadow_map: texture_depth_2d;
+@group(2) @binding(2) var shadow_sampler: sampler_comparison;
+@group(2) @binding(3) var water_mirror: texture_2d<f32>;
+@group(2) @binding(4) var mirror_sampler: sampler;
+
 struct TerrainVertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) tint: vec3<f32>,
     @location(4) fallback_uv: vec2<f32>,
+    @location(5) water: vec2<f32>,
 };
 
 struct TerrainVertexOut {
@@ -147,6 +251,9 @@ struct TerrainVertexOut {
     @location(2) tint: vec3<f32>,
     @location(3) fallback_uv: vec2<f32>,
     @location(4) world_xz: vec2<f32>,
+    @location(5) sun_clip: vec3<f32>,
+    @location(6) world_y: f32,
+    @location(7) water: vec2<f32>,
 };
 
 @vertex
@@ -158,12 +265,29 @@ fn vs_terrain(in: TerrainVertexIn) -> TerrainVertexOut {
     out.tint = in.tint;
     out.fallback_uv = in.fallback_uv;
     out.world_xz = in.pos.xz;
+    out.world_y = in.pos.y;
+    out.water = in.water;
+    out.sun_clip = (sunlight.view_proj * vec4<f32>(in.pos, 1.0)).xyz;
     return out;
 }
 
 fn adjust_saturation(rgb: vec3<f32>, sat: f32) -> vec3<f32> {
     let lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
     return mix(vec3<f32>(lum), rgb, sat);
+}
+
+// Preserve the palette hue under fill light. Bound highlights by the
+// brightest channel so remap paint never clips to a white patch.
+fn palette_light(base: vec3<f32>, gain: f32, shine: f32, saturation: f32) -> vec3<f32> {
+    let peak = max(base.r, max(base.g, base.b));
+    let chroma = peak - min(base.r, min(base.g, base.b));
+    let lift = 1.0 + 0.16 * (1.0 - smoothstep(0.08,0.56,peak));
+    let diffuse = adjust_saturation(base, saturation) * gain * lift;
+    let gleam = shine * (1.0 - smoothstep(0.05,0.42,chroma)) * smoothstep(0.02,0.24,peak);
+    let rgb = max(base * 0.68, diffuse + vec3<f32>(gleam));
+    let hi = max(rgb.r, max(rgb.g,rgb.b));
+    let shoulder = 0.88 + 0.12 * (1.0 - exp(-max(hi-0.88,0.0)/0.12));
+    return rgb * (min(hi,shoulder) / max(hi,0.00001));
 }
 
 fn shade_surface_style(
@@ -176,9 +300,9 @@ fn shade_surface_style(
     let style = i32(round(cam.sky_params.y));
     let sun = normalize(cam.sun_dir.xyz);
     let ndotl = max(dot(n, sun), 0.0);
-    let view_dir = normalize(cross(cam.camera_up.xyz, cam.camera_right.xyz));
+    let view_dir = normalize(cross(cam.camera_right.xyz, cam.camera_up.xyz));
     let ndotv = max(dot(n, view_dir), 0.0);
-    let half_v = normalize(sun + view_dir);
+    let half_v = (sun + view_dir) / max(length(sun + view_dir), 0.001);
     let ndoth = max(dot(n, half_v), 0.0);
     let lum = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
 
@@ -214,8 +338,6 @@ fn shade_surface_style(
         var overbright_gain = 1.10;
         var vpl_steps = 0.0;
         var vpl_sat = 1.24;
-        var vpl_contrast = 1.08;
-        var vpl_rim = 0.84;
 
         if style == 7 {
             // RA2 VPL Bright Tank: stronger silver specular lift for bright tanks & steel roofs
@@ -223,8 +345,6 @@ fn shade_surface_style(
             shadow_floor = 0.44;
             overbright_gain = 1.32;
             vpl_sat = 1.28;
-            vpl_contrast = 1.06;
-            vpl_rim = 0.88;
         } else if style == 8 {
             // RA2 VPL 32-Step Quantized: authentic discrete VOXELS.VPL palette ramp stepping
             schlick_s = 3.0;
@@ -232,16 +352,12 @@ fn shade_surface_style(
             overbright_gain = 1.18;
             vpl_steps = 16.0;
             vpl_sat = 1.26;
-            vpl_contrast = 1.12;
-            vpl_rim = 0.76;
         } else if style == 9 {
             // RA2 VPL Deep Contrast: dark gunmetal recesses + gleaming top armor highlights
             schlick_s = 2.6;
             shadow_floor = 0.26;
             overbright_gain = 1.28;
             vpl_sat = 1.30;
-            vpl_contrast = 1.16;
-            vpl_rim = 0.74;
         }
 
         let spec = max(h / max(schlick_s - h * schlick_s + h, 0.001), 0.0);
@@ -249,21 +365,11 @@ fn shade_surface_style(
         if vpl_steps > 0.5 {
             vpl_bright = floor(vpl_bright * vpl_steps + 0.5) / vpl_steps;
         }
-        // Page 0..16 ramps ambient shadow_floor -> 1.0; Page 16..31 drives bright metallic overbright
-        var vpl_gain = select(
-            1.0 + (vpl_bright - 1.0) * overbright_gain,
-            shadow_floor + (1.0 - shadow_floor) * vpl_bright,
-            vpl_bright <= 1.0,
-        );
-        let rim_ao = mix(vpl_rim, 1.0, smoothstep(0.0, 0.34, ndotv));
-        vpl_gain *= rim_ao;
-
-        // Subtle silver specular tint on very bright highlights (vpl_bright > 1.2)
-        let gleam = max(vpl_bright - 1.15, 0.0) * 0.14 * (0.45 + 0.55 * lum);
-        var lit = base_rgb * vpl_gain + vec3<f32>(0.96, 0.98, 1.03) * gleam;
-        lit = adjust_saturation(lit, vpl_sat);
-        lit = (lit - vec3<f32>(0.42)) * vpl_contrast + vec3<f32>(0.43);
-        return clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        let fill = 0.56 + 0.57 * shadow_floor;
+        let diffuse = mix(fill, 1.02, min(vpl_bright, 1.0));
+        let highlight = max(0.0, vpl_bright - 1.0) * overbright_gain;
+        let gain = (diffuse + highlight * 0.20) * mix(0.97, 1.0, ndotv);
+        return palette_light(base_rgb, gain, highlight * 0.075, 1.0 + (vpl_sat-1.0)*0.4);
     }
 
     // Styles 0, 2, 3, 4, 5: five bright-vivid 2D-matched variations (buildings/units only)
@@ -317,20 +423,196 @@ fn shade_surface_style(
         ndotl_gamma = 0.94;
     }
 
-    let cavity = 0.86 + 0.18 * clamp(n.y, -0.5, 1.0);
-    let rim_ao = mix(rim_floor, 1.0, smoothstep(0.0, 0.36, ndotv));
-    let lit_n = pow(ndotl, ndotl_gamma);
-    let shade = (base_amb + base_diff * (0.08 + 0.92 * lit_n)) * cavity * rim_ao;
-    let tint_mix = mix(shadow_tint, key_tint, lit_n);
-    let max_c = max(base_rgb.r, max(base_rgb.g, base_rgb.b));
-    let min_c = min(base_rgb.r, min(base_rgb.g, base_rgb.b));
-    let metal_w = 1.0 - smoothstep(0.08, 0.35, max_c - min_c);
-    let spec = pow(ndoth, spec_pow) * smoothstep(0.14, 0.48, ndotl)
-        * (0.18 + 0.32 * lum * (0.40 + 0.60 * metal_w)) * spec_amt;
-    var lit = base_rgb * shade * tint_mix + vec3<f32>(0.98, 0.99, 1.04) * spec;
-    lit = adjust_saturation(lit, sat);
-    lit = (lit - vec3<f32>(0.41)) * contrast + vec3<f32>(0.41 + mid_bias);
-    return clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Model colors already carry the map tint and the class light bonus.
+    // Keep side panels visible at eye level without lifting the whole terrain.
+    let key = pow(ndotl, ndotl_gamma);
+    let fill = 0.66 + 0.22 * base_amb;
+    let front = 0.10 * ndotv;
+    let rim = mix(0.96 + 0.04 * rim_floor, 1.0, ndotv);
+    let shade = (fill + front + base_diff * key * 0.46) * rim;
+    let gain = 1.0 + (shade - 1.0) * contrast + mid_bias * 0.55;
+    let spec = pow(ndoth, spec_pow) * spec_amt * (0.045 + 0.035 * lum);
+    return palette_light(base_rgb * mix(shadow_tint,key_tint,key), gain, spec, 1.0 + (sat-1.0)*0.35);
+}
+
+// Surface IDs mirror the instance classes in view_3d.rs.
+// 0: unclassified, 1: fabric, 2: masonry, 3: glazing, 4: painted metal.
+fn surface_kind(kind: u32, color: vec3<f32>, painted: bool, alpha: f32) -> u32 {
+    let glazing = color.b > color.r * 1.24 && color.g > color.r * 1.13
+        && color.b > 0.25 && color.g > color.b * 0.72;
+    if !painted && (kind == 2u || kind == 4u) && (glazing || alpha < 0.72) {
+        return 3u;
+    }
+    return kind;
+}
+
+fn material_response(lit: vec3<f32>, base: vec3<f32>, n: vec3<f32>, kind: u32) -> vec3<f32> {
+    if kind == 0u { return lit; }
+    let view = normalize(cross(cam.camera_right.xyz,cam.camera_up.xyz));
+    let sun = normalize(cam.sun_dir.xyz);
+    let ndv = clamp(dot(n,view),0.0,1.0);
+    let nl = max(dot(n,sun),0.0);
+    let h = (sun + view) / max(length(sun + view),0.001);
+    let spec = max(dot(n,h),0.0);
+    let level = max(base.r,max(base.g,base.b));
+    let daylight = clamp(cam.sky_params.z,0.0,1.0);
+    let room = max(vec3<f32>(0.0),1.0-lit);
+    let reflectance = smoothstep(0.05,0.35,level) * daylight;
+    if kind == 1u {
+        // Cloth preserves the ramp but suppresses the glossy VPL peak.
+        return mix(lit,base*(0.87+0.17*nl+0.055*(1.0-ndv)),0.48);
+    }
+    if kind == 2u {
+        // Broad, diffuse contrast on concrete.
+        return mix(lit,base*(0.82+0.20*nl+0.055*max(n.y,0.0)),0.36);
+    }
+    if kind == 3u {
+        let fresnel = pow(1.0-ndv,3.0);
+        let sky = mix(vec3<f32>(0.26,0.45,0.65),vec3<f32>(0.83,0.91,1.0),
+            clamp(0.65-reflect(-view,n).y*0.55,0.0,1.0));
+        return lit + room*reflectance*(sky*(0.055+0.29*fresnel)+vec3<f32>(0.4*pow(spec,80.0)));
+    }
+    // Steel catches a narrow highlight without bleaching saturated paint.
+    let neutral = 1.0-smoothstep(0.12,0.45,level-min(base.r,min(base.g,base.b)));
+    return lit+room*(neutral*reflectance*(0.24*pow(spec,26.0)+0.047*pow(1.0-ndv,3.0)));
+}
+
+fn combat_light(pos: vec3<f32>, n: vec3<f32>, lit: vec3<f32>, kind: u32, fog: f32) -> vec3<f32> {
+    if cam.light_count.x == 0u || fog <= 0.5 { return lit; }
+    var energy = vec3<f32>(0.0);
+    let glossy = kind == 3u || kind == 4u;
+    let view = normalize(cross(cam.camera_right.xyz,cam.camera_up.xyz));
+    for (var i = 0u; i < min(12u,cam.light_count.x); i++) {
+        let light = cam.lights[i];
+        let line = light.end_power.xyz-light.start_radius.xyz;
+        let t = clamp(dot(pos-light.start_radius.xyz,line)/max(dot(line,line),0.0001),0.0,1.0);
+        let delta = light.start_radius.xyz+line*t-pos;
+        let dist2 = dot(delta,delta);
+        let r2 = light.start_radius.w*light.start_radius.w;
+        if dist2 >= r2 { continue; }
+        let dir = delta*inverseSqrt(max(dist2,0.0001));
+        let falloff = 1.0-dist2/r2;
+        var response = 0.24 + 0.76*max(dot(n,dir),0.0);
+        if glossy {
+            let h = dir+view;
+            response += 0.54*pow(max(dot(n,h)*inverseSqrt(max(dot(h,h),0.0001)),0.0),18.0);
+        }
+        energy += light.color.rgb * (light.end_power.w * falloff * falloff * response);
+    }
+    // A bounded response keeps remap paint legible under overlapping flashes.
+    let spill = energy / (vec3<f32>(1.0)+energy);
+    let reflectance = 0.48 + 0.46*clamp(lit,vec3<f32>(0.0),vec3<f32>(1.0));
+    return lit + max(1.0-lit,vec3<f32>(0.0))*reflectance*spill*smoothstep(0.5,0.95,fog);
+}
+
+// Coordinates stay in map cells, independent of tile UVs and zoom.
+struct WaterSample {
+    color: vec3<f32>,
+    normal: vec3<f32>,
+};
+
+// The urban TMP water ramp contains gray, violet and green samples too.
+// Test the encoded, untinted palette colors only on coast subtiles.
+fn shore_water(tex: vec4<f32>) -> bool {
+    let c = tex.rgb * 255.0;
+    let cool = c.b >= c.r - 1.0 && c.b >= c.g * 0.81 && c.b >= 58.0;
+    let charcoal = abs(c.r-c.g) < 2.0 && abs(c.g-c.b) < 2.0 && c.b >= 49.0;
+    return tex.a >= 0.96 && max(c.r,c.g) <= 100.0 && c.b <= 110.0 && (cool || charcoal);
+}
+
+fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) -> WaterSample {
+    let p = pos.xz;
+    let t = cam.sky_params.x;
+    let delta = cam.water_eye.xyz - pos;
+    let distance_eye = max(length(delta), 0.001);
+    let view = delta / distance_eye;
+    let detail = 1.0 - smoothstep(6.0, 30.0, distance_eye);
+    let deep = smoothstep(0.0, 4.3, shore);
+    // Short, interleaved wave trains as in the native animated sea tiles.
+    // Filter the shortest waves in the distance to avoid sparkling at RTS zoom.
+    let flow = vec2<f32>(0.43, -0.31) * t;
+    let drift = vec2<f32>(
+        sky_noise(p*0.93 + flow*0.47),
+        sky_noise(p*1.67 - flow.yx*0.68)) - 0.5;
+    let q_wave = p + drift * 0.19;
+    let chop = sky_noise(q_wave * vec2<f32>(5.4,8.1) + flow);
+    let crosswind = sky_noise(q_wave * vec2<f32>(8.3,11.1) - flow.yx * 1.6);
+    let swell = dot(q_wave, vec2<f32>(5.6, 10.7)) - 2.0*t + chop*3.6;
+    let ripple = dot(q_wave, vec2<f32>(-14.7, 23.4)) + 2.9*t + crosswind*4.1;
+    let short_wave = 1.0 - smoothstep(14.0, 55.0, distance_eye);
+    var slope = vec2<f32>(0.030,0.049)*cos(swell)
+        + vec2<f32>(-0.036,0.049)*cos(ripple)*short_wave
+        + (vec2<f32>(chop, crosswind)-0.5)*0.14;
+    var fine = 0.0;
+    if detail > 0.001 {
+        let silk = sky_noise(p * vec2<f32>(17.0, 29.0) + flow*3.2);
+        fine = sin(ripple*1.97 + 5.0*silk - t*1.8) * detail;
+        slope += vec2<f32>((silk-0.5)*detail, fine) * 0.066;
+    }
+    slope *= (0.60 + 0.40 * detail) * (0.8 + 0.2 * deep);
+    var froth = 0.0;
+    for (var i = 0u; i < u32(cam.water_params.z); i++) {
+        let source = cam.waves[i];
+        let offset = p - source.position_size.xz;
+        let size = source.position_size.w;
+        if abs(pos.y-source.position_size.y) > 0.12 || dot(offset, offset) > 64.0*size*size { continue; }
+        let q = offset / size;
+        let dir = source.dir_phase.xy;
+        let side = vec2<f32>(dir.y, -dir.x);
+        let back = -dot(q, dir);
+        let lat = dot(q, side);
+        // A small, broken V trailing the stern. The underlying sea animation
+        // stays continuous, with no concentric rings around the hull.
+        let phase = source.dir_phase.z * 6.283;
+        let mask = smoothstep(0.16,0.94,back) * (1.0-smoothstep(1.1,4.35,back));
+        let edge = abs(lat) - 0.43 - back * 0.24 + (chop-0.5)*0.28;
+        let crest = (1.0-smoothstep(0.02,0.32,abs(edge))) * mask;
+        slope += side*sign(lat)*crest*0.095;
+        froth += crest*(0.12+0.22*crosswind+0.075*sin(back*5.0-t*6.0+phase))
+            + mask*(1.0-smoothstep(0.10,0.84,abs(lat)))*crosswind*0.14;
+    }
+    let n = normalize(vec3<f32>(slope.x, 1.0, slope.y));
+    let ray = reflect(-view,n);
+    var reflected = sky_radiance(vec3<f32>(ray.x, abs(ray.y), ray.z));
+    if cam.water_params.w > 0.5 && abs(pos.y - cam.water_params.x) < 0.03 {
+        let clip = cam.view_proj * vec4<f32>(pos,1.0);
+        let uv = clip.xy / max(0.001,clip.w) * vec2<f32>(0.5,-0.5) + 0.5
+            + slope * vec2<f32>(0.043,0.095);
+        let model = textureSampleLevel(water_mirror, mirror_sampler, uv, 0.0);
+        let fade = smoothstep(0.0,0.024, min(min(uv.x,uv.y),1.0-max(uv.x,uv.y)));
+        let srgb = srgb_encode(model.rgb);
+        reflected = mix(reflected, srgb, model.a * fade * 0.93);
+    }
+    let light = smoothstep(0.24,1.0,cam.sky_params.z);
+    let snow = cam.sky_params.w == 1.0;
+    // Air -> water. Refract the shallow bed pattern, not the sky or the
+    // above-water model reflection. The shore field approximates optical depth.
+    const IOR: f32 = 1.333;
+    const R0: f32 = ((IOR-1.0)/(IOR+1.0))*((IOR-1.0)/(IOR+1.0));
+    let transmitted = refract(-view, n, 1.0/IOR);
+    let bed = p + transmitted.xz * (0.10+0.67*deep) / max(-transmitted.y,0.25);
+    let bed_tone = (sky_noise(bed*3.7)-0.5) * (1.0-deep);
+    // Urban daytime RGB reference (51,57,80), including reflected sky.
+    // Keep the same dark indigo at cell boundaries and on mixed shore pixels.
+    let overhead = smoothstep(0.24,0.66,view.y);
+    let ocean = select(vec3<f32>(45.0,49.0,73.0), vec3<f32>(55.0,66.0,88.0),snow)/255.0;
+    let shallow = ocean + vec3<f32>(0.008,0.016,0.012)*(1.0-0.78*overhead);
+    let facets = 0.31*sin(swell) + 0.22*sin(ripple)*short_wave + 0.17*fine
+        + 0.73*(chop-0.5) + 0.38*(crosswind-0.5);
+    let crest = smoothstep(0.22,0.90,facets+0.30*(crosswind-0.5));
+    let base = mix(shallow,ocean,deep) * (0.99 + 0.02*chop + 0.045*bed_tone);
+    let facets_rgb = vec3<f32>(0.048,0.058,0.074) * facets;
+    let fresnel = R0 + (1.0-R0)*pow(1.0-clamp(dot(n,view),0.0,1.0),5.0);
+    let shine = mix(0.70,0.48,overhead);
+    var rgb = mix((base + facets_rgb + grain)*tint,reflected,fresnel*shine);
+    rgb += vec3<f32>(0.025,0.031,0.048) * crest * tint;
+    let spec = max(0.0,dot(normalize(cam.sun_dir.xyz),ray));
+    rgb += vec3<f32>(1.0,0.94,0.78)*light*(1.0-overhead*0.93)
+        *(0.09*pow(spec,45.0)+0.43*pow(spec,520.0));
+    // Shore distance is measured at grid corners, so it must not be
+    // used to paint a white line around every whole water cell.
+    let white = mix(vec3<f32>(0.29,0.46,0.58),vec3<f32>(0.87,0.98,1.0),light);
+    return WaterSample(mix(rgb, white, clamp(froth,0.0,0.89)),n);
 }
 
 @fragment
@@ -338,20 +620,50 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_terrain, s_terrain, in.uv);
     let is_key_blue = tex.r < 0.14 && tex.g < 0.16 && tex.b > 0.25 && tex.b > (tex.g * 2.1 + 0.12);
     var rgb = tex.rgb;
-    if tex.a < 0.85 || is_key_blue {
-        let fb = textureSample(t_terrain, s_terrain, in.fallback_uv);
+    if tex.a < 0.96 || is_key_blue {
+        let fb = textureSampleLevel(t_terrain, s_terrain, in.fallback_uv, 0.0);
         let fb_blue = fb.r < 0.14 && fb.g < 0.16 && fb.b > 0.25 && fb.b > (fb.g * 2.1 + 0.12);
-        if fb.a >= 0.85 && !fb_blue {
+        if fb.a >= 0.96 && !fb_blue {
             rgb = fb.rgb;
         } else {
             rgb = vec3<f32>(0.52, 0.56, 0.60);
         }
     }
-    let n = normalize(in.normal);
-    let styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
-    let fog = sample_fog_factor(in.world_xz);
-    let encoded = clamp(styled * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(encoded), 1.0);
+    var n = normalize(in.normal);
+    var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
+    let native_water = shore_water(tex);
+    if in.water.x > 0.5 && (in.water.x < 1.5 || native_water) {
+        // Use the source only for fine palette variation. A bridge or dry
+        // fallback tile must never tint the water beneath its deck.
+        let mean = select(vec3<f32>(66.,68.,89.),vec3<f32>(57.,59.,83.),cam.sky_params.w == 3.0);
+        let residual = clamp(tex.rgb - mean/255.0, vec3<f32>(-0.085), vec3<f32>(0.085));
+        let grain = select(vec3<f32>(0.), residual * 0.67, native_water);
+        let water = water_surface(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), in.water.y, in.tint, grain);
+        styled = water.color;
+        n = water.normal;
+    }
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 { discard; }
+    let fog = field.x * field.y;
+    // Only the ground receives the silhouette. The models retain their own palette shading.
+    let sc = in.sun_clip;
+    let edge = max(abs(sc.x),abs(sc.y));
+    var occlusion = 0.0;
+    if edge < 1.0 && sc.z > 0.0 && sc.z < 1.0 && fog > 0.5 {
+        let coords = sc.xy * vec2<f32>(0.5,-0.5) + 0.5;
+        let texel = 0.58 / f32(textureDimensions(shadow_map).x);
+        var visible = 0.0;
+        for (var i = 0; i < 4; i++) {
+            let delta = vec2<f32>(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0;
+            visible += textureSampleCompareLevel(shadow_map, shadow_sampler, coords + delta*texel, sc.z - 0.00012);
+        }
+        occlusion = (1.0 - visible*0.25) * (1.0-smoothstep(0.80,1.0,edge))
+            * smoothstep(0.50,0.98,fog) * smoothstep(0.28,0.89,cam.sky_params.z);
+    }
+    let ground = styled * (vec3<f32>(1.0) - vec3<f32>(0.32,0.29,0.23) * occlusion);
+    let lit_ground = combat_light(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), n, ground, 2u, fog);
+    let encoded = clamp(mist_color(in.world_xz, lit_ground, field), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_decode(encoded), field.w);
 }
 
 // ===========================================================================
@@ -405,12 +717,29 @@ fn vs_voxel(vert: VoxelVertexIn, inst: VoxelInstanceIn) -> VoxelVertexOut {
     return out;
 }
 
+// Imported buildings may have red or magenta remap paint baked into their
+// palette or texture. Select only that paint, preserving masonry and foliage.
+fn building_paint_mask(rgb: vec3<f32>) -> f32 {
+    let lesser = max(rgb.g, rgb.b);
+    let red = smoothstep(0.09, 0.24, rgb.r - lesser)
+        * (1.0 - smoothstep(0.46, 0.60, lesser / max(rgb.r, 0.001)));
+    let magenta = smoothstep(0.10, 0.24, min(rgb.r, rgb.b) - rgb.g);
+    return max(red, magenta);
+}
+
 @fragment
 fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
+    if cam.water_params.y > 0.5 && in.world_pos.y < cam.water_params.x - 0.01 { discard; }
     let auto_paint = (in.source_palette & 0x100u) != 0u;
+    let neutral_building = (in.source_palette & 0x200u) != 0u;
+    let garrison_paint = (in.source_palette & 0x400u) != 0u;
     let pal_row = in.source_palette & 0xFFu;
+    let native_remap = pal_row == 0u && in.color_index >= 16u && in.color_index < 32u;
+    var team_pixel = native_remap;
     var encoded: vec3<f32>;
-    if pal_row == 0u && in.color_index >= 16u && in.color_index < 32u {
+    if (in.color_index & 0xFF000000u) != 0u {
+        encoded = unpack4x8unorm(in.color_index).rgb;
+    } else if native_remap {
         encoded = textureLoad(
             t_vox_house_ramp,
             vec2<i32>(i32(in.color_index - 16u), i32(in.remap_row)),
@@ -422,7 +751,7 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             vec2<i32>(i32(in.color_index), i32(pal_row)),
             0,
         ).rgb;
-        if auto_paint && in.remap_row > 0u {
+        if (auto_paint || garrison_paint) && in.remap_row > 0u {
             let house_col = textureLoad(
                 t_vox_house_ramp,
                 vec2<i32>(3, i32(in.remap_row)),
@@ -433,8 +762,8 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             // Recolor ONLY explicit faction marker hues (magenta, pure red e.g. ATESLA, or vivid cobalt blue)
             // on models without native 16..31 remap indices, leaving neutral concrete/metal untouched.
             let mag_excess = min(encoded.r, encoded.b) - encoded.g;
-            let mag_mask = smoothstep(0.10, 0.24, mag_excess)
-                * smoothstep(0.22, 0.38, max(encoded.r, encoded.b));
+            let mag_mask = smoothstep(0.07, 0.18, mag_excess)
+                * smoothstep(0.18, 0.34, max(encoded.r, encoded.b));
             let red_excess = encoded.r - max(encoded.g, encoded.b);
             let red_pure = 1.0 - smoothstep(0.20, 0.34, max(encoded.g, encoded.b) / max(encoded.r, 0.001));
             let red_mask = smoothstep(0.24, 0.40, red_excess)
@@ -442,22 +771,51 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
                 * red_pure;
             let blue_excess = encoded.b - max(encoded.r, encoded.g);
             let blue_pure = 1.0 - smoothstep(0.54, 0.68, max(encoded.r, encoded.g) / max(encoded.b, 0.001));
-            let blue_mask = smoothstep(0.14, 0.24, blue_excess)
-                * smoothstep(0.26, 0.36, encoded.b)
+            let blue_mask = smoothstep(0.12, 0.22, blue_excess)
+                * smoothstep(0.18, 0.32, encoded.b)
                 * blue_pure;
-            let paint_mask = max(mag_mask, max(red_mask, blue_mask));
+            let original_mask = max(mag_mask, max(red_mask, blue_mask));
+            let paint_mask = select(original_mask, building_paint_mask(encoded), garrison_paint);
             let brightness = select(lum, max_c, red_mask > max(mag_mask, blue_mask));
             let painted = house_col * clamp(brightness * 1.32 + 0.16, 0.28, 1.16);
+            team_pixel = paint_mask > 0.1;
             encoded = mix(encoded, painted, paint_mask);
         }
+    }
+    if neutral_building {
+        let gray = dot(encoded, vec3<f32>(0.299, 0.587, 0.114));
+        encoded = mix(encoded, vec3<f32>(gray), select(building_paint_mask(encoded), 1.0, native_remap));
+    }
+    if (in.source_palette & 0x800u) != 0u {
+        let luma = dot(encoded, vec3<f32>(0.299, 0.587, 0.114));
+        encoded = mix(encoded, luma * vec3<f32>(1.0, 0.96, 0.91), 0.64) * 0.79;
     }
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     var lit = shade_surface_style(encoded * in.tint_alpha.rgb, n, cam.params.z, cam.params.w, false);
+    let material_id = select((in.source_palette >> 12u) & 7u, 2u, (in.source_palette & 0x800u) != 0u);
+    let kind = surface_kind(material_id,encoded,team_pixel,1.0);
+    lit = material_response(lit,encoded*in.tint_alpha.rgb,n,kind);
     var alpha = in.tint_alpha.a;
 
-    // Holographic / welding scanline construction & selling slice
-    if abs(in.slice_params.w) > 0.5 {
+    // Clean first-person roof/hatch cutout (slice_params.w ~= 3.0),
+    // waterline clip for swimming / wading units (slice_params.w ~= 2.0), and
+    // holographic / welding scanline construction & selling slice (w ~= +/-1.0)
+    if in.slice_params.w > 2.5 {
+        if in.world_pos.y > in.slice_params.y {
+            discard;
+        }
+    } else if abs(in.slice_params.w - 2.0) < 0.25 {
+        let water_y = in.slice_params.y;
+        let dy = in.world_pos.y - water_y;
+        if dy < 0.0 {
+            discard;
+        }
+        if dy < 0.05 {
+            let ripple = (1.0 - dy / 0.05) * 0.36;
+            lit = mix(lit, vec3<f32>(0.58, 0.84, 0.98), ripple);
+        }
+    } else if abs(in.slice_params.w) > 0.5 {
         let cut_y = mix(in.slice_params.y, in.slice_params.z, clamp(in.slice_params.x, 0.0, 1.0));
         let dy = in.world_pos.y - cut_y;
         let is_sell = in.slice_params.w < 0.0;
@@ -475,8 +833,32 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             lit = mix(lit, scan_col * 1.45, flash * 0.88);
         }
     }
-    let fog = sample_fog_factor(in.world_pos.xz);
-    lit = lit * fog;
+    let field = field_at(in.world_pos.xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    // Negative progress on a completed provider identifies its charged
+    // material. Keep the base, faction paint and nearby objects untouched.
+    if in.slice_params.w == 0.0 && in.slice_params.x < -0.5 && !team_pixel {
+        let height = max(0.01, in.slice_params.z - in.slice_params.y);
+        let h = clamp((in.world_pos.y - in.slice_params.y) / height, 0.0, 1.0);
+        let id = u32(-in.slice_params.x);
+        var charge = vec3<f32>(1.0, 0.43, 0.09); // silo hatch
+        switch id {
+            case 2u: { charge = vec3<f32>(1.0, 0.11, 0.04); } // Iron Curtain
+            case 3u: { charge = vec3<f32>(0.44, 0.73, 1.0); } // storm
+            case 4u: { charge = vec3<f32>(0.08, 0.96, 1.0); } // chrono
+            case 5u: { charge = vec3<f32>(0.99, 0.22, 0.92); } // dominator
+            case 6u: { charge = vec3<f32>(0.42, 1.0, 0.22); } // genetic
+            default: {}
+        }
+        let crown = smoothstep(0.54, 0.85, h);
+        let pulse = 0.80 + 0.20 * sin(cam.sky_params.x * 3.6);
+        let rim = 1.0 - smoothstep(0.016, 0.064, abs(h - 0.76));
+        let intensity = clamp((0.50 * crown + 0.52 * rim) * pulse * field.x, 0.0, 0.90);
+        // Keep the band saturated even on already bright concrete or snow.
+        lit = mix(lit, charge, intensity * 0.64) + charge * intensity * 0.35;
+    }
+    lit = mist_color(in.world_pos.xz, combat_light(in.world_pos,n,lit,kind,field.x * field.y), field);
+    alpha *= field.w;
     return vec4<f32>(srgb_decode(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
 }
 
@@ -554,7 +936,7 @@ fn vs_billboard(
 fn fs_billboard(in: BillboardVertexOut) -> @location(0) vec4<f32> {
     var encoded: vec4<f32>;
     if in.source_palette == 0u {
-        encoded = textureSample(t_shp_palette, s_shp, in.uv);
+        encoded = textureSampleLevel(t_shp_palette, s_shp, in.uv, 0.0);
         if encoded.a < 0.05 {
             discard;
         }
@@ -576,9 +958,10 @@ fn fs_billboard(in: BillboardVertexOut) -> @location(0) vec4<f32> {
     if encoded.r < 0.05 && encoded.g < 0.05 && encoded.b > 0.78 {
         discard;
     }
-    let fog = sample_fog_factor(in.world_xz);
-    let lit = clamp(encoded.rgb * in.tint_alpha.rgb * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), encoded.a * in.tint_alpha.a);
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    let lit = clamp(mist_color(in.world_xz, encoded.rgb * in.tint_alpha.rgb, field), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_decode(lit), encoded.a * in.tint_alpha.a * field.w);
 }
 
 // ===========================================================================
@@ -597,6 +980,7 @@ struct MeshInstanceIn {
     @location(5) model_2: vec4<f32>,
     @location(6) model_3: vec4<f32>,
     @location(7) tint_alpha: vec4<f32>,
+    @location(8) house_rgb: vec4<f32>,
 };
 
 struct MeshVertexOut {
@@ -605,40 +989,182 @@ struct MeshVertexOut {
     @location(1) uv: vec2<f32>,
     @location(2) tint_alpha: vec4<f32>,
     @location(3) world_xz: vec2<f32>,
+    @location(4) @interpolate(flat) house_rgb: vec4<f32>,
+    @location(5) world_y: f32,
+    @location(6) @interpolate(flat) material_id: u32,
+    @location(7) local: vec4<f32>,
 };
 
 @vertex
 fn vs_mesh(vert: MeshVertexIn, inst: MeshInstanceIn) -> MeshVertexOut {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
-    let world_pos = model * vec4<f32>(vert.pos, 1.0);
-    let world_norm = (model * vec4<f32>(vert.normal, 0.0)).xyz;
+    var local_pos = vert.pos;
+    var local_normal = vert.normal;
+    if inst.house_rgb.w < -0.5 {
+        let u = vert.uv.x;
+        let radians = cam.sky_params.x * 5.0 - u * 7.5 + model[3].x * 0.38;
+        let swing = sin(radians);
+        local_pos.z += 0.17 * u * u * swing;
+        local_pos.y += u * u * (0.045 * sin(radians + vert.uv.y) - 0.11);
+        local_normal = normalize(vec3<f32>(
+            -0.17 * (2.0 * u * swing - 7.5 * u * u * cos(radians)), 0.0, 1.0,
+        ));
+    }
+    let world_pos = model * vec4<f32>(local_pos, 1.0);
+    let world_norm = (model * vec4<f32>(local_normal, 0.0)).xyz;
     var out: MeshVertexOut;
     out.clip_pos = cam.view_proj * world_pos;
     out.world_normal = world_norm;
     out.uv = vert.uv;
     out.tint_alpha = inst.tint_alpha;
     out.world_xz = world_pos.xz;
+    out.material_id = u32(max(0.0,floor(inst.house_rgb.w*0.25)));
+    out.world_y = world_pos.y;
+    let longitudinal = model[0].xz / max(length(model[0].xz),0.00001);
+    out.local = vec4<f32>(local_pos, dot(world_pos.xz,longitudinal));
+    out.house_rgb = vec4<f32>(inst.house_rgb.rgb,inst.house_rgb.w-f32(out.material_id)*4.0);
     return out;
 }
 
+// Only the wear, tint and damage footprint come from the active SHP.
+// The road, paint, curb, steel work and separate timber boards are geometry.
+fn bridge_uv(in: MeshVertexOut) -> vec2<f32> {
+    let width = abs(in.house_rgb.z);
+    let dir = sign(in.house_rgb.z);
+    let along = in.local.x * 0.91;
+    let across = in.local.z * (width-0.095) / max(width,1.0);
+    let pixel = vec2<f32>(30.0*(along-dir*across),15.0*(dir*along+across));
+    return in.house_rgb.xy + pixel / vec2<f32>(textureDimensions(t_terrain));
+}
+
+fn bridge_finish(in: MeshVertexOut, n: vec3<f32>, sample_rgb: vec3<f32>, footprint: f32) -> vec3<f32> {
+    let part = u32(round(in.uv.x));
+    let x = in.local.w;
+    let z = in.local.z;
+    let y = in.local.y;
+    let half = abs(in.house_rgb.z);
+    let up = max(0.0,n.y);
+    let face = vec2<f32>(x+z, y);
+    let plane = mix(face,vec2<f32>(x,z),abs(n.y));
+    let focus = 1.0-smoothstep(0.007,0.048,footprint);
+    let grit = (sky_noise(plane*118.0)-0.5)*focus;
+    let stain = sky_noise(plane*vec2<f32>(3.8,5.1))-0.5;
+    let worn = clamp(dot(sample_rgb,vec3<f32>(0.30,0.59,0.11))-0.36,-0.22,0.30);
+    let edge = half-abs(z);
+    var albedo = vec3<f32>(0.19,0.18,0.17);
+    if part <= 3u || part == 12u {
+        let board = floor(x*3.0);
+        let seed = sky_hash(vec2<f32>(board,sign(z)*6.0));
+        var grain_uv = vec2<f32>(x,z+y);
+        if part == 1u {
+            grain_uv = vec2<f32>(z, x+y+seed);
+        } else if part == 12u {
+            grain_uv = vec2<f32>(y, x+z);
+        }
+        let warp = sky_noise(grain_uv*vec2<f32>(1.6,8.5));
+        let ring = grain_uv.y*53.0+1.4*warp;
+        let fiber = sky_noise(vec2<f32>(grain_uv.x*3.0,ring))-0.5;
+        let streak = sin(ring*2.4 + 2.0*warp)*focus;
+        let oak = select(vec3<f32>(0.44,0.28,0.164),vec3<f32>(0.475,0.357,0.244),part==1u);
+        let tone = 0.96 + 0.48*fiber + 0.072*streak + 0.20*stain + 0.14*grit;
+        albedo = oak * tone;
+        if part == 1u {
+            let seam = abs(fract(x*3.0)-0.5);
+            let shadow = smoothstep(0.0,0.32,edge)*smoothstep(0.03,0.19,abs(z));
+            albedo *= (0.78+0.43*seed) * (0.69+0.31*shadow) * (1.0-0.76*smoothstep(0.30,0.48,seam));
+            albedo += vec3<f32>(0.08,0.064,0.05)*worn;
+        } else if part == 3u {
+            albedo = vec3<f32>(0.664,0.422,0.252)*tone;
+        } else if part == 12u {
+            albedo *= 0.59+0.41*smoothstep(-1.57,-1.10,y);
+        }
+    } else if part == 4u || part == 8u {
+        let steel = select(vec3<f32>(0.245,0.242,0.238),vec3<f32>(0.68,0.70,0.715),part==8u);
+        albedo = steel*(0.91+0.16*up+0.11*stain+0.11*grit);
+    } else if part == 5u || part == 7u {
+        let speckle = sky_noise(plane*32.0)-0.5;
+        let stone = select(vec3<f32>(0.644,0.639,0.615),vec3<f32>(0.762,0.755,0.718),part==7u);
+        let runoff = sky_noise(face*vec2<f32>(17.,2.1))-0.5;
+        albedo = stone * (0.98+0.09*stain+0.13*grit+0.085*speckle+0.09*runoff*(1.-up));
+        if part == 7u {
+            albedo *= 0.82+0.18*smoothstep(0.04,0.21,edge);
+        }
+    } else if part == 6u {
+        let wheel = abs(fract(z*1.4)-0.5);
+        let track = smoothstep(0.06,0.13,abs(wheel-0.26));
+        let asphalt = vec3<f32>(0.235,0.243,0.260);
+        let gravel = sky_noise(plane*47.0)-0.5;
+        albedo = asphalt + vec3<f32>(0.11*grit+0.066*gravel+0.043*stain+0.086*worn+0.024*track);
+    } else if part == 9u || part == 10u {
+        let paint = select(vec3<f32>(0.83,0.82,0.76),vec3<f32>(0.86,0.647,0.17),part==10u);
+        albedo = paint * (0.92+0.19*grit+0.13*stain);
+    }
+    // Contact darkening at the bearing, underside and waterline.
+    let ambient = 0.66+0.34*smoothstep(-0.51,0.03,y);
+    return albedo * ambient * in.uv.y * (0.82+0.18*up);
+}
+
+
 @fragment
 fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(t_terrain, s_terrain, in.uv);
-    if tex.a < 0.05 {
-        discard;
-    }
+    let bridge = in.material_id == 5u || in.material_id == 6u;
+    let tex = textureSample(t_terrain, s_terrain, select(in.uv,bridge_uv(in),bridge));
+    let footprint = length(fwidth(in.world_xz));
+    if cam.water_params.y > 0.5 && in.world_y < cam.water_params.x - 0.01 { discard; }
+    let part = u32(max(0.,round(in.uv.x)));
+    let deck = part == 1u || part == 6u || part == 7u || part == 9u || part == 10u;
+    if tex.a < 0.05 && (!bridge || deck) { discard; }
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
-    let styled = shade_surface_style(
-        tex.rgb * in.tint_alpha.rgb,
-        n,
-        mix(1.0, cam.params.z, 0.45),
-        cam.params.w * 0.45,
-        false,
-    );
-    let fog = sample_fog_factor(in.world_xz);
-    let lit = clamp(styled * fog, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), tex.a * in.tint_alpha.a);
+    var base_rgb = tex.rgb;
+    if bridge {
+        base_rgb = bridge_finish(in,n,srgb_encode(tex.rgb),footprint);
+    } else if cam.fog_info.w > 0.5 {
+        base_rgb = srgb_encode(tex.rgb);
+    }
+    var paint_coverage = 0.0;
+    if in.house_rgb.w > 2.5 {
+        let lum = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let mag_excess = min(base_rgb.r, base_rgb.b) - base_rgb.g;
+        let mag_mask = smoothstep(0.10, 0.24, mag_excess)
+            * smoothstep(0.22, 0.38, max(base_rgb.r, base_rgb.b));
+        let blue_excess = base_rgb.b - max(base_rgb.r, base_rgb.g);
+        let blue_pure = 1.0 - smoothstep(0.66, 0.80, max(base_rgb.r, base_rgb.g) / max(base_rgb.b, 0.001));
+        let blue_mask = smoothstep(0.14, 0.24, blue_excess)
+            * smoothstep(0.26, 0.36, base_rgb.b)
+            * blue_pure;
+        let paint_mask = max(mag_mask, blue_mask);
+        let painted = in.house_rgb.rgb * clamp(lum * 1.45 + 0.22, 0.30, 1.15);
+        paint_coverage = paint_mask;
+        base_rgb = mix(base_rgb, painted, paint_mask);
+    } else if in.house_rgb.w > 0.5 {
+        let gray = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let peak = max(base_rgb.r, max(base_rgb.g, base_rgb.b));
+        let paint = select(vec3<f32>(gray), in.house_rgb.rgb * (0.32 + 0.68 * peak), in.house_rgb.w > 1.5);
+        paint_coverage = building_paint_mask(base_rgb);
+        base_rgb = mix(base_rgb, paint, paint_coverage);
+    }
+    var styled: vec3<f32>;
+    if in.house_rgb.w < -0.5 {
+        let cloth_light = 0.81 + 0.19 * abs(dot(n, normalize(cam.sun_dir.xyz)));
+        styled = base_rgb * in.tint_alpha.rgb * cloth_light;
+    } else {
+        styled = shade_surface_style(
+            base_rgb * in.tint_alpha.rgb,
+            n,
+            mix(1.0, cam.params.z, 0.45),
+            cam.params.w * 0.45,
+            false,
+        );
+    }
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    let bridge_kind = select(2u,4u,part == 4u || part == 8u);
+    let kind = select(surface_kind(in.material_id,base_rgb,paint_coverage > 0.1,tex.a),bridge_kind,bridge);
+    styled = material_response(styled,base_rgb*in.tint_alpha.rgb,n,kind);
+    let pos = vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y);
+    let lit = mist_color(in.world_xz, combat_light(pos,n,styled,kind,field.x * field.y), field);
+    return vec4<f32>(srgb_decode(clamp(lit,vec3<f32>(0.),vec3<f32>(1.))), select(tex.a,1.0,bridge) * in.tint_alpha.a * field.w);
 }
 
 // ============================================================================
@@ -657,6 +1183,7 @@ struct FxVertexOut {
     @location(0) world_normal: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) world_xz: vec2<f32>,
 };
 
 @vertex
@@ -664,9 +1191,38 @@ fn vs_fx(in: FxVertexIn) -> FxVertexOut {
     var out: FxVertexOut;
     out.clip_pos = cam.view_proj * vec4<f32>(in.pos, 1.0);
     out.world_normal = in.normal;
+    out.world_xz = in.pos.xz;
     out.color = in.color;
     out.uv = in.uv;
     return out;
+}
+
+fn fx_hash2(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+fn fx_noise2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = fx_hash2(i);
+    let b = fx_hash2(i + vec2<f32>(1.0, 0.0));
+    let c = fx_hash2(i + vec2<f32>(0.0, 1.0));
+    let d = fx_hash2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fx_fbm(p: vec2<f32>) -> f32 {
+    var val = 0.0;
+    var amp = 0.54;
+    var q = p;
+    for (var i = 0; i < 3; i = i + 1) {
+        val = val + amp * fx_noise2(q);
+        q = vec2<f32>(q.x * 1.62 - q.y * 1.18, q.x * 1.18 + q.y * 1.62) + vec2<f32>(11.3, 7.7);
+        amp = amp * 0.5;
+    }
+    return val;
 }
 
 @fragment
@@ -674,34 +1230,176 @@ fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
     var alpha = in.color.a;
     var rgb = in.color.rgb;
     if in.uv.y >= -1.2 {
-        // Transverse beam / ribbon falloff: v in [-1, 1]
+        // Transverse beam / ribbon / tapered kinetic streak: uv.x in [0, 1], uv.y in [-1, 1]
         let d = abs(in.uv.y);
-        let halo = exp(-2.6 * d * d);
-        let core = exp(-14.0 * d * d);
-        rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), core * 0.72);
-        alpha = alpha * halo;
+        let is_tapered = in.world_normal.z > 0.5;
+        let halo = exp(-select(2.6, 3.8, is_tapered) * d * d);
+        let core = exp(-select(14.0, 18.0, is_tapered) * d * d);
+        var along = 1.0;
+        if is_tapered {
+            // Smooth fade-in from tail (uv.x=0) to hot spearhead near tip (uv.x=0.88..1.0)
+            let tail = pow(clamp(in.uv.x, 0.0, 1.0), 1.35);
+            let head = 1.0 - smoothstep(0.84, 1.0, in.uv.x);
+            along = tail * (0.25 + 0.75 * head);
+        }
+        rgb = mix(rgb, vec3<f32>(1.0, 0.99, 0.94), core * select(0.72, 0.88, is_tapered));
+        alpha = alpha * halo * along;
     } else if in.uv.y >= -3.8 {
         // Soft spherical fireball / glow core: local coords (uv.x, uv.y + 2.5) in [-1, 1]
-        let r = length(vec2<f32>(in.uv.x, in.uv.y + 2.5));
+        let p = vec2<f32>(in.uv.x, in.uv.y + 2.5);
+        let r = length(p);
         if r > 1.0 {
             discard;
         }
-        let glow = pow(1.0 - r, 1.7);
-        let hot = pow(max(0.0, 1.0 - r * 1.45), 2.5);
-        rgb = mix(rgb, vec3<f32>(1.0, 0.97, 0.82), hot * 0.8);
+        let glow = pow(1.0 - r, 1.85);
+        let hot = pow(max(0.0, 1.0 - r * 1.55), 2.6);
+        rgb = mix(rgb, vec3<f32>(1.0, 0.98, 0.86), hot * 0.82);
         alpha = alpha * glow;
-    } else if in.uv.y < -9.0 {
-        // Screen-aligned HUD / cockpit / reticle quads: pure flat additive color.
-    } else {
+    } else if in.uv.y >= -6.2 {
         // Ground expanding shockwave ring: local coords (uv.x, uv.y + 5.0) in [-1, 1]
-        let r = length(vec2<f32>(in.uv.x, in.uv.y + 5.0));
-        if r > 1.0 || r < 0.58 {
+        let p = vec2<f32>(in.uv.x, in.uv.y + 5.0);
+        let r = length(p);
+        if r > 1.0 || r < 0.54 {
             discard;
         }
-        let ring = 1.0 - abs(r - 0.79) / 0.21;
-        alpha = alpha * ring * ring;
+        let ring = 1.0 - smoothstep(0.015, 0.135, abs(r - 0.78));
+        let ang_n = 0.82 + 0.18 * fx_noise2(p * 4.5 + vec2<f32>(in.world_normal.x * 7.0, 2.3));
+        alpha = alpha * ring * ring * ang_n;
+    } else if in.uv.y >= -8.8 {
+        // Multi-spiked directional muzzle flash starburst or optical prism star flare
+        // local coords (uv.x, uv.y + 7.5) in [-1, 1]; world_normal = (roll_rad, spikes, flare_kind)
+        let raw_p = vec2<f32>(in.uv.x, in.uv.y + 7.5);
+        let c = cos(in.world_normal.x);
+        let s = sin(in.world_normal.x);
+        let p = vec2<f32>(raw_p.x * c - raw_p.y * s, raw_p.x * s + raw_p.y * c);
+        let r = length(p);
+        if r > 1.0 {
+            discard;
+        }
+        if in.world_normal.z > 0.5 {
+            // Optical 4-point Prism / Chrono / Tesla star flare
+            let ax = exp(-abs(p.y) * 16.0) * pow(max(0.0, 1.0 - abs(p.x)), 1.4);
+            let ay = exp(-abs(p.x) * 16.0) * pow(max(0.0, 1.0 - abs(p.y)), 1.4);
+            let diag = exp(-abs(p.x + p.y) * 14.0) * exp(-abs(p.x - p.y) * 2.5) * 0.45;
+            let core = exp(-r * r * 14.0);
+            let halo = pow(max(0.0, 1.0 - r), 2.4) * 0.55;
+            let inten = clamp(core + (ax + ay) * 0.52 + diag * 0.42 + halo, 0.0, 1.4);
+            rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), clamp(core * 0.92 + (ax + ay) * 0.45, 0.0, 1.0));
+            alpha = alpha * clamp(inten, 0.0, 1.0);
+        } else {
+            // Firearm / tank cannon starburst muzzle flash
+            let ang = atan2(p.y, p.x);
+            let spikes = max(4.0, in.world_normal.y);
+            let wave = 0.5 + 0.5 * cos(ang * spikes);
+            let sub_wave = 0.5 + 0.5 * cos(ang * (spikes * 2.0) + 1.1);
+            let reach = 0.51 + 0.27 * pow(wave, 2.2) + 0.09 * sub_wave;
+            let petal = pow(max(0.0, 1.0 - r / max(0.25, reach)), 1.55);
+            let core = exp(-r * r * 11.5);
+            let inten = clamp(petal * 0.85 + core * 1.1, 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(1.0, 0.98, 0.88), clamp(core * 0.90, 0.0, 1.0));
+            alpha = alpha * inten;
+        }
+    } else {
+        // Screen-aligned HUD / cockpit / reticle quads (uv.y < -9.0): pure flat additive color.
     }
+    alpha *= effect_visibility(in.world_xz);
     if alpha < 0.01 {
+        discard;
+    }
+    return vec4<f32>(srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
+}
+
+@fragment
+fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
+    // Ground contact uses the depth-tested alpha pass, before smoke.
+    if in.world_normal.z > 4.5 {
+        let p = abs(in.uv);
+        let corner = length(p*p);
+        let d = select(dot(p,p),corner,in.world_normal.x > 0.5);
+        let alpha = in.color.a * (1.0-smoothstep(0.13,1.06,d));
+        return vec4<f32>(in.color.rgb,alpha);
+    }
+    // Procedural volumetric alpha-blended billboards (smoke, fire plumes, flak puffs, toxic mist, water splash).
+    // in.uv in [-1, 1]^2; in.world_normal = (seed, age_t, style_id)
+    let p = in.uv;
+    let r = length(p);
+    if r > 1.0 {
+        discard;
+    }
+    let seed = in.world_normal.x;
+    let age_t = clamp(in.world_normal.y, 0.0, 1.0);
+    let style = in.world_normal.z;
+
+    // Gentle per-puff organic swirl rotation
+    let ang = seed * 6.28318 + age_t * select(0.55, -0.55, fract(seed * 13.7) > 0.5);
+    let cs = cos(ang);
+    let sn = sin(ang);
+    let rp = vec2<f32>(p.x * cs - p.y * sn, p.x * sn + p.y * cs);
+
+    let sun2 = normalize(vec2<f32>(cam.sun_dir.x * 0.7 + 0.35, 0.75));
+    var rgb = in.color.rgb;
+    var alpha = in.color.a;
+
+    if style > 3.5 {
+        // Style 4: Frothy water splash / torpedo wake spray
+        let np = vec2<f32>(p.x * 3.2, p.y * 2.2 - age_t * 1.4) + vec2<f32>(seed * 19.0, seed * 7.0);
+        let n = fx_fbm(np);
+        let n2 = fx_noise2(np * 2.8);
+        let mask = smoothstep(0.96, 0.18, r + (0.52 - n) * 0.65);
+        let droplets = smoothstep(0.32, 0.78, n2);
+        alpha = alpha * mask * (0.45 + 0.55 * droplets);
+        rgb = mix(rgb * 0.82, vec3<f32>(0.96, 0.99, 1.0), clamp(0.35 + n * 0.55, 0.0, 1.0));
+    } else if style > 2.5 {
+        // Style 3: Toxic radiation / virus / chaos gas cloud
+        let np = rp * 2.4 + vec2<f32>(seed * 23.1, -age_t * 0.85);
+        let n = fx_fbm(np);
+        let wisps = fx_fbm(np * 1.8 + vec2<f32>(n * 1.4, -n * 0.9));
+        let mask = smoothstep(0.98, 0.12, r + (0.48 - n) * 0.62);
+        alpha = alpha * mask * (0.55 + 0.45 * wisps);
+        let core_glow = smoothstep(0.42, 0.82, wisps) * (1.0 - r * 0.65);
+        rgb = mix(rgb * 0.62, min(rgb * 1.35 + vec3<f32>(0.18, 0.24, 0.12), vec3<f32>(1.0)), core_glow);
+    } else if style > 1.5 {
+        // Style 2: Dense gritty Flak AA airburst cloud with initial hot spark core
+        let np = rp * 3.1 + vec2<f32>(seed * 17.3, seed * 11.9);
+        let n = fx_fbm(np);
+        let mask = smoothstep(0.95, 0.20, r + (0.46 - n) * 0.58);
+        let lit = 0.68 + 0.32 * clamp(dot(p, sun2) * 0.7 + n * 0.5, 0.0, 1.0);
+        let flash = max(0.0, 1.0 - age_t * 3.4) * exp(-r * r * 5.0) * (0.55 + 0.45 * n);
+        rgb = mix(rgb * lit, vec3<f32>(1.0, 0.62, 0.18), clamp(flash * 1.35, 0.0, 1.0));
+        alpha = alpha * mask;
+    } else if style > 0.5 {
+        // Style 1: Turbulent blackbody explosion fireball / burning flame plume
+        let np = vec2<f32>(p.x * 2.5, p.y * 2.2 - age_t * 1.8) + vec2<f32>(seed * 31.7, seed * 9.3);
+        let n = fx_fbm(np);
+        let shape = smoothstep(0.96, 0.14, r + (0.48 - n) * 0.60);
+        let heat = clamp((1.0 - r * 0.92) * (0.65 + 0.55 * n) * (1.0 - age_t * 0.68), 0.0, 1.0);
+        // Blackbody gradient: dark soot rim -> crimson -> vivid orange -> incandescent yellow-white core
+        let soot = vec3<f32>(0.10, 0.09, 0.10);
+        let crimson = vec3<f32>(0.78, 0.16, 0.03);
+        let orange = mix(vec3<f32>(1.0, 0.48, 0.08), in.color.rgb, 0.45);
+        let white_hot = vec3<f32>(1.0, 0.96, 0.78);
+        var col = mix(soot, crimson, smoothstep(0.06, 0.30, heat));
+        col = mix(col, orange, smoothstep(0.28, 0.62, heat));
+        col = mix(col, white_hot, smoothstep(0.62, 0.92, heat));
+        rgb = col;
+        alpha = alpha * shape;
+    } else {
+        // Style 0: Soft 3D-shaded billowing volumetric smoke / rocket trail / storm cloud
+        let np = rp * 2.35 + vec2<f32>(seed * 29.3, seed * 13.7 - age_t * 0.45);
+        let n = fx_fbm(np);
+        let mask = smoothstep(0.98, 0.16, r + (0.50 - n) * 0.62);
+        // Hemispherical normal approximation for convincing 3D self-shadowed cloud volume
+        let nz = sqrt(max(0.0, 1.0 - r * r));
+        let hemi = normalize(vec3<f32>(p.x + (n - 0.5) * 0.55, p.y + (n - 0.5) * 0.55, nz));
+        let sun_l = normalize(vec3<f32>(sun2.x, sun2.y, 0.65));
+        let ndotl = clamp(dot(hemi, sun_l) * 0.5 + 0.5, 0.0, 1.0);
+        let lit = mix(0.56, 1.12, ndotl);
+        rgb = clamp(rgb * lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        alpha = alpha * mask;
+    }
+
+    alpha *= effect_visibility(in.world_xz);
+    if alpha < 0.015 {
         discard;
     }
     return vec4<f32>(srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
@@ -712,7 +1410,30 @@ fn fs_fx_solid(in: FxVertexOut) -> @location(0) vec4<f32> {
     let n_len = length(in.world_normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     let ndotl = max(dot(n, normalize(cam.sun_dir.xyz)), 0.0);
-    let shade = cam.params.z + cam.params.w * ndotl;
+    let shade = select(cam.params.z + cam.params.w * ndotl,
+        0.84 + 0.16 * abs(dot(n, normalize(cam.sun_dir.xyz))), in.uv.y < -10.5);
     let lit = clamp(in.color.rgb * shade, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(lit), in.color.a);
+    let field = field_at(in.world_xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    return vec4<f32>(srgb_decode(mist_color(in.world_xz, lit, field)), in.color.a * field.w);
+}
+
+
+// Alpha-tested casters use the same transforms as the main view.
+@fragment
+fn fs_shadow_voxel(in: VoxelVertexOut) {
+    if in.tint_alpha.a < 0.55 || effect_visibility(in.world_pos.xz) < 0.5 { discard; }
+    let slice = in.slice_params;
+    if abs(slice.w - 2.0) < 0.25 && in.world_pos.y < slice.y { discard; }
+    if abs(slice.w) > 0.5 && abs(slice.w) < 1.5
+        && in.world_pos.y > mix(slice.y, slice.z, clamp(slice.x,0.0,1.0)) { discard; }
+}
+
+@fragment
+fn fs_shadow_mesh(in: MeshVertexOut) {
+    let bridge = in.material_id == 5u || in.material_id == 6u;
+    let alpha = textureSample(t_terrain, s_terrain, select(in.uv,bridge_uv(in),bridge)).a;
+    let part = u32(max(0.,round(in.uv.x)));
+    let deck = part == 1u || part == 6u || part == 7u || part == 9u || part == 10u;
+    if effect_visibility(in.world_xz) < 0.5 || ((!bridge || deck) && alpha * in.tint_alpha.a < 0.55) { discard; }
 }

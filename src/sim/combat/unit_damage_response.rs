@@ -99,7 +99,7 @@ impl Simulation {
         id: u64,
         rules: &RuleSet,
         registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-        effects: crate::sim::world::FrameEffects<'_>,
+        effects: &mut crate::sim::world::FrameEffects<'_>,
     ) {
         use crate::rules::locomotor_type::{MovementZone, SpeedType};
         use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs};
@@ -180,7 +180,7 @@ impl Simulation {
         id: u64,
         source: Option<u64>,
         rules: &RuleSet,
-        effects: FrameEffects<'_>,
+        effects: &mut FrameEffects<'_>,
     ) {
         let Some(unit) = self.substrate.entities.get(id) else {
             return;
@@ -192,9 +192,12 @@ impl Simulation {
             return;
         };
         let owner = unit.owner();
+        let in_team = self.team_script_vm.team_for_member(id).is_some();
+        let tactical_ai =
+            crate::sim::ai_base_building::expansion::tactical_ai_enabled(self, owner);
         if unit.category() != EntityCategory::Unit
-            || self.team_script_vm.team_for_member(id).is_some()
-            || unit.tether.partner().is_some()
+            || (in_team && !tactical_ai)
+            || unit.seldom.tether.partner().is_some()
             || crate::sim::combat::combat_weapon::is_ally_by_object(
                 Some(&self.house_alliances),
                 &self.interner,
@@ -206,7 +209,18 @@ impl Simulation {
             return;
         }
         let now = self.session.binary_frame();
-        if self.unit_should_crush(id, source, rules) {
+        let should_crush = self.unit_should_crush(id, source, rules)
+            || (tactical_ai
+                && self.skirmish_crush_charge_admits(id, source, rules)
+                && self.substrate.entities.get(source).is_some_and(|victim| {
+                    !victim.is_disguised_to(
+                        owner,
+                        Some(&self.fog),
+                        Some(&self.house_alliances),
+                        &self.interner,
+                    )
+                }));
+        if should_crush {
             self.set_unit_destination(id, NavTargetRef::object(source), rules, true, effects);
             let _ = self.mission_queue_exact(
                 id,
@@ -215,6 +229,9 @@ impl Simulation {
                 now,
                 &LiveReadyInputProvider { rules },
             );
+            return;
+        }
+        if in_team {
             return;
         }
         let Some(unit) = self.substrate.entities.get(id) else {
@@ -244,7 +261,7 @@ impl Simulation {
             .substrate
             .entities
             .get(id)
-            .is_some_and(|unit| !unit.radio_contacts.contains(dock))
+            .is_some_and(|unit| !unit.seldom.radio_contacts.contains(dock))
             && radio::transmit(
                 self,
                 id,

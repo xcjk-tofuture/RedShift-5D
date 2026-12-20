@@ -7,9 +7,10 @@
 mod actions;
 pub(crate) mod agreement;
 pub(crate) mod bans;
+pub(crate) mod campaign_room;
 mod cooperative;
 pub(crate) use cooperative::{
-    CooperativeResume, chooser_rows as cooperative_chooser_rows, resume as resume_cooperative,
+    chooser_rows as cooperative_chooser_rows, resume as resume_cooperative,
 };
 pub(crate) mod maps;
 #[cfg(all(test, tests_app))]
@@ -20,8 +21,9 @@ pub(crate) use service::{
     fail_go_delivery, fail_go_handoff, invalidate_network_agreement, poll,
     prepare_lan_guest_handoff, refuse_local_acceptance, service_event, set_network_map_progress,
 };
+mod team_menus;
 mod teams;
-pub(crate) use teams::{lobby_refused_option, starts_needed};
+pub(crate) use teams::{lobby_refused_building_queue, lobby_refused_option, starts_needed};
 pub(crate) mod view;
 mod wol;
 pub(crate) use actions::{
@@ -31,14 +33,14 @@ pub(crate) use view::view;
 pub(crate) use wol::{
     WolStartUser, balance_teams, guest_users_listed, kicked_key, local_left, map_status,
     play_player_left, player_choices, player_ready, resident_seed, send_first_choices, user_joined,
-    user_kicked, user_left, verify, verify_cursor_moved, verify_layout, verify_mouse,
+    user_kicked, user_left, verify, verify_layout, verify_mismatch_parts, verify_pointer,
     verify_poll_scroll,
 };
 
 use super::{App, AppState};
 use crate::app::frontend::shell_transition;
 use crate::app::frontend::skirmish_session::SetupProfile;
-use crate::app::match_runtime::session::NetworkVacancy;
+use crate::app::match_runtime::session::{MatchSession, NetworkVacancy};
 use crate::app::match_runtime::session::SessionMode;
 use crate::skirmish_launch::{SkirmishHumanSlot, SkirmishLaunchSession};
 use crate::ui::multiplayer_setup::{MultiplayerSetupState, SetupDialog, SetupFlavor};
@@ -56,6 +58,9 @@ const QUIET_JOINS: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) enum NetworkSetupRequest {
     PublishOptions,
     PublishRoster,
+    /// The peer may request only its own seat. The host resolves the sender.
+    CrewJoin(u8),
+    CrewDifficulty(u8, crate::skirmish_launch::AiDifficulty),
     /// Cooperative's campaign record, the `C0` text type `0x17` carries to
     /// every guest (`0x0049D680` through `0x005E3720`).
     PublishCooperativeCampaign(String),
@@ -140,6 +145,10 @@ impl StartPhase {
 }
 
 pub(crate) struct NetworkSetupProtocol {
+    campaign_catalog: Vec<campaign_room::CampaignSeries>,
+    // LAN peers rediscover the host separately. This is only a hint for
+    // unoccupied seats in the new setup, never an admitted participant.
+    returning_pilots: Vec<(String, String)>,
     locked: bool,
     /// WOL Quick Match (`[0xA8B244]` 1): the game channel's nodes and start
     /// run without C2/C9 (`0x007A6208..0x007A6229`, `0x0078A36C..0x0078A386`)
@@ -158,6 +167,8 @@ pub(crate) struct NetworkSetupProtocol {
     wol_verify: Option<crate::ui::wol_verify::WolVerifyDialog>,
     start_requested: bool,
     accept_eligible: bool,
+    /// Keep an explicit online vote through the host’s final roster publication.
+    online_ready_intent: bool,
     /// LAN5DD5E5/5DD690/5DD950: send admission, drain and reply phases.
     lan_go: Option<LanGoWait>,
     transfer_progress: Option<(u32, u32)>,
@@ -174,11 +185,6 @@ pub(crate) struct NetworkSetupProtocol {
     /// Derived from the same admitted source as the received image.
     received_preview_bounds: Option<crate::map::preview::PreviewSourceBounds>,
     received_preview_count: u32,
-    /// VERA: a kept WOL room came back after BC6's Continue
-    /// (`cooperative::resume`) in place of `+0xAC`'s rematch (`0x005C46E0`),
-    /// which seats both players without a join. The next join is the
-    /// partner coming back to that seat.
-    cooperative_rematch_seat: bool,
     /// VERA's rooms: where the host's options last put the local player
     /// (its team, and whether it watches), and where the player last asked
     /// to be, so that a move the host made is told in chat
@@ -379,6 +385,8 @@ impl NetworkSetupProtocol {
         // C2's 0x497 (the advertisement) never runs without C2.
         let wol_host = dialog.wol() && host && !quick_match;
         Self {
+            campaign_catalog: Vec::new(),
+            returning_pilots: Vec::new(),
             locked: false,
             quick_match,
             external: false,
@@ -387,6 +395,7 @@ impl NetworkSetupProtocol {
             wol_verify: None,
             start_requested: false,
             accept_eligible: false,
+            online_ready_intent: false,
             lan_go: None,
             transfer_progress: None,
             return_after_notice: false,
@@ -395,7 +404,6 @@ impl NetworkSetupProtocol {
             received_preview: None,
             received_preview_bounds: None,
             received_preview_count: 0,
-            cooperative_rematch_seat: false,
             seat_place: None,
             asked_place: None,
             queue_place: None,
@@ -445,17 +453,6 @@ impl NetworkSetupProtocol {
         self.set_start_phase(StartPhase::Submitted);
         self.requests.push(NetworkSetupRequest::StartGame { users });
         true
-    }
-
-    /// VERA: the next join is the kept room's partner coming back.
-    pub(crate) fn await_cooperative_rematch_seat(&mut self) {
-        self.cooperative_rematch_seat = true;
-    }
-
-    /// Whether this join is the kept room's partner coming back: only the
-    /// first join after [`Self::await_cooperative_rematch_seat`].
-    pub(crate) fn take_cooperative_rematch_seat(&mut self) -> bool {
-        std::mem::take(&mut self.cooperative_rematch_seat)
     }
 
     pub(crate) fn lan_go_send_pending(&self) -> bool {
@@ -567,6 +564,89 @@ impl NetworkSetupProtocol {
         }
         self.received_preview = None;
         self.received_preview_bounds = None;
+    }
+}
+
+fn crew_editable(state: &AppState) -> bool {
+    state.frontend.network_setup_protocol.as_ref().is_some_and(|p| p.editable())
+        && !start_phase(state).in_progress() && !quick_match(state) && !external(state)
+        && state.match_state.session.campaign_room().is_none()
+        && state.match_state.session.network_authored_start().is_none()
+}
+
+fn request_crew_join(state: &mut AppState, leader: u8) -> anyhow::Result<()> {
+    if !state.match_state.session.host() && crew_editable(state) {
+        if dialog(state).manual_ready() {
+            service::invalidate_local_acceptance(state)?;
+        }
+        actions::queue(state, NetworkSetupRequest::CrewJoin(leader));
+    }
+    Ok(())
+}
+
+fn request_crew_difficulty(
+    state: &mut AppState, leader: u8, difficulty: crate::skirmish_launch::AiDifficulty,
+) -> anyhow::Result<()> {
+    if !crew_editable(state) { return Ok(()); }
+    let Some(launch) = state.match_state.session.network_setup() else { return Ok(()) };
+    // Hosts may edit any AI operator. Guests must actually belong to it.
+    let member = if state.match_state.session.host() {
+        let Some(index) = launch.humans.iter().position(|h| h.raw_slot_index == Some(leader))
+            else { return Ok(()) };
+        index
+    } else {
+        launch.local_player_index
+    };
+    let Some(coop) = launch.crew_with_difficulty(member, leader, difficulty)
+        else { return Ok(()) };
+    if state.match_state.session.host() {
+        actions::publish_crew(state, coop)?;
+    } else {
+        if dialog(state).manual_ready() {
+            service::invalidate_local_acceptance(state)?;
+        }
+        actions::queue(state, NetworkSetupRequest::CrewDifficulty(leader, difficulty));
+    }
+    Ok(())
+}
+
+pub(crate) fn accept_crew_difficulty(
+    state: &mut AppState, source: usize, leader: u8, difficulty: crate::skirmish_launch::AiDifficulty,
+) {
+    if !state.match_state.session.host() || !crew_editable(state) { return; }
+    let Some(launch) = state.match_state.session.network_setup() else { return };
+    if source == launch.local_player_index { return; }
+    if let Some(coop) = launch.crew_with_difficulty(source, leader, difficulty)
+        && coop != launch.options.host_rules.coop
+        && let Err(error) = actions::publish_crew(state, coop)
+    {
+        log::warn!("Crew difficulty request refused: {error:#}");
+    }
+}
+
+pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) {
+    if !state.match_state.session.host() { return; }
+    let Some(launch) = state.match_state.session.network_setup() else { return };
+    if source == launch.local_player_index { return; }
+    let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
+    if state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {
+        if start_phase(state).in_progress() || !state.frontend.network_setup_protocol.as_ref().is_some_and(|p|p.editable()) {return;}
+        if matches!(leader,240..=246|253|254) && let Err(error)=campaign_room::assign_stock(state,row,leader,false) {
+            log::warn!("Campaign seat request refused: {error:#}");
+        }
+        return;
+    }
+    if !crew_editable(state) {return;}
+    use crate::ui::multiplayer_setup::{RTS_TEAM, RTS_INDEPENDENT};
+    if !matches!(leader, RTS_TEAM..=RTS_INDEPENDENT | 253 | 254)
+        && launch.crew_leader_row(leader) != Some(leader)
+        && row != leader
+        && !launch.opponents.iter().any(|a| a.raw_slot_index == leader)
+    {
+        return;
+    }
+    if let Err(error) = actions::assign_crew(state, row, leader) {
+        log::warn!("Unable to join crew: {error:#}");
     }
 }
 
@@ -699,7 +779,11 @@ pub(crate) fn install_watch_setup(
 /// A white (0xFFFFFFFF) CSF line in the setup chat log: Start refusals and
 /// WOL chat notices.
 fn chat_notice(state: &mut AppState, key: &str, args: &[crate::assets::csf_file::CsfArg]) {
-    let text = crate::assets::csf_file::format_csf(&App::csf_label(state, key, key), args);
+    let text = crate::assets::csf_file::format_csf(&state.csf_label(key, key), args);
+    room_notice(state, &text);
+}
+
+fn room_notice(state: &mut AppState, text: &str) {
     crate::app::shell_lan::append_room_chat(
         state,
         crate::ui::lan_shell::LanChatLine {
@@ -719,8 +803,7 @@ pub(crate) fn dialog(state: &AppState) -> SetupDialog {
     setup_dialog(state, state.match_state.session.host(), flavor)
 }
 
-/// The setup dialog this process presents. Only native diagnostics keep the
-/// guest's Accept and the WOL Page buttons (`SetupDialog::modern`).
+/// Both modern rooms turn Accept into a Ready toggle.
 pub(crate) fn setup_dialog(state: &AppState, host: bool, flavor: SetupFlavor) -> SetupDialog {
     let modern = match flavor {
         SetupFlavor::Wol => state
@@ -777,6 +860,8 @@ impl App {
             host: true,
             ..dialog(state)
         };
+        let campaign = dialog.modern && state.frontend.stock_campaign_room;
+        let observe = observe && !campaign;
         // VERA's compact online flow opens a mode that offers AI opponents.
         // Native diagnostic visits retain their saved mode selection.
         let prefer_computer_mode = dialog.wol()
@@ -786,7 +871,16 @@ impl App {
                 .wol
                 .as_ref()
                 .is_some_and(|visit| visit.modern_ui());
-        let result = state.frontend.multiplayer_shell_runtime.new_network_setup(
+        let result = if campaign {
+            // A story room owns no skirmish map, saved AI rows or starts.
+            let mut local=state.frontend.multiplayer_shell_runtime.local_participant();
+            local.set_observer(false);
+            local.slot.team=crate::skirmish_launch::LaunchTeam::None;
+            let mode=crate::skirmish_launch::SkirmishLaunchMode::stock(crate::skirmish_launch::BATTLE_MODE_ID)
+                .expect("stock campaign transport");
+            let launch=SkirmishLaunchSession::from_rows(mode,None,vec![local],0,Vec::new(),Default::default());
+            Ok((launch,[NetworkVacancy::Open;crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT]))
+        } else {state.frontend.multiplayer_shell_runtime.new_network_setup(
             profile(dialog),
             prefer_computer_mode,
             &state.frontend.scenario_catalog,
@@ -803,7 +897,7 @@ impl App {
             } else {
                 Default::default()
             },
-        );
+        )};
         let (mut launch, vacancies) = match result {
             Ok(value) => value,
             Err(error) => {
@@ -812,10 +906,17 @@ impl App {
                 return false;
             }
         };
-        // VERA: the room plays its host's rules, the Terrain Deformation and
-        // Superweapon Limit of the host's skirmish Game Options, which the host
-        // can change in the room's Game Options. Quick Match plays the
-        // original game.
+        // A fresh hosted battle starts at 90 Hz. Rejoining a room,
+        // accepted GO, campaigns and replay clocks keep their own values.
+        if dialog.modern && !launch.mode.class.uses_cooperative_setup() && !quick_match(state) {
+            launch.options.game_speed = i32::from(crate::sim::game_options::GAME_SPEED_90_TPS);
+        }
+        // VERA: the room shares its host's rules, the Terrain Deformation and
+        // Superweapon Limit of the host's skirmish Game Options and the
+        // Building Production Queue of the Options page, which the host can
+        // change in the room's Game Options. Quick Match plays the original
+        // game; `MatchSession::network_personal_rules` decides what a match
+        // plays.
         if !(dialog.wol() && crate::app::shell_wol::lobby::quick_match_runner(state)) {
             launch.options.host_rules =
                 crate::skirmish_launch::HostRules::from_own(state.process_assets.personal_rules());
@@ -854,6 +955,12 @@ impl App {
             .session
             .set_network_player_ready(0, true)
             .expect("BC owns the local host node");
+        if campaign && let Err(error)=campaign_room::open_stock(state) {
+            log::warn!("Unable to open campaign room: {error:#}");
+            abandon_host_setup(state,dialog);
+            crate::app::shell_network_setup::room_notice(state,"无法读取当前模式的战役，请检查任务文件。");
+            return false;
+        }
         true
     }
 
@@ -1019,8 +1126,9 @@ fn install_setup(
         if dialog.modern && !quick_match {
             let limits = state.frontend.room_limits;
             let session = &mut state.match_state.session;
-            session.set_network_people_limit(limits.players)?;
-            session.set_network_spectators(limits.spectators)?;
+            let stock = dialog.host && state.frontend.stock_campaign_room;
+            session.set_network_people_limit(if stock {5} else {limits.players})?;
+            session.set_network_spectators(!stock && limits.spectators)?;
         }
         if let Some(file) = state
             .match_state
@@ -1047,8 +1155,12 @@ fn install_setup(
     {
         setup_ui.show_row(usize::from(row), dialog.rows_per_page());
     }
+    state.frontend.campaign_thumbnails.clear();
     state.frontend.multiplayer_setup = Some(setup_ui);
     let mut protocol = NetworkSetupProtocol::new(dialog, quick_match);
+    if dialog.modern && !quick_match {
+        protocol.campaign_catalog = campaign_room::discover(state);
+    }
     // VERA's online room publishes its host's Watching from Create Game,
     // also when it comes back after a match; Quick Match's lobby decides.
     if dialog.host && dialog.modern && dialog.wol() && !quick_match {
@@ -1100,7 +1212,7 @@ pub(crate) fn show_statics(state: &mut AppState) {
     let Some(view) = view(state) else {
         return;
     };
-    let heading = App::csf_label(state, view.page().title_key, view.page().title_key);
+    let heading = state.csf_label(view.page().title_key, view.page().title_key);
     if let Some(ui) = state.frontend.multiplayer_setup.as_mut() {
         ui.statics
             .show(&heading, &view.mode_label, &view.map_label, Instant::now());
@@ -1214,9 +1326,10 @@ pub(crate) fn return_after_match(state: &mut AppState) {
 /// lobby (docs/lobby-protocol.md "Visiting the lobby"); [`show_room`] shows
 /// it again and [`abandon_for_wol_runner`] ends it.
 pub(crate) fn hide_room(state: &mut AppState) {
+    crate::app::input::multiplayer_setup::park_chat(state);
     state.frontend.skirmish_shell_state.choose_map_modal = None;
     if let Some(ui) = state.frontend.multiplayer_setup.as_mut() {
-        ui.show_box(None);
+        ui.show_game_options(None);
     }
     state.frontend.shell_route = crate::app::shell_route::ShellRoute::WolLobby;
 }
@@ -1224,15 +1337,13 @@ pub(crate) fn hide_room(state: &mut AppState) {
 /// The hidden room is back on screen as it is now.
 pub(crate) fn show_room(state: &mut AppState) {
     show_dialog(state, dialog(state));
+    crate::app::input::multiplayer_setup::unpark_chat(state);
 }
 
 /// The setup's dialog on screen, newly installed or shown again.
 fn show_dialog(state: &mut AppState, dialog: SetupDialog) {
-    state.frontend.shell_route = crate::app::shell_route::ShellRoute::NetworkSetup;
-    state
-        .frontend
-        .shell_controller
-        .reset_to(dialog.page().dialog, false);
+    let route = crate::app::shell_route::ShellRoute::NetworkSetup;
+    App::show_shell_page(state, route, dialog.page().dialog);
     state.frontend.skirmish_shell_state.choose_map_modal = None;
     state.frontend.skirmish_preview_texture = None;
     shell_transition::invalidate_main_menu_dialog_instance(state);
@@ -1287,17 +1398,22 @@ fn leave_setup(state: &mut AppState) -> SetupDialog {
 
 /// VERA asks first: a guest's online room offers its map before the
 /// transfer downloads it (`shell_wol::live_service::maps`).
-pub(crate) fn offer_missing_map(state: &mut AppState, name: String, message: String) {
+pub(crate) fn offer_missing_map(
+    state: &mut AppState,
+    name: String,
+    message: String,
+    button_key: &'static str,
+) {
+    // The offer takes the pointer from a row's open list too.
+    crate::app::input::multiplayer_setup::drop_pointer(state, true);
     if let Some(ui) = state.frontend.multiplayer_setup.as_mut() {
         ui.map_offer = Some(crate::ui::multiplayer_setup::MapOffer {
             name,
             message,
+            button_key,
             downloading: false,
             opened: Instant::now(),
         });
-        // The offer takes the pointer from a row's open list too.
-        ui.cancel_pointer();
-        ui.popup.close();
     }
     state.platform.window.request_redraw();
 }
@@ -1326,7 +1442,8 @@ pub(crate) fn acknowledge_notice(state: &mut AppState) {
     if let Some(ui) = state.frontend.multiplayer_setup.as_mut() {
         ui.notice = None;
     }
-    state.frontend.shell_controller.pop();
+    let notice = crate::ui::multiplayer_setup::NOTICE_BOX;
+    state.frontend.shell_controller.close(notice);
     if state
         .frontend
         .network_setup_protocol
@@ -1335,7 +1452,8 @@ pub(crate) fn acknowledge_notice(state: &mut AppState) {
     {
         App::leave_shell_dialog(
             state,
-            shell_transition::ShellExitThen::NetworkSetupBack(dialog(state)),
+            shell_transition::ShellSlideKind::NetworkSetup(dialog(state)),
+            crate::app::shell_network_setup::commit_back,
         );
     }
     state.platform.window.request_redraw();

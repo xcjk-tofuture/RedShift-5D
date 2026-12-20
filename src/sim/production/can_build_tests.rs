@@ -247,7 +247,7 @@ fn sim_for(row: &Value, rules: &RuleSet) -> (Simulation, InternedId) {
                 0,
                 0,
                 rules,
-                crate::sim::world::FrameEffects::default(),
+                &mut crate::sim::world::FrameEffects::default(),
             )
             .expect("the supplied factory object constructs");
         assert_eq!(
@@ -499,6 +499,47 @@ fn check_build_limit_matches_the_original() {
     }
 }
 
+#[test]
+fn double_owned_opens_a_foreign_factory_only_outside_campaign() {
+    use crate::sim::scenario_session::ScenarioGameMode;
+
+    let patch =
+        IniFile::from_str("[E1]\nOwner=Russians\nDoubleOwned=yes\n[GAPILE]\nOwner=Americans\n");
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules_with_map_patch(&patch)
+    else {
+        return;
+    };
+    let rules = retail.rules;
+    let product = rules.object("E1").unwrap();
+    let building = rules.object("GAPILE").unwrap();
+    assert!(product.double_owned);
+    assert!(!building.double_owned);
+    assert_eq!(product.owner_mask(&rules) & building.owner_mask(&rules), 0);
+
+    let mut sim = Simulation::new();
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner = sim.interner.intern("Self");
+    let factory = 1;
+    crate::sim::production::tests::spawn_structure(
+        &mut sim, &rules, factory, "Self", "GAPILE", 20, 20,
+    );
+    let query = |sim: &Simulation| find_factory(sim, &rules, owner, product, false, false, false);
+
+    sim.session.set_game_mode(ScenarioGameMode::Campaign);
+    assert_eq!(query(&sim), None);
+    let mode = ScenarioGameMode::Skirmish;
+    sim.session.set_game_mode(mode);
+    assert_eq!(query(&sim), Some(factory));
+    sim.install_session_admission(
+        mode,
+        None,
+        mode.stock_rule_policy(None)
+            .with_double_owned(crate::rules::rule_policy::DoubleOwnedPolicy::OwnerMask),
+    );
+    assert_eq!(query(&sim), None);
+}
+
 /// House4F78E4..4F7925 consults its captured labs before TechLevel,
 /// country and ordinary prerequisites, then still asks the build limit.
 /// The declared SecretInfantry override isolates this gate from the separate
@@ -538,13 +579,13 @@ fn captured_secret_lab_grants_before_normal_tech_admission_and_retracts_on_loss(
         can_build(&sim, &rules, owner, product, false, true),
         CanBuild::No
     );
-    sim.change_owner_with_rules(lab, owner, &rules, None, Default::default());
+    sim.change_owner_with_rules(lab, owner, &rules, None, &mut Default::default());
     assert_eq!(
         can_build(&sim, &rules, owner, product, false, true),
         CanBuild::Yes,
         "captured lab grant bypasses TechLevel=-1 and the unmet ordinary prerequisite"
     );
-    sim.change_owner_with_rules(lab, other, &rules, None, Default::default());
+    sim.change_owner_with_rules(lab, other, &rules, None, &mut Default::default());
     assert_eq!(
         can_build(&sim, &rules, owner, product, false, true),
         CanBuild::No

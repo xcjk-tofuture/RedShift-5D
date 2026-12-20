@@ -15,6 +15,9 @@ pub(crate) struct RendererState {
     pub(crate) performance_overlay:
         crate::app::diagnostics::performance_overlay::PerformanceOverlay,
     pub(crate) terrain_draw_renderer: crate::render::terrain_draw::TerrainDrawRenderer,
+    /// Logs each frame's render pass and submission counts while they are
+    /// new or growing, for a player's log of a GPU that cannot keep up.
+    pub(crate) pass_log: crate::app::presentation::render::FramePassLog,
     pub(crate) combat_light_renderer: crate::render::combat_light::CombatLightRenderer,
     /// Process GPU resources for the native final client-pixel shake copy.
     pub(crate) screen_presentation: crate::render::screen_presentation::ScreenPresentationPass,
@@ -49,7 +52,8 @@ pub(crate) struct RendererState {
     pub(crate) outcome_banner_art:
         Option<crate::app::presentation::outcome_banner::OutcomeBannerArt>,
     /// This frame's posed bodies: crash tilts and pitched rockets
-    /// (`render::unit_pose_cache`).
+    /// (`render::unit_pose_cache`). A `RefCell`: the unit and building
+    /// visitors, alive at once over `&AppState`, pose bodies through it.
     pub(crate) vxl_pose_frame_cache:
         std::cell::RefCell<crate::render::unit_pose_cache::VxlPoseFrameCache>,
     /// Previous presented pre-cursor composition, retained for input-time
@@ -73,6 +77,9 @@ pub(crate) struct FpsPip2dTarget {
     pub(crate) batch_tex: crate::render::batch::BatchTexture,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) frame_tick: u64,
+    pub(crate) last_rendered_tick: u64,
+    pub(crate) last_cam_pos: [f32; 2],
 }
 
 impl FpsPip2dTarget {
@@ -82,7 +89,7 @@ impl FpsPip2dTarget {
         batch: &BatchRenderer,
         width: u32,
         height: u32,
-    ) -> &'a Self {
+    ) -> &'a mut Self {
         let width = width.max(1);
         let height = height.max(1);
         let needs_rebuild = slot
@@ -139,9 +146,43 @@ impl FpsPip2dTarget {
                 batch_tex,
                 width,
                 height,
+                frame_tick: 0,
+                last_rendered_tick: 0,
+                last_cam_pos: [f32::NAN, f32::NAN],
             });
         }
-        slot.as_ref().expect("just created")
+        slot.as_mut().expect("just created")
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.last_rendered_tick = 0;
+        self.last_cam_pos = [f32::NAN, f32::NAN];
+    }
+
+    /// Throttle the heavy 65+ pass 2D PiP minimap redraw to ~15 Hz (every 4th
+    /// frame), matching RA2's 15 Hz sim tick, while redrawing immediately on
+    /// first frame, resize, or large camera jumps (> 120 px).
+    pub(crate) fn should_redraw(&mut self, cam_pos: [f32; 2]) -> bool {
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+        if self.last_rendered_tick == 0
+            || !self.last_cam_pos[0].is_finite()
+            || !self.last_cam_pos[1].is_finite()
+        {
+            self.last_rendered_tick = self.frame_tick;
+            self.last_cam_pos = cam_pos;
+            return true;
+        }
+        let dx = cam_pos[0] - self.last_cam_pos[0];
+        let dy = cam_pos[1] - self.last_cam_pos[1];
+        if dx * dx + dy * dy >= 120.0 * 120.0
+            || self.frame_tick.wrapping_sub(self.last_rendered_tick) >= 4
+        {
+            self.last_rendered_tick = self.frame_tick;
+            self.last_cam_pos = cam_pos;
+            true
+        } else {
+            false
+        }
     }
 }
 

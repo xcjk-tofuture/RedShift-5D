@@ -245,7 +245,7 @@ fn harvester_choice(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> Opt
             current_iq: house.current_iq(),
             iq_harvester: rules.general.iq_harvester,
             no_ore: house.harvester_no_ore(),
-            human: house.is_controlled_by_human(sim.session.game_mode_nonzero()),
+            human: house.is_controlled_by_human(sim.session.rule_policy()),
             tech_level: house.tech_level(),
         },
         rules.ares_form(),
@@ -335,6 +335,226 @@ struct Candidate {
     earliest: i32,
 }
 
+/// Maximum Navy SEALs (`GHOST`/`SEAL`) a skirmish tactical-AI house commits to
+/// simultaneously (alive on the field, inside transports/buildings, or
+/// building/queued across any of its barracks).
+pub(crate) const AI_NAVY_SEAL_CAP: i32 = 2;
+
+/// Whether `id` names the Navy SEAL infantry type (`GHOST` or modded `SEAL`).
+pub(crate) fn is_navy_seal_type(id: &str) -> bool {
+    id.eq_ignore_ascii_case("GHOST") || id.eq_ignore_ascii_case("SEAL")
+}
+
+/// Hard cap on niche / high-cost / non-siege specialist infantry types so
+/// tactical AI never wastes its economy spamming commandos, snipers, or
+/// desolators (which cannot damage structures) instead of cost-effective core
+/// frontline infantry.
+pub(crate) fn ai_specialist_infantry_cap(id: &str) -> Option<i32> {
+    if is_navy_seal_type(id) {
+        Some(AI_NAVY_SEAL_CAP)
+    } else if id.eq_ignore_ascii_case("DESO") {
+        Some(3)
+    } else if id.eq_ignore_ascii_case("SNIPE") || id.eq_ignore_ascii_case("CLEG") {
+        Some(2)
+    } else if id.eq_ignore_ascii_case("TANY")
+        || id.eq_ignore_ascii_case("BORIS")
+        || id.eq_ignore_ascii_case("YURIPR")
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// All existing units of `id` belonging to `owner` (active or in limbo inside
+/// transports/garrisons/factories) plus any unspawned or queued copies across
+/// all infantry factories owned by `owner`.
+pub(crate) fn ai_infantry_type_committed_count(
+    sim: &Simulation,
+    owner: InternedId,
+    id: &str,
+) -> i32 {
+    if is_navy_seal_type(id) {
+        return ai_navy_seal_committed_count(sim, owner);
+    }
+    let active = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .filter_map(|&eid| sim.substrate.entities.get(eid))
+        .filter(|entity| {
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && sim.interner.resolve(entity.type_ref()).eq_ignore_ascii_case(id)
+        })
+        .count() as i32;
+    let queued = sim.interner.get(id).map_or(0, |type_id| {
+        sim.production.factories().count_owner_committed(
+            owner,
+            crate::sim::production::ProductionCategory::Infantry,
+            type_id,
+            &sim.substrate.entities,
+        )
+    });
+    active.saturating_add(queued)
+}
+
+/// Whether specialist infantry `id` has already reached its tactical-AI cap for `owner`.
+pub(crate) fn ai_specialist_infantry_at_cap(
+    sim: &Simulation,
+    owner: InternedId,
+    id: &str,
+) -> bool {
+    ai_specialist_infantry_cap(id)
+        .is_some_and(|cap| ai_infantry_type_committed_count(sim, owner, id) >= cap)
+}
+
+/// Whether `id` names a core frontline basic infantry type (`E1` GI, `E2`
+/// Conscript, `INIT` Initiate).
+pub(crate) fn is_basic_combat_infantry_type(id: &str) -> bool {
+    id.eq_ignore_ascii_case("E1")
+        || id.eq_ignore_ascii_case("E2")
+        || id.eq_ignore_ascii_case("INIT")
+}
+
+/// All existing Navy SEALs belonging to `owner` (whether deployed, in limbo inside
+/// transports/garrisons/factories, or alive and non-dying) plus any unspawned or
+/// queued `GHOST`/`SEAL` across every infantry factory owned by `owner`.
+pub(crate) fn ai_navy_seal_committed_count(sim: &Simulation, owner: InternedId) -> i32 {
+    let active = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .filter_map(|&id| sim.substrate.entities.get(id))
+        .filter(|entity| {
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && is_navy_seal_type(sim.interner.resolve(entity.type_ref()))
+        })
+        .count() as i32;
+    let queued: i32 = ["GHOST", "SEAL"]
+        .into_iter()
+        .filter_map(|name| sim.interner.get(name))
+        .map(|type_id| {
+            sim.production.factories().count_owner_committed(
+                owner,
+                crate::sim::production::ProductionCategory::Infantry,
+                type_id,
+                &sim.substrate.entities,
+            )
+        })
+        .sum();
+    active.saturating_add(queued)
+}
+
+/// Target cap of active basic combat infantry (`E1`/`E2`/`INIT`) for a skirmish
+/// tactical-AI house to maintain when surplus cash and a Barracks are ready.
+const AI_BASIC_INFANTRY_SWARM_CAP: i32 = 24;
+
+/// If tactical AI left `UnitChoiceKind::Infantry` empty (`-1`), pick an affordable
+/// basic frontline infantry type (`E1`/`E2`/`INIT`) while surplus funds permit
+/// and active basic infantry is below [`AI_BASIC_INFANTRY_SWARM_CAP`].
+pub(crate) fn choose_basic_infantry_swarm_fallback(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) {
+    if !crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner) {
+        return;
+    }
+    let Some(house) = sim.houses.get(&owner) else {
+        return;
+    };
+    if house.ai_unit_choices().get(UnitChoiceKind::Infantry) != -1 {
+        return;
+    }
+    let active_basic = sim
+        .substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Infantry)
+        .iter()
+        .filter_map(|&id| sim.substrate.entities.get(id))
+        .filter(|entity| {
+            entity.is_alive()
+                && !entity.death.is_dying()
+                && is_basic_combat_infantry_type(sim.interner.resolve(entity.type_ref()))
+        })
+        .count() as i32;
+    let in_production_basic: i32 = ["E1", "E2", "INIT"]
+        .into_iter()
+        .filter_map(|name| sim.interner.get(name))
+        .map(|type_id| {
+            sim.production.factories().count_owner_committed(
+                owner,
+                crate::sim::production::ProductionCategory::Infantry,
+                type_id,
+                &sim.substrate.entities,
+            )
+        })
+        .sum();
+    if active_basic.saturating_add(in_production_basic) >= AI_BASIC_INFANTRY_SWARM_CAP {
+        return;
+    }
+    let money = crate::sim::credit_income::available_money(&sim.houses, owner);
+    let picked = replacement_basic_infantry_index(sim, rules, owner).and_then(|slot| {
+        let idx = slot as i32;
+        let ty = rules.type_array_at(ObjectCategory::Infantry, idx)?;
+        let cost = sim.cost_of(owner, ty, rules);
+        // Keep enough reserve so mass infantry never starves harvester/refinery priority.
+        let tracking = house.tracking();
+        let reserve = if tracking.resource_gatherers() < tracking.resource_destinations() {
+            1400
+        } else if tracking.war_factories() == 0 && active_basic >= 4 {
+            2000
+        } else if active_basic >= 8 {
+            1000
+        } else {
+            350
+        };
+        (money >= cost.saturating_add(reserve)).then_some(idx)
+    });
+    if let (Some(idx), Some(house)) = (picked, sim.houses.get_mut(&owner)) {
+        *house.ai_unit_choices_mut().slot_mut(UnitChoiceKind::Infantry) = idx;
+    }
+}
+
+fn replacement_basic_infantry_index(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> Option<usize> {
+    let house = sim.houses.get(&owner)?;
+    let house_bit = crate::sim::ai_buildable::house_country_bit(
+        rules,
+        sim.interner.resolve(house.house_type_id()),
+    );
+    for candidate_id in ["E1", "E2", "INIT"] {
+        let Some(index) = rules.type_array_index(ObjectCategory::Infantry, candidate_id) else {
+            continue;
+        };
+        let Ok(slot) = usize::try_from(index) else {
+            continue;
+        };
+        if rules
+            .type_array_at(ObjectCategory::Infantry, index)
+            .is_some_and(|obj| {
+                // `E1` (GI) carries `DoubleOwned=yes` in retail `rulesmd.ini`, and
+                // stock AI `can_build` skips `owns_prerequisites`. Require native
+                // faction ownership AND owned prerequisites so Soviet/Yuri AI train
+                // Conscripts (`E2`) / Initiates (`INIT`) instead of Allied GIs.
+                (obj.owner_mask(rules) & house_bit) != 0
+                    && crate::sim::production::owns_prerequisites(sim, rules, house, obj)
+                    && can_build(sim, rules, owner, obj, false, false) != CanBuild::No
+            })
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
+
 /// The house's candidates of `kind`'s class ([`tally`] over its teams and
 /// objects).
 fn candidates(
@@ -345,6 +565,11 @@ fn candidates(
 ) -> Vec<Candidate> {
     let category = kind.category();
     let type_count = rules.type_array_ids(category).len();
+    let cap_specialists = kind == UnitChoiceKind::Infantry
+        && crate::sim::ai_base_building::expansion::tactical_ai_enabled(sim, owner);
+    let basic_inf_fallback = cap_specialists
+        .then(|| replacement_basic_infantry_index(sim, rules, owner))
+        .flatten();
     let type_index = |id: InternedId| {
         sim.interner
             .type_array_index(id, category, rules)
@@ -379,7 +604,18 @@ fn candidates(
                 })
                 .into_iter()
                 .filter(|member_type| member_type.category == category)
-                .filter_map(|member_type| type_index(member_type.id))
+                .filter_map(|member_type| {
+                    let index = type_index(member_type.id)?;
+                    if cap_specialists
+                        && rules
+                            .type_array_at(ObjectCategory::Infantry, index as i32)
+                            .is_some_and(|ty| ai_specialist_infantry_at_cap(sim, owner, &ty.id))
+                    {
+                        basic_inf_fallback
+                    } else {
+                        Some(index)
+                    }
+                })
                 .collect();
             (team.created_frame(), needed)
         })
@@ -481,7 +717,7 @@ fn is_recruitable(
             .team_for_member(entity.stable_id())
             .is_none()
         && crate::sim::mission::control::mission_recruitable(rules, entity.mission.effective())
-        && entity.base_defense_response.recruitable_a()
+        && entity.seldom.base_defense_response.recruitable_a()
 }
 
 /// The choice among `candidates` (`0x004FED6E..0x004FEECB`), with `draw` as

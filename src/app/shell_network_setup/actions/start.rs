@@ -3,6 +3,7 @@
 //! server's OnGameStart complete later, never the Start click.
 
 use super::*;
+use crate::app::match_runtime::session::MatchSession;
 use crate::assets::csf_file::CsfArg;
 use crate::skirmish_modes::ModeStartEffect;
 
@@ -27,6 +28,18 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
     if super::super::start_phase(state).in_progress() {
         return Ok(());
     }
+    if dialog.manual_ready()
+        && (state.frontend.network_setup_protocol.as_ref().is_some_and(|protocol|
+            protocol.requests.iter().any(|r| matches!(r, NetworkSetupRequest::PublishOptions)))
+            || state.match_state.lan_service.as_ref().is_some_and(|lan| lan.pending_options_revision()))
+    {
+        // Never start on votes for a previous revision during backpressure.
+        super::super::room_notice(state, "正在同步房间设置，请等待玩家重新准备。");
+        return Ok(());
+    }
+    if state.match_state.session.campaign_room().is_some() {
+        return request_campaign_start(state);
+    }
     super::super::remember_setup(state);
     let launch = state
         .match_state
@@ -34,6 +47,10 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no setup"))?
         .clone();
+    if let Err(reason) = launch.network_crew() {
+        super::super::room_notice(state, &reason);
+        return Ok(());
+    }
     let humans = launch
         .humans
         .iter()
@@ -167,21 +184,6 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("validated setup")
         .clone();
-    if !wol {
-        crate::app::lan_service::prepare_host_timing(state)?;
-    }
-    let max_ahead_frames = if wol {
-        // Start Game Now derives WOL timing after OnGameStart.
-        None
-    } else {
-        Some(
-            state
-                .match_state
-                .session
-                .network_max_ahead_frames()
-                .ok_or_else(|| anyhow::anyhow!("host start has no admitted LAN protocol timing"))?,
-        )
-    };
     // mode+68 before the sole 69B8C0 assignment owner (BC 5DD3BD, C2
     // 0x790B38). The callback's declared-count write can survive a false
     // result while existing AI rows remain, so commit its two effects
@@ -215,6 +217,14 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("mode callback retains setup")
         .clone();
+    // Team Starts can merge automatic seats. Check the final House map
+    // before GO, and publish an invalid seating so the host can fix it.
+    if let Err(reason) = launch.network_crew() {
+        super::super::room_notice(state, &reason);
+        host_option_edited(state)?;
+        queue(state, NetworkSetupRequest::PublishOptions);
+        return Ok(());
+    }
     let banned =
         crate::app::shell_network_setup::bans::banned_countries(state, launch.options.bans);
     let resolved = state
@@ -225,6 +235,23 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .match_state
         .session
         .accept_network_assignments(resolved)?;
+    // Team Starts can still coalesce seats. Agree timing only after that
+    // assignment, on the same final roster the guests will receive.
+    if !wol {
+        crate::app::lan_service::prepare_host_timing(state)?;
+    }
+    let max_ahead_frames = if wol {
+        // Start Game Now derives WOL timing after OnGameStart.
+        None
+    } else {
+        Some(
+            state
+                .match_state
+                .session
+                .network_max_ahead_frames()
+                .ok_or_else(|| anyhow::anyhow!("host start has no admitted LAN protocol timing"))?,
+        )
+    };
     if wol {
         // C2: slot names 77DB90 before options 5E32D0(1,1).
         queue(state, NetworkSetupRequest::PublishRoster);
@@ -274,6 +301,98 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
     }
     state.frontend.skirmish_preview_texture = None;
     Ok(())
+}
+
+pub(in crate::app::shell_network_setup) fn request_campaign_start(
+    state: &mut AppState,
+) -> anyhow::Result<()> {
+    use super::super::campaign_room;
+    let wol = super::super::dialog(state).wol();
+    let stock=state.match_state.session.campaign_room().is_some_and(|r|r.is_stock());
+    if wol && !(if stock {crate::app::shell_wol::lobby_stock_campaign_rooms(state)}else{crate::app::shell_wol::lobby_campaign_rooms(state)}) {
+        message(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
+        return Ok(());
+    }
+    let room = match campaign_room::publication(state) {
+        Ok(Some(room)) => room,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            log::warn!("Campaign room publication refused: {error:#}");
+            message(state, "VERA:CampaignRoomUnavailable", &[]);
+            return Ok(());
+        }
+    };
+    let launch = state
+        .match_state
+        .session
+        .network_setup()
+        .ok_or_else(|| anyhow::anyhow!("no setup"))?
+        .clone();
+    if launch.humans.iter().any(|human| human.is_observer()) {
+        message(state, "VERA:CampaignRoomObservers", &[]);
+        return Ok(());
+    }
+    if wol && room.is_stock() && launch.humans.len()<2 {
+        message(state,"TXT_ONLY_ONE",&[]);
+        return Ok(());
+    }
+    if wol && room.is_stock() && !all_ready(state) {return Ok(());}
+    if !wol && let Some(notice) = campaign_file_notice(&state.match_state.session, &launch) {
+        super::super::room_notice(state, &notice);
+        return Ok(());
+    }
+    if let Err(error) = campaign_room::prepare_current(state, &room) {
+        log::warn!("Campaign start refused: {error:#}");
+        message(state, "VERA:CampaignRoomRoster", &[]);
+        return Ok(());
+    }
+    state
+        .match_state
+        .session
+        .accept_campaign_room(Some(room), launch.options.game_speed)?;
+    if wol {
+        let users = launch
+            .humans
+            .iter()
+            .map(|human| human.name.clone())
+            .collect();
+        if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+            protocol.submit_start(users);
+        }
+    } else {
+        if !all_ready(state) {
+            return Ok(());
+        }
+        crate::app::lan_service::prepare_host_timing(state)?;
+        let session = &state.match_state.session;
+        let seed = session
+            .network_start_seed()
+            .ok_or_else(|| anyhow::anyhow!("host campaign has no seed"))?;
+        let max_ahead = session
+            .network_max_ahead_frames()
+            .ok_or_else(|| anyhow::anyhow!("host campaign has no timing"))?;
+        if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+            queue_lan_go(protocol, &launch, seed, max_ahead);
+        }
+    }
+    state.frontend.skirmish_preview_texture = None;
+    Ok(())
+}
+
+fn campaign_file_notice(session: &MatchSession, launch: &SkirmishLaunchSession) -> Option<String> {
+    let names = launch
+        .humans
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| session.network_map_status(*index) != Some(1))
+        .map(|(_, human)| human.name.as_str())
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then(|| {
+        crate::i18n::tr_fill(
+            "VERA:CampaignRoomPeerFiles",
+            &[("players", &names.join(", "))],
+        )
+    })
 }
 
 fn queue_lan_go(
@@ -436,6 +555,29 @@ mod tests {
     fn fixture() -> SkirmishLaunchSession {
         let profile = crate::test_fixture::json("tools/map_observation.command-bar.example.json");
         serde_json::from_value(profile["launch"].clone()).unwrap()
+    }
+
+    #[test]
+    fn lan_campaign_start_reports_which_player_lacks_matching_files() {
+        let mut launch = fixture();
+        launch.humans[0].name = "Host".into();
+        let mut guest = launch.humans[0].clone();
+        guest.name = "GuestWithoutFiles".into();
+        guest.raw_slot_index = Some(2);
+        launch.humans.push(guest);
+        let mut session = MatchSession::default();
+        session.enter_network(crate::app::match_runtime::session::NetworkReturnContext::LanLobby);
+        session
+            .accept_network_setup(launch.clone(), true, None, false)
+            .unwrap();
+        session.set_network_map_status(0, 1).unwrap();
+        session.set_network_map_status(1, 2).unwrap();
+        let notice =
+            campaign_file_notice(&session, &launch).expect("failed file proof is reported");
+        assert!(notice.contains("GuestWithoutFiles"));
+        assert!(!notice.contains("{players}"));
+        session.set_network_map_status(1, 1).unwrap();
+        assert_eq!(campaign_file_notice(&session, &launch), None);
     }
 
     #[test]

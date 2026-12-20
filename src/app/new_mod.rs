@@ -23,7 +23,7 @@ pub(crate) const COPIED: [&str; 6] = [
 /// The files New Mod writes for the player to fill in, every key commented
 /// out so that each changes nothing until the player takes a `;` away.
 const STARTERS: [(&str, &str); 2] = [
-    // Every line `app::mods::ModInfo` reads, so the folder's name stays the
+    // Every metadata line `util::mod_definition::ModDefinition` reads, so the folder's name stays the
     // mod's name until the player gives it one.
     (
         "mod.ini",
@@ -44,7 +44,7 @@ const STARTERS: [(&str, &str); 2] = [
          ; with ; the game shows the original layout.\r\n\
          ;\r\n\
          ; The guide explains every part and key, and has a full sample:\r\n\
-         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/interface-layout.md\r\n\
+         ; docs/interface-layout.md\r\n\
          ;\r\n\
          ; To try it, take away the ; at the start of the lines below. Every side\r\n\
          ; then gets the sidebar on the left and the command bar on top.\r\n\

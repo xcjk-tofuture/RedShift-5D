@@ -96,7 +96,8 @@ pub(crate) struct SimHost {
     /// instead of copying the world whole.
     spare: Option<crate::sim::world::Simulation>,
     /// Time spent capturing frames and bringing the world copy up to date,
-    /// and how many of each, since the last report.
+    /// and how many of each, since the last report. A diagnostic counter in a
+    /// `Cell`: the draws that capture frames hold the host through `&`.
     snapshot_costs: std::cell::Cell<SnapshotCosts>,
     /// What the last lent job cost this thread: copying the frame when the
     /// job left ([`Self::lend`]), kept in `copy_cost` meanwhile, then the
@@ -114,6 +115,9 @@ pub(crate) struct SimHost {
     /// Every object type the local sidebar has asked of this scenario's
     /// frames ([`Self::ask_sidebar_types`]), which each frame answers.
     sidebar_types: SidebarTypes,
+    /// Whether frames capture VERA's Convenience Help status rows
+    /// ([`Self::show_status_rows`]); off, the capture skips them.
+    status_rows: bool,
     /// Global B04474 and its comparison timer (`FrameChecksumState`):
     /// process state that launch and load retain, written and compared only
     /// inside a multiplayer tick.
@@ -379,11 +383,14 @@ impl SimHost {
         let _ = self.frame();
         if world
             && self.presentation.is_none()
-            && let Some(runtime) = self.runtime.as_mut()
+            && let (Some(frame), Some(runtime)) = (self.frame.get(), self.runtime.as_mut())
         {
             let viewer = runtime.simulation.session().current_house();
             let reuse = self.spare.take();
             let started = Instant::now();
+            // Box selection (AddSelectable 0x006D9EF0) can ask for the order
+            // before drawing. Sort while the Ground objects are still attached.
+            frame.display_order(&runtime.simulation);
             self.presentation = Some(Box::new(runtime.presentation_copy(viewer, reuse)));
             let mut costs = self.snapshot_costs.get();
             costs.copy += started.elapsed();
@@ -402,7 +409,11 @@ impl SimHost {
         let runtime = self.runtime.as_ref()?;
         Some(self.frame.get_or_init(|| {
             let started = Instant::now();
-            let frame = Box::new(PresentationFrame::capture(runtime, &self.sidebar_types));
+            let frame = Box::new(PresentationFrame::capture(
+                runtime,
+                &self.sidebar_types,
+                self.status_rows,
+            ));
             let mut costs = self.snapshot_costs.get();
             costs.capture += started.elapsed();
             costs.captures += 1;
@@ -421,6 +432,19 @@ impl SimHost {
             return;
         }
         self.sidebar_types = self.sidebar_types.union(types);
+        if !self.lent {
+            self.forget_frame();
+        }
+    }
+
+    /// Have frames capture VERA's Convenience Help status rows, or stop.
+    /// A home frame captured the other way is dropped, so the next read
+    /// captures it; a lent tick's frame stands until the tick comes back.
+    pub(crate) fn show_status_rows(&mut self, on: bool) {
+        if self.status_rows == on {
+            return;
+        }
+        self.status_rows = on;
         if !self.lent {
             self.forget_frame();
         }
@@ -509,7 +533,8 @@ impl SimHost {
 /// in `kept`, which the draws beside a lent tick read (docs/sim-thread.md).
 /// Each one is also asked before a tick leaves
 /// (`cursor::answer_kept_questions`), so a kept answer is one tick old at
-/// most even when every frame is lent.
+/// most even when every frame is lent. `kept` is a cell because the draws
+/// that ask hold the app state through `&`.
 pub(crate) fn home_answer<T: Clone>(
     host: &SimHost,
     kept: &std::cell::RefCell<T>,

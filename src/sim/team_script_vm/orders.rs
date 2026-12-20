@@ -6,7 +6,6 @@
 //! `Enter_Idle_Mode` (`vt+0x484`, [`crate::sim::world::enter_idle_mode`])
 //! and `Set_ArchiveTarget` (`0x0070C610`).
 
-use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::mission::authority::LiveReadyInputProvider;
 use crate::sim::mission::{MissionId, MissionType};
@@ -35,7 +34,7 @@ impl Simulation {
         mission: MissionId,
         rules: &RuleSet,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         let now = self.session.binary_frame();
@@ -46,7 +45,7 @@ impl Simulation {
     /// `vt+0x200` then `vt+0x1EC`: the queued mission commences at once when
     /// the member is ready for it.
     pub(super) fn team_member_commence(&mut self, id: u64, rules: &RuleSet) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         if self.mission_ready_to_commence(id, rules) {
@@ -58,10 +57,10 @@ impl Simulation {
     /// `vt+0x3C8` `Assign_Target(NULL)`: `TechnoClass::Assign_Target @
     /// 0x006FCDB0`, Infantry's `0x0051B1F0`.
     pub(super) fn team_member_clear_target(&mut self, id: u64, rules: &RuleSet) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
-        let _ = self.assign_target_represented(id, None, rules, None, FrameEffects::default());
+        let _ = self.assign_target_represented(id, None, rules, &mut FrameEffects::default());
     }
 
     /// `vt+0x3C8` `Assign_Target(target)`.
@@ -70,19 +69,13 @@ impl Simulation {
         id: u64,
         target: TeamTarget,
         rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        frame_effects: FrameEffects<'_>,
+        frame_effects: &mut FrameEffects<'_>,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
-        let _ = self.assign_target_represented(
-            id,
-            Some(target.target_kind()),
-            rules,
-            registry,
-            frame_effects,
-        );
+        let _ =
+            self.assign_target_represented(id, Some(target.target_kind()), rules, frame_effects);
     }
 
     /// `vt+0x480` `Set_Destination(target, 1)` through the class setters
@@ -92,10 +85,9 @@ impl Simulation {
         id: u64,
         target: Option<TeamTarget>,
         rules: &RuleSet,
-        registry: Option<&OverlayTypeRegistry>,
-        frame_effects: FrameEffects<'_>,
+        frame_effects: &mut FrameEffects<'_>,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.directly_piloted(id) {
             return;
         }
         let requested = target.map(|target| match target {
@@ -104,7 +96,7 @@ impl Simulation {
             }
             TeamTarget::Object(id) => crate::sim::components::NavTargetRef::object(id),
         });
-        let _ = self.assign_destination_represented(id, requested, rules, registry, frame_effects);
+        let _ = self.assign_destination_represented(id, requested, rules, frame_effects);
     }
 }
 

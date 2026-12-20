@@ -306,6 +306,21 @@ impl MinimapRenderer {
         geometry.surface_pixel_screen_point(pixel)
     }
 
+    /// Forward projection of a world-space point (leptons) onto the generated
+    /// primary radar inside `rect`, in the same layout space the rect uses.
+    /// Off-surface points fail closed, so an overlay never paints outside the
+    /// generated image or its letterbox margins.
+    pub(crate) fn world_leptons_screen_point_in_rect(
+        &self,
+        world_leptons: (i32, i32),
+        rect: [f32; 4],
+    ) -> Option<(f32, f32)> {
+        let surface = self.native_radar_surface?;
+        let geometry = NativeRadarScreenGeometry::new(surface, rect);
+        let pixel = surface.world_to_surface_pixel(world_leptons.0, world_leptons.1, false);
+        geometry.surface_pixel_screen_point(pixel)
+    }
+
     pub(crate) const fn has_playfield_authority(&self) -> bool {
         self.playfield_bounds.is_some()
     }
@@ -641,7 +656,7 @@ mod tests {
                     },
                     22,
                     TickLane::Ordinary,
-                    FrameEffects::default(),
+                    &mut FrameEffects::default(),
                 )
                 .unwrap();
             let sim = scene.sim();
@@ -674,7 +689,12 @@ mod tests {
         );
         scene
             .runtime
-            .advance_frame(&[stop], 22, TickLane::Ordinary, FrameEffects::default())
+            .advance_frame(
+                &[stop],
+                22,
+                TickLane::Ordinary,
+                &mut FrameEffects::default(),
+            )
             .unwrap();
         for _ in 0..3 {
             assert_native_radar_camera_case(
@@ -685,7 +705,7 @@ mod tests {
             );
             scene
                 .runtime
-                .advance_frame(&[], 22, TickLane::Ordinary, FrameEffects::default())
+                .advance_frame(&[], 22, TickLane::Ordinary, &mut FrameEffects::default())
                 .unwrap();
         }
         assert_native_radar_camera_case(
@@ -974,6 +994,7 @@ mod tests {
             crate::map::entities::EntityCategory::Structure,
         );
         building
+            .seldom
             .type_facts
             .set_foundation_for_test("4x3".to_string().into());
         building

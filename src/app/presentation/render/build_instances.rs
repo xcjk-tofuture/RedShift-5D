@@ -23,7 +23,6 @@ use crate::map::terrain::TilePlacement;
 use crate::map::theater::TileKey;
 use crate::render::batch::SpriteInstance;
 use crate::render::surface_line::SurfaceStroke;
-use crate::ui::sidebar::SidebarView;
 use crate::util::time::{Duration, Instant};
 #[path = "ferry_lines.rs"]
 mod ferry_lines;
@@ -37,6 +36,7 @@ mod planning_lines;
 /// Game-world sprite instances: terrain tiles, overlays, entities, bridges.
 pub(super) struct WorldInstances {
     pub terrain: crate::render::terrain_instances::TerrainInstances,
+    pub identity: crate::app::presentation::ui_overlays::StatusTextOverlayInstances,
     /// Every overlay body, high bridge or ordinary, in the cell body sweep's
     /// order, with each instance's draw beside it.
     pub cell_bodies: Vec<SpriteInstance>,
@@ -147,7 +147,9 @@ pub(super) struct SidebarInstances {
     pub viewport_rect: Vec<SpriteInstance>,
     pub content_boundary: Vec<SpriteInstance>,
     pub radar_anim: Vec<SpriteInstance>,
-    pub view: Option<SidebarView>,
+    /// The revision of the retained sidebar view these instances drew,
+    /// `None` when none drew.
+    pub view_revision: Option<u64>,
 }
 
 impl SidebarInstances {
@@ -179,15 +181,39 @@ fn lookup_exact_terrain_variant<T>(
     })
 }
 
+/// Whether the TechnoExtras path draws an entity's frozen convenience rows.
+/// Buildings are excluded: their rows are drawn by
+/// `build_building_status_instances` at the building status anchor. Drawing
+/// them here too showed two repair countdowns over a captured-and-repairing
+/// neutral building. Foot and air units keep their rows here.
+fn convenience_info_lines_admitted(
+    convenience_help: bool,
+    viewer_allied: bool,
+    category: crate::map::entities::EntityCategory,
+) -> bool {
+    use crate::map::entities::EntityCategory;
+    convenience_help && viewer_allied && category != EntityCategory::Structure
+}
+
 /// Build all game-world sprite instances: terrain tiles, map overlays, bridges,
 /// VXL units, SHP buildings/infantry, AnimClass objects, damage fires.
 /// Ground parents retain Display order; residual effect buckets still sort depth.
+/// The SHP visitor, as the unit visitor draws a Carryall's SHP cargo with it.
+fn shp_cargo<'a, V>(shp: &'a mut Option<V>) -> Option<&'a mut instances::ShpVisit<'a>>
+where
+    V: FnMut(instances::ShpDraw<'_>, &crate::app::presentation::frame::ObjectRecord) + 'a,
+{
+    shp.as_mut()
+        .map(|visit| visit as &mut instances::ShpVisit<'a>)
+}
+
 pub(super) fn build_world_instances(
     state: &mut AppState,
     sw: f32,
     sh: f32,
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
+    pip_cam: Option<(f32, f32)>,
 ) -> WorldInstances {
     let hover = cursor.hover;
     let terrain_started = Instant::now();
@@ -219,14 +245,7 @@ pub(super) fn build_world_instances(
         None
     };
     let is_3d = state.match_state.input.camera_3d.enabled;
-    let fps_pip_active = is_3d
-        && state.match_state.input.camera_3d.fps_active
-        && state.match_state.input.camera_3d.fps_hud_radar_visible;
-    let pip_cam = fps_pip_active.then(|| {
-        let rw = state.render_width() as f32;
-        let rh = state.render_height() as f32;
-        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw, rh)
-    });
+    let fps_pip_active = is_3d && pip_cam.is_some();
     let terrain = if (!is_3d || fps_pip_active)
         && let Some(grid) = &state.match_state.match_presentation.terrain_grid
     {
@@ -316,7 +335,7 @@ pub(super) fn build_world_instances(
             &own_order
         }
     };
-    let mut planned_objects = Vec::new();
+    let mut planned_objects = super::draw_plan_lowering::PlannedObjects::default();
     let mut bodies = Vec::new();
     instances::build_overlay_instances(
         state,
@@ -423,23 +442,29 @@ pub(super) fn build_world_instances(
             let slot = match member.kind {
                 ObjectKind::Record { slot, span } if window.reaches(span) => slot,
                 ObjectKind::Record { slot, .. } => {
-                    debug_assert!(
-                        frame
+                    // The cross-check runs the visitors on the passed-by
+                    // object into a scratch list: debug builds only.
+                    if cfg!(debug_assertions) {
+                        let draws_nothing = frame
                             .record_at(slot)
                             .zip(instances::layer_draw_band(member.layer))
                             .is_none_or(|(entity, band)| {
-                                let mut scratch = Vec::new();
+                                let mut scratch =
+                                    super::draw_plan_lowering::PlannedObjects::default();
                                 if let Some(visit) = units.as_mut() {
-                                    visit(&mut scratch, entity, band);
+                                    visit(&mut scratch, entity, band, shp_cargo(&mut shp));
                                 }
                                 if let Some(visit) = shp.as_mut() {
-                                    visit(&mut scratch, entity);
+                                    visit(instances::ShpDraw::Member(&mut scratch), entity);
                                 }
                                 scratch.is_empty()
-                            }),
-                        "object {} was passed by but draws",
-                        member.id
-                    );
+                            });
+                        assert!(
+                            draws_nothing,
+                            "object {} was passed by but draws",
+                            member.id
+                        );
+                    }
                     continue;
                 }
                 ObjectKind::Debris => {
@@ -461,11 +486,12 @@ pub(super) fn build_world_instances(
             ) else {
                 continue;
             };
+            // A Carryall's SHP cargo draws inside the Carryall's draw.
             if let Some(visit) = units.as_mut() {
-                visit(objects, entity, band);
+                visit(objects, entity, band, shp_cargo(&mut shp));
             }
             if let Some(visit) = shp.as_mut() {
-                visit(objects, entity);
+                visit(instances::ShpDraw::Member(objects), entity);
             }
         }
     }
@@ -526,17 +552,13 @@ pub(super) fn build_world_instances(
         // Prepare slot binding/light pieces without querying the shared FPS
         // latch. Each Anim's retained Display encounter admits and appends its
         // pieces; preparation shares that encounter's view.
-        let mut building_anim_instances = Vec::new();
+        let mut prepared_building_anims = super::draw_plan_lowering::PlannedObjects::default();
         instances::build_building_anim_instances(
             state,
             input.tactical_admission(),
-            &mut building_anim_instances,
+            &mut prepared_building_anims,
             display_order,
         );
-        let prepared_building_anims = building_anim_instances
-            .into_iter()
-            .map(|parent| (parent.parent.id, parent))
-            .collect();
         particle_draws = instances::build_display_effect_instances(
             input,
             &mut planned_objects,
@@ -565,7 +587,7 @@ pub(super) fn build_world_instances(
                 palette,
                 planned_objects.iter().map(|parent| parent.parent.id),
             );
-        for parent in &mut planned_objects {
+        for parent in planned_objects.iter_mut() {
             parent.brackets = brackets.remove(&parent.parent.id);
         }
     }
@@ -592,7 +614,7 @@ pub(super) fn build_world_instances(
             .as_ref(),
     ) {
         let speech_wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-        for parent in &mut planned_objects {
+        for parent in planned_objects.iter_mut() {
             parent.status = frame.object(parent.parent.id).map(|entity| {
                 let mut status = crate::app::presentation::ui_overlays::techno_extras_for_parent(
                     sim,
@@ -613,6 +635,58 @@ pub(super) fn build_world_instances(
                     state.health_bar_mode(),
                 );
                 status.group = group_labels.remove(&parent.parent.id).unwrap_or_default();
+                // VERA convenience status rows (reload / unit repair): built
+                // here because the GAME.FNT atlas lives on the renderer. The
+                // texts are formatted here from facts captured with the frame,
+                // with the glyph geometry. Uses the same
+                // health-bar visibility admission the pips already passed.
+                // Only the local house and its allies: an enemy's row is
+                // never drawn, even when its body is in view.
+                let viewer_allied = local_owner.as_deref().is_some_and(|viewer| {
+                    crate::map::houses::is_allied_with(
+                        sim.house_alliances().as_map(),
+                        viewer,
+                        sim.interner().resolve(entity.owner()),
+                    )
+                });
+                // Buildings' convenience rows (repair/reload) are drawn once
+                // by build_building_status_instances, which owns the building
+                // status anchor. Drawing them here as well produced two repair
+                // countdowns over a captured-and-repairing neutral building.
+                // This TechnoExtras path is for foot/air units only.
+                if convenience_info_lines_admitted(
+                    state.match_state.match_presentation.convenience_help,
+                    viewer_allied,
+                    entity.category(),
+                ) {
+                    let font = &state.renderer.bit_font;
+                    let camera = [
+                        state.match_state.input.camera_x,
+                        state.match_state.input.camera_y,
+                    ];
+                    let coord = entity.hud.get_coords;
+                    let (base_x, base_y) =
+                        crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+                    let tint = [1.0_f32, 1.0, 1.0];
+                    let line_height = font.cell_height() as f32 + 2.0;
+                    for (row, text) in entity.hud.info_lines().enumerate() {
+                        let origin = [base_x - 4.0, base_y + 10.0 + row as f32 * line_height];
+                        let measure = font.compute_text_rect(
+                            &text,
+                            [
+                                (origin[0] - camera[0]).round() as i32,
+                                (origin[1] - camera[1]).round() as i32,
+                            ],
+                            0x149,
+                            [4, 2],
+                        );
+                        status.info_text.push(
+                            crate::app::presentation::ui_overlays::status_text_instances(
+                                font, &text, origin, measure, camera, tint,
+                            ),
+                        );
+                    }
+                }
                 // Phobos DigitalDisplay: built here because the GAME.FNT atlas
                 // lives on the renderer; the value/position owner is
                 // presentation::digital_display.
@@ -737,18 +811,42 @@ pub(super) fn build_world_instances(
             });
         }
     }
+    // Only the admitted, fog-filtered parents with actual visible health
+    // pips get an affiliation mark. Submit once, after world resampling.
+    let mut tags = crate::app::presentation::ui_overlays::TacticalTags::new(state);
+    if let (Some(rt), Some(frame)) = (
+        state.match_state.sim_runtime.presentation(), state.match_state.sim_runtime.frame(),
+    ) {
+        let sim = &rt.simulation;
+        if is_3d {
+            tags.crew_bearings(state, sim, frame);
+        } else {
+            let viewer = local_owner.as_deref().and_then(|name| sim.interner().get(name));
+            let mut pilots = crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame);
+            for parent in planned_objects.iter() {
+                let id = parent.parent.id;
+                let show_bar = parent.status.as_ref().is_some_and(|status| !status.fills.is_empty());
+                let pilot = pilots.remove(&id);
+                if (show_bar || pilot.is_some()) && let Some(obj) = frame.object(id) {
+                    tags.add(sim, viewer, obj, &rt.resources.rules, &state.renderer.bit_font,
+                        pilot.as_deref(), show_bar);
+                }
+            }
+        }
+    }
     // Native +99 is set before a Building's body opportunity, independently
     // of successful pixels. Empty body frames still have a retained parent.
     let building_body_opportunities = planned_objects
         .iter()
-        .filter(|parent| parent.building_pieces.is_some())
+        .filter(|parent| parent.is_building())
         .map(|parent| parent.parent.id)
         .collect();
     let building_status_text = build_building_status_instances(state, &building_body_opportunities);
     let mut object_layers = super::draw_plan_lowering::lower_object_instances(planned_objects);
     let mut fogged_objects = instances::build_fogged_instances(state);
-    // Bit_Blit seeds a raw frame from its rect clipped to the view
-    // (`native_z::Z_GRADIENT_RAW_FRAME_FLAG`), which ends this far down.
+    // Bit_Blit seeds a raw frame, and a Unit composite, from its rect clipped
+    // to the view (`native_z::Z_GRADIENT_RAW_FRAME_FLAG`,
+    // `native_z::unit_composite`), which ends this far down.
     let view_height = crate::app::input::camera::tactical_view_height(state);
     for instance in object_layers
         .iter_mut()
@@ -756,7 +854,9 @@ pub(super) fn build_world_instances(
         .chain(&mut fogged_objects.instances)
         .chain(&mut cell_bodies)
     {
-        if instance.z_gradient & crate::render::native_z::Z_GRADIENT_RAW_FRAME_FLAG != 0 {
+        if instance.z_gradient & crate::render::native_z::Z_GRADIENT_RAW_FRAME_FLAG != 0
+            || crate::render::native_z::unit_composite(instance.z_gradient)
+        {
             instance.draw_state.fx_params[3] = view_height;
         }
     }
@@ -765,8 +865,8 @@ pub(super) fn build_world_instances(
     let cell_sparkles: Vec<SpriteInstance> = build_pixel_fx_sparkle_instances(state, sw, sh);
 
     // One-time first-frame statistics.
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
         let total_grid: usize = state
             .match_state
             .match_presentation
@@ -783,9 +883,10 @@ pub(super) fn build_world_instances(
                 .map(|layer| layer.instances.len())
                 .sum::<usize>(),
         );
-    }
+    });
 
     WorldInstances {
+        identity: tags.stamps,
         terrain,
         cell_bodies,
         cell_body_draws,
@@ -1098,7 +1199,7 @@ pub(super) fn update_minimap(state: &mut AppState, local_owner: &Option<String>)
                     view.fog(),
                     view.house_alliances(),
                     full_visibility,
-                    view.session().game_mode_nonzero(),
+                    view.control_projection(),
                     Some(&runtime.resources.rules),
                     Some(view.interner()),
                     view.overlay_grid(),
@@ -1205,9 +1306,19 @@ pub(super) fn build_ui_instances(
             tactical_line_calls.push(TacticalLineCall::Designation { id, coords, style });
         }
     };
-    let ground_strokes = ferry_lines::build_rings(state, view);
+    let mut ground_strokes = ferry_lines::build_rings(state, view);
+    // Active AI directive area circles and the pending pick's hover preview,
+    // on the same finished-ground pass as the ferry's rings.
+    ground_strokes.extend(super::ai_order_markers::build_ground_strokes(
+        state, view, wall_ms,
+    ));
     let (mut target_line, planning_highlights) = planning_lines::build(state, view, wall_ms);
     target_line.extend(ferry_lines::build_paths(state, view, wall_ms));
+    // Unit lock frames and area centre crosses draw after the ground/objects,
+    // so a moving target stays readable above its sprite.
+    target_line.extend(super::ai_order_markers::build_target_lines(
+        state, view, wall_ms,
+    ));
     let action_lines = crate::app::presentation::target_lines::build_target_line_strokes(
         &state.match_state.match_presentation.target_lines,
         state.match_state.input.planning.active(),
@@ -1455,7 +1566,16 @@ fn build_placement_ghost(
 
 /// Build sidebar UI instances: chrome, cameos, text, minimap, viewport rect, radar animation.
 pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances {
-    let view = current_sidebar_view(state).cloned();
+    // Nothing below changes the retained view; the minimap build and the
+    // font raster switches write other fields, so the view is read again
+    // after each instead of being copied.
+    let view_revision = current_sidebar_view(state).map(|_| {
+        state
+            .match_state
+            .match_presentation
+            .sidebar_projection
+            .view_revision()
+    });
     let minimap_rect = active_minimap_screen_rect(state);
     let (tactical_w, tactical_h) = crate::app::input::camera::tactical_viewport_size(state);
     let tactical_center_cell = crate::app::input::camera::tactical_centre_cell(state);
@@ -1466,7 +1586,7 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
     // SidebarClass::BlitToScreen @ 0x006A70E0 translates that retained surface
     // to the right-sidebar destination without changing the copied extent.
     // The live view panel is the corresponding outer UI-scaled screen frame.
-    let sidebar_surface = view.as_ref().map(|view| {
+    let sidebar_surface = current_sidebar_view(state).map(|view| {
         [
             view.panel_rect.x,
             view.panel_rect.y,
@@ -1478,7 +1598,7 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
     // Only show minimap when radar is online (or no radar_anim = legacy fallback).
     let minimap_visible = crate::app::presentation::sidebar_render::minimap_shown(state);
 
-    let (minimap, viewport_rect, content_boundary) = if minimap_visible {
+    let (minimap, mut viewport_rect, content_boundary) = if minimap_visible {
         match &mut state.match_state.match_presentation.minimap {
             Some(mm) => {
                 let minimap = vec![mm.build_minimap_instance_in_rect(
@@ -1525,8 +1645,32 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
         (Vec::new(), Vec::new(), Vec::new())
     };
 
+    // Active AI directive over the sidebar radar. The dots go through the
+    // generated-primary projection, so they land on the same pixels the
+    // radar picture does and clip at its letterbox margins.
+    if minimap_visible
+        && let Some(minimap_renderer) = state.match_state.match_presentation.minimap.as_ref()
+    {
+        viewport_rect.extend(
+            super::ai_order_markers::build_minimap_marker_instances(
+                state,
+                minimap_renderer,
+                [
+                    minimap_rect.x,
+                    minimap_rect.y,
+                    minimap_rect.w,
+                    minimap_rect.h,
+                ],
+                [
+                    state.match_state.input.camera_x,
+                    state.match_state.input.camera_y,
+                ],
+            ),
+        );
+    }
+
+    let view = current_sidebar_view(state);
     let mut chrome = view
-        .as_ref()
         .map(|v| build_sidebar_chrome_instances(state, v))
         .unwrap_or_default();
     // The pictures of the buttons the side's layout adds to the sidebar draw
@@ -1540,14 +1684,13 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
         ],
     ));
     // The observer's strip draws over the strip's tiles from the same atlas.
-    if let Some(v) = view.as_ref() {
+    if let Some(v) = view {
         chrome.extend(
             crate::app::presentation::sidebar_build::build_observer_strip_instances(state, v),
         );
     }
     // The bottom bar draws into a surface of its own.
     let mut command_bar = view
-        .as_ref()
         .map(|_| build_command_bar_instances(state))
         .unwrap_or_default();
     // The smooth sidebar's chrome copy packs the pieces apart from the atlas.
@@ -1605,12 +1748,10 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
         crate::render::sidebar_text::native_radar_outline_color(theme)
     };
     let cameo_layers = view
-        .as_ref()
         .map(|v| build_sidebar_cameo_instances(state, v, status_labels))
         .unwrap_or_default();
     #[cfg(feature = "phobos")]
     let sw_sidebar = view
-        .as_ref()
         .map(|_| {
             crate::app::presentation::sw_sidebar_build::build(state, status_labels, ready_tint)
         })
@@ -1621,18 +1762,15 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
             .raster()
             .unwrap_or(crate::render::bit_font::TextRaster::NATIVE),
     );
+    let view = current_sidebar_view(state);
     let mut text_layers = view
-        .as_ref()
         .map(|v| build_sidebar_text_instances(state, v, status_labels, ready_tint))
         .unwrap_or_default();
     // Credits counter shares the GAME.FNT sidebar-text layer: gamemd draws it
     // with the same BitFont on the sidebar surface, in the same packed side
     // text colour as the cameo labels.
     let layout_spec = state.match_state.match_presentation.sidebar_layout_spec;
-    if let Some(v) = view
-        .as_ref()
-        .filter(|_| layout_spec.shows(crate::ui::sidebar::SidebarPart::Money))
-    {
+    if let Some(v) = view.filter(|_| layout_spec.shows(crate::ui::sidebar::SidebarPart::Money)) {
         let theme = crate::app::presentation::sidebar_render::current_sidebar_theme(state);
         text_layers.status.extend(
             crate::app::presentation::sidebar_text::build_sidebar_credits_instances(
@@ -1643,7 +1781,7 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
                 crate::app::presentation::sidebar_render::current_sidebar_chrome(state)
                     .and_then(|atlas| atlas.top_strip_thin)
                     .map_or(layout_spec.sidebar_width, |plate| plate.pixel_size[0]),
-                &crate::app::frontend::shell_pass::resolve_csf(state, "TXT_TIME_FORMAT_HOURS"),
+                &state.csf_text("TXT_TIME_FORMAT_HOURS"),
                 crate::app::presentation::sidebar_text::credits_tint(theme),
                 [
                     state.match_state.input.camera_x,
@@ -1728,7 +1866,7 @@ pub(super) fn build_sidebar_instances(state: &mut AppState) -> SidebarInstances 
         viewport_rect,
         content_boundary,
         radar_anim,
-        view,
+        view_revision,
     }
 }
 
@@ -1791,5 +1929,45 @@ mod tests {
 
         assert_eq!(result, None);
         assert_eq!(looked_up, vec![selected]);
+    }
+
+    #[test]
+    fn techno_extras_drops_building_rows_so_repair_countdown_draws_once() {
+        use crate::map::entities::EntityCategory;
+        // A captured-and-repairing neutral building is now friendly and has
+        // info lines; the building-status path owns its row, so this path must
+        // not draw a second one.
+        assert!(!convenience_info_lines_admitted(
+            true,
+            true,
+            EntityCategory::Structure,
+        ));
+        // Units and aircraft still get their reload row here.
+        assert!(convenience_info_lines_admitted(
+            true,
+            true,
+            EntityCategory::Unit,
+        ));
+        assert!(convenience_info_lines_admitted(
+            true,
+            true,
+            EntityCategory::Infantry,
+        ));
+        assert!(convenience_info_lines_admitted(
+            true,
+            true,
+            EntityCategory::Aircraft,
+        ));
+        // Existing gates still hold for the other cases.
+        assert!(!convenience_info_lines_admitted(
+            false,
+            true,
+            EntityCategory::Unit,
+        ));
+        assert!(!convenience_info_lines_admitted(
+            true,
+            false,
+            EntityCategory::Unit,
+        ));
     }
 }

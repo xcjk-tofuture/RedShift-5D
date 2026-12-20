@@ -35,7 +35,7 @@ use crate::rules::ruleset::{CountryIdx, GeneralRules};
 use crate::rules::team_ai_ini::TeamAiDefinitionSource;
 use crate::sim::intern::InternedId;
 use crate::sim::timer::CdTimer;
-use crate::util::native_x87::{NativeF64Bits, X87Chop53, X87Ordering};
+use crate::util::native_x87::{MaskedX87Chop53, MaskedX87Ordering, NativeF64Bits};
 
 mod actions;
 mod follow_friendlies;
@@ -127,7 +127,7 @@ pub struct TeamTypeDefinition {
 
 /// The TeamType's other INI fields, beside the definition, and where it was
 /// defined.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamTypeIniMetadata {
     /// ReadHouseType475540 called by6F1090; GetHouse6F2070 resolves it.
     #[serde(default)]
@@ -350,37 +350,39 @@ impl AiTriggerTrackRecord {
     ///   TrackRecordCoefficient))`, then `n` grows by one;
     ///
     /// where `n` is the attempts and `s` the successes (the adjustment is 0
-    /// while `n <= 0`), and `w'` is stored as a double and clamped: below
-    /// `min` it becomes `min`, above `max` it becomes `max`
-    /// (`TEST AH,0x41`, so an unordered compare keeps it).
+    /// while `n <= 0`), and `w'` is stored as a double (`FST`) and clamped:
+    /// `w'` below `min` or unordered with it (`FCOMP`, `TEST AH,0x1`) becomes
+    /// `min`; the stored weight above `max` (`TEST AH,0x41`, so an unordered
+    /// compare keeps it) becomes `max`.
+    ///
+    /// Exceptions are masked: an infinite Rules double (the three keys are
+    /// ReadDouble into binary64, so about `1.8e308` and up, e.g. `1e309`, in
+    /// the INI), the infinite weight it gives and the NaN an infinity times
+    /// zero gives flow through the same instructions instead of trapping.
     fn record(
         &mut self,
         succeeded: bool,
         bounds: [NativeF64Bits; 2],
         rules: &AiTriggerFeedbackRules,
     ) {
-        type X = X87Chop53;
-        let load = |bits: NativeF64Bits| {
-            X::load_f64(bits).expect("AI trigger weights and Rules deltas are finite")
-        };
+        type X = MaskedX87Chop53;
         let zero = X::load_i32(0);
         let mut adjustment = zero;
         if self.attempts > 0 {
             let attempts = X::load_i32(self.attempts);
-            let ratio =
-                X::div(X::load_i32(self.successes), attempts).expect("attempts is positive");
-            let mut record = X::sub(ratio, load(NativeF64Bits::HALF));
+            let ratio = X::div(X::load_i32(self.successes), attempts);
+            let mut record = X::sub(ratio, X::load_f64(NativeF64Bits::HALF));
             if !succeeded {
-                record = X::mul(record, load(rules.track_record_coefficient));
+                record = X::mul(record, X::load_f64(rules.track_record_coefficient));
             }
             let product = X::mul(attempts, record);
-            // `FCOM 0.0`: success keeps a product that is not below zero
-            // (`TEST AH,0x1`), failure one that is below or equal
-            // (`TEST AH,0x41`).
+            // `FCOM 0.0`: success keeps a product that is above or equal to
+            // zero (`TEST AH,0x1`), failure one that is below, equal or
+            // unordered (`TEST AH,0x41`).
             let keep = match X::compare(product, zero) {
-                X87Ordering::Less => !succeeded,
-                X87Ordering::Equal => true,
-                X87Ordering::Greater => succeeded,
+                MaskedX87Ordering::Equal => true,
+                MaskedX87Ordering::Greater => succeeded,
+                MaskedX87Ordering::Less | MaskedX87Ordering::Unordered => !succeeded,
             };
             if keep {
                 adjustment = product;
@@ -391,13 +393,20 @@ impl AiTriggerTrackRecord {
         } else {
             rules.failure_weight_delta
         };
-        let weight = X::add(X::add(load(delta), load(self.weight)), adjustment);
-        self.weight = X::store_f64(weight).expect("an AI trigger weight stays finite");
+        let weight = X::add(
+            X::add(X::load_f64(delta), X::load_f64(self.weight)),
+            adjustment,
+        );
+        self.weight = X::store_f64_masked_chop(weight);
         let [minimum, maximum] = bounds;
-        if X::compare(load(self.weight), load(minimum)) == X87Ordering::Less {
+        if matches!(
+            X::compare(weight, X::load_f64(minimum)),
+            MaskedX87Ordering::Less | MaskedX87Ordering::Unordered
+        ) {
             self.weight = minimum;
         }
-        if X::compare(load(self.weight), load(maximum)) == X87Ordering::Greater {
+        if X::compare(X::load_f64(self.weight), X::load_f64(maximum)) == MaskedX87Ordering::Greater
+        {
             self.weight = maximum;
         }
         if succeeded {
@@ -568,7 +577,7 @@ pub struct TeamScriptState {
     members: Vec<TeamMember>,
     /// `+0x88`: the members counted against each TaskForce entry, which
     /// `Add_Member` raises for the first entry of the member's type.
-    slot_counts: [i32; 6],
+    slot_counts: [i32; TASK_FORCE_SLOTS],
     /// `+0x84`: the team succeeded (script action 49). Its destruction then
     /// counts as its AI triggers' success.
     succeeded: bool,
@@ -824,6 +833,10 @@ impl<'de> Deserialize<'de> for MemberTeams {
     }
 }
 
+/// The TaskForce entries a team counts (`TeamClass+0x88`, six dwords); the
+/// TaskForce reader (`rules::team_ai_ini`) reads keys 0 to 5 only.
+pub(crate) const TASK_FORCE_SLOTS: usize = 6;
+
 /// Owns resolved TeamType/TaskForce/ScriptType definitions and live TeamClass
 /// state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -865,9 +878,34 @@ pub struct TeamScriptVm {
     /// destructor, not its Limbo or UnInit.
     #[serde(default)]
     rejoin_team: BTreeMap<u64, u64>,
+    /// Scratch for a script action's copy of a team's member ids
+    /// ([`Self::copy_members`]), kept so the walks allocate once
+    /// per match instead of once per team per step. Empty between walks;
+    /// saves and the state hash leave it out.
+    #[serde(skip)]
+    member_ids: Vec<u64>,
 }
 
 impl TeamScriptVm {
+    /// Team `team_id`'s member ids in list order (none for a missing team),
+    /// copied for a walk whose callbacks can change the list: a member's
+    /// join, move or death. The copy is the VM's scratch buffer, taken out
+    /// here; hand it back with [`Self::restore_member_ids`]. A walk reached
+    /// from inside another finds the scratch taken and makes its own copy.
+    pub(crate) fn copy_members(&mut self, team_id: u64) -> Vec<u64> {
+        let mut ids = std::mem::take(&mut self.member_ids);
+        if let Some(team) = self.teams.get(&team_id) {
+            ids.extend(team.members());
+        }
+        ids
+    }
+
+    /// Take back the buffer [`Self::copy_members`] lent, emptied.
+    pub(crate) fn restore_member_ids(&mut self, mut ids: Vec<u64>) {
+        ids.clear();
+        self.member_ids = ids;
+    }
+
     pub fn register_script(&mut self, definition: TeamScriptDefinition) {
         if !self.scripts.contains_key(&definition.id) {
             self.script_order.push(definition.id);
@@ -1073,6 +1111,23 @@ impl TeamScriptVm {
         needed
     }
 
+    /// TaskForce `id`'s entries; none for a TaskForce that did not resolve.
+    pub(crate) fn task_force_entries_of(&self, id: InternedId) -> &[TeamTaskForceEntry] {
+        self.task_forces
+            .get(&id)
+            .map_or(&[], |task_force| &task_force.entries)
+    }
+
+    /// Entry `index` of TaskForce `id`, for a walk whose body takes the
+    /// simulation.
+    pub(crate) fn task_force_entry(
+        &self,
+        id: InternedId,
+        index: usize,
+    ) -> Option<TeamTaskForceEntry> {
+        self.task_force_entries_of(id).get(index).copied()
+    }
+
     /// The TaskForce of TeamType `team_type_id`, if it resolved.
     pub fn task_force_of(&self, team_type_id: InternedId) -> Option<&TeamTaskForceDefinition> {
         let team_type = self.team_types.get(&team_type_id)?;
@@ -1218,6 +1273,21 @@ impl TeamScriptVm {
         team.team_type_id
             .and_then(|id| self.team_type_ini.get(&id))
             .is_some_and(|metadata| metadata.transports_return_on_unload)
+    }
+
+    /// A restored save's TaskForces: a team indexes its slot counts by entry
+    /// position, so a saved TaskForce with more entries than
+    /// [`TASK_FORCE_SLOTS`] can only come from a damaged save. Members are
+    /// not required to be live: `PointerExpired` drops only a team's head.
+    pub(crate) fn validate_restored_task_forces(&self) -> Result<(), &'static str> {
+        if self
+            .task_forces
+            .values()
+            .any(|task_force| task_force.entries.len() > TASK_FORCE_SLOTS)
+        {
+            return Err("a TaskForce has more entries than a team has slots");
+        }
+        Ok(())
     }
 
     /// The team's TaskForce entries, none for a team without a TeamType.
@@ -1483,7 +1553,7 @@ impl TeamScriptVm {
             team.altered.hash(hasher);
             team.just_altered.hash(hasher);
             team.suspended.hash(hasher);
-            team.members().collect::<Vec<u64>>().hash(hasher);
+            hash_member_ids(team.members.len(), team.members(), hasher);
             // The retired target and per-type counts, always empty.
             None::<u64>.hash(hasher);
             Vec::<(TeamMemberTypeIdentity, u32)>::new().hash(hasher);
@@ -1737,9 +1807,47 @@ mod recruit_oracle_tests;
 pub(crate) mod reinforcements_tests;
 #[cfg(all(test, tests_sim_t_z))]
 mod type_conversion_tests;
+#[cfg(all(test, tests_sim_t_z))]
+mod vera_only_distance_tests;
+
+/// Hash `count` member ids as the `Vec<u64>` they were once copied into
+/// hashes: the count, then every id's bytes in one write. A team of up to
+/// [`INLINE_MEMBER_IDS`] members is laid out on the stack; a larger one, which
+/// no retail TaskForce makes, is laid out on the heap.
+fn hash_member_ids(count: usize, ids: impl Iterator<Item = u64>, hasher: &mut impl Hasher) {
+    count.hash(hasher);
+    if count <= INLINE_MEMBER_IDS {
+        let mut bytes = [0u8; INLINE_MEMBER_IDS * 8];
+        for (slot, id) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(ids) {
+            *slot = id.to_ne_bytes();
+        }
+        hasher.write(&bytes[..count * 8]);
+    } else {
+        let bytes: Vec<u8> = ids.flat_map(u64::to_ne_bytes).collect();
+        hasher.write(&bytes);
+    }
+}
+
+/// VERA's own bound for [`hash_member_ids`]'s stack layout.
+const INLINE_MEMBER_IDS: usize = 64;
 
 #[cfg(all(test, tests_sim_t_z))]
 mod tests {
+    /// The member fold feeds the state hasher what hashing a `Vec<u64>` of
+    /// the members fed it, on either side of the stack layout's bound.
+    #[test]
+    fn member_ids_hash_as_their_vec() {
+        use std::hash::{Hash, Hasher};
+        for count in [0, 3, super::INLINE_MEMBER_IDS, super::INLINE_MEMBER_IDS + 1] {
+            let ids: Vec<u64> = (0..count as u64).map(|i| i * 0x0101_0101 + 7).collect();
+            let mut folded = crate::util::state_hasher::StateHasher::new();
+            super::hash_member_ids(count, ids.iter().copied(), &mut folded);
+            let mut copied = crate::util::state_hasher::StateHasher::new();
+            ids.hash(&mut copied);
+            assert_eq!(folded.finish(), copied.finish(), "{count} members");
+        }
+    }
+
     /// The bits beside the member map answer "none" only for an id the map
     /// does not hold: a removal leaves the bit, a load rebuilds the bits,
     /// and an id past the bits is asked of the map.
@@ -1767,6 +1875,7 @@ mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
 
+    use crate::rules::rule_policy::RulePolicy;
     use crate::rules::ruleset::RuleSet;
     use crate::rules::team_ai_ini::TeamAiIniRegistry;
     use crate::sim::intern::StringInterner;
@@ -2029,7 +2138,8 @@ mod tests {
              [AITriggerTypes]\nAT=Trigger,TT1,British,2,4,E1,{comparison},40,10,40,1,0,1,0,TT2,1,0,1\n"
         ));
         let map = IniFile::from_str("[TaskForces]\n0=TF1\n[TF1]\n0=-2,E1\nGroup=9\n");
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &map, true);
+        let registry =
+            TeamAiIniRegistry::from_sources(&fixed, &map, RulePolicy::stock_multiplayer());
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2186,7 +2296,11 @@ mod tests {
              AT2=Threshold up,UP,<all>,99,0,<none>,{comparison},1,1,1,1,0,1,0,<none>,1,1,1\n\
              AT3=Missing default,DEFAULTED,<all>,99,0,<none>,{comparison},1,1,1,1,0,1,0,<none>,1,1,1\n"
         ));
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2212,7 +2326,11 @@ mod tests {
             "an omitted TechLevel keeps the native constructor value in nonzero modes"
         );
 
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), false);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_campaign(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -2268,7 +2386,11 @@ mod tests {
              [BUILDING_TF]\n0=1,BLD\n\
              [DUP_TF]\n0=1,DUP\n",
         );
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2389,7 +2511,11 @@ mod tests {
             "[AITriggerTypes]\n\
              AT=Duplicate,<none>,<all>,0,0,DUP,{comparison},1,1,1,1,0,1,0,<none>,1,1,1\n"
         ));
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2436,7 +2562,11 @@ mod tests {
              [ScriptTypes]\n0=FIRST_SCRIPT\n[FIRST_SCRIPT]\n0=2,0\n\
              [TaskForces]\n0=FIRST_TF\n[FIRST_TF]\n0=1,E1\n",
         );
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2479,7 +2609,11 @@ mod tests {
         .expect("minimal rules");
         let fixed =
             IniFile::from_str("[TaskForces]\n0=PARTIAL_TF\n[PARTIAL_TF]\n0=1,E1\n1=2,GHOST\n");
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2522,7 +2656,8 @@ mod tests {
              [TaskForces]\n0=LATER_TF\n1=EARLIER_TF\n\
              [EARLIER_TF]\n0=1,E1\n[LATER_TF]\n0=2,E1\n",
         );
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &map, true);
+        let registry =
+            TeamAiIniRegistry::from_sources(&fixed, &map, RulePolicy::stock_multiplayer());
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2567,7 +2702,11 @@ mod tests {
              [ScriptTypes]\n0=FIRST_SCRIPT\n[FIRST_SCRIPT]\n0=2,0\n\
              [TaskForces]\n0=FIRST_TF\n[FIRST_TF]\n0=1,E1\n",
         );
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2604,7 +2743,11 @@ mod tests {
         .expect("minimal rules");
         let fixed =
             IniFile::from_str("[TeamTypes]\n0=ONLY\n[ONLY]\nScript=NONE\nTaskForce=<NONE>\n");
-        let registry = TeamAiIniRegistry::from_sources(&fixed, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &fixed,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2649,7 +2792,11 @@ mod tests {
         let aimd = IniFile::from_bytes(&aimd_bytes).expect("parse aimd.ini");
         let rules_ini = IniFile::from_bytes(&rules_bytes).expect("parse rulesmd.ini");
         let rules = RuleSet::from_ini(&rules_ini).expect("load retail rules");
-        let registry = TeamAiIniRegistry::from_sources(&aimd, &IniFile::from_str(""), true);
+        let registry = TeamAiIniRegistry::from_sources(
+            &aimd,
+            &IniFile::from_str(""),
+            RulePolicy::stock_multiplayer(),
+        );
         let mut interner = StringInterner::new();
         let (vm, diagnostics) = TeamScriptVm::from_ini_registry(&registry, &mut interner, &rules);
 
@@ -2771,8 +2918,11 @@ mod tests {
             "every game-mode-nonzero retail AITrigger threshold must match the native oracle"
         );
 
-        let zero_mode_registry =
-            TeamAiIniRegistry::from_sources(&aimd, &IniFile::from_str(""), false);
+        let zero_mode_registry = TeamAiIniRegistry::from_sources(
+            &aimd,
+            &IniFile::from_str(""),
+            RulePolicy::stock_campaign(),
+        );
         let mut zero_mode_interner = StringInterner::new();
         let (zero_mode_vm, zero_mode_diagnostics) =
             TeamScriptVm::from_ini_registry(&zero_mode_registry, &mut zero_mode_interner, &rules);

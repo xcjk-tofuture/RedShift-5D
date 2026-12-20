@@ -191,7 +191,7 @@ fn a_crush_charge_takes_the_per_cell_range_stop() {
         crate::sim::movement::PerCellReason::Arrival,
         &rules,
         None,
-        crate::sim::world::FrameEffects::default(),
+        &mut crate::sim::world::FrameEffects::default(),
     )
     .unwrap();
     let entity = sim.substrate.entities.get(rhino).unwrap();
@@ -200,5 +200,49 @@ fn a_crush_charge_takes_the_per_cell_range_stop() {
     assert_eq!(
         sim.unit_approach_head(rhino, &rules),
         Some(NavTargetRef::object(gi))
+    );
+}
+
+#[test]
+fn skirmish_tactical_ai_crusher_charges_and_skips_range_stop_for_crushable_infantry() {
+    let Some(rules) = retail_unlayered_rules() else {
+        return;
+    };
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x7414E1);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Skirmish);
+    let rhino = spawn(&mut sim, &rules, "HTNK", "Russians", (10, 10));
+    let gi = spawn(&mut sim, &rules, "E1", "Americans", (14, 10));
+    target(&mut sim, rhino, gi);
+    start_mission(&mut sim, rhino, MissionType::Attack);
+
+    // Without tactical_ai, a Rhino 4 cells away shoots from range instead of charging.
+    assert_eq!(sim.unit_approach_head(rhino, &rules), None);
+
+    // With tactical_ai enabled on the AI house, it charges the crushable GI and ignores cannon range stop.
+    let russians = sim.interner.intern("Russians");
+    crate::sim::ai_base_building::expansion::set_tactical_ai(&mut sim, russians, true);
+    assert_eq!(
+        sim.unit_approach_head(rhino, &rules),
+        Some(NavTargetRef::object(gi))
+    );
+    set_nav_com(&mut sim, rhino, NavTargetRef::object(gi));
+    sim.per_cell_process(
+        rhino,
+        crate::sim::movement::PerCellReason::Arrival,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        sim.substrate
+            .entities
+            .get(rhino)
+            .unwrap()
+            .navigation
+            .nav_com(),
+        Some(NavTargetRef::object(gi)),
+        "tactical AI crusher keeps its crush charge instead of stopping at cannon range"
     );
 }

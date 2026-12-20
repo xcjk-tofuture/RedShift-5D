@@ -1,0 +1,32 @@
+[Unit]
+Description=VERA20k playtest lobby
+After=network.target vera20k-relay.service
+Wants=vera20k-relay.service
+
+[Service]
+Type=exec
+User=vera20k-lobby
+Group=vera20k-lobby
+WorkingDirectory=/opt/vera20k/lobby
+StateDirectory=vera20k-lobby
+StateDirectoryMode=0700
+UMask=0077
+Environment=VERA_ACCOUNT_DB=/var/lib/vera20k-lobby/accounts.sqlite
+EnvironmentFile=/etc/vera20k/lobby.env
+LoadCredential=relay-ticket-key:/etc/vera20k/relay-ticket-key
+ExecStart=/opt/vera20k/bin/node --max-old-space-size=160 /opt/vera20k/lobby/server.mjs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=320M
+TasksMax=32
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

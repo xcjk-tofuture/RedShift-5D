@@ -263,6 +263,12 @@ impl SpawnManagerState {
         self.update_timer.resume(frame);
     }
 
+    /// Expire the AI polling gate so an explicit FPS fire click launches
+    /// immediately without waiting for the 10/20-frame background cadence.
+    pub(crate) fn trigger_ai_now(&mut self, frame: i32) {
+        self.update_timer = CdTimer::started(frame, 0);
+    }
+
     /// Ares EMPulse::updateSpawnManager (10063070) on the manager's two
     /// timers, the SpawnTimer (`+0x5C`) then the UpdateTimer (`+0x50`):
     /// `held` pauses each at its time left (0 at least), otherwise each
@@ -569,6 +575,8 @@ trait SpawnHost {
     fn owner_locomotor_swap(&self) -> bool;
     /// The owner type's `MissileSpawn=` (`+0xD68`, `0x006B7392`).
     fn owner_missile_spawn(&self) -> bool;
+    /// VERA-only: a piloted launcher can replenish its spent rocket faster.
+    fn missile_regen_frames(&self, base: i32) -> i32 { base }
     /// `Burst=` of the owner's GetWeapon(0) (vt+0x3F8), `None` without a
     /// WeaponType (`0x006B73DC..0x006B73E2`).
     fn owner_weapon_burst(&self) -> Option<i32>;
@@ -919,8 +927,9 @@ fn pointer_expired(host: &mut impl SpawnHost, expired: u64) {
         if host.child_health(expired) > 0 && !host.child_tracked(expired) && !missile {
             return;
         }
+        let base = manager.regen_rate as i32;
+        let regen = if missile { host.missile_regen_frames(base) } else { base };
         let manager = host.manager();
-        let regen = manager.regen_rate as i32;
         let slot = &mut manager.slots[index];
         slot.spawn = None;
         slot.state = SpawnSlotState::Regenerating;
@@ -1035,13 +1044,12 @@ pub(crate) fn spawn_manager_ai(
     sim: &mut Simulation,
     rules: &RuleSet,
     owner_id: u64,
-    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-    frame_effects: FrameEffects<'_>,
+    frame_effects: &mut FrameEffects<'_>,
 ) {
     if let Some(mut host) = WorldSpawn::new(
         sim,
         owner_id,
-        UninitContext::new(rules, registry).with_effects(frame_effects),
+        UninitContext::new(rules).with_effects(frame_effects),
     ) {
         ai(&mut host);
     }
@@ -1056,17 +1064,23 @@ pub(crate) fn commit_spawn_manager_pool(
     sim: &mut Simulation,
     owner_id: u64,
     rules: &RuleSet,
-    frame_effects: FrameEffects<'_>,
+    frame_effects: &mut FrameEffects<'_>,
 ) {
     let Some(mut host) = WorldSpawn::new(
         sim,
         owner_id,
-        UninitContext::with_rules(rules).with_effects(frame_effects),
+        UninitContext::new(rules).with_effects(frame_effects),
     ) else {
         return;
     };
+    let frame = host.frame();
     for index in 0..host.manager_ref().slots.len() {
-        if host.manager_ref().slots[index].spawn.is_none() {
+        let slot = &host.manager_ref().slots[index];
+        // Respect active `Regenerating` cooldown timers when a spawned Hornet or
+        // missile has been destroyed so dead spawns do not respawn prematurely.
+        if slot.spawn.is_none()
+            && (slot.state != SpawnSlotState::Regenerating || slot.timer.expired(frame))
+        {
             fill_slot(&mut host, index);
         }
     }
@@ -1089,13 +1103,12 @@ pub(crate) fn notify_pointer_expired(
     listener_id: u64,
     expired_id: u64,
     rules: &RuleSet,
-    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-    frame_effects: FrameEffects<'_>,
+    frame_effects: &mut FrameEffects<'_>,
 ) {
     if let Some(mut host) = WorldSpawn::new(
         sim,
         listener_id,
-        UninitContext::new(rules, registry).with_effects(frame_effects),
+        UninitContext::new(rules).with_effects(frame_effects),
     ) {
         pointer_expired(&mut host, expired_id);
     }
@@ -1109,13 +1122,12 @@ pub(crate) fn clear_all_spawn_targets(
     sim: &mut Simulation,
     owner_id: u64,
     rules: &RuleSet,
-    registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
-    frame_effects: FrameEffects<'_>,
+    frame_effects: &mut FrameEffects<'_>,
 ) {
     if let Some(mut host) = WorldSpawn::new(
         sim,
         owner_id,
-        UninitContext::new(rules, registry).with_effects(frame_effects),
+        UninitContext::new(rules).with_effects(frame_effects),
     ) {
         clear_all_targets(&mut host);
     }
@@ -1140,6 +1152,153 @@ pub(crate) fn kill_all_spawns_with_context(
 ) {
     if let Some(mut host) = WorldSpawn::new(sim, owner_id, context) {
         kill_all_spawns(&mut host);
+    }
+}
+
+/// How far above its parent a launched FPS missile may still sit and count
+/// as waiting on its rail. The pause and tilt states hold it at the launch
+/// coordinate and the CMisl raise adds one lepton a frame, so a rocket above
+/// this has lifted off.
+const PRELAUNCH_CLEARANCE_LEPTONS: i32 = 0x100;
+
+impl Simulation {
+    /// FPS move-cancels-launch for a V3, Dreadnought or Boomer.
+    ///
+    /// While the piloted parent is still parked, a click hands the target to
+    /// its spawn manager and the manager launches the real child rockets.
+    /// Driving away in that startup window should cancel the volley instead
+    /// of leaving a rail missile behind. This drops the live and queued
+    /// target, returns the manager to `Idle`, clears its spawn timer and
+    /// limboes every child still in launch startup back into its
+    /// `ReadyDocked` slot with a fresh [`RocketRuntime`], so it does not spend
+    /// `SpawnRegenRate` frames rebuilding.
+    ///
+    /// A child already in `Climb`/`Cruise`/`Dive`, or well clear of the
+    /// parent, has lifted off: the helper leaves the whole volley alone and
+    /// answers `false` so moving never recalls live missiles.
+    ///
+    /// [`RocketRuntime`]: crate::sim::movement::rocket_movement::RocketRuntime
+    pub fn fps_spawner_abort_prelaunch(
+        &mut self,
+        parent_id: u64,
+        rules: &RuleSet,
+        effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let Some(parent) = self.substrate.entities.get(parent_id) else {
+            return false;
+        };
+        let parent_type = self
+            .interner
+            .resolve(parent.type_ref())
+            .to_ascii_uppercase();
+        if !matches!(parent_type.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB") {
+            return false;
+        }
+        let Some(manager) = parent.spawn_manager.as_ref() else {
+            return false;
+        };
+        let frame = self.session.binary_frame() as i32;
+        let terrain = self.resolved_terrain.as_ref();
+        let parent_z = crate::sim::movement::ground_pose::object_world_z_leptons(parent, terrain);
+        let mut waiting = Vec::new();
+        for (index, slot) in manager.slots().iter().enumerate() {
+            if !matches!(
+                slot.state(),
+                SpawnSlotState::InFlight | SpawnSlotState::KamikazeWait
+            ) {
+                continue;
+            }
+            let Some(child_id) = slot.spawn() else {
+                continue;
+            };
+            let Some(child) = self.substrate.entities.get(child_id) else {
+                continue;
+            };
+            let Some(rocket) = child
+                .locomotor
+                .as_ref()
+                .and_then(|locomotor| locomotor.rocket_runtime())
+            else {
+                // Another pool's type: leave the native manager alone.
+                return false;
+            };
+            let height = crate::sim::movement::ground_pose::object_world_z_leptons(child, terrain);
+            if !rocket.is_prelaunch()
+                || height.wrapping_sub(parent_z) >= PRELAUNCH_CLEARANCE_LEPTONS
+            {
+                return false;
+            }
+            waiting.push((index, child_id));
+        }
+        let target_pending = manager.current_target.is_some() || manager.queued_target.is_some();
+        if waiting.is_empty() && !target_pending {
+            return false;
+        }
+        for (index, child_id) in waiting {
+            // Detach the slot before Limbo: the child's expiry broadcast
+            // reaches this manager, and a missile slot would otherwise free
+            // itself to `Regenerating`.
+            if let Some(slot) = self
+                .substrate
+                .entities
+                .get_mut(parent_id)
+                .and_then(|parent| parent.spawn_manager.as_mut())
+                .map(|manager| &mut manager.slots[index])
+            {
+                slot.spawn = None;
+                slot.state = SpawnSlotState::ReadyDocked;
+                slot.timer = CdTimer::started(frame, 0);
+            }
+            self.kamikaze.remove(child_id);
+            let _ = self.assign_target_represented(
+                child_id,
+                None,
+                rules,
+                effects,
+            );
+            let _ = self.assign_destination_represented(
+                child_id,
+                None,
+                rules,
+                effects,
+            );
+            self.techno_limbo_with_context(
+                child_id,
+                UninitContext::new(rules).with_effects(effects),
+            );
+            if let Some(rocket) = self
+                .substrate
+                .entities
+                .get_mut(child_id)
+                .and_then(|child| child.locomotor.as_mut())
+                .and_then(|locomotor| locomotor.rocket_runtime_mut())
+            {
+                rocket.reset_docked_launch(self.session.binary_frame());
+            }
+            if let Some(slot) = self
+                .substrate
+                .entities
+                .get_mut(parent_id)
+                .and_then(|parent| parent.spawn_manager.as_mut())
+                .map(|manager| &mut manager.slots[index])
+            {
+                slot.spawn = Some(child_id);
+                slot.state = SpawnSlotState::ReadyDocked;
+                slot.timer = CdTimer::started(frame, 0);
+            }
+        }
+        if let Some(manager) = self
+            .substrate
+            .entities
+            .get_mut(parent_id)
+            .and_then(|parent| parent.spawn_manager.as_mut())
+        {
+            manager.current_target = None;
+            manager.queued_target = None;
+            manager.mode = SpawnManagerMode::Idle;
+            manager.spawn_timer = CdTimer::started(frame, 0);
+        }
+        true
     }
 }
 
@@ -1217,6 +1376,11 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     }
 
     fn owner_is_moving(&mut self) -> bool {
+        // A pilot's old RTS Drive/Ship path is suspended. Its destination
+        // can stay latched after a takeover, even when the hull is still.
+        if self.sim.is_network_hero(self.owner_id) && !self.sim.network_tactical_move(self.owner_id) {
+            return self.sim.fps_is_walking(self.owner_id);
+        }
         self.sim
             .substrate
             .entities
@@ -1225,6 +1389,9 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     }
 
     fn owner_is_moving_now(&mut self) -> bool {
+        if self.sim.is_network_hero(self.owner_id) && !self.sim.network_tactical_move(self.owner_id) {
+            return self.sim.fps_is_walking(self.owner_id);
+        }
         let rules = self.context.rules();
         let sim = &*self.sim;
         sim.substrate
@@ -1251,6 +1418,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
 
     fn owner_missile_spawn(&self) -> bool {
         self.owner_type().is_some_and(|kind| kind.missile_spawn)
+    }
+
+    fn missile_regen_frames(&self, base: i32) -> i32 {
+        if base > 0 && self.sim.is_network_hero(self.owner_id) {
+            ((base as f32 / self.sim.fps_rof_mult()).round() as i32).max(1)
+        } else {
+            base
+        }
     }
 
     fn owner_weapon_burst(&self) -> Option<i32> {
@@ -1301,6 +1476,47 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             return false;
         };
         let sim = &*self.sim;
+        let los = crate::sim::combat::line_of_fire::LineOfFireInputs {
+            overlay_grid: sim.overlay_grid.as_ref(),
+            overlay_registry: self.context.registry(),
+            alliances: Some(&sim.house_alliances),
+            buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(sim)),
+        };
+        if sim.fps_owns_steering(self.owner_id) && self.manager_ref().missile_family.is_some() {
+            // The input owner has already picked the launcher (including
+            // Boomer's secondary). Re-selecting here can choose a torpedo,
+            // or reject an FPS target against the unscaled RTS range.
+            use crate::map::resolved_terrain::NativeCellQuery;
+            use crate::sim::combat::in_range::{self, RangeTarget};
+            let Some(owner) = sim.substrate.entities.get(self.owner_id) else {
+                return false;
+            };
+            let Some(weapon) = crate::sim::world::fps_units_sov_yuri::fps_launcher_weapon(
+                sim, self.owner_id, rules,
+            ) else {
+                return false;
+            };
+            let target = match target {
+                TargetKind::Entity(id) => {
+                    let Some(entity) = sim.substrate.entities.get(id).filter(|e| e.is_live_on_map())
+                    else { return false };
+                    RangeTarget::Techno(entity)
+                }
+                TargetKind::Cell(rx, ry) => {
+                    if terrain.cell(rx, ry).is_none() { return false; }
+                    let Some(cell) = target.cell_identity(terrain) else { return false };
+                    RangeTarget::Cell(cell)
+                }
+            };
+            let cells = NativeCellQuery::canonical(terrain);
+            let Some(source) = in_range::fire_source_for_target(
+                owner, target, &weapon, &cells, (rules, &sim.interner),
+            ) else { return false };
+            return in_range::compute_range_target(
+                owner, source, target, &weapon, weapon.range_leptons, rules, &sim.interner, &cells, &los,
+                Some(&sim.substrate.entities),
+            );
+        }
         crate::sim::combat::can_fire_at_target(
             sim,
             rules,
@@ -1309,12 +1525,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             &target,
             terrain,
             Some(&sim.house_alliances),
-            &crate::sim::combat::line_of_fire::LineOfFireInputs {
-                overlay_grid: sim.overlay_grid.as_ref(),
-                overlay_registry: self.context.registry(),
-                alliances: Some(&sim.house_alliances),
-                buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(sim)),
-            },
+            &los,
         )
     }
 
@@ -1406,14 +1617,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
         };
         requested.put_location(launch);
         requested.copy_level_from(&owner_position);
-        let context = self.context.with_unlimbo_facing(Some(launch_dir));
-        let Some((position, placement)) = self.sim.unlimbo_class_entry(
-            child,
-            requested,
-            PlacementEvidence::EvaluateMark,
-            rules,
-            context.registry(),
-        ) else {
+        let context = self
+            .context
+            .reborrow()
+            .with_unlimbo_facing(Some(launch_dir));
+        let Some((position, placement)) =
+            self.sim
+                .unlimbo_class_entry(child, requested, PlacementEvidence::EvaluateMark, rules)
+        else {
             return;
         };
         let _ = self.sim.try_reveal_entity_with_context(
@@ -1429,7 +1640,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
 
     fn reset_owner_burst(&mut self) {
         if let Some(owner) = self.sim.substrate.entities.get_mut(self.owner_id) {
-            owner.weapon_burst.reset();
+            owner.seldom.weapon_burst.reset();
         }
     }
 
@@ -1510,8 +1721,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             child,
             target,
             self.context.rules(),
-            None,
-            FrameEffects::default(),
+            &mut FrameEffects::default(),
         );
     }
 
@@ -1525,7 +1735,8 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             .get(child)
             .is_none_or(|child| child.lifecycle.in_limbo());
         if !in_limbo {
-            self.sim.techno_limbo_with_context(child, self.context);
+            self.sim
+                .techno_limbo_with_context(child, self.context.reborrow());
         }
     }
 
@@ -1547,16 +1758,16 @@ impl SpawnHost for WorldSpawn<'_, '_> {
         let rules = self.context.rules();
         let spawn_type = self.manager().spawn_type;
         let owner = self.sim.substrate.entities.get(self.owner_id)?;
-        let house = self.sim.interner.resolve(owner.owner()).to_string();
+        let house = owner.owner();
         let (rx, ry, z) = (owner.position.rx(), owner.position.ry(), owner.position.z());
         let facing = owner.body_facing_byte(self.sim.session.binary_frame());
-        let type_name = self.sim.interner.resolve(spawn_type).to_string();
+        let object = rules.object_in_category(
+            crate::rules::object_type::ObjectCategory::Aircraft,
+            self.sim.interner.resolve(spawn_type),
+        )?;
         self.sim.construct_resolved_object_limbo_at_height(
-            rules.object_in_category(
-                crate::rules::object_type::ObjectCategory::Aircraft,
-                &type_name,
-            )?,
-            &house,
+            object,
+            house,
             rx,
             ry,
             facing,
@@ -1568,22 +1779,17 @@ impl SpawnHost for WorldSpawn<'_, '_> {
 
     fn adopt(&mut self, child: u64) {
         if let Some(entity) = self.sim.substrate.entities.get_mut(child) {
-            entity.spawn_owner_id.owner = Some(self.owner_id);
+            entity.seldom.spawn_owner_id.owner = Some(self.owner_id);
         }
     }
 
     fn uninit(&mut self, child: u64) {
-        self.sim.uninit_with_context(child, self.context);
+        self.sim.uninit_with_context(child, self.context.reborrow());
     }
 
     fn push(&mut self, child: u64, target: Option<TargetKind>) {
-        self.sim.kamikaze_push(
-            child,
-            target,
-            self.context.rules(),
-            self.context.registry(),
-            self.context.effects(),
-        );
+        self.sim
+            .kamikaze_push(child, target, self.context.rules(), self.context.effects());
     }
 
     fn restart_kamikaze(&mut self) {
@@ -1646,30 +1852,48 @@ fn launch_coordinate(
     let obj = sim.object_type(owner.type_ref(), rules)?;
     let weapon = crate::sim::combat::combat_weapon::primary_for_tier(obj, owner.veterancy.rank())
         .and_then(|id| rules.weapon(id));
-    let burst = burst_parity.unwrap_or_else(|| owner.weapon_burst.index());
-    let base = if burst == 0 {
+    let is_carrier = sim
+        .interner
+        .resolve(owner.type_ref())
+        .eq_ignore_ascii_case("CARRIER");
+    let burst = burst_parity.unwrap_or_else(|| owner.seldom.weapon_burst.index());
+    let base = if burst == 0 || is_carrier {
         Default::default()
     } else {
         fire_coord::firer_art(rules, obj)
             .map_or_else(Default::default, |art| art.second_spawn_offset)
     };
-    let fire = fire_coord::fire_coordinate(
-        sim,
-        rules,
-        &fire_coord::FireSource::of_entity(owner),
-        obj,
-        if weapon.is_some_and(|weapon| weapon.spawner) {
-            0
-        } else {
-            1
-        },
-        (burst & 1) as u8,
-        base,
-    );
-    let mut coord = crate::sim::components::DriveCoord {
-        x: fire.coord.x,
-        y: fire.coord.y,
-        z: fire.coord.z.wrapping_add(LAUNCH_Z_LIFT_LEPTONS),
+    let mut coord = if is_carrier && !cmisl_pool(sim, rules, spawn_type) {
+        // Aircraft Carrier Hornets emerge from the center hangar deck rather than
+        // staggered laterally off the hull perimeter.
+        let center = crate::sim::movement::ground_pose::object_get_coords(
+            owner,
+            sim.resolved_terrain.as_ref(),
+        );
+        crate::sim::components::DriveCoord {
+            x: center.x,
+            y: center.y,
+            z: center.z.wrapping_add(LAUNCH_Z_LIFT_LEPTONS),
+        }
+    } else {
+        let fire = fire_coord::fire_coordinate(
+            sim,
+            rules,
+            &fire_coord::FireSource::of_entity(owner),
+            obj,
+            if weapon.is_some_and(|weapon| weapon.spawner) {
+                0
+            } else {
+                1
+            },
+            (burst & 1) as u8,
+            base,
+        );
+        crate::sim::components::DriveCoord {
+            x: fire.coord.x,
+            y: fire.coord.y,
+            z: fire.coord.z.wrapping_add(LAUNCH_Z_LIFT_LEPTONS),
+        }
     };
     if cmisl_pool(sim, rules, spawn_type) {
         coord.x = coord.x.wrapping_sub(CMISL_LAUNCH_OFFSET_LEPTONS[0]);

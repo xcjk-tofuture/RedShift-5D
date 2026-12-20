@@ -680,7 +680,7 @@ impl crate::sim::game_entity::GameEntity {
         alliances: Option<&crate::sim::house_diplomacy::HouseAlliances>,
         interner: &crate::sim::intern::StringInterner,
     ) -> bool {
-        let Some(disguise) = self.disguise.as_ref() else {
+        let Some(disguise) = self.seldom.disguise.as_ref() else {
             return false;
         };
         // Building and Aircraft keep the Techno base (`0x0041C020`): the raw
@@ -723,7 +723,11 @@ impl crate::sim::game_entity::GameEntity {
         owner_allied_with_player: bool,
     ) -> Option<InternedId> {
         use crate::map::entities::EntityCategory;
-        let worn = self.disguise.as_ref().and_then(DisguiseRuntime::house);
+        let worn = self
+            .seldom
+            .disguise
+            .as_ref()
+            .and_then(DisguiseRuntime::house);
         match self.category() {
             EntityCategory::Unit | EntityCategory::Infantry
                 if owner_allied_with_player && !skip_own =>
@@ -818,7 +822,7 @@ use transitions::{StartCloakingResult, StartUncloakingResult};
 /// from different stack slots by the two reveal writers. It has no established
 /// behavioral meaning in this chain and is not deterministic cell state.
 /// Native controls: `tools/spatial_oracle/mirage_disguise.{py,json,md}`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DisguiseRuntime {
     disguised: bool,
     disguise_creation_frame: u32,
@@ -843,7 +847,8 @@ impl crate::sim::game_entity::GameEntity {
     /// object's writer that puts a disguise on also calls
     /// `EntityStore::note_look`, which the atlas check reads.
     pub(crate) fn disguise_mut(&mut self, frame: u32) -> &mut DisguiseRuntime {
-        self.disguise
+        self.seldom
+            .disguise
             .get_or_insert_with(|| DisguiseRuntime::new(frame))
     }
 }
@@ -1000,7 +1005,12 @@ impl crate::sim::world::Simulation {
         ) {
             return None;
         }
-        if let Some(kind) = entity.disguise.as_ref().and_then(DisguiseRuntime::type_id) {
+        if let Some(kind) = entity
+            .seldom
+            .disguise
+            .as_ref()
+            .and_then(DisguiseRuntime::type_id)
+        {
             return Some(kind);
         }
         if entity.category() != EntityCategory::Infantry {
@@ -1009,7 +1019,7 @@ impl crate::sim::world::Simulation {
         // VERA network adaptation, as HasOccurred53's: PlayerPtr differs per
         // client, so a network game answers the worn type alone. Dormant on
         // retail, whose only Agent (SPY) is built wearing its side's type.
-        if self.session.game_mode().is_network() {
+        if self.session.execution_topology().is_lockstep() {
             return None;
         }
         let side = self
@@ -1077,7 +1087,7 @@ impl crate::sim::world::Simulation {
                     return;
                 };
                 Some(
-                    match target.disguise.as_ref().filter(|d| d.is_disguised()) {
+                    match target.seldom.disguise.as_ref().filter(|d| d.is_disguised()) {
                         Some(disguise) => (
                             self.forced_disguise_type(target.stable_id(), rules),
                             disguise.house().or(self.session.current_house()),
@@ -1116,6 +1126,18 @@ impl crate::sim::world::Simulation {
         id: u64,
         rules: &crate::rules::ruleset::RuleSet,
     ) -> Result<(), String> {
+        self.update_unit_disguise_with_pilot(id, rules, None)
+    }
+
+    /// A pilot steps after the live object pass. A suspended Drive can still
+    /// hold an old destination, so only the driver's step may decide whether
+    /// a piloted camouflage vehicle should drop or acquire its tree.
+    pub(crate) fn update_unit_disguise_with_pilot(
+        &mut self,
+        id: u64,
+        rules: &crate::rules::ruleset::RuleSet,
+        pilot_exposed: Option<bool>,
+    ) -> Result<(), String> {
         use crate::map::cell_index::NativeCellIdentity;
         use crate::map::entities::EntityCategory;
         use crate::map::resolved_terrain::NativeCellQuery;
@@ -1134,20 +1156,28 @@ impl crate::sim::world::Simulation {
             return Ok(());
         }
         let frame = self.session.binary_frame();
-        // Both original calls ask ILoco+10, not the queued Move/NavCom. The
-        // predicate has no intervening simulation writer on this route.
-        let moving = crate::sim::movement::motion_query::is_moving(entity)
-            .ok_or_else(|| format!("UpdateDisguise7468C0: Unit {id} has no locomotor"))?;
-        let acquire = !entity.disguise.as_ref().is_some_and(|d| d.is_disguised())
+        let moving = match pilot_exposed {
+            Some(exposed) if object_type.disguise_when_still => exposed,
+            Some(_) => return Ok(()),
+            None if object_type.disguise_when_still && self.fps_owns_steering(id) => return Ok(()),
+            // Both native calls ask ILoco+10, not the queued Move/NavCom.
+            None => crate::sim::movement::motion_query::is_moving(entity)
+                .ok_or_else(|| format!("UpdateDisguise7468C0: Unit {id} has no locomotor"))?,
+        };
+        let acquire = !entity
+            .seldom
+            .disguise
+            .as_ref()
+            .is_some_and(|d| d.is_disguised())
             && !moving
             && object_type.disguise_when_still
-            && entity.radio_contacts.slot(0).is_none();
+            && entity.seldom.radio_contacts.slot(0).is_none();
         if moving {
             if let Some(disguise) = self
                 .substrate
                 .entities
                 .get_mut(id)
-                .and_then(|e| e.disguise.as_mut())
+                .and_then(|e| e.seldom.disguise.as_mut())
             {
                 disguise.clear_unit();
             }
@@ -1218,6 +1248,7 @@ impl crate::sim::world::Simulation {
                 state.clear_unit();
             } else if acquire
                 && !entity
+                    .seldom
                     .disguise
                     .as_ref()
                     .is_some_and(|d| d.reveal_blocks(frame))
