@@ -178,7 +178,7 @@ pub(crate) fn render_fullscreen_movie(
         texture: movie.surface().batch_texture(),
         instances: vec![instance],
     }];
-    let subtitle: Vec<_> = movie
+    let mut subtitle: Vec<_> = movie
         .subtitle_text(
             &state.renderer.bit_font,
             state.renderer.gpu.config.width as i32,
@@ -186,6 +186,35 @@ pub(crate) fn render_fullscreen_movie(
         )
         .into_iter()
         .collect();
+    if movie.is_scenario_clip() && !state.match_state.session.local_connection_watches() {
+        let hint = match crate::app::match_runtime::narrative_sync::skip_status(state) {
+            Some((count, need, true)) => format!("已投跳过票   {count} / {need}   等待队友"),
+            Some((0, need, false)) => format!("Esc / 空格  投票跳过   0 / {need}"),
+            Some((count, need, false)) => {
+                format!("队友请求跳过   {count} / {need}    Esc / 空格  同意")
+            }
+            None => "Esc / 空格  跳过影片".to_owned(),
+        };
+        let width = state.renderer.gpu.config.width;
+        let scale = (state.renderer.gpu.config.height as f32 / 840.).clamp(1., 2.);
+        for (offset, color) in [(1, [0., 0., 0.]), (0, [1., 0.88, 0.42])] {
+            subtitle.push(crate::render::shell_text::draw_in_rect_scaled(
+                &state.renderer.bit_font,
+                &hint,
+                crate::render::shell_text::TextRect {
+                    x: 12 + offset,
+                    y: 14 + offset,
+                    w: width.saturating_sub(28),
+                    h: (34. * scale) as u32,
+                },
+                color,
+                ShellAlign::H_RIGHT,
+                [0.; 2],
+                crate::render::shell_paint::TEXT_DEPTH + offset as f32 * 0.00001,
+                scale,
+            ));
+        }
+    }
     encode_shell_pass(
         state,
         encoder,

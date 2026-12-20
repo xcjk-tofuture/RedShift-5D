@@ -34,6 +34,15 @@ impl StageChoice {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Signal {
+    NarrativeSkipVote {
+        boundary: u64,
+        tick: u64,
+    },
+    NarrativeSkipTally {
+        boundary: u64,
+        tick: u64,
+        votes: u8,
+    },
     NarrativeReady {
         boundary: u64,
         tick: u64,
@@ -74,6 +83,8 @@ pub fn is_control(bytes: &[u8]) -> bool {
 impl Record {
     pub fn encode(self) -> [u8; LENGTH] {
         let (tag, first, second) = match self.signal {
+            Signal::NarrativeSkipVote { boundary, tick } => (9, boundary, tick),
+            Signal::NarrativeSkipTally { boundary, tick, .. } => (10, boundary, tick),
             Signal::NarrativeReady { boundary, tick } => (0, boundary, tick),
             Signal::NarrativeRelease { boundary, tick } => (1, boundary, tick),
             Signal::NarrativeAbort { boundary, tick } => (2, boundary, tick),
@@ -96,6 +107,8 @@ impl Record {
         bytes[HEADER + 9..FACTS_START].copy_from_slice(&second.to_le_bytes());
         if let Signal::StagePrepare { next, .. } = self.signal {
             bytes[FACTS_START..].copy_from_slice(&next);
+        } else if let Signal::NarrativeSkipTally { votes, .. } = self.signal {
+            bytes[FACTS_START] = votes;
         }
         bytes
     }
@@ -121,10 +134,23 @@ impl Record {
         let first = u64::from_le_bytes(bytes[HEADER + 1..HEADER + 9].try_into().ok()?);
         let second = u64::from_le_bytes(bytes[HEADER + 9..FACTS_START].try_into().ok()?);
         let next: [u8; 32] = bytes[FACTS_START..].try_into().ok()?;
-        if bytes[HEADER] != 4 && next != [0; 32] {
+        if bytes[HEADER] == 10 {
+            if !(1..=30).contains(&next[0]) || next[1..].iter().any(|&b| b != 0) {
+                return None;
+            }
+        } else if bytes[HEADER] != 4 && next != [0; 32] {
             return None;
         }
         let signal = match bytes[HEADER] {
+            9 if first != 0 => Signal::NarrativeSkipVote {
+                boundary: first,
+                tick: second,
+            },
+            10 if first != 0 => Signal::NarrativeSkipTally {
+                boundary: first,
+                tick: second,
+                votes: next[0],
+            },
             0 if first != 0 => Signal::NarrativeReady {
                 boundary: first,
                 tick: second,
@@ -160,6 +186,31 @@ impl Record {
 #[cfg(all(test, tests_net))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_vote_and_tally_have_no_player_identity_or_padding() {
+        for signal in [
+            Signal::NarrativeSkipVote {
+                boundary: 1,
+                tick: 0,
+            },
+            Signal::NarrativeSkipTally {
+                boundary: 3,
+                tick: 56,
+                votes: 2,
+            },
+        ] {
+            let record = Record {
+                scope: None,
+                attempt: 2,
+                signal,
+            };
+            let mut bytes = record.encode();
+            assert_eq!(Record::decode(&bytes), Some(record));
+            bytes[FACTS_START] = 31;
+            assert!(Record::decode(&bytes).is_none());
+        }
+    }
 
     #[test]
     fn campaign_controls_do_not_decode_as_setup_and_reject_invalid_extent() {

@@ -317,7 +317,9 @@ impl App {
         }
     }
 
-    /// Only a bare Escape release (`Keyboard::Get() == 0x081B`) aborts a
+    /// A campaign accepts Escape or Space on release. In a network
+    /// scenario those keys vote without dismissing anyone's movie locally.
+    /// Other clips retain bare Escape (`Keyboard::Get() == 0x081B`) aborts a
     /// movie; every other key and mouse event is consumed and ignored.
     pub(super) fn fullscreen_movie_key(
         state: &mut AppState,
@@ -326,10 +328,16 @@ impl App {
     ) {
         let modifiers = state.platform.live_modifiers;
         let bare = !(modifiers.shift_key() || modifiers.control_key() || modifiers.alt_key());
-        if code == winit::keyboard::KeyCode::Escape
-            && !pressed
-            && bare
-            && let Some(movie) = state.frontend.fullscreen_movie.as_mut()
+        use winit::keyboard::KeyCode;
+        if pressed || !bare || !matches!(code, KeyCode::Escape | KeyCode::Space) {
+            return;
+        }
+        if crate::app::match_runtime::narrative_sync::owns_fullscreen(state) {
+            crate::app::match_runtime::narrative_sync::request_skip(state);
+            return;
+        }
+        if let Some(movie) = state.frontend.fullscreen_movie.as_mut()
+            && (code == KeyCode::Escape || movie.is_scenario_clip())
         {
             movie.abort();
         }

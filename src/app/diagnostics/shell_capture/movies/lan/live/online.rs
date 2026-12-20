@@ -485,6 +485,21 @@ impl LiveRoundFlow {
         frame: u32,
     ) -> Result<()> {
         self.heartbeat(state, rendered);
+        if self.observe_map()==Some("campaign") && rendered==PresentedShell::FullscreenMovie {
+            // The host votes first. The guest must receive the tally and
+            // still see the film before it consents on a different key.
+            if let Some((count,need,false))=crate::app::match_runtime::narrative_sync::skip_status(state) {
+                let shown=state.frontend.fullscreen_movie.as_ref().map_or(0,|m|m.displayed_frame());
+                if core.host() || (count>0 && shown>=45) {
+                    use winit::keyboard::KeyCode;
+                    let key=if core.host(){KeyCode::Escape}else{KeyCode::Space};
+                    App::fullscreen_movie_key(state,key,true);
+                    App::fullscreen_movie_key(state,key,false);
+                    self.record(frame,&format!("Movie vote {key:?} with {count}/{need} at frame {shown}"));
+                }
+            }
+            return Ok(());
+        }
         if self.profile.is_none()
             && core
                 .config

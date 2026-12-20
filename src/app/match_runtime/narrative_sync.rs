@@ -57,6 +57,7 @@ pub(crate) struct NarrativeSync {
     aborted: Option<Point>,
     last_chrono_step: Option<u32>,
     opening_queued: bool,
+    skip: SkipBallot,
 }
 
 impl NarrativeSync {
@@ -141,6 +142,19 @@ pub(crate) fn receive(state: &mut AppState, source: usize, signal: Signal) {
     let playing = session.network_connected_source_indices();
     let sync = &mut state.match_state.match_presentation.narrative_sync;
     match signal {
+        Signal::NarrativeSkipVote { boundary, tick }
+            if session.host() && boundary == sync.completed.saturating_add(1) =>
+        {
+            sync.skip.record(source, Point { boundary, tick }, playing);
+        }
+        Signal::NarrativeSkipTally {
+            boundary,
+            tick,
+            votes,
+        } if from_host && !session.host() && boundary == sync.completed.saturating_add(1) => {
+            sync.skip
+                .report(Point { boundary, tick }, usize::from(votes), playing.len());
+        }
         Signal::NarrativeReady { boundary, tick } if session.host() => {
             sync.record_ready(source, Point { boundary, tick }, playing);
         }
@@ -155,6 +169,153 @@ pub(crate) fn receive(state: &mut AppState, source: usize, signal: Signal) {
             sync.aborted = Some(Point { boundary, tick });
         }
         _ => {}
+    }
+}
+
+/// Votes belong to exactly one presentation boundary. A second clip in the
+/// same opening sequence uses the same ballot. Later triggers start fresh.
+#[derive(Default)]
+struct SkipBallot {
+    voters: BTreeMap<usize, Point>,
+    requested: bool,
+    sent: bool,
+    published: usize,
+    tally: Option<(Point, usize)>,
+    passed: bool,
+}
+
+impl SkipBallot {
+    fn record(&mut self, source: usize, point: Point, playing: &[usize]) {
+        if playing.contains(&source) {
+            self.voters.insert(source, point);
+        }
+    }
+
+    fn count(&self, point: Point, playing: &[usize]) -> usize {
+        playing
+            .iter()
+            .filter(|source| self.voters.get(source) == Some(&point))
+            .count()
+    }
+
+    fn report(&mut self, point: Point, votes: usize, players: usize) {
+        if votes > 0 && votes <= players && self.tally.is_none_or(|(p, n)| p != point || votes > n)
+        {
+            self.tally = Some((point, votes));
+        }
+    }
+
+    fn votes(&self, point: Point) -> usize {
+        self.tally
+            .filter(|(p, _)| *p == point)
+            .map_or(0, |(_, votes)| votes)
+    }
+}
+
+pub(crate) fn request_skip(state: &mut AppState) {
+    if !owns_fullscreen(state) || state.match_state.session.local_connection_watches() {
+        return;
+    }
+    state
+        .match_state
+        .match_presentation
+        .narrative_sync
+        .skip
+        .requested = true;
+    state.platform.window.request_redraw();
+}
+
+/// The host is the only publisher. Each press is identified by the admitted
+/// transport endpoint, never by a player id supplied in the vote.
+pub(crate) fn skip_status(state: &AppState) -> Option<(usize, usize, bool)> {
+    if !owns_fullscreen(state) || state.match_state.session.local_connection_watches() {
+        return None;
+    }
+    let sync = &state.match_state.match_presentation.narrative_sync;
+    let barrier = sync.barrier.as_ref()?;
+    Some((
+        sync.skip.votes(barrier.point),
+        barrier.playing_sources.len() / 2 + 1,
+        sync.skip.requested,
+    ))
+}
+
+fn poll_skip(state: &mut AppState) {
+    let session = &state.match_state.session;
+    let Some(local) = network_match::local_source(session) else {
+        return;
+    };
+    let host = session.host();
+    let Some(host_source) = crate::app::lan_service::campaign_host_source(state) else {
+        return;
+    };
+    let sync = &mut state.match_state.match_presentation.narrative_sync;
+    let Some(b) = sync.barrier.as_ref() else {
+        return;
+    };
+    if !b.movie_pause || sync.skip.passed || !b.playing_sources.contains(&local) {
+        return;
+    }
+    let point = b.point;
+    let Point { boundary, tick } = point;
+    let threshold = b.playing_sources.len() / 2 + 1;
+    let send_vote = sync.skip.requested && !sync.skip.sent;
+    if host {
+        if send_vote {
+            sync.skip.record(local, point, &b.playing_sources);
+            sync.skip.sent = true;
+        }
+        let count = sync.skip.count(point, &b.playing_sources);
+        if count > sync.skip.published {
+            let peers = b
+                .playing_sources
+                .iter()
+                .copied()
+                .filter(|&id| id != local)
+                .collect::<Vec<_>>();
+            let signal = Signal::NarrativeSkipTally {
+                boundary,
+                tick,
+                votes: count as u8,
+            };
+            if !peers.is_empty()
+                && crate::app::lan_service::send_campaign_control(state, &peers, signal).is_none()
+            {
+                return;
+            }
+            let skip = &mut state.match_state.match_presentation.narrative_sync.skip;
+            skip.report(point, count, peers.len() + 1);
+            skip.published = count;
+            log::info!("Campaign movie vote {boundary}: {count}/{threshold}");
+        }
+    } else if send_vote {
+        if crate::app::lan_service::send_campaign_control(
+            state,
+            &[host_source],
+            Signal::NarrativeSkipVote { boundary, tick },
+        )
+        .is_some()
+        {
+            state
+                .match_state
+                .match_presentation
+                .narrative_sync
+                .skip
+                .sent = true;
+        }
+    }
+    let sync = &mut state.match_state.match_presentation.narrative_sync;
+    if sync.skip.votes(point) >= threshold {
+        sync.skip.passed = true;
+        // Preserve scripted pauses, radar messages and unrelated future clips.
+        sync.clips
+            .retain(|clip| !matches!(clip, Clip::Fullscreen(_)));
+        if owns_fullscreen(state) {
+            App::finish_fullscreen_movie(state);
+        }
+        log::info!("Campaign movie skip accepted at {boundary}/{tick}");
+        // finish_or_wait still collects real Ready from each player. Nobody
+        // advances the simulation merely because the tally passed.
     }
 }
 
@@ -258,6 +419,7 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
         }
         return;
     }
+    poll_skip(state);
     play_next_clip(state);
     finish_or_wait(state, chrono, wall_ms);
 }
@@ -423,6 +585,7 @@ fn release(state: &mut AppState, wall_ms: u64) {
         return;
     };
     sync.completed = barrier.point.boundary;
+    sync.skip = SkipBallot::default();
     sync.ready.clear();
     sync.release = None;
     sync.aborted = None;
@@ -445,6 +608,46 @@ fn release(state: &mut AppState, wall_ms: u64) {
 #[cfg(all(test, tests_app_match))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_ballot_counts_only_current_players_once_and_never_a_tie() {
+        let p = Point {
+            boundary: 1,
+            tick: 0,
+        };
+        for n in 1..=5 {
+            let players = (0..n).collect::<Vec<_>>();
+            let mut ballot = SkipBallot::default();
+            ballot.record(12, p, &players);
+            ballot.record(
+                0,
+                Point {
+                    boundary: 1,
+                    tick: 99,
+                },
+                &players,
+            );
+            assert_eq!(ballot.count(p, &players), 0);
+            for id in 0..n {
+                ballot.record(id, p, &players);
+                ballot.record(id, p, &players);
+                let count = ballot.count(p, &players);
+                assert_eq!(count, id + 1);
+                ballot.report(p, count, n);
+                ballot.report(p, 1, n);
+                ballot.report(p, n + 1, n);
+                assert_eq!(ballot.votes(p), count);
+                assert_eq!(ballot.votes(p) >= n / 2 + 1, 2 * count > n);
+                assert_eq!(
+                    ballot.votes(Point {
+                        boundary: 2,
+                        tick: 0
+                    }),
+                    0
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_running_scenario_movie_preserves_only_its_active_narrative_service() {

@@ -2644,6 +2644,8 @@ fn receive_campaign_control(state: &mut AppState, incoming: GlobalMessage) -> an
     };
     match record.signal {
         Signal::NarrativeReady { .. }
+        | Signal::NarrativeSkipVote { .. }
+        | Signal::NarrativeSkipTally { .. }
         | Signal::NarrativeRelease { .. }
         | Signal::NarrativeAbort { .. } => {
             super::match_runtime::narrative_sync::receive(state, source, record.signal);
