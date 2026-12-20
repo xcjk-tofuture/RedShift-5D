@@ -1392,6 +1392,14 @@ pub(super) fn dispatch_draw_passes(
     // boxes, at the window's pixels after the zoom (`window_ui`); their
     // layers are left out of the frame.
     let text_in_frame = crate::app::presentation::window_ui::battlefield_raster(state).is_none();
+    if text_in_frame {
+        let white = state.match_state.match_presentation.selection_overlay.as_ref()
+            .map(|overlay| overlay.white_texture());
+        draw_pooled_ui_passthrough(&mut pass, &state.renderer.batch_renderer, pool,
+            white, "identity_fill");
+        draw_pooled_ui_passthrough(&mut pass, &state.renderer.batch_renderer, pool,
+            Some(state.renderer.bit_font.atlas()), "identity_text");
+    }
     // --- Step 10.6: timer lines ---
     // TacticalClass::Draw's Scenario, Super and blackout timers
     // (`0x006D4941..0x006D4B25`) follow the sparkles: black boxes, then text,

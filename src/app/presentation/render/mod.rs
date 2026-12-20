@@ -1846,6 +1846,8 @@ fn upload_to_gpu(
     // Residual effects keep their existing uploads and pass ownership.
     pool.upload("cell_sparkles", &world.cell_sparkles);
     pool.upload("layout_field_art", &layout_field_art);
+    pool.upload("identity_fill", &world.identity.rectangles);
+    pool.upload("identity_text", &world.identity.text);
     pool.upload("super_timer_fill", &super_timer_fill);
     pool.upload("super_timer_text", &super_timer_text);
     pool.upload("build_text_fill", &build_text_fill);

@@ -684,8 +684,9 @@ pub(super) fn append_3d_tactical_aids(
                             || (hp_ratio < 0.999 && anchor.dist_to_focus <= 28.0));
                     if show_hp {
                         let focused = anchor.selected || anchor.attacked_recently || is_aimed;
-                        let alpha = if focused || has_occupied_garrison { 0.88 } else { 0.48 };
-                        let bg_alpha = if focused || has_occupied_garrison { 0.90 } else { 0.50 };
+                        let side = crate::app::presentation::ui_overlays::bar_side(sim, entity, viewer_id);
+                        let alpha = if focused || has_occupied_garrison { 0.98 } else { 0.78 };
+                        let bg_alpha = if focused || has_occupied_garrison { 0.95 } else { 0.80 };
                         let bar_w = match cat {
                             EntityCategory::Infantry => 22.0,
                             EntityCategory::Structure => {
@@ -701,8 +702,9 @@ pub(super) fn append_3d_tactical_aids(
                         let y1 = y0 + bar_h;
                         let border_col = if anchor.selected {
                             [1.0, 0.96, 0.62, 0.90]
-                        } else if !anchor.is_friendly && anchor.attacked_recently {
-                            [1.0, 0.28, 0.20, 0.92]
+                        } else if let Some(side) = side {
+                            let [r,g,b] = side.tint();
+                            [r, g, b, if focused { 1.0 } else { 0.87 }]
                         } else {
                             [0.03, 0.04, 0.06, bg_alpha]
                         };
@@ -730,6 +732,14 @@ pub(super) fn append_3d_tactical_aids(
                             0.232,
                             [hp_col[0], hp_col[1], hp_col[2], alpha],
                         );
+                        if let Some(side) = side {
+                            crate::app::presentation::ui_overlays::relation_tab(side, |x,y,w,h,[r,g,b]| {
+                                let tx = x0 - 6. + x;
+                                let ty = ((y0 + y1) * 0.5).round() + y;
+                                screen_hud.rect(hud_solid_verts, tx, ty, tx+w, ty+h, 0.224,
+                                    [r, g, b, 1.]);
+                            });
+                        }
                         garrison_row_y = y1 + 2.0;
                         bar_right_opt = Some((x1 + 9.0, (y0 + y1) * 0.5));
                         bar_left_top = Some((x0, y0));
@@ -1675,27 +1685,9 @@ pub(super) fn append_3d_tactical_aids(
     if fps_active {
         let hijack_target = fps_hijack_target;
         let pick = fps_aim_pick;
-        let self_owner = local_owner_name
-            .as_deref()
-            .or(state.match_state.input.camera_3d.fps_unit_owner.as_deref());
-        let picked_obj = pick.and_then(|pid| frame.object(pid));
-        let aim_is_enemy = picked_obj.map(|ent| {
-            self_owner.is_some_and(|local| {
-                if interner.resolve(ent.owner()) == local {
-                    return false;
-                }
-                !state
-                    .match_state
-                    .sim_runtime
-                    .presentation()
-                    .and_then(|rt| {
-                        let sim = &rt.simulation;
-                        let local_id = sim.interner().get(local)?;
-                        Some(sim.house_alliances().is_allied(sim.interner(), local_id, ent.owner()))
-                    })
-                    .unwrap_or(false)
-            })
-        });
+        let aim_is_enemy = pick.and_then(|pid| frame.object(pid))
+            .and_then(|obj| crate::app::presentation::ui_overlays::bar_side(sim, obj, viewer_id))
+            .map(|side| side == crate::app::presentation::ui_overlays::BarSide::Enemy);
         let aim_is_hijackable = hijack_target.is_some()
             && sim.network_local_fps_source().is_none_or(|source| {
                 sim.network_pilot_cooldown(source) == 0 && !cam_3d_hud.waiting_for_pilot()

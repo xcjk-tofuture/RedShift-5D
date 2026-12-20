@@ -36,6 +36,7 @@ mod planning_lines;
 /// Game-world sprite instances: terrain tiles, overlays, entities, bridges.
 pub(super) struct WorldInstances {
     pub terrain: crate::render::terrain_instances::TerrainInstances,
+    pub identity: crate::app::presentation::ui_overlays::StatusTextOverlayInstances,
     /// Every overlay body, high bridge or ordinary, in the cell body sweep's
     /// order, with each instance's draw beside it.
     pub cell_bodies: Vec<SpriteInstance>,
@@ -613,8 +614,6 @@ pub(super) fn build_world_instances(
             .as_ref(),
     ) {
         let speech_wall_ms = crate::app::match_runtime::frame_pacer::wall_clock_ms();
-        let pilots = (!is_3d && sim.network_crew_active())
-            .then(|| crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame));
         for parent in planned_objects.iter_mut() {
             parent.status = frame.object(parent.parent.id).map(|entity| {
                 let mut status = crate::app::presentation::ui_overlays::techno_extras_for_parent(
@@ -636,12 +635,6 @@ pub(super) fn build_world_instances(
                     state.health_bar_mode(),
                 );
                 status.group = group_labels.remove(&parent.parent.id).unwrap_or_default();
-                if let Some(name) = pilots.as_ref().and_then(|p| p.get(&parent.parent.id)) {
-                    status.info_text.push(crate::app::presentation::ui_overlays::pilot_status_label(
-                        &state.renderer.bit_font, name, entity, state.rules(), sim,
-                        state.match_state.input.zoom_level,
-                    ));
-                }
                 // VERA convenience status rows (reload / unit repair): built
                 // here because the GAME.FNT atlas lives on the renderer. The
                 // texts are formatted here from facts captured with the frame,
@@ -818,6 +811,29 @@ pub(super) fn build_world_instances(
             });
         }
     }
+    // Only the admitted, fog-filtered parents with actual visible health
+    // pips get an affiliation mark. Submit once, after world resampling.
+    let mut tags = crate::app::presentation::ui_overlays::TacticalTags::new(state);
+    if let (Some(rt), Some(frame)) = (
+        state.match_state.sim_runtime.presentation(), state.match_state.sim_runtime.frame(),
+    ) {
+        let sim = &rt.simulation;
+        if is_3d {
+            tags.crew_bearings(state, sim, frame);
+        } else {
+            let viewer = local_owner.as_deref().and_then(|name| sim.interner().get(name));
+            let mut pilots = crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame);
+            for parent in planned_objects.iter() {
+                let id = parent.parent.id;
+                let show_bar = parent.status.as_ref().is_some_and(|status| !status.fills.is_empty());
+                let pilot = pilots.remove(&id);
+                if (show_bar || pilot.is_some()) && let Some(obj) = frame.object(id) {
+                    tags.add(sim, viewer, obj, &rt.resources.rules, &state.renderer.bit_font,
+                        pilot.as_deref(), show_bar);
+                }
+            }
+        }
+    }
     // Native +99 is set before a Building's body opportunity, independently
     // of successful pixels. Empty body frames still have a retained parent.
     let building_body_opportunities = planned_objects
@@ -870,6 +886,7 @@ pub(super) fn build_world_instances(
     });
 
     WorldInstances {
+        identity: tags.stamps,
         terrain,
         cell_bodies,
         cell_body_draws,
