@@ -674,6 +674,13 @@ pub(crate) fn render_multiplayer_setup(
             let current=state.match_state.session.network_setup().map_or(0,|l|l.humans.len());
             let series=campaign_room::stock_label(state).unwrap_or("战役模式");
             let title=format!("{series}   {}", view.map_label);
+            let computer=state.match_state.session.campaign_room().is_some_and(|r|r.computer_commands());
+            texts.push(sized("游戏速度",panel.speed_label,middle,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.92));
+            if computer {
+                texts.push(sized("电脑接管 RTS",panel.objective_label,middle|ShellAlign::H_RIGHT,ROOM_TEXT_RGB,
+                    SHELL_CONTROL_TEXT_DEPTH,0.9));
+            }
             let fit=panel.title.w as f32/(font.text_width(&title).max(1) as f32*scale.factor());
             texts.push(sized(&title,panel.title,middle,SHELL_LABEL_TEXT_RGB,
                 SHELL_CONTROL_TEXT_DEPTH,fit.clamp(0.78,1.0)));
@@ -690,8 +697,13 @@ pub(crate) fn render_multiplayer_setup(
             texts.push(sized("任务目标",panel.objective_label,middle,SHELL_LABEL_TEXT_RGB,
                 SHELL_CONTROL_TEXT_DEPTH,0.98));
             let objective=campaign_room::objectives(state).unwrap_or("未找到对应任务，请检查本地战役文件。");
+            let height=panel.objective.h as f32;
+            let size=[0.95_f32,0.89,0.84,0.8,0.75].into_iter().find(|factor|{
+                let f=scale.factor()*factor;
+                font.wrap_layout(objective,(panel.objective.w as f32/f).floor() as u32).height as f32*f<=height
+            }).unwrap_or(0.72);
             texts.push(sized(objective,panel.objective,ShellAlign::NONE,ROOM_TEXT_RGB,
-                SHELL_CONTROL_TEXT_DEPTH,0.89));
+                SHELL_CONTROL_TEXT_DEPTH,size));
         }
         if let Some(description) = &view.cooperative_description {
             texts.push(text(
@@ -1096,7 +1108,19 @@ fn push_roster_cell(
         return;
     };
     let scale = layout.page.scale;
-    let lit = pointed && view.enabled(combo.id) && roster_cell_opens(combo);
+    let selectable=view.enabled(combo.id) && roster_cell_opens(combo);
+    let lit = pointed && selectable;
+    let mut rect=rect;
+    if view.stock_campaign && matches!(SetupColumn::decode(combo.id),Some((SetupColumn::Country,_))) {
+        let edge=if lit {[0.86,0.88,0.82]} else {ROSTER_BOX_RGB};
+        let frame=scale.derive_rect(rect,|r|RectPx::new(r.x,r.y+1,r.w-2,r.h-2));
+        push_rect_outline(controls,atlas,frame,edge,SHELL_SWATCH_DEPTH);
+        if selectable && let Some(arrow)=if pointed {atlas.combo_arrow_down_pressed}else{atlas.combo_arrow_down_released} {
+            let at=scale.derive_rect(frame,|r|RectPx::new(r.x+r.w-18,r.y+3,16,16));
+            push_entry_fitted(controls,arrow,at,scale,SHELL_SWATCH_DEPTH);
+        }
+        rect=scale.derive_rect(frame,|r|RectPx::new(r.x+5,r.y,r.w-if selectable {25}else{9},r.h));
+    }
     let pilot = SetupColumn::decode(combo.id)
         .is_some_and(|(_, row)| matches!(view.crew_rows[row], Some(CrewRow::Pilot)));
     let rgb = if !combo.enabled && team_add_ai_row(combo.id).is_some() {
@@ -1190,7 +1214,7 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
     }
     let bar = view.trackbars.iter().find(|bar| bar.id == id)?;
     Some(match id {
-        SPEED => {
+        SPEED | MISSION_SPEED => {
             let context = crate::ui::shell::game_speed::SpeedContext::Network;
             context.value_text(context.stored_speed(bar.value))
         }

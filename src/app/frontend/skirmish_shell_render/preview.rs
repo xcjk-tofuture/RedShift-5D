@@ -542,6 +542,11 @@ pub(super) fn ensure_campaign_preview_texture(state: &mut AppState, chooser: boo
         if !state.match_state.session.campaign_room().is_some_and(|room| room.is_stock()) {
             return false;
         }
+        let session=&state.match_state.session;
+        if !session.host() && crate::app::shell_network_setup::campaign_room::local_map_verified(session)!=Some(true) {
+            state.frontend.skirmish_preview_texture=None;
+            return true;
+        }
         crate::app::shell_network_setup::campaign_room::stock_file(state)
     };
     let (Some(file), Some(root), Some(assets)) =
@@ -550,7 +555,10 @@ pub(super) fn ensure_campaign_preview_texture(state: &mut AppState, chooser: boo
         state.frontend.skirmish_preview_texture = None;
         return true;
     };
-    let key = format!("{}|{:?}|{}|{}", root.display(), assets.mod_dir(), assets.ini_roots().mission(), file);
+    let (source,effective) = if chooser { ("","") } else {
+        state.match_state.session.campaign_room().map(crate::app::shell_network_setup::campaign_room::online_agreement).unwrap_or_default()
+    };
+    let key = format!("{}|{:?}|{}|{}|{source}|{effective}", root.display(), assets.mod_dir(), assets.ini_roots().mission(), file);
     if state.frontend.skirmish_preview_texture.as_ref()
         .is_some_and(|texture| texture.campaign_key.as_ref() == Some(&key))
     {

@@ -169,6 +169,12 @@ test('single campaign House allows one commander and four pilots without AI oppo
     playing_sources:names(o).map((player,i)=>({player,role:i?'FPS'+i:'RTS'}))};
   assert.ok(validateStart(o,names(o)));
   const bad=mutate=>{const x=structuredClone(o);mutate(x);invalid(()=>publish(x));};
+  o.campaign.fps={damage_percent:140,armor_percent:35,rof_percent:175,range_percent:225,
+    switch_seconds:8,death_seconds:15,ai_rows:0,operator_rows:0};
+  assert.ok(publish(o));
+  bad(x=>x.campaign.fps.range_percent=301);
+  bad(x=>x.campaign.fps.ai_rows=1);
+  bad(x=>x.campaign.fps.crew_leaders=[]);
   bad(x=>delete x.launch.pre_fill_house_roster);
   bad(x=>x.campaign.playing_sources[1].role='RTS');
   bad(x=>x.campaign.map_sha256='a'.repeat(64));

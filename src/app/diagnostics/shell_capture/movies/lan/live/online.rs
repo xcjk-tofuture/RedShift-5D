@@ -237,15 +237,34 @@ impl LiveRoundFlow {
             }
             return Ok(());
         }
-        if self.mission_step==6 {
-            if online_setup_settled(state,true) {
-                let file=setup::campaign_room::stock_file(state).context("missing mission after selection")?;
-                ensure!(self.chosen_file.as_deref()==Some(file),"room did not keep the chosen mission");
-                ensure!(state.frontend.skirmish_preview_texture.is_some(),"host mission thumbnail missing");
-                self.record(frame,&format!("Host selected mission {file}"));
-                shot(state);
-                self.phase=RoundPhase::HostReady;
+        if self.mission_step>=7 {
+            if !online_setup_settled(state,true){return Ok(());}
+            let file=setup::campaign_room::stock_file(state).context("missing mission after selection")?;
+            ensure!(self.chosen_file.as_deref()==Some(file),"room did not keep the chosen mission");
+            ensure!(state.frontend.skirmish_preview_texture.is_some(),"host mission thumbnail missing");
+            use crate::ui::multiplayer_setup::{CREW_BARS,MISSION_SPEED};
+            match self.mission_step {
+                7=>{
+                    self.record(frame,&format!("Host selected mission {file}"));
+                    let r=setup_input::layout(state).control_rect(CREW_BARS[0]).context("FPS damage")?;
+                    setup_click(state,RectPx::new(r.x+r.w/3,r.y,2,r.h));
+                }
+                8=>{
+                    let r=setup_input::layout(state).control_rect(MISSION_SPEED).context("campaign speed")?;
+                    setup_click(state,r);
+                }
+                9=>{
+                    if !self.ai_input.select(state,SetupColumn::Country,0,1)? {return Ok(())}
+                }
+                _=>{
+                    let room=state.match_state.session.campaign_room().context("lost room")?;
+                    let launch=state.match_state.session.network_setup().context("lost launch")?;
+                    ensure!(room.computer_commands() && room.stock_fps().damage_percent!=125
+                        && launch.options.game_speed!=8,"campaign settings were not applied");
+                    self.phase=RoundPhase::HostReady;
+                }
             }
+            self.mission_step+=1;
             return Ok(());
         }
         if !MoviesCapture::slide_settled(state, ShellSlideKind::ChooseMap) {return Ok(());}
@@ -267,6 +286,9 @@ impl LiveRoundFlow {
             5 => {
                 ensure!(modal.campaign_selection()==Some((1,1)),"mission click missed");
                 self.chosen_file=Some(modal.campaign_file().context("selected mission")?.to_owned());
+                shot(state);
+            }
+            6=>{
                 let rect=layout.rect(0x6C5);
                 chooser_press(state,(rect.x+rect.w/2,rect.y+rect.h/2));
             }
@@ -761,6 +783,7 @@ impl LiveRoundFlow {
                             return Ok(());
                         }
                     }
+                    if self.observe_map()==Some("campaign"){state.match_state.input.retail_screenshot_requested=true;}
                     click(state, layout.ok);
                     self.record(frame, "Create Game confirmed");
                     self.phase = RoundPhase::HostSetup;
@@ -905,6 +928,11 @@ impl LiveRoundFlow {
                     && core.start_matches(state, start)
                     && core.choices_made(state, start.is_some())
                 {
+                    if self.observe_map()==Some("campaign") && self.mission_step<13 {
+                        state.match_state.input.retail_screenshot_requested=true;
+                        self.mission_step+=1;
+                        return Ok(());
+                    }
                     setup_button(state, crate::ui::multiplayer_setup::START)?;
                     self.record(
                         frame,
@@ -921,6 +949,9 @@ impl LiveRoundFlow {
                 let country_was_selected = core.country_selected;
                 if self.observe_map()==Some("campaign") {
                     if !setup::campaign_room::stock_file(state).is_some_and(|f|f.starts_with("SOV02")) {return Ok(());}
+                    if setup::campaign_room::local_map_verified(&state.match_state.session)!=Some(true)
+                        || !state.match_state.session.campaign_room().is_some_and(|r|r.computer_commands() && r.stock_fps().damage_percent!=125)
+                        || !state.match_state.session.network_setup().is_some_and(|l|l.options.game_speed!=8) {return Ok(());}
                     ensure!(state.frontend.skirmish_preview_texture.is_some(),"guest mission thumbnail missing");
                     if self.mission_step==0{
                         state.match_state.input.retail_screenshot_requested=true;
@@ -960,6 +991,16 @@ impl LiveRoundFlow {
                     self.phase != RoundPhase::QuickMatch || self.quick_match_room.is_some(),
                     "Quick Match reached gameplay before its room was checked"
                 );
+                if self.observe_map()==Some("campaign") {
+                    let sim=&state.match_state.sim_runtime.runtime().context("mission world")?.simulation;
+                    let owner=sim.session().current_house().context("mission house")?;
+                    let rules=sim.network_hero_settings().context("mission bonuses")?;
+                    ensure!(sim.network_local_fps_source().is_some() && sim.network_ai_operator(owner),
+                        "mission did not admit a local FPS seat and AI operator");
+                    let launch=state.match_state.session.network_setup().context("mission launch")?;
+                    ensure!(rules==launch.options.host_rules.coop && rules.damage_percent!=125,"FPS settings lost at load");
+                    self.record(frame,&format!("AI operates, local FPS, damage {}%, speed {}",rules.damage_percent,launch.options.game_speed));
+                }
                 core.startup = Some(startup_receipt(state)?);
                 if let Some(run) = core.cooperative.as_mut() {
                     run.match_loaded(state);

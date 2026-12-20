@@ -407,7 +407,8 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 "invalid online campaign options receiver"
             );
             room.validate()?;
-            if room.is_stock() && state.match_state.session.campaign_room()!=Some(&room) {
+            if room.is_stock() && (state.match_state.session.campaign_room()!=Some(&room)
+                || state.match_state.session.network_setup().is_some_and(|l|l.options.game_speed!=options.launch.options.game_speed)) {
                 invalidate_local_acceptance(state)?;
             }
             let speed = options.launch.options.game_speed;

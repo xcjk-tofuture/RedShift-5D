@@ -1219,7 +1219,15 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             visible: dialog.modern && !campaign,
         },
     ];
-    if show_crews {
+    if stock_campaign {
+        trackbars.push(SetupTrackbar{
+            id:MISSION_SPEED,
+            value:crate::ui::shell::game_speed::SpeedContext::Network.visual_position(options.game_speed),
+            range:TrackbarRange::new(0,crate::ui::shell::game_speed::NETWORK_MAX_POSITION,1),
+            enabled:host && !starting,visible:true,
+        });
+    }
+    if show_crews || stock_campaign {
         let c = options.host_rules.coop;
         let fields = [
             (c.damage_percent, 100, 300, 5), (c.armor_percent, 0, 75, 5),

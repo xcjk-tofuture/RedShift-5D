@@ -25,7 +25,29 @@ impl CampaignRoom {
                 .any(|p| p.role.starts_with("FPS"))
     }
 
+    pub(crate) fn computer_commands(&self) -> bool {
+        self.is_stock() && self.playing_sources.iter().all(|p| p.role != "RTS")
+    }
+
+    pub(crate) fn stock_fps(&self) -> CoopOptions {
+        self.fps.unwrap_or_default()
+    }
+
     pub(super) fn check_stock(&self) -> Result<()> {
+        if let Some(fps) = self.fps {
+            ensure!(
+                self.is_stock()
+                    && fps.ai_rows == 0
+                    && fps.operator_rows == 0
+                    && fps
+                        .crew_leaders
+                        .iter()
+                        .chain(&fps.ai_levels)
+                        .all(|&v| v == 0),
+                "campaign seat authority belongs to the mission roster"
+            );
+            fps.validate().map_err(anyhow::Error::msg)?;
+        }
         if !self.is_stock() {
             return Ok(());
         }
@@ -52,8 +74,8 @@ impl CampaignRoom {
             .iter()
             .map(|p| p.role != "RTS")
             .collect();
-        let ai = pilots.iter().all(|p| *p).then_some(AiDifficulty::Normal);
-        authored.with_stock_crew(pilots, ai, CoopOptions::default())
+        let ai = self.computer_commands().then_some(AiDifficulty::Normal);
+        authored.with_stock_crew(pilots, ai, self.stock_fps())
     }
 }
 
@@ -138,6 +160,18 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
                     }
                 };
                 let mut title = read("UIName");
+                for prefix in [
+                    "軍事行動:",
+                    "軍事行動：",
+                    "军事行动:",
+                    "军事行动：",
+                    "Operation:",
+                ] {
+                    if let Some(short) = title.strip_prefix(prefix) {
+                        title = short.trim().to_owned();
+                        break;
+                    }
+                }
                 if title.is_empty() {
                     title = stem.to_owned()
                 }
@@ -324,6 +358,7 @@ mod tests {
             map_sha256: "1".repeat(64),
             effective_map_digest: "2".repeat(64),
             player_limit: 5,
+            fps: None,
             difficulty: 1,
             attempt: 1,
             carry_over: Default::default(),
@@ -343,7 +378,40 @@ mod tests {
         assert_eq!(r.playing_sources[0].role, "FPS1");
         r.playing_sources.pop();
         assign(&mut r, "p1", false, false).unwrap();
-        assert!(r.playing_sources.iter().all(|s| s.role != "RTS"));
+        assert!(r.computer_commands());
+        let profile = crate::test_fixture::json("tools/map_observation.command-bar.example.json");
+        let launch: crate::skirmish_launch::SkirmishLaunchSession =
+            serde_json::from_value(profile["launch"].clone()).unwrap();
+        let seats: Vec<_> = (0..5)
+            .map(|i| {
+                let mut p = launch.local_player().clone();
+                p.name = format!("p{i}");
+                p.raw_slot_index = Some(i);
+                p
+            })
+            .collect();
+        r.fps = Some(CoopOptions {
+            damage_percent: 180,
+            armor_percent: 40,
+            switch_seconds: 17,
+            death_seconds: 33,
+            range_percent: 225,
+            rof_percent: 165,
+            ..Default::default()
+        });
+        let wire = serde_json::to_vec(&r).unwrap();
+        let loaded: CampaignRoom = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(loaded.stock_fps(), r.stock_fps());
+        let mut joined = loaded.with_roster(seats[..1].iter(), &m.stages[0]);
+        for n in 2..=5 {
+            joined = joined.with_roster(seats[..n].iter(), &m.stages[0]);
+            joined.validate().unwrap();
+            assert_eq!(joined.computer_commands(), n <= 4);
+            assert_eq!(joined.stock_fps().damage_percent, 180);
+        }
+        assert_eq!(joined.playing_sources[4].role, "RTS");
+        joined.fps.as_mut().unwrap().ai_rows = 1;
+        assert!(joined.validate().is_err());
         assign(&mut r, "p3", true, false).unwrap();
         assert_eq!(r.playing_sources[3].role, "RTS");
     }

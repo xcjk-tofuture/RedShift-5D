@@ -349,7 +349,7 @@ impl MatchSession {
             launch.ai_player_count=0;
             launch.options.teams=None;
             launch.options.queue.clear();
-            launch.options.host_rules.coop=Default::default();
+            launch.options.host_rules.coop=room.as_ref().expect("stock campaign").stock_fps();
             launch.use_live_house_rows();
             display_ai.fill(None);
             *capacity=5;

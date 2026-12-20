@@ -1151,6 +1151,7 @@ fn install_setup(
     {
         setup_ui.show_row(usize::from(row), dialog.rows_per_page());
     }
+    state.frontend.campaign_thumbnails.clear();
     state.frontend.multiplayer_setup = Some(setup_ui);
     let mut protocol = NetworkSetupProtocol::new(dialog, quick_match);
     if dialog.modern && !quick_match {

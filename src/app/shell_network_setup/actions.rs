@@ -224,7 +224,7 @@ pub(super) fn publish_crew(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         state.match_state.session.host()
-            && state.match_state.session.campaign_room().is_none()
+            && state.match_state.session.campaign_room().is_none_or(|r| r.is_stock())
             && !super::start_phase(state).in_progress()
             && state
                 .frontend
@@ -237,13 +237,10 @@ pub(super) fn publish_crew(
         super::room_notice(state, &reason);
         return Ok(());
     }
-    let mut options = state
-        .match_state
-        .session
-        .network_setup()
-        .context("no setup")?
-        .options
-        .clone();
+    if state.match_state.session.campaign_room().is_some_and(|r| r.is_stock()) {
+        return super::campaign_room::set_stock_fps(state,crew);
+    }
+    let mut options = state.match_state.session.network_setup().context("no setup")?.options.clone();
     options.host_rules.coop = crew;
     state.match_state.session.set_network_options(options)?;
     host_option_edited(state)?;
@@ -556,7 +553,7 @@ fn trackbar(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()
             .clone();
         let before = options.clone();
         match control {
-            SPEED => {
+            SPEED | MISSION_SPEED => {
                 options.game_speed =
                     crate::ui::shell::game_speed::SpeedContext::Network.stored_speed(value)
             }
@@ -1158,6 +1155,7 @@ pub(crate) fn open_choose_map(state: &mut AppState) {
         {
             return;
         }
+        state.frontend.campaign_thumbnails.clear();
         let Some(choices) = super::campaign_room::stock_choices(state) else {
             return;
         };

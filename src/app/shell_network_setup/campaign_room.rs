@@ -33,6 +33,8 @@ pub(crate) struct CampaignRoom {
     pub(crate) attempt: u32,
     player_limit: u8,
     difficulty: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fps: Option<crate::skirmish_launch::CoopOptions>,
     playing_sources: Vec<PlayingSource>,
     carry_over: StageCarryOver,
 }
@@ -113,6 +115,9 @@ impl CampaignRoom {
             .map(|human| human.name.clone())
             .collect::<Vec<_>>();
         names.sort_by_cached_key(|name| name.to_ascii_lowercase());
+        // Keep the chosen computer commander when a new pilot joins. The
+        // fifth human must take the RTS seat if four pilots already play.
+        let keep_ai = self.computer_commands() && !self.playing_sources.is_empty();
         let previous = std::mem::take(&mut self.playing_sources);
         let mut assigned = BTreeSet::new();
         self.playing_sources = names
@@ -133,12 +138,16 @@ impl CampaignRoom {
             })
             .collect();
         for seat in &mut self.playing_sources {
-            if seat.role.is_empty()
-                && let Some(role) = stage
-                    .roles
-                    .iter()
-                    .find(|role| assigned.insert(role.name.to_ascii_lowercase()))
-            {
+            if !seat.role.is_empty() {
+                continue;
+            }
+            let free = stage
+                .roles
+                .iter()
+                .filter(|role| !assigned.contains(&role.name.to_ascii_lowercase()))
+                .min_by_key(|role| keep_ai && role.name == "RTS");
+            if let Some(role) = free {
+                assigned.insert(role.name.to_ascii_lowercase());
                 seat.role.clone_from(&role.name);
             }
         }
@@ -526,6 +535,7 @@ fn selected_room(
         effective_map_digest: map.effective_digest,
         attempt,
         player_limit: stage_player_limit(stage),
+        fps: previous.and_then(|room| room.fps),
         difficulty,
         playing_sources,
         carry_over,
@@ -667,6 +677,25 @@ fn committed_room(state: &mut AppState, room: Option<CampaignRoom>) -> Result<()
     }
     super::actions::queue(state, super::NetworkSetupRequest::PublishOptions);
     Ok(())
+}
+
+pub(super) fn set_stock_fps(
+    state: &mut AppState,
+    fps: crate::skirmish_launch::CoopOptions,
+) -> Result<()> {
+    let mut room = state
+        .match_state
+        .session
+        .campaign_room()
+        .filter(|r| r.is_stock())
+        .context("not a stock mission")?
+        .clone();
+    if room.stock_fps() == fps {
+        return Ok(());
+    }
+    room.fps = (fps != Default::default()).then_some(fps);
+    room.validate()?;
+    committed_room(state, Some(room))
 }
 
 pub(super) fn set_difficulty(state: &mut AppState, difficulty: i32) -> Result<()> {
@@ -1029,6 +1058,7 @@ pub(crate) fn commit_stock_selection(
     // publication of the other side's first mission.
     let mut next = selected_room(state, &entry.id, &mission.id, None, Default::default())?;
     next.difficulty = previous.difficulty;
+    next.fps = previous.fps;
     next.attempt = previous
         .attempt
         .checked_add(1)
@@ -1262,6 +1292,7 @@ mod tests {
             effective_map_digest: "b".repeat(64),
             attempt: 1,
             player_limit: 2,
+            fps: None,
             difficulty: 2,
             playing_sources: vec![
                 PlayingSource {
@@ -1322,6 +1353,7 @@ mod tests {
             effective_map_digest: "b".repeat(64),
             attempt: 1,
             player_limit: 2,
+            fps: None,
             difficulty: 1,
             playing_sources: Vec::new(),
             carry_over: Default::default(),

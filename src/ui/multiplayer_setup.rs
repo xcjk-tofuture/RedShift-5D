@@ -78,6 +78,7 @@ pub(crate) const RTS_TEAM: u8 = 224;
 pub(crate) const RTS_INDEPENDENT: u8 = 239;
 pub(crate) const CREW_BARS: [u16; 6] = [0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205];
 pub(crate) const CREW_RESET: u16 = 0x7206;
+pub(crate) const MISSION_SPEED:u16=0x7207;
 pub(crate) const CREW_JOIN: u16 = 0x7240;
 pub(crate) fn crew_join_row(control: u16) -> Option<usize> {
     page_row(control, CREW_JOIN)
@@ -1844,6 +1845,7 @@ impl MultiplayerSetupLayout {
         if let Some((column, row)) = SetupColumn::decode(id) {
             return Some(self.combos[row][column as usize]);
         }
+        if id == MISSION_SPEED {return self.mission.map(|m|m.speed);}
         if id == CREW_RESET {
             return self.crew_bar.map(|_| self.crew_reset);
         }
@@ -1985,6 +1987,8 @@ pub(crate) struct MissionLayout {
     pub title:RectPx,
     pub count:RectPx,
     pub difficulty:RectPx,
+    pub speed:RectPx,
+    pub speed_label:RectPx,
     pub levels:[RectPx;3],
     pub objective_label:RectPx,
     pub objective:RectPx,
@@ -2019,9 +2023,9 @@ impl MultiplayerSetupLayout {
         let inset=14;
         let line=w-2*inset;
         let top=panel_y+10;
-        let slider_w=(w-128).clamp(120,294);
+        let slider_w=if w>=394 {266} else {181.min(w-124).max(108)};
         let slider_x=w-inset-20-slider_w;
-        let bar_y=top+42;
+        let bar_y=top+34;
         if let Some((_,bar))=self.trackbars.iter_mut().find(|(id,_)|*id==DIFFICULTY) {
             *bar=place(slider_x,bar_y,slider_w,22);
         }
@@ -2030,11 +2034,13 @@ impl MultiplayerSetupLayout {
             status:place(status_x,ROSTER_LABEL_Y,status_w,ROSTER_LABEL_H),
             detail:place(0,panel_y,w,area.y+area.h-panel_y),
             title:place(inset,top,line-64,24),
+            speed:place(slider_x,bar_y+54,slider_w,22),
+            speed_label:place(inset,bar_y+54,slider_x-inset-12,22),
             count:place(w-inset-60,top,60,24),
             difficulty:place(inset,bar_y,slider_x-inset-12,22),
             levels:std::array::from_fn(|i|place(slider_x-24+(slider_w-12)*i as i32/2,bar_y+23,60,22)),
-            objective_label:place(inset,bar_y+60,line,23),
-            objective:place(inset,bar_y+90,line,(area.y+area.h-inset-bar_y-90).max(1)),
+            objective_label:place(inset,bar_y+85,line,23),
+            objective:place(inset,bar_y+110,line,(area.y+area.h-inset-bar_y-110).max(1)),
         });
     }
 }
@@ -2096,7 +2102,7 @@ fn page_spec(dialog: SetupDialog) -> NodeSpec {
     let modern = dialog.modern;
     let native = move |ids: &'static [u16]| ids.iter().copied().filter(move |_| !modern);
     let trackbars = native(&OPTION_TRACKBARS).chain([DIFFICULTY, TEAM_COUNT, ROOM_SIZE])
-        .chain(CREW_BARS.into_iter().filter(move |_| modern));
+        .chain(CREW_BARS.into_iter().chain([MISSION_SPEED]).filter(move |_| modern));
     NodeSpec::new(NodeKind::Dialog)
         .children(combos.chain(lists).map(|id| {
             node(NodeKind::Combo, id).with(Prop::OpenAnywhere, Value::Bool(dialog.modern))
@@ -2844,11 +2850,16 @@ mod tests {
                     let dialog=dialog(host,flavor,true);
                     let mut layout=MultiplayerSetupLayout::new(dialog,width,height,true);
                     layout.fit_team_bar(dialog,false,false);
+                    layout.fit_crew_bar();
                     layout.arrange_mission();
                     let m=layout.mission.unwrap();
                     assert!(m.detail.x+m.detail.w<=layout.chat_log.x);
                     assert!(m.detail.y>m.roster.y+m.roster.h);
-                    assert!(m.difficulty.w>0 && m.objective.h>0);
+                    assert!(m.difficulty.w>0 && m.objective.h>=75);
+                    assert!(m.speed.y>m.levels[0].y+m.levels[0].h);
+                    assert!(m.speed.y+m.speed.h<m.objective_label.y);
+                    assert!(m.detail.y+m.detail.h<layout.crew_bar.unwrap().y);
+                    assert_eq!(layout.control_rect(MISSION_SPEED),Some(m.speed));
                     assert!(m.objective.y+m.objective.h<=m.detail.y+m.detail.h);
                     assert!(m.levels[2].x+m.levels[2].w<=m.detail.x+m.detail.w);
                     for row in 0..5 {
