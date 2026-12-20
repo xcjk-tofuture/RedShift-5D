@@ -12,8 +12,8 @@ const hex=readFileSync(env.CREDENTIALS_DIRECTORY+'/relay-ticket-key','utf8').tri
 const [ip,port,...extra]=(env.RELAY_ADDRESS??'').split(':');
 if(!/^[\da-f]{64}$/i.test(hex)||!isIPv4(ip)||!/^\d+$/.test(port)||!+port||+port>65535||extra.length||!env.VERA_BUILD)
   throw new Error('Bad lobby configuration');
-const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD,env.VERA_LEGACY_BUILD);
 const accounts=new Accounts(env.VERA_ACCOUNT_DB);
+const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,env.VERA_PREVIOUS_BUILD,env.VERA_LEGACY_BUILD,accounts);
 setInterval(()=>lobby.sweep(),5000).unref();
 
 async function body(req,limit=65536) {

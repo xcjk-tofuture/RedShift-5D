@@ -69,7 +69,8 @@ export class Lobby {
   sessions=new Map();
   rooms=new Map();
   public={info:{name:publicName,kind:0,max_users:32},players:new Set()};
-  constructor(key,address,build,previousBuild,legacyBuild) {
+  constructor(key,address,build,previousBuild,legacyBuild,accounts) {
+    this.accounts=accounts;
     this.key=key; this.address=address;
     this.builds=new Set([build,previousBuild,legacyBuild].filter(Boolean));
   }
@@ -80,10 +81,10 @@ export class Lobby {
     check(typeof name==='string' && /^[a-z0-9_-]{1,24}$/i.test(name));
     check(this.sessions.size<32,'service_full',503);
     check(![...this.sessions.values()].some(p=>p.name.toLowerCase()===name.toLowerCase()),'name_unavailable',409);
-    const s={name,build,id:accountId??randomUUID(),bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
+    const s={name,build,id:accountId??randomUUID(),registered:!!accountId,bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
       floor:0,requests:new Map(),room:null,locale:0};
     this.sessions.set(s.bearer,s);
-    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:['campaign_rooms']};
+    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:['stock_campaign_rooms']};
   }
   batch(s,after) {
     check(Number.isSafeInteger(after)&&after>=0&&after<=s.seq,'invalid_cursor',409);
@@ -97,7 +98,7 @@ export class Lobby {
     return {events,cursor:events.at(-1)?.sequence??after};
   }
   close(r) {
-    this.rooms.delete(r.info.name);
+    this.rooms.delete(r.detachedKey??r.info.name);
     for(const s of r.players){s.room=null;emit(s,'channel_left');}
     r.players.clear();
   }
@@ -121,6 +122,13 @@ export class Lobby {
     s.room=null;
     emit(s,'channel_left');
     if(!r.players.size)this.close(r);
+    else if(s===r.host){
+      // Keep expiry, ticket renewal and resource accounting for survivors,
+      // but allow the host to reuse their default room name immediately.
+      this.rooms.delete(r.info.name);
+      r.detachedKey=Symbol();
+      this.rooms.set(r.detachedKey,r);
+    }
   }
   reopen(r) {
     r.match=null;r.options=null;reset(r);
@@ -319,12 +327,13 @@ export class Lobby {
         check(isDeepStrictEqual(v.proof,proof({...p,map_digest:p.map_digest??r.options.map_metadata.source_sha256})),'agreement_mismatch',409);
       }
       check([...this.rooms.values()].filter(v=>v.match).length<4,'service_full',503);
+      const generations=users.some(u=>u.registered) ? this.accounts.reserve(users) : users.map(u=>u.generation+1);
       const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users,payload:token(),
         stage:'relay',deadline:now()+35,ready:new Set(),latencies:new Map(),ended:new Set()};
       const roster=users.map((u,source_index)=>({...member(u),source_index}));
       const seed=randomInt(1,2147483647);
-      for(const u of users){
-        u.generation++;
+      for(const [i,u] of users.entries()){
+        u.generation=generations[i];
         emit(u,'game_started',{match_id:m.id,revision:r.revision,version:p.version,rules_digest:p.rules_digest,
           users:roster,seed,relay:grant(this.key,this.address,m,u,120)});
       }

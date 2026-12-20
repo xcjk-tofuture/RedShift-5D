@@ -23,6 +23,7 @@ function fixture(t) {
     register:(name,password)=>accounts.request(lobby,'register',{name,password},ip),
     change:(route,body)=>accounts.request(lobby,route,body,ip),
     login:(nickname,credentials={})=>accounts.login(lobby,{nickname,protocol:4,...credentials},'local',ip),
+    reserve:session=>accounts.reserve([lobby.sessions.get(session.token)])[0],
     logout:session=>lobby.sessions.delete(session.token),
     restart(){
       accounts.close();
@@ -42,6 +43,7 @@ test('registered identity survives a restart, protects its name, and can forget 
   await assert.rejects(f.login(name,{password:secret()}),{code:'wrong_password'});
   const first=await f.login('alice_2',{password,remember:true});
   assert.equal(first.nickname,name);
+  assert.equal(f.reserve(first),1);
   assert.equal(first.sign_in_token.length,43);
   assert.notEqual(first.sign_in_token,first.token);
   assert.ok(!f.has(password) && !f.has(first.sign_in_token));
@@ -52,11 +54,13 @@ test('registered identity survives a restart, protects its name, and can forget 
   const saved={sign_in_token:first.sign_in_token};
   const restored=await f.login(name,saved);
   assert.equal(restored.player_id,first.player_id);
+  assert.equal(f.reserve(restored),2);
   f.logout(restored);
   await f.change('forget',{name,...saved});
   await assert.rejects(f.login(name,saved),{code:'wrong_password'});
   const again=await f.login(name,{password,remember:false});
   assert.equal(again.player_id,first.player_id);
+  assert.equal(f.reserve(again),3);
   assert.equal(again.sign_in_token,undefined);
   f.logout(again);
   const fresh=await f.login(name,{password,remember:true});

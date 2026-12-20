@@ -33,6 +33,10 @@ export class Accounts {
         id TEXT PRIMARY KEY NOT NULL, name TEXT COLLATE NOCASE UNIQUE NOT NULL,
         salt BLOB NOT NULL, scrypt_v1 BLOB NOT NULL
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS admissions (
+        owner TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS remembered (
         fingerprint BLOB PRIMARY KEY NOT NULL, owner TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         until INTEGER NOT NULL
@@ -42,6 +46,21 @@ export class Accounts {
     this.#db.prepare('DELETE FROM remembered WHERE until<=?').run(clock());
   }
   close() { this.#db.close(); }
+  // Reserve all persistent principals before publishing the first grant.
+  // Guests get a fresh UUID on every login and need no durable record.
+  reserve(players) {
+    const next=this.#db.prepare(`INSERT INTO admissions VALUES (?,1)
+      ON CONFLICT(owner) DO UPDATE SET generation=generation+1 RETURNING generation`);
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const values=players.map(p=>p.registered?next.get(p.id).generation:p.generation+1);
+      this.#db.exec('COMMIT');
+      return values;
+    } catch(e) {
+      this.#db.exec('ROLLBACK');
+      throw e;
+    }
+  }
   #user(name) {
     return this.#db.prepare('SELECT id,name,salt,scrypt_v1 FROM users WHERE name=?').get(name);
   }

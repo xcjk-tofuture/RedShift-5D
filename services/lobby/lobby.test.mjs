@@ -167,10 +167,15 @@ async function play(remote,hostExit='') {
       }else{
         assertEvent(await a.cmd('finish',{...match,back_to_room:true}),'channel_left');
         assertEvent(await a.cmd('join',{channel:'Lob_41_2',key:''}),'joined');
+        assertEvent(await a.cmd('create',{channel,key}),'created');
       }
       const relay=assertEvent(await b.cmd('renew_relay',match),'relay_renewed');
       assert.equal(relay.relay.source_index,1);
       assertEvent(await b.cmd('finish',{...match,back_to_room:true}),'channel_left');
+      if(server.rooms.has(channel.name)){
+        assert.equal(server.rooms.get(channel.name).host.name,users[0]);
+        await a.cmd('leave');
+      }
       assert.equal(server.rooms.size,0);
       assertEvent(await b.cmd('join',{channel:'Lob_41_2',key:''}),'joined');
       await assert.rejects(b.cmd('finish',match),/unknown_match/);

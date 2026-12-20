@@ -193,6 +193,8 @@ function inspect(options, members, hostName, final) {
     rows.add(ai.raw_slot_index);
   }
   if ('coop' in hostRules) checkCrew(hostRules.coop, active);
+  const roster = launch.pre_fill_house_roster;
+  check(isObject(roster) && Array.isArray(roster.human_nodes) && Array.isArray(roster.ai_slots));
   if (options.campaign!=null) return checkMission(options,final,members);
   const crews = groups(launch);
   const houses = [...crews.map(g => g.leader.slot), ...opponents];
@@ -200,8 +202,6 @@ function inspect(options, members, hostName, final) {
     rules.teams && slot.team !== 'None' ? 'team' + slot.team.Team : i));
   check(starts.size <= map.player_capacity);
 
-  const roster = launch.pre_fill_house_roster;
-  check(isObject(roster) && Array.isArray(roster.human_nodes) && Array.isArray(roster.ai_slots));
   if (!final) return;
   check(humans.length === members.size && houses.length >= 2);
   for (const {members,leader} of crews) {
