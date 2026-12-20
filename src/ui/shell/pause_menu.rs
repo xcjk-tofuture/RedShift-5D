@@ -749,10 +749,7 @@ mod tests {
         let originals = native
             .buttons()
             .map(|(_, rect)| rect)
-            .chain(options.buttons.iter().map(|&(_, rect)| rect))
-            .chain(options.labels.iter().map(|&(rect, _)| rect))
-            .chain(options.checkboxes.iter().map(|&(_, rect)| rect))
-            .chain(options.trackbars.iter().map(|&(_, rect)| rect))
+            .chain(options.controls.iter().map(|&(_, rect)| rect))
             .collect::<Vec<_>>();
         let mut previous_bottom = 0;
         for button in [PlayManual, PlayCooperative, PlayObserver, RtsHandoff, AiTier] {

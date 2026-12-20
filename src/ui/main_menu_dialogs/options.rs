@@ -2655,7 +2655,7 @@ mod tests {
             .flat_map(|page| page.settings())
             .collect();
         assert_eq!(
-            count(|s| matches!(s, Setting::List(_))),
+            placed.iter().filter(|s| matches!(s, Setting::List(_))).count(),
             9 + usize::from(HAS_GRAPHICS_API)
         );
         for (index, setting) in placed.iter().enumerate() {
