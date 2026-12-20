@@ -19,12 +19,11 @@ with F or the fire button. The Siege Chopper must have a valid landing
 site to deploy. A deployed construction yard returns to RTS control.
 The Slave Miner keeps its pilot through deployment and packing up.
 
-In first or third person, hold W to steer a tracked or wheeled vehicle
-toward the reticle. For a sharp turn the hull slows and pivots before
-accelerating. Hold S to reverse along the hull. Looking behind you while
-reversing guides the rear of the vehicle. A and D override mouse steering
-to pivot in place or turn while driving in either direction. At rest the
-mouse aims the turret independently. These controls also apply to LAN pilots.
+In first or third person, tracked and wheeled vehicles use `W` and `S`
+for straight forward and reverse travel along the hull. Only `A` and `D`
+turn the hull, either in place or while driving. The mouse aims the turret
+independently. For a forward-mounted gun, turn the hull to line up the shot.
+These controls apply in solo, LAN and Internet games.
 
 When driving a transport, aim at a nearby ally and press `F` to board them.
 An out-of-range target or a full hold leaves everyone aboard. Use `G` or `R`

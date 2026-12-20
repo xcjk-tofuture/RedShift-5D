@@ -3443,39 +3443,19 @@ impl Simulation {
             let steer = vz * ax - vx * az;
             let unit = self.substrate.entities.get_mut(id).expect("live pilot");
             let heading = unit.body_facing.current(binary_frame);
-            // Double direct-control track steering without changing wheels or turrets.
-            let max_turn = i32::from(body_rot) * if speed_type == SpeedType::Track { 192 } else { 96 };
-            let manual_turn = steer.abs() > 0.20;
-            let turn = if manual_turn {
-                // A/D override mouse steering, including during a reverse arc.
-                if steer > 0. { max_turn } else { -max_turn }
+            // Only A/D rotate the chassis. The transmitted aim is a basis
+            // for decoding the two keys, never a destination for the hull.
+            let increment = u16::from(body_rot) * if speed_type == SpeedType::Track { 224 } else { 144 };
+            let heading = if steer > 0.20 {
+                heading.wrapping_add(increment)
+            } else if steer < -0.20 {
+                heading.wrapping_sub(increment)
             } else {
-                // Follow the transmitted reticle by the shortest signed arc.
-                // S uses the closer end of the chassis so looking behind the
-                // tank can steer its tail without first turning it around.
-                let mut error = i32::from(aim_facing.wrapping_sub(heading) as i16);
-                if throttle < 0. && error.abs() > 0x4000 {
-                    error -= error.signum() * 0x8000;
-                }
-                error.clamp(-max_turn, max_turn)
+                heading
             };
-            let heading = heading.wrapping_add_signed(turn as i16);
-            if turn != 0 {
-                unit.body_facing.snap(heading, binary_frame);
-            } else if unit.barrel_facing.is_some() || !self.fps_firing_held {
-                // Release an old RTS turn without snapping to its endpoint.
-                unit.body_facing.set(heading, binary_frame);
-            }
+            unit.body_facing.snap(heading, binary_frame);
             let [hx, hz] = Self::fps_hull_axis(heading);
-            let throttle = if throttle.abs() < 0.20 {
-                0.
-            } else if !manual_turn && throttle > 0. {
-                // Pivot first when the destination is behind the hull.
-                // Pay only longitudinal motion while rounding the corner.
-                throttle * (ax * hx + az * hz).clamp(0., 1.)
-            } else {
-                throttle
-            };
+            let throttle = if throttle.abs() < 0.20 { 0. } else { throttle };
             (hx * throttle, hz * throttle)
         } else {
             (vx, vz)
@@ -3830,8 +3810,8 @@ impl Simulation {
                         ent.body_facing.set_rot(body_rot);
                         ent.body_facing.set(move_facing, binary_frame);
                     }
-                } else if !has_turret && !steady_hull {
-                    // A turretless hull only swings toward the pilot's aim
+                } else if !hull_drive && !has_turret && !steady_hull {
+                    // Other turretless locomotors swing toward the pilot's aim
                     // while actually engaging, and only past a deadzone, so
                     // small idle mouse jitter never wiggles the whole vehicle.
                     let heading = ent.body_facing.current(binary_frame);
@@ -4903,6 +4883,7 @@ impl Simulation {
                 .unwrap_or_default()
         };
         let has_turret = obj.is_some_and(|o| o.has_turret);
+        let direct_drive = self.fps_hull_steering(shooter_id);
         let binary_frame = self.session.binary_frame();
         if cat == EntityCategory::Infantry {
             self.fps_pending_infantry_fire = Some(shooter_id);
@@ -4915,7 +4896,7 @@ impl Simulation {
                 if let Some(barrel) = ent.barrel_facing.as_mut() {
                     barrel.set_rot(fps_turret_rot_from(obj));
                     barrel.set(shot_facing, binary_frame);
-                } else {
+                } else if !direct_drive {
                     ent.body_facing.set_rot(fps_body_rot_from(obj));
                     ent.body_facing.set(shot_facing, binary_frame);
                 }
