@@ -331,7 +331,11 @@ pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64
     start_verdict_theme(state, outcome, wall_ms);
     let title = crate::app::match_runtime::scenario_exit::outcome_title(outcome);
     let detail = crate::app::match_runtime::scenario_exit::outcome_detail(outcome);
-    let destination = if state.match_state.session.network_authored_start().is_some() {
+    // A stock mission is a single lockstep match. It has no campaign.ini
+    // routes to vote on; use the ordinary multiplayer result and room return.
+    let destination = if state.match_state.session.network_authored_start()
+        .is_some_and(|start| !start.authored.is_stock_mission())
+    {
         super::scenario_exit::ScenarioExitDestination::AuthoredCampaignResult(outcome)
     } else {
         super::scenario_exit::scenario_exit_destination(

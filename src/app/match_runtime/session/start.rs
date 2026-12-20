@@ -192,14 +192,18 @@ impl MatchSession {
     }
 
     /// Both endpoints derive the same initial LAN clock from the agreed
-    /// roster. Watchers, authored campaigns and RTS-only games keep their
+    /// roster. Watchers, manifest campaigns and RTS-only games keep their
     /// native clock. The lobby and the live certificate must agree on this.
     pub(crate) fn lan_has_pilots(&self) -> bool {
-        self.network_mode() == Some(SessionMode::Lan)
-            && self.campaign_room().is_none()
-            && self.network_setup().is_some_and(|launch| {
-                launch.network_crew().is_ok_and(|rows| rows.iter().any(|&(_, fps, _)| fps))
-            })
+        if self.network_mode() != Some(SessionMode::Lan) {
+            return false;
+        }
+        if let Some(room) = self.campaign_room() {
+            return room.stock_has_pilots();
+        }
+        self.network_setup().is_some_and(|launch| {
+            launch.network_crew().is_ok_and(|rows| rows.iter().any(|&(_, fps, _)| fps))
+        })
     }
 
     /// Accept the final local response-time observations at host5DD48D or
@@ -333,12 +337,29 @@ impl MatchSession {
         }
         let Some(NetworkSession {
             campaign_room,
-            phase: NetworkPhase::Setup { launch, .. },
+            phase: NetworkPhase::Setup { launch, vacancies, display_ai, observer_row, capacity, open_spectators, people_limit, join_queue, .. },
             ..
         }) = &mut self.network
         else {
             anyhow::bail!("campaign room choices require an editable setup");
         };
+        if room.as_ref().is_some_and(|r|r.is_stock()) {
+            anyhow::ensure!(launch.humans.len()<=5 && launch.humans.iter().all(|h| !h.is_observer() && h.raw_slot_index.is_none_or(|r|r<5)),"campaign accepts up to five players");
+            launch.opponents.clear();
+            launch.ai_player_count=0;
+            launch.options.teams=None;
+            launch.options.queue.clear();
+            launch.options.host_rules.coop=Default::default();
+            launch.use_live_house_rows();
+            display_ai.fill(None);
+            *capacity=5;
+            *observer_row=None;
+            *open_spectators=false;
+            *people_limit=5;
+            *join_queue=false;
+            vacancies.fill(super::NetworkVacancy::Closed);
+            vacancies[..5].fill(super::NetworkVacancy::Open);
+        }
         if room.is_some() {
             launch.options.game_speed = game_speed;
         }

@@ -68,6 +68,7 @@ pub(super) fn apply_response(
             sign_in_token,
             lobby_visits,
             campaign_rooms,
+            stock_campaign_rooms,
         } if attempt == service.auth_attempt
             && state.frontend.wol.as_ref().is_some_and(|visit| {
                 matches!(
@@ -84,6 +85,7 @@ pub(super) fn apply_response(
                 }
                 remember_online_name(state, &nickname);
             }
+            if let Some(visit)=state.frontend.wol.as_mut(){visit.lobby_stock_campaign_rooms=stock_campaign_rooms;}
             service.player_id = player_id;
             state.frontend.wol_account.nickname = nickname;
             state.frontend.wol_account.password.clear();

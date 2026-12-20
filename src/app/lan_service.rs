@@ -108,6 +108,7 @@ struct DiscoveryRecord {
     endpoint: SocketAddrV4,
     name: String,
     open: bool,
+    stock_campaign: bool,
     last_seen: u32,
 }
 
@@ -533,6 +534,12 @@ impl LanService {
             .find(|record| endpoint_id(record.endpoint) == id)
     }
 
+    /// Discovery labels are presentation only. Actual participation comes
+    /// from the checked campaign options published by the admitted host.
+    pub(crate) fn stock_campaign_game(&self, id: u64) -> bool {
+        self.game(id).is_some_and(|game| game.stock_campaign)
+    }
+
     /// The lobby's game ID is the sender endpoint. VERA: gamemd's receive
     /// (`0x005E018D..0x005E0233`) finds the row by name and moves its address
     /// only when the game turns open, so same-named hosts share one row; here
@@ -544,9 +551,11 @@ impl LanService {
         &mut self,
         endpoint: SocketAddrV4,
         name: String,
-        open: bool,
+        flags: u32,
         now: u32,
     ) {
+        let open = flags & 1 != 0;
+        let stock_campaign = flags & 2 != 0;
         if let Some(record) = self
             .games
             .iter_mut()
@@ -554,6 +563,7 @@ impl LanService {
         {
             record.name = name;
             record.open = open;
+            record.stock_campaign = stock_campaign;
             record.last_seen = now;
         } else if self.games.len() < MAX_LAN_GAMES
             && self
@@ -567,6 +577,7 @@ impl LanService {
                 endpoint,
                 name,
                 open,
+                stock_campaign,
                 last_seen: now,
             });
         }
@@ -2176,8 +2187,7 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                 .lan_service
                 .as_mut()
                 .ok_or_else(closed_visit)?;
-            let open = flags & 1 != 0;
-            service.record_advertised_game(incoming.source, name, open, now);
+            service.record_advertised_game(incoming.source, name, flags, now);
             project_games(state);
         }
         LanPayload::Discovery => {
@@ -2189,7 +2199,9 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .first()
                     .map(|human| human.name.clone())
                     .unwrap_or_default();
-                let advertisement = LanMessage::advertisement(&name, true)?;
+                let campaign = state.match_state.session.campaign_room()
+                    .is_some_and(|room| room.is_stock());
+                let advertisement = LanMessage::room_advertisement(&name, true, campaign)?;
                 send(state, &advertisement, direct(incoming.source), true);
             }
         }

@@ -659,6 +659,13 @@ pub(crate) fn render_multiplayer_setup(
             controls.extend(bar.controls);
             texts.extend(bar.texts);
         }
+        if let Some(objective) = crate::app::shell_network_setup::campaign_room::objectives(state) {
+            let area = scale.base_rect(layout.roster_area);
+            let line = |y, h| scale.scale_rect(RectPx::new(area.x + 14, y, area.w - 28, h));
+            texts.push(sized("任务目标",line(247,27),ShellAlign::NONE,SHELL_LABEL_TEXT_RGB,SHELL_CONTROL_TEXT_DEPTH,1.0));
+            texts.push(sized(objective,line(279,(area.y+area.h-290).max(60)),ShellAlign::NONE,
+                ROOM_TEXT_RGB,SHELL_CONTROL_TEXT_DEPTH,0.86));
+        }
         if let Some(description) = &view.cooperative_description {
             texts.push(text(
                 description,
@@ -1064,7 +1071,9 @@ fn push_roster_cell(
     let lit = pointed && view.enabled(combo.id) && roster_cell_opens(combo);
     let pilot = SetupColumn::decode(combo.id)
         .is_some_and(|(_, row)| matches!(view.crew_rows[row], Some(CrewRow::Pilot)));
-    let rgb = if lit { [1.0, 1.0, 1.0] } else if pilot && !combo.enabled {
+    let rgb = if !combo.enabled && team_add_ai_row(combo.id).is_some() {
+        ROOM_CLOSED_TEXT_RGB
+    } else if lit { [1.0, 1.0, 1.0] } else if pilot && !combo.enabled {
         [0.45, 0.66, 0.42]
     } else { ROOM_TEXT_RGB };
     if let Some(swatch) = item.swatch {

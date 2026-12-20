@@ -1171,7 +1171,7 @@ impl LiveLanCapture {
                     self.phase = Phase::Finished;
                 }
             } else {
-                self.observe_run(state, frame, self.expected_players)?;
+                self.observe_run(state, frame, self.expected_players,false)?;
             }
         }
         Ok(())
@@ -1348,6 +1348,7 @@ impl LiveLanCapture {
         state: &mut AppState,
         frame: u32,
         active_players: usize,
+        observe_only: bool,
     ) -> Result<()> {
         if let Some(failure) = self.failure.as_mut().filter(|failure| failure.armed()) {
             if failure.step(state, frame, &mut self.route)? {
@@ -1538,6 +1539,13 @@ impl LiveLanCapture {
                     MoviesCapture::restore_neutral_pointer(state);
                     self.phase = Phase::Finished;
                 }
+            }
+            return Ok(());
+        }
+        if observe_only {
+            if committed>=required_frames {
+                ensure!(!self.simulation_hashes.is_empty() && simulation.pending_network_failure().is_none(),"no synchronized prefix");
+                self.phase=Phase::Finished;
             }
             return Ok(());
         }

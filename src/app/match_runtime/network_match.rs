@@ -601,6 +601,8 @@ pub(crate) struct NetworkMatchWait {
     /// `[0x00A8BB28]`: one is handled per dialog pass; opening clears them.
     received_votes: VecDeque<(usize, usize)>,
     wait: Option<ConnectionWait>,
+    // A confirmed EXIT may outlive multiple individual wait/recovery cycles.
+    exit_deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -610,6 +612,18 @@ enum WaitTimeout {
 }
 
 impl NetworkMatchWait {
+    /// Prefer the synchronized EXIT, but a vanished host can stop Queue_AI
+    /// even while the relay keeps responding. Never wait on a game tick to
+    /// enforce a local exit. No deadline exists until the player confirms.
+    pub(crate) fn confirm_exit(&mut self, now_ms: u64, queued: bool) {
+        let deadline = now_ms.saturating_add(if queued { 5_000 } else { 0 });
+        self.exit_deadline_ms = Some(self.exit_deadline_ms.map_or(deadline, |old| old.min(deadline)));
+    }
+
+    pub(crate) fn exit_expired(&self, now_ms: u64) -> bool {
+        self.exit_deadline_ms.is_some_and(|deadline| now_ms >= deadline)
+    }
+
     /// Kick proposal `0x1C` from `voter` against `target`, both participant
     /// indices. One dialog pass consumes one queued vote, so a repeated
     /// proposal is queued once: a peer resending its vote cannot push
@@ -1365,6 +1379,19 @@ mod tests {
     use super::*;
     use crate::app::match_runtime::session::SessionMode;
     use crate::net::live_commands::LiveCommandMode;
+
+    #[test]
+    fn confirmed_exit_is_bounded_without_peer_progress() {
+        let mut wait = NetworkMatchWait::default();
+        assert!(!wait.exit_expired(u64::MAX));
+        wait.confirm_exit(100, true);
+        wait.confirm_exit(4_900, true);
+        assert!(!wait.exit_expired(5_099));
+        assert!(wait.exit_expired(5_100));
+        let mut rejected = NetworkMatchWait::default();
+        rejected.confirm_exit(100, false);
+        assert!(rejected.exit_expired(100));
+    }
 
     /// The countdown is the timeout's remaining buckets /60: 33 when 0xEA
     /// opens on a LAN stall, 0 once the timeout fires.

@@ -218,6 +218,10 @@ pub(super) fn create_confirmed(
     let lobby_number = globals.lobby_number;
     let ex_info = ex_info(state);
     let mut channel = created_channel(&nickname, clan, limit, width, lobby_number, ex_info);
+    if state.frontend.stock_campaign_room {
+        channel.game_flags |= GAME_STOCK_CAMPAIGN;
+        channel.max_users = 5;
+    }
     // VERA's online lobby names the room as its host typed.
     if let Some(name) = name {
         channel.name = name;

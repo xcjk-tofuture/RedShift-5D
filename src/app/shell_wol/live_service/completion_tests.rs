@@ -1584,6 +1584,19 @@ fn the_worker_holds_the_match_through_a_leave_until_the_next_sign_in() {
 }
 
 #[test]
+fn late_finish_after_host_disappears_releases_only_the_matching_room_wait() {
+    let (mut service, _input, _output) = control_service(Some("host-gone"));
+    let now = Instant::now();
+    service.back_to_room = true;
+    service.begin_finish(now);
+    let id = service.finishing.as_ref().unwrap().request_id;
+    assert!(!service.finish_failed(id + 1, http::CommandFailure::AlreadyFinished, now));
+    assert!(service.finishing.is_some());
+    assert!(service.finish_failed(id, http::CommandFailure::AlreadyFinished, now));
+    assert!(service.finishing.is_none() && service.match_id.is_none());
+}
+
+#[test]
 fn finish_retries_the_same_request_and_retains_match_until_acknowledged() {
     let (mut service, input, _output) = control_service(Some("test-match"));
     let now = Instant::now();
@@ -1735,6 +1748,7 @@ fn online_exit_owner_retries_logout_after_the_visit_is_dropped_and_ignores_old_c
                 sign_in_token: None,
                 lobby_visits: false,
                 campaign_rooms: false,
+                stock_campaign_rooms:false,
             })
             .is_ok()
     );

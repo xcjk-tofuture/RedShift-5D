@@ -160,6 +160,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
         NetworkSetupEvent::ParticipantJoined(human) if dialog.wol() => {
             let name = human.name.clone();
             state.match_state.session.add_network_participant(human)?;
+            campaign_room::refresh_stock(state)?;
             tell_joined(state, dialog, &name);
             // Join sink 0x7A6625: every acceptance clears, Accept enables.
             super::wol::clear_guest_acceptance(state)?;
@@ -222,6 +223,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
             }
             let name = human.name.clone();
             state.match_state.session.add_network_participant(human)?;
+            campaign_room::refresh_stock(state)?;
             tell_joined(state, dialog, &name);
             // Type3 admission5E0770 and accepted host type6 at5E1B32.
             // This adapter is the admitted setup (membership>=2); repeated
@@ -256,6 +258,7 @@ pub(crate) fn service_event(state: &mut AppState, event: NetworkSetupEvent) -> a
                 .match_state
                 .session
                 .remove_network_participant(index)?;
+            campaign_room::refresh_stock(state)?;
             // Online the part sink tells it, as it knows a kick
             // (super::wol::user_left).
             if !dialog.wol()

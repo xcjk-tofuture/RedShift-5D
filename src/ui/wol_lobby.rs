@@ -1423,6 +1423,7 @@ impl WolLobbyState {
                     out.push(WolLobbyEffect::Action(WolLobbyAction::ObserverChanged(on)));
                 }
                 PageEvent::Toggled(CREATE_WATCHING, _) => self.step_watching(),
+                PageEvent::Toggled(CREATE_CAMPAIGN, stock) => self.switch_campaign(stock),
                 // VERA: the lobby owner keeps the filter ([`Self::set_filter`]).
                 PageEvent::Toggled(id @ (HIDE_FULL | HIDE_LOCKED), _) if !popup => {
                     out.extend(self.activate(id).map(WolLobbyEffect::Action))

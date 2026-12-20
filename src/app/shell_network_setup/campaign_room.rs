@@ -2,6 +2,7 @@
 //! The accepted room is shared above the simulation; loading consumes its
 //! authored launch and a local proof of the exact bytes.
 
+mod stock;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -97,6 +98,7 @@ impl CampaignRoom {
                 }),
             "invalid or noncanonical campaign source roster"
         );
+        self.check_stock()?;
         self.carry_over.validate()?;
         Ok(())
     }
@@ -208,6 +210,7 @@ impl CampaignRoom {
 pub(super) struct CampaignSeries {
     id: String,
     manifest: CampaignManifest,
+    stock: Option<(String, Vec<stock::Brief>)>,
 }
 
 fn campaign_roots(state: &AppState) -> Vec<PathBuf> {
@@ -245,7 +248,11 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
             let result = confined_manifest(&root, &series_path)
                 .and_then(|path| Ok(CampaignManifest::load(path)?));
             match result {
-                Ok(manifest) => series.push(CampaignSeries { id, manifest }),
+                Ok(manifest) => series.push(CampaignSeries {
+                    id,
+                    manifest,
+                    stock: None,
+                }),
                 Err(error) => log::debug!("Campaign series {id} is unavailable: {error:#}"),
             }
         }
@@ -257,6 +264,8 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
             entry.id.clone(),
         )
     });
+    series.retain(|e| !e.id.starts_with("RS5D_"));
+    series.extend(stock::discover(state));
     series
 }
 
@@ -276,6 +285,9 @@ fn confined_manifest(root: &Path, series: &Path) -> Result<PathBuf> {
 }
 
 fn find_manifest(state: &AppState, id: &str) -> Result<(PathBuf, CampaignManifest)> {
+    if id.starts_with("RS5D_") {
+        return Ok((PathBuf::new(), stock::manifest(state, id)?));
+    }
     ensure!(is_logical_name(id), "invalid campaign series");
     for root in campaign_roots(state) {
         let Ok(entries) = file_system::read_dir(&root) else {
@@ -320,6 +332,9 @@ struct CampaignMap {
 }
 
 fn stage_map(state: &AppState, manifest_path: &Path, stage: &CampaignStage) -> Result<CampaignMap> {
+    if manifest_path.as_os_str().is_empty() {
+        return stock::map(state, stage);
+    }
     let series = manifest_path
         .parent()
         .context("campaign manifest has no series directory")?;
@@ -415,12 +430,17 @@ pub(crate) fn prepare_current(
     state: &AppState,
     room: &CampaignRoom,
 ) -> Result<PreparedCampaignStart> {
-    let (manifest, index, map) = verified_map(state, room)?;
-    let map_name = format!(
-        "{CAMPAIGNS}/{}/{}",
-        room.series,
-        manifest.stages[index].map.replace('\\', "/")
-    );
+    let (mut manifest, index, map) = verified_map(state, room)?;
+    let map_name = if room.is_stock() {
+        stock::bind_player(&mut manifest.stages[index], &map)?;
+        map.name.clone()
+    } else {
+        format!(
+            "{CAMPAIGNS}/{}/{}",
+            room.series,
+            manifest.stages[index].map.replace('\\', "/")
+        )
+    };
     let session = &state.match_state.session;
     let launch = session
         .network_setup()
@@ -430,6 +450,11 @@ pub(crate) fn prepare_current(
         &manifest.stages[index],
         index,
     )?;
+    let authored = if room.is_stock() {
+        room.launch_crew(authored)?
+    } else {
+        authored
+    };
     let primary_houses = authored.primary_house_names(&map.roster, &map.loaded.ini)?;
     let local_source = if session.local_connection_watches() {
         None
@@ -598,7 +623,9 @@ pub(crate) fn online_map_metadata(
     Ok((
         map.name,
         crate::app::match_runtime::session::NetworkMapMetadata {
-            display_name: stage.title(&crate::i18n::selected_language()).to_owned(),
+            display_name: stock::brief(state, room)
+                .map(|b| b.title.clone())
+                .unwrap_or_else(|| stage.title(&crate::i18n::selected_language()).to_owned()),
             player_capacity: i32::from(capacity),
             official: false,
             byte_length: i32::try_from(bytes)?,
@@ -707,6 +734,9 @@ pub(super) fn visible_stage(state: &AppState) -> Option<&CampaignStage> {
 
 pub(super) fn stage_label(state: &AppState) -> Option<String> {
     let room = state.match_state.session.campaign_room()?;
+    if let Some(b) = stock::brief(state, room) {
+        return Some(b.title.clone());
+    }
     Some(visible_stage(state).map_or_else(
         || room.stage.clone(),
         |stage| stage.title(&crate::i18n::selected_language()).to_owned(),
@@ -738,6 +768,13 @@ pub(super) fn setup_selectors(
 ) -> Vec<crate::ui::multiplayer_setup::SetupCombo> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE, SetupCombo};
 
+    if let Some(room) = room.filter(|r| r.is_stock()) {
+        return stock::selectors(entries, room, host);
+    }
+    let entries = &entries[..entries
+        .iter()
+        .position(|e| e.stock.is_some())
+        .unwrap_or(entries.len())];
     if (entries.is_empty() || !host) && room.is_none() {
         return Vec::new();
     }
@@ -819,6 +856,9 @@ pub(super) fn role_choices(
     Option<usize>,
 ) {
     let room = state.match_state.session.campaign_room();
+    if room.is_some_and(CampaignRoom::is_stock) {
+        return stock::role_choices(state, name);
+    }
     let assigned = room.and_then(|room| {
         room.playing_sources
             .iter()
@@ -869,17 +909,84 @@ fn stage_role_choices(
     (choices, Some(index))
 }
 
+/// Persist host assignments on admission. A later join, including a player
+/// sorted before the host, must never reallocate an existing pilot's seat.
+pub(super) fn refresh_stock(state:&mut AppState)->Result<()>{
+    let session=&state.match_state.session;
+    if !session.host() || !session.campaign_room().is_some_and(CampaignRoom::is_stock) {return Ok(());}
+    let updated=publication(state)?;
+    let speed=speed_and_options(state)?;
+    state.match_state.session.accept_campaign_room(updated,speed)
+}
+
+pub(super) fn open_stock(state: &mut AppState) -> Result<()> {
+    let entry = state
+        .frontend
+        .network_setup_protocol
+        .as_ref()
+        .and_then(|p| p.campaign_catalog.iter().find(|s| s.stock.is_some()))
+        .context("no built-in missions available")?;
+    let stage = entry.manifest.stages.first().context("no missions")?;
+    let selected = selected_room(state, &entry.id, &stage.id, None, Default::default())?;
+    committed_room(state, Some(selected))
+}
+
+pub(crate) fn objectives(state: &AppState) -> Option<&str> {
+    let room = state.match_state.session.campaign_room()?;
+    Some(stock::brief(state, room)?.objective.as_str())
+}
+
+pub(super) fn assign_stock(
+    state: &mut AppState,
+    row: u8,
+    want_rts: bool,
+    host: bool,
+) -> Result<()> {
+    let mut room = publication(state)?
+        .filter(|r| r.is_stock())
+        .context("no stock campaign")?;
+    let human = state
+        .match_state
+        .session
+        .network_setup()
+        .and_then(|l| l.humans.iter().find(|h| h.raw_slot_index == Some(row)))
+        .context("unknown player")?;
+    stock::assign(&mut room, &human.name, want_rts, host)?;
+    committed_room(state, Some(room))
+}
+
 pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) -> Result<()> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE};
 
+    let session = &state.match_state.session;
+    let stock = session.campaign_room().is_some_and(CampaignRoom::is_stock);
+    if stock && !matches!(control, CAMPAIGN_SERIES | CAMPAIGN_STAGE) {
+        ensure!(matches!(value, 0 | 1), "invalid role");
+        if session.host() {
+            return assign_stock(state, row, value == 0, true);
+        }
+        ensure!(
+            session
+                .network_setup()
+                .and_then(|l| l.local_player().raw_slot_index)
+                == Some(row),
+            "other player's slot"
+        );
+        super::actions::queue(
+            state,
+            super::NetworkSetupRequest::CrewJoin(if value == 0 { 253 } else { 254 }),
+        );
+        return Ok(());
+    }
     ensure!(
         state.match_state.session.host(),
         "only the host assigns campaign roles"
     );
     if control == CAMPAIGN_SERIES && value == 0 {
+        ensure!(!stock, "cannot change room type");
         return committed_room(state, None);
     }
-    if super::dialog(state).wol() && !crate::app::shell_wol::lobby_campaign_rooms(state) {
+    if super::dialog(state).wol() && !(if stock {crate::app::shell_wol::lobby_stock_campaign_rooms(state)}else{crate::app::shell_wol::lobby_campaign_rooms(state)}) {
         super::chat_notice(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
         return Ok(());
     }
@@ -894,12 +1001,20 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
             let entry = entries
                 .get(usize::try_from(value - 1)?)
                 .context("unknown campaign series")?;
+            ensure!(stock == entry.stock.is_some(), "cannot change room type");
             let first = entry
                 .manifest
                 .stages
                 .first()
                 .context("campaign has no stages")?;
-            return selected_room(state, &entry.id, &first.id, None, Default::default()).map(Some);
+            let mut selected=selected_room(state,&entry.id,&first.id,None,Default::default())?;
+            if let Some(previous)=session.campaign_room().filter(|r|r.is_stock()) {
+                selected.playing_sources.clone_from(&previous.playing_sources);
+                selected.difficulty=previous.difficulty;
+                selected=selected.with_roster(session.campaign_launch_humans(),first);
+                selected.validate()?;
+            }
+            return Ok(Some(selected));
         }
         let room = state
             .match_state
@@ -985,6 +1100,7 @@ mod tests {
         .unwrap();
         let series = [CampaignSeries {
             id: "match".into(),
+            stock: None,
             manifest,
         }];
         let selectors = setup_selectors(&series, None, true, "Kooperativ");

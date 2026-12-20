@@ -259,12 +259,16 @@ pub(super) fn publish_crew(
 /// Resolve an authenticated peer request or the host's own choice.
 pub(super) fn assign_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::Result<()> {
     anyhow::ensure!(super::crew_editable(state) && state.match_state.session.host(), "房间已锁定");
-    let online = super::dialog(state).wol();
     let session = &mut state.match_state.session;
+    if (RTS_TEAM..=RTS_INDEPENDENT).contains(&leader) {
+        let team = (leader != RTS_INDEPENDENT).then_some(leader - RTS_TEAM);
+        session.join_network_operator(row, team)?;
+        return publish_seats(state);
+    }
     let launch = session.network_setup().context("no setup")?;
-    // Online guests may take over their own AI, or yield their own operator seat.
+    // LAN and online guests can take over their own AI or yield their own seat.
     // Keep all linked pilots in the same House when changing its operator.
-    if (leader == 253 || leader == 254) && online {
+    if leader == 253 || leader == 254 {
         let group = launch.crew_members(row);
         let ai = launch.options.host_rules.coop.ai_rows & group != 0;
         let owner = launch.crew_leader_row(row) == Some(row);
@@ -283,6 +287,10 @@ pub(super) fn assign_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::
         (leader, ai)
     };
     session.assign_network_crew(row, leader, ai)?;
+    publish_seats(state)
+}
+
+fn publish_seats(state: &mut AppState) -> anyhow::Result<()> {
     host_option_edited(state)?;
     queue(state, NetworkSetupRequest::PublishRoster);
     queue(state, NetworkSetupRequest::PublishOptions);
@@ -640,7 +648,7 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
         return choose_crew(state, combo.row, target);
     }
     if column == SetupColumn::Player && matches!(value, CREW_OPERATOR | CREW_AI)
-        && !state.match_state.session.host() && super::dialog(state).wol()
+        && !state.match_state.session.host()
     {
         return choose_crew(state, combo.row, if value == CREW_OPERATOR { 253 } else { 254 });
     }
@@ -815,10 +823,7 @@ fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
         let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n] else { return Ok(()) };
         let row = state.match_state.session.network_setup().context("no setup")?
             .local_player().raw_slot_index.context("no local seat")?;
-        if leader == row {
-            return edit_crew(state, row, CREW_AI);
-        }
-        return choose_crew(state, row, leader);
+        return choose_crew(state, row, if leader == row { 254 } else { leader });
     }
     let group = current
         .header_button(control)
@@ -833,6 +838,24 @@ fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let row = local
         .raw_slot_index
         .ok_or_else(|| anyhow::anyhow!("the local player has no row"))?;
+    // A mixed room uses one authenticated join path. An ordinary slot
+    // edit cannot detach a follower and would silently leave it behind.
+    let session = &state.match_state.session;
+    if current.dialog.modern && !current.campaign
+        && session.network_team_room()
+        && session.network_setup().is_some_and(|l| l.mode.class.policy().shared_start_positions)
+    {
+        let request = match group {
+            SetupGroup::Team(t) => Some(RTS_TEAM + t),
+            SetupGroup::Players => Some(RTS_INDEPENDENT),
+            _ => None,
+        };
+        if let Some(request) = request
+            && !(local.is_observer() && session.network_no_open_player_row() && session.network_queue_open())
+        {
+            return choose_crew(state, row, request);
+        }
+    }
     let mut slot = local.slot.clone();
     let observer = match group {
         SetupGroup::Team(team) => {
@@ -868,6 +891,15 @@ fn drop_row(state: &mut AppState, row: u8, group: SetupGroup) -> anyhow::Result<
         _ => LaunchTeam::None,
     };
     let observer = group == SetupGroup::Spectators;
+    if let SetupGroup::Team(target) = group
+        && current.dialog.modern && !current.campaign
+        && session.network_setup().is_some_and(|l| {
+            l.mode.class.policy().shared_start_positions
+                && l.humans.iter().any(|h| h.raw_slot_index == Some(row))
+        })
+    {
+        return choose_crew(state, row, RTS_TEAM + target);
+    }
     let change = put_on_team(state, row, team, observer)?;
     super::service::publish_choices(state, change);
     Ok(())

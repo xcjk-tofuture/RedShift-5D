@@ -72,6 +72,10 @@ pub(crate) const CREW_AI_EASY: i32 = 20;
 pub(crate) const CREW_AI_NORMAL: i32 = 21;
 pub(crate) const CREW_AI_HARD: i32 = 22;
 pub(crate) const CREW_TRANSFER: i32 = 100;
+// CrewJoin uses the same one-byte request in LAN and online. Physical
+// operator rows are 0..29, a separate RTS seat on teams A..O uses 224..238.
+pub(crate) const RTS_TEAM: u8 = 224;
+pub(crate) const RTS_INDEPENDENT: u8 = 239;
 pub(crate) const CREW_BARS: [u16; 6] = [0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205];
 pub(crate) const CREW_RESET: u16 = 0x7206;
 pub(crate) const CREW_JOIN: u16 = 0x7240;
@@ -1150,6 +1154,10 @@ pub(crate) struct MultiplayerSetupState {
     /// put another row under its control, and a list whose row moved away
     /// closes, so a pick never changes whoever took its place.
     pub(crate) popup_row: Option<u8>,
+    // The same row can become another role or be taken by a different player.
+    // An identical seat index alone does not preserve an open Player menu.
+    popup_choices: Option<Vec<(i32, String)>>,
+    popup_group: Option<SetupGroup>,
     pub(crate) statics: SkirmishStatics,
     pub(crate) shown: bool,
     accept_flash_started: Option<Instant>,
@@ -1174,6 +1182,8 @@ impl Default for MultiplayerSetupState {
             parked_chat: None,
             notice: None,
             popup_row: None,
+            popup_choices: None,
+            popup_group: None,
             statics: SkirmishStatics::default(),
             shown: false,
             accept_flash_started: None,
@@ -2238,6 +2248,15 @@ pub(crate) fn sync(
                 && combo.visible
                 && combo.enabled
                 && ui.popup_row.is_none_or(|row| row == combo.row)
+                && ui.popup_group.is_none_or(|group| {
+                    team_add_ai_row(id)
+                        .and_then(|n| view.headers[n].as_ref())
+                        .is_some_and(|header| header.group == group)
+                })
+                && ui.popup_choices.as_ref().is_none_or(|old| {
+                    old.iter().map(|(v, name)| (*v, name.as_str()))
+                        .eq(combo.choices.iter().map(|c| (c.value, c.text.as_str())))
+                })
         })
     {
         controller.gui_mut().close_popup();
@@ -2386,6 +2405,10 @@ pub(crate) fn press(
         && layout.roster
     {
         ui.popup_row = Some(combo.row);
+        ui.popup_group = team_add_ai_row(id)
+            .and_then(|n| view.headers[n].as_ref()).map(|h| h.group);
+        ui.popup_choices = matches!(SetupColumn::decode(id), Some((SetupColumn::Player, _)))
+            .then(|| combo.choices.iter().map(|c| (c.value, c.text.clone())).collect());
     }
 }
 

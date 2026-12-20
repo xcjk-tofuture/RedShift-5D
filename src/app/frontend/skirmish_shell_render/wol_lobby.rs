@@ -413,6 +413,11 @@ pub(crate) fn paint_wol_lobby_popup(
     // Online, a box shows its value beside it: Yes or No, or Watching's.
     let text_of = |id: i32| match u16::try_from(id).ok()? {
         STATUS => Some(status.to_owned()),
+        CREATE_CAMPAIGN if modern => Some(if ui.popup_checked(CREATE_CAMPAIGN) {
+            "战役 · 1 RTS + 4 FPS"
+        } else {
+            "经典"
+        }.to_owned()),
         CREATE_WATCHING if modern => {
             let key = popup.watching()?.label_key();
             Some(state.csf_label(key, key))

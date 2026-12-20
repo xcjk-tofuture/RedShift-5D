@@ -353,6 +353,7 @@ pub struct WolCreateGameLayout {
     pub ranked: Option<RectPx>,
     /// VERA's online popup's Watching box, below Ranked game.
     pub watching: Option<RectPx>,
+    pub campaign: Option<RectPx>,
     pub ok: RectPx,
     pub cancel: RectPx,
     /// Its own status line `0x695`.
@@ -410,6 +411,7 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         name: None,
         ranked: None,
         watching: None,
+        campaign: None,
         ok: child(33, 128, 83, 15),
         cancel: child(184, 128, 83, 15),
         status,
@@ -448,12 +450,13 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         name: Some((name_label, field(name))),
         ranked: Some(check(5)),
         watching: Some(check(6)),
+        campaign: Some(check(7)),
         ok,
         cancel: RectPx {
             x: right - ok.w,
             ..ok
         },
-        status: RectPx::new(name_label.x, dialog.y + 246, right - name_label.x, 34),
+        status: RectPx::new(name_label.x, dialog.y + 263, right - name_label.x, 26),
         ..layout
     }
 }
@@ -483,6 +486,7 @@ vera20k_gui::scaled_rects!(WolCreateGameLayout {
     name,
     ranked,
     watching,
+    campaign,
     ok,
     cancel,
     status
@@ -656,11 +660,12 @@ pub struct LanCreateGameLayout {
     pub scale: geom::ShellScale,
     pub dialog: RectPx,
     pub room: crate::ui::room_limits::RoomLimitsLayout,
+    pub campaign: RectPx,
     pub ok: RectPx,
     pub cancel: RectPx,
 }
 
-vera20k_gui::scaled_rects!(LanCreateGameLayout { [scale] dialog, room, ok, cancel });
+vera20k_gui::scaled_rects!(LanCreateGameLayout { [scale] dialog, room, campaign, ok, cancel });
 
 /// The Create Game box drawn and hit on the LAN lobby's shell mapping.
 pub fn lan_create_game_layout_on(
@@ -688,6 +693,7 @@ pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayo
             players,
             spectators: RectPx::new(field.x, clan.y, field.w, clan.h),
         },
+        campaign: modal_child(native.dialog, geom::child_window(34, 97, 234, 14)),
         ok: native.ok,
         cancel: native.cancel,
     }
@@ -1045,6 +1051,9 @@ mod tests {
         assert_eq!(wide.scale, scale);
         assert_eq!(wide.dialog, scale.scale_rect(retail.dialog));
         assert_eq!(wide.room.players, scale.scale_rect(retail.room.players));
+        assert_eq!(wide.campaign, scale.scale_rect(retail.campaign));
+        assert!(wide.campaign.y >= wide.room.spectators.y + wide.room.spectators.h);
+        assert!(wide.campaign.y + wide.campaign.h <= wide.ok.y);
         assert_eq!(
             wide.room.spectators,
             scale.scale_rect(retail.room.spectators)
@@ -1102,6 +1111,7 @@ mod tests {
             room.spectators,
             online.ranked.unwrap(),
             watching,
+            online.campaign.unwrap(),
         ];
         let pitch = options.option_labels[1].1.y - name_label.y;
         for (index, row) in rows.into_iter().enumerate() {
@@ -1112,7 +1122,9 @@ mod tests {
             );
             assert!(row.x + row.w <= online.dialog.x + online.dialog.w - ONLINE_STATUS_INSET);
         }
-        assert!(watching.y + watching.h <= online.status.y);
+        let campaign = online.campaign.unwrap();
+        assert!(watching.y + watching.h <= campaign.y);
+        assert!(campaign.y + campaign.h <= online.status.y);
         assert!(online.status.y + online.status.h <= online.ok.y);
         assert_eq!(online.cancel.y, online.ok.y);
         assert!(online.cancel.y + online.cancel.h <= online.dialog.y + online.dialog.h);

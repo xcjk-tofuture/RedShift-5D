@@ -204,7 +204,7 @@ pub struct LanAcceptance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LanPayload<'a> {
     Discovery,
-    /// Bit 0 is the game's open flag.
+    /// Bit 0 is the game's open flag. Bit 1 marks a stock campaign room.
     Advertisement {
         flags: u32,
     },
@@ -416,8 +416,16 @@ impl LanMessage {
     }
 
     pub fn advertisement(game_name: &str, open: bool) -> Result<Self, LanMessageError> {
+        Self::room_advertisement(game_name, open, false)
+    }
+
+    pub fn room_advertisement(
+        game_name: &str,
+        open: bool,
+        campaign: bool,
+    ) -> Result<Self, LanMessageError> {
         let mut message = Self::with_name(LanMessageKind::Advertisement, game_name)?;
-        message.put_u32(COUNTRY_OFFSET, u32::from(open));
+        message.put_u32(COUNTRY_OFFSET, u32::from(open) | (u32::from(campaign) << 1));
         Ok(message)
     }
 

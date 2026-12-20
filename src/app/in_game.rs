@@ -616,24 +616,22 @@ impl App {
         if state.match_state.scenario_exit.is_some() {
             return;
         }
-        let Some(owner) = crate::app::input::commands::preferred_local_owner(state) else {
-            log::warn!("Abort Mission confirmation has no local command owner");
-            return;
-        };
-        if crate::app::input::commands::try_schedule_command(
-            state,
-            &owner,
-            crate::sim::command::Command::ExitMatch,
-        )
-        .is_none()
-        {
-            log::warn!("Abort Mission EXIT event could not be queued for '{owner}'");
-            return;
-        }
+        let queued = crate::app::input::commands::preferred_local_owner(state).is_some_and(|owner| {
+            crate::app::input::commands::try_schedule_command(
+                state, &owner, crate::sim::command::Command::ExitMatch,
+            ).is_some()
+        });
         if let Some(live) = state.match_state.live_network.as_mut() {
+            state.match_state.network_wait.confirm_exit(
+                crate::app::match_runtime::frame_pacer::wall_clock_ms(), queued,
+            );
             // Keep the native EXIT in its queue. The network owner resumes
             // through any pending pause request so this event can execute.
             live.keep_running_for_exit();
+        } else if !queued {
+            log::warn!("Abort Mission EXIT event could not be queued");
+            state.match_state.match_presentation.modal_latch = true;
+            return;
         }
         Self::enter_in_game_menu_state(state, crate::ui::pause_menu::InGameMenuState::Closed);
     }

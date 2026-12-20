@@ -171,6 +171,7 @@ pub(crate) struct FrontendState {
     /// BC/BD control interaction; values are projected from MatchSession.
     pub(crate) multiplayer_setup: Option<crate::ui::multiplayer_setup::MultiplayerSetupState>,
     /// The host's last Create Game choices, which its next VERA room takes.
+    pub(crate) stock_campaign_room: bool,
     pub(crate) room_limits: crate::ui::room_limits::RoomLimits,
     /// The host's last Room name in VERA's online lobby, which its next
     /// Create Game shows; `None` until one is typed.

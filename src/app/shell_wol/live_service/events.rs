@@ -336,6 +336,9 @@ pub(super) fn apply_event(
                 }
             }
             if authored {
+                // The mission roster is authoritative. Classic country, colour
+                // and observer preferences do not apply to a shared House.
+                service.room.pending_choices=None;
                 maps::cancel(state, service);
             } else {
                 maps::received_options(state, service, generated)?;

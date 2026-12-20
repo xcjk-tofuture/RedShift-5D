@@ -216,6 +216,12 @@ impl LiveRoundFlow {
         Ok(true)
     }
 
+    // Some maps start with scripted actors and no movable skirmish unit.
+    // Use an explicit observation-only prefix so tactical tests stay strict.
+    fn observe_map(&self)->Option<&str>{
+        self.config.as_ref()?.map.as_deref()?.strip_prefix("observe:")
+    }
+
     fn online_config(&self) -> &LiveOnlineConfig {
         self.config.as_ref().expect("online entry phase")
     }
@@ -668,6 +674,12 @@ impl LiveRoundFlow {
                         size.height as i32,
                         true,
                     );
+                    if self.observe_map()==Some("campaign") && !state.frontend.wol.as_ref()
+                        .and_then(|visit|visit.lobby()).is_some_and(|lobby|lobby.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)) {
+                        click(state,layout.campaign.context("campaign toggle")?);
+                        self.record(frame,"Campaign mode selected");
+                        return Ok(());
+                    }
                     click(state, layout.ok);
                     self.record(frame, "Create Game confirmed");
                     self.phase = RoundPhase::HostSetup;
@@ -716,8 +728,16 @@ impl LiveRoundFlow {
                     self.phase = RoundPhase::HostReady;
                 }
             }
+            RoundPhase::HostSetup if self.observe_map()==Some("campaign") => {
+                if online_setup_settled(state,true) {
+                    let room=state.match_state.session.campaign_room().context("missing campaign")?;
+                    ensure!(room.is_stock(),"incorrect campaign type");
+                    self.record(frame,&format!("Host selected mission {}",room.stage()));
+                    self.phase=RoundPhase::HostReady;
+                }
+            }
             RoundPhase::HostSetup => {
-                let selected = self.online_config().map.clone();
+                let selected = self.observe_map().map(str::to_owned).or_else(||self.online_config().map.clone());
                 if self.prepare_host_map(core, state, rendered, frame, selected.as_deref())? {
                     self.phase = if self.online_config().ai.is_some() {
                         RoundPhase::HostAi
@@ -823,7 +843,9 @@ impl LiveRoundFlow {
                 // The modern room now requires an explicit Ready click. Finish
                 // the guest's choices before touching its normal toggle.
                 let country_was_selected = core.country_selected;
-                core.select_country(state)?;
+                if self.observe_map()==Some("campaign") {
+                    if !state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {return Ok(());}
+                } else {core.select_country(state)?;}
                 if !country_was_selected && core.country_selected {
                     // One normal control edit per frame.
                     return Ok(());
@@ -918,8 +940,17 @@ impl LiveRoundFlow {
                     self.phase = RoundPhase::Finished;
                 }
             }
+            RoundPhase::Running if self.observe_map().is_some() => {
+                core.observe_run(state,frame,self.players(),true)?;
+                if core.phase == Phase::Finished {
+                    let mut receipt=core.observed_receipt(state)?;
+                    receipt["scope"]=json!("Map observation only, no scripted orders or rematch");
+                    self.rounds.push(receipt);
+                    self.phase=RoundPhase::Finished;
+                }
+            }
             RoundPhase::Running => {
-                core.observe_run(state, frame, self.players())?;
+                core.observe_run(state, frame, self.players(),false)?;
                 if core.failure.as_ref().is_some_and(|failure| failure.armed()) {
                     self.write_prefix(core, state, frame)?;
                 }
@@ -1375,6 +1406,10 @@ impl LiveRoundFlow {
     }
 
     pub(super) fn receipt(&self, state: &AppState) -> Result<Value> {
+        if let Some(map)=self.observe_map(){
+            ensure!(self.ready() && self.rounds.len()==1,"incomplete map observation");
+            return Ok(json!({"target":"online-map-observation","map":map,"route":self.route,"rounds":self.rounds}));
+        }
         if let Some(watch) = &self.watch {
             return self.watch_receipt(state, watch);
         }

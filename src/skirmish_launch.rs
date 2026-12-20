@@ -1586,6 +1586,14 @@ impl SkirmishLaunchSession {
         for (i, leader) in seats {
             self.humans[i].slot.country = self.humans[leader].slot.country;
             self.humans[i].slot.country_random = self.humans[leader].slot.country_random;
+            // Explicit pilot bindings follow the operator even after a team
+            // change. Legacy shared starts retain their own alliance policy.
+            if self.humans[i].raw_slot_index.is_some_and(|r|
+                self.options.host_rules.coop.crew_leaders.get(usize::from(r))
+                    .is_some_and(|key| *key != 0))
+            {
+                self.humans[i].slot.team = self.humans[leader].slot.team;
+            }
         }
     }
 

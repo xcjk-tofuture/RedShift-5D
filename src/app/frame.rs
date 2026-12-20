@@ -413,6 +413,20 @@ impl App {
             };
         }
         crate::app::lan_service::poll(state, scenario_now_ms);
+        // Abort must remain escapable even if the dropped peer left the
+        // match paused, waiting for a frame, in a modal or in catch-up.
+        if in_game && state.match_state.live_network.is_some()
+            && state.match_state.scenario_exit.is_none()
+            && state.match_state.network_wait.exit_expired(scenario_now_ms)
+        {
+            log::warn!("Confirmed network exit did not commit; returning via local disconnect");
+            Self::leave_network_wait_to_main_menu(state);
+            return RuntimeServiceResult {
+                main_tick_admitted,
+                screen_shake_offset,
+                ..Default::default()
+            };
+        }
         crate::app::match_runtime::narrative_sync::service(state, scenario_now_ms);
         crate::app::match_runtime::stage_result::poll(state, scenario_now_ms);
         Self::poll_external_launch_progress(state);

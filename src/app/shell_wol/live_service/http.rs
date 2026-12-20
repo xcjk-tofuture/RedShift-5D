@@ -160,6 +160,14 @@ fn account_call(request: &crate::ui::wol_account::AccountRequest) -> (&'static s
             name,
             email,
             password,
+        } if email.is_empty() => (
+            "/v1/accounts/register",
+            json!({"name": name, "password": password}),
+        ),
+        AccountRequest::Register {
+            name,
+            email,
+            password,
         } => (
             "/v1/accounts/register",
             json!({"name": name, "email": email, "password": password}),
@@ -198,6 +206,15 @@ fn account_result(
     response: Result<Value, RequestFailure>,
 ) -> Result<super::AccountSuccess, String> {
     use crate::ui::wol_account::valid_name;
+    if let super::AccountRequest::Register { name, email, .. } = request
+        && email.is_empty()
+    {
+        let reply = response.map_err(sign_in_refusal)?;
+        if reply["registered"] != true || reply["name"].as_str() != Some(name.as_str()) {
+            return Err(crate::i18n::tr("VERA:LobbyAccountsUnavailable"));
+        }
+        return Ok(super::AccountSuccess::Accepted);
+    }
     let super::AccountRequest::Delete { identifier, .. } = request else {
         return response
             .map(|_| super::AccountSuccess::Accepted)
@@ -345,6 +362,7 @@ pub(super) enum Response {
         lobby_visits: bool,
         /// The lobby offers `campaign_rooms`.
         campaign_rooms: bool,
+        stock_campaign_rooms:bool,
     },
     LoginFailed {
         attempt: u64,
@@ -702,7 +720,8 @@ impl RequestFailure {
     fn account(status: u16, code: Option<&str>, value: Option<&Value>) -> Self {
         let message = plain_message(value).unwrap_or_else(|| {
             crate::i18n::tr(match code {
-                Some("name_claimed") => "VERA:NameHasAccount",
+                Some("name_claimed") => "VERA:LobbyNameTaken",
+                Some("account_in_use") => "VERA:LobbyNameInUse",
                 Some("wrong_password") => "VERA:WrongPassword",
                 Some("no_account") => "VERA:NoSuchAccount",
                 Some("account_locked") => "VERA:AccountLocked",
@@ -721,7 +740,10 @@ impl RequestFailure {
 
     fn command_failure(&self, operation: &str) -> CommandFailure {
         match self {
-            Self::AlreadyFinished if operation == "finish" => CommandFailure::AlreadyFinished,
+            // A host that disconnected can leave older lobbies with no
+            // room for a late report. Its absence is terminal only for finish.
+            Self::AlreadyFinished | Self::Reason(409, "not_in_room" | "player_not_in_room")
+                if operation == "finish" => CommandFailure::AlreadyFinished,
             // `watch` of a match that ended or that this player may not watch.
             Self::AlreadyFinished if operation == "watch" => {
                 CommandFailure::Rejected(crate::app::shell_wol::lobby::WATCH_UNKNOWN_MATCH)
@@ -1381,6 +1403,7 @@ macro_rules! serial_driver {
                                 nickname: session.nickname,
                                 motd: session.motd,
                                 lobby_visits: session.features.iter().any(|feature| feature == "visit_lobby"),
+                                stock_campaign_rooms: session.features.iter().any(|f|f=="stock_campaign_rooms"),
                                 campaign_rooms: session.features.iter().any(|feature| feature == "campaign_rooms"),
                                 sign_in_token: session
                                     .sign_in_token
@@ -1796,6 +1819,9 @@ mod tests {
             CommandFailure::InvalidOptions
         );
         let left = RequestFailure::response(409, br#"{"error":{"code":"player_not_in_room"}}"#);
+        assert_eq!(left.command_failure("finish"), CommandFailure::AlreadyFinished);
+        let closed = RequestFailure::response(409, br#"{"error":{"code":"not_in_room"}}"#);
+        assert_eq!(closed.command_failure("finish"), CommandFailure::AlreadyFinished);
         assert_eq!(
             left.command_failure("options"),
             CommandFailure::Rejected(0x8000_4005)
@@ -2555,6 +2581,27 @@ mod tests {
             account_result(&email, Err(legacy)),
             Err(crate::i18n::tr("VERA:DeleteUseUsername"))
         );
+    }
+
+    #[test]
+    fn username_registration_confirms_the_requested_identity_before_sign_in() {
+        use crate::ui::wol_account::{AccountRequest, AccountSuccess};
+        let request = AccountRequest::Register {
+            name: "Tanya".into(),
+            email: String::new(),
+            password: "example-password".into(),
+        };
+        assert_eq!(
+            account_call(&request),
+            (
+                "/v1/accounts/register",
+                json!({"name":"Tanya","password":"example-password"})
+            )
+        );
+        let answer = |name| account_result(&request, Ok(json!({"registered":true,"name":name})));
+        assert_eq!(answer("Tanya"), Ok(AccountSuccess::Accepted));
+        assert!(answer("SomeoneElse").is_err());
+        assert!(account_result(&request, Ok(json!({}))).is_err());
     }
 
     #[test]

@@ -585,7 +585,15 @@ fn request_crew_difficulty(
 ) -> anyhow::Result<()> {
     if !crew_editable(state) { return Ok(()); }
     let Some(launch) = state.match_state.session.network_setup() else { return Ok(()) };
-    let Some(coop) = launch.crew_with_difficulty(launch.local_player_index, leader, difficulty)
+    // Hosts may edit any AI operator. Guests must actually belong to it.
+    let member = if state.match_state.session.host() {
+        let Some(index) = launch.humans.iter().position(|h| h.raw_slot_index == Some(leader))
+            else { return Ok(()) };
+        index
+    } else {
+        launch.local_player_index
+    };
+    let Some(coop) = launch.crew_with_difficulty(member, leader, difficulty)
         else { return Ok(()) };
     if state.match_state.session.host() {
         actions::publish_crew(state, coop)?;
@@ -613,12 +621,21 @@ pub(crate) fn accept_crew_difficulty(
 }
 
 pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) {
-    if !state.match_state.session.host() || !crew_editable(state) { return; }
+    if !state.match_state.session.host() { return; }
     let Some(launch) = state.match_state.session.network_setup() else { return };
     if source == launch.local_player_index { return; }
     let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
-    if leader != 254 && !(leader == 253 && dialog(state).wol()) && !launch.humans.iter()
-        .any(|h| h.raw_slot_index == Some(leader) && !h.is_observer())
+    if state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {
+        if matches!(leader,253|254) && let Err(error)=campaign_room::assign_stock(state,row,leader==253,false) {
+            log::warn!("Campaign seat request refused: {error:#}");
+        }
+        return;
+    }
+    if !crew_editable(state) {return;}
+    use crate::ui::multiplayer_setup::{RTS_TEAM, RTS_INDEPENDENT};
+    if !matches!(leader, RTS_TEAM..=RTS_INDEPENDENT | 253 | 254)
+        && launch.crew_leader_row(leader) != Some(leader)
+        && row != leader
         && !launch.opponents.iter().any(|a| a.raw_slot_index == leader)
     {
         return;
@@ -838,6 +855,8 @@ impl App {
             host: true,
             ..dialog(state)
         };
+        let campaign = dialog.modern && state.frontend.stock_campaign_room;
+        let observe = observe && !campaign;
         // VERA's compact online flow opens a mode that offers AI opponents.
         // Native diagnostic visits retain their saved mode selection.
         let prefer_computer_mode = dialog.wol()
@@ -922,6 +941,12 @@ impl App {
             .session
             .set_network_player_ready(0, true)
             .expect("BC owns the local host node");
+        if campaign && let Err(error)=campaign_room::open_stock(state) {
+            log::warn!("Unable to open campaign room: {error:#}");
+            abandon_host_setup(state,dialog);
+            crate::app::shell_network_setup::room_notice(state,"无法读取当前模式的战役，请检查任务文件。");
+            return false;
+        }
         true
     }
 
@@ -1087,8 +1112,9 @@ fn install_setup(
         if dialog.modern && !quick_match {
             let limits = state.frontend.room_limits;
             let session = &mut state.match_state.session;
-            session.set_network_people_limit(limits.players)?;
-            session.set_network_spectators(limits.spectators)?;
+            let stock = dialog.host && state.frontend.stock_campaign_room;
+            session.set_network_people_limit(if stock {5} else {limits.players})?;
+            session.set_network_spectators(!stock && limits.spectators)?;
         }
         if let Some(file) = state
             .match_state

@@ -416,6 +416,7 @@ pub(crate) struct WolLobby {
     message: Option<(ShellBox, BoxThen)>,
     step: Step,
     postmatch: bool,
+    room_return_deadline: Option<Instant>,
     games_at: Instant,
     lobbies_at: Instant,
     refresh_at: Option<Instant>,
@@ -1234,6 +1235,7 @@ fn await_room(state: &mut AppState) {
     if let Some(lobby) = lobby_mut(state) {
         // MatchSession owns the room return. This list only fills the rows.
         lobby.step = Step::Ready;
+        lobby.room_return_deadline = Some(Instant::now() + Duration::from_secs(8));
     }
     // The chat lobbies still come, so leaving the room later finds one.
     request(state, WolServiceRequest::ListChannels { kind: 0, flags: 0 });
@@ -1268,6 +1270,7 @@ fn room_not_returned(state: &mut AppState, closed: bool) {
     };
     lobby.current = None;
     lobby.members.clear();
+    lobby.room_return_deadline = None;
     // The next waits take their own box, with its Disconnect again.
     lobby.wait = None;
     lobby.step = Step::ListingLobbies {
@@ -1299,6 +1302,7 @@ fn room_reopened(state: &mut AppState, joined: WolJoined) {
     let listed = joined.members.clone();
     let channel = joined.channel.clone();
     if let Some(lobby) = lobby_mut(state) {
+        lobby.room_return_deadline = None;
         lobby.step = Step::Ready;
     }
     sort_lobby(state, |lobby, sort, rank| {
@@ -1525,6 +1529,12 @@ fn refill_games(state: &mut AppState) {
             {
                 row.text = heading;
             }
+            let badge = if channel.game_flags & GAME_STOCK_CAMPAIGN != 0 {
+                "[战役] "
+            } else {
+                "[经典] "
+            };
+            row.text.insert_str(0, badge);
         }
         if cooperative_campaign(state, channel).is_some() {
             row.tag = tag.clone();
@@ -2270,7 +2280,17 @@ fn popup_action(state: &mut AppState, action: WolPopupAction) {
             name,
             ranked,
             watching,
+            stock_campaign,
         } => {
+            if stock_campaign && !super::lobby_stock_campaign_rooms(state) {
+                if let Some(lobby)=lobby_mut(state){lobby.ui.close_popup();}
+                create_ended(state);
+                crate::app::shell_lan::append_wol_lobby_chat(state,LanChatLine{
+                    text:crate::i18n::tr("VERA:CampaignRoomOnlineUnsupported").encode_utf16().collect(),color:u32::MAX,
+                },None);
+                return;
+            }
+            state.frontend.stock_campaign_room = stock_campaign;
             if let Some(room) = room {
                 state.frontend.room_limits = room;
             }
@@ -2716,7 +2736,17 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
     lobby(state)?;
     let now = Instant::now();
     let page_open = super::page::page_dialog(state).is_some();
+    // Never strand the postmatch UI if a host or an older lobby disappeared
+    // before sending room_reopened/channel_left. The leave goes before join.
+    let returning = awaiting_room(state);
     let lobby = lobby_mut(state)?;
+    if !returning {
+        lobby.room_return_deadline = None;
+    } else if lobby.room_return_deadline.is_some_and(|deadline| now >= deadline) {
+        request(state, WolServiceRequest::LeaveChannel);
+        room_not_returned(state, false);
+        return None;
+    }
     if let Some(wait) = lobby.wait.as_mut() {
         wait.poll(now);
     }
@@ -2765,6 +2795,7 @@ pub(super) fn poll(state: &mut AppState) -> Option<Instant> {
         _ => {}
     }
     let mut deadlines: Vec<Instant> = Vec::new();
+    deadlines.extend(lobby.room_return_deadline);
     deadlines.extend(lobby.step.timed_request().map(|request| request.deadline));
     deadlines.extend(
         lobby

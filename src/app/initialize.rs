@@ -1396,6 +1396,7 @@ impl App {
                 wol_capture_provider: None,
                 lan: None,
                 multiplayer_setup: None,
+                stock_campaign_room: false,
                 room_limits: Default::default(),
                 wol_room_name: None,
                 wol_room_unranked: false,

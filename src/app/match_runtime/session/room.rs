@@ -10,6 +10,70 @@ use super::{
 };
 
 impl MatchSession {
+    /// In a mixed room a pilot's current row is already a valid wire seat.
+    /// Becoming an operator consumes a map start, not another connection.
+    pub(crate) fn network_operator_available(&self, row: u8, team: Option<u8>) -> bool {
+        let Some(launch) = self.network_setup() else { return false };
+        let valid_team = match (self.network_teams(), team) {
+            (None, None) => true,
+            (Some(n), Some(t)) => t < n,
+            _ => false,
+        };
+        if !self.network_several_observers() || self.campaign_room().is_some()
+            || !launch.mode.class.policy().shared_start_positions || !valid_team
+            || usize::from(row) >= NETWORK_PLAYER_SLOT_COUNT {
+            return false;
+        }
+        let Some(h) = launch.humans.iter().find(|h| h.raw_slot_index == Some(row)) else {
+            return false;
+        };
+        if h.is_observer() {
+            return self.network_free_row(false).is_some();
+        }
+        let current = launch.crew_leader_row(row);
+        let ai = launch.options.host_rules.coop.ai_rows & (1 << row) != 0;
+        if current == Some(row) && !ai && team.is_none_or(|t| h.slot.team == LaunchTeam::Team(t)) {
+            return false;
+        }
+        self.network_shares_bases()
+            || launch.crew_members(row).count_ones() == 1
+            || launch.required_start_count() < self.network_setup_capacity().unwrap_or(0).max(0) as usize
+    }
+
+    /// Join a team as a separate RTS operator. Never achieve this through
+    /// PlayerChoices: a linked pilot's ordinary choices are deliberately ignored.
+    pub(crate) fn join_network_operator(&mut self, row: u8, team: Option<u8>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.host && self.network_operator_available(row, team),
+            "当前没有可用运营席");
+        let mut launch = self.network_setup().expect("verified setup").clone();
+        let index = launch.humans.iter().position(|h| h.raw_slot_index == Some(row))
+            .expect("verified participant");
+        let joining = launch.humans[index].is_observer();
+        let independent = !joining && launch.crew_members(row).count_ones() == 1;
+        let seat = if joining {
+            let seat = self.network_free_row(false).ok_or_else(|| anyhow::anyhow!("没有空位"))?;
+            let h = &mut launch.humans[index];
+            h.raw_slot_index = Some(seat);
+            h.set_observer(false);
+            h.slot = super::native_network_row_defaults(&launch.mode, false);
+            launch.options.queue.retain(|n| n != &h.name);
+            seat
+        } else {
+            row
+        };
+        launch.assign_crew(seat, seat, false).map_err(anyhow::Error::msg)?;
+        let slot = &mut launch.humans[index].slot;
+        slot.team = team.map_or_else(|| self.network_default_team(), LaunchTeam::Team);
+        if !independent {
+            slot.start_position = crate::skirmish_launch::LaunchStartPosition::Auto;
+            slot.color_random = true;
+        }
+        launch.use_live_house_rows();
+        *self.editable_network_setup()? = launch;
+        self.keep_players_on_teams()?;
+        self.keep_spectator_row()
+    }
+
     /// Crew joins bind admitted source rows, never map waypoints. A spectator
     /// can take a pilot seat without freeing an independent RTS start.
     pub(crate) fn assign_network_crew(
@@ -37,6 +101,7 @@ impl MatchSession {
             .ok_or_else(|| anyhow::anyhow!("玩家已离开"))?;
         let was_observer = candidate.humans[index].is_observer();
         if was_observer {
+            anyhow::ensure!(row != leader, "请从队伍标题加入 RTS");
             candidate.humans[index].set_observer(false);
             candidate.humans[index].slot =
                 super::native_network_row_defaults(&candidate.mode, false);
@@ -72,14 +137,21 @@ impl MatchSession {
                 let root = candidate
                     .crew_leader_row(leader)
                     .ok_or_else(|| anyhow::anyhow!("该阵营已不存在"))?;
+                anyhow::ensure!(root == leader, "阵营运营席已变更");
                 anyhow::ensure!(
                     (candidate.options.host_rules.coop.ai_rows & (1 << root) != 0) == ai,
                     "阵营运营方已变化，请重新加入"
                 );
             }
+            let old_group = candidate.crew_members(row);
             candidate
                 .assign_crew(row, leader, ai)
                 .map_err(anyhow::Error::msg)?;
+            if row == leader && old_group.count_ones() > 1 {
+                candidate.humans[index].slot.start_position =
+                    crate::skirmish_launch::LaunchStartPosition::Auto;
+                candidate.humans[index].slot.color_random = true;
+            }
         }
         if row == leader && !self.network_shares_bases() {
             anyhow::ensure!(
@@ -919,28 +991,18 @@ impl MatchSession {
             .or_else(|| {
                 let launch = self.network_setup()?;
                 let spare = launch.required_start_count() < self.network_setup_capacity()? as usize;
-                let crew = launch
-                    .options
-                    .host_rules
-                    .coop
-                    .crew_leaders
-                    .iter()
-                    .any(|&row| row != 0);
-                (spare
-                    && crew
-                    && self.campaign_room().is_none()
-                    && self.network_several_observers())
-                .then(|| {
-                    (self.network_player_row_limit()..NETWORK_PLAYER_SLOT_COUNT as u8).find(
-                        |&row| {
-                            matches!(
-                                self.network_vacancy(row),
-                                Some(NetworkVacancy::OpenObserver | NetworkVacancy::Closed)
-                            )
-                        },
-                    )
-                })
-                .flatten()
+                // A rematch can restore all formerly empty rows as Closed.
+                // The host may reopen one by adding an AI directly. A
+                // Waiting reservation or an occupied row is never reclaimed.
+                if !spare || self.campaign_room().is_some() || !self.network_several_observers()
+                    || !launch.mode.class.policy().shared_start_positions {
+                    return None;
+                }
+                let limit = self.network_player_row_limit();
+                (0..limit).find(|&row| self.network_vacancy(row) == Some(NetworkVacancy::Closed))
+                    .or_else(|| (limit..NETWORK_PLAYER_SLOT_COUNT as u8).find(|&row|
+                        matches!(self.network_vacancy(row),
+                            Some(NetworkVacancy::OpenObserver | NetworkVacancy::Closed))))
             })
     }
 

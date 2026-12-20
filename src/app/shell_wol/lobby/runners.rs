@@ -39,6 +39,7 @@ pub(super) fn new_runner(
             deadline: now + LIST_WAIT,
         },
         postmatch,
+        room_return_deadline: None,
         games_at: now + GAMES_PERIOD,
         lobbies_at: now + LOBBIES_PERIOD,
         refresh_at: None,

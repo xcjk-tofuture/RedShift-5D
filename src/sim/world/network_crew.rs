@@ -35,6 +35,31 @@ pub(super) struct NetworkCrew {
 }
 
 impl Simulation {
+    /// Map-authored missions bind all admitted participants to the existing
+    /// Player House. Reuse the skirmish driver's synchronized crew state.
+    pub(crate) fn install_campaign_crew(
+        &mut self,
+        owner: InternedId,
+        pilots: &[bool],
+        ai: Option<crate::skirmish_launch::AiDifficulty>,
+        options: CoopOptions,
+    ) {
+        let mut crew = NetworkCrew {
+            options: Some(options),
+            ..Default::default()
+        };
+        for (source, &pilot) in pilots.iter().enumerate() {
+            crew.seats.insert(
+                source as i8,
+                Seat { owner, pilot, ready_at: 0, retired: false },
+            );
+        }
+        if let Some(level) = ai {
+            crew.operators.insert(owner, PlayerRts::network_operator(owner, level));
+        }
+        self.crew = crew;
+    }
+
     pub(crate) fn install_network_crew(
         &mut self,
         launch: &SkirmishLaunchSession,

@@ -157,7 +157,7 @@ macro_rules! desktop_stamp {
             "RedShift-5D ",
             env!("CARGO_PKG_VERSION_MAJOR"), ".",
             env!("CARGO_PKG_VERSION_MINOR"), ".",
-            env!("CARGO_PKG_VERSION_PATCH"), " Beta", $suffix
+            env!("CARGO_PKG_VERSION_PATCH"), $suffix
         )
     };
 }

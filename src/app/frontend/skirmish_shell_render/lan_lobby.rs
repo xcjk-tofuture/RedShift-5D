@@ -33,7 +33,7 @@ fn paint_create_box(
     overlay: &mut ShellFrameOverlay,
 ) {
     use crate::app::shell_lan::{
-        CANCEL, MODAL, OK, ROOM_PLAYERS, ROOM_PLAYERS_CAPTION, ROOM_SPECTATORS,
+        CANCEL, MODAL, OK, ROOM_CAMPAIGN, ROOM_PLAYERS, ROOM_PLAYERS_CAPTION, ROOM_SPECTATORS,
     };
     let layout = crate::app::shell_lan::create_box_layout(state);
     overlay.controls.extend(super::wol_lobby::online_box(
@@ -51,6 +51,7 @@ fn paint_create_box(
         ROOM_PLAYERS,
         ROOM_PLAYERS_CAPTION,
         ROOM_SPECTATORS,
+        ROOM_CAMPAIGN,
     ];
     let style = super::gui_paint::GuiStyle::popup();
     let widgets =
@@ -171,7 +172,15 @@ pub(crate) fn render_lan_lobby(
                         Some(game) => {
                             let game = &lobby.games[game];
                             let format = state.csf_label(game.label_key(), game.label_key());
-                            yellow(format.replacen("%s", &game.name, 1))
+                            let title = format.replacen("%s", &game.name, 1);
+                            if state.frontend.native_shell_ui {
+                                yellow(title)
+                            } else {
+                                let campaign = state.match_state.lan_service.as_ref()
+                                    .is_some_and(|service| service.stock_campaign_game(game.id));
+                                let badge = if campaign { "[战役]" } else { "[经典]" };
+                                yellow(format!("{badge} {title}"))
+                            }
                         }
                     })
                     .collect(),

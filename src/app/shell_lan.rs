@@ -29,6 +29,7 @@ pub(crate) const ROOM_PLAYERS: u16 = 0x7F20;
 pub(crate) const ROOM_SPECTATORS: u16 = 0x7F21;
 /// The Max players caption beside it.
 pub(crate) const ROOM_PLAYERS_CAPTION: u16 = 0x7F22;
+pub(crate) const ROOM_CAMPAIGN: u16 = 0x7F23;
 // Native CDTimerClass uses timeGetTime()/16, including the 600-bucket join
 // timer AC0230/AC0238 armed by005DF410. It is independent of simulation ticks.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(600 * 16);
@@ -303,7 +304,8 @@ impl App {
     pub(crate) fn commit_lan_create(state: &mut AppState, observe: bool) {
         crate::app::lan_service::force_presence(state);
         state.frontend.lan = None;
-        Self::open_host_setup(state, observe);
+        let campaign = !state.frontend.native_shell_ui && state.frontend.stock_campaign_room;
+        Self::open_host_setup(state, observe && !campaign);
     }
 }
 
@@ -632,7 +634,12 @@ pub(crate) fn dispatch(state: &mut AppState, action: LanLobbyAction) {
             );
             push_box(
                 state,
-                box_spec(&[OK, CANCEL]).children(choices).child(caption),
+                box_spec(&[OK, CANCEL]).children(choices).child(caption).child(
+                    NodeSpec::new(NodeKind::Checkbox)
+                        .id(ROOM_CAMPAIGN.into())
+                        .with(Prop::Checked, Value::Bool(false))
+                        .with(Prop::Text, Value::Text("战役模式  ·  1 RTS + 4 FPS".into())),
+                ),
             );
         }
         LanLobbyAction::Create { observe: _ } => create(state, &name),
@@ -654,6 +661,8 @@ pub(crate) fn dispatch(state: &mut AppState, action: LanLobbyAction) {
                     .set_enabled(true);
                 report_error(state, key);
             } else if let Some(game_id) = game_id {
+                let observe = observe && !state.match_state.lan_service.as_ref()
+                    .is_some_and(|service| service.stock_campaign_game(game_id));
                 let runtime = state.frontend.lan.as_mut().expect("active BB");
                 runtime.pending_join = Some(PendingJoin {
                     game_id,
@@ -941,9 +950,11 @@ fn close_create_box(state: &mut AppState, confirmed: bool) {
         return;
     };
     runtime.creating = false;
+    let campaign = create_campaign_checked(state);
     let limits = room_limits(state);
     state.frontend.shell_controller.pop();
     if confirmed {
+        state.frontend.stock_campaign_room = campaign;
         state.frontend.room_limits = limits;
         let name = state
             .frontend
@@ -1109,13 +1120,33 @@ pub(crate) fn sync_gui(state: &mut AppState) {
             ROOM_PLAYERS => Some(create.room.players),
             ROOM_PLAYERS_CAPTION => Some(create.room.players_label),
             ROOM_SPECTATORS => Some(create.room.spectators),
+            ROOM_CAMPAIGN => Some(create.campaign),
             _ => None,
         });
+        if runtime.creating {
+            let stock = page::checked(gui, boxed, ROOM_CAMPAIGN);
+            for id in [ROOM_PLAYERS, ROOM_SPECTATORS] {
+                page::set(gui, boxed, id, Prop::Enabled, Value::Bool(!stock));
+            }
+            if stock {
+                page::set(gui, boxed, ROOM_PLAYERS, Prop::Pos, Value::Int(5));
+                page::set(gui, boxed, ROOM_SPECTATORS, Prop::Checked, Value::Bool(false));
+            }
+        }
     }
+}
+
+fn create_campaign_checked(state: &AppState) -> bool {
+    let controller = &state.frontend.shell_controller;
+    controller.root_in(MODAL)
+        .is_some_and(|root| page::checked(controller.gui(), root, ROOM_CAMPAIGN))
 }
 
 /// The limits VERA's Create Game box shows.
 pub(crate) fn room_limits(state: &AppState) -> RoomLimits {
+    if create_campaign_checked(state) {
+        return RoomLimits { players: 5, spectators: false };
+    }
     let controller = &state.frontend.shell_controller;
     let (gui, root) = (controller.gui(), controller.root_in(MODAL));
     root.map_or(state.frontend.room_limits, |root| RoomLimits {
@@ -1190,6 +1221,15 @@ fn handle_events(state: &mut AppState) {
         .is_some_and(|runtime| runtime.creating);
     for event in events {
         match event {
+            PageEvent::Toggled(ROOM_CAMPAIGN, false) if creating => {
+                let limits = state.frontend.room_limits;
+                let controller = &mut state.frontend.shell_controller;
+                if let Some(root) = controller.root_in(MODAL) {
+                    let gui = controller.gui_mut();
+                    page::set(gui, root, ROOM_PLAYERS, Prop::Pos, Value::Int(i32::from(limits.players)));
+                    page::set(gui, root, ROOM_SPECTATORS, Prop::Checked, Value::Bool(limits.spectators));
+                }
+            }
             PageEvent::Activated(OK | CANCEL) if creating => {
                 close_create_box(state, event == PageEvent::Activated(OK))
             }

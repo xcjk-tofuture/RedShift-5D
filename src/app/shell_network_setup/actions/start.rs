@@ -308,7 +308,8 @@ pub(in crate::app::shell_network_setup) fn request_campaign_start(
 ) -> anyhow::Result<()> {
     use super::super::campaign_room;
     let wol = super::super::dialog(state).wol();
-    if wol && !crate::app::shell_wol::lobby_campaign_rooms(state) {
+    let stock=state.match_state.session.campaign_room().is_some_and(|r|r.is_stock());
+    if wol && !(if stock {crate::app::shell_wol::lobby_stock_campaign_rooms(state)}else{crate::app::shell_wol::lobby_campaign_rooms(state)}) {
         message(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
         return Ok(());
     }
@@ -331,6 +332,7 @@ pub(in crate::app::shell_network_setup) fn request_campaign_start(
         message(state, "VERA:CampaignRoomObservers", &[]);
         return Ok(());
     }
+    if wol && room.is_stock() && !all_ready(state) {return Ok(());}
     if !wol && let Some(notice) = campaign_file_notice(&state.match_state.session, &launch) {
         super::super::room_notice(state, &notice);
         return Ok(());
