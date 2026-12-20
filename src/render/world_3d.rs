@@ -207,14 +207,22 @@ impl ClosePoseWorker {
             let (requests, jobs) = std::sync::mpsc::sync_channel::<String>(1);
             let (results, ready) = std::sync::mpsc::sync_channel(1);
             std::thread::Builder::new().name("infantry-poses".into()).spawn(move || {
-                while let Ok(key) = jobs.recv() {
-                    let meshes = load_custom_vxl_from_disk(root.as_deref(), &key)
-                        .map(|(mut vxl, _, palette)| vxl.limbs.iter_mut().map(|limb| {
+                let mut cache = PoseCache::default();
+                for (serial, key) in jobs.into_iter().enumerate() {
+                    let now = serial as u64;
+                    let meshes = if let Some(pose) = cache.get(&key, now) {
+                        pose.meshes().collect()
+                    } else if let Some((mut vxl, _, palette)) = load_custom_vxl_from_disk(root.as_deref(), &key) {
+                        let mut pose = BakedPose { palette: palette.map(Box::new), ..Default::default() };
+                        let meshes = vxl.limbs.iter_mut().map(|limb| {
                             animal_remap(&key, limb);
-                            prepare_voxel_limb_mesh(limb, None, false)
-                                .map(|mesh| mesh.with_palette(palette.as_ref()))
-                        }).collect())
-                        .unwrap_or_default();
+                            let mut mesh = prepare_voxel_limb_mesh(limb, None, false);
+                            pose.limbs.push(mesh.as_mut().and_then(|m| m.baked.take()));
+                            mesh.map(|m| m.with_palette(pose.palette.as_deref()))
+                        }).collect();
+                        cache.insert(&key, now, pose, CLOSE_RAM_LIMIT);
+                        meshes
+                    } else { Vec::new() };
                     if results.send(meshes).is_err() {
                         break;
                     }
@@ -225,7 +233,7 @@ impl ClosePoseWorker {
     }
 }
 
-/// Maximum newly disk-loaded infantry pose frames per render frame to prevent hitches.
+/// Maximum newly uploaded infantry pose frames per render frame to prevent hitches.
 const MAX_NEW_POSE_LOADS_PER_FRAME: u32 = 2;
 
 /// Six unnormalized clip-space frustum planes (`-w<=x<=w, -w<=y<=w, 0<=z<=w`).
@@ -1658,7 +1666,8 @@ pub struct World3DRenderer {
     pub(crate) pilot_wake: PilotWake,
     drone_gaits: Option<HashMap<u64, DroneGait>>,
     voxel_meshes: HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
-    custom_vxls: HashMap<String, Option<CustomVxlData>>,
+    custom_vxls: HashMap<String, Option<std::sync::Arc<CustomVxlData>>>,
+    baked_poses: PoseCache,
     custom_splits: HashMap<String, Option<CustomSplitBuilding>>,
     custom_glbs: HashMap<String, Option<GpuTexturedMesh>>,
     viewmodels: HashMap<String, Option<GlbHierarchyMesh>>,
@@ -2464,6 +2473,7 @@ impl World3DRenderer {
             drone_gaits: None,
             voxel_meshes: HashMap::new(),
             custom_vxls: HashMap::new(),
+            baked_poses: PoseCache::default(),
             custom_splits: HashMap::new(),
             custom_glbs: HashMap::new(),
             viewmodels: HashMap::new(),
@@ -2506,6 +2516,7 @@ impl World3DRenderer {
         if self.custom_assets_root != root {
             self.custom_assets_root = root;
             self.custom_vxls.clear();
+            self.baked_poses = PoseCache::default();
             self.drone_gaits = None;
             self.custom_splits.clear();
             self.custom_glbs.clear();
@@ -2605,9 +2616,10 @@ impl World3DRenderer {
                 && (!near || cur.saturating_sub(*last) >= POSE_REUSE_FRAMES))
             .map(|(k, &(last, bytes, limbs))| (k.clone(), last, bytes, limbs))
             .collect();
-        // Evict the prewarmed frame only as a last resort on oversized packs.
+        // Prefer recently drawn clips over stale frame zeroes. Frame zero
+        // only breaks a tie between poses last used on the same frame.
         candidates.sort_unstable_by_key(|(k, last, bytes, _)|
-            (*bytes != 0, k.ends_with("/000") || k.ends_with("_000"), *last));
+            (*bytes != 0, *last, k.ends_with("/000") || k.ends_with("_000")));
         for (key, _, bytes, limb_count) in candidates {
             if *used <= limit {
                 break;
@@ -2953,21 +2965,29 @@ impl World3DRenderer {
     ) -> Option<(Vec<Mat4>, f32, u32)> {
         let key = type_id.to_ascii_uppercase();
         let is_pose_clip = key.starts_with("INFANTRY_POSES/");
-        if !self.custom_vxls.contains_key(&key) {
+        let resident = self.custom_vxls.contains_key(&key);
+        if !resident && is_pose_clip
+            && let Some(pose) = self.baked_poses.get(&key, self.frame_counter)
+            && let Some(model) = &pose.model
+        {
+            let mut bytes = 0;
+            let base = VoxelMeshKey::new(&key, 0, 0, 0);
+            for (limb_idx, prepared) in pose.meshes().enumerate() {
+                let uploaded = prepared.map(|m| m.upload(device, None));
+                bytes += uploaded.as_ref().map_or(0, |m| m.gpu_bytes);
+                self.voxel_meshes.insert(VoxelMeshKey { limb_idx, ..base }, uploaded);
+            }
+            self.pose_lru.insert(key.clone(), (self.frame_counter, bytes, pose.limbs.len()));
+            self.pose_vram_bytes += bytes;
+            self.custom_vxls.insert(key.clone(), Some(model.clone()));
+            self.pose_loads_this_frame = self.pose_loads_this_frame.saturating_add(1);
+        } else if !resident {
             if is_pose_clip {
                 self.pose_loads_this_frame = self.pose_loads_this_frame.saturating_add(1);
             }
-            // Sparse, mesh-baked actors retain facial detail at eye level.
-            let max_dim = if key.starts_with("INFANTRY_POSES/SHP8_")
-                || key.starts_with("INFANTRY_POSES/SEA_")
-                || key.starts_with("INFANTRY_POSES/FBX_")
-                || key.starts_with("INFANTRY_POSES/PACK_")
-                || ["CIV1_", "CIV2_", "CIV3_"].iter().any(|id|
-                    key.strip_prefix("INFANTRY_POSES/").is_some_and(|k| k.starts_with(id))) {
-                Some(128)
-            } else if is_pose_clip { Some(80) } else { None };
             let mut mesh_bytes_total = 0usize;
             let mut limb_count = 0usize;
+            let mut pose = BakedPose::default();
             let loaded = load_custom_vxl_from_disk(self.custom_assets_root.as_deref(), &key).map(|(mut vxl, hva, palette)| {
                 // Leave replacement models with their own skeleton/animation intact.
                 if key == "DRON" && vxl.limbs.len() == 1
@@ -2982,6 +3002,9 @@ impl World3DRenderer {
                 let mut max_z_vxl = 16.0_f32;
                 let mut has_native_remap = false;
                 limb_count = vxl.limbs.len();
+                if is_pose_clip {
+                    pose.palette = palette.map(Box::new);
+                }
                 for (limb_idx, limb) in vxl.limbs.iter_mut().enumerate() {
                     animal_remap(&key, limb);
                     if !has_native_remap
@@ -2990,14 +3013,16 @@ impl World3DRenderer {
                         has_native_remap = true;
                     }
                     let mesh_key = VoxelMeshKey::new(&key, 0, 0, limb_idx);
-                    if palette.is_some() {
-                        // The close worker bakes the original 255-grid geometry
-                        // once per actor type. Overview meshes share its colors.
-                        let mesh = prepare_voxel_limb_mesh(limb, Some(48), false)
-                            .map(|m| m.with_palette(palette.as_ref()).upload(device, None));
+                    if is_pose_clip {
+                        // Poses above the LOD threshold are already downsampled
+                        // by max_dim, so neither a cover grid nor LOD1 is built.
+                        let limit = Some(overview_pose_limit(&key));
+                        let mut mesh = prepare_voxel_limb_mesh(limb, limit, false);
+                        pose.limbs.push(mesh.as_mut().and_then(|m| m.baked.take()));
+                        let mesh = mesh.map(|m| m.with_palette(palette.as_ref()).upload(device, None));
                         self.voxel_meshes.insert(mesh_key, mesh);
                     } else {
-                        self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, max_dim);
+                        self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, None);
                     }
                     if let Some(Some(m)) = self.voxel_meshes.get(&mesh_key) {
                         mesh_bytes_total = mesh_bytes_total.saturating_add(m.gpu_bytes);
@@ -3026,14 +3051,20 @@ impl World3DRenderer {
                 // Subsequent draws can still use the previous baked poses.
                 self.infantry_rigs.remove(id);
             }
+            let loaded = loaded.map(std::sync::Arc::new);
             if is_pose_clip && loaded.is_some() {
+                pose.model = loaded.clone();
+                self.baked_poses.insert(&key, self.frame_counter, pose, POSE_RAM_LIMIT);
                 self.pose_vram_bytes = self.pose_vram_bytes.saturating_add(mesh_bytes_total);
                 self.pose_lru
                     .insert(key.clone(), (self.frame_counter, mesh_bytes_total, limb_count));
             }
             self.custom_vxls.insert(key.clone(), loaded);
-        } else if is_pose_clip && let Some(entry) = self.pose_lru.get_mut(&key) {
+        } else if is_pose_clip && let Some(entry) = self.pose_lru.get_mut(&key)
+            && entry.0 != self.frame_counter
+        {
             entry.0 = self.frame_counter;
+            let _ = self.baked_poses.get(&key, self.frame_counter);
         }
         let data = self.custom_vxls.get(&key).and_then(|v| v.as_ref())?;
         let frame_count = data.hva.as_ref().map_or(1, |h| h.frame_count.max(1));
@@ -3325,7 +3356,9 @@ impl World3DRenderer {
 
 
         // Sort/group voxel instances by mesh key and distance LOD, culling off-screen OBBs.
-        let mut sorted_voxels: Vec<(VoxelMeshKey, bool, VoxelInstanceGpu)> = voxel_draws
+        // Sort references, not 104-byte instances. Preserve equal-key order
+        // before gathering the one contiguous GPU upload.
+        let mut sorted_voxels: Vec<(VoxelMeshKey, bool, &VoxelInstanceGpu)> = voxel_draws
             .iter()
             .filter_map(|(k, inst)| {
                 let mesh = self.voxel_meshes.get(k).and_then(|m| m.as_ref())?;
@@ -3344,7 +3377,7 @@ impl World3DRenderer {
                 } else {
                     false
                 };
-                Some((*k, use_lod1, *inst))
+                Some((*k, use_lod1, inst))
             })
             .collect();
         sorted_voxels.sort_by_key(|(k, use_lod1, _)| {
@@ -3360,7 +3393,7 @@ impl World3DRenderer {
         let mut voxel_runs: Vec<(VoxelMeshKey, bool, u32, u32)> = Vec::new();
         for (key, use_lod1, inst) in sorted_voxels {
             let idx = voxel_raw.len() as u32;
-            voxel_raw.push(inst);
+            voxel_raw.push(*inst);
             if let Some(last) = voxel_runs
                 .last_mut()
                 .filter(|r| r.0 == key && r.1 == use_lod1)
@@ -3372,13 +3405,13 @@ impl World3DRenderer {
         }
 
         // Group textured GLB mesh instances by type_id key, culling off-screen OBBs.
-        let mut sorted_meshes: Vec<(&str, MeshInstanceGpu)> = mesh_draws
+        let mut sorted_meshes: Vec<(&str, &MeshInstanceGpu)> = mesh_draws
             .iter()
             .filter_map(|(k, inst)| {
                 let mesh = self.custom_glbs.get(k.as_str()).and_then(|m| m.as_ref())?;
                 frustum
                     .intersects_local_aabb(&inst.model, mesh.local_bounds)
-                    .then_some((k.as_str(), *inst))
+                    .then_some((k.as_str(), inst))
             })
             .collect();
         sorted_meshes.sort_by(|a, b| a.0.cmp(b.0));
@@ -3386,7 +3419,7 @@ impl World3DRenderer {
         let mut mesh_runs: Vec<(&str, u32, u32)> = Vec::new();
         for (key, inst) in sorted_meshes {
             let idx = mesh_raw.len() as u32;
-            mesh_raw.push(inst);
+            mesh_raw.push(*inst);
             if let Some(last) = mesh_runs.last_mut().filter(|r| r.0 == key) {
                 last.2 += 1;
             } else {
@@ -4722,7 +4755,154 @@ fn build_terrain_mesh_buffers(
     Some((vbuf, ibuf, indices.len() as u32, water))
 }
 
+// A second tier for evicted VXL poses. Cache the greedy mesher's integer
+// rectangles, not the much larger voxel grid or expanded GPU streams.
+// Each axis has at most 255 cells (VXL dimensions are bytes). Endpoints
+// include 255. Re-expansion uses the same winding, scales and normal table.
+const POSE_RAM_LIMIT: usize = 192 * 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const CLOSE_RAM_LIMIT: usize = 64 * 1024 * 1024;
+
+// Sparse mesh-baked actors retain facial detail at eye level.
+fn overview_pose_limit(key: &str) -> usize {
+    if key.starts_with(CAST_PREFIX) {
+        48
+    } else if key.strip_prefix("INFANTRY_POSES/").is_some_and(|k|
+        ["SHP8_", "SEA_", "FBX_", "PACK_", "CIV1_", "CIV2_", "CIV3_"]
+            .iter().any(|id| k.starts_with(id)))
+    {
+        128
+    } else {
+        80
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PoseQuad {
+    key: u16,
+    face: u8,
+    plane: u8,
+    u0: u8,
+    u1: u8,
+    v0: u8,
+    v1: u8,
+}
+
+impl PoseQuad {
+    fn emit(self, scales: [f32; 3], normals_mode: u8, vertices: &mut Vec<VoxelVertex>, indices: &mut Vec<u32>) {
+        let d = usize::from(self.face / 2);
+        let positive = self.face & 1 != 0;
+        let [u, v] = [[1, 2], [0, 2], [0, 1]][d];
+        let color_index = u32::from(self.key >> 8);
+        let n = vxl_normals::get_normal(normals_mode, self.key as u8);
+        let normal = if n.length_squared() > 0.001 {
+            n.to_array()
+        } else {
+            let mut fallback = [0.; 3];
+            fallback[d] = if positive { 1. } else { -1. };
+            fallback
+        };
+        let x0 = f32::from(self.u0) * scales[u];
+        let x1 = f32::from(self.u1) * scales[u];
+        let mut y0 = f32::from(self.v0) * scales[v];
+        let mut y1 = f32::from(self.v1) * scales[v];
+        if positive == (d == 1) {
+            std::mem::swap(&mut y0, &mut y1);
+        }
+        let base = vertices.len() as u32;
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let mut pos = [0.; 3];
+            pos[d] = f32::from(self.plane) * scales[d];
+            pos[u] = x;
+            pos[v] = y;
+            vertices.push(VoxelVertex { pos, normal, color_index });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+struct PoseLimb {
+    quads: Box<[PoseQuad]>,
+    scales: [f32; 3],
+    normals_mode: u8,
+    twin_rail_tips: Option<[Vec3; 2]>,
+    local_bounds: ([f32; 3], [f32; 3]),
+}
+
+impl PoseLimb {
+    fn expand(&self, palette: Option<&[u32; 256]>) -> PreparedVoxelMesh {
+        let mut vertices = Vec::with_capacity(self.quads.len() * 4);
+        let mut indices = Vec::with_capacity(self.quads.len() * 6);
+        for q in &self.quads {
+            q.emit(self.scales, self.normals_mode, &mut vertices, &mut indices);
+        }
+        PreparedVoxelMesh {
+            vertices, indices, local_bounds: self.local_bounds,
+            twin_rail_tips: self.twin_rail_tips, lod_source: None, baked: None,
+        }.with_palette(palette)
+    }
+}
+
+#[derive(Default)]
+struct BakedPose {
+    model: Option<std::sync::Arc<CustomVxlData>>,
+    limbs: Vec<Option<PoseLimb>>,
+    palette: Option<Box<[u32; 256]>>,
+}
+
+impl BakedPose {
+    fn bytes(&self) -> usize {
+        let metadata = self.model.as_ref().map_or(0, |model| {
+            model.limbs.capacity() * size_of::<CustomLimbInfo>() + size_of::<CustomVxlData>()
+                + model.hva.as_ref().map_or(0, |h| {
+                    h.transforms.capacity() * size_of::<[f32; 12]>()
+                        + h.section_names.capacity() * size_of::<String>()
+                        + h.section_names.iter().map(String::capacity).sum::<usize>()
+                })
+        });
+        metadata + self.limbs.capacity() * size_of::<Option<PoseLimb>>()
+            + self.limbs.iter().flatten().map(|l| std::mem::size_of_val(&*l.quads)).sum::<usize>()
+            + self.palette.as_ref().map_or(0, |_| size_of::<[u32; 256]>())
+    }
+
+    fn meshes(&self) -> impl Iterator<Item = Option<PreparedVoxelMesh>> + '_ {
+        self.limbs.iter().map(|limb| limb.as_ref().map(|l| l.expand(self.palette.as_deref())))
+    }
+}
+
+#[derive(Default)]
+struct PoseCache {
+    entries: HashMap<String, (u64, usize, BakedPose)>,
+    used: usize,
+}
+
+impl PoseCache {
+    fn get(&mut self, key: &str, now: u64) -> Option<&BakedPose> {
+        let (last, _, pose) = self.entries.get_mut(key)?;
+        *last = now;
+        Some(pose)
+    }
+
+    fn insert(&mut self, key: &str, now: u64, pose: BakedPose, budget: usize) {
+        let bytes = pose.bytes() + key.len() + size_of::<(String, u64, usize, BakedPose)>();
+        if bytes > budget { return; }
+        if let Some((_, previous, _)) = self.entries.remove(key) {
+            self.used -= previous;
+        }
+        while self.used + bytes > budget {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (frame, _, _))| *frame)
+                .map(|(k, _)| k.clone()) else { break };
+            if let Some((_, previous, _)) = self.entries.remove(&oldest) {
+                self.used -= previous;
+            }
+        }
+        self.entries.insert(key.to_owned(), (now, bytes, pose));
+        self.used += bytes;
+    }
+}
+
 struct PreparedVoxelMesh {
+    baked: Option<PoseLimb>,
     vertices: Vec<VoxelVertex>,
     indices: Vec<u32>,
     twin_rail_tips: Option<[Vec3; 2]>,
@@ -4810,11 +4990,10 @@ fn prepare_voxel_limb_mesh(
     let scale_y = raw_scale_y * ds_step as f32;
     let scale_z = raw_scale_z * ds_step as f32;
 
-    let (vertices, indices) = build_greedy_voxel_geometry(
-        &grid,
-        [sx, sy, sz],
-        [scale_x, scale_y, scale_z],
-        limb.normals_mode,
+    let scales = [scale_x, scale_y, scale_z];
+    let mut quads = (!allow_lod).then(Vec::new);
+    let (vertices, indices) = mesh_greedy_faces(
+        &grid, [sx, sy, sz], scales, limb.normals_mode, quads.as_mut(),
     );
 
     if indices.is_empty() {
@@ -4894,7 +5073,11 @@ fn prepare_voxel_limb_mesh(
     // the fifteen-cell LOD switch, so don't retain its grid or build LOD1.
     let lod_source = (allow_lod && ds_step == 1)
         .then_some((grid, [sx, sy, sz], [scale_x, scale_y, scale_z]));
-    Some(PreparedVoxelMesh { vertices, indices, twin_rail_tips, local_bounds, lod_source })
+    let baked = quads.map(|quads| PoseLimb {
+        quads: quads.into_boxed_slice(), scales, normals_mode: limb.normals_mode,
+        twin_rail_tips, local_bounds,
+    });
+    Some(PreparedVoxelMesh { vertices, indices, twin_rail_tips, local_bounds, lod_source, baked })
 }
 
 impl PreparedVoxelMesh {
@@ -4948,6 +5131,17 @@ fn build_greedy_voxel_geometry(
     scales: [f32; 3],
     normals_mode: u8,
 ) -> (Vec<VoxelVertex>, Vec<u32>) {
+    mesh_greedy_faces(grid, dims, scales, normals_mode, None)
+}
+
+fn mesh_greedy_faces(
+    grid: &[u16],
+    dims: [usize; 3],
+    scales: [f32; 3],
+    normals_mode: u8,
+    mut baked: Option<&mut Vec<PoseQuad>>,
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    debug_assert!(dims.iter().all(|&d| d <= 255));
     let [sx, sy, sz] = dims;
     let mut vertices: Vec<VoxelVertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -4955,19 +5149,14 @@ fn build_greedy_voxel_geometry(
     let max_uv = (sy * sz).max(sx * sz).max(sx * sy);
     let mut mask = vec![0u16; max_uv];
 
-    for (d, u, v, positive, fallback_n) in [
-        (0usize, 1usize, 2usize, true, [1.0f32, 0.0, 0.0]),
-        (0, 1, 2, false, [-1.0, 0.0, 0.0]),
-        (1, 0, 2, true, [0.0, 1.0, 0.0]),
-        (1, 0, 2, false, [0.0, -1.0, 0.0]),
-        (2, 0, 1, true, [0.0, 0.0, 1.0]),
-        (2, 0, 1, false, [0.0, 0.0, -1.0]),
+    for (d, u, v, positive) in [
+        (0usize, 1usize, 2usize, true), (0, 1, 2, false),
+        (1, 0, 2, true), (1, 0, 2, false),
+        (2, 0, 1, true), (2, 0, 1, false),
     ] {
         let nu = dims[u];
         let nv = dims[v];
         let nd = dims[d];
-        let plane_offset = if positive { 1.0f32 } else { 0.0f32 };
-        let flip_winding = (!positive && d != 1) || (positive && d == 1);
 
         for slice_d in 0..nd {
             mask[..nu * nv].fill(0);
@@ -5004,7 +5193,6 @@ fn build_greedy_voxel_geometry(
                 continue;
             }
 
-            let d_pos = (slice_d as f32 + plane_offset) * scales[d];
             for iv in 0..nv {
                 let mut iu = 0usize;
                 while iu < nu {
@@ -5032,37 +5220,17 @@ fn build_greedy_voxel_geometry(
                         mask[row..row + w].fill(0);
                     }
 
-                    let color_index = u32::from(key >> 8);
-                    let normal_index = (key & 0xFF) as u8;
-                    let vxl_n = vxl_normals::get_normal(normals_mode, normal_index);
-                    let normal = if vxl_n.length_squared() > 0.001 {
-                        [vxl_n.x, vxl_n.y, vxl_n.z]
-                    } else {
-                        fallback_n
+                    let quad = PoseQuad {
+                        key,
+                        face: 2 * d as u8 + u8::from(positive),
+                        plane: slice_d as u8 + u8::from(positive),
+                        u0: iu as u8, u1: (iu + w) as u8,
+                        v0: iv as u8, v1: (iv + h) as u8,
                     };
-
-                    let u0 = iu as f32 * scales[u];
-                    let u1 = (iu + w) as f32 * scales[u];
-                    let v0 = iv as f32 * scales[v];
-                    let v1 = (iv + h) as f32 * scales[v];
-                    let uv_corners = if flip_winding {
-                        [(u0, v1), (u1, v1), (u1, v0), (u0, v0)]
-                    } else {
-                        [(u0, v0), (u1, v0), (u1, v1), (u0, v1)]
-                    };
-                    let base = vertices.len() as u32;
-                    for (cu, cv) in uv_corners {
-                        let mut pos = [0.0f32; 3];
-                        pos[d] = d_pos;
-                        pos[u] = cu;
-                        pos[v] = cv;
-                        vertices.push(VoxelVertex {
-                            pos,
-                            normal,
-                            color_index,
-                        });
+                    if let Some(out) = &mut baked {
+                        out.push(quad);
                     }
-                    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                    quad.emit(scales, normals_mode, &mut vertices, &mut indices);
 
                     iu += w;
                 }
@@ -8372,6 +8540,119 @@ mod tests {
             map.get(&("DOG".into(), "ACTION".into())),
             Some(&("dog_pre".into(), 10))
         );
+    }
+
+    #[test]
+    fn evicted_pose_rebuilds_identical_vertices_and_indices_without_a_source_grid() {
+        let limb = VxlLimb {
+            name: "BODY".into(),
+            size_x: 1, size_y: 1, size_z: 255,
+            scale: 1.,
+            bounds: [0., 0., 0., 1.3, 0.8, 256.5],
+            transform: [0.; 12], normals_mode: 4,
+            voxels: vec![
+                VxlVoxel { x: 0, y: 0, z: 252, color_index: 15, normal_index: 1 },
+                VxlVoxel { x: 0, y: 0, z: 253, color_index: 17, normal_index: 2 },
+                VxlVoxel { x: 0, y: 0, z: 254, color_index: 17, normal_index: 2 },
+            ],
+            native_spans: None,
+        };
+        let mut palette = [0x102030u32; 256];
+        palette[17] = 0x80506070;
+        for limit in [None, Some(80)] {
+            let mut original = prepare_voxel_limb_mesh(&limb, limit, false)
+                .unwrap().with_palette(Some(&palette));
+            let pose = BakedPose {
+                limbs: vec![None, original.baked.take()],
+                palette: Some(Box::new(palette)),
+                ..Default::default()
+            };
+            let mut cache = PoseCache::default();
+            cache.insert("pose", 0, pose, POSE_RAM_LIMIT);
+            let mut restored = cache.get("pose", 1).unwrap().meshes();
+            assert!(restored.next().unwrap().is_none());
+            let mesh = restored.next().unwrap().unwrap();
+            assert_eq!(mesh.indices, original.indices);
+            assert_eq!(mesh.local_bounds, original.local_bounds);
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&mesh.vertices),
+                bytemuck::cast_slice::<_, u8>(&original.vertices));
+        }
+        assert_eq!(size_of::<PoseQuad>(), 8);
+    }
+
+    // Replay historical pose *loads* through the overview RAM tier, not a
+    // frame-time benchmark. Accept a local ra2.log or a path per line. No
+    // test assets are accessed unless the caller supplies the trace.
+    #[test]
+    fn replay_vxl_pose_trace() {
+        let Some(trace) = std::env::var_os("VERA_POSE_TRACE") else { return };
+        use std::io::Read;
+        use std::path::Path;
+        let mut input = Vec::new();
+        std::fs::File::open(trace).unwrap().take(32 << 20).read_to_end(&mut input).unwrap();
+        let mut cache = PoseCache::default();
+        let mut distinct = HashSet::new();
+        let (mut hits, mut misses, mut read_bytes) = (0usize, 0usize, 0u64);
+        for (index, line) in String::from_utf8_lossy(&input).lines().enumerate() {
+            let path = line.rsplit("Loaded custom 3D VXL asset: ").next().unwrap().trim().replace('\\', "/");
+            if !path.ends_with(".vxl") || !path.contains("/INFANTRY_POSES/")
+                || path.starts_with("//") || !Path::new(&path).is_absolute() || path.contains("/../")
+                || path.len() > 1024 { continue; }
+            if hits + misses >= 100_000 { break; }
+            let key = path.rsplit_once("/INFANTRY_POSES/").unwrap().1.trim_end_matches(".vxl");
+            let key = format!("INFANTRY_POSES/{key}").to_ascii_uppercase();
+            let now = index as u64;
+            if cache.get(&path, now).is_some() {
+                hits += 1;
+                continue;
+            }
+            let path_ref = Path::new(&path);
+            let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+            let bytes = size(path_ref) + size(&path_ref.with_extension("hva"));
+            if bytes > 16 << 20 || read_bytes + bytes > 1024 << 20 { break; }
+            let raw = std::fs::read(path_ref).expect("missing local trace asset");
+            let (mut vxl, hva) = parse_vxl_and_hva(path_ref, &raw).unwrap();
+            read_bytes += bytes;
+            misses += 1;
+            distinct.insert(path.clone());
+            let mut pose = BakedPose::default();
+            if key.starts_with(CAST_PREFIX) {
+                pose.palette = cast_palette(&raw).map(Box::new);
+            }
+            let mut limbs = Vec::new();
+            for limb in &mut vxl.limbs {
+                animal_remap(&key, limb);
+                let mesh = prepare_voxel_limb_mesh(limb, Some(overview_pose_limit(&key)), false);
+                pose.limbs.push(mesh.and_then(|m| m.baked));
+                limbs.push(CustomLimbInfo {
+                    bounds: limb.bounds, scale: limb.scale, transform: limb.transform,
+                });
+            }
+            pose.model = Some(std::sync::Arc::new(CustomVxlData {
+                limbs, hva, has_native_remap: false, max_height_world: 0.,
+            }));
+            cache.insert(&path, now, pose, POSE_RAM_LIMIT);
+            assert!(cache.used <= POSE_RAM_LIMIT);
+        }
+        assert!(misses > 0, "trace needs absolute local INFANTRY_POSES VXL paths");
+        eprintln!("VXL overview trace: events={} distinct={} hits={hits} misses={misses} read_bytes={read_bytes} cache_bytes={} limit={POSE_RAM_LIMIT}",
+            hits + misses, distinct.len(), cache.used);
+    }
+
+    #[test]
+    fn baked_pose_budget_keeps_recent_frames_and_rejects_oversize_entries() {
+        let mut cache = PoseCache::default();
+        cache.insert("001", 1, BakedPose::default(), POSE_RAM_LIMIT);
+        let budget = 2 * cache.used;
+        cache.insert("000", 2, BakedPose::default(), budget);
+        assert!(cache.get("001", 3).is_some());
+        cache.insert("002", 4, BakedPose::default(), budget);
+        assert_eq!(cache.used, budget);
+        assert!(cache.get("000", 5).is_none());
+        assert!(cache.get("001", 5).is_some());
+        cache.insert("003", 6, BakedPose { palette: Some(Box::new([0; 256])), ..Default::default() }, budget);
+        assert!(cache.get("003", 7).is_none());
+        assert_eq!(cache.used, budget);
     }
 
     #[test]

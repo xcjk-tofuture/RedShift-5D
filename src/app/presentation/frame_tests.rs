@@ -58,6 +58,33 @@ fn a_frame_finds_records_by_id_and_keeps_one_display_order() {
     assert!(std::ptr::eq(order, frame.display_order(&sim)));
 }
 
+#[test]
+fn a_frame_rebuilds_garrison_links_from_live_hosts() {
+    use crate::sim::{combat::Health, game_entity::GameEntity};
+
+    let mut sim = Simulation::new();
+    let owner = sim.intern("Americans");
+    for (id, name, category) in [
+        (1, "GI", EntityCategory::Infantry),
+        (2, "CACIV", EntityCategory::Structure),
+    ] {
+        let kind = sim.intern(name);
+        let mut entity = GameEntity::new_at_frame_zero_for_test(
+            id, 10, 10, 0, 0, owner, Health::new(100), kind, category, 0, 5, false,
+        );
+        entity.lifecycle.set_in_limbo_for_test(id == 1);
+        if id == 2 {
+            entity.passenger_role_mut_for_test().set_occupants_for_test(vec![1], 0);
+        }
+        sim.entities_mut_for_test().insert(entity);
+    }
+    let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+    let frame = PresentationFrame::of_test(&sim, rules);
+    assert_eq!(frame.fps_embarked_host(1), Some((2, FpsEmbarkedKind::Garrison)));
+    sim.entity_mut_for_test(2).unwrap().lifecycle.set_in_limbo_for_test(true);
+    assert_eq!(PresentationFrame::of_test(&sim, rules).fps_embarked_host(1), None);
+}
+
 /// The building walk lists exactly the Structure records, in stable-id
 /// order, between and after other objects.
 #[test]

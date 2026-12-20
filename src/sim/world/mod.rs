@@ -4238,6 +4238,17 @@ impl Simulation {
             && self
                 .fps_embarked_host(id)
                 .is_some_and(|(_, kind)| kind == FpsEmbarkedKind::Garrison);
+        self.fps_combat_capability(ent, in_garrison, rules)
+    }
+
+    /// A frame already knows each rider's host. Reuse that answer while
+    /// projecting the ability to fire, without a per-rider world scan.
+    pub fn fps_combat_capability(
+        &self,
+        ent: &crate::sim::game_entity::GameEntity,
+        in_garrison: bool,
+        rules: &RuleSet,
+    ) -> bool {
         if !ent.lifecycle.object_alive()
             || (ent.lifecycle.in_limbo() && !in_garrison)
             || ent.health.current() <= 0
@@ -4250,11 +4261,11 @@ impl Simulation {
         let Some(obj) = self.object_type(ent.type_ref(), rules) else {
             return false;
         };
-        let upper = self.interner.resolve(ent.type_ref()).to_ascii_uppercase();
-        if obj.engineer || matches!(
-            upper.as_str(),
-            "AMCV" | "SMCV" | "PCV" | "ENGI" | "SPY" | "CMIN" | "LCRF"
-        ) {
+        let id = ent.stable_id();
+        let type_name = self.interner.resolve(ent.type_ref());
+        if obj.engineer || ["AMCV", "SMCV", "PCV", "ENGI", "SPY", "CMIN", "LCRF"]
+            .iter().any(|name| type_name.eq_ignore_ascii_case(name))
+        {
             return false;
         }
         // Spawn-manager pools (V3 / Dreadnought / Boomer / Carrier / Destroyer)
@@ -4263,14 +4274,6 @@ impl Simulation {
             .spawn_manager
             .as_ref()
             .is_some_and(|manager| !manager.slots().is_empty())
-        {
-            return true;
-        }
-        // OpenTopped hulls fight through their embarked passengers.
-        if obj.open_topped
-            && (!fps_specials_b::fps_open_topped_passenger_shots(self, id, false, rules).is_empty()
-                || !fps_specials_b::fps_open_topped_passenger_shots(self, id, true, rules)
-                    .is_empty())
         {
             return true;
         }
@@ -4284,7 +4287,11 @@ impl Simulation {
         if has_weapon {
             return true;
         }
-        if matches!(upper.as_str(), "BORIS" | "TELE" | "CAOS") {
+        // Only unarmed hulls need to check their embarked passengers.
+        if obj.open_topped && fps_specials_b::armed_passenger(self, ent, rules) {
+            return true;
+        }
+        if ["BORIS", "TELE", "CAOS"].iter().any(|name| type_name.eq_ignore_ascii_case(name)) {
             return true;
         }
         // C4 sabotage and warhead-driven click arms fire without a bullet.
@@ -7523,7 +7530,28 @@ impl Simulation {
             let mut sonic_hits = Vec::new();
             let mut hit_entity_id: Option<u64> = None;
             let terrain_ref = self.resolved_terrain.as_ref();
-            let shooter_host_id = self.fps_embarked_host(b.shooter_id).map(|(h, _)| h);
+            // A live free shooter cannot be in a garrison or cargo
+            // (both require Limbo). Bunker occupants own a separate link.
+            // Keep the original scan for riders and stale shooter IDs.
+            let unembarked = self.substrate.entities.get(b.shooter_id).is_some_and(|e| {
+                e.is_live_on_map()
+                    && !e.passenger_role().is_inside_transport()
+                    && e.bunker.link().installed_in().is_none()
+            });
+            let shooter_host_id = if unembarked {
+                None
+            } else {
+                self.fps_embarked_host(b.shooter_id).map(|(h, _)| h)
+            };
+            // Lockstep has no renderer-supplied bounds. Reject distant
+            // candidates before alliance, terrain-height and art lookups.
+            // All fallback hulls fit within a one-cell margin plus half
+            // a structure's foundation; sonic strips have their own width.
+            let use_footprints = !b.is_sonic && self.fps_entity_local_bounds.is_empty();
+            let min_x = p0[0].min(p1[0]) - 1.0;
+            let max_x = p0[0].max(p1[0]) + 1.0;
+            let min_z = p0[2].min(p1[2]) - 1.0;
+            let max_z = p0[2].max(p1[2]) + 1.0;
             for ent in self.substrate.entities.values() {
                 let eid = ent.stable_id();
                 if eid == b.shooter_id || shooter_host_id == Some(eid) {
@@ -7533,24 +7561,7 @@ impl Simulation {
                     continue;
                 }
                 let cat = ent.category();
-                let is_ally = ent.owner() == effective_shooter_owner
-                    || self
-                        .house_alliances
-                        .is_allied(&self.interner, effective_shooter_owner, ent.owner());
-                if b.is_repair {
-                    if !is_ally {
-                        continue;
-                    }
-                } else if is_ally && !b.force_fire {
-                    // Default: no friendly damage. A bullet passes safely past
-                    // teammates and their structures unless Ctrl force-fires.
-                    continue;
-                }
-                let raw_name = self.interner.resolve(ent.type_ref());
-                let obj = rules.object(raw_name);
-                if obj.is_some_and(|kind| fps_hidden_object(kind, cat)) {
-                    continue;
-                }
+                let obj = self.object_type(ent.type_ref(), rules);
                 let (fw, fh) = if cat == EntityCategory::Structure {
                     obj.map_or((1, 1), |o| o.foundation.dimensions())
                 } else {
@@ -7566,6 +7577,28 @@ impl Simulation {
                 } else {
                     f32::from(ent.position.ry()) + ent.position.sub_y().to_num::<f32>() / 256.0
                 };
+                if use_footprints
+                    && (cx + f32::from(fw) * 0.5 < min_x
+                        || cx - f32::from(fw) * 0.5 > max_x
+                        || cz + f32::from(fh) * 0.5 < min_z
+                        || cz - f32::from(fh) * 0.5 > max_z)
+                {
+                    continue;
+                }
+                if obj.is_some_and(|kind| fps_hidden_object(kind, cat)) {
+                    continue;
+                }
+                let is_ally = ent.owner() == effective_shooter_owner
+                    || self
+                        .house_alliances
+                        .is_allied(&self.interner, effective_shooter_owner, ent.owner());
+                if b.is_repair {
+                    if !is_ally {
+                        continue;
+                    }
+                } else if is_ally && !b.force_fire {
+                    continue;
+                }
                 if b.is_sonic {
                     if cat != EntityCategory::Aircraft
                         && ent.air_spatial_bucket().is_none()
@@ -7582,6 +7615,7 @@ impl Simulation {
                     }
                     continue;
                 }
+                let raw_name = self.interner.resolve(ent.type_ref());
                 let elev_scale = crate::map::terrain::ELEVATION_TO_WORLD;
                 let ground_y = terrain_ref
                     .and_then(|t| t.cell(cx.max(0.0) as u16, cz.max(0.0) as u16))

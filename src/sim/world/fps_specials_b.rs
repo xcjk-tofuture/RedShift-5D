@@ -180,7 +180,9 @@ pub fn fps_deploy_action(sim: &Simulation, id: u64, rules: &RuleSet) -> FpsDeplo
 
 /// Whether one live unit can use the FPS chrono-jump path.
 pub fn fps_unit_has_chrono_jump(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
-    fps_special_profile(sim, id, rules).is_some_and(|profile| profile.chrono_teleport)
+    sim.substrate.entities.get(id)
+        .and_then(|entity| sim.object_type(entity.type_ref(), rules))
+        .is_some_and(fps_unit_can_chrono_teleport)
 }
 
 /// Recovery time for one direct WASD chrono-walking step, scaled by the
@@ -417,6 +419,47 @@ pub struct FpsOpenToppedShot {
     pub is_electric: bool,
 }
 
+/// A capability query needs the same weapon choices as actual fire, but
+/// must not build muzzle matrices or allocate a full volley per frame.
+fn passenger_weapon<'r>(
+    sim: &Simulation,
+    passenger_id: u64,
+    airborne: bool,
+    rules: &'r RuleSet,
+) -> Option<(&'r crate::rules::weapon_type::WeaponType, Option<&'r WarheadType>)> {
+    let passenger = sim.substrate.entities.get(passenger_id)?;
+    // Embarked riders are in Limbo by design.
+    if !passenger.is_object_alive() || passenger.health.current() <= 0 {
+        return None;
+    }
+    let object = sim.object_type(passenger.type_ref(), rules)?;
+    if object.engineer {
+        return None;
+    }
+    let rank = passenger.veterancy.rank();
+    let primary = || crate::sim::combat::combat_weapon::primary_for_tier(object, rank);
+    let name = if airborne
+        || object.open_transport_weapon == 1
+        || (object.open_transport_weapon < 0 && object.deployer)
+    {
+        crate::sim::combat::combat_weapon::secondary_for_tier(object, rank).or_else(primary)
+    } else {
+        primary()
+    }?;
+    let weapon = rules.weapon(name)?;
+    let warhead = weapon.warhead.as_deref().and_then(|name| rules.warhead(name));
+    (weapon.damage > 0 && !warhead.is_some_and(|wh| wh.bomb_disarm)).then_some((weapon, warhead))
+}
+
+pub(super) fn armed_passenger(sim: &Simulation, hull: &GameEntity, rules: &RuleSet) -> bool {
+    hull.passenger_role().cargo().is_some_and(|cargo| {
+        cargo.passengers().iter().any(|&id| {
+            passenger_weapon(sim, id, false, rules).is_some()
+                || passenger_weapon(sim, id, true, rules).is_some()
+        })
+    })
+}
+
 /// The shots a `BFRT`-style `OpenTopped=yes` transport's passengers can add
 /// to the driver's shot. Ground fire uses each passenger's primary weapon; AA
 /// fire (`aim_airborne`) uses its secondary. Unarmed passengers (a pure
@@ -442,44 +485,9 @@ pub fn fps_open_topped_passenger_shots(
     let mut shots = Vec::new();
     let mut body_world = None;
     for (port, &passenger_id) in cargo.passengers().iter().enumerate() {
-        let Some(passenger) = sim.substrate.entities.get(passenger_id) else {
+        let Some((weapon, warhead)) = passenger_weapon(sim, passenger_id, aim_airborne, rules) else {
             continue;
         };
-        // Boarded transport passengers legitimately reside in Limbo while inside
-        // the cargo hold (`board_passenger` calls `techno_limbo_with_context`),
-        // so only alive & positive-HP status gates passenger co-firing.
-        if !passenger.is_object_alive() || passenger.health.current() <= 0 {
-            continue;
-        }
-        let Some(object) = sim.object_type(passenger.type_ref(), rules) else {
-            continue;
-        };
-        if object.engineer {
-            continue;
-        }
-        let rank = passenger.veterancy.rank();
-        let weapon_name = if aim_airborne
-            || object.open_transport_weapon == 1
-            || (object.open_transport_weapon < 0 && object.deployer)
-        {
-            crate::sim::combat::combat_weapon::secondary_for_tier(object, rank)
-                .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(object, rank))
-        } else {
-            crate::sim::combat::combat_weapon::primary_for_tier(object, rank)
-        };
-        let Some(weapon) = weapon_name.and_then(|name| rules.weapon(name)) else {
-            continue;
-        };
-        if weapon.damage <= 0 {
-            continue;
-        }
-        let warhead = weapon
-            .warhead
-            .as_deref()
-            .and_then(|name| rules.warhead(name));
-        if warhead.is_some_and(|wh| wh.bomb_disarm) {
-            continue;
-        }
         let body = body_world.get_or_insert_with(|| transport_body_world(sim, transport, rules));
         let muzzle = if transport_object.id.eq_ignore_ascii_case("BFRT")
             && let Some(tip) = battle_fortress_port_vxl(port)
@@ -2079,6 +2087,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
         let ggi = spawn(&mut sim, &rules, "GGI", "Americans", 11, 10);
         let engineer = spawn(&mut sim, &rules, "ENGINEER", "Americans", 12, 10);
+        assert!(!sim.fps_entity_has_combat_weapon(bfrt, &rules));
         sim.substrate
             .entities
             .get_mut(bfrt)
@@ -2088,6 +2097,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             .unwrap()
             .set_passengers_for_test(vec![ggi, engineer]);
 
+        assert!(sim.fps_entity_has_combat_weapon(bfrt, &rules));
         let ground = fps_open_topped_passenger_shots(&sim, bfrt, false, &rules);
         assert_eq!(ground.len(), 1, "engineers never add a combat shot");
         assert_eq!(ground[0].passenger_id, ggi);

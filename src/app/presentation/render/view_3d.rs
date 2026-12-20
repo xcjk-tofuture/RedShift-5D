@@ -3481,6 +3481,7 @@ pub(super) fn render_3d_tactical_pass(
                     let sockets = world_3d.infantry_ports(&upper_id, &limbs);
                     let mut muzzle_pose = pose_extra_rot;
                     let first_limb = voxel_draws.len();
+                    let actor_mesh = VoxelMeshKey::new(render_key, 0, 0, 0);
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
                         if is_nuke_silo && limb_idx == 1 && nuke_open_frame <= 0 {
                             continue;
@@ -3563,7 +3564,7 @@ pub(super) fn render_3d_tactical_pass(
                         } else {
                             Mat4::IDENTITY
                         };
-                        let key = VoxelMeshKey::new(render_key, 0, 0, limb_idx);
+                        let key = VoxelMeshKey { limb_idx, ..actor_mesh };
                         let limb_bounds = world_3d.voxel_limb_local_bounds(&key);
                         let vxl_pose_rot = if inf_in_water && !upper_id.contains("_SWIM_") && !upper_id.contains("/SWIM/") {
                             if is_water_cell {
@@ -5071,27 +5072,24 @@ pub(super) fn render_3d_tactical_pass(
             let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
             let frame_idx = (now_secs * 10.0) as u32;
             let snow_upper = is_snow_theater.then(|| format!("{upper_id}_SNO"));
-            let resolved_vxl_id = [snow_upper.as_deref(), Some(upper_id.as_str())]
+            let resolved_vxl = [snow_upper.as_deref(), Some(upper_id.as_str())]
                 .into_iter()
                 .flatten()
-                .find(|k| {
+                .find_map(|k| {
                     world_3d
                         .custom_vxl_limbs_at_frame(device, k, frame_idx)
-                        .is_some()
-                })
-                .map(str::to_string);
-            if let Some(vxl_id) = resolved_vxl_id
-                && let Some((limbs, _model_h, _)) =
-                    world_3d.custom_vxl_limbs_at_frame(device, &vxl_id, frame_idx)
-            {
+                        .map(|(limbs, _, _)| (k, limbs))
+                });
+            if let Some((vxl_id, limbs)) = resolved_vxl {
                 let ox = rx as f32 + 0.5;
                 let oz = ry as f32 + 0.5;
                 let oy = sample_terrain_world_y(live_terrain, ox, oz);
                 let tint = lighting_grid.techno_tint_at((rx, ry));
                 let anchor = Mat4::from_translation(Vec3::new(ox, oy, oz))
-                    * crate::render::world_3d::tree_basis(&vxl_id);
+                    * crate::render::world_3d::tree_basis(vxl_id);
+                let tree_mesh = VoxelMeshKey::new(vxl_id, 0, 0, 0);
                 for (limb_idx, local) in limbs.into_iter().enumerate() {
-                    let key = VoxelMeshKey::new(&vxl_id, 0, 0, limb_idx);
+                    let key = VoxelMeshKey { limb_idx, ..tree_mesh };
                     voxel_draws.push((
                         key,
                         VoxelInstanceGpu {

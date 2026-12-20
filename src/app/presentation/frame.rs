@@ -25,7 +25,9 @@ use crate::render::draw_state::ObserverDrawContext;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::intern::InternedId;
 use crate::sim::runtime::SimRuntime;
-use crate::sim::world::Simulation;
+use crate::sim::world::{FpsEmbarkedKind, Simulation};
+
+type EmbarkedHosts = crate::util::lookup_hash::LookupMap<u64, (u64, FpsEmbarkedKind)>;
 
 /// What capturing a record reads beside its object.
 pub(crate) struct Capture<'a> {
@@ -35,6 +37,8 @@ pub(crate) struct Capture<'a> {
     /// The local player drawing reads the frame for, by name and id.
     pub(crate) observer: Option<&'a str>,
     pub(crate) observer_id: Option<InternedId>,
+    local_pilot: Option<i8>,
+    embarked_hosts: &'a EmbarkedHosts,
     /// The object types the local sidebar asks
     /// ([`crate::app::sidebar_projection::SidebarTypes`]).
     pub(crate) sidebar_types: &'a crate::app::sidebar_projection::SidebarTypes,
@@ -231,15 +235,21 @@ impl Answers {
             #[cfg(feature = "phobos")]
             is_power_plant_enhancer_active: entity.is_power_plant_enhancer_active(),
             emp_remaining: entity.emp_remaining(),
-            fps_has_combat_weapon: at.sim.fps_entity_has_combat_weapon(id, rules),
+            fps_has_combat_weapon: at.sim.fps_combat_capability(
+                entity,
+                entity.lifecycle.in_limbo() && matches!(
+                    at.embarked_hosts.get(&id), Some((_, FpsEmbarkedKind::Garrison))
+                ),
+                rules,
+            ),
             // Lent frames deliberately omit the entity store. Capture these
             // answers before lending so eligibility cannot blink between ticks.
-            pilot_candidate: at.sim.network_local_fps_source()
+            pilot_candidate: at.local_pilot
                 .is_some_and(|source| at.sim.network_pilot_candidate(source, id)),
             pilot_lock: (at.sim.is_network_hero(id) || at.sim.fps_controlled_entity() == Some(id))
                 && at.sim.fps_uses_target_lock(id, rules),
-            fps_has_chrono_jump: crate::sim::world::fps_specials_b::fps_unit_has_chrono_jump(
-                at.sim, id, rules,
+            fps_has_chrono_jump: obj.is_some_and(
+                crate::sim::world::fps_specials_b::fps_unit_can_chrono_teleport,
             ),
             fps_robot_operational,
             ammo: entity.ammo().map(|a| (a.current(), a.max())),
@@ -1369,8 +1379,8 @@ pub(crate) struct PresentationFrame {
     /// Object+88's held canopy identities, copied from GameEntity at capture.
     /// The frame rebuilds this sparse lookup each time; ordinary objects add no entry.
     parachute_animations: crate::util::lookup_hash::LookupMap<u64, u64>,
-    /// Embarked `(passenger_id, host_id, kind)` entries captured for garrisoned buildings, bunkers, and transports.
-    embarked_hosts: Vec<(u64, u64, crate::sim::world::FpsEmbarkedKind)>,
+    /// Frame-local reverse lookup for garrisons, bunkers and transports.
+    embarked_hosts: EmbarkedHosts,
     /// What the scene's other drawers read of the world's objects
     /// (`frame_scene`).
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
@@ -1407,9 +1417,41 @@ impl PresentationFrame {
         let sim = &runtime.simulation;
         let observer_id = sim.session().current_house();
         let observer = observer_id.map(|id| sim.interner().resolve(id));
+        // Build both sparse indexes in one pass. The host relation feeds
+        // the parallel weapon checks as well as subsequent camera queries.
+        // First host in entity order wins, just like fps_embarked_host.
+        let mut parachute_animations = crate::util::lookup_hash::LookupMap::default();
+        let mut embarked_hosts = EmbarkedHosts::default();
+        for entity in sim.entities().values() {
+            let hid = entity.stable_id();
+            if let Some(animation) = entity.parachute_animation() {
+                parachute_animations.insert(hid, animation);
+            }
+            if !entity.lifecycle.object_alive()
+                || entity.lifecycle.in_limbo()
+                || entity.health.current() <= 0
+            {
+                continue;
+            }
+            if entity.category() == EntityCategory::Structure {
+                for &oid in entity.passenger_role().occupants().ids() {
+                    embarked_hosts.entry(oid).or_insert((hid, FpsEmbarkedKind::Garrison));
+                }
+            }
+            if let Some(bid) = entity.bunker.occupant() {
+                embarked_hosts.entry(bid).or_insert((hid, FpsEmbarkedKind::Bunker));
+            }
+            if let Some(cargo) = entity.passenger_role().cargo() {
+                for &pid in cargo.passengers() {
+                    embarked_hosts.entry(pid).or_insert((hid, FpsEmbarkedKind::Transport));
+                }
+            }
+        }
         let at = Capture {
             runtime,
             sim,
+            local_pilot: sim.network_local_fps_source(),
+            embarked_hosts: &embarked_hosts,
             binary_frame: sim.session().binary_frame(),
             observer,
             observer_id,
@@ -1442,38 +1484,6 @@ impl PresentationFrame {
         );
         let scene = scene.expect("captured beside the records");
         let anim_coords = sim.anim_absolute_coords().collect();
-        let parachute_animations = sim
-            .entities()
-            .values()
-            .filter_map(|entity| {
-                entity
-                    .parachute_animation()
-                    .map(|animation| (entity.stable_id(), animation))
-            })
-            .collect();
-        let mut embarked_hosts = Vec::new();
-        for entity in sim.entities().values() {
-            if !entity.lifecycle.object_alive()
-                || entity.lifecycle.in_limbo()
-                || entity.health.current() <= 0
-            {
-                continue;
-            }
-            let hid = entity.stable_id();
-            if entity.category() == EntityCategory::Structure {
-                for &oid in entity.passenger_role().occupants().ids() {
-                    embarked_hosts.push((oid, hid, crate::sim::world::FpsEmbarkedKind::Garrison));
-                }
-            }
-            if let Some(bid) = entity.bunker.occupant() {
-                embarked_hosts.push((bid, hid, crate::sim::world::FpsEmbarkedKind::Bunker));
-            }
-            if let Some(cargo) = entity.passenger_role().cargo() {
-                for &pid in cargo.passengers() {
-                    embarked_hosts.push((pid, hid, crate::sim::world::FpsEmbarkedKind::Transport));
-                }
-            }
-        }
         let psychic_detection = at.psychic.is_some();
         let mut ids = Vec::with_capacity(objects.len());
         let mut spans = Vec::with_capacity(objects.len());
@@ -1590,10 +1600,7 @@ impl PresentationFrame {
         if !unit.is_object_alive() || !unit.in_limbo() {
             return None;
         }
-        self.embarked_hosts
-            .iter()
-            .find(|&&(pid, _, _)| pid == unit_id)
-            .map(|&(_, hid, kind)| (hid, kind))
+        self.embarked_hosts.get(&unit_id).copied()
     }
 
     /// FPS HUD telemetry resolved from captured [`ObjectRecord`]s plus live/presentation
