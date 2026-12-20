@@ -270,13 +270,21 @@ impl MatchSession {
         }
     }
 
+    pub(crate) fn awaiting_stock_room_return(&self) -> bool {
+        matches!(
+            self.network.as_ref().map(|network| &network.phase),
+            Some(NetworkPhase::Lobby { room_return: NetworkRoomReturn::Stock { .. } })
+        )
+    }
+
     pub(crate) fn awaiting_wol_room_return(&self) -> bool {
         matches!(
             self.network.as_ref().map(|network| &network.phase),
             Some(NetworkPhase::Lobby {
                 room_return: NetworkRoomReturn::Wol { .. }
             })
-        )
+        ) || (self.network_return_context() == Some(NetworkReturnContext::Wol)
+            && self.awaiting_stock_room_return())
     }
 
     pub(crate) fn take_network_room_return(&mut self) -> NetworkRoomReturn {

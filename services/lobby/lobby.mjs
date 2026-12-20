@@ -117,7 +117,7 @@ export class Lobby {
     const r=s.room;
     if(!r)return;
     if(r.match?.stage==='playing'){
-      this.departPlayer(r,s);
+      this.endPlayer(r,s,false);
       return;
     }
     if(r.host===s || r.match){this.close(r);return;}
@@ -125,15 +125,24 @@ export class Lobby {
     if(r.host)reset(r);
     each(r,'member_left',{name:s.name});
   }
-  departPlayer(r,s) {
+  endPlayer(r,s,backToRoom) {
     // Host and guests can leave independently. Never renumber relay sources
     // or revoke the remaining players' grants when the original host leaves.
-    r.match.ended.add(s);
-    r.players.delete(s);
-    s.room=null;
-    emit(s,'channel_left');
+    const m=r.match;
+    m.ended.add(s);
+    const done=m.ended.size===m.users.length;
+    // In stock missions, finished players stay in join order until the last
+    // finish or departure. Other modes keep their host-only rematch.
+    const canReturn=r.options?.campaign ? r.players.has(r.host) : s===r.host && done;
+    if(!backToRoom || !canReturn){
+      const drop=u=>{r.players.delete(u);u.room=null;emit(u,'channel_left');};
+      drop(s);
+      // No handover: release waiting guests as soon as their host leaves.
+      if(s===r.host)for(const u of r.players)if(m.ended.has(u))drop(u);
+    }
     if(!r.players.size)this.close(r);
-    else if(s===r.host){
+    else if(done)this.reopen(r);
+    else if(s===r.host&&!r.players.has(s)){
       // Keep expiry, ticket renewal and resource accounting for survivors,
       // but allow the host to reuse their default room name immediately.
       this.rooms.delete(r.info.name);
@@ -143,7 +152,10 @@ export class Lobby {
   }
   reopen(r) {
     r.match=null;r.options=null;reset(r);
-    for(const u of r.players)joined(u,'room_reopened');
+    for(const u of r.players){
+      u.initialChoice=true;
+      joined(u,'room_reopened');
+    }
   }
   sweep() {
     for(const r of this.rooms.values()) {
@@ -378,12 +390,10 @@ export class Lobby {
       check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
       emit(s,'relay_renewed',{match_id,relay:grant(this.key,this.address,m,s,300)});
     }else{
-      m.ended.add(s);
       if(m.stage!=='playing'){
         r.match=null;each(r,'start_rejected',{message:'A player cancelled the game start.'});return;
       }
-      if(m.ended.size===m.users.length && s===r.host && p.back_to_room===true)this.reopen(r);
-      else this.departPlayer(r,s);
+      if(!m.ended.has(s))this.endPlayer(r,s,p.back_to_room===true);
     }
   }
 }
