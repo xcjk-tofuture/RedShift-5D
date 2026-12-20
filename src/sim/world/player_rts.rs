@@ -879,9 +879,9 @@ impl Simulation {
                                 .entity_object_type(actor, rules)
                                 .is_some_and(|ty| ty.factory_type().is_some())
                     });
-            let occupy_owns_mcv = matches!(rts.reserve, Some(ReserveMode::Occupy(_)))
-                && self.find_occupy_mcv_candidate(&rts, rules).is_some();
             if !rts.tactical_only && has_campaign_base {
+                let occupy_owns_mcv = matches!(rts.reserve, Some(ReserveMode::Occupy(_)))
+                    && self.find_available_mcv(&rts, rules).is_some();
                 let mut stalls = rts.building_place_stalls;
                 let mut exp_mcv_seen = rts.expansion_mcv_seen;
                 self.delegated_production(
@@ -897,22 +897,17 @@ impl Simulation {
                 rts.building_place_stalls = stalls;
                 rts.expansion_mcv_seen = exp_mcv_seen;
             } else if !rts.tactical_only
-                && !has_campaign_base
-                && let Some(ReserveMode::Occupy(target)) = rts.reserve
-                && let Some(order) = self.plan_occupy_mcv(&rts, rules, registry, target)
+                && network
+                && !matches!(rts.reserve, Some(ReserveMode::Occupy(_)))
+                && let Some((id, _, _, ox, oy, w, h, yard)) = self.find_available_mcv(&rts, rules)
+                && self.classify_mcv_site_blockers(owner, id, (ox, oy, w, h), yard, rules, registry)
+                    == (false, false)
             {
-                rts.ordered.insert(
-                    order.unit,
-                    IssuedOrder {
-                        task: order.task,
-                        objective: order.objective,
-                        post: order.post,
-                    },
-                );
-                send(order.command);
+                // All-pilot campaigns have no human commander to issue Occupy.
+                // Unfold the first yard in place without scouting for another site.
+                send(Command::DeployMcv { entity_id: id });
             }
             if !rts.tactical_only
-                && has_campaign_base
                 && let Some(ReserveMode::Occupy(target)) = rts.reserve
                 && let Some(order) = self.plan_occupy_mcv(&rts, rules, registry, target)
             {
@@ -3939,15 +3934,16 @@ impl Simulation {
             return;
         }
         rts.attack = None;
-        rts.reserve = None;
         rts.precision_last_known = None;
         rts.defenders.clear();
         rts.ordered.clear();
         if rts.tactical_only {
             rts.defend = false;
+            rts.reserve = None;
             rts.directive = None;
         } else {
             rts.defend = true;
+            rts.reserve = Some(ReserveMode::ActiveDefense);
             rts.directive = Some(RtsDirective::ActiveDefense);
         }
     }
@@ -7971,12 +7967,13 @@ impl Simulation {
         (has_movable_blocker, !has_movable_blocker)
     }
 
-    fn find_occupy_mcv_candidate<'r>(
+    fn find_available_mcv<'r>(
         &self,
         rts: &PlayerRts,
         rules: &'r RuleSet,
     ) -> Option<(u64, u16, u16, i16, i16, i16, i16, &'r ObjectType)> {
         let is_campaign = self.is_campaign_mode();
+        let network_campaign = is_campaign && self.network_ai_operator(rts.owner);
         let mut best: Option<(u64, u16, u16, i16, i16, i16, i16, &'r ObjectType)> = None;
         for actor in self.substrate.entities.values() {
             let id = actor.stable_id();
@@ -7984,7 +7981,6 @@ impl Simulation {
                 || !self.order_actor_admits(id)
                 || self.directly_piloted(id)
                 || rts.manual_claims.contains(&id)
-                || actor.seldom.mcv_deploy_pending.is_pending()
                 || (is_campaign && self.team_script_vm.team_for_member(id).is_some())
             {
                 continue;
@@ -8005,7 +8001,16 @@ impl Simulation {
             else {
                 continue;
             };
-            if !self.can_deploy_slash_unload(id, rules) {
+            if actor.seldom.mcv_deploy_pending.is_pending() {
+                if network_campaign {
+                    // The first yard is already unfolding. Leave any extras alone.
+                    return None;
+                }
+                continue;
+            }
+            if !self.can_deploy_slash_unload(id, rules)
+                || (network_campaign && self.campaign_protected_entity(id))
+            {
                 continue;
             }
             let (rx, ry) = (actor.position.rx(), actor.position.ry());
@@ -8076,7 +8081,7 @@ impl Simulation {
     ) -> Option<PlannedOrder> {
         let zone = self.resolve_rts_target_cell(target)?;
         let (mcv_id, mcv_rx, mcv_ry, ox, oy, w, h, yard) =
-            self.find_occupy_mcv_candidate(rts, rules)?;
+            self.find_available_mcv(rts, rules)?;
         let dist_to_zone = squads::cell_distance((mcv_rx, mcv_ry), zone);
         let search_radius = (OCCUPY_HOLD_RADIUS + 14) as i16;
         let deploy_dest =
@@ -13671,6 +13676,7 @@ mod tests {
         let rts = sim.player_rts.as_ref().unwrap();
         assert_eq!(rts.attack, None);
         assert_eq!(rts.directive, Some(RtsDirective::ActiveDefense));
+        assert_eq!(rts.reserve, Some(ReserveMode::ActiveDefense));
         assert!(rts.defend);
 
         // Tactical quick orders: invalidating RallyForce clears directive back to manual.
@@ -13680,7 +13686,25 @@ mod tests {
         let rts = sim.player_rts.as_ref().unwrap();
         assert_eq!(rts.attack, None);
         assert_eq!(rts.directive, None);
+        assert_eq!(rts.reserve, None);
         assert!(!rts.defend);
+    }
+
+    fn attach_campaign_loss_trigger(sim: &mut Simulation, id: u64) {
+        // DIRECT_TRIG enables LOSE_TRIG (ACTION_ANNOUNCE_LOSE = 68).
+        let map = crate::map::map_file::MapFile::from_bytes(
+            b"[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n\
+              [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
+              [Triggers]\n\
+              DIRECT_TRIG=Russians,<none>,Direct,0,1,1,1,0\n\
+              LOSE_TRIG=Russians,<none>,Lose,0,0,1,1,0\n\
+              [Events]\nDIRECT_TRIG=1,7,0,0\nLOSE_TRIG=1,8,0,0\n\
+              [Actions]\nDIRECT_TRIG=1,53,2,LOSE_TRIG,0,0,0,0,A\nLOSE_TRIG=1,68,0,0,0,0,0,0,A\n\
+              [Tags]\nLAB_TAG=0,Lab,DIRECT_TRIG\n",
+        )
+        .expect("parse map");
+        sim.initialize_trigger_definitions(&map, &Default::default(), None, None, None);
+        sim.attach_object_trigger_tag(id, Some("LAB_TAG"));
     }
 
     #[test]
@@ -13710,20 +13734,7 @@ mod tests {
         let protected_lab = spawn(&mut sim, &rules, &registry, "LAB", "Russians", 16, 12);
         let unprotected_tank = spawn(&mut sim, &rules, &registry, "MTNK", "Russians", 16, 16);
 
-        // Wire indirect hop: LAB -> DIRECT_TRIG -> enable LOSE_TRIG (ACTION_ANNOUNCE_LOSE = 68).
-        let map = crate::map::map_file::MapFile::from_bytes(
-            b"[Map]\nTheater=TEMPERATE\nSize=0,0,2,1\nLocalSize=0,0,2,1\n\
-              [IsoMapPack5]\n1=DwALABwBAAIA/////wAAABEAAA==\n\
-              [Triggers]\n\
-              DIRECT_TRIG=Russians,<none>,Direct,0,1,1,1,0\n\
-              LOSE_TRIG=Russians,<none>,Lose,0,0,1,1,0\n\
-              [Events]\nDIRECT_TRIG=1,7,0,0\nLOSE_TRIG=1,8,0,0\n\
-              [Actions]\nDIRECT_TRIG=1,53,2,LOSE_TRIG,0,0,0,0,A\nLOSE_TRIG=1,68,0,0,0,0,0,0,A\n\
-              [Tags]\nLAB_TAG=0,Lab,DIRECT_TRIG\n",
-        )
-        .expect("parse map");
-        sim.initialize_trigger_definitions(&map, &Default::default(), None, None, None);
-        sim.attach_object_trigger_tag(protected_lab, Some("LAB_TAG"));
+        attach_campaign_loss_trigger(&mut sim, protected_lab);
 
         assert!(sim.campaign_protected_entity(protected_lab));
         assert!(!sim.campaign_protected_entity(unprotected_tank));
@@ -13900,6 +13911,56 @@ mod tests {
             )),
             "Campaign AI must not auto-trek or deploy an extra MCV across mission maps: {generated:?}"
         );
+    }
+
+    #[test]
+    fn network_campaign_deploys_only_an_available_starting_mcv_in_place() {
+        use crate::rules::rule_policy::BootstrapRuleProfile;
+        use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+        use crate::skirmish_launch::AiDifficulty;
+
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+            &clear_ground_ini(concat!(
+                "[AI]\nBuildConst=GACNST\n[BuildingTypes]\n0=GACNST\n[VehicleTypes]\n0=AMCV\n",
+                "[GACNST]\nStrength=1000\nConstructionYard=yes\n",
+                "[AMCV]\nStrength=450\nSpeed=5\nROT=5\nDeploysInto=GACNST\n",
+                "Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+            )),
+            &crate::rules::ini_parser::IniFile::from_str("[GACNST]\nFoundation=2x2\n"),
+        )
+        .unwrap();
+        let mut sim = rival_arena(&rules, 1);
+        let owner = sim.interner.intern("Americans");
+        let mode = ScenarioGameMode::Wol;
+        let policy = mode.stock_rule_policy_for_bootstrap(BootstrapRuleProfile::Campaign, None);
+        sim.session.install_admission(mode, None, policy);
+        sim.install_campaign_crew(
+            owner,
+            &[true, true],
+            Some(AiDifficulty::Hard),
+            Default::default(),
+        );
+        let piloted = sim.spawn_object("AMCV", owner, 6, 12, 0, &rules).unwrap();
+        let scripted = sim.spawn_object("AMCV", owner, 12, 12, 0, &rules).unwrap();
+        let protected = sim.spawn_object("AMCV", owner, 18, 12, 0, &rules).unwrap();
+        let free = sim.spawn_object("AMCV", owner, 24, 12, 0, &rules).unwrap();
+        assert!(sim.apply_network_possession(0, owner, Some(piloted)));
+        let script = sim.interner.intern("Reinforcement");
+        sim.team_script_vm
+            .create_team(owner, script, vec![scripted], 0);
+        attach_campaign_loss_trigger(&mut sim, protected);
+        assert!(sim.campaign_protected_entity(protected));
+
+        let mut generated = Vec::new();
+        let mut effects = FrameEffects::default();
+        sim.update_player_rts(&rules, owner, None, &mut effects, &mut generated);
+        assert!(generated.is_empty());
+        assert_eq!(sim.crew.operators[&owner].attack, None);
+        assert_eq!(sim.crew.orders.len(), 1);
+        assert!(matches!(
+            sim.crew.orders[0].payload,
+            Command::DeployMcv { entity_id } if entity_id == free
+        ));
     }
 
     #[test]
