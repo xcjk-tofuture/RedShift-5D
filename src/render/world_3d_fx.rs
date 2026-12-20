@@ -1,0 +1,3222 @@
+//! Client-only 3D visual effects builder & physics state for tactical 3D rendering:
+//! volumetric beams, jagged Tesla lightning arcs, radiation helixes, tracer
+//! ribbons, muzzle flashes, explosion fireballs, shockwave rings, tumbling 3D
+//! shrapnel debris, and damaged-structure smoke/ember emitters.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use glam::{Mat3, Vec3};
+
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+
+use super::world_3d::sample_terrain_world_y;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FxVertex3D {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub color: [f32; 4],
+    pub uv: [f32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SmokeStyle {
+    Smoke = 0,
+    Fire = 1,
+    Flak = 2,
+    Toxic = 3,
+    WaterSplash = 4,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WeaponVfxKind {
+    SmallArms,
+    Gattling,
+    TankCannon,
+    Flak,
+    Rocket,
+    Prism,
+    Tesla,
+    Mirage,
+    Radiation,
+    Chrono,
+    Sonic,
+    Torpedo,
+    Chaos,
+}
+
+#[derive(Clone)]
+struct FireballBurst {
+    pos: Vec3,
+    age: f32,
+    duration: f32,
+    max_radius: f32,
+    color: [f32; 3],
+    ring_radius: f32,
+    spill: Option<f32>,
+}
+
+#[derive(Clone)]
+struct MuzzleFlashBurst {
+    pos: Vec3,
+    dir: Vec3,
+    age: f32,
+    duration: f32,
+    radius: f32,
+    jet_len: f32,
+    color: [f32; 3],
+    roll: f32,
+    spikes: f32,
+    is_optical: bool,
+}
+
+#[derive(Clone)]
+struct DebrisChunk {
+    pos: Vec3,
+    vel: Vec3,
+    rot: Vec3,
+    spin: Vec3,
+    half_size: Vec3,
+    color: [f32; 3],
+    age: f32,
+    duration: f32,
+}
+
+#[derive(Clone)]
+struct SmokePuff {
+    pos: Vec3,
+    vel: Vec3,
+    radius: f32,
+    grow_rate: f32,
+    drag: f32,
+    gravity: f32,
+    color: [f32; 3],
+    alpha: f32,
+    age: f32,
+    duration: f32,
+    seed: f32,
+    style: SmokeStyle,
+    is_ember: bool,
+    is_spark_streak: bool,
+}
+
+fn tracer_window(t: f32, length: f32, kind: WeaponVfxKind) -> (f32, f32, f32) {
+    let (span, width) = match kind {
+        WeaponVfxKind::TankCannon => (0.92, 0.032),
+        WeaponVfxKind::Flak => (0.64, 0.026),
+        WeaponVfxKind::Gattling => (0.48, 0.021),
+        _ => (0.38, 0.018),
+    };
+    let head = t / 0.60;
+    let tail = head - (span / length.max(0.01)).min(0.60);
+    (tail.clamp(0.0, 1.0), head.clamp(0.0, 1.0), width)
+}
+
+fn uses_tracer(kind: WeaponVfxKind) -> bool {
+    matches!(kind, WeaponVfxKind::SmallArms | WeaponVfxKind::Gattling
+        | WeaponVfxKind::Flak | WeaponVfxKind::TankCannon)
+}
+
+struct FpsShotEffect {
+    /// Keep only the beam source attached to the original first-person
+    /// socket during recoil. Flying bullets always retain their launch pose.
+    beam_socket: Option<(u64, u32)>,
+    launch_only: bool,
+    from: Vec3,
+    to: Vec3,
+    color: [f32; 3],
+    kind: WeaponVfxKind,
+    age: f32,
+    duration: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum MissileTrailId {
+    Projectile(u64),
+    Fps(u64, [u32; 3], u32),
+}
+
+impl MissileTrailId {
+    pub(crate) fn fps(shooter: u64, start: [f32; 3], age: u16, frame: u32) -> Self {
+        let launch_frame = frame.wrapping_sub(u32::from(age));
+        Self::Fps(shooter, start.map(f32::to_bits), launch_frame)
+    }
+}
+
+// LineTrail 0x556B70 / 0x556C00 uses a 32-position ring. In 3D a simulation
+// frame contributes at most one point, and fading runs on the render clock
+// so a high refresh rate cannot consume the whole trail between two ticks.
+const TRAIL_SAMPLES: usize = 32;
+const TRAIL_SECONDS: f64 = 1.1;
+
+struct TrailPoint {
+    pos: Vec3,
+    frame: u32,
+    time: f64,
+}
+
+struct MoveOrderMarker {
+    pos: Vec3,
+    age: f32,
+    duration: f32,
+}
+
+struct PsiPulse {
+    pos: Vec3,
+    radius: f32,
+    age: f32,
+}
+
+const PSI_TRAVEL: f32 = 0.72;
+const PSI_DELAY: f32 = 0.14;
+
+// Packed as three vec4s in the camera uniform. Point flashes have coincident
+// endpoints; the beam falloff is measured from the nearest point on the segment.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct CombatLights {
+    meta: [u32; 4],
+    lights: [[[f32; 4]; 3]; 12],
+}
+
+impl CombatLights {
+    pub(crate) fn add(
+        &mut self,
+        focus: Vec3,
+        from: Vec3,
+        to: Vec3,
+        color: [f32; 3],
+        radius: f32,
+        intensity: f32,
+    ) {
+        if intensity <= 0.012 || radius <= 0.0 || !from.is_finite() || !to.is_finite() {
+            return;
+        }
+        let line = to - from;
+        let t = ((focus - from).dot(line) / line.length_squared().max(0.0001)).clamp(0., 1.);
+        let d2 = (from + line * t).distance_squared(focus);
+        let score = intensity * radius / (1. + 0.025 * d2);
+        let count = self.meta[0] as usize;
+        let slot = if count < self.lights.len() {
+            self.meta[0] += 1;
+            count
+        } else {
+            let (weakest, light) = self
+                .lights
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a[2][3].total_cmp(&b[2][3]))
+                .unwrap();
+            if light[2][3] >= score {
+                return;
+            }
+            weakest
+        };
+        self.lights[slot] = [
+            from.extend(radius).to_array(),
+            to.extend(intensity).to_array(),
+            [color[0], color[1], color[2], score],
+        ];
+    }
+}
+
+impl Vfx3dState {
+    pub(crate) fn combat_lights(
+        &self,
+        lights: &mut CombatLights,
+        focus: Vec3,
+        visible: impl Fn(Vec3) -> bool,
+    ) {
+        for flash in &self.fireballs {
+            let Some(strength) = flash.spill else {
+                continue;
+            };
+            let t = flash.age / flash.duration.min(0.40);
+            if t >= 1.0 || !visible(flash.pos) {
+                continue;
+            }
+            let radius = (flash.max_radius * 4.1).clamp(1.3, 5.0);
+            let p = flash.pos + Vec3::Y * (radius * 0.15);
+            lights.add(
+                focus,
+                p,
+                p,
+                flash.color,
+                radius,
+                strength * (1. - t).powi(2),
+            );
+        }
+        for shot in &self.fps_shots {
+            if !matches!(shot.kind, WeaponVfxKind::Tesla | WeaponVfxKind::Prism)
+                || !visible(shot.from)
+                || !visible(shot.to)
+            {
+                continue;
+            }
+            let power = (1. - shot.age / shot.duration).clamp(0., 1.);
+            lights.add(
+                focus,
+                shot.from,
+                shot.to,
+                shot.color,
+                1.05,
+                0.38 * power * power,
+            );
+        }
+    }
+}
+
+// Ground-hugging footprint. The center and corners follow the terrain independently.
+// Reject steep discontinuities instead of drawing a dark sheet across a cliff.
+pub(crate) fn push_contact_shadow(
+    out: &mut Vec<FxVertex3D>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    center: Vec3,
+    half: [f32; 2],
+    building: bool,
+    opacity: f32,
+) {
+    if opacity <= 0.005 {
+        return;
+    }
+    let vertex = |uv: [f32; 2]| {
+        let x = center.x + uv[0] * half[0];
+        let z = center.z + uv[1] * half[1];
+        let y = sample_terrain_world_y(terrain, x, z);
+        FxVertex3D {
+            pos: [x, y + 0.009, z],
+            normal: [if building { 1. } else { 0. }, 0., 5.],
+            color: [0.012, 0.017, 0.028, opacity],
+            uv,
+        }
+    };
+    let origin = vertex([0., 0.]);
+    let ring = [
+        [-1., -1.],
+        [0., -1.],
+        [1., -1.],
+        [1., 0.],
+        [1., 1.],
+        [0., 1.],
+        [-1., 1.],
+        [-1., 0.],
+    ];
+    let mut last = vertex(ring[7]);
+    for uv in ring {
+        let next = vertex(uv);
+        if (last.pos[1] - origin.pos[1])
+            .abs()
+            .max((next.pos[1] - origin.pos[1]).abs())
+            < 0.33
+        {
+            out.extend_from_slice(&[origin, last, next]);
+        }
+        last = next;
+    }
+}
+
+pub struct Vfx3dState {
+    beam_tips: HashMap<[i32;3], (Vec3, f64)>,
+    seen_anims: HashSet<u64>,
+    prev_proj_pos: HashMap<u64, Vec3>,
+    missile_trails: HashMap<MissileTrailId, VecDeque<TrailPoint>>,
+    proj_muzzle_shift: HashMap<u64, (Vec3, f32)>,
+    entity_muzzle_parity: HashMap<u64, u32>,
+    prev_enemy_hp: HashMap<u64, i32>,
+    entity_hit_until: HashMap<u64, f64>,
+    entity_attacked_until: HashMap<u64, f64>,
+    live_fps_bullets: Vec<(Vec3, Vec3, [f32; 3])>,
+    last_time_secs: Option<f64>,
+    last_smoke_emit_secs: f64,
+    fireballs: Vec<FireballBurst>,
+    muzzle_flashes: Vec<MuzzleFlashBurst>,
+    move_markers: Vec<MoveOrderMarker>,
+    psi_pulses: Vec<PsiPulse>,
+    debris: Vec<DebrisChunk>,
+    smoke: Vec<SmokePuff>,
+    fps_shots: Vec<FpsShotEffect>,
+    // Freeze the firing pose on the first visible sample. Never drag a
+    // launched projectile around as the pilot turns or the gun recoils.
+    fps_launches: HashMap<MissileTrailId, (Vec3, bool)>,
+    rng_seed: u64,
+}
+
+impl Default for Vfx3dState {
+    fn default() -> Self {
+        Self {
+            seen_anims: HashSet::new(),
+            prev_proj_pos: HashMap::new(),
+            missile_trails: HashMap::new(),
+            proj_muzzle_shift: HashMap::new(),
+            entity_muzzle_parity: HashMap::new(),
+            beam_tips: HashMap::new(),
+            prev_enemy_hp: HashMap::new(),
+            entity_hit_until: HashMap::new(),
+            entity_attacked_until: HashMap::new(),
+            live_fps_bullets: Vec::new(),
+            last_time_secs: None,
+            last_smoke_emit_secs: 0.0,
+            fireballs: Vec::new(),
+            muzzle_flashes: Vec::new(),
+            move_markers: Vec::new(),
+            psi_pulses: Vec::new(),
+            debris: Vec::new(),
+            smoke: Vec::new(),
+            fps_shots: Vec::new(),
+            fps_launches: HashMap::new(),
+            rng_seed: 0x5EED_3D7F_A2B1_C903,
+        }
+    }
+}
+
+pub(crate) type MuzzleTips = (Vec3, Option<Vec3>, Option<Vec3>);
+
+pub(crate) fn select_muzzle((first, second, third): MuzzleTips, shot: u32) -> Vec3 {
+    match (second, third) {
+        (Some(b), Some(c)) => [first, b, c][(shot % 3) as usize],
+        (Some(b), _) if shot % 2 == 1 => b,
+        _ => first,
+    }
+}
+
+impl Vfx3dState {
+    fn next_rand(&mut self) -> f32 {
+        self.rng_seed = self
+            .rng_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = ((self.rng_seed >> 32) as u32) & 0x00FF_FFFF;
+        bits as f32 / 16_777_215.0
+    }
+
+    pub fn begin_frame(
+        &mut self,
+        now_secs: f64,
+        live_terrain: Option<&ResolvedTerrainGrid>,
+    ) -> (f32, bool) {
+        let dt = match self.last_time_secs {
+            Some(prev) => (now_secs - prev).clamp(0.0, 0.08) as f32,
+            None => 0.016,
+        };
+        self.last_time_secs = Some(now_secs);
+        self.missile_trails.retain(|_, points| {
+            while points.front().is_some_and(|p| now_secs - p.time >= TRAIL_SECONDS) {
+                points.pop_front();
+            }
+            !points.is_empty()
+        });
+        self.beam_tips.retain(|_,(_,expiry)| now_secs < *expiry);
+
+        let emit_smoke_tick = now_secs - self.last_smoke_emit_secs >= 0.09;
+        if emit_smoke_tick {
+            self.last_smoke_emit_secs = now_secs;
+        }
+
+        // Advance active explosion fireballs & muzzle flashes
+        for fb in &mut self.fireballs {
+            fb.age += dt;
+        }
+        self.fireballs.retain(|fb| fb.age < fb.duration);
+
+        for mf in &mut self.muzzle_flashes {
+            mf.age += dt;
+        }
+        self.muzzle_flashes.retain(|mf| mf.age < mf.duration);
+
+        for mk in &mut self.move_markers {
+            mk.age += dt;
+        }
+        self.move_markers.retain(|mk| mk.age < mk.duration);
+        self.psi_pulses.retain_mut(|pulse| {
+            pulse.age += dt;
+            pulse.age < PSI_TRAVEL + 2.0 * PSI_DELAY
+        });
+
+        // Advance ballistic 3D shrapnel debris with terrain bounce
+        for d in &mut self.debris {
+            d.age += dt;
+            d.vel.y -= 17.5 * dt;
+            d.pos += d.vel * dt;
+            d.rot += d.spin * dt;
+            let gy = sample_terrain_world_y(live_terrain, d.pos.x, d.pos.z) + d.half_size.y;
+            if d.pos.y < gy {
+                d.pos.y = gy;
+                if d.vel.y < -0.5 {
+                    d.vel.y = -d.vel.y * 0.42;
+                } else {
+                    d.vel.y = 0.0;
+                }
+                d.vel.x *= 0.65;
+                d.vel.z *= 0.65;
+                d.spin *= 0.55;
+            }
+        }
+        self.debris.retain(|d| d.age < d.duration);
+
+        // Advance rising volumetric smoke, fire plumes, flak clouds, water sprays & spark streaks
+        for s in &mut self.smoke {
+            s.age += dt;
+            if s.drag > 0.0 {
+                let damp = (1.0 - s.drag * dt).clamp(0.1, 1.0);
+                s.vel *= damp;
+            }
+            if s.gravity != 0.0 {
+                s.vel.y -= s.gravity * dt;
+            }
+            s.pos += s.vel * dt;
+            s.radius += dt * s.grow_rate;
+        }
+        self.smoke
+            .retain(|s| s.age < s.duration && s.radius > 0.012);
+
+        // Delay only the cosmetic hit. Crossing the threshold also works on a slow frame.
+        let mut hits = Vec::new();
+        for shot in &mut self.fps_shots {
+            let arrival = shot.duration * 0.60;
+            if uses_tracer(shot.kind) && shot.age < arrival && shot.age + dt >= arrival {
+                hits.push((shot.to, shot.kind, shot.color));
+            }
+            shot.age += dt;
+        }
+        for (pos, kind, color) in hits {
+            self.spawn_weapon_impact_vfx(pos, kind, color, false);
+        }
+        self.fps_shots.retain(|s| s.age < s.duration);
+        for (_, age) in self.proj_muzzle_shift.values_mut() {
+            *age += dt;
+        }
+        self.proj_muzzle_shift.retain(|_, (_, age)| *age < 0.22);
+        self.entity_hit_until.retain(|_, &mut t| t > now_secs);
+        self.entity_attacked_until.retain(|_, &mut t| t > now_secs);
+
+        (dt, emit_smoke_tick)
+    }
+
+    pub fn mark_entity_hit(&mut self, entity_id: u64, until_secs: f64) {
+        self.entity_hit_until.insert(entity_id, until_secs);
+    }
+
+    pub fn mark_entity_attacked(&mut self, entity_id: u64, until_secs: f64) {
+        self.entity_attacked_until.insert(entity_id, until_secs);
+    }
+
+    pub fn was_entity_attacked_recently(&self, entity_id: u64, now_secs: f64) -> bool {
+        self.entity_attacked_until
+            .get(&entity_id)
+            .is_some_and(|&until| until > now_secs)
+    }
+
+    pub fn entity_hit_flash_strength(&self, entity_id: u64, now_secs: f64) -> f32 {
+        self.entity_hit_until
+            .get(&entity_id)
+            .map_or(0.0, |&until| ((until - now_secs) / 0.22).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn track_enemy_hp_damage(&mut self, entity_id: u64, cur_hp: i32) -> i32 {
+        match self.prev_enemy_hp.insert(entity_id, cur_hp) {
+            Some(prev) if cur_hp < prev => prev - cur_hp,
+            _ => 0,
+        }
+    }
+
+    pub fn prune_enemy_hp(&mut self, live_ids: &HashSet<u64>) {
+        self.prev_enemy_hp.retain(|id, _| live_ids.contains(id));
+    }
+
+    pub fn set_live_fps_bullets(&mut self, bullets: Vec<(Vec3, Vec3, [f32; 3])>) {
+        self.live_fps_bullets = bullets;
+    }
+
+    fn push_puff_capped(&mut self, puff: SmokePuff) {
+        if self.smoke.len() >= 640 {
+            return;
+        }
+        self.smoke.push(puff);
+    }
+
+    fn spawn_spark_burst(&mut self, pos: Vec3, color: [f32; 3], count: usize, speed: f32, dur: f32) {
+        for _ in 0..count {
+            let ang = self.next_rand() * std::f32::consts::TAU;
+            let horiz = (0.35 + 0.65 * self.next_rand()) * speed;
+            let vy = (0.35 + 0.85 * self.next_rand()) * speed * 0.65;
+            let seed = self.next_rand();
+            let life = dur * (0.65 + 0.65 * self.next_rand());
+            let puff = SmokePuff {
+                pos: pos + Vec3::Y * 0.05,
+                vel: Vec3::new(ang.cos() * horiz, vy, ang.sin() * horiz),
+                radius: 0.016 + self.next_rand() * 0.010,
+                grow_rate: -0.025,
+                drag: 1.8,
+                gravity: 11.5,
+                color,
+                alpha: 0.96,
+                age: 0.0,
+                duration: life,
+                seed,
+                style: SmokeStyle::Fire,
+                is_ember: true,
+                is_spark_streak: true,
+            };
+            self.push_puff_capped(puff);
+        }
+    }
+
+    /// Emit unit/weapon-specific muzzle flash starburst, directional blast jet, and propellant smoke.
+    pub fn spawn_weapon_muzzle_vfx(
+        &mut self,
+        pos: Vec3,
+        dir: Vec3,
+        kind: WeaponVfxKind,
+        color: [f32; 3],
+        scale: f32,
+    ) {
+        let dir = dir.normalize_or(Vec3::X);
+        let s = scale.clamp(0.45, 2.5);
+        let roll = self.next_rand() * std::f32::consts::TAU;
+        if self.muzzle_flashes.len() >= 96 {
+            self.muzzle_flashes.remove(0);
+        }
+        match kind {
+            WeaponVfxKind::SmallArms => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.075,
+                    radius: 0.16 * s,
+                    jet_len: 0.28 * s,
+                    color: [1.0, 0.86, 0.44],
+                    roll,
+                    spikes: 5.0,
+                    is_optical: false,
+                };
+                self.muzzle_flashes.push(mf);
+                let seed = self.next_rand();
+                let puff = SmokePuff {
+                    pos: pos + dir * 0.08,
+                    vel: dir * 0.55 + Vec3::Y * 0.25,
+                    radius: 0.07 * s,
+                    grow_rate: 0.28 * s,
+                    drag: 2.6,
+                    gravity: -0.18,
+                    color: [0.68, 0.68, 0.70],
+                    alpha: 0.28,
+                    age: 0.0,
+                    duration: 0.42,
+                    seed,
+                    style: SmokeStyle::Smoke,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+            }
+            WeaponVfxKind::Gattling => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.07,
+                    radius: 0.24 * s,
+                    jet_len: 0.44 * s,
+                    color,
+                    roll,
+                    spikes: 6.0,
+                    is_optical: false,
+                };
+                self.muzzle_flashes.push(mf);
+                if self.next_rand() > 0.45 {
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos + dir * 0.10,
+                        vel: dir * 0.85 + Vec3::Y * 0.35,
+                        radius: 0.09 * s,
+                        grow_rate: 0.34 * s,
+                        drag: 2.4,
+                        gravity: -0.22,
+                        color: [0.58, 0.56, 0.54],
+                        alpha: 0.34,
+                        age: 0.0,
+                        duration: 0.48,
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
+            }
+            WeaponVfxKind::TankCannon => {
+                // Heavy cannon blast: bright starburst + directional flame jet + billowing gunsmoke cloud
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.13,
+                    radius: 0.44 * s,
+                    jet_len: 0.88 * s,
+                    color: [1.0, 0.72, 0.24],
+                    roll,
+                    spikes: 6.0,
+                    is_optical: false,
+                };
+                self.muzzle_flashes.push(mf);
+                let side = dir.cross(Vec3::Y).normalize_or(Vec3::Z);
+                for i in 0..4 {
+                    let spread = (i as f32 - 1.5) * 0.45 + (self.next_rand() - 0.5) * 0.35;
+                    let fwd_spd = (1.1 + self.next_rand() * 1.4) * s;
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos + dir * (0.14 * s) + side * (spread * 0.12),
+                        vel: dir * fwd_spd + side * (spread * 1.15) + Vec3::Y * (0.30 + self.next_rand() * 0.28),
+                        radius: (0.18 + self.next_rand() * 0.10) * s,
+                        grow_rate: 0.58 * s,
+                        drag: 2.8,
+                        gravity: -0.20,
+                        color: [0.64, 0.62, 0.58],
+                        alpha: 0.56,
+                        age: 0.0,
+                        duration: 0.78 + self.next_rand() * 0.35,
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
+                self.spawn_spark_burst(pos + dir * 0.18, [1.0, 0.82, 0.36], 4, 3.8 * s, 0.20);
+            }
+            WeaponVfxKind::Flak => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.10,
+                    radius: 0.28 * s,
+                    jet_len: 0.52 * s,
+                    color: [1.0, 0.68, 0.20],
+                    roll,
+                    spikes: 5.0,
+                    is_optical: false,
+                };
+                self.muzzle_flashes.push(mf);
+                let seed = self.next_rand();
+                let puff = SmokePuff {
+                    pos: pos + dir * 0.10,
+                    vel: dir * 0.9 + Vec3::Y * 0.35,
+                    radius: 0.14 * s,
+                    grow_rate: 0.42 * s,
+                    drag: 2.5,
+                    gravity: -0.18,
+                    color: [0.24, 0.24, 0.26],
+                    alpha: 0.58,
+                    age: 0.0,
+                    duration: 0.62,
+                    seed,
+                    style: SmokeStyle::Flak,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+            }
+            WeaponVfxKind::Rocket => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.14,
+                    radius: 0.105 * s,
+                    jet_len: 0.13 * s,
+                    color: [1.0, 0.93, 0.78],
+                    roll,
+                    spikes: 5.0,
+                    is_optical: false,
+                };
+                self.muzzle_flashes.push(mf);
+                // Launch backblast smoke puff
+                for _ in 0..3 {
+                    let rx = (self.next_rand() - 0.5) * 0.9;
+                    let rz = (self.next_rand() - 0.5) * 0.9;
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos - dir * 0.15,
+                        vel: -dir * (1.2 + self.next_rand() * 0.8) + Vec3::new(rx, 0.45, rz),
+                        radius: 0.08 * s,
+                        grow_rate: 0.25 * s,
+                        drag: 2.2,
+                        gravity: -0.22,
+                        color: [0.76, 0.76, 0.78],
+                        alpha: 0.30,
+                        age: 0.0,
+                        duration: 0.48,
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
+            }
+            WeaponVfxKind::Prism | WeaponVfxKind::Chrono => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.18,
+                    radius: 0.48 * s,
+                    jet_len: 0.0,
+                    color,
+                    roll: 0.0,
+                    spikes: 4.0,
+                    is_optical: true,
+                };
+                self.muzzle_flashes.push(mf);
+            }
+            WeaponVfxKind::Tesla => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.16,
+                    radius: 0.42 * s,
+                    jet_len: 0.0,
+                    color: [0.46, 0.88, 1.0],
+                    roll,
+                    spikes: 4.0,
+                    is_optical: true,
+                };
+                self.muzzle_flashes.push(mf);
+                self.spawn_spark_burst(pos, [0.58, 0.92, 1.0], 4, 3.0 * s, 0.20);
+            }
+            WeaponVfxKind::Mirage => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.16,
+                    radius: 0.40 * s,
+                    jet_len: 0.45 * s,
+                    color: [1.0, 0.56, 0.16],
+                    roll,
+                    spikes: 4.0,
+                    is_optical: true,
+                };
+                self.muzzle_flashes.push(mf);
+            }
+            WeaponVfxKind::Radiation | WeaponVfxKind::Chaos => {
+                let mf = MuzzleFlashBurst {
+                    pos,
+                    dir,
+                    age: 0.0,
+                    duration: 0.16,
+                    radius: 0.34 * s,
+                    jet_len: 0.0,
+                    color,
+                    roll,
+                    spikes: 4.0,
+                    is_optical: true,
+                };
+                self.muzzle_flashes.push(mf);
+                let seed = self.next_rand();
+                let puff = SmokePuff {
+                    pos: pos + dir * 0.15,
+                    vel: dir * 0.8 + Vec3::Y * 0.25,
+                    radius: 0.18 * s,
+                    grow_rate: 0.45 * s,
+                    drag: 1.8,
+                    gravity: -0.12,
+                    color,
+                    alpha: 0.54,
+                    age: 0.0,
+                    duration: 0.85,
+                    seed,
+                    style: SmokeStyle::Toxic,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+            }
+            WeaponVfxKind::Sonic | WeaponVfxKind::Torpedo => {
+                let seed = self.next_rand();
+                let puff = SmokePuff {
+                    pos: pos + dir * 0.15,
+                    vel: dir * 0.7 + Vec3::Y * 0.55,
+                    radius: 0.16 * s,
+                    grow_rate: 0.40 * s,
+                    drag: 2.2,
+                    gravity: 1.4,
+                    color: [0.76, 0.94, 1.0],
+                    alpha: 0.58,
+                    age: 0.0,
+                    duration: 0.58,
+                    seed,
+                    style: SmokeStyle::WaterSplash,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+            }
+        }
+    }
+
+    /// Spawn a weapon-tailored 3D impact burst (flak airburst, prism refraction, tesla arcs,
+    /// toxic cloud, water plume, bullet spark, or multi-stage explosive fireball).
+    pub fn spawn_weapon_impact_vfx(
+        &mut self,
+        pos: Vec3,
+        kind: WeaponVfxKind,
+        color: [f32; 3],
+        killed: bool,
+    ) {
+        let k_scale = if killed { 1.35 } else { 1.0 };
+        match kind {
+            WeaponVfxKind::SmallArms | WeaponVfxKind::Gattling => {
+                self.spawn_spark_burst(
+                    pos,
+                    if kind == WeaponVfxKind::Gattling { color } else { [1.0, 0.90, 0.52] },
+                    if killed { 4 } else { 2 },
+                    if killed { 4.2 } else { 2.8 },
+                    0.18,
+                );
+                let seed = self.next_rand();
+                let puff = SmokePuff {
+                    pos: pos + Vec3::Y * 0.06,
+                    vel: Vec3::new((self.next_rand() - 0.5) * 0.5, 0.45, (self.next_rand() - 0.5) * 0.5),
+                    radius: 0.11 * k_scale,
+                    grow_rate: 0.30,
+                    drag: 2.5,
+                    gravity: -0.10,
+                    color: [0.58, 0.55, 0.50],
+                    alpha: 0.36,
+                    age: 0.0,
+                    duration: 0.48,
+                    seed,
+                    style: SmokeStyle::Smoke,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+                // Destruction animations own the larger burst on a kill.
+            }
+            WeaponVfxKind::Flak => {
+                // Iconic RA2/YR dark billowing flak airburst puff + brief hot core + shrapnel sparks
+                for _ in 0..3 {
+                    let off = Vec3::new(
+                        (self.next_rand() - 0.5) * 0.22,
+                        (self.next_rand() - 0.5) * 0.22,
+                        (self.next_rand() - 0.5) * 0.22,
+                    );
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos + off,
+                        vel: off * 1.4 + Vec3::Y * 0.18,
+                        radius: (0.24 + self.next_rand() * 0.14) * k_scale,
+                        grow_rate: 0.52 * k_scale,
+                        drag: 2.6,
+                        gravity: -0.10,
+                        color: [0.18, 0.18, 0.20],
+                        alpha: 0.84,
+                        age: 0.0,
+                        duration: 0.78 + self.next_rand() * 0.35,
+                        seed,
+                        style: SmokeStyle::Flak,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
+                self.spawn_spark_burst(pos, [1.0, 0.72, 0.24], 6, 4.8, 0.22);
+            }
+            WeaponVfxKind::Prism | WeaponVfxKind::Chrono => {
+                if self.muzzle_flashes.len() >= 96 {
+                    self.muzzle_flashes.remove(0);
+                }
+                let mf = MuzzleFlashBurst {
+                    pos: pos + Vec3::Y * 0.08,
+                    dir: Vec3::Y,
+                    age: 0.0,
+                    duration: 0.24,
+                    radius: 0.62 * k_scale,
+                    jet_len: 0.0,
+                    color,
+                    roll: 0.0,
+                    spikes: 4.0,
+                    is_optical: true,
+                };
+                self.muzzle_flashes.push(mf);
+                self.fireballs.push(FireballBurst {
+                    pos,
+                    spill: Some(0.39),
+                    max_radius: 0.30 * k_scale,
+                    ring_radius: 0.92 * k_scale,
+                    color,
+                    age: 0.0,
+                    duration: 0.28,
+                });
+                self.spawn_spark_burst(pos, color, 7, 4.6, 0.24);
+            }
+            WeaponVfxKind::Tesla => {
+                if self.muzzle_flashes.len() >= 96 {
+                    self.muzzle_flashes.remove(0);
+                }
+                let mf = MuzzleFlashBurst {
+                    pos: pos + Vec3::Y * 0.10,
+                    dir: Vec3::Y,
+                    age: 0.0,
+                    duration: 0.22,
+                    radius: 0.55 * k_scale,
+                    jet_len: 0.0,
+                    color: [0.55, 0.92, 1.0],
+                    roll: self.next_rand() * std::f32::consts::TAU,
+                    spikes: 4.0,
+                    is_optical: true,
+                };
+                self.muzzle_flashes.push(mf);
+                self.fireballs.push(FireballBurst {
+                    pos,
+                    spill: Some(0.44),
+                    max_radius: 0.28 * k_scale,
+                    ring_radius: 0.82 * k_scale,
+                    color: [0.42, 0.86, 1.0],
+                    age: 0.0,
+                    duration: 0.25,
+                });
+                self.spawn_spark_burst(pos, [0.68, 0.96, 1.0], 8, 5.2, 0.26);
+            }
+            WeaponVfxKind::Mirage => {
+                self.fireballs.push(FireballBurst {
+                    pos,
+                    spill: None,
+                    max_radius: 0.38 * k_scale,
+                    ring_radius: 0.72 * k_scale,
+                    color: [1.0, 0.52, 0.14],
+                    age: 0.0,
+                    duration: 0.28,
+                });
+                for _ in 0..2 {
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos + Vec3::Y * 0.10,
+                        vel: Vec3::new((self.next_rand() - 0.5) * 0.6, 0.95, (self.next_rand() - 0.5) * 0.6),
+                        radius: 0.24 * k_scale,
+                        grow_rate: 0.55,
+                        drag: 1.8,
+                        gravity: -0.25,
+                        color: [1.0, 0.48, 0.10],
+                        alpha: 0.88,
+                        age: 0.0,
+                        duration: 0.42,
+                        seed,
+                        style: SmokeStyle::Fire,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
+                self.spawn_spark_burst(pos, [1.0, 0.62, 0.18], 6, 4.4, 0.24);
+            }
+            WeaponVfxKind::Radiation => {
+                // The beam already marks the hit. No blast, expanding ring or debris.
+                let seed = self.next_rand();
+                self.push_puff_capped(SmokePuff {
+                    pos: pos + Vec3::Y * 0.035,
+                    vel: Vec3::Y * 0.16,
+                    radius: 0.105,
+                    grow_rate: 0.095,
+                    drag: 1.0,
+                    gravity: 0.0,
+                    color: [0.32, 0.84, 0.29],
+                    alpha: 0.38,
+                    age: 0.0,
+                    duration: 0.24,
+                    seed,
+                    style: SmokeStyle::Toxic,
+                    is_ember: false,
+                    is_spark_streak: false,
+                });
+            }
+            WeaponVfxKind::Chaos => self.spawn_chaos_cloud(pos),
+            WeaponVfxKind::Sonic | WeaponVfxKind::Torpedo => {
+                self.fireballs.push(FireballBurst {
+                    pos,
+                    spill: None,
+                    max_radius: 0.26 * k_scale,
+                    ring_radius: 1.05 * k_scale,
+                    color: [0.64, 0.94, 1.0],
+                    age: 0.0,
+                    duration: 0.34,
+                });
+                for _ in 0..5 {
+                    let ang = self.next_rand() * std::f32::consts::TAU;
+                    let spd = 0.6 + self.next_rand() * 1.1;
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos + Vec3::Y * 0.10,
+                        vel: Vec3::new(ang.cos() * spd, 2.2 + self.next_rand() * 2.0, ang.sin() * spd),
+                        radius: (0.22 + self.next_rand() * 0.14) * k_scale,
+                        grow_rate: 0.48,
+                        drag: 1.4,
+                        gravity: 5.5,
+                        color: [0.80, 0.95, 1.0],
+                        alpha: 0.72,
+                        age: 0.0,
+                        duration: 0.78 + self.next_rand() * 0.28,
+                        seed,
+                        style: SmokeStyle::WaterSplash,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
+            }
+            WeaponVfxKind::Rocket if !killed => {
+                self.spawn_spark_burst(pos, [1.0, 0.94, 0.76], 5, 2.6, 0.14);
+                self.fireballs.push(FireballBurst {
+                    pos, spill: None, max_radius: 0.19, ring_radius: 0.0,
+                    color: [1.0, 0.92, 0.75], age: 0.0, duration: 0.13,
+                });
+                self.spawn_projectile_trail(pos, Vec3::NEG_Y, [0.70; 3], false);
+            }
+            WeaponVfxKind::TankCannon | WeaponVfxKind::Rocket => {
+                self.spawn_fps_impact(pos, [1.0, 0.68, 0.22], true, killed);
+            }
+        }
+    }
+
+    /// Spawn a 3D impact burst (explosions/kills produce layered blackbody fireballs + billowing smoke
+    /// + velocity-stretched spark streaks; light hits produce crisp sparks + subtle dust).
+    pub fn spawn_fps_impact(
+        &mut self,
+        pos: Vec3,
+        color: [f32; 3],
+        is_explosive: bool,
+        killed: bool,
+    ) {
+        let scale = if killed {
+            1.35
+        } else if is_explosive {
+            1.1
+        } else {
+            0.65
+        };
+        if is_explosive || killed {
+            self.fireballs.push(FireballBurst {
+                pos,
+                spill: Some(0.53),
+                max_radius: 0.38 * scale,
+                ring_radius: 0.0,
+                color: if is_explosive { [1.0, 0.72, 0.25] } else { color },
+                age: 0.0,
+                duration: 0.30,
+            });
+            // Layered blackbody turbulent fire clouds
+            let flame_cnt = if killed { 4 } else { 1 };
+            for _ in 0..flame_cnt {
+                let ang = self.next_rand() * std::f32::consts::TAU;
+                let spd = (0.45 + self.next_rand() * 0.95) * scale;
+                let seed = self.next_rand();
+                let puff = SmokePuff {
+                    pos: pos + Vec3::new(ang.cos() * 0.12, 0.10, ang.sin() * 0.12),
+                    vel: Vec3::new(ang.cos() * spd, 0.85 + self.next_rand() * 0.75, ang.sin() * spd),
+                    radius: (0.24 + self.next_rand() * 0.14) * scale,
+                    grow_rate: 0.65 * scale,
+                    drag: 2.2,
+                    gravity: -0.35,
+                    color: [1.0, 0.52, 0.10],
+                    alpha: 0.92,
+                    age: 0.0,
+                    duration: 0.38 + self.next_rand() * 0.16,
+                    seed,
+                    style: SmokeStyle::Fire,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+            }
+        }
+        self.spawn_spark_burst(
+            pos,
+            if is_explosive || killed { [1.0, 0.80, 0.34] } else { color },
+            if is_explosive || killed { 10 } else { 4 },
+            if is_explosive || killed { 5.4 } else { 3.1 },
+            if is_explosive || killed { 0.30 } else { 0.18 },
+        );
+        if is_explosive || killed {
+            let puff_cnt = if killed { 5 } else { 3 };
+            for _ in 0..puff_cnt {
+                let ang = self.next_rand() * std::f32::consts::TAU;
+                let spd = (0.4 + self.next_rand() * 0.8) * scale;
+                let ry = 0.85 + self.next_rand() * 0.65;
+                let seed = self.next_rand();
+                let grey = 0.16 + self.next_rand() * 0.12;
+                let puff = SmokePuff {
+                    pos: pos + Vec3::new(ang.cos() * 0.16, 0.16, ang.sin() * 0.16),
+                    vel: Vec3::new(ang.cos() * spd, ry, ang.sin() * spd),
+                    radius: (0.24 + self.next_rand() * 0.12) * scale,
+                    grow_rate: 0.42 * scale,
+                    drag: 1.5,
+                    gravity: -0.18,
+                    color: [grey, grey, grey * 1.04],
+                    alpha: 0.68,
+                    age: 0.0,
+                    duration: 1.05 + self.next_rand() * 0.40,
+                    seed,
+                    style: SmokeStyle::Smoke,
+                    is_ember: false,
+                    is_spark_streak: false,
+                };
+                self.push_puff_capped(puff);
+            }
+        }
+        if killed && self.debris.len() < 180 {
+            for _ in 0..6 {
+                let vx = (self.next_rand() - 0.5) * 5.0;
+                let vz = (self.next_rand() - 0.5) * 5.0;
+                let vy = 2.8 + self.next_rand() * 3.8;
+                let rx = self.next_rand() * 6.0;
+                let ry = self.next_rand() * 6.0;
+                let hs = 0.045 + self.next_rand() * 0.045;
+                self.debris.push(DebrisChunk {
+                    pos: pos + Vec3::Y * 0.15,
+                    vel: Vec3::new(vx, vy, vz),
+                    rot: Vec3::new(rx, ry, 0.0),
+                    spin: Vec3::new(7.0, 9.0, 6.0),
+                    half_size: Vec3::new(hs * 1.35, hs * 0.45, hs * 0.9),
+                    color: [0.22, 0.22, 0.24],
+                    age: 0.0,
+                    duration: 0.95,
+                });
+            }
+        }
+    }
+
+    /// Spawn a bright FPS bullet tracer / beam streak + impact spark burst.
+    pub fn spawn_fps_shot(&mut self, from: Vec3, to: Vec3, color: [f32; 3], is_beam: bool) {
+        self.spawn_fps_shot_kind(from, to, color, is_beam, false);
+    }
+
+    /// Spawn a typed FPS shot (bullet slug, prism/heat beam, or jagged Tesla lightning bolt).
+    pub fn spawn_fps_shot_kind(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        color: [f32; 3],
+        is_beam: bool,
+        is_electric: bool,
+    ) {
+        let is_magnet =
+            is_beam && color[0] > 0.72 && color[1] < 0.36 && color[2] > 0.85;
+        if is_magnet {
+            return;
+        }
+        let kind = if is_electric {
+            WeaponVfxKind::Tesla
+        } else if is_beam {
+            if color[1] > 0.82 && color[0] < 0.5 && color[2] < 0.5 {
+                WeaponVfxKind::Radiation
+            } else if color[0] > 0.85 && color[1] < 0.55 && color[2] < 0.30 {
+                WeaponVfxKind::Mirage
+            } else {
+                WeaponVfxKind::Prism
+            }
+        } else {
+            WeaponVfxKind::SmallArms
+        };
+        self.spawn_weapon_shot_vfx(from, to, kind, color);
+    }
+
+    /// Spawn a full per-weapon shot tracer / beam + tailored muzzle & impact response.
+    pub fn spawn_weapon_shot_vfx(
+        &mut self,
+        from: Vec3,
+        to: Vec3,
+        kind: WeaponVfxKind,
+        color: [f32; 3],
+    ) {
+        if kind == WeaponVfxKind::Chaos {
+            self.spawn_chaos_cloud(from);
+            return;
+        }
+        let dir = (to - from).normalize_or(Vec3::X);
+        let duration = match kind {
+            WeaponVfxKind::Tesla => 0.30,
+            WeaponVfxKind::Prism | WeaponVfxKind::Chrono | WeaponVfxKind::Mirage => 0.24,
+            WeaponVfxKind::Radiation => 0.26,
+            WeaponVfxKind::Sonic => 0.52,
+            WeaponVfxKind::TankCannon => 0.16,
+            WeaponVfxKind::Flak => 0.14,
+            WeaponVfxKind::SmallArms | WeaponVfxKind::Gattling => 0.12,
+            WeaponVfxKind::Rocket | WeaponVfxKind::Torpedo | WeaponVfxKind::Chaos => 0.18,
+        };
+        self.fps_shots.push(FpsShotEffect {
+            beam_socket: None,
+            launch_only: false,
+            from,
+            to,
+            color,
+            kind,
+            age: 0.0,
+            duration,
+        });
+        if kind == WeaponVfxKind::Sonic { return; }
+        self.spawn_weapon_muzzle_vfx(from, dir, kind, color, 0.9);
+        if !uses_tracer(kind) {
+            self.spawn_weapon_impact_vfx(to, kind, color, false);
+        }
+    }
+
+    pub(crate) fn attach_pilot_beam(&mut self, actor: u64, shot: u32) {
+        if let Some(effect) = self.fps_shots.last_mut() {
+            effect.beam_socket = Some((actor, shot));
+        }
+    }
+
+    pub(crate) fn follow_pilot_beams(&mut self, pilot: Option<u64>, tips: Option<MuzzleTips>) {
+        for effect in &mut self.fps_shots {
+            if let Some((actor, shot)) = effect.beam_socket {
+                if let Some(tips) = tips.filter(|_| Some(actor) == pilot) {
+                    effect.from = select_muzzle(tips, shot);
+                } else {
+                    effect.beam_socket = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn prune_fps_launches(&mut self, frame: u32) {
+        self.fps_launches.retain(|key, _| {
+            matches!(key, MissileTrailId::Fps(_, _, born) if frame.wrapping_sub(*born) <= 8)
+        });
+    }
+
+    pub(crate) fn fps_launch_sample(&mut self, id: MissileTrailId, tip: Vec3, age: u16) -> (Vec3, bool) {
+        let (origin, emitted) = self.fps_launches.entry(id).or_insert((tip, false));
+        let first_step = age >= 1 && !*emitted;
+        *emitted |= first_step;
+        (*origin, first_step)
+    }
+
+    /// Bridge the first simulation step, including rounds already resolved
+    /// before draw. The viewmodel and hit event already own flash and impact.
+    pub(crate) fn fps_launch_streak(&mut self, from: Vec3, to: Vec3, color: [f32; 3]) {
+        self.fps_shots.push(FpsShotEffect {
+            beam_socket: None,
+            launch_only: true, from, to, color, kind: WeaponVfxKind::SmallArms,
+            age: 0.0, duration: 0.055,
+        });
+    }
+
+    pub fn sync_seen_anims(&mut self, active_anim_ids: &HashSet<u64>) {
+        self.seen_anims.retain(|id| active_anim_ids.contains(id));
+    }
+
+    /// Emit one lingering soft volumetric smoke/vapor/water puff behind a live missile, bomb, torpedo, or shell.
+    pub fn spawn_projectile_trail(
+        &mut self,
+        pos: Vec3,
+        vel: Vec3,
+        color: [f32; 3],
+        heavy: bool,
+    ) {
+        self.spawn_projectile_trail_styled(pos, vel, color, heavy, SmokeStyle::Smoke);
+    }
+
+    pub fn spawn_projectile_trail_styled(
+        &mut self,
+        pos: Vec3,
+        vel: Vec3,
+        color: [f32; 3],
+        heavy: bool,
+        style: SmokeStyle,
+    ) {
+        if self.smoke.len() >= 560 {
+            return;
+        }
+        let back = -vel.normalize_or(Vec3::Y);
+        let jitter = Vec3::new(
+            (self.next_rand() - 0.5) * 0.09,
+            (self.next_rand() - 0.35) * 0.06,
+            (self.next_rand() - 0.5) * 0.09,
+        );
+        let spawn = pos + back * if heavy { 0.24 } else { 0.12 } + jitter;
+        let tint = match style {
+            SmokeStyle::WaterSplash => [0.78, 0.94, 1.0],
+            SmokeStyle::Toxic => color,
+            _ if heavy => [0.94, 0.96, 1.0],
+            _ => [
+                (color[0] * 0.35 + 0.52).min(1.0),
+                (color[1] * 0.35 + 0.52).min(1.0),
+                (color[2] * 0.35 + 0.52).min(1.0),
+            ],
+        };
+        let jitter_y = self.next_rand() * 0.08;
+        let seed = self.next_rand();
+        self.smoke.push(SmokePuff {
+            pos: spawn,
+            vel: back * 0.24 + Vec3::Y * (0.12 + jitter_y),
+            radius: if heavy { 0.065 } else { 0.075 },
+            grow_rate: if heavy { 0.14 } else { 0.18 },
+            drag: 1.4,
+            gravity: if style == SmokeStyle::WaterSplash { 0.8 } else { -0.06 },
+            color: tint,
+            alpha: if heavy { 0.33 } else { 0.42 },
+            age: 0.0,
+            duration: if heavy { 0.62 } else { 0.72 },
+            seed,
+            style,
+            is_ember: false,
+            is_spark_streak: false,
+        });
+    }
+
+    pub fn register_explosion_if_new(
+        &mut self,
+        anim_id: u64,
+        pos: Vec3,
+        scale_hint: f32,
+        is_nuke_or_heavy: bool,
+    ) {
+        if !self.seen_anims.insert(anim_id) {
+            return;
+        }
+        if self.fireballs.len() > 96 {
+            self.fireballs.remove(0);
+        }
+        let s = scale_hint.clamp(0.25, 4.5);
+        if !is_nuke_or_heavy && s < 0.6 {
+            self.spawn_weapon_impact_vfx(pos, WeaponVfxKind::SmallArms, [1.0, 0.8, 0.4], false);
+            return;
+        }
+        self.fireballs.push(FireballBurst {
+            pos,
+            age: 0.0,
+            duration: if is_nuke_or_heavy { 1.15 } else { 0.27 },
+            spill: Some(if is_nuke_or_heavy { 0.65 } else { 0.24 }),
+            max_radius: if is_nuke_or_heavy { 0.58 * s } else { 0.35 * s },
+            color: if is_nuke_or_heavy {
+                [1.0, 0.56, 0.14]
+            } else {
+                [1.0, 0.70, 0.22]
+            },
+            ring_radius: if is_nuke_or_heavy { 0.92 * s } else { 0.0 },
+        });
+
+        // Multi-stage volumetric blackbody fire clouds + billowing dark explosion smoke
+        let flame_cnt = if is_nuke_or_heavy { 6 } else { 1 };
+        for _ in 0..flame_cnt {
+            let ang = self.next_rand() * std::f32::consts::TAU;
+            let spd = (0.5 + self.next_rand() * 1.4) * s.sqrt();
+            let up = (1.0 + self.next_rand() * 1.6) * s.sqrt();
+            let seed = self.next_rand();
+            let puff = SmokePuff {
+                pos: pos + Vec3::new(ang.cos() * 0.18 * s, 0.14 * s, ang.sin() * 0.18 * s),
+                vel: Vec3::new(ang.cos() * spd, up, ang.sin() * spd),
+                radius: (0.34 + self.next_rand() * 0.22) * s,
+                grow_rate: 0.75 * s,
+                drag: 2.0,
+                gravity: -0.45,
+                color: [1.0, 0.50, 0.10],
+                alpha: 0.94,
+                age: 0.0,
+                duration: (0.48 + self.next_rand() * 0.28) * if is_nuke_or_heavy { 1.45 } else { 1.0 },
+                seed,
+                style: SmokeStyle::Fire,
+                is_ember: false,
+                is_spark_streak: false,
+            };
+            self.push_puff_capped(puff);
+        }
+        let smoke_cnt = if is_nuke_or_heavy { 8 } else { 3 };
+        for _ in 0..smoke_cnt {
+            let ang = self.next_rand() * std::f32::consts::TAU;
+            let spd = (0.5 + self.next_rand() * 1.2) * s.sqrt();
+            let up = (0.8 + self.next_rand() * 1.3) * s.sqrt();
+            let seed = self.next_rand();
+            let grey = 0.12 + self.next_rand() * 0.14;
+            let puff = SmokePuff {
+                pos: pos + Vec3::new(ang.cos() * 0.25 * s, 0.22 * s, ang.sin() * 0.25 * s),
+                vel: Vec3::new(ang.cos() * spd, up, ang.sin() * spd),
+                radius: (0.32 + self.next_rand() * 0.22) * s,
+                grow_rate: 0.55 * s,
+                drag: 1.35,
+                gravity: -0.22,
+                color: [grey, grey, grey * 1.04],
+                alpha: 0.74,
+                age: 0.0,
+                duration: (1.25 + self.next_rand() * 0.65) * if is_nuke_or_heavy { 1.4 } else { 1.0 },
+                seed,
+                style: SmokeStyle::Smoke,
+                is_ember: false,
+                is_spark_streak: false,
+            };
+            self.push_puff_capped(puff);
+        }
+        self.spawn_spark_burst(
+            pos + Vec3::Y * 0.12,
+            [1.0, 0.76, 0.28],
+            if is_nuke_or_heavy { 12 } else { 5 },
+            (4.8 + s) * s.sqrt().min(1.6),
+            0.38,
+        );
+
+        let debris_count = if is_nuke_or_heavy { 18 } else { 3 };
+        for _ in 0..debris_count {
+            if self.debris.len() > 240 {
+                break;
+            }
+            let ang = self.next_rand() * std::f32::consts::TAU;
+            let spd = (1.8 + self.next_rand() * 3.8) * s.sqrt();
+            let up = (3.4 + self.next_rand() * 4.8) * s.sqrt();
+            let sz = 0.040 + self.next_rand() * 0.048;
+            let shade = 0.20 + self.next_rand() * 0.30;
+            let r_hot = self.next_rand();
+            let r0 = self.next_rand();
+            let r1 = self.next_rand();
+            let r2 = self.next_rand();
+            let r3 = self.next_rand();
+            let r4 = self.next_rand();
+            let r5 = self.next_rand();
+            let r_dur = self.next_rand();
+            let tint_hot = if r_hot > 0.65 {
+                [0.85, 0.36, 0.10]
+            } else {
+                [shade, shade * 0.96, shade * 0.92]
+            };
+            self.debris.push(DebrisChunk {
+                pos: pos + Vec3::new(0.0, 0.12, 0.0),
+                vel: Vec3::new(ang.cos() * spd, up, ang.sin() * spd),
+                rot: Vec3::new(r0 * 6.0, r1 * 6.0, r2 * 6.0),
+                spin: Vec3::new((r3 - 0.5) * 14.0, (r4 - 0.5) * 14.0, (r5 - 0.5) * 14.0),
+                half_size: Vec3::new(sz * 1.35, sz * 0.42, sz * 0.95),
+                color: tint_hot,
+                age: 0.0,
+                duration: 0.75 + r_dur * 0.55,
+            });
+        }
+    }
+
+    /// Register a lightweight 3D directional move-order marker (contracting ground ring +
+    /// downward pointing chevron arrow) when a `RING1` / `MOVEFLSH` anim spawns.
+    pub fn register_move_marker_if_new(&mut self, anim_id: u64, pos: Vec3) {
+        if !self.seen_anims.insert(anim_id) {
+            return;
+        }
+        if self.move_markers.len() >= 16 {
+            self.move_markers.remove(0);
+        }
+        self.move_markers.push(MoveOrderMarker {
+            pos,
+            age: 0.0,
+            duration: 0.56,
+        });
+    }
+
+    /// True only on the first sample for this launch, independent of FPS.
+    pub(crate) fn track_missile_trail(&mut self, id: MissileTrailId, rear: Vec3, frame: u32) -> bool {
+        if !rear.is_finite() {
+            return false;
+        }
+        let points = self.missile_trails.entry(id).or_default();
+        let first = points.is_empty();
+        if let Some(last) = points.back_mut() {
+            if last.frame == frame {
+                last.pos = rear;
+                return false;
+            }
+            // Never join a reappearing missile across a long visibility gap.
+            // An embarked GGI round travels 3.6 cells per tick. A three-cell
+            // cutoff discarded every segment before the next sample arrived.
+            let gap = frame.wrapping_sub(last.frame);
+            let max_step = if matches!(id, MissileTrailId::Fps(..)) { 4.5 } else { 3.0 };
+            if gap > 4 || rear.distance_squared(last.pos) > (max_step * gap as f32).powi(2) {
+                points.clear();
+            } else if rear.distance_squared(last.pos) < 1e-6 {
+                last.frame = frame;
+                return false;
+            }
+        }
+        if points.len() == TRAIL_SAMPLES {
+            points.pop_front();
+        }
+        points.push_back(TrailPoint {
+            pos: rear,
+            frame,
+            time: self.last_time_secs.unwrap_or_default(),
+        });
+        first
+    }
+
+    pub(crate) fn append_missile_trails(
+        &self,
+        out: &mut Vec<FxVertex3D>,
+        cam_forward: Vec3,
+        visible: impl Fn(Vec3) -> bool,
+    ) {
+        let now = self.last_time_secs.unwrap_or_default();
+        for points in self.missile_trails.values() {
+            let mut previous = None;
+            for (i, point) in points.iter().enumerate() {
+                let p = point.pos;
+                if !visible(p) {
+                    previous = None;
+                    continue;
+                }
+                // Adjacent strips share both edge vertices through a turn.
+                let before = points[i.saturating_sub(1)].pos;
+                let after = points.get(i + 1).map_or(p, |next| next.pos);
+                let side = (after - before).cross(cam_forward).normalize_or_zero() * 0.026;
+                let life = (1.0 - (now - point.time) / TRAIL_SECONDS).clamp(0.0, 1.0) as f32;
+                let edge = |sign: f32| FxVertex3D {
+                    pos: (p + side * sign).to_array(),
+                    normal: Vec3::Y.to_array(),
+                    color: [0.91, 0.94, 1.0, life * 0.92],
+                    uv: [0.0, sign],
+                };
+                let (a, b) = (edge(-1.0), edge(1.0));
+                if let Some((left, right)) = previous
+                    && visible((before + p) * 0.5)
+                {
+                    out.extend_from_slice(&[left, right, b, left, b, a]);
+                }
+                previous = Some((a, b));
+            }
+        }
+    }
+
+    pub fn track_projectile_direction(&mut self, proj_id: u64, pos: Vec3) -> (Vec3, bool) {
+        let is_new = !self.prev_proj_pos.contains_key(&proj_id);
+        let dir = match self.prev_proj_pos.insert(proj_id, pos) {
+            Some(prev) => {
+                let d = pos - prev;
+                if d.length_squared() > 1e-6 {
+                    d.normalize()
+                } else {
+                    Vec3::X
+                }
+            }
+            None => Vec3::X,
+        };
+        (dir, is_new)
+    }
+
+    pub fn prune_projectiles(&mut self, live_ids: &HashSet<u64>) {
+        self.prev_proj_pos.retain(|id, _| live_ids.contains(id));
+        self.proj_muzzle_shift.retain(|id, _| live_ids.contains(id));
+    }
+
+    pub fn register_projectile_muzzle_shift(&mut self, proj_id: u64, shift: Vec3) {
+        if shift.length() <= 3.0 {
+            self.proj_muzzle_shift.insert(proj_id, (shift, 0.0));
+        }
+    }
+
+    pub fn projectile_visual_offset(&self, proj_id: u64) -> Vec3 {
+        self.proj_muzzle_shift
+            .get(&proj_id)
+            .map_or(Vec3::ZERO, |&(shift, age)| {
+                let t = 1.0 - (age / 0.18).clamp(0.0, 1.0);
+                shift * (t * t)
+            })
+    }
+
+    pub(crate) fn remember_beam_tip(&mut self, coord: crate::sim::projectile::ProjectileCoord, tip: Vec3) {
+        self.beam_tips.insert([coord.x,coord.y,coord.z], (tip, self.last_time_secs.unwrap_or(0.0) + 0.8));
+    }
+
+    pub(crate) fn beam_tip(&self, coord: crate::sim::projectile::ProjectileCoord) -> Option<Vec3> {
+        self.beam_tips.get(&[coord.x,coord.y,coord.z]).map(|(tip,_)| *tip)
+    }
+
+    pub(crate) fn next_muzzle(&mut self, id: u64, tips: MuzzleTips) -> Vec3 {
+        let count = self.entity_muzzle_parity.entry(id).or_default();
+        let tip = select_muzzle(tips, *count);
+        *count = count.wrapping_add(1);
+        tip
+    }
+
+    pub(crate) fn spawn_psi_pulse(&mut self, pos: Vec3, radius: f32) {
+        if pos.is_finite() && radius.is_finite() && radius > 0.0 {
+            self.psi_pulses.push(PsiPulse { pos, radius, age: 0.0 });
+        }
+    }
+
+    pub(crate) fn spawn_chaos_cloud(&mut self, pos: Vec3) {
+        for i in 0..36 {
+            let a = i as f32 * 2.39996;
+            let out = Vec3::new(a.cos(), 0.0, a.sin());
+            let seed = self.next_rand();
+            let r = (i as f32 / 36.).sqrt();
+            self.push_puff_capped(SmokePuff {
+                pos: pos + out * (r * 0.8) + Vec3::Y * (0.12 + 0.32 * seed),
+                vel: out * (2.0 * r) + Vec3::Y * (0.14 + 0.26 * seed),
+                radius: 0.22 + seed * 0.21, grow_rate: 0.46, drag: 1.2, gravity: -0.03,
+                color: [0.77 + seed * 0.14, 0.32 + seed * 0.19, 0.76],
+                alpha: 0.47, age: 0.0, duration: 1.45 + seed * 0.65, seed,
+                style: SmokeStyle::Toxic, is_ember: false, is_spark_streak: false,
+            });
+        }
+    }
+
+    pub fn spawn_damage_fire(
+        &mut self,
+        center: Vec3,
+        half_extents: Vec3,
+        roof_y: f32,
+        cam_forward: Vec3,
+        red_hp: bool,
+    ) {
+        if self.smoke.len() > 380 {
+            return;
+        }
+        let toward_cam = Vec3::new(-cam_forward.x, 0.0, -cam_forward.z).normalize_or(Vec3::Z);
+        let flame_count = if red_hp { 3 } else { 1 };
+        let hx = half_extents.x.max(0.45);
+        let hz = half_extents.z.max(0.45);
+        let h_span = roof_y.max(0.8);
+
+        for i in 0..flame_count {
+            let rx = (self.next_rand() - 0.5) * 1.45 * hx;
+            let rz = (self.next_rand() - 0.5) * 1.45 * hz;
+            // Anchor along upper perimeter/facade facing camera so flames are never buried inside voxel box
+            let cam_bias = hx.min(hz) * 0.42 + 0.34;
+            let fy = center.y + h_span * (0.28 + self.next_rand() * 0.56);
+            let flame_pos = Vec3::new(center.x + rx, fy, center.z + rz) + toward_cam * cam_bias;
+            let r_core = if red_hp {
+                0.30 + self.next_rand() * 0.16
+            } else {
+                0.20 + self.next_rand() * 0.09
+            };
+            let hot_mix = self.next_rand();
+            let fvx = (self.next_rand() - 0.5) * 0.24;
+            let fvy = 0.85 + self.next_rand() * 0.55;
+            let fvz = (self.next_rand() - 0.5) * 0.24;
+            let fdur = 0.44 + self.next_rand() * 0.18;
+            let svx = (self.next_rand() - 0.42) * 0.32;
+            let svy = 0.90 + self.next_rand() * 0.48;
+            let svz = (self.next_rand() - 0.5) * 0.28;
+            let srad = (0.24 + self.next_rand() * 0.15) * if red_hp { 1.35 } else { 1.0 };
+            let sdur = 1.25 + self.next_rand() * 0.50;
+            let fseed = self.next_rand();
+            let sseed = self.next_rand();
+            // Alpha-blended turbulent blackbody flame tongue (reads clearly even over bright snow/concrete)
+            let puff = SmokePuff {
+                pos: flame_pos,
+                vel: Vec3::new(fvx, fvy, fvz),
+                radius: r_core,
+                grow_rate: 0.26,
+                drag: 0.8,
+                gravity: -0.35,
+                color: [1.0, 0.36 + hot_mix * 0.28, 0.05],
+                alpha: if red_hp { 0.94 } else { 0.78 },
+                age: 0.0,
+                duration: fdur,
+                seed: fseed,
+                style: SmokeStyle::Fire,
+                is_ember: false,
+                is_spark_streak: false,
+            };
+            self.push_puff_capped(puff);
+            if red_hp || i == 0 {
+                // Rising glowing spark streak escaping from the fire
+                let eseed = self.next_rand();
+                let evx = (self.next_rand() - 0.5) * 0.95;
+                let evy = 1.65 + self.next_rand() * 1.1;
+                let evz = (self.next_rand() - 0.5) * 0.95;
+                let puff = SmokePuff {
+                    pos: flame_pos + Vec3::Y * 0.08,
+                    vel: Vec3::new(evx, evy, evz),
+                    radius: 0.022,
+                    grow_rate: -0.015,
+                    drag: 1.2,
+                    gravity: 0.4,
+                    color: [1.0, 0.78, 0.26],
+                    alpha: 0.95,
+                    age: 0.0,
+                    duration: 0.42,
+                    seed: eseed,
+                    style: SmokeStyle::Fire,
+                    is_ember: true,
+                    is_spark_streak: true,
+                };
+                self.push_puff_capped(puff);
+            }
+            // Volumetric billowing dark smoke rising right above each flame tongue
+            let puff = SmokePuff {
+                pos: flame_pos + Vec3::Y * (r_core * 0.88),
+                vel: Vec3::new(svx, svy, svz),
+                radius: srad,
+                grow_rate: 0.34,
+                drag: 0.65,
+                gravity: -0.14,
+                color: if red_hp { [0.13, 0.13, 0.15] } else { [0.30, 0.30, 0.33] },
+                alpha: if red_hp { 0.74 } else { 0.50 },
+                age: 0.0,
+                duration: sdur,
+                seed: sseed,
+                style: SmokeStyle::Smoke,
+                is_ember: false,
+                is_spark_streak: false,
+            };
+            self.push_puff_capped(puff);
+        }
+    }
+
+    pub fn spawn_damage_smoke(&mut self, pos: Vec3, red_hp: bool, radius_scale: f32) {
+        if self.smoke.len() > 480 {
+            return;
+        }
+        let jx = (self.next_rand() - 0.5) * 0.35 * radius_scale;
+        let jz = (self.next_rand() - 0.5) * 0.35 * radius_scale;
+        let grey = if red_hp {
+            0.14 + self.next_rand() * 0.11
+        } else {
+            0.34 + self.next_rand() * 0.14
+        };
+        let rv0 = self.next_rand();
+        let rv1 = self.next_rand();
+        let rv2 = self.next_rand();
+        let rr = self.next_rand();
+        let rdur = self.next_rand();
+        let seed = self.next_rand();
+        let puff = SmokePuff {
+            pos: pos + Vec3::new(jx, 0.08, jz),
+            vel: Vec3::new(
+                (rv0 - 0.4) * 0.28,
+                0.78 + rv1 * 0.45,
+                (rv2 - 0.5) * 0.25,
+            ),
+            radius: (0.16 + rr * 0.12) * radius_scale.clamp(0.7, 1.5),
+            grow_rate: 0.28,
+            drag: 0.7,
+            gravity: -0.14,
+            color: [grey, grey, grey * 1.03],
+            alpha: if red_hp { 0.72 } else { 0.48 },
+            age: 0.0,
+            duration: 1.15 + rdur * 0.45,
+            seed,
+            style: SmokeStyle::Smoke,
+            is_ember: false,
+            is_spark_streak: false,
+        };
+        self.push_puff_capped(puff);
+        let do_ember = red_hp && self.next_rand() > 0.35;
+        if do_ember {
+            let ex = self.next_rand();
+            let ey = self.next_rand();
+            let ez = self.next_rand();
+            let ec = self.next_rand();
+            let fseed = self.next_rand();
+            let puff = SmokePuff {
+                pos: pos + Vec3::new(jx * 0.7, 0.04, jz * 0.7),
+                vel: Vec3::new((ex - 0.5) * 0.35, 1.05 + ey * 0.5, (ez - 0.5) * 0.35),
+                radius: 0.15 * radius_scale.clamp(0.7, 1.4),
+                grow_rate: 0.18,
+                drag: 0.9,
+                gravity: -0.25,
+                color: [1.0, 0.48 + ec * 0.3, 0.08],
+                alpha: 0.90,
+                age: 0.0,
+                duration: 0.38,
+                seed: fseed,
+                style: SmokeStyle::Fire,
+                is_ember: false,
+                is_spark_streak: false,
+            };
+            self.push_puff_capped(puff);
+        }
+    }
+
+    pub fn append_geometry(
+        &self,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        solid_out: &mut Vec<FxVertex3D>,
+        alpha_out: &mut Vec<FxVertex3D>,
+        add_out: &mut Vec<FxVertex3D>,
+    ) {
+        let cam_fwd = cam_up.cross(cam_right).normalize_or(Vec3::NEG_Z);
+
+        // 1. Solid 3D tumbling debris chunks
+        for d in &self.debris {
+            let t = (d.age / d.duration).clamp(0.0, 1.0);
+            let alpha = (1.0 - t * t).clamp(0.0, 1.0);
+            let rot = Mat3::from_euler(glam::EulerRot::YXZ, d.rot.y, d.rot.x, d.rot.z);
+            push_rotated_box(
+                solid_out,
+                d.pos,
+                d.half_size,
+                rot,
+                [d.color[0], d.color[1], d.color[2], alpha],
+            );
+        }
+
+        // 2. Soft volumetric billowing smoke/fire/flak/toxic/water billboards + kinetic spark streaks
+        for s in &self.smoke {
+            let t = (s.age / s.duration).clamp(0.0, 1.0);
+            let fade_in = (t * 6.5).min(1.0);
+            let fade_out = (1.0 - t).powf(1.35);
+            let alpha = s.alpha * fade_in * fade_out;
+            if alpha <= 0.01 {
+                continue;
+            }
+            if s.is_spark_streak {
+                let spd = s.vel.length();
+                if spd > 0.25 {
+                    let tail = s.pos - s.vel * (0.042 + 0.025 * (1.0 - t));
+                    push_tapered_streak(
+                        add_out,
+                        tail,
+                        s.pos,
+                        cam_fwd,
+                        s.radius.max(0.016),
+                        [s.color[0], s.color[1], s.color[2], alpha],
+                    );
+                } else {
+                    push_glow_disc(
+                        add_out,
+                        s.pos,
+                        s.radius * 1.8,
+                        cam_right,
+                        cam_up,
+                        [s.color[0], s.color[1], s.color[2], alpha],
+                    );
+                }
+            } else if s.is_ember {
+                push_glow_disc(
+                    add_out,
+                    s.pos,
+                    s.radius,
+                    cam_right,
+                    cam_up,
+                    [s.color[0], s.color[1], s.color[2], alpha],
+                );
+            } else {
+                push_soft_puff(
+                    alpha_out,
+                    s.pos,
+                    s.radius,
+                    cam_right,
+                    cam_up,
+                    [s.color[0], s.color[1], s.color[2], alpha],
+                    s.seed,
+                    t,
+                    s.style,
+                );
+            }
+        }
+
+        // 2b. Directional weapon muzzle flash starbursts & optical star flares
+        for mf in &self.muzzle_flashes {
+            let t = (mf.age / mf.duration).clamp(0.0, 1.0);
+            let alpha = (1.0 - t).powf(1.6);
+            let r = mf.radius * (0.76 - 0.42 * t);
+            if mf.is_optical {
+                push_star_flare(
+                    add_out,
+                    mf.pos,
+                    r,
+                    cam_right,
+                    cam_up,
+                    [mf.color[0], mf.color[1], mf.color[2], alpha],
+                    mf.roll + t * 0.35,
+                );
+            } else {
+                push_muzzle_star(
+                    add_out,
+                    mf.pos,
+                    r,
+                    cam_right,
+                    cam_up,
+                    [mf.color[0], mf.color[1], mf.color[2], alpha],
+                    mf.roll,
+                    mf.spikes,
+                );
+                if mf.jet_len > 0.04 {
+                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.55 + 0.45 * (1.0 - t)));
+                    push_tapered_streak(
+                        add_out,
+                        jet_tip,
+                        mf.pos,
+                        cam_fwd,
+                        r * 0.36,
+                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.92],
+                    );
+                }
+            }
+        }
+
+        // 3. Additive explosion flash cores & expanding ground shockwave rings
+        for fb in &self.fireballs {
+            let t = (fb.age / fb.duration).clamp(0.0, 1.0);
+            let grow = 1.0 - (1.0 - t).powi(3);
+            let alpha = (1.0 - t).powf(3.0);
+            let r = fb.max_radius * (0.42 + 0.58 * grow);
+            push_glow_disc(
+                add_out,
+                fb.pos + Vec3::Y * (r * 0.24),
+                r,
+                cam_right,
+                cam_up,
+                [fb.color[0], fb.color[1], fb.color[2], alpha * 0.86],
+            );
+            if fb.ring_radius > 0.05 && t < 0.55 {
+                let rr = fb.ring_radius * (0.2 + 0.8 * grow);
+                push_shockwave_ring(
+                    add_out,
+                    fb.pos + Vec3::Y * 0.05,
+                    rr,
+                    [fb.color[0], fb.color[1] * 0.9, fb.color[2] * 0.8 + 0.2, alpha * 0.34 * (1.0 - t / 0.55)],
+                );
+            }
+        }
+
+        // RING1 is flat. The ring shader peaks at 0.78 of the quad radius.
+        for pulse in &self.psi_pulses {
+            for i in 0..3 {
+                let t = (pulse.age - i as f32 * PSI_DELAY) / PSI_TRAVEL;
+                if !(0.0..1.0).contains(&t) {
+                    continue;
+                }
+                let radius = pulse.radius * t / 0.78;
+                let alpha = (1.0 - t.powi(4)) * (0.95 - i as f32 * 0.12);
+                push_shockwave_ring(
+                    add_out,
+                    pulse.pos + Vec3::Y * 0.065,
+                    radius,
+                    [0.93 - t * 0.16, 0.8 - t * 0.58, 1.0, alpha],
+                );
+            }
+        }
+
+        // 4. Typed unit weapon tracer streaks, beams, prism rays, tesla bolts & rad helixes
+        for shot in &self.fps_shots {
+            let t = (shot.age / shot.duration).clamp(0.0, 1.0);
+            let alpha = (1.0 - t).powf(1.25);
+            if shot.launch_only {
+                push_tapered_streak(add_out, shot.from.lerp(shot.to, t), shot.to,
+                    cam_fwd, 0.007, [shot.color[0], shot.color[1], shot.color[2], alpha * 0.85]);
+                continue;
+            }
+            match shot.kind {
+                WeaponVfxKind::Tesla => {
+                    let phase = (shot.age * 38.0) as i32;
+                    let decay = ((1.0 - t) * 65536.0) as i32;
+                    push_electric_bolt_3d(
+                        add_out,
+                        shot.from,
+                        shot.to,
+                        cam_fwd,
+                        phase,
+                        decay,
+                        shot.color,
+                        [0.95, 0.99, 1.0],
+                    );
+                }
+                WeaponVfxKind::Prism | WeaponVfxKind::Chrono => {
+                    // Outer chromatic cyan-blue plasma sheath + razor pure-white core
+                    push_beam_segment(
+                        add_out,
+                        shot.from,
+                        shot.to,
+                        cam_fwd,
+                        0.067 * (1.0 - t * 0.35),
+                        [shot.color[0], shot.color[1], shot.color[2], alpha * 0.72],
+                    );
+                    push_beam_segment(
+                        add_out,
+                        shot.from,
+                        shot.to,
+                        cam_fwd,
+                        0.022 * (1.0 - t * 0.25),
+                        [1.0, 1.0, 1.0, alpha],
+                    );
+                }
+                WeaponVfxKind::Mirage => {
+                    // Scorching orange-amber thermal lance
+                    push_beam_segment(
+                        add_out,
+                        shot.from,
+                        shot.to,
+                        cam_fwd,
+                        0.055 * (1.0 - t * 0.3),
+                        [1.0, 0.42, 0.10, alpha * 0.78],
+                    );
+                    push_beam_segment(
+                        add_out,
+                        shot.from,
+                        shot.to,
+                        cam_fwd,
+                        0.036,
+                        [1.0, 0.94, 0.72, alpha],
+                    );
+                }
+                WeaponVfxKind::Radiation => {
+                    let progress = (shot.age * 30.0) as i32;
+                    push_rad_beam_3d(
+                        add_out,
+                        shot.from,
+                        shot.to,
+                        cam_fwd,
+                        progress,
+                        shot.color,
+                        alpha,
+                    );
+                }
+                WeaponVfxKind::Sonic => {
+                    push_sonic_wave(add_out, shot.from, shot.to, t, shot.color);
+                }
+                WeaponVfxKind::Rocket | WeaponVfxKind::Chaos | WeaponVfxKind::Torpedo => {}
+                _ => {
+                    let length = shot.from.distance(shot.to);
+                    let (tail, head, width) = tracer_window(t, length, shot.kind);
+                    let tip = shot.from.lerp(shot.to, head);
+                    let intensity = (1.0 - t * t) * 0.94;
+                    push_tapered_streak(
+                        add_out, shot.from.lerp(shot.to, tail), tip, cam_fwd, width,
+                        [shot.color[0], shot.color[1], shot.color[2], intensity],
+                    );
+                    if head < 1.0 && length > 0.05 {
+                        push_glow_disc(add_out, tip, width * 2.1, cam_right, cam_up,
+                            [1.0, 0.93, 0.72, 0.60 * intensity]);
+                    }
+                }
+            }
+        }
+
+        // 5. Live physical 3D FPS projectiles currently flying mid-air
+        for &(from, to, col) in &self.live_fps_bullets {
+            push_tapered_streak(
+                add_out,
+                from,
+                to,
+                cam_fwd,
+                0.052,
+                [col[0], col[1], col[2], 0.98],
+            );
+            push_glow_disc(
+                add_out,
+                to,
+                0.10,
+                cam_right,
+                cam_up,
+                [1.0, 0.96, 0.85, 0.88],
+            );
+        }
+
+        // 6. Lightweight directional 3D move-order destination markers (contracting ring + downward chevron)
+        for mk in &self.move_markers {
+            let t = (mk.age / mk.duration).clamp(0.0, 1.0);
+            let ease_out = 1.0 - (1.0 - t) * (1.0 - t);
+            let alpha = ((1.0 - t) * 1.15).clamp(0.0, 0.90);
+            let col_ring = [0.28_f32, 1.0, 0.52, alpha * 0.85];
+            let col_arrow = [0.55_f32, 1.0, 0.68, alpha];
+
+            // Contracting ground ring
+            let r = 0.56 - 0.42 * ease_out;
+            let thick = 0.026;
+            let segs = 20_usize;
+            let y_ring = mk.pos.y + 0.03;
+            let norm = [0.0, 1.0, 0.0];
+            let uv = [0.0, 0.0];
+            for i in 0..segs {
+                let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                let (c0, s0) = (a0.cos(), a0.sin());
+                let (c1, s1) = (a1.cos(), a1.sin());
+                let r_in = (r - thick).max(0.02);
+                let r_out = r + thick;
+                let p00 = [mk.pos.x + c0 * r_in, y_ring, mk.pos.z + s0 * r_in];
+                let p01 = [mk.pos.x + c0 * r_out, y_ring, mk.pos.z + s0 * r_out];
+                let p11 = [mk.pos.x + c1 * r_out, y_ring, mk.pos.z + s1 * r_out];
+                let p10 = [mk.pos.x + c1 * r_in, y_ring, mk.pos.z + s1 * r_in];
+                add_out.extend_from_slice(&[
+                    FxVertex3D { pos: p00, normal: norm, uv, color: col_ring },
+                    FxVertex3D { pos: p01, normal: norm, uv, color: col_ring },
+                    FxVertex3D { pos: p11, normal: norm, uv, color: col_ring },
+                    FxVertex3D { pos: p00, normal: norm, uv, color: col_ring },
+                    FxVertex3D { pos: p11, normal: norm, uv, color: col_ring },
+                    FxVertex3D { pos: p10, normal: norm, uv, color: col_ring },
+                ]);
+            }
+
+            // Downward-pointing directional chevron gliding cleanly onto destination
+            let tip_y = mk.pos.y + 0.08 + (1.0 - ease_out) * 0.44;
+            let tip = Vec3::new(mk.pos.x, tip_y, mk.pos.z);
+            let stem_top = tip + Vec3::Y * 0.34;
+            let side = Vec3::new(cam_right.x, 0.0, cam_right.z).normalize_or(Vec3::X);
+            let wing_l = tip + Vec3::Y * 0.16 - side * 0.15;
+            let wing_r = tip + Vec3::Y * 0.16 + side * 0.15;
+            push_beam_segment(add_out, stem_top, tip, cam_fwd, 0.022, col_arrow);
+            push_beam_segment(add_out, wing_l, tip, cam_fwd, 0.024, col_arrow);
+            push_beam_segment(add_out, wing_r, tip, cam_fwd, 0.024, col_arrow);
+        }
+    }
+}
+
+/// Emit a volumetric camera-facing 3D beam segment (`from` -> `to`) into `add_out`.
+pub fn push_beam_segment(
+    out: &mut Vec<FxVertex3D>,
+    from: Vec3,
+    to: Vec3,
+    cam_forward: Vec3,
+    half_width: f32,
+    color: [f32; 4],
+) {
+    let dir = to - from;
+    if dir.length_squared() < 1e-6 {
+        return;
+    }
+    let side = dir.cross(cam_forward).normalize_or_zero() * half_width;
+    if side.length_squared() < 1e-8 {
+        return;
+    }
+    let n = [0.0, 1.0, 0.0];
+    let p0 = from - side;
+    let p1 = from + side;
+    let p2 = to + side;
+    let p3 = to - side;
+    let v0 = FxVertex3D { pos: p0.to_array(), normal: n, color, uv: [0.0, -1.0] };
+    let v1 = FxVertex3D { pos: p1.to_array(), normal: n, color, uv: [0.0, 1.0] };
+    let v2 = FxVertex3D { pos: p2.to_array(), normal: n, color, uv: [1.0, 1.0] };
+    let v3 = FxVertex3D { pos: p3.to_array(), normal: n, color, uv: [1.0, -1.0] };
+    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// Emit a jagged 3D Tesla electric lightning chain between `from` and `to`.
+pub fn push_electric_bolt_3d(
+    out: &mut Vec<FxVertex3D>,
+    from: Vec3,
+    to: Vec3,
+    cam_forward: Vec3,
+    phase: i32,
+    decay: i32,
+    color_main: [f32; 3],
+    color_core: [f32; 3],
+) {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 0.05 {
+        return;
+    }
+    let dir = delta / len;
+    let perp1 = if dir.y.abs() < 0.9 {
+        dir.cross(Vec3::Y).normalize()
+    } else {
+        dir.cross(Vec3::X).normalize()
+    };
+    let perp2 = dir.cross(perp1).normalize();
+
+    let alpha = ((decay.clamp(1, 0x10000) as f32) / 65536.0).sqrt().clamp(0.25, 1.0);
+    let segments = ((len * 2.5).ceil() as usize).clamp(6, 16);
+    let jitter_amp = (len * 0.065).clamp(0.045, 0.27);
+
+    let mut prev = from;
+    for i in 1..=segments {
+        let t = i as f32 / segments as f32;
+        let pt = if i == segments {
+            to
+        } else {
+            let h1 = hash_signed(phase as u64, i as u64, 1);
+            let h2 = hash_signed(phase as u64, i as u64, 2);
+            let envelope = (t * std::f32::consts::PI).sin();
+            from + delta * t + (perp1 * h1 + perp2 * h2) * jitter_amp * envelope
+        };
+        push_beam_segment(
+            out,
+            prev,
+            pt,
+            cam_forward,
+            0.060,
+            [color_main[0], color_main[1], color_main[2], alpha * 0.52],
+        );
+        push_beam_segment(
+            out,
+            prev,
+            pt,
+            cam_forward,
+            0.019,
+            [color_core[0], color_core[1], color_core[2], alpha],
+        );
+        prev = pt;
+    }
+}
+
+// WaveClass::Draw_NonMagnetic 0x761640 / 0x762F60 sweeps two edges
+// along the path. Raise the crest slightly so the sheet is also visible
+// from water level, with the same lateral span as the damage corridor.
+fn push_sonic_wave(out: &mut Vec<FxVertex3D>, from: Vec3, to: Vec3, t: f32, color: [f32; 3]) {
+    let path = to - from;
+    let length = path.length();
+    if length < 0.001 {
+        return;
+    }
+    let axis = path / length;
+    let side = axis.cross(Vec3::Y).normalize_or(Vec3::Z);
+    let width = side * crate::sim::world::FPS_SONIC_HALF_WIDTH_CELLS;
+    let crest = side.cross(axis) * 0.24;
+    let span = length.min(1.35);
+    let head = (length + span) * t;
+    let fade = ((length + span - head) / span).clamp(0.0, 1.0);
+    // Clip both ends of each band, so the wave grows out of the muzzle
+    // and disappears into its range limit without overshooting either.
+    let mut band = |a: f32, b: f32, opacity: f32| {
+        let back = (head - span * b).max(0.0);
+        let front = (head - span * a).min(length);
+        if front <= back {
+            return;
+        }
+        let point = |d: f32| from + axis * d + crest * (1.0 - (head - d) / span);
+        let (p, q) = (point(back), point(front));
+        push_fx_quad(
+            out,
+            p - width,
+            p + width,
+            q + width,
+            q - width,
+            [color[0], color[1], color[2], opacity * fade],
+        );
+    };
+    band(0.0, 1.0, 0.16);
+    band(0.0, 0.045, 0.56);
+    band(0.28, 0.32, 0.29);
+    band(0.59, 0.63, 0.15);
+}
+
+/// Emit an undulating 3D radiation beam between `from` and `to`.
+pub fn push_rad_beam_3d(
+    out: &mut Vec<FxVertex3D>,
+    from: Vec3,
+    to: Vec3,
+    cam_forward: Vec3,
+    progress: i32,
+    color: [f32; 3],
+    alpha: f32,
+) {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 0.05 {
+        return;
+    }
+    let dir = delta / len;
+    let perp1 = if dir.y.abs() < 0.9 {
+        dir.cross(Vec3::Y).normalize()
+    } else {
+        dir.cross(Vec3::X).normalize()
+    };
+    let perp2 = dir.cross(perp1).normalize();
+    let segs = 14usize;
+    let mut prev = from;
+    for i in 1..=segs {
+        let t = i as f32 / segs as f32;
+        let pt = if i == segs {
+            to
+        } else {
+            let angle = t * 14.0 - progress as f32 * 0.7;
+            let amp = 0.065 * (t * std::f32::consts::PI).sin();
+            from + delta * t + (perp1 * angle.cos() + perp2 * angle.sin()) * amp
+        };
+        push_beam_segment(
+            out,
+            prev,
+            pt,
+            cam_forward,
+            0.046,
+            [color[0], color[1], color[2], alpha],
+        );
+        prev = pt;
+    }
+}
+
+/// Emit a tapered high-velocity tracer or flying hot spark streak (`from` tail -> `to` spearhead).
+/// `normal.z = 1.0` engages the shader's longitudinal tail-to-head taper.
+pub fn push_tapered_streak(
+    out: &mut Vec<FxVertex3D>,
+    from: Vec3,
+    to: Vec3,
+    cam_forward: Vec3,
+    half_width: f32,
+    color: [f32; 4],
+) {
+    let dir = to - from;
+    if dir.length_squared() < 1e-6 {
+        return;
+    }
+    let side = dir.cross(cam_forward).normalize_or_zero() * half_width;
+    if side.length_squared() < 1e-8 {
+        return;
+    }
+    let n = [0.0, 0.0, 1.0];
+    let p0 = from - side * 0.22;
+    let p1 = from + side * 0.22;
+    let p2 = to + side;
+    let p3 = to - side;
+    let v0 = FxVertex3D { pos: p0.to_array(), normal: n, color, uv: [0.0, -1.0] };
+    let v1 = FxVertex3D { pos: p1.to_array(), normal: n, color, uv: [0.0, 1.0] };
+    let v2 = FxVertex3D { pos: p2.to_array(), normal: n, color, uv: [1.0, 1.0] };
+    let v3 = FxVertex3D { pos: p3.to_array(), normal: n, color, uv: [1.0, -1.0] };
+    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// Keep the first segment in front of the actual firing port in either camera.
+pub(crate) fn push_flak_streak(
+    out: &mut Vec<FxVertex3D>,
+    origin: Vec3,
+    pos: Vec3,
+    dir: Vec3,
+    aa: bool,
+    [forward, right, up]: [Vec3; 3],
+) {
+    let tail = pos - dir * pos.distance(origin).min(if aa { 5.0 } else { 0.58 });
+    push_tapered_streak(
+        out, tail, pos + dir * 0.10, forward,
+        if aa { 0.015 } else { 0.052 },
+        if aa { [0.96, 0.98, 1.0, 0.78] } else { [1.0, 0.90, 0.48, 0.96] },
+    );
+    push_glow_disc(
+        out, pos, if aa { 0.045 } else { 0.11 }, right, up,
+        if aa { [0.96, 0.98, 1.0, 0.65] } else { [1.0, 0.84, 0.36, 0.88] },
+    );
+}
+
+/// Emit a camera-facing soft volumetric alpha-blended cloud billboard (smoke, turbulent fire,
+/// flak airburst, toxic radiation/virus mist, or frothy water spray).
+#[allow(clippy::too_many_arguments)]
+pub fn push_soft_puff(
+    alpha_out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    radius: f32,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    color: [f32; 4],
+    seed: f32,
+    age_t: f32,
+    style: SmokeStyle,
+) {
+    let r = cam_right * radius;
+    let u = cam_up * radius;
+    let n = [seed, age_t, style as u8 as f32];
+    let v0 = FxVertex3D { pos: (center - r - u).to_array(), normal: n, color, uv: [-1.0, -1.0] };
+    let v1 = FxVertex3D { pos: (center + r - u).to_array(), normal: n, color, uv: [1.0, -1.0] };
+    let v2 = FxVertex3D { pos: (center + r + u).to_array(), normal: n, color, uv: [1.0, 1.0] };
+    let v3 = FxVertex3D { pos: (center - r + u).to_array(), normal: n, color, uv: [-1.0, 1.0] };
+    alpha_out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// Emit a multi-spiked firearm / cannon starburst muzzle flash into `add_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn push_muzzle_star(
+    add_out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    radius: f32,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    color: [f32; 4],
+    roll_rad: f32,
+    spikes: f32,
+) {
+    let r = cam_right * radius;
+    let u = cam_up * radius;
+    let n = [roll_rad, spikes, 0.0];
+    let v0 = FxVertex3D { pos: (center - r - u).to_array(), normal: n, color, uv: [-1.0, -8.5] };
+    let v1 = FxVertex3D { pos: (center + r - u).to_array(), normal: n, color, uv: [1.0, -8.5] };
+    let v2 = FxVertex3D { pos: (center + r + u).to_array(), normal: n, color, uv: [1.0, -6.5] };
+    let v3 = FxVertex3D { pos: (center - r + u).to_array(), normal: n, color, uv: [-1.0, -6.5] };
+    add_out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// Emit a 4-point optical diffraction star flare (Prism / Chrono / Tesla / Laser) into `add_out`.
+pub fn push_star_flare(
+    add_out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    radius: f32,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    color: [f32; 4],
+    roll_rad: f32,
+) {
+    let r = cam_right * radius;
+    let u = cam_up * radius;
+    let n = [roll_rad, 4.0, 1.0];
+    let v0 = FxVertex3D { pos: (center - r - u).to_array(), normal: n, color, uv: [-1.0, -8.5] };
+    let v1 = FxVertex3D { pos: (center + r - u).to_array(), normal: n, color, uv: [1.0, -8.5] };
+    let v2 = FxVertex3D { pos: (center + r + u).to_array(), normal: n, color, uv: [1.0, -6.5] };
+    let v3 = FxVertex3D { pos: (center - r + u).to_array(), normal: n, color, uv: [-1.0, -6.5] };
+    add_out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+pub fn push_glow_disc(
+    out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    radius: f32,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    color: [f32; 4],
+) {
+    let r = cam_right * radius;
+    let u = cam_up * radius;
+    let n = [0.0, 1.0, 0.0];
+    let v0 = FxVertex3D { pos: (center - r - u).to_array(), normal: n, color, uv: [-1.0, -3.5] };
+    let v1 = FxVertex3D { pos: (center + r - u).to_array(), normal: n, color, uv: [1.0, -3.5] };
+    let v2 = FxVertex3D { pos: (center + r + u).to_array(), normal: n, color, uv: [1.0, -1.5] };
+    let v3 = FxVertex3D { pos: (center - r + u).to_array(), normal: n, color, uv: [-1.0, -1.5] };
+    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+pub fn push_shockwave_ring(
+    out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    radius: f32,
+    color: [f32; 4],
+) {
+    let n = [0.0, 1.0, 0.0];
+    let p0 = center + Vec3::new(-radius, 0.0, -radius);
+    let p1 = center + Vec3::new(radius, 0.0, -radius);
+    let p2 = center + Vec3::new(radius, 0.0, radius);
+    let p3 = center + Vec3::new(-radius, 0.0, radius);
+    let v0 = FxVertex3D { pos: p0.to_array(), normal: n, color, uv: [-1.0, -6.0] };
+    let v1 = FxVertex3D { pos: p1.to_array(), normal: n, color, uv: [1.0, -6.0] };
+    let v2 = FxVertex3D { pos: p2.to_array(), normal: n, color, uv: [1.0, -4.0] };
+    let v3 = FxVertex3D { pos: p3.to_array(), normal: n, color, uv: [-1.0, -4.0] };
+    out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+/// A low house-colour skirt and a double-sided pennant remain visible when
+/// the authored facade has no boards or its windows face away from the camera.
+pub(crate) fn push_occupied_marker(
+    out: &mut Vec<FxVertex3D>,
+    min: Vec3,
+    max: Vec3,
+    ground: f32,
+    house: [f32; 3],
+    time: f32,
+) {
+    let start = out.len();
+    let middle = (min + max) * 0.5;
+    let center = Vec3::new(middle.x, ground, middle.z);
+    let hw = ((max.x - min.x) * 0.5).max(0.34) + 0.075;
+    let hz = ((max.z - min.z) * 0.5).max(0.34) + 0.075;
+    let shade = |gain: f32| [house[0] * gain, house[1] * gain, house[2] * gain, 1.0];
+    let y = Vec3::Y;
+    let lift = 0.024;
+    let span = (hw + hz).clamp(1.4, 4.8);
+    let h = 0.057 + span * 0.006;
+    for (side, depth, along, width) in [
+        (Vec3::Z, hz, Vec3::X, hw),
+        (-Vec3::Z, hz, -Vec3::X, hw),
+        (Vec3::X, hw, -Vec3::Z, hz),
+        (-Vec3::X, hw, Vec3::Z, hz),
+    ] {
+        let a = center + side * depth - along * width + y * lift;
+        let b = a + along * (2. * width);
+        let top = y * h;
+        let inset = side * 0.09;
+        push_fx_quad(out, a, b, b + top, a + top, shade(0.88));
+        push_fx_quad(
+            out,
+            a + top,
+            b + top,
+            b + top - inset,
+            a + top - inset,
+            shade(1.06),
+        );
+    }
+    let foot = Vec3::new(center.x, max.y.max(ground + 0.45), center.z);
+    let mut mast = |lo: Vec3, hi: Vec3, r: f32, c: [f32; 4]| {
+        for i in 0..6 {
+            let edge = |n: i32| {
+                let a = std::f32::consts::TAU * n as f32 / 6.;
+                Vec3::new(a.cos() * r, 0., a.sin() * r)
+            };
+            let a = edge(i);
+            let b = edge(i + 1);
+            push_fx_quad(out, lo + a, hi + a, hi + b, lo + b, c);
+        }
+    };
+    let tip = foot + y * (0.63 + span * 0.058);
+    mast(foot - y * 0.28, tip, 0.019, [0.66, 0.68, 0.69, 1.]);
+    mast(tip, tip + y * 0.052, 0.032, [0.88, 0.75, 0.39, 1.]);
+    let length = 0.46 + 0.079 * span;
+    let wind = time * 4.5 + center.x * 0.72 + center.z * 0.38;
+    let cloth = |u: f32, v: f32| {
+        let w = wind - u * 8.0 + v * 0.46;
+        tip + Vec3::new(
+            length * u,
+            -0.035 - v * length * 0.58 - 0.055 * u * u + 0.035 * w.sin() * u,
+            length * u * (0.32 + 0.18 * w.sin() + 0.06 * (w * 1.8).cos()),
+        )
+    };
+    for i in 0..10 {
+        let u = i as f32 / 10.;
+        for j in 0..3 {
+            let v = j as f32 / 3.;
+            let c = shade(0.93 + 0.12 * (wind - 8. * u).cos());
+            push_fx_quad(
+                out,
+                cloth(u, v),
+                cloth(u + 0.1, v),
+                cloth(u + 0.1, v + 1. / 3.),
+                cloth(u, v + 1. / 3.),
+                c,
+            );
+        }
+    }
+    for vert in &mut out[start..] {
+        vert.uv[1] = -11.;
+    }
+}
+
+/// Flat-shaded additive triangle. `uv.y = -10` selects the shader's plain-color
+/// branch, so a constructed 3D hull keeps its authored colour instead of the
+/// transverse beam / glow-disc falloff used by the other emitters.
+fn push_fx_tri(
+    out: &mut Vec<FxVertex3D>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    color: [f32; 4],
+) {
+    let n = (b - a).cross(c - a).normalize_or_zero().to_array();
+    out.extend_from_slice(&[
+        FxVertex3D { pos: a.to_array(), normal: n, color, uv: [0.0, -10.0] },
+        FxVertex3D { pos: b.to_array(), normal: n, color, uv: [0.0, -10.0] },
+        FxVertex3D { pos: c.to_array(), normal: n, color, uv: [0.0, -10.0] },
+    ]);
+}
+
+fn push_fx_quad(
+    out: &mut Vec<FxVertex3D>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+    color: [f32; 4],
+) {
+    push_fx_tri(out, a, b, c, color);
+    push_fx_tri(out, a, c, d, color);
+}
+
+/// Small DRAGON-style dart. Its long white trail is drawn from the actual
+/// flight history, independently of the mesh and its current heading.
+pub fn push_missile_dart_3d(
+    out: &mut Vec<FxVertex3D>,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    pos: Vec3,
+    dir: Vec3,
+    _time_secs: f32,
+    scale: f32,
+    accent: [f32; 3],
+) {
+    let f = dir.normalize_or(Vec3::Y);
+    let scale = scale.max(0.25);
+    let cam_forward = cam_right.cross(cam_up).normalize_or(Vec3::NEG_Z);
+    let cross_fwd = f.cross(cam_forward);
+    let side = if cross_fwd.length_squared() > 1e-6 {
+        cross_fwd.normalize()
+    } else {
+        f.cross(Vec3::Y).normalize_or(Vec3::X)
+    };
+    let up = side.cross(f).normalize_or(cam_up);
+    let len = 0.13 * scale;
+    let r = 0.010 * scale;
+
+    let nose = pos + f * (len * 0.55);
+    let shoulder_c = pos + f * (len * 0.26);
+    let tail = pos - f * (len * 0.52);
+    let ring = |c: Vec3, radius: f32| -> [Vec3; 4] {
+        [
+            c + side * radius,
+            c + up * radius,
+            c - side * radius,
+            c - up * radius,
+        ]
+    };
+    let shoulder = ring(shoulder_c, r);
+    let tail_ring = ring(tail, r * 0.82);
+    let body_col = [0.58, 0.60, 0.66, 0.94];
+    let dark_col = [0.26, 0.27, 0.31, 0.92];
+    let nose_col = [
+        (accent[0] * 0.55 + 0.45).min(1.0),
+        (accent[1] * 0.55 + 0.35).min(1.0),
+        (accent[2] * 0.55 + 0.30).min(1.0),
+        0.96,
+    ];
+    for i in 0..4 {
+        let a = shoulder[i];
+        let b = shoulder[(i + 1) & 3];
+        push_fx_tri(out, nose, a, b, nose_col);
+        let a1 = tail_ring[i];
+        let b1 = tail_ring[(i + 1) & 3];
+        push_fx_quad(out, a, b, b1, a1, body_col);
+    }
+    // Tail cap so the body stays solid when seen from behind.
+    push_fx_quad(
+        out,
+        tail_ring[0],
+        tail_ring[1],
+        tail_ring[2],
+        tail_ring[3],
+        dark_col,
+    );
+    // Four stabiliser fins sweeping back from the tail ring.
+    let fin_out = [side, up, -side, -up];
+    for i in 0..4 {
+        let a = tail_ring[i];
+        let b = tail_ring[(i + 1) & 3];
+        let tip = tail - f * (len * 0.16) + fin_out[i] * (r * 2.7);
+        push_fx_tri(out, a, b, tip, dark_col);
+    }
+}
+
+/// Kirov bombs retain the heading of the airship while their centre falls.
+pub fn push_falling_bomb_3d(
+    out: &mut Vec<FxVertex3D>, pos: Vec3, heading: Vec3, scale: f32,
+) {
+    let axis = heading.normalize_or(Vec3::X);
+    let side = axis.cross(Vec3::Y).normalize_or(Vec3::Z);
+    let up = side.cross(axis);
+    let profile = [(-0.29,0.035),(-0.16,0.105),(0.10,0.124),(0.18,0.122),
+        (0.20,0.116),(0.27,0.084),(0.31,0.0)];
+    let pt = |x:f32, radius:f32, i:usize| {
+        let a = i as f32 * std::f32::consts::TAU / 10.;
+        pos + (axis*x + (side*a.cos()+up*a.sin()) * radius) * scale
+    };
+    for (j,pair) in profile.windows(2).enumerate() {
+        let [(x,r),(y,s)] = [pair[0],pair[1]];
+        for i in 0..10 {
+            let shade = 0.70 + 0.25 * ((i as f32 + 0.5)*0.628).sin();
+            let color = if j == 3 { [0.68,0.54,0.17,1.0] }
+                else { [0.22*shade,0.25*shade,0.18*shade,1.0] };
+            push_fx_quad(out, pt(x,r,i),pt(x,r,i+1),pt(y,s,i+1),pt(y,s,i),color);
+        }
+    }
+    for d in [side,up,-side,-up] {
+        let base = pos-axis*0.28*scale;
+        push_fx_quad(out,base,base+d*0.14*scale,base+(d*0.14+axis*0.05)*scale,
+            base+axis*0.16*scale,[0.15,0.18,0.14,1.0]);
+    }
+}
+
+pub fn push_storm_cloud_3d(
+    alpha_out: &mut Vec<FxVertex3D>,
+    add_out: &mut Vec<FxVertex3D>,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    center: Vec3,
+    seed: u64,
+    time_secs: f32,
+) {
+    // Cluster of 14 overlapping volumetric dark thunderhead clouds gently churning in wind.
+    for i in 0..14u64 {
+        let ang = (i as f32 / 14.0) * std::f32::consts::TAU
+            + time_secs * (0.35 + 0.06 * (i % 3) as f32)
+            + hash_signed(seed, i, 1) * std::f32::consts::PI;
+        let radial = if i < 2 {
+            0.25 * (i as f32)
+        } else {
+            0.70 + 0.85 * (0.5 + 0.5 * hash_signed(seed, i, 2))
+        };
+        let dy = if i < 2 {
+            0.35
+        } else {
+            0.30 * hash_signed(seed, i, 3) + 0.12 * (time_secs * 1.2 + i as f32).sin()
+        };
+        let puff_pos = center + Vec3::new(ang.cos() * radial, dy, ang.sin() * radial);
+        let puff_r = if i < 2 {
+            1.65
+        } else {
+            1.05 + 0.45 * (0.5 + 0.5 * hash_signed(seed, i, 4))
+        };
+        let shade = 0.12 + 0.09 * (0.5 + 0.5 * hash_signed(seed, i, 5));
+        let pseed = 0.5 + 0.5 * hash_signed(seed, i, 6);
+        let swirl_t = (time_secs * 0.12 + pseed).fract();
+        push_soft_puff(
+            alpha_out,
+            puff_pos,
+            puff_r,
+            cam_right,
+            cam_up,
+            [shade * 0.92, shade * 0.95, shade * 1.42, 0.78],
+            pseed,
+            swirl_t,
+            SmokeStyle::Smoke,
+        );
+    }
+
+    // Intra-cloud electrical arcs flashing inside the storm bank.
+    let flash_tick = (time_secs * 16.0) as i32;
+    if ((flash_tick as u64 ^ seed) & 3) != 0 {
+        let a = Vec3::new(
+            hash_signed(seed ^ flash_tick as u64, 1, 7) * 1.25,
+            hash_signed(seed ^ flash_tick as u64, 2, 7) * 0.35,
+            hash_signed(seed ^ flash_tick as u64, 3, 7) * 1.25,
+        );
+        let b = Vec3::new(
+            hash_signed(seed ^ flash_tick as u64, 4, 8) * 1.25,
+            hash_signed(seed ^ flash_tick as u64, 5, 8) * 0.35,
+            hash_signed(seed ^ flash_tick as u64, 6, 8) * 1.25,
+        );
+        push_electric_bolt_3d(
+            add_out,
+            center + a,
+            center + b,
+            cam_forward,
+            flash_tick,
+            0xC000,
+            [0.62, 0.58, 1.0],
+            [0.95, 0.96, 1.0],
+        );
+        push_glow_disc(
+            add_out,
+            center + (a + b) * 0.5,
+            0.85,
+            cam_right,
+            cam_up,
+            [0.52, 0.62, 1.0, 0.28],
+        );
+    }
+}
+
+/// Emit a roaring rocket exhaust plume and shock halo behind an ascending or descending nuclear missile.
+pub fn push_nuke_thruster_3d(
+    add_out: &mut Vec<FxVertex3D>,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    missile_pos: Vec3,
+    flight_dir: Vec3,
+    time_secs: f32,
+) {
+    let fdir = flight_dir.normalize_or_zero();
+    let tail_dir = if fdir.length_squared() > 1e-4 {
+        -fdir
+    } else {
+        Vec3::Y
+    };
+    let flicker = 0.85 + 0.15 * (time_secs * 34.0).sin();
+    let exhaust_start = missile_pos + tail_dir * 0.72;
+    let exhaust_mid = missile_pos + tail_dir * (2.15 * flicker);
+    let exhaust_far = missile_pos + tail_dir * (4.10 * flicker);
+
+    // Bright white-hot core + blazing orange outer flame + trailing amber vapor wake.
+    push_beam_segment(
+        add_out,
+        exhaust_start,
+        exhaust_mid,
+        cam_forward,
+        0.42,
+        [1.0, 0.92, 0.65, 0.96],
+    );
+    push_beam_segment(
+        add_out,
+        exhaust_start,
+        exhaust_far,
+        cam_forward,
+        0.72,
+        [1.0, 0.42, 0.08, 0.68],
+    );
+    push_glow_disc(
+        add_out,
+        exhaust_start,
+        0.95 * flicker,
+        cam_right,
+        cam_up,
+        [1.0, 0.78, 0.32, 0.88],
+    );
+    // Atmospheric entry compression halo at the warhead tip.
+    push_glow_disc(
+        add_out,
+        missile_pos + fdir * 0.65,
+        0.55 * flicker,
+        cam_right,
+        cam_up,
+        [1.0, 0.56, 0.22, 0.52],
+    );
+}
+
+fn push_rotated_box(
+    out: &mut Vec<FxVertex3D>,
+    center: Vec3,
+    half: Vec3,
+    rot: Mat3,
+    color: [f32; 4],
+) {
+    const FACES: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([1.0, 0.0, 0.0], [[1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [1.0, -1.0, 1.0]]),
+        ([-1.0, 0.0, 0.0], [[-1.0, -1.0, 1.0], [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, -1.0]]),
+        ([0.0, 1.0, 0.0], [[-1.0, 1.0, -1.0], [-1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, -1.0]]),
+        ([0.0, -1.0, 0.0], [[1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0], [-1.0, -1.0, -1.0]]),
+        ([0.0, 0.0, 1.0], [[-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]]),
+        ([0.0, 0.0, -1.0], [[1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0]]),
+    ];
+    for (n_loc, corners) in FACES {
+        let wn = (rot * Vec3::from_array(n_loc)).normalize_or_zero().to_array();
+        let p: [Vec3; 4] = std::array::from_fn(|k| {
+            center + rot * (Vec3::from_array(corners[k]) * half)
+        });
+        let q = |idx: usize| FxVertex3D {
+            pos: p[idx].to_array(),
+            normal: wn,
+            color,
+            uv: [0.0, 0.0],
+        };
+        let (v0, v1, v2, v3) = (q(0), q(1), q(2), q(3));
+        out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+    }
+}
+
+/// Emits the Magnetron wide semi-transparent purple magnetic wave ribbon with pulsing
+/// transverse lavender-white bands matching authentic RA2/YR Magnetron visuals.
+pub fn push_magnetron_ribbon_3d(
+    out: &mut Vec<FxVertex3D>,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    from: Vec3,
+    to: Vec3,
+    phase: f32,
+    alpha: f32,
+) {
+    push_magnetron_ribbon_3d_ex(out, cam_right, cam_up, from, to, phase, alpha, false);
+}
+
+/// Draw the RA2 Magnetron semi-transparent purple beam with rolling transverse wave bands.
+/// When `translucent_pass` is true, geometry targets alpha-blended `solid_out` so bright snow/ground
+/// never blows out the purple bands into solid white.
+pub fn push_magnetron_ribbon_3d_ex(
+    out: &mut Vec<FxVertex3D>,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    from: Vec3,
+    to: Vec3,
+    phase: f32,
+    alpha: f32,
+    translucent_pass: bool,
+) {
+    let delta = to - from;
+    let len = delta.length();
+    if len <= 0.05 {
+        return;
+    }
+    let fwd = delta / len;
+    let cam_fwd = cam_up.cross(cam_right).normalize_or(Vec3::NEG_Z);
+    // Perpendicular basis facing camera so waves read crisply from all angles without flat chain strips or target end cards.
+    let perp_a = fwd.cross(cam_fwd).normalize_or(cam_right);
+    let perp_b = fwd.cross(perp_a).normalize_or(cam_up);
+    let segs = 28_usize;
+    let wave_freq = (len * 2.2).clamp(6.0, 22.0);
+    let amp_base = 0.095_f32;
+    let bright = if translucent_pass { 1.0 } else { 0.86 };
+
+    // Twin intertwining sinusoidal purple magnetic wave filaments + subtle inner core beam.
+    let mut prev_core = from;
+    let mut prev_w1 = from;
+    let mut prev_w2 = from;
+    for si in 1..=segs {
+        let u = si as f32 / segs as f32;
+        let taper = (u * std::f32::consts::PI).sin().clamp(0.12, 1.0);
+        let base_pt = from.lerp(to, u);
+        let a1 = u * wave_freq - phase * 0.85;
+        let a2 = a1 + std::f32::consts::PI;
+        let off1 = (perp_a * a1.cos() + perp_b * (a1.sin() * 0.45)) * (amp_base * taper);
+        let off2 = (perp_a * a2.cos() + perp_b * (a2.sin() * 0.45)) * (amp_base * taper);
+        let cur_w1 = base_pt + off1;
+        let cur_w2 = base_pt + off2;
+
+        let pulse = 0.65 + 0.35 * (u * wave_freq * 0.65 - phase * 1.1).sin();
+        let w_core = 0.032 * (0.7 + 0.3 * taper);
+        let w_wave = 0.044 * (0.7 + 0.3 * pulse);
+        push_beam_segment(
+            out,
+            prev_core,
+            base_pt,
+            cam_fwd,
+            w_core,
+            [0.86 * bright, 0.48 * bright, 1.0, alpha * 0.65],
+        );
+        push_beam_segment(
+            out,
+            prev_w1,
+            cur_w1,
+            cam_fwd,
+            w_wave,
+            [0.72 * bright, 0.24 * bright, 1.0, alpha * (0.68 + 0.28 * pulse)],
+        );
+        push_beam_segment(
+            out,
+            prev_w2,
+            cur_w2,
+            cam_fwd,
+            w_wave * 0.9,
+            [0.56 * bright, 0.16 * bright, 0.96, alpha * (0.56 + 0.26 * (1.0 - pulse))],
+        );
+        prev_core = base_pt;
+        prev_w1 = cur_w1;
+        prev_w2 = cur_w2;
+    }
+}
+
+fn hash_signed(seed: u64, idx: u64, salt: u64) -> f32 {
+    let mut x = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ idx.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ salt.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    let u = ((x >> 40) as u32) as f32 / 16_777_215.0;
+    u * 2.0 - 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muzzle_cycle_starts_with_primary_and_keeps_three_distinct_ports() {
+        let mut fx = Vfx3dState::default();
+        let tips = (Vec3::X, Some(Vec3::Y), Some(Vec3::Z));
+        for expected in [Vec3::X,Vec3::Y,Vec3::Z,Vec3::X] {
+            assert_eq!(fx.next_muzzle(7,tips),expected);
+        }
+        assert_eq!(fx.next_muzzle(8,tips),Vec3::X);
+        assert_eq!(select_muzzle((Vec3::X,Some(Vec3::Y),None),3), Vec3::Y);
+    }
+
+    #[test]
+    fn small_missile_body_fits_inside_a_fifth_of_a_cell() {
+        let mut out = Vec::new();
+        push_missile_dart_3d(
+            &mut out, Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X, 0.0, 1.0, [1.0; 3],
+        );
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|v| Vec3::from_array(v.pos).length() < 0.1));
+    }
+
+    #[test]
+    fn flak_trail_starts_at_the_port_and_stays_short_for_ground_fire() {
+        for (aa, x, tail) in [(true, 0.2, 0.0), (true, 6.0, 1.0), (false, 6.0, 5.42)] {
+            let mut out = Vec::new();
+            push_flak_streak(&mut out, Vec3::ZERO, Vec3::X * x, Vec3::X, aa, [Vec3::Z, Vec3::X, Vec3::Y]);
+            assert!((out[0].pos[0] - tail).abs() < 1e-5);
+            assert_eq!(out[0].color[2] == 1.0, aa);
+        }
+    }
+
+    #[test]
+    fn elite_ifv_flashes_once_for_each_port_in_both_pairs() {
+        let mut fx = Vfx3dState::default();
+        for frame in [5, 7] {
+            for side in [-0.14, 0.14] {
+                let p = Vec3::X * side;
+                let id = MissileTrailId::fps(4, p.to_array(), 0, frame);
+                assert!(fx.track_missile_trail(id, p, frame));
+                assert!(!fx.track_missile_trail(id, p, frame));
+                assert!(!fx.track_missile_trail(id, p + Vec3::Z, frame + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_passenger_trail_survives_one_tick_but_breaks_at_a_discontinuity() {
+        let mut fx = Vfx3dState::default();
+        let id = MissileTrailId::fps(20, [0.0; 3], 0, 10);
+        fx.track_missile_trail(id, Vec3::ZERO, 10);
+        fx.track_missile_trail(id, Vec3::new(3.6, 0.60, 0.0), 11);
+        assert_eq!(fx.missile_trails[&id].len(), 2);
+        fx.track_missile_trail(id, Vec3::X * 15.0, 12);
+        assert_eq!(fx.missile_trails[&id].len(), 1);
+    }
+
+    #[test]
+    fn missile_ribbon_turns_once_per_tick_then_fades_without_its_owner() {
+        let mut fx = Vfx3dState::default();
+        let id = MissileTrailId::fps(7, [0.0; 3], 1, 10);
+        assert_eq!(id, MissileTrailId::fps(7, [0.0; 3], 3, 12));
+        assert_ne!(id, MissileTrailId::fps(7, [0.0; 3], 1, 12));
+        for (frame, p) in [(10, Vec3::ZERO), (11, Vec3::X), (12, Vec3::X + Vec3::Y)] {
+            fx.begin_frame(frame as f64 * 0.06, None);
+            fx.track_missile_trail(id, p, frame);
+            fx.track_missile_trail(id, p, frame);
+        }
+        let mut out = Vec::new();
+        fx.append_missile_trails(&mut out, Vec3::Z, |_| true);
+        assert_eq!(out.len(), 12);
+        assert_eq!(out[5].pos, out[6].pos);
+        assert!(out[0].color[3] < out[8].color[3]);
+        out.clear();
+        fx.append_missile_trails(&mut out, Vec3::Z, |p| p != Vec3::X);
+        assert!(out.is_empty());
+        fx.begin_frame(2.0, None);
+        assert!(fx.missile_trails.is_empty());
+    }
+
+    #[test]
+    fn sonic_sheet_advances_with_constant_damage_width() {
+        let mut out = Vec::new();
+        let width = crate::sim::world::FPS_SONIC_HALF_WIDTH_CELLS;
+        let mut previous = 0.0;
+        for t in [0.25, 0.5, 0.75] {
+            out.clear();
+            push_sonic_wave(&mut out, Vec3::ZERO, Vec3::X * 6.0, t, [1.0; 3]);
+            assert!(out.iter().all(|v| v.pos[2].abs() == width));
+            assert!(out[2].pos[0] > previous && out[2].pos[0] <= 6.0);
+            assert!(out[0].pos[0] < out[2].pos[0]);
+            previous = out[2].pos[0];
+        }
+    }
+
+    #[test]
+    fn psi_pulse_emits_only_staggered_ground_rings() {
+        let mut fx = Vfx3dState::default();
+        fx.spawn_psi_pulse(Vec3::ZERO, 3.0);
+        for i in 0..=4 {
+            fx.begin_frame(i as f64 * 0.08, None);
+        }
+        let (mut solid, mut alpha, mut add) = (Vec::new(), Vec::new(), Vec::new());
+        fx.append_geometry(Vec3::X, Vec3::Y, &mut solid, &mut alpha, &mut add);
+        assert!(solid.is_empty() && alpha.is_empty());
+        assert_eq!(add.len(), 18);
+        assert!(add.iter().all(|v| v.pos[1] == add[0].pos[1]));
+        assert!(add[0].pos[0] < add[6].pos[0] && add[6].pos[0] < add[12].pos[0]);
+    }
+
+    #[test]
+    fn sonic_front_and_gas_have_no_bullet_tracer() {
+        let mut fx = Vfx3dState::default();
+        fx.spawn_weapon_shot_vfx(Vec3::ZERO,Vec3::X,WeaponVfxKind::Chaos,[1.0;3]);
+        assert!(fx.fps_shots.is_empty() && fx.smoke.len() >= 12);
+        fx.spawn_weapon_shot_vfx(Vec3::ZERO,Vec3::X,WeaponVfxKind::Sonic,[1.0;3]);
+        assert!(fx.muzzle_flashes.is_empty() && fx.fireballs.is_empty());
+    }
+
+    #[test]
+    fn combat_light_budget_and_decay() {
+        let mut state = Vfx3dState::default();
+        let mut lights = CombatLights::default();
+        state.spawn_weapon_impact_vfx(Vec3::ZERO, WeaponVfxKind::Radiation, [0.,1.,0.], false);
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| true);
+        assert_eq!(lights.meta[0], 0);
+        state.register_explosion_if_new(2, Vec3::ZERO, 1., false);
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| false);
+        assert_eq!(lights.meta[0], 0);
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| true);
+        assert_eq!(lights.meta[0], 1);
+        for i in 1..=20 {
+            state.begin_frame(i as f64 * 0.05, None);
+        }
+        lights = CombatLights::default();
+        state.combat_lights(&mut lights, Vec3::ZERO, |_| true);
+        assert_eq!(lights.meta[0], 0);
+        for i in 1..=20 {
+            lights.add(Vec3::ZERO, Vec3::X * i as f32, Vec3::ZERO, [1.;3], 1., 0.1);
+        }
+        assert_eq!(lights.meta[0], 12);
+    }
+
+    #[test]
+    fn radiation_hit_is_a_short_residue_even_on_a_kill() {
+        let mut state = Vfx3dState::default();
+        state.spawn_weapon_impact_vfx(Vec3::ZERO, WeaponVfxKind::Radiation, [0.3, 1.0, 0.3], true);
+        assert!(state.fireballs.is_empty() && state.debris.is_empty());
+        assert_eq!(state.smoke.len(), 1);
+        assert_eq!(state.smoke[0].style, SmokeStyle::Toxic);
+        assert!(state.smoke[0].duration <= 0.25 && state.smoke[0].radius < 0.15);
+    }
+
+    #[test]
+    fn tracers_clear_the_target_and_light_hits_do_not_spawn_debris() {
+        let (a, b, _) = tracer_window(0.3, 12.0, WeaponVfxKind::SmallArms);
+        assert!((b - a) * 12.0 < 0.40);
+        assert_eq!(tracer_window(0.95, 12.0, WeaponVfxKind::SmallArms).0, 1.0);
+        let mut state = Vfx3dState::default();
+        state.track_projectile_direction(1, Vec3::ZERO);
+        state.register_explosion_if_new(2, Vec3::ZERO, 0.48, false);
+        assert!(state.fireballs.is_empty() && state.debris.is_empty());
+        assert!(!state.smoke.is_empty());
+    }
+
+    #[test]
+    fn vfx_state_spawns_and_advances_3d_explosions_smoke_and_bolts() {
+        let mut state = Vfx3dState::default();
+        let (dt, _) = state.begin_frame(1.0, None);
+        assert!(dt > 0.0);
+
+        state.register_explosion_if_new(42, Vec3::new(10.0, 0.0, 12.0), 1.5, true);
+        state.register_explosion_if_new(42, Vec3::new(10.0, 0.0, 12.0), 1.5, true);
+        assert_eq!(state.fireballs.len(), 1);
+        assert_eq!(state.debris.len(), 18);
+
+        state.spawn_damage_smoke(Vec3::new(5.0, 1.0, 5.0), true, 1.2);
+        assert!(!state.smoke.is_empty());
+
+        let (dir, is_new) = state.track_projectile_direction(7, Vec3::new(1.0, 0.5, 1.0));
+        assert!(is_new);
+        assert_eq!(dir, Vec3::X);
+        let (dir2, is_new2) = state.track_projectile_direction(7, Vec3::new(1.0, 0.5, 2.0));
+        assert!(!is_new2);
+        assert!((dir2 - Vec3::Z).length() < 1e-4);
+
+        state.begin_frame(1.05, None);
+        let mut solid = Vec::new();
+        let mut alpha = Vec::new();
+        let mut add = Vec::new();
+        state.append_geometry(Vec3::X, Vec3::Y, &mut solid, &mut alpha, &mut add);
+        push_electric_bolt_3d(
+            &mut add,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(4.0, 0.5, 3.0),
+            Vec3::Z,
+            3,
+            0x10000,
+            [0.3, 0.8, 1.0],
+            [1.0, 1.0, 1.0],
+        );
+        push_rad_beam_3d(
+            &mut add,
+            Vec3::ZERO,
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::Y,
+            4,
+            [0.2, 1.0, 0.3],
+            0.85,
+        );
+        assert!(!solid.is_empty());
+        assert!(!alpha.is_empty());
+        assert!(!add.is_empty());
+    }
+
+    #[test]
+    fn custom_assets_3d_vxl_and_hva_all_parse() {
+        let mut candidates = Vec::new();
+        if let Ok(cfg) = crate::util::config::GameConfig::load()
+            && let Some(root) = cfg.paths.assets_3d_dir
+        {
+            candidates.push(root.join("assets_3d"));
+            candidates.push(root);
+        }
+        candidates.push(std::path::PathBuf::from("assets_3d"));
+        candidates.push(std::path::PathBuf::from("target/fast/assets_3d"));
+        let Some(dir) = candidates
+            .into_iter()
+            .find(|d| d.is_dir() && d.join("AMCV.vxl").is_file())
+        else {
+            return;
+        };
+        let mut vxl_count = 0usize;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("vxl") {
+                let bytes = std::fs::read(&path).unwrap();
+                crate::assets::vxl_file::VxlFile::from_bytes(&bytes)
+                    .unwrap_or_else(|e| panic!("VxlFile parse failed for {}: {e:?}", path.display()));
+                vxl_count += 1;
+            } else if path.extension().and_then(|e| e.to_str()) == Some("hva") {
+                let bytes = std::fs::read(&path).unwrap();
+                crate::assets::hva_file::HvaFile::from_bytes(&bytes)
+                    .unwrap_or_else(|e| panic!("HvaFile parse failed for {}: {e:?}", path.display()));
+            }
+        }
+        assert!(vxl_count >= 60, "expected >= 60 VXL assets, got {vxl_count}");
+    }
+}
