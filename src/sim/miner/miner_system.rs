@@ -1280,6 +1280,24 @@ fn dock_zone_reachable(
         .unwrap_or(true)
 }
 
+/// Read-only admission for the delegated commander's idle loaded trucks.
+/// The caller checks ownership and Dock= before this query. The real Enter
+/// order will recheck the contact when it reaches the command queue.
+pub(crate) fn accepts_miner_return(
+    sim: &Simulation,
+    rules: &RuleSet,
+    requester: u64,
+    bay: u64,
+) -> bool {
+    let Some(dock) = sim.substrate.entities.get(bay) else {
+        return false;
+    };
+    let centre = object_get_coords(dock, sim.resolved_terrain.as_ref());
+    dock_zone_reachable(sim, rules, requester, centre)
+        && crate::sim::radio::receive::can_load_query(sim, bay, requester, rules)
+            == crate::sim::radio::RadioResponse::Roger
+}
+
 /// A freshly looked-up miner cell through `vt+0x480(cell, 1)`:
 /// Search_For_Tiberium (`0x004DD07E..0x004DD086`), Mission_Harvest state 4
 /// (`0x0073EF5A..0x0073EF62`) and the AI nudge. For a Unit
