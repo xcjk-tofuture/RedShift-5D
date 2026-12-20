@@ -2343,7 +2343,9 @@ impl Simulation {
         Some((self.fps_damage_owner(unit.owner()), repair))
     }
 
-    pub fn fps_aim_wall_t(&self, actor: u64, start: [f32; 3], delta: [f32; 3], rules: &RuleSet) -> Option<f32> {
+    /// Resolve while the entity store is attached. Drawing only needs the
+    /// owning House and the immutable wall and terrain grids for its ray.
+    pub fn fps_aim_wall_owner(&self, actor: u64, rules: &RuleSet) -> Option<InternedId> {
         let unit = self.substrate.entities.get(actor)?;
         if self.fps_aim_weapon(actor, rules)
             .and_then(|w| w.projectile.as_deref())
@@ -2352,7 +2354,11 @@ impl Simulation {
         {
             return None;
         }
-        self.fps_wall_hit(start, delta, self.fps_damage_owner(unit.owner()), rules, rules.overlay_registry())
+        Some(self.fps_damage_owner(unit.owner()))
+    }
+
+    pub fn fps_aim_wall_t(&self, owner: InternedId, start: [f32; 3], delta: [f32; 3], rules: &RuleSet) -> Option<f32> {
+        self.fps_wall_hit(start, delta, owner, rules, rules.overlay_registry())
             .map(|h| h.0)
     }
 

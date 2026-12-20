@@ -1341,9 +1341,21 @@ impl Flashing {
     }
 }
 
+/// Local direct control needs one set of input answers per frame, not
+/// one extra allocation or weapon lookup for each object on the map.
+#[derive(Debug)]
+pub(crate) struct PilotInput {
+    actor: u64,
+    pub(crate) hull: bool,
+    pub(crate) pulse: bool,
+    pub(crate) filter: Option<(InternedId,bool)>,
+    pub(crate) wall_owner: Option<InternedId>,
+}
+
 /// Every stored object's record, for one world state and local player.
 #[derive(Debug, Default)]
 pub(crate) struct PresentationFrame {
+    pilot: Option<PilotInput>,
     /// In ascending stable-id order.
     objects: Vec<ObjectRecord>,
     /// Each record's stable id, in the same order: what [`Self::object`]
@@ -1501,7 +1513,18 @@ impl PresentationFrame {
                 line_sources.push(slot);
             }
         }
+        let pilot = sim.network_local_fps_source()
+            .and_then(|source| sim.network_pilot_actor(source))
+            .or_else(||sim.fps_controlled_entity())
+            .map(|actor| PilotInput {
+                actor,
+                hull: sim.fps_hull_steering(actor),
+                pulse: sim.fps_gunner_psi_pulse(actor, &runtime.resources.rules),
+                filter: sim.fps_shot_owner_filter(actor, false, &runtime.resources.rules),
+                wall_owner: sim.fps_aim_wall_owner(actor, &runtime.resources.rules),
+            });
         Self {
+            pilot,
             objects,
             ids,
             spans,
@@ -1516,6 +1539,10 @@ impl PresentationFrame {
             scene,
             psychic_detection,
         }
+    }
+
+    pub(crate) fn pilot_input(&self, id:u64) -> Option<&PilotInput> {
+        self.pilot.as_ref().filter(|p|p.actor==id)
     }
 
     pub(crate) fn object(&self, id: u64) -> Option<&ObjectRecord> {

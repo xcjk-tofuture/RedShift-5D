@@ -49,7 +49,10 @@ fn a_frame_finds_records_by_id_and_keeps_one_display_order() {
                 false,
             ));
     }
+    sim.set_fps_controlled_entity(Some(7));
     let frame = PresentationFrame::of_test(&sim, crate::rules::ruleset::RuleSet::empty_for_test());
+    assert_eq!(frame.pilot_input(7).unwrap().hull, sim.fps_hull_steering(7));
+    assert!(frame.pilot_input(3).is_none());
     for id in [3, 7, 20] {
         assert_eq!(frame.object(id).map(|record| record.stable_id()), Some(id));
     }

@@ -2316,14 +2316,8 @@ pub(crate) fn handle_fps_fire(state: &mut AppState) -> bool {
 pub(crate) fn fps_uses_target_lock(state: &AppState) -> bool {
     let cam = &state.match_state.input.camera_3d;
     cam.fps_active && cam.fps_unit_id.is_some_and(|id| {
-        state.match_state.sim_runtime.presentation().is_some_and(|rt| {
-            if rt.simulation.is_network_hero(id) || state.match_state.sim_runtime.is_lent() {
-                state.match_state.sim_runtime.frame().and_then(|f| f.object(id))
-                    .is_some_and(|e| e.pilot_lock())
-            } else {
-                rt.simulation.fps_uses_target_lock(id, &rt.resources.rules)
-            }
-        })
+        state.match_state.sim_runtime.frame().and_then(|f| f.object(id))
+            .is_some_and(|e| e.pilot_lock())
     })
 }
 
@@ -2338,9 +2332,11 @@ fn shot_obstruction(state: &AppState, eye: Vec3, dir: Vec3, lock: bool) -> f32 {
         .map_or(f32::INFINITY, |(_, _, _, t)| t);
     if lock { return skip + ground; }
     let length = ground.min(160.0);
-    let hit = cam.fps_unit_id.and_then(|id| rt.simulation.fps_aim_wall_t(
-        id, start.to_array(), (dir * length).to_array(), &rt.resources.rules,
-    ));
+    let hit = cam.fps_unit_id
+        .and_then(|id| state.match_state.sim_runtime.frame()?.pilot_input(id)?.wall_owner)
+        .and_then(|owner| rt.simulation.fps_aim_wall_t(
+            owner, start.to_array(), (dir * length).to_array(), &rt.resources.rules,
+        ));
     skip + length * hit.unwrap_or(1.0)
 }
 
@@ -3744,17 +3740,15 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 state.match_state.input.camera_3d.fps_yaw
             };
             let aim_facing = world_yaw_to_ra2_facing(aim_yaw_rad);
-            let (is_aircraft, unit_category) = state
+            let (is_aircraft, unit_category, hull_drive) = state
                 .match_state
                 .sim_runtime
                 .frame()
                 .and_then(|f| f.object(fps_id))
-                .map_or((false, EntityCategory::Unit), |ent| {
-                    (ent.category() == EntityCategory::Aircraft, ent.category())
+                .map_or((false, EntityCategory::Unit, false), |ent| {
+                    (ent.category() == EntityCategory::Aircraft, ent.category(), state.match_state.sim_runtime.frame().and_then(|f| f.pilot_input(fps_id)).is_some_and(|p|p.hull))
                 });
             let cam = &state.match_state.input.camera_3d;
-            let hull_drive = state.match_state.sim_runtime.presentation()
-                .is_some_and(|rt| rt.simulation.fps_hull_steering(fps_id));
             // Use exactly the aim frame carried by Move. A close object
             // under a third-person reticle must never bias the controls.
             let forward = if hull_drive {
@@ -4008,8 +4002,8 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 || state.match_state.sim_runtime.frame().and_then(|f| f.object(fps_id))
                     .is_some_and(|e| Some(e.current_turret_index()) == cam.muzzle_turret_index);
             let pulse = fire_held && cam.fps_unit_type_upper == "FV"
-                && state.match_state.sim_runtime.presentation().is_some_and(|rt|
-                    rt.simulation.fps_gunner_psi_pulse(fps_id, &rt.resources.rules));
+                && state.match_state.sim_runtime.frame().and_then(|f| f.pilot_input(fps_id))
+                    .is_some_and(|p|p.pulse);
             let aligned = pulse || turret_ready && {
                 // Deck launchers, dropped ordnance and area effects have no trainable barrel.
                 let fixed = matches!(cam.fps_unit_type_upper.as_str(),
@@ -4868,7 +4862,7 @@ fn pick_entity_along_ray(
     let side_filter = if weapon_ray && !lock {
         let held = &state.match_state.input.keys_held;
         let force = held.contains(&KeyCode::ControlLeft) || held.contains(&KeyCode::ControlRight);
-        cam.fps_unit_id.and_then(|id| sim.fps_shot_owner_filter(id, force, &rt.resources.rules))
+        cam.fps_unit_id.and_then(|id| frame.pilot_input(id)?.filter.filter(|&(_,repair)|repair || !force))
     } else {
         None
     };
