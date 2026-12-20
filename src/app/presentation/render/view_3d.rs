@@ -2788,20 +2788,7 @@ pub(super) fn render_3d_tactical_pass(
                     world_3d.close_pose_mesh(device, &upper_id)
                 } else { None };
                 let render_key = close_mesh.as_deref().unwrap_or(&upper_id);
-                if cat==EntityCategory::Structure && object_type.is_some_and(|o|o.gate) {
-                    let stages=rules.and_then(|r|r.art().resolve_metadata_entry(raw_type,&object_type?.image))
-                        .map_or(9,|a|a.building_gate_stages);
-                    let bank=entity.place.structure.and_then(|s|s.gate_open_body_frame);
-                    let center=Vec3::new(entity_cx,entity_world_y,entity_cz);
-                    let pose=crate::render::world_3d::GatePose::new(center,[fw,fh],stages,bank,slice_params[0]);
-                    world_3d.draw_gate(device,queue,batch_renderer,pose,vxl_tint_alpha,house_rgb,&mut mesh_draws);
-                    base_model_h=crate::render::world_3d::GatePose::HEIGHT*slice_params[0];
-                    entity_max_y=entity_world_y+base_model_h;
-                    expand_aabb_xform(&mut entity_aabb_min,&mut entity_aabb_max,pose.frame,
-                        [-1.50,0.,-0.285],[1.50,crate::render::world_3d::GatePose::HEIGHT,0.285]);
-                    if cam_state.fps_active {fps_cover.insert(entity.stable_id(),center,pose.cover());}
-                    replaced=true;
-                } else if let Some((pent_cx, pent_cz)) = pentagon_center
+                if let Some((pent_cx, pent_cz)) = pentagon_center
                     && let Some(glb_max_y) =
                         world_3d.custom_glb_max_y(device, queue, batch_renderer, "CAPENTA")
                 {

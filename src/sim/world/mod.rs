@@ -54,7 +54,7 @@ pub(crate) mod fps_network_input;
 pub mod fps_specials_a;
 pub mod fps_specials_b;
 mod fps_terrain;
-pub use fps_terrain::{CoverGrid, CoverPart, FpsCover, GatePose};
+pub use fps_terrain::{CoverGrid, CoverPart, FpsCover};
 pub mod fps_units_allied;
 pub mod fps_units_sov_yuri;
 mod idle_sleep;
@@ -3479,16 +3479,6 @@ impl Simulation {
             (vz * lep_per_tick).round() as i32
         };
         let moving = !movement_locked && (dx_lep != 0 || dy_lep != 0);
-        // Manual driving bypasses the pathfinder's gate request. Ask the
-        // same mission owner before trying to enter, never force a door open.
-        if moving && !effectively_airborne && !on_bridge && let Some(rules) = rules {
-            let next = |pos:i32, step:i32| u16::try_from(
-                crate::util::lepton::lepton_to_cell(pos.saturating_add(step))).ok();
-            if let (Some(x),Some(y))=(next(cur_xy[0],dx_lep),next(cur_xy[1],dy_lep))
-                && (x,y)!=(old_rx,old_ry) {
-                crate::sim::gate_runtime::request_gate_open_for_cell(self,(x,y),id,rules);
-            }
-        }
 
         let bridge_state_at = |ux: u16, uy: u16| -> (bool, bool) {
             if ux == old_rx && uy == old_ry {
@@ -7623,24 +7613,6 @@ impl Simulation {
                 let base_y = ((z_lep as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
                     * elev_scale)
                     .max(ground_y);
-                // Lockstep peers have no rendered cover. Resolve the same
-                // two posts and sliding leaf from the committed mission frame.
-                if let Some(gate)=obj.filter(|o| cat==EntityCategory::Structure && o.gate) {
-                    let stages=rules.art().resolve_metadata_entry(raw_name,&gate.image)
-                        .map_or(9,|a|a.building_gate_stages);
-                    let frame=crate::sim::building_art::gate_open_body_frame(
-                        ent,stages,gate.strength,rules.general.condition_yellow,self.session.binary_frame());
-                    let pose=GatePose::new(glam::Vec3::new(cx,base_y,cz),[fw,fh],stages,frame,1.);
-                    if let Some(t)=pose.first_hit(glam::Vec3::from_array(p0),glam::Vec3::from_array(delta),best_t.min(1.))
-                        && t<best_t {
-                        best_t=t;
-                        hit_entity_id=Some(eid);
-                        hit_terrain=false;
-                        hit_wall_cell=None;
-                        hit_tree_cell=None;
-                    }
-                    continue;
-                }
                 let (bmin, bmax) = if let Some(&(off_min, off_max)) =
                     self.fps_entity_local_bounds.get(&eid)
                 {

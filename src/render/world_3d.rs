@@ -728,19 +728,7 @@ impl BridgePanel {
         } else {
             geometry.road_span(half, self.pier);
         }
-        geometry.upload(device,texture,[-0.5, if self.pier { -1.75 } else { -0.46 }, -half],[0.5, 0.25, half])
-    }
-}
-
-impl BridgeGeometry {
-    fn upload(
-        self,
-        device: &wgpu::Device,
-        texture: &BatchTexture,
-        min: [f32; 3],
-        max: [f32; 3],
-    ) -> GpuTexturedMesh {
-        let BridgeGeometry { verts, indices } = self;
+        let BridgeGeometry { verts, indices } = geometry;
         let buffer = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -764,202 +752,13 @@ impl BridgeGeometry {
         };
         GpuTexturedMesh {
             primitives: vec![primitive],
-            max_local_y: max[1],
-            local_bounds: (min, max),
+            max_local_y: 0.25,
+            local_bounds: (
+                [-0.5, if self.pier { -1.75 } else { -0.46 }, -half],
+                [0.5, 0.25, half],
+            ),
         }
     }
-}
-
-pub(crate) use crate::sim::world::GatePose;
-
-#[derive(Copy, Clone)]
-#[repr(u8)]
-enum GateFinish {
-    Base,
-    Steel,
-    Trim,
-    Recess,
-    Paint,
-    Amber,
-    Stop,
-    Go,
-    Bolt,
-    Panel,
-}
-
-fn gate_geometry(leaf: bool, open: bool) -> BridgeGeometry {
-    use GateFinish::*;
-    let mut g = BridgeGeometry::default();
-    let p = Vec3::new;
-    // Each material samples the centre of its own colour chip. The shared
-    // building shader replaces the magenta bands with the owning House.
-    let mut beam = |a, b, w, h, c, f: GateFinish| {
-        let first = g.verts.len();
-        g.beam(a, b, w, h, c, BridgeFinish::Iron, 1.);
-        for v in &mut g.verts[first..] {
-            v.uv = [(f as u8 as f32 + 0.5) / 10., 0.5];
-        }
-    };
-    if leaf {
-        beam(
-            p(-1.144, 0.373, 0.),
-            p(1.144, 0.373, 0.),
-            0.114,
-            0.735,
-            0.012,
-            Steel,
-        );
-        for z in [-1., 1.] {
-            // Separate recessed armour plates with ribs on both sides.
-            for n in -3..=3 {
-                let x = n as f32 * 0.317;
-                beam(
-                    p(x - 0.145, 0.371, z * 0.058),
-                    p(x + 0.145, 0.371, z * 0.058),
-                    0.025,
-                    0.524,
-                    0.010,
-                    Panel,
-                );
-                for y in [0.24, 0.36, 0.48] {
-                    beam(
-                        p(x - 0.126, y, z * 0.071),
-                        p(x + 0.126, y, z * 0.071),
-                        0.012,
-                        0.017,
-                        0.,
-                        Recess,
-                    );
-                }
-                for y in [0.149, 0.588] {
-                    beam(
-                        p(x - 0.101, y, z * 0.078),
-                        p(x - 0.079, y, z * 0.078),
-                        0.019,
-                        0.021,
-                        0.004,
-                        Bolt,
-                    );
-                    beam(
-                        p(x + 0.079, y, z * 0.078),
-                        p(x + 0.101, y, z * 0.078),
-                        0.019,
-                        0.021,
-                        0.004,
-                        Bolt,
-                    );
-                }
-            }
-            beam(
-                p(-1.12, 0.707, z * 0.071),
-                p(1.12, 0.707, z * 0.071),
-                0.027,
-                0.106,
-                0.004,
-                Recess,
-            );
-            for i in -6..=6 {
-                let x = i as f32 * 0.165;
-                beam(
-                    p(x - 0.04, 0.665, z * 0.085),
-                    p(x + 0.04, 0.749, z * 0.085),
-                    0.009,
-                    0.062,
-                    0.,
-                    Amber,
-                );
-            }
-        }
-        beam(
-            p(-1.13, 0.067, 0.),
-            p(1.13, 0.067, 0.),
-            0.156,
-            0.09,
-            0.012,
-            Recess,
-        );
-        beam(
-            p(-1.13, 0.783, 0.),
-            p(1.13, 0.783, 0.),
-            0.193,
-            0.044,
-            0.008,
-            Trim,
-        );
-    } else {
-        // Flush steel receiver and wheel tracks either side of the slot.
-        beam(
-            p(-1.19, 0.009, 0.),
-            p(1.19, 0.009, 0.),
-            0.28,
-            0.018,
-            0.,
-            Recess,
-        );
-        for s in [-1., 1.] {
-            beam(
-                p(-1.18, 0.017, s * 0.151),
-                p(1.18, 0.017, s * 0.151),
-                0.060,
-                0.021,
-                0.006,
-                Trim,
-            );
-            let x = 1.30 * s;
-            let mut post =
-                |y0, y1, w, d, c, finish| beam(p(x, y0, 0.), p(x, y1, 0.), d, w, c, finish);
-            post(-0.04, 0.108, 0.40, 0.57, 0.045, Base);
-            post(0.108, 0.16, 0.385, 0.51, 0.035, Recess);
-            post(0.160, 0.79, 0.334, 0.451, 0.051, Base);
-            post(0.79, 0.84, 0.36, 0.478, 0.035, Steel);
-            post(0.84, 0.909, 0.374, 0.49, 0.042, Paint);
-            post(0.909, 0.944, 0.397, 0.519, 0.044, Trim);
-            post(0.944, 0.99, 0.317, 0.434, 0.051, Steel);
-            for side in [-1., 1.] {
-                let z = 0.23 * side;
-                beam(
-                    p(x - 0.107, 0.49, z),
-                    p(x + 0.107, 0.49, z),
-                    0.035,
-                    0.472,
-                    0.012,
-                    Steel,
-                );
-                beam(
-                    p(x - 0.082, 0.66, z * 1.10),
-                    p(x + 0.082, 0.66, z * 1.10),
-                    0.024,
-                    0.101,
-                    0.009,
-                    Recess,
-                );
-                beam(
-                    p(x - 0.057, 0.66, z * 1.16),
-                    p(x + 0.057, 0.66, z * 1.16),
-                    0.018,
-                    0.055,
-                    0.006,
-                    if open { Go } else { Stop },
-                );
-                for j in 0..5 {
-                    let y = 0.318 + j as f32 * 0.049;
-                    beam(
-                        p(x - 0.077, y, z * 1.085),
-                        p(x + 0.077, y, z * 1.085),
-                        0.02,
-                        0.024,
-                        0.003,
-                        Recess,
-                    );
-                }
-            }
-            for z in [-0.12, 0.12] {
-                let x = 1.121 * s;
-                beam(p(x, 0.055, z), p(x, 0.799, z), 0.048, 0.057, 0.006, Trim);
-            }
-        }
-    }
-    g
 }
 
 struct GpuTexturedMesh {
@@ -3118,29 +2917,6 @@ impl World3DRenderer {
             },
         );
         info
-    }
-
-    pub(crate) fn draw_gate(&mut self,device:&wgpu::Device,queue:&wgpu::Queue,batch:&BatchRenderer,
-        pose:GatePose,tint_alpha:[f32;4],rgb:[f32;3],draws:&mut Vec<(String,MeshInstanceGpu)>){
-        let open=pose.lift<=0.;
-        for leaf in [false,true] {
-            if leaf && open {continue;}
-            let key=if leaf {"@GATE/LEAF"}else if open {"@GATE/OPEN"}else{"@GATE/POSTS"};
-            self.custom_glbs.entry(key.into()).or_insert_with(||{
-                let palette:[[u8;4];10]=[
-                    [158,154,143,255],[76,83,90,255],[190,197,196,255],[36,40,42,255],
-                    [235,12,231,255],[242,184,47,255],[255,58,28,255],[66,247,121,255],
-                    [211,207,183,255],[119,128,134,255]];
-                let texture=batch.create_texture_on_device(device,queue,bytemuck::cast_slice(&palette),10,1,None);
-                let geo=gate_geometry(leaf,open);
-                Some(geo.upload(device,&texture,[-1.5,-0.04,-0.29],[1.5,GatePose::HEIGHT,0.29]))
-            });
-            let model=if leaf {pose.frame*Mat4::from_translation(Vec3::new(0.,-0.78*(1.-pose.lift),0.))}
-                else {pose.frame};
-            draws.push((key.into(),MeshInstanceGpu{
-                model:model.to_cols_array_2d(),tint_alpha,house_rgb:[rgb[0],rgb[1],rgb[2],11.],
-            }));
-        }
     }
 
     pub(crate) fn bridge_panel(
@@ -7345,32 +7121,6 @@ mod tests {
     use crate::assets::vxl_file::VxlLimb;
 
     #[test]
-    fn gate_sill_clears_the_aim_ray_in_both_orientations_and_damage_strips() {
-        for (size,stages) in [([3,1],9),([1,3],6)] {
-            for bank in [0,stages+1] {
-                let mut last=2.;
-                for i in 0..stages {
-                    let gate=GatePose::new(Vec3::ZERO,size,stages,Some(i+bank),1.);
-                    assert!(gate.lift<last);
-                    last=gate.lift;
-                    let mut cover=crate::sim::world::FpsCover::default();
-                    cover.insert(1,Vec3::ZERO,gate.cover());
-                    let hit=|x:f32,y:f32| cover.refine(1,
-                        gate.frame.transform_point3(Vec3::new(x,y,1.)),gate.frame.transform_vector3(-Vec3::Z),3.,0.,None).is_some();
-                    assert!(hit(1.32,0.46));
-                    assert_eq!(hit(0.,0.06),i!=stages-1);
-                    assert_eq!(hit(0.,0.74),i==0);
-                }
-            }
-        }
-        for (leaf,open) in [(true,false),(false,false),(false,true)] {
-            let g=gate_geometry(leaf,open);
-            assert!(!g.indices.is_empty());
-            assert!(g.verts.iter().all(|v|Vec3::from_array(v.normal).is_normalized()));
-        }
-    }
-
-    #[test]
     fn articulated_clips_keep_endpoints_and_share_engineer_poses() {
         let rig = InfantryRig {
             height: 25.5,
@@ -7615,24 +7365,6 @@ mod tests {
             combat: Default::default(),
             water: Default::default(),
         };
-        if let Some(output)=std::env::var_os("REDSHIFT_GATE_CAPTURE") {
-            let mut snapshots=Vec::new();
-            for (i,stage) in [0,4,8,4,0].into_iter().enumerate() {
-                let mut panels=Vec::new();
-                let pose=GatePose::new(Vec3::new(16.,0.,16.6), [3,1],9,Some(stage),1.);
-                renderer.draw_gate(device,queue,&batch,pose,[1.;4],[0.17,0.46,0.98],&mut panels);
-                let mut enc=device.create_command_encoder(&Default::default());
-                renderer.render_pass(device,queue,&mut enc,
-                    &color.create_view(&Default::default()),&depth.create_view(&Default::default()),
-                    [0,0,size[0],size[1]],&cam,(Vec3::new(16.,0.,16.),22.),
-                    Some(&atlas),Some(&palettes),None,&[],&panels,&[],&[],&[],&[],&[],&[],&[]);
-                let read=gpu.read(&mut enc,&color);
-                snapshots.push(gpu.finish(enc,&[read],size).remove(0));
-                if i>0 {assert!(snapshots[i-1]!=snapshots[i]);}
-            }
-            assert!(snapshots[0]==snapshots[4] && snapshots[1]==snapshots[3]);
-            std::fs::write(output,snapshots.concat()).unwrap();
-        }
         let mut frames = Vec::new();
         let rigs = [
             ("INFANTRY_SWIM", "GHOST"), ("INFANTRY_SWIM", "TANY"),

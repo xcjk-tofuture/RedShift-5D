@@ -356,27 +356,6 @@ fn drive_east(sim: &mut Simulation, speed: f32) {
 }
 
 #[test]
-fn fps_drive_asks_a_friendly_gate_then_waits_for_clearance() {
-    let text=format!("{FPS_SHORE_RULES}\n[BuildingTypes]\n1=TESTGATE\n[TESTGATE]\nStrength=1000\nGate=yes\nFoundation=1x1\n");
-    let (mut sim,rules,registry)=crate::sim::world::entry_test_fixture::fixture_with_rules(&text);
-    let owner=sim.interner.intern("Americans");
-    sim.houses.register(crate::sim::house_state::HouseState::new(owner,0,None,true,0,10));
-    let gate=sim.spawn_object("TESTGATE","Americans",16,15,0,&rules).unwrap();
-    let tank=sim.spawn_object("MTNK","Americans",15,15,0,&rules).unwrap();
-    sim.set_fps_controlled_entity(Some(tank));
-    sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0x4000,0);
-    sim.set_fps_direct_move(Some((1.,0.,0x4000)));
-    for _ in 0..30 {sim.step_fps_direct_control(Some(&rules),Some(&registry));}
-    assert_eq!(sim.entities().get(tank).unwrap().position.rx(),15);
-    let gate=sim.substrate.entities.get_mut(gate).unwrap();
-    assert_eq!(gate.mission.effective().known(),Some(crate::sim::mission::MissionType::Open));
-    gate.open_door(0,0);
-    gate.advance_door(0);
-    for _ in 0..3 {sim.step_fps_direct_control(Some(&rules),Some(&registry));}
-    assert_eq!(sim.entities().get(tank).unwrap().position.rx(),16);
-}
-
-#[test]
 fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
     let (mut sim, rules, registry) = fps_shore_fixture();
     let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
