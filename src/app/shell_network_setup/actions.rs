@@ -1110,6 +1110,14 @@ pub(super) fn try_commit_start(state: &mut AppState, agreed_seed: u32) -> anyhow
     let dialog = super::dialog(state);
     let room_return = if !dialog.modern || super::external(state) {
         NetworkRoomReturn::Lobby
+    } else if (dialog.wol() || dialog.host)
+        && !super::quick_match(state)
+        && let Some(room) = state.match_state.session.campaign_room().filter(|r| r.is_stock())
+    {
+        NetworkRoomReturn::Stock {
+            room: Box::new(room.clone()),
+            game_speed: super::campaign_room::speed_and_options(state)?,
+        }
     } else if dialog.wol() {
         if super::quick_match(state) {
             NetworkRoomReturn::Lobby

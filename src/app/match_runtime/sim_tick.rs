@@ -689,7 +689,11 @@ fn build_score_screen_model(
     // match never reached that edge, so it reads the live rows instead: the
     // page still shows what the player earned, and leaving consumes none of
     // the Scenario RNG draws the latch owns.
-    let snapshot = if aborted {
+    let stock_mission = state.match_state.session.network_authored_start()
+        .is_some_and(|start| start.authored.is_stock_mission());
+    let snapshot = if aborted || (stock_mission && sim.terminal_score_snapshot().is_none()) {
+        // Stock mission triggers can resolve before a multiplayer scoreboard
+        // is latched. Read the completed world without modifying its RNG.
         sim.live_score_snapshot()
     } else {
         let Some(snapshot) = sim.terminal_score_snapshot() else {

@@ -1250,6 +1250,30 @@ mod tests {
         assert!(!session.cooperative_round_continue_enabled());
     }
 
+    #[test]
+    fn stock_return_is_consumed_once_on_the_right_transport() {
+        use crate::app::shell_network_setup::campaign_room::CampaignRoom;
+        let room: CampaignRoom = serde_json::from_value(serde_json::json!({
+            "series":"RS5D_YR_SOV", "stage":"SOV01UMD",
+            "manifest_sha256":"a".repeat(64),
+            "map_sha256":"b".repeat(64),
+            "effective_map_digest":"c".repeat(64),
+            "player_limit":5, "difficulty":2, "attempt":3,
+            "playing_sources":[{"player":"Host","role":"FPS2"},{"player":"Guest","role":"FPS4"}],
+            "carry_over":{"globals":null,"countdown_frames":null,"map_stage":null,"houses":[]},
+        })).unwrap();
+        for context in [NetworkReturnContext::Wol, NetworkReturnContext::LanLobby] {
+            let (mut session, _) = frozen_in(context, 0);
+            let intent = NetworkRoomReturn::Stock { room: Box::new(room.clone()), game_speed: 3 };
+            session.set_network_room_return(intent.clone());
+            assert!(!session.awaiting_stock_room_return());
+            session.return_to_network_lobby();
+            assert_eq!(session.awaiting_wol_room_return(), context == NetworkReturnContext::Wol);
+            assert_eq!(session.take_network_room_return(), intent);
+            assert_eq!(session.take_network_room_return(), NetworkRoomReturn::Lobby);
+        }
+    }
+
     /// A WOL relay carries no BC6 record: Continue leaves for the room at
     /// once, and the last mission keeps BC6's own result 0.
     #[test]

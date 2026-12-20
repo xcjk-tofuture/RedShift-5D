@@ -1233,10 +1233,13 @@ fn list_lobbies(state: &mut AppState) {
 /// lobby gives it back once every player has finished; until then a wait
 /// box shows, whose button gives up the room for the chat lobby.
 fn await_room(state: &mut AppState) {
+    // Players may spend different lengths of time on the score page. The
+    // waiting player can cancel immediately, even during a campaign return.
+    let seconds = if state.match_state.session.awaiting_stock_room_return() { 120 } else { 8 };
     if let Some(lobby) = lobby_mut(state) {
         // MatchSession owns the room return. This list only fills the rows.
         lobby.step = Step::Ready;
-        lobby.room_return_deadline = Some(Instant::now() + Duration::from_secs(8));
+        lobby.room_return_deadline = Some(Instant::now() + Duration::from_secs(seconds));
     }
     // The chat lobbies still come, so leaving the room later finds one.
     request(state, WolServiceRequest::ListChannels { kind: 0, flags: 0 });
@@ -1293,13 +1296,16 @@ fn room_reopened(state: &mut AppState, joined: WolJoined) {
         log::debug!("WOL room reopened after the wait ended");
         return;
     }
-    let (resume, campaign) = match state.match_state.session.take_network_room_return() {
-        crate::app::match_runtime::session::NetworkRoomReturn::Wol {
-            cooperative,
-            campaign,
-        } => (cooperative, campaign),
-        _ => (None, None),
+    use crate::app::match_runtime::session::NetworkRoomReturn;
+    let (resume, campaign, stock) = match state.match_state.session.take_network_room_return() {
+        NetworkRoomReturn::Wol { cooperative, campaign } => (cooperative, campaign, None),
+        NetworkRoomReturn::Stock { room, game_speed } => (None, None, Some((room, game_speed))),
+        _ => (None, None, None),
     };
+    state.frontend.stock_campaign_room = stock.is_some();
+    if stock.is_some() {
+        state.frontend.multiplayer_shell_runtime.set_lan_observer(false);
+    }
     let listed = joined.members.clone();
     let channel = joined.channel.clone();
     if let Some(lobby) = lobby_mut(state) {
@@ -1315,8 +1321,11 @@ fn room_reopened(state: &mut AppState, joined: WolJoined) {
         .frontend
         .multiplayer_shell_runtime
         .lan_create_observer();
-    if open_game_room(state, &listed, observe, resume)
-        && let Some(campaign) = campaign
+    let host = open_game_room(state, &listed, observe, resume);
+    if host && let Some((room, speed)) = stock {
+        setup::campaign_room::restore_stock(state, *room, speed);
+    }
+    if host && let Some(campaign) = campaign
         && let Err(error) = setup::campaign_room::resume_after_wol_result(
             state,
             *campaign,
@@ -2723,7 +2732,10 @@ pub(super) fn box_command(state: &mut AppState, answer: usize) {
             request(state, WolServiceRequest::CancelWait);
             super::buddy::stopped(state);
         }
-        _ if returning_to_room => room_not_returned(state, false),
+        _ if returning_to_room => {
+            request(state, WolServiceRequest::LeaveChannel);
+            room_not_returned(state, false);
+        }
         // Event 0: the Quick Match runner's exit.
         _ if lobby.runner == Runner::QuickMatch => {
             request(state, WolServiceRequest::CancelWait);

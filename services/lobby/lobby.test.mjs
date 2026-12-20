@@ -196,7 +196,7 @@ for(const reason of ['finish','logout','timeout'])
   test('guest can renew and leave after host '+reason,()=>play(false,reason));
 test('opt-in HTTPS and UDP round trip',{skip:!addr},()=>play(true));
 
-test('built-in mission uses locally verified bytes, no upload, and fixed player limit',()=>{
+function missionRoom(){
   const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
   const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
   const host=sign('Zulu'), guest=sign('Alice');
@@ -218,6 +218,11 @@ test('built-in mission uses locally verified bytes, no upload, and fixed player 
     effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
     carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
     playing_sources:[{player:'Alice',role:'FPS1'},{player:'Zulu',role:'RTS'}]};
+  return {srv,host,guest,o,published};
+}
+
+test('built-in mission uses locally verified bytes, no upload, and fixed player limit',()=>{
+  const {srv,host,o,published}=missionRoom();
   srv.execute(host,'options',{options:o});
   assert.equal(host.room.map,null);
   srv.execute(host,'advertise',{channel:{name:'story',kind:41,max_users:5,ex_info:'wrong'}});
@@ -230,6 +235,11 @@ test('built-in mission uses locally verified bytes, no upload, and fixed player 
   next.launch.selected_map_file='ALL02UMD.MAP';
   srv.execute(host,'options',{options:next});
   assert.equal(published().room_summary.map,'ALL02UMD.MAP');
+});
+
+function playMission(){
+  const {srv,host,guest,o}=missionRoom();
+  const md=o.map_metadata;
   srv.execute(host,'options',{options:o});
   const proof={revision:host.room.revision,version:'local',rules_digest:digest('test'),
     map_digest:md.source_sha256,effective_map_digest:md.effective_digest,staging_digest:''};
@@ -241,4 +251,71 @@ test('built-in mission uses locally verified bytes, no upload, and fixed player 
   }
   start();
   assert.deepEqual(host.room.match.users.map(u=>u.name),['Zulu','Alice']);
+  const match={match_id:host.room.match.id};
+  for(const u of [host,guest])srv.execute(u,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[{source_index:1,round_trip_ms:50}]});
+  srv.execute(guest,'latency_ready',{...match,pings:[{source_index:0,round_trip_ms:60}]});
+  const cursors=new Map([host,guest].map(u=>[u,u.seq]));
+  const events=u=>srv.batch(u,cursors.get(u)).events;
+  const finish=u=>srv.execute(u,'finish',{...match,back_to_room:true});
+  return {srv,host,guest,match,finish,events,options:o};
+}
+
+test('built-in mission returns both players once in either finish order, owner first',()=>{
+  for(const hostFirst of [true,false]){
+    const {srv,host,guest,match,finish,events,options}=playMission();
+    guest.initialChoice=false;
+    const [first,last]=hostFirst?[host,guest]:[guest,host];
+    finish(first);
+    assert.deepEqual(events(first),[]);
+    finish(first);
+    assert.throws(()=>srv.execute(first,'renew_relay',match),/unknown_match/);
+    srv.execute(last,'renew_relay',match);
+    finish(last);
+    assert.throws(()=>finish(first),/unknown_match/);
+    for(const u of [host,guest]){
+      const reopened=assertEvent(events(u),'room_reopened');
+      assert.deepEqual(reopened.members.map(m=>[m.name,m.flags]),[['Zulu',1],['Alice',0]]);
+      assert.equal(events(u).filter(e=>e.kind==='room_reopened').length,1);
+    }
+    assert.equal(host.room.votes.size,0);
+    assert.equal(srv.list(41).channels[0].users,2);
+    srv.execute(host,'options',{options});
+    assert.equal(assertEvent(events(guest),'options').options.campaign.stage,'ALL01UMD');
+    // The first guest preference can race the new host publication.
+    const slot={...options.launch.humans[1].slot,team:'None',start_position:'Auto'};
+    srv.execute(guest,'choices',{row:0,observer:false,slot});
+    assert.equal(assertEvent(events(host),'choices').row,1);
+    assert.throws(()=>srv.execute(guest,'choices',{row:0,observer:false,slot}),/invalid_options/);
+  }
+});
+
+test('a mission departure reopens for a waiting host and releases a guest without a host',()=>{
+  const {srv,host,guest,finish,events}=playMission();
+  finish(host);
+  srv.execute(guest,'leave',{});
+  assert.deepEqual(assertEvent(events(host),'room_reopened').members.map(m=>m.name),['Zulu']);
+  assertEvent(events(guest),'channel_left');
+
+  const abandoned=playMission();
+  abandoned.finish(abandoned.guest);
+  assert.deepEqual(abandoned.events(abandoned.guest),[]);
+  abandoned.host.seen-=601;
+  abandoned.srv.sweep();
+  assertEvent(abandoned.events(abandoned.guest),'channel_left');
+  assert.equal(abandoned.srv.rooms.size,0);
+});
+
+test('cancelling the mission return releases the name and keeps the remaining relay alive',()=>{
+  const {srv,host,guest,match,finish,events}=playMission();
+  finish(host);
+  assert.deepEqual(events(host),[]);
+  srv.execute(host,'leave',{});
+  assertEvent(events(host),'channel_left');
+  srv.execute(host,'create',{channel:{name:'story',kind:41,max_users:2,ex_info:''}});
+  srv.execute(guest,'renew_relay',match);
+  finish(guest);
+  assertEvent(events(guest),'channel_left');
+  assert.equal(srv.rooms.size,1);
+  assert.equal(srv.rooms.get('story'),host.room);
 });
