@@ -6,6 +6,25 @@
 
 RedShift-5D is an independent, modified fork of [VERA20K](https://github.com/YuriPlanet/vera20k). It is not an official release and is not affiliated with or endorsed by the upstream developers or Electronic Arts. See [notices and changes](NOTICE.md), the [upstream legal notice](LEGAL.md) and [GPLv3](LICENSE-GPL).
 
+## TODO
+
+1. 完善超级武器建筑模型的启动效果和就绪动画。
+2. 替换初版中表现较差的阵营建筑和单位模型，补充更多建筑互动动画。
+3. 改善射击与近战的命中反馈。
+4. 让 AI 辅助系统更贴近真人队友的操作与配合（持续训练中）。
+5. 探索与其他大型 MOD 的合作，推进兼容与适配工作。
+
+<details>
+<summary>English</summary>
+
+1. Add activation effects and ready-state animations to superweapon buildings.
+2. Replace lower-quality early faction buildings and unit models, and animate more building interactions.
+3. Improve hit feedback for ranged and melee attacks.
+4. Make the AI assistant respond and coordinate more like a human teammate. Training is ongoing.
+5. Explore collaborations with other large mods and improve compatibility.
+
+</details>
+
 ## 运行
 
 使用自己的《红色警戒 2：尤里的复仇》安装。客户端不含原版游戏、第三方模型、音乐或地图包。将 RedShift-5D.exe 和 config.toml 放在同一目录。配置文件中的相对路径以该文件为基准。默认示例假设安装在原游戏目录的下一级。
