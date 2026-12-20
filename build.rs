@@ -297,9 +297,9 @@ fn embed_windows_resources() {
     resource
         .set_icon(ICON)
         .set("ProductName", "RedShift-5D")
-        .set("FileDescription", "RedShift-5D 0.9.0 Beta")
+        .set("FileDescription", "RedShift-5D 0.9.1")
         .set("InternalName", "RedShift-5D")
-        .set("ProductVersion", "0.9.0 Beta")
+        .set("ProductVersion", "0.9.1")
         .set("OriginalFilename", "RedShift-5D.exe")
         .set(
             "LegalCopyright",

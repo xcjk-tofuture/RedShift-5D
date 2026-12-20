@@ -1,4 +1,6 @@
-# RedShift-5D 0.9.0 Beta
+# RedShift-5D 0.9.1
+
+The December 20 update adds single-side campaign rooms, persistent lobby accounts, revised player seats and independent hull steering. Campaign files are read from each player’s own installation.
 
 Independent modified desktop distribution, 2026-12-20. The upstream project is VERA20K, copyright © 2026 Halvor Nikolai Rusten and the VERA20K contributors. The upstream authors and Electronic Arts do not sponsor, support or endorse this fork. All original attribution, copyright, warranty and license notices are retained. The upstream notice in LEGAL.md is presented as upstream attribution. Its official services and branding are not offered as part of this release.
 
