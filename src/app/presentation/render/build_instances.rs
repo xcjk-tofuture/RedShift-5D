@@ -36,6 +36,7 @@ mod planning_lines;
 /// Game-world sprite instances: terrain tiles, overlays, entities, bridges.
 pub(super) struct WorldInstances {
     pub terrain: crate::render::terrain_instances::TerrainInstances,
+    pub identity: crate::app::presentation::ui_overlays::StatusTextOverlayInstances,
     /// Every overlay body, high bridge or ordinary, in the cell body sweep's
     /// order, with each instance's draw beside it.
     pub cell_bodies: Vec<SpriteInstance>,
@@ -212,6 +213,7 @@ pub(super) fn build_world_instances(
     sh: f32,
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
+    pip_cam: Option<(f32, f32)>,
 ) -> WorldInstances {
     let hover = cursor.hover;
     let terrain_started = Instant::now();
@@ -243,14 +245,7 @@ pub(super) fn build_world_instances(
         None
     };
     let is_3d = state.match_state.input.camera_3d.enabled;
-    let fps_pip_active = is_3d
-        && state.match_state.input.camera_3d.fps_active
-        && state.match_state.input.camera_3d.fps_hud_radar_visible;
-    let pip_cam = fps_pip_active.then(|| {
-        let rw = state.render_width() as f32;
-        let rh = state.render_height() as f32;
-        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw, rh)
-    });
+    let fps_pip_active = is_3d && pip_cam.is_some();
     let terrain = if (!is_3d || fps_pip_active)
         && let Some(grid) = &state.match_state.match_presentation.terrain_grid
     {
@@ -816,6 +811,29 @@ pub(super) fn build_world_instances(
             });
         }
     }
+    // Only the admitted, fog-filtered parents with actual visible health
+    // pips get an affiliation mark. Submit once, after world resampling.
+    let mut tags = crate::app::presentation::ui_overlays::TacticalTags::new(state);
+    if let (Some(rt), Some(frame)) = (
+        state.match_state.sim_runtime.presentation(), state.match_state.sim_runtime.frame(),
+    ) {
+        let sim = &rt.simulation;
+        if is_3d {
+            tags.crew_bearings(state, sim, frame);
+        } else {
+            let viewer = local_owner.as_deref().and_then(|name| sim.interner().get(name));
+            let mut pilots = crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame);
+            for parent in planned_objects.iter() {
+                let id = parent.parent.id;
+                let show_bar = parent.status.as_ref().is_some_and(|status| !status.fills.is_empty());
+                let pilot = pilots.remove(&id);
+                if (show_bar || pilot.is_some()) && let Some(obj) = frame.object(id) {
+                    tags.add(sim, viewer, obj, &rt.resources.rules, &state.renderer.bit_font,
+                        pilot.as_deref(), show_bar);
+                }
+            }
+        }
+    }
     // Native +99 is set before a Building's body opportunity, independently
     // of successful pixels. Empty body frames still have a retained parent.
     let building_body_opportunities = planned_objects
@@ -868,6 +886,7 @@ pub(super) fn build_world_instances(
     });
 
     WorldInstances {
+        identity: tags.stamps,
         terrain,
         cell_bodies,
         cell_body_draws,

@@ -58,6 +58,9 @@ const QUIET_JOINS: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) enum NetworkSetupRequest {
     PublishOptions,
     PublishRoster,
+    /// The peer may request only its own seat. The host resolves the sender.
+    CrewJoin(u8),
+    CrewDifficulty(u8, crate::skirmish_launch::AiDifficulty),
     /// Cooperative's campaign record, the `C0` text type `0x17` carries to
     /// every guest (`0x0049D680` through `0x005E3720`).
     PublishCooperativeCampaign(String),
@@ -143,6 +146,9 @@ impl StartPhase {
 
 pub(crate) struct NetworkSetupProtocol {
     campaign_catalog: Vec<campaign_room::CampaignSeries>,
+    // LAN peers rediscover the host separately. This is only a hint for
+    // unoccupied seats in the new setup, never an admitted participant.
+    returning_pilots: Vec<(String, String)>,
     locked: bool,
     /// WOL Quick Match (`[0xA8B244]` 1): the game channel's nodes and start
     /// run without C2/C9 (`0x007A6208..0x007A6229`, `0x0078A36C..0x0078A386`)
@@ -161,6 +167,8 @@ pub(crate) struct NetworkSetupProtocol {
     wol_verify: Option<crate::ui::wol_verify::WolVerifyDialog>,
     start_requested: bool,
     accept_eligible: bool,
+    /// Keep an explicit online vote through the host’s final roster publication.
+    online_ready_intent: bool,
     /// LAN5DD5E5/5DD690/5DD950: send admission, drain and reply phases.
     lan_go: Option<LanGoWait>,
     transfer_progress: Option<(u32, u32)>,
@@ -378,6 +386,7 @@ impl NetworkSetupProtocol {
         let wol_host = dialog.wol() && host && !quick_match;
         Self {
             campaign_catalog: Vec::new(),
+            returning_pilots: Vec::new(),
             locked: false,
             quick_match,
             external: false,
@@ -386,6 +395,7 @@ impl NetworkSetupProtocol {
             wol_verify: None,
             start_requested: false,
             accept_eligible: false,
+            online_ready_intent: false,
             lan_go: None,
             transfer_progress: None,
             return_after_notice: false,
@@ -557,6 +567,89 @@ impl NetworkSetupProtocol {
     }
 }
 
+fn crew_editable(state: &AppState) -> bool {
+    state.frontend.network_setup_protocol.as_ref().is_some_and(|p| p.editable())
+        && !start_phase(state).in_progress() && !quick_match(state) && !external(state)
+        && state.match_state.session.campaign_room().is_none()
+        && state.match_state.session.network_authored_start().is_none()
+}
+
+fn request_crew_join(state: &mut AppState, leader: u8) -> anyhow::Result<()> {
+    if !state.match_state.session.host() && crew_editable(state) {
+        if dialog(state).manual_ready() {
+            service::invalidate_local_acceptance(state)?;
+        }
+        actions::queue(state, NetworkSetupRequest::CrewJoin(leader));
+    }
+    Ok(())
+}
+
+fn request_crew_difficulty(
+    state: &mut AppState, leader: u8, difficulty: crate::skirmish_launch::AiDifficulty,
+) -> anyhow::Result<()> {
+    if !crew_editable(state) { return Ok(()); }
+    let Some(launch) = state.match_state.session.network_setup() else { return Ok(()) };
+    // Hosts may edit any AI operator. Guests must actually belong to it.
+    let member = if state.match_state.session.host() {
+        let Some(index) = launch.humans.iter().position(|h| h.raw_slot_index == Some(leader))
+            else { return Ok(()) };
+        index
+    } else {
+        launch.local_player_index
+    };
+    let Some(coop) = launch.crew_with_difficulty(member, leader, difficulty)
+        else { return Ok(()) };
+    if state.match_state.session.host() {
+        actions::publish_crew(state, coop)?;
+    } else {
+        if dialog(state).manual_ready() {
+            service::invalidate_local_acceptance(state)?;
+        }
+        actions::queue(state, NetworkSetupRequest::CrewDifficulty(leader, difficulty));
+    }
+    Ok(())
+}
+
+pub(crate) fn accept_crew_difficulty(
+    state: &mut AppState, source: usize, leader: u8, difficulty: crate::skirmish_launch::AiDifficulty,
+) {
+    if !state.match_state.session.host() || !crew_editable(state) { return; }
+    let Some(launch) = state.match_state.session.network_setup() else { return };
+    if source == launch.local_player_index { return; }
+    if let Some(coop) = launch.crew_with_difficulty(source, leader, difficulty)
+        && coop != launch.options.host_rules.coop
+        && let Err(error) = actions::publish_crew(state, coop)
+    {
+        log::warn!("Crew difficulty request refused: {error:#}");
+    }
+}
+
+pub(crate) fn accept_crew_join(state: &mut AppState, source: usize, leader: u8) {
+    if !state.match_state.session.host() { return; }
+    let Some(launch) = state.match_state.session.network_setup() else { return };
+    if source == launch.local_player_index { return; }
+    let Some(row) = launch.humans.get(source).and_then(|h| h.raw_slot_index) else { return };
+    if state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {
+        if start_phase(state).in_progress() || !state.frontend.network_setup_protocol.as_ref().is_some_and(|p|p.editable()) {return;}
+        if matches!(leader,240..=246|253|254) && let Err(error)=campaign_room::assign_stock(state,row,leader,false) {
+            log::warn!("Campaign seat request refused: {error:#}");
+        }
+        return;
+    }
+    if !crew_editable(state) {return;}
+    use crate::ui::multiplayer_setup::{RTS_TEAM, RTS_INDEPENDENT};
+    if !matches!(leader, RTS_TEAM..=RTS_INDEPENDENT | 253 | 254)
+        && launch.crew_leader_row(leader) != Some(leader)
+        && row != leader
+        && !launch.opponents.iter().any(|a| a.raw_slot_index == leader)
+    {
+        return;
+    }
+    if let Err(error) = actions::assign_crew(state, row, leader) {
+        log::warn!("Unable to join crew: {error:#}");
+    }
+}
+
 /// The admitted setup is a WOL Quick Match game channel's, with no dialog.
 pub(crate) fn quick_match(state: &AppState) -> bool {
     state
@@ -710,8 +803,7 @@ pub(crate) fn dialog(state: &AppState) -> SetupDialog {
     setup_dialog(state, state.match_state.session.host(), flavor)
 }
 
-/// The setup dialog this process presents. Only native diagnostics keep the
-/// guest's Accept and the WOL Page buttons (`SetupDialog::modern`).
+/// Both modern rooms turn Accept into a Ready toggle.
 pub(crate) fn setup_dialog(state: &AppState, host: bool, flavor: SetupFlavor) -> SetupDialog {
     let modern = match flavor {
         SetupFlavor::Wol => state
@@ -768,6 +860,8 @@ impl App {
             host: true,
             ..dialog(state)
         };
+        let campaign = dialog.modern && state.frontend.stock_campaign_room;
+        let observe = observe && !campaign;
         // VERA's compact online flow opens a mode that offers AI opponents.
         // Native diagnostic visits retain their saved mode selection.
         let prefer_computer_mode = dialog.wol()
@@ -777,7 +871,16 @@ impl App {
                 .wol
                 .as_ref()
                 .is_some_and(|visit| visit.modern_ui());
-        let result = state.frontend.multiplayer_shell_runtime.new_network_setup(
+        let result = if campaign {
+            // A story room owns no skirmish map, saved AI rows or starts.
+            let mut local=state.frontend.multiplayer_shell_runtime.local_participant();
+            local.set_observer(false);
+            local.slot.team=crate::skirmish_launch::LaunchTeam::None;
+            let mode=crate::skirmish_launch::SkirmishLaunchMode::stock(crate::skirmish_launch::BATTLE_MODE_ID)
+                .expect("stock campaign transport");
+            let launch=SkirmishLaunchSession::from_rows(mode,None,vec![local],0,Vec::new(),Default::default());
+            Ok((launch,[NetworkVacancy::Open;crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT]))
+        } else {state.frontend.multiplayer_shell_runtime.new_network_setup(
             profile(dialog),
             prefer_computer_mode,
             &state.frontend.scenario_catalog,
@@ -794,7 +897,7 @@ impl App {
             } else {
                 Default::default()
             },
-        );
+        )};
         let (mut launch, vacancies) = match result {
             Ok(value) => value,
             Err(error) => {
@@ -803,6 +906,11 @@ impl App {
                 return false;
             }
         };
+        // A fresh hosted battle starts at 90 Hz. Rejoining a room,
+        // accepted GO, campaigns and replay clocks keep their own values.
+        if dialog.modern && !launch.mode.class.uses_cooperative_setup() && !quick_match(state) {
+            launch.options.game_speed = i32::from(crate::sim::game_options::GAME_SPEED_90_TPS);
+        }
         // VERA: the room shares its host's rules, the Terrain Deformation and
         // Superweapon Limit of the host's skirmish Game Options and the
         // Building Production Queue of the Options page, which the host can
@@ -847,6 +955,12 @@ impl App {
             .session
             .set_network_player_ready(0, true)
             .expect("BC owns the local host node");
+        if campaign && let Err(error)=campaign_room::open_stock(state) {
+            log::warn!("Unable to open campaign room: {error:#}");
+            abandon_host_setup(state,dialog);
+            crate::app::shell_network_setup::room_notice(state,"无法读取当前模式的战役，请检查任务文件。");
+            return false;
+        }
         true
     }
 
@@ -1012,8 +1126,9 @@ fn install_setup(
         if dialog.modern && !quick_match {
             let limits = state.frontend.room_limits;
             let session = &mut state.match_state.session;
-            session.set_network_people_limit(limits.players)?;
-            session.set_network_spectators(limits.spectators)?;
+            let stock = dialog.host && state.frontend.stock_campaign_room;
+            session.set_network_people_limit(if stock {5} else {limits.players})?;
+            session.set_network_spectators(!stock && limits.spectators)?;
         }
         if let Some(file) = state
             .match_state
@@ -1040,6 +1155,7 @@ fn install_setup(
     {
         setup_ui.show_row(usize::from(row), dialog.rows_per_page());
     }
+    state.frontend.campaign_thumbnails.clear();
     state.frontend.multiplayer_setup = Some(setup_ui);
     let mut protocol = NetworkSetupProtocol::new(dialog, quick_match);
     if dialog.modern && !quick_match {

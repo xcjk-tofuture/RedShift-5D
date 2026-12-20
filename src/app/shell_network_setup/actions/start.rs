@@ -28,6 +28,15 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
     if super::super::start_phase(state).in_progress() {
         return Ok(());
     }
+    if dialog.manual_ready()
+        && (state.frontend.network_setup_protocol.as_ref().is_some_and(|protocol|
+            protocol.requests.iter().any(|r| matches!(r, NetworkSetupRequest::PublishOptions)))
+            || state.match_state.lan_service.as_ref().is_some_and(|lan| lan.pending_options_revision()))
+    {
+        // Never start on votes for a previous revision during backpressure.
+        super::super::room_notice(state, "正在同步房间设置，请等待玩家重新准备。");
+        return Ok(());
+    }
     if state.match_state.session.campaign_room().is_some() {
         return request_campaign_start(state);
     }
@@ -38,6 +47,10 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .ok_or_else(|| anyhow::anyhow!("no setup"))?
         .clone();
+    if let Err(reason) = launch.network_crew() {
+        super::super::room_notice(state, &reason);
+        return Ok(());
+    }
     let humans = launch
         .humans
         .iter()
@@ -171,21 +184,6 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("validated setup")
         .clone();
-    if !wol {
-        crate::app::lan_service::prepare_host_timing(state)?;
-    }
-    let max_ahead_frames = if wol {
-        // Start Game Now derives WOL timing after OnGameStart.
-        None
-    } else {
-        Some(
-            state
-                .match_state
-                .session
-                .network_max_ahead_frames()
-                .ok_or_else(|| anyhow::anyhow!("host start has no admitted LAN protocol timing"))?,
-        )
-    };
     // mode+68 before the sole 69B8C0 assignment owner (BC 5DD3BD, C2
     // 0x790B38). The callback's declared-count write can survive a false
     // result while existing AI rows remain, so commit its two effects
@@ -219,6 +217,14 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("mode callback retains setup")
         .clone();
+    // Team Starts can merge automatic seats. Check the final House map
+    // before GO, and publish an invalid seating so the host can fix it.
+    if let Err(reason) = launch.network_crew() {
+        super::super::room_notice(state, &reason);
+        host_option_edited(state)?;
+        queue(state, NetworkSetupRequest::PublishOptions);
+        return Ok(());
+    }
     let banned =
         crate::app::shell_network_setup::bans::banned_countries(state, launch.options.bans);
     let resolved = state
@@ -229,6 +235,23 @@ pub(super) fn request_start(state: &mut AppState) -> anyhow::Result<()> {
         .match_state
         .session
         .accept_network_assignments(resolved)?;
+    // Team Starts can still coalesce seats. Agree timing only after that
+    // assignment, on the same final roster the guests will receive.
+    if !wol {
+        crate::app::lan_service::prepare_host_timing(state)?;
+    }
+    let max_ahead_frames = if wol {
+        // Start Game Now derives WOL timing after OnGameStart.
+        None
+    } else {
+        Some(
+            state
+                .match_state
+                .session
+                .network_max_ahead_frames()
+                .ok_or_else(|| anyhow::anyhow!("host start has no admitted LAN protocol timing"))?,
+        )
+    };
     if wol {
         // C2: slot names 77DB90 before options 5E32D0(1,1).
         queue(state, NetworkSetupRequest::PublishRoster);
@@ -285,7 +308,8 @@ pub(in crate::app::shell_network_setup) fn request_campaign_start(
 ) -> anyhow::Result<()> {
     use super::super::campaign_room;
     let wol = super::super::dialog(state).wol();
-    if wol && !crate::app::shell_wol::lobby_campaign_rooms(state) {
+    let stock=state.match_state.session.campaign_room().is_some_and(|r|r.is_stock());
+    if wol && !(if stock {crate::app::shell_wol::lobby_stock_campaign_rooms(state)}else{crate::app::shell_wol::lobby_campaign_rooms(state)}) {
         message(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
         return Ok(());
     }
@@ -308,6 +332,11 @@ pub(in crate::app::shell_network_setup) fn request_campaign_start(
         message(state, "VERA:CampaignRoomObservers", &[]);
         return Ok(());
     }
+    if wol && room.is_stock() && launch.humans.len()<2 {
+        message(state,"TXT_ONLY_ONE",&[]);
+        return Ok(());
+    }
+    if wol && room.is_stock() && !all_ready(state) {return Ok(());}
     if !wol && let Some(notice) = campaign_file_notice(&state.match_state.session, &launch) {
         super::super::room_notice(state, &notice);
         return Ok(());

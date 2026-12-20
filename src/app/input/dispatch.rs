@@ -76,10 +76,10 @@ pub(crate) use hotkey_dispatch::{
 pub(crate) use selection::{
     CommittedSelection, KeyModifiers, is_alt_held, is_ctrl_held, is_shift_held,
     reconcile_selection_order_after_sim, selected_in_order, selected_stable_ids_in_order,
-    selection_order_for_world,
+    selection_order_for_world, queue_selection_snapshot_command,
 };
 use selection::{
-    apply_selection_action_line_policy, apply_selection_mutation, queue_selection_snapshot_command,
+    apply_selection_action_line_policy, apply_selection_mutation,
 };
 #[cfg(all(test, tests_app_input_d_z))]
 use selection::{
@@ -329,7 +329,7 @@ pub(crate) fn tactical_mouse(state: &mut AppState, button: MouseButton, btn_stat
     match button {
         MouseButton::Left => {
             // The FPS crosshair owns the left button only while the pointer is
-            // captured. `Tab`/`~` hands it back to the interface, so cameo
+            // captured. `~` hands it back to the interface, so cameo
             // clicks and a ready building's map placement work in first person.
             if state.match_state.input.camera_3d.fps_unit_id.is_some()
                 && state.match_state.input.camera_3d.fps_pointer_captured()

@@ -55,9 +55,45 @@ pub struct TileAtlas {
     /// Tile key → UV rectangle + rendering metadata. Lookup-only: the
     /// terrain instance build reads it for every visible cell each draw.
     uv_map: LookupMap<TileKey, TileUV>,
+    // Only tiles with actual coverage above the upper diamond edges need a profile.
+    relief: LookupMap<TileKey, [u8; 60]>,
+}
+
+// TMP extra pixels on a vertical face repeat the depth at its foot. The
+// depth byte is a draw-order value, not a displacement in world coordinates.
+fn tmp_relief(tile: &TileImage) -> Option<[u8; 60]> {
+    let mut heights = [0u8; 60];
+    for (x, height) in heights.iter_mut().enumerate() {
+        let col = x as i32 - tile.offset_x;
+        if !(0..tile.width as i32).contains(&col) {
+            continue;
+        }
+        let edge = (2 * x as i32 - 59).abs() / 4;
+        let base = edge - tile.offset_y;
+        let mut bottom_depth = None;
+        for dy in 1..=base.min(255) {
+            let row = base - dy;
+            if row >= tile.height as i32 { break; }
+            let i = row as usize * tile.width as usize + col as usize;
+            let Some([r,g,b,a]) = tile.rgba.get(i * 4..i * 4 + 4) else { break };
+            if *a < 128 || (*r < 36 && *g < 41 && *b > 92) {
+                break;
+            }
+            if let Some(&z) = tile.depth.get(i).filter(|&&z| z != 0) {
+                let foot = *bottom_depth.get_or_insert(z);
+                if z.abs_diff(foot) > 3 { break; }
+            }
+            *height = dy as u8;
+        }
+    }
+    heights.iter().any(|&n| n >= 2).then_some(heights)
 }
 
 impl TileAtlas {
+    pub(crate) fn relief(&self, key: TileKey) -> Option<&[u8; 60]> {
+        self.relief.get(&key)
+    }
+
     /// Look up UV and rendering data for a tile. Returns None if not in the atlas.
     pub fn get_uv(&self, key: TileKey) -> Option<TileUV> {
         self.uv_map.get(&key).copied()
@@ -92,6 +128,7 @@ pub fn build_atlas(
             depth_texture_view,
             zdepth_bind_group,
             uv_map: LookupMap::default(),
+            relief: LookupMap::default(),
         };
     }
 
@@ -135,6 +172,7 @@ pub fn build_atlas(
     let aw: f32 = atlas_width as f32;
     let ah: f32 = atlas_height as f32;
 
+    let mut relief = LookupMap::default();
     for placed in &plan.placements {
         let [px, py] = placed.origin;
         let key = sorted_keys[placed.index];
@@ -147,6 +185,9 @@ pub fn build_atlas(
         }
         blit_tile(&mut rgba, atlas_width, px, py, tile);
         blit_depth(&mut depth_buf, atlas_width, px, py, tile);
+        if let Some(columns) = tmp_relief(tile) {
+            relief.insert(key, columns);
+        }
 
         uv_map.insert(
             key,
@@ -189,6 +230,7 @@ pub fn build_atlas(
         depth_texture_view,
         zdepth_bind_group,
         uv_map,
+        relief,
     }
 }
 
@@ -261,6 +303,28 @@ fn packing_order(keys: impl IntoIterator<Item = TileKey>) -> Vec<TileKey> {
 #[cfg(all(test, tests_render_s_z))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmp_cliff_uses_opaque_columns_above_the_diamond() {
+        let mut tile = TileImage {
+            width: 60, height: 90, offset_x: 0, offset_y: -60,
+            rgba: vec![0; 60*90*4], depth: vec![0; 60*90],
+        };
+        assert!(tmp_relief(&tile).is_none());
+        for x in 30..60 {
+            let edge = (x-30)/2;
+            for row in edge..edge+60 {
+                let i = row*60+x;
+                tile.rgba[i*4+3] = 255;
+                tile.depth[i] = 29-edge as u8;
+            }
+        }
+        let profile = tmp_relief(&tile).unwrap();
+        assert_eq!(profile[..30], [0;30]);
+        assert_eq!(profile[30..], [60;30]);
+        tile.rgba[4*(50*60+30)+3] = 0;
+        assert_eq!(tmp_relief(&tile).unwrap()[30], 9);
+    }
 
     /// Variants of one sub-tile pack in variant order whatever order the tile
     /// map hands them over, so the atlas layout is the same on every run.

@@ -44,7 +44,7 @@ const STARTERS: [(&str, &str); 2] = [
          ; with ; the game shows the original layout.\r\n\
          ;\r\n\
          ; The guide explains every part and key, and has a full sample:\r\n\
-         ; https://github.com/YuriPlanet/vera20k/blob/main/docs/interface-layout.md\r\n\
+         ; docs/interface-layout.md\r\n\
          ;\r\n\
          ; To try it, take away the ; at the start of the lines below. Every side\r\n\
          ; then gets the sidebar on the left and the command bar on top.\r\n\

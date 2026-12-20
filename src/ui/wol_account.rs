@@ -1,8 +1,7 @@
 //! VERA: the online login page's forms (docs/lobby-protocol.md "Accounts"):
-//! account sign-in and the account popups:
-//! Create Account and the mailed code that confirms it, Forgot
-//! Password's username and then its code and new password, and Delete
-//! Account's username or email and password. gamemd has no such dialog; the popups
+//! RedShift-5D beta signs up with a username and password. Keep the
+//! optional mail-based forms for lobbies with email verification.
+//! gamemd has no such dialog. The popups
 //! use the online Create Game box's art, field column, checkbox rows and
 //! buttons.
 
@@ -34,6 +33,8 @@ pub(crate) const POPUP: DialogResourceId = DialogResourceId(0x7FE8);
 
 /// A lobby player name's longest, in bytes.
 pub(crate) const NAME_LIMIT: usize = 24;
+/// The bundled lobby does not collect email or provide password recovery.
+pub(crate) const EMAIL_ACCOUNTS: bool = false;
 const EMAIL_LIMIT: usize = 254;
 const PASSWORD_MIN: usize = 8;
 pub(crate) const PASSWORD_LIMIT: usize = 64;
@@ -273,7 +274,7 @@ pub(crate) struct WolAccountForm {
     pub(crate) fields: Vec<AccountField>,
     /// The account it concerns, once the lobby has it (Verify, Reset).
     pub(crate) name: String,
-    /// Register's email and password, kept for the code that confirms them.
+    /// Only held while the registration or reset request is pending.
     email: String,
     password: String,
     /// The status line: what to do, what the form waits for or the lobby's
@@ -518,12 +519,14 @@ impl WolAccountForm {
 
     /// Create Account, its username prefilled.
     pub(crate) fn register(ui: &mut DialogController, name: &str) -> Self {
-        let fields = vec![
-            field(FieldKind::Name, "VERA:Username"),
-            field(FieldKind::Email, "VERA:Email"),
+        let mut fields = vec![field(FieldKind::Name, "VERA:Username")];
+        if EMAIL_ACCOUNTS {
+            fields.push(field(FieldKind::Email, "VERA:Email"));
+        }
+        fields.extend([
             field(FieldKind::Password, "VERA:Password"),
             field(FieldKind::Confirm, "VERA:ConfirmPassword"),
-        ];
+        ]);
         Self::popup(ui, FormKind::Register, fields, "VERA:RegisterPrompt", name)
     }
 
@@ -563,7 +566,11 @@ impl WolAccountForm {
     /// registered email, and its password to confirm it.
     pub(crate) fn delete(ui: &mut DialogController, name: &str) -> Self {
         let fields = vec![
-            field(FieldKind::NameOrEmail, "VERA:UsernameOrEmail"),
+            if EMAIL_ACCOUNTS {
+                field(FieldKind::NameOrEmail, "VERA:UsernameOrEmail")
+            } else {
+                field(FieldKind::Name, "VERA:Username")
+            },
             field(FieldKind::Password, "VERA:Password"),
         ];
         Self::popup(ui, FormKind::Delete, fields, "VERA:DeletePrompt", name)
@@ -632,7 +639,8 @@ impl WolAccountForm {
         match self.kind {
             FormKind::Register => {
                 let email = self.text(ui, FieldKind::Email);
-                (valid_name(&name) && valid_email(&email) && passwords_match()).then_some(
+                let email_ok = !EMAIL_ACCOUNTS || valid_email(&email);
+                (valid_name(&name) && email_ok && passwords_match()).then_some(
                     AccountRequest::Register {
                         name,
                         email,
@@ -653,7 +661,11 @@ impl WolAccountForm {
                 })
             }
             FormKind::Delete => {
-                let identifier = self.text(ui, FieldKind::NameOrEmail);
+                let identifier = if EMAIL_ACCOUNTS {
+                    self.text(ui, FieldKind::NameOrEmail)
+                } else {
+                    name
+                };
                 ((valid_name(&identifier) || valid_email(&identifier)) && valid_password(&password))
                     .then_some(AccountRequest::Delete {
                         identifier,
@@ -812,10 +824,8 @@ impl WolAccountForm {
         }
     }
 
-    /// The lobby answered the form's request. Register's success turns the
-    /// form into the code's, and Forgot's into the code and new password's;
-    /// a confirmed code or reset gives the sign-in; a deletion leaves the
-    /// form saying so; a refusal shows the lobby's message.
+    /// Registration signs in immediately unless a mail code is required.
+    /// A refusal leaves the form open with the lobby's message.
     pub(crate) fn answered(
         &mut self,
         ui: &mut DialogController,
@@ -825,6 +835,7 @@ impl WolAccountForm {
         let success = match answer {
             Ok(success) => success,
             Err(message) => {
+                self.password.clear();
                 self.set_message(message);
                 return None;
             }
@@ -836,6 +847,9 @@ impl WolAccountForm {
                     std::mem::take(&mut self.email),
                     std::mem::take(&mut self.password),
                 );
+                if email.is_empty() {
+                    return Some(AccountSignIn { name, password });
+                }
                 *self = Self::verify(ui, name, email, password);
                 None
             }
@@ -909,35 +923,28 @@ mod tests {
     fn create_account_needs_every_field_right_before_ok() {
         let mut ui = ui();
         let mut form = WolAccountForm::register(&mut ui, "");
-        type_into(
-            &mut ui,
-            &mut form,
-            &["Tanya", "tanya@example.com", "s3cret-pw", "s3cret-pX"],
-        );
+        type_into(&mut ui, &mut form, &["Tanya", "s3cret-pw", "s3cret-pX"]);
         assert!(!form.ok_enabled(&ui), "the passwords differ");
-        form.focus(&mut ui, 3);
+        form.focus(&mut ui, 2);
         form.edit_key(&mut ui, Key::Backspace);
         form.insert_text(&mut ui, "w");
         assert!(form.ok_enabled(&ui));
-        form.focus(&mut ui, 1);
-        form.edit_key(&mut ui, Key::End);
-        form.insert_text(&mut ui, " ");
-        assert!(form.ok_enabled(&ui), "a space never enters the email");
+        ui.set_text(POPUP, WolAccountForm::field_id(1), "short");
         ui.set_text(POPUP, WolAccountForm::field_id(2), "short");
-        ui.set_text(POPUP, WolAccountForm::field_id(3), "short");
         assert!(!form.ok_enabled(&ui), "under 8 characters");
     }
 
     #[test]
-    fn register_then_code_signs_in_with_the_registered_password() {
+    fn username_registration_signs_in_only_after_success() {
         let mut ui = ui();
         let mut form = WolAccountForm::register(&mut ui, "Tanya");
-        assert_eq!(form.focused(&ui), 1, "a typed username skips to the email");
-        type_into(
-            &mut ui,
-            &mut form,
-            &["", "tanya@example.com", "s3cret-pw", "s3cret-pw"],
+        assert_eq!(form.fields.len(), 3);
+        assert_eq!(
+            form.focused(&ui),
+            1,
+            "a typed username skips to the password"
         );
+        type_into(&mut ui, &mut form, &["", "s3cret-pw", "s3cret-pw"]);
         let Some(AccountFormAction::Send(AccountRequest::Register { name, .. })) =
             form.activate(&mut ui, FORM_OK)
         else {
@@ -945,21 +952,10 @@ mod tests {
         };
         assert_eq!(name, "Tanya");
         assert!(!form.ok_enabled(&ui), "OK waits for the answer");
-        assert_eq!(form.answered(&mut ui, Ok(AccountSuccess::Accepted)), None);
-        assert_eq!(form.kind, FormKind::Verify);
-        form.insert_text(&mut ui, "12a345");
-        assert!(!form.ok_enabled(&ui), "a code has six digits");
-        form.insert_text(&mut ui, "6");
-        assert_eq!(
-            form.activate(&mut ui, FORM_OK),
-            Some(AccountFormAction::Send(AccountRequest::Verify {
-                name: "Tanya".into(),
-                code: "123456".into(),
-            }))
-        );
-        assert_eq!(form.answered(&mut ui, Err("Wrong code.".into())), None);
-        assert_eq!(form.status, "Wrong code.");
-        form.activate(&mut ui, FORM_OK);
+        assert_eq!(form.answered(&mut ui, Err("Name taken.".into())), None);
+        assert_eq!(form.status, "Name taken.");
+        assert!(form.password.is_empty());
+        assert!(form.activate(&mut ui, FORM_OK).is_some());
         assert_eq!(
             form.answered(&mut ui, Ok(AccountSuccess::Accepted)),
             Some(AccountSignIn {
@@ -1002,16 +998,11 @@ mod tests {
     }
 
     #[test]
-    fn delete_accepts_a_long_registration_email_and_keeps_it_out_of_debug_output() {
-        let email = format!("{}+alias@example.com", "a".repeat(50));
+    fn username_delete_keeps_password_out_of_debug_output() {
         let mut ui = ui();
         let mut form = WolAccountForm::delete(&mut ui, "");
-        type_into(&mut ui, &mut form, &[&email, "correct-password"]);
-        assert_eq!(form.field_text(&ui, 0), email);
-        let action = form
-            .activate(&mut ui, FORM_OK)
-            .expect("valid email and password");
-        assert!(!format!("{action:?} {form:?}").contains(&email));
+        type_into(&mut ui, &mut form, &["Tanya", "correct-password"]);
+        let action = form.activate(&mut ui, FORM_OK).expect("valid credentials");
         assert!(!format!("{action:?} {form:?}").contains("correct-password"));
     }
 

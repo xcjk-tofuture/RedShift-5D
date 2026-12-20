@@ -181,6 +181,31 @@ impl Simulation {
         }
     }
 
+    /// In FPS mode a spent wing cannot take a new target. Move only the
+    /// designation, leaving aircraft on their original departure missions.
+    pub(crate) fn fps_mark_returning_strike(&mut self, owner: u64, target: u64) -> bool {
+        let Some(m) = self.substrate.airstrike_manager(owner) else { return false; };
+        if m.target == Some(target) || !m.busy || !m.aircraft.iter().any(|&id| {
+            self.substrate.entities.get(id).and_then(|a| a.ammo()).is_some_and(|a| a.current() == 0)
+        }) {
+            return false;
+        }
+        Self::airstrike_mark_target(&self.session, &mut self.substrate, owner, target);
+        self.substrate.airstrike_manager_mut(owner).unwrap().target = Some(target);
+        true
+    }
+
+    /// Only a different building marked during the previous sortie gets this
+    /// handoff. A re-click on the same building uses normal recharge instead.
+    pub(crate) fn fps_start_followup_strike(
+        &mut self, owner: u64, target: u64, rules: &RuleSet, effects: &mut FrameEffects<'_>,
+    ) -> bool {
+        let Some(m) = self.substrate.airstrike_manager(owner) else { return false; };
+        if m.busy || m.target != Some(target) { return false; }
+        self.airstrike_start(owner, target, rules, effects);
+        true
+    }
+
     fn airstrike_start(
         &mut self,
         owner: u64,

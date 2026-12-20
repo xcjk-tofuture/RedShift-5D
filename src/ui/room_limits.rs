@@ -29,6 +29,29 @@ impl Default for RoomLimits {
 pub(crate) const PLAYERS: TrackbarRange =
     TrackbarRange::new(2, NETWORK_PLAYER_SLOT_COUNT as i32, 1);
 
+/// LAN and Internet publish the same two kinds of room. The mode is
+/// committed only when the create dialog is confirmed.
+pub(crate) const MODES: [&str; 2] = ["精简模式", "战役模式"];
+
+pub(crate) fn mode_widgets(
+    caption: u16,
+    control: u16,
+    align: crate::ui::shell::geom::ShellAlign,
+) -> [NodeSpec; 2] {
+    [
+        NodeSpec::new(NodeKind::Button)
+            .id(caption.into())
+            .with(Prop::Text, Value::Text("游戏模式".into()))
+            .with(Prop::Align, Value::Int(align.0.into())),
+        NodeSpec::new(NodeKind::Combo)
+            .id(control.into())
+            .with(Prop::Items, Value::Items(MODES.map(str::to_owned).to_vec()))
+            .with(Prop::Selected, Value::Int(0))
+            .with(Prop::OpenAnywhere, Value::Bool(true))
+            .with(Prop::VisibleRows, Value::Int(2)),
+    ]
+}
+
 /// Where a Create Game box puts the two choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoomLimitsLayout {
@@ -54,11 +77,13 @@ pub(crate) fn widgets(limits: RoomLimits, players: u16, spectators: u16) -> [Nod
     [
         NodeSpec::new(NodeKind::Trackbar)
             .id(players.into())
+            .with(Prop::DisabledColor,Value::Rgba(vera20k_gui::Rgba(222,222,206,255)))
             .with(Prop::Min, Value::Int(PLAYERS.min))
             .with(Prop::Max, Value::Int(PLAYERS.max))
             .with(Prop::Pos, Value::Int(limits.players.into())),
         NodeSpec::new(NodeKind::Checkbox)
             .id(spectators.into())
+            .with(Prop::DisabledColor,Value::Rgba(vera20k_gui::Rgba(193,193,175,255)))
             .with(Prop::Checked, Value::Bool(limits.spectators))
             .label("VERA:AllowSpectators"),
     ]

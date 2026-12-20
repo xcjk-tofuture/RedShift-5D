@@ -9,9 +9,8 @@
 //! at `VoiceVolume`. Frames are copied unscaled, centered in the client area
 //! with the origin clamped at zero (`0x004328BD..0x00432A32`). VERA keeps
 //! that copy at gamemd's own window sizes and scales the movie to fit any
-//! other window, like the fitted shell ([`movie_rect`]). Only a bare
-//! Escape release (`Keyboard::Get() == 0x081B`) aborts; other keys and mouse
-//! buttons are consumed and ignored. Afterwards the screen is cleared again,
+//! other window, like the fitted shell ([`movie_rect`]). Campaign clips
+//! accept Escape or Space. Network scenarios require a majority vote. Afterwards the screen is cleared again,
 //! paused audio resumes, and the caller's dialog is recreated.
 
 use anyhow::Result;
@@ -135,6 +134,18 @@ impl FullscreenMovie {
     pub(crate) fn into_return(self) -> MovieReturn {
         self.return_to
     }
+    pub(crate) fn is_scenario_clip(&self) -> bool {
+        matches!(
+            self.return_to(),
+            MovieReturn::RunningScenario
+                | MovieReturn::CampaignStart(_)
+                | MovieReturn::CampaignLoaded(_)
+                | MovieReturn::CampaignResult(_)
+                | MovieReturn::CampaignVictory(_)
+                | MovieReturn::CampaignDefeat(_)
+        )
+    }
+
     pub(crate) fn return_to(&self) -> &MovieReturn {
         &self.return_to
     }

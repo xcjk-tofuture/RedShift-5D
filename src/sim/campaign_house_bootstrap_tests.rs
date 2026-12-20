@@ -702,6 +702,60 @@ fn authored_roles_receive_player_difficulty_and_credits_on_easy_and_hard() {
 }
 
 #[test]
+fn stock_campaign_shares_one_authored_house_without_extra_spawns() {
+    let stock = CampaignManifest::read(
+        "campaign.ini",
+        b"[Stage Start]\nMap=first.map\n[Roles Start]\nFPS1=One\nRTS=One\nFPS2=One\n".as_slice(),
+    )
+    .unwrap();
+    let start = AuthoredCampaignStart::from_stage(&stock.stages[0], 0, 1, Default::default())
+        .unwrap()
+        .with_stock_crew(vec![true, false, true], None, Default::default())
+        .unwrap();
+    let pilot = construct_authored_campaign(&start, Some(0));
+    let operator = construct_authored_campaign(&start, Some(1));
+    let owner = pilot.interner.get("One").unwrap();
+    assert_eq!(pilot.houses.len(), 3);
+    assert_eq!(pilot.houses.in_order().filter(|h| h.is_human()).count(), 1);
+    assert_eq!(pilot.session.current_house(), Some(owner));
+    assert_eq!(operator.session.current_house(), Some(owner));
+    for source in 0..3 {
+        assert_eq!(pilot.command_sender_owner(source), Some(owner));
+    }
+    assert_eq!(pilot.network_local_fps_source(), Some(0));
+    assert_eq!(operator.network_local_fps_source(), None);
+    assert!(pilot.network_fps_source(2));
+    assert!(!pilot.network_ai_operator(owner));
+    assert_eq!(pilot.state_hash(), operator.state_hash());
+}
+
+#[test]
+fn stock_campaign_ai_has_no_command_source_and_respects_the_four_pilot_limit() {
+    use crate::skirmish_launch::AiDifficulty;
+    let stock = CampaignManifest::read(
+        "campaign.ini",
+        b"[Stage Start]\nMap=first.map\n[Roles Start]\nFPS1=One\nFPS2=One\nFPS3=One\nFPS4=One\n".as_slice(),
+    )
+    .unwrap();
+    let mut start = AuthoredCampaignStart::from_stage(&stock.stages[0], 0, 1, Default::default())
+        .unwrap();
+    let ai = Some(AiDifficulty::Hard);
+    let crew = start.clone().with_stock_crew(vec![true; 4], ai, Default::default()).unwrap();
+    let world = construct_authored_campaign(&crew, Some(3));
+    assert!(world.network_ai_operator(world.interner.get("One").unwrap()));
+    assert_eq!(world.session.game_mode(), ScenarioGameMode::Wol);
+    assert!(world.is_campaign_mode(), "network commanders must respect mission triggers");
+    assert_eq!(world.network_local_fps_source(), Some(3));
+    assert_eq!(world.session.network_source_house(4), None);
+    assert!(start.clone().with_stock_crew(vec![true; 4], None, Default::default()).is_err());
+    start.roles.push(crate::map::campaign_manifest::CampaignRole {
+        name: "FPS5".into(),
+        house: "One".into(),
+    });
+    assert!(start.with_stock_crew(vec![true; 5], ai, Default::default()).is_err());
+}
+
+#[test]
 fn authored_campaign_local_source_changes_only_the_view() {
     let start = authored_start(1);
     let first = construct_authored_campaign(&start, Some(0));

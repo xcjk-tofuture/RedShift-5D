@@ -100,13 +100,15 @@ pub(super) fn created_channel(
 /// native's Create publishes instead.
 pub(super) fn ex_info(state: &AppState) -> String {
     let index = state.frontend.multiplayer_shell_runtime.scenario_index();
-    let scenario = state
-        .frontend
-        .scenario_catalog
-        .records()
-        .get(index)
-        .map(|record| record.file_name.clone())
-        .unwrap_or_default();
+    let scenario = if let Some(room) = state.match_state.session.campaign_room()
+        .filter(|room| room.is_stock())
+    {
+        format!("{}.MAP", room.stage())
+    } else {
+        state.frontend.scenario_catalog.records().get(index)
+            .map(|record| record.file_name.clone())
+            .unwrap_or_default()
+    };
     let (ai_players, observer_taken, observer_open) = slot_ex_info(&state.match_state.session);
     ExInfo {
         version: EX_INFO_VERSION,
@@ -218,6 +220,13 @@ pub(super) fn create_confirmed(
     let lobby_number = globals.lobby_number;
     let ex_info = ex_info(state);
     let mut channel = created_channel(&nickname, clan, limit, width, lobby_number, ex_info);
+    if state.frontend.stock_campaign_room {
+        channel.game_flags |= GAME_STOCK_CAMPAIGN;
+        channel.max_users = 5;
+        let mut info = channel.ex_info();
+        info.scenario.clear();
+        channel.ex_info = info.write();
+    }
     // VERA's online lobby names the room as its host typed.
     if let Some(name) = name {
         channel.name = name;

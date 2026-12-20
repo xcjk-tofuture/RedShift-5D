@@ -1,4 +1,4 @@
-# VERA20k configuration — copy to config.toml and adjust paths.
+# RedShift-5D configuration — copy to config.toml and adjust paths.
 # config.toml is gitignored because it contains machine-specific paths.
 
 [paths]
@@ -7,11 +7,11 @@
 ra2_dir = "C:/Westwood/RA2"
 # Optional external 3D asset directory containing `assets_3d/` and `assets_3d_parts/`.
 # Relative paths are resolved beside this config file.
-# assets_3d_dir = "C:/Westwood/Vera20k3DAssets"
-# Optional VERA.INI location (defaults to VERA20k's user data folder).
+# assets_3d_dir = "C:/Westwood/RedShift-5D-Assets"
+# Optional VERA.INI location (defaults to RedShift-5D's user data folder).
 # Relative paths are resolved beside this config file, outside the game folder.
 # settings_dir = "."
-# Optional mod to play with: the name of a folder in VERA20k's Mods folder,
+# Optional mod to play with: the name of a folder in RedShift-5D's Mods folder,
 # read on top of the game folder (docs/modding.md). Without it, the original game.
 # The game's Mods menu writes this line.
 # mod = "MyMod"

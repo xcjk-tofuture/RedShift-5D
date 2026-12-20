@@ -366,8 +366,7 @@ impl LiveService {
         }
     }
 
-    /// True when the lobby refused `back_to_room` (a lobby from before rooms
-    /// came back): the finish retries without it and the room is not kept.
+    /// True when the lobby refused room return or the match already closed.
     pub(super) fn finish_failed(
         &mut self,
         id: u64,
@@ -375,8 +374,11 @@ impl LiveService {
         now: Instant,
     ) -> bool {
         if failure == http::CommandFailure::AlreadyFinished {
+            let waiting = self.finishing.as_ref().is_some_and(|finish| {
+                finish.request_id == id && finish.payload["back_to_room"] == true
+            });
             self.finish_completed(id);
-            return false;
+            return waiting;
         }
         let Some(finish) = self
             .finishing

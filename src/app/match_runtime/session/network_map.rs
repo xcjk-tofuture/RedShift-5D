@@ -314,6 +314,11 @@ impl MatchSession {
             );
             let old = *previous;
             *previous = new_capacity;
+            if !mode.class.policy().shared_start_positions {
+                launch.options.host_rules.coop.crew_leaders.fill(0);
+                launch.options.host_rules.coop.ai_rows = 0;
+                launch.options.host_rules.coop.operator_rows = 0;
+            }
             launch.mode = mode;
             launch.selected_map_file = Some(file);
             (old, *observer_row, host_extra, new_capacity)
@@ -353,7 +358,16 @@ impl MatchSession {
                     || setup.opponents.iter().any(|ai| ai.raw_slot_index == row);
                 let retained = (several || Some(row) == observer_row)
                     && candidate.network_row_for_observer(row)
-                    || candidate.network_shares_bases() && held;
+                    || candidate.network_shares_bases() && held
+                    || held
+                        && setup
+                            .options
+                            .host_rules
+                            .coop
+                            .crew_leaders
+                            .iter()
+                            .any(|&key| key != 0)
+                        && setup.required_start_count() <= new_capacity as usize;
                 if Some(row) != local_row && !retained {
                     // Native's hidden eight-row suffix stays Open. Extended
                     // rows have no native slot and must remain closed until a
@@ -453,7 +467,22 @@ impl MatchSession {
         if let Some(row) =
             reserved.filter(|row| Some(*row) != local_row && i32::from(*row) > new_capacity)
         {
-            if !candidate.network_row_for_observer(row) {
+            if !candidate.network_row_for_observer(row)
+                && !candidate.network_setup().is_some_and(|launch| {
+                    launch
+                        .options
+                        .host_rules
+                        .coop
+                        .crew_leaders
+                        .iter()
+                        .any(|&key| key != 0)
+                        && (launch
+                            .humans
+                            .iter()
+                            .any(|human| human.raw_slot_index == Some(row))
+                            || launch.opponents.iter().any(|ai| ai.raw_slot_index == row))
+                })
+            {
                 removed.extend(candidate.set_network_row_kind(row, NetworkRowKind::Closed)?);
             }
         }

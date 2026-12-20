@@ -3406,6 +3406,16 @@ fn load_map_first_step(
                 fixed_art_ini,
                 native_rules_receipt,
             ) = prepared_rules.into_parts();
+            // Stock network missions use the active RA2/YR INI roots already
+            // included in the lobby's rules agreement. A YR install also
+            // contains RA2 maps, so successful archive lookup alone is not
+            // proof that the rules used for the new world match the process.
+            if startup.authored_campaign().is_some_and(|c| c.start.is_stock_mission()) {
+                anyhow::ensure!(
+                    loaded_rules.ra2() == crate::util::ra2_launch::enabled(),
+                    "campaign load switched the agreed RA2/YR rule profile"
+                );
+            }
             Ok(FreshMapLoadStep::Continue(FreshMapLoadContinuation::new(
                 "art-metadata",
                 move |services| {

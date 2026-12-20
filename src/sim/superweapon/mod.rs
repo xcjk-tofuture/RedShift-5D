@@ -2388,6 +2388,9 @@ pub struct SuperChargeLine {
     /// not the House's one shared charge. A radar or a battle lab provides a
     /// shared one, as its animations show.
     pub own: bool,
+    /// Captured with the timer so a renderer never mixes a later House
+    /// state with this building's position or a fog-memory snapshot.
+    pub ready_kind: Option<crate::rules::superweapon_type::SuperWeaponKind>,
 }
 
 /// Every countdown line `building_id` draws: one per Super its type provides
@@ -2447,10 +2450,20 @@ pub fn building_super_charges(
             // per-building list (or holds the native timer); otherwise the
             // line reports the House's one shared charge.
             let own = instance.building_charge_remaining(building_id, frame);
+            // The open SuperAnim slot may precede the actual charge. Also
+            // check the individual shot when two silos share a House.
+            let ready_kind = rules.super_weapon(name).filter(|sw| {
+                instance.is_active() && instance.is_ready() && instance.can_fire(sw)
+                    && own.is_none_or(|left| left == 0)
+                    && !sw.post_click && building.is_live_on_map()
+                    && !building.in_construction_bstate() && !building.building_down()
+                    && sim.building_operational_state(building_id, rules) == Some(true)
+            }).map(|sw| sw.kind);
             Some(SuperChargeLine {
                 super_id: id,
                 left: own.unwrap_or_else(|| instance.charge_remaining(frame)),
                 own: own.is_some(),
+                ready_kind,
             })
         })
         .collect()

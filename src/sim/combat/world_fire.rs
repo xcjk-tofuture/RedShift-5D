@@ -657,7 +657,7 @@ fn unit_fire_tail(
     rules: &RuleSet,
     effects: &mut FrameEffects<'_>,
 ) {
-    if world.fps_controlled_entity != Some(id) && unit_reaches_fire_update(world, id) {
+    if !world.fps_owns_steering(id) && unit_reaches_fire_update(world, id) {
         world.unit_fire_update_tail(
             id,
             fire_error.map_or(
@@ -668,7 +668,7 @@ fn unit_fire_tail(
             effects,
         );
     }
-    if world.fps_controlled_entity != Some(id)
+    if !world.fps_owns_steering(id)
         && let Some(entity) = world.substrate.entities.get(id)
     {
         let binary_frame = world.session.binary_frame();
@@ -1742,6 +1742,7 @@ pub(super) fn emit_admitted_fire(
             rof_weapon,
             burst.next_index(),
         );
+        let rof = world.pilot_tactical_rearm(snap.stable_id, rof);
         if let Some(entity) = world.substrate.entities.get_mut(snap.stable_id) {
             entity.rearm_after_fire(binary_frame as i32, rof);
             entity
@@ -2302,6 +2303,7 @@ pub(super) fn emit_admitted_fire(
         next_index,
     );
 
+    let rof = world.pilot_tactical_rearm(snap.stable_id, rof);
     // `0x006FF274..0x006FF2CB`, all on the firer: the burst step around GetROF,
     // then the rearm (`+0x2EC`) with GetROF's value, which a berserk firer
     // (`+0x298`) halves, signed and toward zero (`0x006FF28F..0x006FF29C`).
@@ -2909,7 +2911,7 @@ pub(crate) fn visit_fire(
     if matches!(
         visit,
         FireVisit::UnitTarget(id) | FireVisit::InfantryTarget(id)
-            if world.fps_controlled_entity == Some(id)
+            if world.fps_owns_steering(id)
     ) {
         return;
     }

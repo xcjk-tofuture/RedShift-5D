@@ -563,13 +563,9 @@ impl WolLoginState {
     /// VERA online: the page opens on the entry chooser, Play as Guest
     /// focused. The account form starts from the last account username, and
     /// so do the popups its buttons open; a numbered guest name of the last
-    /// visit is no account's and is dropped. `remembered` is the account
-    /// this computer signs in to without its password; it fills an empty
-    /// username. Otherwise `last`, the name of the last successful
-    /// sign-in (`[VERA] OnlineName=`), fills it, as the WOL persona file's
-    /// LastValid fills an empty nickname at WOL entry
-    /// (`0x0077B322..0x0077B399`). VERA: online visits never read that
-    /// file, so VERA.INI keeps the name instead.
+    /// visit is no account's and is dropped. Prefer the last successful
+    /// sign-in (`[VERA] OnlineName=`). When no name was saved, fall back
+    /// to a valid remembered sign-in for this lobby.
     pub(crate) fn open_online(
         cx: &mut LoginCx<'_>,
         remembered: Option<&str>,
@@ -582,11 +578,17 @@ impl WolLoginState {
         globals.password.clear();
         globals.remember = false;
         if globals.nickname.is_empty()
-            && let Some(name) = remembered.or(last.filter(|name| valid_name(name)))
+            && let Some(name) = last.filter(|name| valid_name(name)).or(remembered)
         {
             globals.nickname = name.to_owned();
         }
         build(cx.ui, LoginPolicy::ChooseEntry);
+        cx.ui.set_prop(
+            DIALOG,
+            FORGOT_PASSWORD,
+            Prop::Enabled,
+            Value::Bool(crate::ui::wol_account::EMAIL_ACCOUNTS),
+        );
         focus_choice(cx.ui, PLAY_AS_GUEST);
         let state = Self {
             policy: LoginPolicy::ChooseEntry,
@@ -1389,7 +1391,7 @@ mod tests {
         let mut login = WolLoginState::open_online(&mut page.cx(), None, None);
         login.activate(&mut page.cx(), SIGN_IN_AND_PLAY);
         login.activate(&mut page.cx(), CREATE_ACCOUNT);
-        let rects = wol_account_form_layout_on(POPUP_AREA, 4, crate::ui::shell::geom::RETAIL_SCALE);
+        let rects = wol_account_form_layout_on(POPUP_AREA, 3, crate::ui::shell::geom::RETAIL_SCALE);
         let root = page.ui.root_in(POPUP).unwrap();
         page::sync_rects(page.ui.gui_mut(), root, |id| {
             WolAccountForm::rect_of(&rects, id)
@@ -1470,9 +1472,9 @@ mod tests {
         login.edit_key(&mut page.cx(), Key::BackTab);
         login.insert_text(&mut page.cx(), " 2!");
         assert_eq!(login.online_name(&page.ui), "Boris2");
+        assert!(!login.button_enabled(&page.ui, FORGOT_PASSWORD));
         for (button, kind) in [
             (CREATE_ACCOUNT, FormKind::Register),
-            (FORGOT_PASSWORD, FormKind::Forgot),
             (DELETE_ACCOUNT, FormKind::Delete),
         ] {
             assert!(login.button_enabled(&page.ui, button));
@@ -1607,7 +1609,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_online_name_fills_an_empty_login_after_a_remembered_account() {
+    fn last_successful_username_precedes_a_different_remembered_account() {
         // The last sign-in's name comes back in the sign-in form; gamemd's
         // Login is no button of this page.
         let mut page = Page::new(WolAccountGlobals::default(), Vec::new());
@@ -1617,10 +1619,10 @@ mod tests {
         login.activate(&mut page.cx(), SIGN_IN_AND_PLAY);
         let form = login.form.as_ref().unwrap();
         assert!(!form.remembered && form.field_text(&page.ui, 0) == "Boris");
-        // A remembered account still comes first.
+        // An older remembered account does not replace the last name.
         page.globals = WolAccountGlobals::default();
         WolLoginState::open_online(&mut page.cx(), Some("Tanya"), Some("Boris"));
-        assert_eq!(page.globals.nickname, "Tanya");
+        assert_eq!(page.globals.nickname, "Boris");
         // A name typed earlier this run stays, and a saved name the lobby
         // would refuse fills nothing.
         page.globals = WolAccountGlobals {

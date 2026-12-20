@@ -799,7 +799,7 @@ pub(super) fn render_shell_frame(
 const CLEAR_DEPTH: wgpu::LoadOp<f32> = wgpu::LoadOp::Clear(1.0);
 
 /// A shell pass over `color` and `depth`, each cleared or kept as given.
-fn begin_shell_pass<'e>(
+pub(super) fn begin_shell_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     label: &'static str,
     color: &wgpu::TextureView,

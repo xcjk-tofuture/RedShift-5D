@@ -22,6 +22,7 @@ use super::{SHELL_PREVIEW_SURFACE_DEPTH, START_MARKER_OFFSET_X, START_MARKER_OFF
 
 pub(crate) struct SkirmishPreviewTexture {
     pub selected_map_idx: usize,
+    campaign_key: Option<String>,
     pub texture: BatchTexture,
     /// The size the preview box fits: the texture's own, or for VERA's
     /// picture of the map the size of the map's own preview whose place it
@@ -77,6 +78,7 @@ impl SkirmishPreviewTexture {
             (state.renderer.batch_renderer).create_texture(gpu, &source.rgba, width, height);
         Some(Self {
             selected_map_idx: usize::MAX,
+            campaign_key: None,
             texture,
             width,
             height,
@@ -273,6 +275,7 @@ pub(super) fn selected_preview_texture_is_current(
             // generated image standing in for the chooser's own thumbnail.
             cached.setup_preview_generation.is_none()
                 && cached.received_preview.is_none()
+                && cached.campaign_key.is_none()
                 && cached.selected_map_idx == selected_map_idx
                 && cached.hd_setting == state.hd_map_previews()
                 && cached
@@ -438,7 +441,7 @@ pub(super) fn preview_map_idx(state: &AppState) -> Option<usize> {
         .as_ref()
         .filter(|_| shell.random_map_setup_modal.is_none() && shell.saved_seed_browser.is_none());
     // A saved seed has no picture until the generator runs.
-    if chooser.is_some_and(|modal| modal.random_maps_selected()) {
+    if chooser.is_some_and(|modal| modal.random_maps_selected() || modal.is_campaign()) {
         return None;
     }
     chooser
@@ -459,11 +462,130 @@ pub(super) fn ensure_selected_preview_texture(state: &mut AppState, preview_box:
     if ensure_random_map_setup_preview_texture(state) {
         return;
     }
+    if ensure_campaign_preview_texture(state, true) {
+        return;
+    }
     let Some(selected_map_idx) = preview_map_idx(state) else {
         state.frontend.skirmish_preview_texture = None;
         return;
     };
     ensure_map_preview_texture(state, selected_map_idx, preview_box);
+}
+
+fn campaign_thumbnail(
+    root: &Path,
+    file: &str,
+    assets: &AssetManager,
+) -> Option<DecodedPreview> {
+    // Load the same local winner the campaign agreement uses, including
+    // loose-map overrides. Never borrow a skirmish catalog index.
+    let loaded = crate::map::source::load_network_map_ini(root, file, assets).ok()?;
+    if let Some(preview) = decode_preview_from_ini(&loaded.ini, file)
+        && preview.width > 1 && preview.height > 1
+        && preview.rgba.chunks_exact(4).any(|pixel| pixel != &preview.rgba[..4])
+    {
+        return Some(preview);
+    }
+    let map = crate::map::map_file::MapFile::from_ini(loaded.ini).ok()?;
+    crate::map::theater::campaign_terrain_preview(&map, assets)
+}
+
+#[cfg(all(test, tests_app_frontend))]
+mod campaign_tests {
+    use super::*;
+
+    #[test]
+    fn campaign_maps_have_distinct_local_terrain_previews_in_both_editions() {
+        use crate::assets::asset_manager::MediaArchiveMode;
+        use crate::util::ini_roots::IniRoots;
+        let Some(root) = std::env::var_os("RA2_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        for ra2 in [false,true] {
+            let assets=if ra2 {
+                AssetManager::with_mod_and_ares(&root,None,MediaArchiveMode::CdWildcard,
+                    Default::default(),&crate::util::archive_names::ArchiveNames::ra2())
+                    .unwrap().with_selected_ini_roots(IniRoots::ra2())
+            } else {
+                AssetManager::new(&root,MediaArchiveMode::STOCK_DIGITAL).unwrap()
+            };
+            let missions = crate::rules::retail_sources::select_ini(
+                &assets, assets.ini_roots().mission(),
+            ).unwrap();
+            let mut previous = None;
+            for prefix in ["ALL01", "SOV01", "SOV02"] {
+                let name = missions.ini.section_names().into_iter()
+                    .map(|s| s.to_ascii_uppercase())
+                    .find(|s| s.starts_with(prefix) && s.ends_with(".MAP")).unwrap();
+                let image = campaign_thumbnail(&root, &name, &assets).unwrap_or_else(|| panic!("missing preview for {name}"));
+                let loaded = crate::map::source::load_network_map_ini(&root, &name, &assets).unwrap();
+                let map = crate::map::map_file::MapFile::from_ini(loaded.ini).unwrap();
+                let terrain = crate::map::theater::campaign_terrain_preview(&map, &assets)
+                    .expect("mission without an embedded thumbnail needs a radar image");
+                assert!(terrain.rgba.chunks_exact(4).any(|p| p != &terrain.rgba[..4]));
+                assert!(image.width > 1 && image.height > 1);
+                assert_ne!(previous.as_ref(), Some(&image), "{name}");
+                previous = Some(image);
+            }
+        }
+    }
+}
+
+/// Returns true when the campaign owns this box, even if the highlighted
+/// mission disappeared or a search temporarily has no rows.
+pub(super) fn ensure_campaign_preview_texture(state: &mut AppState, chooser: bool) -> bool {
+    let file = if chooser {
+        let Some(modal) = state.frontend.skirmish_shell_state.choose_map_modal.as_ref()
+            .filter(|modal| modal.is_campaign()) else { return false };
+        modal.campaign_file()
+    } else {
+        if !state.match_state.session.campaign_room().is_some_and(|room| room.is_stock()) {
+            return false;
+        }
+        let session=&state.match_state.session;
+        if !session.host() && crate::app::shell_network_setup::campaign_room::local_map_verified(session)!=Some(true) {
+            state.frontend.skirmish_preview_texture=None;
+            return true;
+        }
+        crate::app::shell_network_setup::campaign_room::stock_file(state)
+    };
+    let (Some(file), Some(root), Some(assets)) =
+        (file, state.ra2_dir(), state.process_assets.manager())
+    else {
+        state.frontend.skirmish_preview_texture = None;
+        return true;
+    };
+    let (source,effective) = if chooser { ("","") } else {
+        state.match_state.session.campaign_room().map(crate::app::shell_network_setup::campaign_room::online_agreement).unwrap_or_default()
+    };
+    let key = format!("{}|{:?}|{}|{}|{source}|{effective}", root.display(), assets.mod_dir(), assets.ini_roots().mission(), file);
+    if state.frontend.skirmish_preview_texture.as_ref()
+        .is_some_and(|texture| texture.campaign_key.as_ref() == Some(&key))
+    {
+        return true;
+    }
+    let cached = state.frontend.campaign_thumbnails.iter().find(|(name, _)| name == &key);
+    let source = if let Some((_, preview)) = cached {
+        preview.clone()
+    } else {
+        let preview = campaign_thumbnail(root, file, assets);
+        // The GPU keeps only the displayed mission. Retain up to eight small
+        // CPU previews so keyboard browsing and guest refreshes don't reparse.
+        let cache = &mut state.frontend.campaign_thumbnails;
+        if preview.as_ref().is_none_or(|p| p.rgba.len() <= 4 * 1024 * 1024) {
+            cache.truncate(7);
+            cache.push_front((key.clone(), preview.clone()));
+        }
+        preview
+    };
+    state.frontend.skirmish_preview_texture = source
+        .and_then(|preview| SkirmishPreviewTexture::upload(state, preview))
+        .map(|texture| SkirmishPreviewTexture {
+            campaign_key: Some(key),
+            briefing: OnceCell::from(None),
+            ..texture
+        });
+    true
 }
 
 /// Shared map preview cache used by offline and network setup/chooser pages,
@@ -532,6 +654,7 @@ pub(super) fn ensure_map_preview_texture(
         let texture = picture_texture(state, &picture, (fitted.w, fitted.h));
         state.frontend.skirmish_preview_texture = Some(SkirmishPreviewTexture {
             selected_map_idx,
+            campaign_key: None,
             texture,
             width: fit_w,
             height: fit_h,

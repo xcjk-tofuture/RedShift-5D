@@ -57,16 +57,6 @@ pub enum FpsBorisWeaponMode {
     LaserAirstrike,
 }
 
-/// The FPS weapon mode toggled by `R` on the Boomer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FpsBoomerWeaponMode {
-    /// The ordinary torpedo weapon.
-    #[default]
-    Torpedo,
-    /// The spawn-manager cruise-missile volley.
-    CruiseMissile,
-}
-
 /// One player-visible poison cloud left by a `VIRUS` kill.
 #[derive(Debug, Clone, Default)]
 pub struct FpsVirusCloud {
@@ -98,7 +88,8 @@ pub struct FpsVirusCloud {
 #[derive(Debug, Clone, Default)]
 pub struct FpsSovYuriModeState {
     pub boris_mode: BTreeMap<u64, FpsBorisWeaponMode>,
-    pub boomer_mode: BTreeMap<u64, FpsBoomerWeaponMode>,
+    // Latest valid follow-up only, with the original force-fire choice.
+    pub(super) pending_boris: BTreeMap<u64, (u64, bool)>,
     pub mastermind_overload_tick: BTreeMap<u64, u32>,
     pub disk_hover_tick: BTreeMap<u64, u32>,
     pub virus_clouds: Vec<FpsVirusCloud>,
@@ -150,7 +141,6 @@ pub struct FpsSovYuriAim {
 }
 
 const IVAN_PLANT_RANGE_CELLS: f32 = 3.5;
-const TRANSPORT_INTERACT_RANGE_CELLS: f32 = 3.5;
 const ENGINEER_INTERACT_RANGE_CELLS: f32 = 3.5;
 
 const VIRUS_CLOUD_TICKS: u32 = 300;
@@ -373,8 +363,20 @@ pub fn fps_sov_yuri_interact_f(
         "SHK" => interact_tesla_trooper(sim, id, rules, overlay_registry, effects),
         "IVAN" | "CIVAN" => interact_ivan(sim, id, &aim, rules),
         "HARV" | "SMIN" => interact_war_miner(sim, id, rules, overlay_registry, effects),
-        "HTK" | "FLAKT" | "SAPC" | "YAPC" => {
-            interact_transport(sim, id, &aim, rules, overlay_registry, effects)
+        "HTK" | "FLAKT" | "SAPC" | "YHVR" | "YAPC"
+            if object_of(sim, id, rules).is_some_and(|obj| obj.passengers > 0) =>
+        {
+            // Use the same admission, distance and load-only behavior as the
+            // shared driver dispatch. Boarding never transfers the camera.
+            let out = super::fps_units_allied::fps_allied_interact_f(
+                sim, id, aim.target_id, aim.cell, rules, overlay_registry, effects,
+            );
+            FpsSovYuriOutcome {
+                consumed: out.consumed,
+                message: out.message,
+                tracer: out.tracer,
+                new_attached_id: out.new_attached_id,
+            }
         }
         "INIT" => interact_initiate(sim, id, rules, overlay_registry, effects),
         "ENGI" => interact_engineer(sim, id, &aim, rules, overlay_registry, effects),
@@ -526,77 +528,6 @@ fn interact_war_miner(
         }
         Err(message) => FpsSovYuriOutcome::consumed(message),
     }
-}
-
-/// Transport (`HTK`/`FLAKT`/`SAPC`/`YAPC`) F: board the aimed or nearest
-/// friendly passenger, else start the clean unload path when cargo is present.
-fn interact_transport(
-    sim: &mut Simulation,
-    id: u64,
-    aim: &FpsSovYuriAim,
-    rules: &RuleSet,
-    overlay_registry: Option<&OverlayTypeRegistry>,
-    effects: &mut FrameEffects<'_>,
-) -> FpsSovYuriOutcome {
-    let (cargo_count, carrier_owner) = {
-        let Some(carrier) = sim.substrate.entities.get(id) else {
-            return FpsSovYuriOutcome::consumed("运输单位已失效");
-        };
-        (
-            carrier
-                .passenger_role()
-                .cargo()
-                .map_or(0, |cargo| cargo.count()),
-            carrier.owner(),
-        )
-    };
-    let eligible = |entity: &GameEntity| {
-        matches!(
-            entity.category(),
-            EntityCategory::Infantry | EntityCategory::Unit
-        ) && is_ally(sim, carrier_owner, entity.owner())
-    };
-    let aimed = aimed_live(sim, aim, |entity| {
-        eligible(entity) && entity.passenger_role().inside_transport_id().is_none()
-    });
-    let target = aimed.or_else(|| {
-        nearest_live_in_range(sim, rules, id, TRANSPORT_INTERACT_RANGE_CELLS, |entity| {
-            eligible(entity) && entity.passenger_role().inside_transport_id().is_none()
-        })
-    });
-    if let Some(passenger) = target {
-        let arm = match sim
-            .substrate
-            .entities
-            .get(passenger)
-            .map(GameEntity::category)
-        {
-            Some(EntityCategory::Infantry) => crate::sim::passenger::BoardingArm::InfantryTransport,
-            Some(EntityCategory::Unit) => crate::sim::passenger::BoardingArm::UnitTransport,
-            _ => {
-                return FpsSovYuriOutcome::consumed("该单位无法登上运输载具");
-            }
-        };
-        if crate::sim::passenger::board_passenger(
-            sim,
-            rules,
-            passenger,
-            id,
-            arm,
-            overlay_registry,
-            effects,
-        ) {
-            let mut outcome = FpsSovYuriOutcome::consumed("乘客已登车");
-            outcome.new_attached_id = Some(passenger);
-            return outcome;
-        }
-        return FpsSovYuriOutcome::consumed("乘客无法登车");
-    }
-    if cargo_count == 0 {
-        return FpsSovYuriOutcome::silent();
-    }
-    fps_transport_unload(sim, id, rules, overlay_registry, effects);
-    FpsSovYuriOutcome::consumed(format!("正在卸下 {cargo_count} 名乘客"))
 }
 
 fn fps_transport_unload(
@@ -804,7 +735,7 @@ fn interact_suicide(
 // R key: special switch / RTB dispatcher
 // ---------------------------------------------------------------------------
 
-/// `R` on the piloted unit: Boris and Boomer weapon switches, War Miner RTB,
+/// `R` on the piloted unit: Boris weapon switch, War Miner RTB,
 /// or the transports' Unload-All hotkey.
 pub fn fps_sov_yuri_special_r(
     sim: &mut Simulation,
@@ -826,6 +757,7 @@ pub fn fps_sov_yuri_special_r(
             };
             let next_mode = *mode;
             if next_mode == FpsBorisWeaponMode::Rifle {
+                state.pending_boris.remove(&id);
                 sim.airstrike_clear_target(id, rules, effects);
             }
             FpsSovYuriOutcome::consumed(match next_mode {
@@ -834,17 +766,6 @@ pub fn fps_sov_yuri_special_r(
             })
         }
         "HARV" => war_miner_return_to_refinery(sim, id, rules, overlay_registry, effects),
-        "BSUB" => {
-            let mode = state.boomer_mode.entry(id).or_default();
-            *mode = match mode {
-                FpsBoomerWeaponMode::Torpedo => FpsBoomerWeaponMode::CruiseMissile,
-                FpsBoomerWeaponMode::CruiseMissile => FpsBoomerWeaponMode::Torpedo,
-            };
-            FpsSovYuriOutcome::consumed(match mode {
-                FpsBoomerWeaponMode::Torpedo => "雷鸣潜艇：鱼雷",
-                FpsBoomerWeaponMode::CruiseMissile => "雷鸣潜艇：巡航导弹",
-            })
-        }
         "HTK" | "FLAKT" | "SAPC" | "YAPC" => {
             let count = sim
                 .substrate
@@ -997,6 +918,28 @@ pub(crate) fn fps_step_all_boris_airstrike_ranges(
     for id in active_owners {
         let _ = fps_step_boris_airstrike_range(sim, id, rules, effects);
     }
+    if sim.fps_sov_yuri_state.pending_boris.is_empty() {
+        return;
+    }
+    let mut pending = std::mem::take(&mut sim.fps_sov_yuri_state.pending_boris);
+    pending.retain(|&id, &mut (target, force)| {
+        if !sim.fps_boris_is_airstrike_mode(id) || sim.airstrike_target(id) != Some(target) {
+            return false;
+        }
+        let valid = sim.substrate.entities.get(id).is_some_and(|owner| {
+            owner.lifecycle.object_alive() && !owner.lifecycle.in_limbo()
+                && owner.health.current() > 0 && owner.airstrike_link() == Some(id)
+                && sim.substrate.entities.get(target).is_some_and(|t| {
+                    !t.lifecycle.in_limbo() && (force || !is_ally(sim, owner.owner(), t.owner()))
+                })
+        });
+        if !valid {
+            sim.airstrike_clear_target(id, rules, effects);
+            return false;
+        }
+        !sim.fps_start_followup_strike(id, target, rules, effects)
+    });
+    sim.fps_sov_yuri_state.pending_boris = pending;
 }
 
 /// Boris' Left Click in `LaserAirstrike` mode: lock the aimed enemy building
@@ -1005,7 +948,7 @@ pub(crate) fn fps_step_all_boris_airstrike_ranges(
 /// mode this returns `None` so the ordinary `AKM` bullet fires.
 pub fn fps_boris_laser_airstrike(
     sim: &mut Simulation,
-    state: &FpsSovYuriModeState,
+    state: &mut FpsSovYuriModeState,
     id: u64,
     aim: FpsSovYuriAim,
     rules: &RuleSet,
@@ -1063,6 +1006,16 @@ pub fn fps_boris_laser_airstrike(
     if !linked {
         return Some(FpsSovYuriOutcome::consumed("当前无法呼叫空袭"));
     }
+    if state.pending_boris.get(&id).is_some_and(|&(next, _)| next == target)
+        && sim.airstrike_target(id) == Some(target)
+    {
+        return Some(FpsSovYuriOutcome::silent());
+    }
+    if sim.fps_mark_returning_strike(id, target) {
+        state.pending_boris.insert(id, (target, aim.force_fire));
+        return Some(FpsSovYuriOutcome::consumed("已标记下一目标，机群返航后自动出击"));
+    }
+    state.pending_boris.remove(&id);
     sim.airstrike_detonation(id, Some(target), rules, effects);
     // The continuous beam and target tint are drawn from `airstrike`, not
     // from a one-frame FPS tracer: keep the fake straight-line flash out of
@@ -1074,8 +1027,33 @@ pub fn fps_boris_laser_airstrike(
 // Spawn-manager missiles (V3, Dreadnought, Boomer)
 // ---------------------------------------------------------------------------
 
-/// Fire the aimed missile volley of a `V3`, `DRED`/`DREAD` or a Boomer in
-/// `CruiseMissile` mode.
+/// Direct-fire range, including the half-cell tolerance at the aimed cell's
+/// edge. Preserve the native projectile's line-of-fire and elevation checks.
+pub(crate) fn fps_launcher_weapon(
+    sim: &Simulation,
+    id: u64,
+    rules: &RuleSet,
+) -> Option<WeaponType> {
+    let entity = sim.substrate.entities.get(id)?;
+    let object = sim.object_type(entity.type_ref(), rules)?;
+    let weapon = if object.id.eq_ignore_ascii_case("BSUB") {
+        combat_weapon::secondary_for_tier(object, entity.veterancy.rank())
+            .and_then(|name| rules.weapon(name))
+            .or_else(|| primary_weapon(entity, object, rules))
+    } else {
+        primary_weapon(entity, object, rules)
+    }?;
+    let mut weapon = weapon.clone();
+    if weapon.range_leptons >= 0 {
+        weapon.range_leptons = ((weapon.range_leptons as f32 + 128.) * sim.fps_range_mult())
+            .round() as i32;
+    }
+    // Same close-range policy as the existing direct-control fire gate.
+    weapon.minimum_range_leptons = 0;
+    Some(weapon)
+}
+
+/// Fire a rack already selected by the direct-control weapon resolver.
 ///
 /// The parent's `SpawnManagerState` owns the pool: the docked `ReadyDocked`
 /// slots are the available rounds, the slot timers enforce
@@ -1087,7 +1065,6 @@ pub fn fps_boris_laser_airstrike(
 /// `slots()`, never an invented count.
 pub fn fps_try_fire_spawner_missiles(
     sim: &mut Simulation,
-    state: &FpsSovYuriModeState,
     id: u64,
     aim: FpsSovYuriAim,
     rules: &RuleSet,
@@ -1097,38 +1074,8 @@ pub fn fps_try_fire_spawner_missiles(
     let upper = type_name(sim, id)?;
     let expected_type = match upper.as_str() {
         "V3" => "V3ROCKET",
-        "DRED" | "DREAD" => "DMISL",
-        "BSUB" => {
-            let cruise_mode = state.boomer_mode.get(&id).copied().unwrap_or_default()
-                == FpsBoomerWeaponMode::CruiseMissile;
-            let non_water_aim = aim
-                .target_id
-                .and_then(|tid| sim.substrate.entities.get(tid))
-                .is_some_and(|ent| {
-                    ent.category() == EntityCategory::Structure
-                        || !sim
-                            .object_type(ent.type_ref(), rules)
-                            .is_some_and(|o| o.naval || o.underwater)
-                })
-                || aim
-                    .cell
-                    .or_else(|| {
-                        aim.world.map(|[wx, _, wz]| {
-                            (wx.max(0.0).floor() as u16, wz.max(0.0).floor() as u16)
-                        })
-                    })
-                    .is_some_and(|(rx, ry)| {
-                        sim.resolved_terrain.as_ref().is_some_and(|t| {
-                            t.cell(rx, ry).is_some_and(|c| {
-                                c.land_type != crate::rules::terrain_rules::LandType::Water as u8
-                            })
-                        })
-                    });
-            if !cruise_mode && !non_water_aim {
-                return None;
-            }
-            "CMISL"
-        }
+        "DRED" | "DREAD" | "VLAD" => "DMISL",
+        "BSUB" => "CMISL",
         _ => return None,
     };
     let Some(target) = aim_target_kind(&aim) else {
@@ -1142,18 +1089,19 @@ pub fn fps_try_fire_spawner_missiles(
         let Some(entity) = sim.substrate.entities.get(id) else {
             return None;
         };
-        let is_moving = crate::sim::movement::motion_query::is_moving(entity) == Some(true)
-            || crate::sim::movement::motion_query::is_moving_now(
-                entity,
-                crate::sim::movement::SpeedRules::new(rules, &sim.interner, &sim.houses),
-                binary_frame,
-            );
-        let obj = sim.object_type(entity.type_ref(), rules);
-        let max_range_cells = obj
-            .and_then(|o| primary_weapon(entity, o, rules))
-            .map_or(f32::INFINITY, |w| {
-                ((w.range_leptons as f32 / 256.0) + 0.5) * sim.fps_range_mult()
-            });
+        let is_moving = if sim.is_network_hero(id) {
+            sim.fps_is_walking(id)
+        } else {
+            crate::sim::movement::motion_query::is_moving(entity) == Some(true)
+                || crate::sim::movement::motion_query::is_moving_now(
+                    entity,
+                    crate::sim::movement::SpeedRules::new(rules, &sim.interner, &sim.houses),
+                    binary_frame,
+                )
+        };
+        let max_range_cells = fps_launcher_weapon(sim, id, rules)
+            .filter(|w| w.range_leptons >= 0)
+            .map_or(f32::INFINITY, |w| w.range_leptons as f32 / 256.0);
         let target_xy = match target {
             crate::sim::combat::TargetKind::Entity(tid) => sim.substrate.entities.get(tid).map(|e| {
                 (
@@ -1204,14 +1152,11 @@ pub fn fps_try_fire_spawner_missiles(
     if !pool_name.eq_ignore_ascii_case(expected_type) {
         return None;
     }
-    if ready == 0 || mode == SpawnManagerMode::Returning {
-        // Reloading: keep the HUD quiet instead of narrating the dock timer.
-        return Some(FpsSovYuriOutcome::silent());
+    if ready == 0 || mode != SpawnManagerMode::Idle || timer_left > 0 {
+        // A repeated click cannot redirect a live volley, spend the next
+        // reload or flicker the firing animation while all slots are empty.
+        return Some(FpsSovYuriOutcome::default());
     }
-    if timer_left > 0 {
-        return Some(FpsSovYuriOutcome::silent());
-    }
-    let prev_mode = mode;
     if let Some(manager) = sim
         .substrate
         .entities
@@ -1228,7 +1173,7 @@ pub fn fps_try_fire_spawner_missiles(
         .get(id)
         .and_then(|entity| entity.spawn_manager.as_ref())
         .is_some_and(|manager| manager.count_docked_spawns() < ready);
-    if prev_mode == SpawnManagerMode::Idle && !launched_first {
+    if !launched_first {
         if let Some(manager) = sim
             .substrate
             .entities
@@ -1246,11 +1191,10 @@ pub fn fps_try_fire_spawner_missiles(
         .and_then(|entity| entity.spawn_manager.as_ref())
         .map_or(ready, |manager| manager.count_docked_spawns());
     let launched = ready.saturating_sub(after);
-    let msg = if launched > 0 {
-        format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）")
-    } else {
-        format!("待发 {ready}/{slots_len}")
-    };
+    if launched == 0 {
+        return Some(FpsSovYuriOutcome::default());
+    }
+    let msg = format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）");
     // The launched `V3ROCKET`/`DMISL`/`CMISL` entities are the visible
     // projectiles; a straight line from the launcher to the target would
     // draw over the real flight.
@@ -2241,6 +2185,7 @@ OverloadFrames=30,60,60,60\n\
 10=SUB\n\
 11=SMIN\n\
 12=MIND\n\
+13=VLAD\n\
 [BuildingTypes]\n\
 0=TESLA\n\
 1=NAPULS\n\
@@ -2366,6 +2311,15 @@ SpawnsNumber=1\n\
 SpawnRegenRate=300\n\
 SpawnReloadRate=60\n\
 Primary=V3Launcher\n\
+[VLAD]\n\
+Strength=800\n\
+Armor=heavy\n\
+Speed=4\n\
+Spawns=DMISL\n\
+SpawnsNumber=2\n\
+SpawnRegenRate=300\n\
+SpawnReloadRate=80\n\
+Primary=Torpedo\n\
 [DRED]\n\
 Strength=800\n\
 Armor=heavy\n\
@@ -2451,7 +2405,8 @@ CanOccupyFire=yes\n\
 Strength=250\n\
 Armor=light\n\
 Speed=6\n\
-Passengers=5\n\
+Passengers=12\n\
+SizeLimit=6\n\
 [DISK]\n\
 Strength=400\n\
 Armor=light\n\
@@ -2706,7 +2661,7 @@ Inviso=yes\n\
     }
 
     #[test]
-    fn boris_and_boomer_r_toggle_their_weapon_modes() {
+    fn only_boris_changes_weapon_with_r() {
         let (mut sim, rules) = fixture();
         let boris = spawn(&mut sim, &rules, "BORIS", "Americans", 10, 10);
         let boomer = spawn(&mut sim, &rules, "BSUB", "Russians", 12, 10);
@@ -2735,11 +2690,8 @@ Inviso=yes\n\
             None,
             &mut FrameEffects::default(),
         );
-        assert!(out.consumed);
-        assert_eq!(
-            state.boomer_mode.get(&boomer),
-            Some(&FpsBoomerWeaponMode::CruiseMissile)
-        );
+        assert!(!out.consumed);
+        assert!(out.message.is_none());
     }
 
     #[test]
@@ -2806,7 +2758,13 @@ Inviso=yes\n\
             &mut FrameEffects::default(),
         );
         assert!(out.consumed);
-        assert_eq!(out.new_attached_id, Some(gi));
+        assert_eq!(out.new_attached_id, None);
+        assert!(sim.substrate.entities.get(gi).unwrap().lifecycle.in_limbo(), "{out:?}");
+        let miss = fps_sov_yuri_interact_f(
+            &mut sim, &mut state, apc, FpsSovYuriAim::default(), &rules, None,
+            &mut FrameEffects::default(),
+        );
+        assert!(miss.consumed);
         assert!(sim.substrate.entities.get(gi).unwrap().lifecycle.in_limbo());
         assert_eq!(
             sim.substrate
@@ -2951,7 +2909,6 @@ Inviso=yes\n\
         let (mut sim, rules) = fixture();
         let dread = spawn(&mut sim, &rules, "DRED", "Americans", 10, 10);
         let target = spawn(&mut sim, &rules, "MTNK", "Russians", 12, 10);
-        let state = FpsSovYuriModeState::default();
         let slots = sim
             .substrate
             .entities
@@ -2965,7 +2922,6 @@ Inviso=yes\n\
         assert_eq!(slots, 2);
         let out = fps_try_fire_spawner_missiles(
             &mut sim,
-            &state,
             dread,
             aim_at(target),
             &rules,
@@ -2990,7 +2946,7 @@ Inviso=yes\n\
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim_at(target),
                 &rules,
@@ -3005,7 +2961,7 @@ Inviso=yes\n\
             .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(target),
             &rules,
@@ -3032,7 +2988,7 @@ Inviso=yes\n\
             .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(target),
             &rules,
@@ -3072,7 +3028,6 @@ Inviso=yes\n\
         let (mut sim, rules) = fixture();
         let dread = spawn(&mut sim, &rules, "DRED", "Americans", 10, 10);
         let target = spawn(&mut sim, &rules, "MTNK", "Russians", 12, 10);
-        let state = FpsSovYuriModeState::default();
         // Move far outside Dreadnought's range so clicking target refuses silently.
         if let Some(ent) = sim.substrate.entities.get_mut(target) {
             ent.position.set_rx_for_test(90);
@@ -3080,7 +3035,6 @@ Inviso=yes\n\
         }
         let out = fps_try_fire_spawner_missiles(
             &mut sim,
-            &state,
             dread,
             aim_at(target),
             &rules,
@@ -3162,7 +3116,7 @@ Inviso=yes\n\
         // Clicking a tank or blank ground in LaserAirstrike mode NEVER falls through to gun.
         let click_unit = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(tank),
             &rules,
@@ -3172,7 +3126,7 @@ Inviso=yes\n\
         assert!(click_unit.is_some_and(|o| o.consumed));
         let click_blank = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             FpsSovYuriAim::default(),
             &rules,
@@ -3185,7 +3139,7 @@ Inviso=yes\n\
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim_at(b1),
                 &rules,
@@ -3201,7 +3155,7 @@ Inviso=yes\n\
         assert!(
             fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim_at(b2),
                 &rules,
@@ -3288,6 +3242,36 @@ Inviso=yes\n\
         assert_eq!(docked_after, 0, "docked V3ROCKET left its launcher bay");
     }
 
+    #[test]
+    fn lan_missile_stationary_gate_uses_pilot_motion_and_scaled_reach() {
+        use crate::sim::command::FpsInput;
+        use crate::sim::scenario_session::ScenarioGameMode;
+        let (mut sim, rules) = fixture();
+        let owner = sim.interner.get("Americans").unwrap();
+        sim.session.set_game_mode(ScenarioGameMode::Lan);
+        sim.session.install_shared_house_sources(vec![0], Some(0));
+        let mut launch = crate::headless_scenario::battle_session("crew.map", &[]);
+        launch.humans[0].name = "Americans".into();
+        launch.assign_crew(0, 0, true).unwrap();
+        let slots = crate::sim::scenario_bootstrap::normalized_launch_slots(&launch);
+        sim.install_network_crew(&launch, &slots);
+        let id = spawn(&mut sim, &rules, "V3", "Americans", 3, 3);
+        assert!(sim.apply_network_possession(0, owner, Some(id)));
+        let issue = |s: &mut Simulation, input| {
+            s.apply_network_input(0, id, input, &rules, None, &mut FrameEffects::default())
+        };
+        let movement = |x| FpsInput::Move { x, z: 0.0, facing: 16384 };
+        // The 25-cell fixture launcher needs the room's 2x multiplier.
+        let trigger = FpsInput::Fire { target: None, point: [26.5, 0., 20.5], force: false };
+        assert!(issue(&mut sim, movement(1.0)));
+        assert!(!issue(&mut sim, trigger));
+        assert!(issue(&mut sim, movement(0.0)));
+        assert!(issue(&mut sim, trigger));
+        let (_, child) = first_launched_child(&sim, id);
+        assert!(!sim.substrate.entities.get(child).unwrap().lifecycle.in_limbo());
+        assert!(sim.fps_bullets().is_empty());
+    }
+
     /// The first launched slot of a spawner parent and its docked child.
     fn first_launched_child(sim: &Simulation, parent: u64) -> (usize, u64) {
         sim.substrate
@@ -3328,14 +3312,12 @@ Inviso=yes\n\
     /// next click launches it again, instead of spending `SpawnRegenRate`.
     #[test]
     fn fps_spawner_move_before_liftoff_returns_the_rail_missile() {
-        for kind in ["V3", "DRED", "BSUB"] {
+        for kind in ["V3", "DRED", "VLAD", "BSUB"] {
             let (mut sim, rules) = fixture();
             let parent = spawn(&mut sim, &rules, kind, "Russians", 10, 10);
             let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 14, 10);
-            let state = FpsSovYuriModeState::default();
             let outcome = fps_try_fire_spawner_missiles(
                 &mut sim,
-                &state,
                 parent,
                 aim_at(target),
                 &rules,
@@ -3397,7 +3379,6 @@ Inviso=yes\n\
             // click rather than waiting for regeneration.
             let again = fps_try_fire_spawner_missiles(
                 &mut sim,
-                &state,
                 parent,
                 aim_at(target),
                 &rules,
@@ -3427,10 +3408,8 @@ Inviso=yes\n\
         let (mut sim, rules) = fixture();
         let v3 = spawn(&mut sim, &rules, "V3", "Russians", 10, 10);
         let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 14, 10);
-        let state = FpsSovYuriModeState::default();
         fps_try_fire_spawner_missiles(
             &mut sim,
-            &state,
             v3,
             aim_at(target),
             &rules,
@@ -3479,7 +3458,7 @@ Inviso=yes\n\
 
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(building),
             &rules,
@@ -3501,7 +3480,7 @@ Inviso=yes\n\
         // A same-target re-click is a no-op for the live wing.
         fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(building),
             &rules,
@@ -3521,7 +3500,7 @@ Inviso=yes\n\
         for aim in [FpsSovYuriAim::default(), aim_at(tank)] {
             let out = fps_boris_laser_airstrike(
                 &mut sim,
-                &state,
+                &mut state,
                 boris,
                 aim,
                 &rules,
@@ -3588,7 +3567,7 @@ Inviso=yes\n\
             .insert(boris, FpsBorisWeaponMode::LaserAirstrike);
         let out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim_at(far_bldg),
             &rules,
@@ -3675,13 +3654,18 @@ Inviso=yes\n\
         );
         let manual_bullets = std::mem::take(&mut sim.fps_bullets);
         assert_eq!(manual_bullets.len(), 2);
-        // Because two ports sit on opposite lateral offsets and converge onto (20.0, 0.5, 14.5),
-        // their vel.z signs point inward toward each other rather than being equal parallel zeros.
-        assert!(
-            manual_bullets[0].vel[2] * manual_bullets[1].vel[2] < 0.0,
-            "passenger trajectories must converge onto crosshair instead of flying parallel: {:?}",
-            manual_bullets.iter().map(|b| b.vel).collect::<Vec<_>>()
-        );
+        // The first two calibrated ports can be on the same side of the
+        // crosshair. Both forward rays must pass through its exact 3D point.
+        assert_ne!(manual_bullets[0].start_pos, manual_bullets[1].start_pos);
+        assert_ne!(manual_bullets[0].vel, manual_bullets[1].vel);
+        let aim = glam::Vec3::new(20.0, 0.5, 14.5);
+        for bullet in &manual_bullets {
+            let origin = glam::Vec3::from_array(bullet.start_pos);
+            let velocity = glam::Vec3::from_array(bullet.vel);
+            let time = (aim - origin).dot(velocity) / velocity.length_squared();
+            assert!(time > 0.0);
+            assert!((origin + velocity * time).distance(aim) < 0.001);
+        }
 
         // Clear cooldowns and verify automatic passenger fire when driver is idle (`!fps_firing_held`)
         sim.fps_passenger_cooldowns.clear();
@@ -3734,6 +3718,19 @@ Inviso=yes\n\
         sim.set_fps_controlled_entity(Some(schp));
 
         assert!(!fps_siege_chopper_can_ground_attack(&sim, schp, &rules));
+
+        // The centre is flat but the rotor straddles a ledge. No landing
+        // request or deployment animation may be armed by a failed G.
+        let edge = |sim: &mut Simulation, level| {
+            sim.resolved_terrain.as_mut().unwrap()
+                .cell_mut_for_test(13, 12).unwrap().level = level;
+        };
+        edge(&mut sim, 1);
+        assert!(sim.toggle_fps_deploy(&rules, None).is_err());
+        let unit = sim.substrate.entities.get(schp).unwrap();
+        assert!(!sim.fps_air_landed() && !unit.landing_for_deploy());
+        assert!(!unit.unit_deploying() && unit.deploy_anim().is_none());
+        edge(&mut sim, 0);
 
         // Pressing G initiates landing-for-deploy and sets fps_air_landed.
         assert_eq!(sim.toggle_fps_deploy(&rules, None), Ok(true));
@@ -3799,7 +3796,7 @@ Inviso=yes\n\
         };
         let boris_out = fps_boris_laser_airstrike(
             &mut sim,
-            &state,
+            &mut state,
             boris,
             aim,
             &rules,
@@ -3815,11 +3812,11 @@ Inviso=yes\n\
 
         let v3 = spawn(&mut sim, &rules, "V3", "Russians", 3, 3);
         let target = spawn(&mut sim, &rules, "NAPULS", "Americans", 26, 20);
+        sim.set_fps_controlled_entity(Some(v3));
         // V3Launcher has vanilla Range=25; target at (3,3)->(26,20) is ~28.6 cells (>25, <=37.5 at 150%).
         sim.set_fps_combat_scales(100, 100);
         let out_unscaled = fps_try_fire_spawner_missiles(
             &mut sim,
-            &state,
             v3,
             aim_at(target),
             &rules,
@@ -3835,7 +3832,6 @@ Inviso=yes\n\
         sim.set_fps_combat_scales(100, 150);
         let out_scaled = fps_try_fire_spawner_missiles(
             &mut sim,
-            &state,
             v3,
             aim_at(target),
             &rules,
@@ -3845,7 +3841,8 @@ Inviso=yes\n\
         .expect("V3 claim at 150% range");
         assert!(
             out_scaled.consumed
-                && out_scaled.message.as_deref().is_some_and(|m| m.starts_with("待发")),
+                && sim.substrate.entities.get(v3).unwrap().spawn_manager.as_ref()
+                    .unwrap().count_docked_spawns() == 0,
             "at 150% fps_range_mult() V3 must fire at 28.6-cell target: {out_scaled:?}"
         );
     }

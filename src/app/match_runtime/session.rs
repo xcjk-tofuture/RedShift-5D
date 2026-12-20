@@ -58,6 +58,12 @@ pub(crate) enum NetworkRoomReturn {
     #[default]
     Lobby,
     LanHost,
+    /// Stock missions return to an editable setup. They do not use the
+    /// authored campaign's automatic next-stage handoff.
+    Stock {
+        room: Box<crate::app::shell_network_setup::campaign_room::CampaignRoom>,
+        game_speed: i32,
+    },
     LanGuest {
         host: String,
         game_id: u64,
@@ -957,6 +963,9 @@ impl MatchSession {
             "remote removal requires a remote participant"
         );
         let removed = launch.humans.remove(index);
+        if let Some(row) = removed.raw_slot_index {
+            launch.options.host_rules.coop.clear_row(row);
+        }
         endpoints.remove(&removed.name);
         launch.options.queue.retain(|name| *name != removed.name);
         admission.remove(index);

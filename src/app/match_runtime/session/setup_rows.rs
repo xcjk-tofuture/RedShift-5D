@@ -206,6 +206,25 @@ impl MatchSession {
         policy: PeerChoicePolicy<'_>,
     ) -> anyhow::Result<PeerChoicesChange> {
         let listed_colors = self.lobby_color_count;
+        if !observer
+            && let Some(launch) = self.network_setup()
+            && let Some(row) = launch.humans[index].raw_slot_index
+            && launch
+                .options
+                .host_rules
+                .coop
+                .crew_leaders
+                .get(usize::from(row))
+                .is_some_and(|key| *key != 0)
+            && launch.crew_leader_row(row) != Some(row)
+        {
+            // A delayed private choice packet from before a crew join
+            // cannot override an RTS operator's country, start or team.
+            return Ok(PeerChoicesChange {
+                options: true,
+                ..Default::default()
+            });
+        }
         let Some(NetworkSession {
             phase:
                 NetworkPhase::Setup {
@@ -292,7 +311,16 @@ impl MatchSession {
             .iter()
             .find(|human| human.raw_slot_index == Some(row))
         {
-            return Some(human.slot.clone());
+            let leader = launch.crew_leader_row(row);
+            let effective = leader
+                .and_then(|leader| {
+                    launch
+                        .humans
+                        .iter()
+                        .find(|h| h.raw_slot_index == Some(leader))
+                })
+                .unwrap_or(human);
+            return Some(effective.slot.clone());
         }
         if self.network_display_ai(row).is_some()
             && let Some(ai) = launch.opponents.iter().find(|ai| ai.raw_slot_index == row)
@@ -476,6 +504,7 @@ impl MatchSession {
         {
             let human = launch.humans[index].clone();
             launch.humans[index].raw_slot_index = None;
+            launch.options.host_rules.coop.clear_row(row);
             Some(human)
         } else {
             None
@@ -640,11 +669,20 @@ impl MatchSession {
             .iter()
             .position(|human| human.raw_slot_index == Some(row))
         {
+            let ai_anchor = host
+                && launch.crew_leader_row(row) == Some(row)
+                && launch.options.host_rules.coop.ai_rows & (1 << row) != 0;
             anyhow::ensure!(
-                index == launch.local_player_index,
+                index == launch.local_player_index || ai_anchor,
                 "a client may edit only its own human row"
             );
+            if launch.options.host_rules.coop.crew_leaders[usize::from(row)] != 0
+                && launch.crew_leader_row(row) != Some(row)
+            {
+                return Ok(());
+            }
             launch.humans[index].slot = choices;
+            launch.inherit_crew_countries();
         } else {
             anyhow::ensure!(
                 host && usize::from(row) < NETWORK_PLAYER_SLOT_COUNT,
@@ -694,7 +732,13 @@ impl MatchSession {
         options: SkirmishLaunchOptions,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.host, "only the host may change game options");
-        self.editable_network_setup()?.options = options;
+        let launch = self.editable_network_setup()?;
+        let changed = launch.options.host_rules.coop != options.host_rules.coop;
+        launch.options = options;
+        if changed {
+            launch.inherit_crew_countries();
+            self.keep_spectator_row()?;
+        }
         // Native host publishes changes; a guest later invalidates its own
         // readiness and sends A0. Do not optimistically clear every peer here.
         Ok(())
@@ -771,6 +815,7 @@ impl MatchSession {
         );
         incoming.opponents.sort_by_key(|ai| ai.raw_slot_index);
         incoming.use_live_house_rows();
+        incoming.inherit_crew_countries();
         // A Teams count this build does not offer leaves Teams Off.
         incoming.options.teams = incoming
             .options

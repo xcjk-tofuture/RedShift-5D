@@ -201,7 +201,7 @@ fn saved_map_folder<'a>(
         .into_iter()
         .chain(mod_dir())
         .chain(ra2_dir)
-        .chain(downloaded_maps_dir());
+        .chain(downloaded_map_folders());
     saved_map_folder_in(roots, path)
 }
 
@@ -302,18 +302,25 @@ impl<'a> MapInput<'a> {
     }
 }
 
-static DOWNLOADED_MAPS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static DOWNLOADED_MAPS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
 
 /// VERA's folder for maps it downloads or receives (`PathsConfig::
 /// downloaded_maps_dir`), set once at start. Map lookups and Choose Map's
 /// scan read it after the game folder; without it only the game folder counts.
 /// It also holds the random-map dialog's files ([`random_map_dir`]).
-pub fn set_downloaded_maps_dir(dir: PathBuf) {
-    let _ = DOWNLOADED_MAPS_DIR.set(dir);
+pub fn set_downloaded_map_folders(paths: &crate::util::config::PathsConfig) {
+    let _ = DOWNLOADED_MAPS.set(paths.map_search_dirs().collect());
 }
 
+/// Current profile first, then any previous profile for read-only lookups.
+pub fn downloaded_map_folders<'a>() -> impl Iterator<Item = &'a Path> {
+    let folders: &'a [PathBuf] = DOWNLOADED_MAPS.get().map_or(&[], Vec::as_slice);
+    folders.iter().map(PathBuf::as_path)
+}
+
+/// Writes and random-map seeds stay in the current profile.
 pub fn downloaded_maps_dir() -> Option<&'static Path> {
-    DOWNLOADED_MAPS_DIR.get().map(PathBuf::as_path)
+    downloaded_map_folders().next()
 }
 
 static MOD_DIR: std::sync::RwLock<Option<&'static Path>> = std::sync::RwLock::new(None);
@@ -389,7 +396,7 @@ pub fn random_map_dir(root: &Path) -> &Path {
 /// A map file by name: the mod folder in use, then the game folder, then
 /// VERA's downloaded maps. A seed is only looked for in [`random_map_dir`].
 pub fn local_map_path(ra2_dir: &Path, map_name: &str) -> Result<PathBuf> {
-    local_map_path_in(mod_dir(), ra2_dir, downloaded_maps_dir(), map_name)
+    local_map_path_in(mod_dir(), ra2_dir, downloaded_map_folders(), map_name)
 }
 
 /// Locate an installed authored scenario by its recorded bytes. A mod can
@@ -420,10 +427,10 @@ pub fn matching_loose_map_path(
         })
 }
 
-fn local_map_path_in(
-    mod_dir: Option<&Path>,
-    ra2_dir: &Path,
-    downloaded: Option<&Path>,
+fn local_map_path_in<'a>(
+    mod_dir: Option<&'a Path>,
+    ra2_dir: &'a Path,
+    downloaded: impl IntoIterator<Item = &'a Path>,
     map_name: &str,
 ) -> Result<PathBuf> {
     let direct = PathBuf::from(map_name);
@@ -432,8 +439,9 @@ fn local_map_path_in(
     }
     // An older `RandMap.Sed` in the game folder is not the dialog's.
     let seed = crate::map::rmg::is_seed_selection(map_name);
+    let mut downloaded = downloaded.into_iter().peekable();
     let first = if seed {
-        downloaded.unwrap_or(ra2_dir)
+        downloaded.peek().copied().unwrap_or(ra2_dir)
     } else {
         ra2_dir
     };
@@ -637,9 +645,14 @@ fn load_map_input_with_assets<T>(
     limit: Option<usize>,
     decode: impl Fn(MapInput<'_>) -> Result<T>,
 ) -> Result<T> {
-    let local = local_map_path_in(assets.mod_dir(), ra2_dir, downloaded_maps_dir(), map_name)
-        .and_then(|path| read_loose_map_input_bounded(&path, limit))
-        .and_then(&decode);
+    let local = local_map_path_in(
+        assets.mod_dir(),
+        ra2_dir,
+        downloaded_map_folders(),
+        map_name,
+    )
+    .and_then(|path| read_loose_map_input_bounded(&path, limit))
+    .and_then(&decode);
     match local {
         Ok(value) => Ok(value),
         Err(local_err) => {
@@ -1355,7 +1368,7 @@ mod tests {
         );
         // Found by name after the game folder, as every map lookup does.
         assert_eq!(
-            local_map_path_in(None, game.path(), Some(&maps), "FrozenLakes.map").unwrap(),
+            local_map_path_in(None, game.path(), Some(maps.as_path()), "FrozenLakes.map").unwrap(),
             maps.join("FrozenLakes.map")
         );
         let record =
@@ -1423,6 +1436,20 @@ mod tests {
             let second = save("Arena Edition.mpr");
             assert_eq!(first.join().unwrap(), second);
         });
+    }
+
+    #[test]
+    fn previous_maps_are_a_read_only_fallback_for_downloads() {
+        let game = TestDirectory::new("previous-maps-game");
+        let current = TestDirectory::new("current-maps");
+        let old = TestDirectory::new("previous-maps");
+        let folders = [current.path(), old.path()];
+        old.write("Lakes.map", b"old");
+        let lookup = || local_map_path_in(None, game.path(), folders, "Lakes.map").unwrap();
+        assert_eq!(lookup(), old.path().join("Lakes.map"));
+        current.write("Lakes.map", b"new");
+        assert_eq!(lookup(), current.path().join("Lakes.map"));
+        assert_eq!(std::fs::read(old.path().join("Lakes.map")).unwrap(), b"old");
     }
 
     #[test]

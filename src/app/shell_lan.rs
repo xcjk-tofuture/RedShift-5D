@@ -29,6 +29,8 @@ pub(crate) const ROOM_PLAYERS: u16 = 0x7F20;
 pub(crate) const ROOM_SPECTATORS: u16 = 0x7F21;
 /// The Max players caption beside it.
 pub(crate) const ROOM_PLAYERS_CAPTION: u16 = 0x7F22;
+pub(crate) const ROOM_CAMPAIGN: u16 = 0x7F23;
+pub(crate) const ROOM_MODE_CAPTION: u16 = 0x7F24;
 // Native CDTimerClass uses timeGetTime()/16, including the 600-bucket join
 // timer AC0230/AC0238 armed by005DF410. It is independent of simulation ticks.
 const JOIN_TIMEOUT: Duration = Duration::from_millis(600 * 16);
@@ -129,6 +131,7 @@ pub(crate) struct LanShellRuntime {
     pub(crate) modal_body: Option<String>,
     /// VERA's Create Game box is up; its widgets hold the room's limits.
     pub(crate) creating: bool,
+    classic_limits: Option<RoomLimits>,
     pending_join: Option<PendingJoin>,
     requests: Vec<LanServiceRequest>,
 }
@@ -140,6 +143,7 @@ impl LanShellRuntime {
             modal: None,
             modal_body: None,
             creating: false,
+            classic_limits: None,
             pending_join: None,
             requests: vec![LanServiceRequest::Refresh],
         }
@@ -155,7 +159,7 @@ impl LanShellRuntime {
     fn rejoin_host(
         &mut self,
         session: &mut MatchSession,
-        observe: bool,
+        observe_for: impl FnOnce(u64) -> bool,
         name_error: Option<&'static str>,
         now: Instant,
     ) -> Option<RejoinEnd> {
@@ -174,6 +178,7 @@ impl LanShellRuntime {
         if let Some(key) = name_error {
             return Some(RejoinEnd::NameRefused(key));
         }
+        let observe = observe_for(game_id);
         self.pending_join = Some(PendingJoin {
             game_id,
             observe,
@@ -275,6 +280,13 @@ impl App {
             return;
         }
         match rematch {
+            NetworkRoomReturn::Stock { room, game_speed }
+                if !crate::app::lan_service::unavailable(state) =>
+            {
+                state.frontend.stock_campaign_room = true;
+                Self::commit_lan_create(state, false);
+                crate::app::shell_network_setup::campaign_room::restore_stock(state, *room, game_speed);
+            }
             NetworkRoomReturn::LanHost if !crate::app::lan_service::unavailable(state) => {
                 let observe = state
                     .frontend
@@ -303,7 +315,8 @@ impl App {
     pub(crate) fn commit_lan_create(state: &mut AppState, observe: bool) {
         crate::app::lan_service::force_presence(state);
         state.frontend.lan = None;
-        Self::open_host_setup(state, observe);
+        let campaign = !state.frontend.native_shell_ui && state.frontend.stock_campaign_room;
+        Self::open_host_setup(state, observe && !campaign);
     }
 }
 
@@ -621,7 +634,9 @@ pub(crate) fn dispatch(state: &mut AppState, action: LanLobbyAction) {
         // Create command goes straight to room setup.
         LanLobbyAction::Create { observe: _ } if !state.frontend.native_shell_ui => {
             let limits = state.frontend.room_limits;
-            state.frontend.lan.as_mut().expect("active BB").creating = true;
+            let runtime = state.frontend.lan.as_mut().expect("active BB");
+            runtime.creating = true;
+            runtime.classic_limits = None;
             let choices = crate::ui::room_limits::widgets(limits, ROOM_PLAYERS, ROOM_SPECTATORS);
             let align = crate::ui::shell::geom::ShellAlign::H_RIGHT
                 | crate::ui::shell::geom::ShellAlign::V_CENTER;
@@ -632,7 +647,10 @@ pub(crate) fn dispatch(state: &mut AppState, action: LanLobbyAction) {
             );
             push_box(
                 state,
-                box_spec(&[OK, CANCEL]).children(choices).child(caption),
+                box_spec(&[OK, CANCEL]).children(choices).child(caption)
+                    .children(crate::ui::room_limits::mode_widgets(
+                        ROOM_MODE_CAPTION, ROOM_CAMPAIGN, align,
+                    )),
             );
         }
         LanLobbyAction::Create { observe: _ } => create(state, &name),
@@ -654,6 +672,10 @@ pub(crate) fn dispatch(state: &mut AppState, action: LanLobbyAction) {
                     .set_enabled(true);
                 report_error(state, key);
             } else if let Some(game_id) = game_id {
+                let observe = join_as_observer(
+                    observe,
+                    state.match_state.lan_service.as_ref().is_some_and(|s| s.stock_campaign_game(game_id)),
+                );
                 let runtime = state.frontend.lan.as_mut().expect("active BB");
                 runtime.pending_join = Some(PendingJoin {
                     game_id,
@@ -818,6 +840,10 @@ pub(crate) fn service_event(state: &mut AppState, event: LanServiceEvent) {
     }
 }
 
+fn join_as_observer(preference: bool, stock_campaign: bool) -> bool {
+    preference && !stock_campaign
+}
+
 /// VERA: a returning guest joins its host's room as soon as it is listed.
 /// The name box stays live while it waits, so the name passes Join's checks
 /// first.
@@ -832,7 +858,10 @@ fn rejoin_host(state: &mut AppState) {
     let Some(end) = state.frontend.lan.as_mut().and_then(|runtime| {
         runtime.rejoin_host(
             &mut state.match_state.session,
-            observe,
+            |game_id| join_as_observer(
+                observe,
+                state.match_state.lan_service.as_ref().is_some_and(|s| s.stock_campaign_game(game_id)),
+            ),
             name_error,
             Instant::now(),
         )
@@ -941,9 +970,11 @@ fn close_create_box(state: &mut AppState, confirmed: bool) {
         return;
     };
     runtime.creating = false;
+    let campaign = create_campaign_checked(state);
     let limits = room_limits(state);
     state.frontend.shell_controller.pop();
     if confirmed {
+        state.frontend.stock_campaign_room = campaign;
         state.frontend.room_limits = limits;
         let name = state
             .frontend
@@ -1109,13 +1140,34 @@ pub(crate) fn sync_gui(state: &mut AppState) {
             ROOM_PLAYERS => Some(create.room.players),
             ROOM_PLAYERS_CAPTION => Some(create.room.players_label),
             ROOM_SPECTATORS => Some(create.room.spectators),
+            ROOM_MODE_CAPTION => Some(create.campaign_label),
+            ROOM_CAMPAIGN => Some(create.campaign),
             _ => None,
         });
+        if runtime.creating {
+            let stock = page::int(gui, boxed, ROOM_CAMPAIGN, Prop::Selected) == Some(1);
+            for id in [ROOM_PLAYERS, ROOM_SPECTATORS] {
+                page::set(gui, boxed, id, Prop::Enabled, Value::Bool(!stock));
+            }
+            if stock {
+                page::set(gui, boxed, ROOM_PLAYERS, Prop::Pos, Value::Int(5));
+                page::set(gui, boxed, ROOM_SPECTATORS, Prop::Checked, Value::Bool(false));
+            }
+        }
     }
+}
+
+pub(crate) fn create_campaign_checked(state: &AppState) -> bool {
+    let controller = &state.frontend.shell_controller;
+    controller.root_in(MODAL)
+        .is_some_and(|root| page::int(controller.gui(), root, ROOM_CAMPAIGN, Prop::Selected) == Some(1))
 }
 
 /// The limits VERA's Create Game box shows.
 pub(crate) fn room_limits(state: &AppState) -> RoomLimits {
+    if create_campaign_checked(state) {
+        return RoomLimits { players: 5, spectators: false };
+    }
     let controller = &state.frontend.shell_controller;
     let (gui, root) = (controller.gui(), controller.root_in(MODAL));
     root.map_or(state.frontend.room_limits, |root| RoomLimits {
@@ -1190,6 +1242,31 @@ fn handle_events(state: &mut AppState) {
         .is_some_and(|runtime| runtime.creating);
     for event in events {
         match event {
+            PageEvent::Activated(ROOM_MODE_CAPTION) if creating => {
+                let controller = &mut state.frontend.shell_controller;
+                if let Some(root) = controller.root_in(MODAL) {
+                    let gui = controller.gui_mut();
+                    if let Some(node) = gui.find_id(root, ROOM_CAMPAIGN.into()) {
+                        let _ = gui.open_popup(node, 0);
+                    }
+                }
+            }
+            PageEvent::Picked(ROOM_CAMPAIGN, index) if creating => {
+                let Some(runtime) = state.frontend.lan.as_mut() else { continue };
+                let controller = &mut state.frontend.shell_controller;
+                if let Some(root) = controller.root_in(MODAL) {
+                    let gui = controller.gui_mut();
+                    if index == 1 {
+                        runtime.classic_limits.get_or_insert(RoomLimits {
+                            players: page::int(gui, root, ROOM_PLAYERS, Prop::Pos).unwrap_or_default() as u8,
+                            spectators: page::checked(gui, root, ROOM_SPECTATORS),
+                        });
+                    } else if let Some(limits) = runtime.classic_limits.take() {
+                        page::set(gui, root, ROOM_PLAYERS, Prop::Pos, Value::Int(i32::from(limits.players)));
+                        page::set(gui, root, ROOM_SPECTATORS, Prop::Checked, Value::Bool(limits.spectators));
+                    }
+                }
+            }
             PageEvent::Activated(OK | CANCEL) if creating => {
                 close_create_box(state, event == PageEvent::Activated(OK))
             }
@@ -1361,12 +1438,12 @@ mod tests {
         runtime
             .lobby
             .replace_games(vec![game(8, "Host", true), game(7, "host", false)]);
-        assert_eq!(runtime.rejoin_host(&mut session, false, None, now), None);
+        assert_eq!(runtime.rejoin_host(&mut session, |_| false, None, now), None);
         assert_eq!(runtime.pending_game(), None);
         runtime
             .lobby
             .replace_games(vec![game(8, "Host", true), game(7, "host", true)]);
-        runtime.rejoin_host(&mut session, true, None, now);
+        runtime.rejoin_host(&mut session, |_| true, None, now);
         assert_eq!(runtime.pending_game(), Some(7));
         assert!(matches!(
             runtime.take_service_requests().as_slice(),
@@ -1377,12 +1454,22 @@ mod tests {
         ));
         assert_eq!(session.take_network_room_return(), NetworkRoomReturn::Lobby);
 
+        let mut story = LanShellRuntime::new("Guest");
+        story.take_service_requests();
+        session.wait_for_lan_room("Host".into(), 7, now);
+        story.lobby.replace_games(vec![game(7, "Host", true)]);
+        story.rejoin_host(&mut session, |id| join_as_observer(true, id == 7), None, now);
+        assert!(matches!(
+            story.take_service_requests().as_slice(),
+            [LanServiceRequest::Join { game_id: 7, observe: false }]
+        ));
+
         let mut late = LanShellRuntime::new("Guest");
         session.wait_for_lan_room("Host".into(), 7, now);
         let now = now + Duration::from_secs(120);
         late.lobby.replace_games(vec![game(7, "Host", true)]);
         assert_eq!(
-            late.rejoin_host(&mut session, false, None, now),
+            late.rejoin_host(&mut session, |_| false, None, now),
             Some(RejoinEnd::HostDidNotReturn("Host".into()))
         );
         assert_eq!(late.pending_game(), None);
@@ -1395,7 +1482,7 @@ mod tests {
         renamed.lobby.replace_games(vec![game(7, "Host", true)]);
         let refused = join_name_error("@Open@", &[]);
         assert_eq!(
-            renamed.rejoin_host(&mut session, false, refused, now),
+            renamed.rejoin_host(&mut session, |_| false, refused, now),
             Some(RejoinEnd::NameRefused("ERROR:NameIsReservedWord"))
         );
         assert_eq!(renamed.pending_game(), None);
@@ -1455,7 +1542,7 @@ mod tests {
         let csf = crate::assets::csf_file::test_csf(&[("TXT_REQUEST_DENIED", "Request denied")]);
         assert_eq!(
             crate::i18n::label(Some(&csf), denial_modal(8, false).unwrap(), ""),
-            "VERA20k build or enabled gameplay features differ."
+            "RedShift-5D build or enabled gameplay features differ."
         );
         assert_eq!(
             crate::i18n::label(Some(&csf), "TXT_REQUEST_DENIED", ""),

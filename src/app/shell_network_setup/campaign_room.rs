@@ -2,6 +2,7 @@
 //! The accepted room is shared above the simulation; loading consumes its
 //! authored launch and a local proof of the exact bytes.
 
+mod stock;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,10 @@ pub(crate) struct CampaignRoom {
     pub(crate) attempt: u32,
     player_limit: u8,
     difficulty: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fps: Option<crate::skirmish_launch::CoopOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_ai: Option<crate::skirmish_launch::AiDifficulty>,
     playing_sources: Vec<PlayingSource>,
     carry_over: StageCarryOver,
 }
@@ -97,6 +102,7 @@ impl CampaignRoom {
                 }),
             "invalid or noncanonical campaign source roster"
         );
+        self.check_stock()?;
         self.carry_over.validate()?;
         Ok(())
     }
@@ -111,6 +117,9 @@ impl CampaignRoom {
             .map(|human| human.name.clone())
             .collect::<Vec<_>>();
         names.sort_by_cached_key(|name| name.to_ascii_lowercase());
+        // Keep the chosen computer commander when a new pilot joins. The
+        // fifth human must take the RTS seat if four pilots already play.
+        let keep_ai = self.computer_commands() && !self.playing_sources.is_empty();
         let previous = std::mem::take(&mut self.playing_sources);
         let mut assigned = BTreeSet::new();
         self.playing_sources = names
@@ -131,12 +140,16 @@ impl CampaignRoom {
             })
             .collect();
         for seat in &mut self.playing_sources {
-            if seat.role.is_empty()
-                && let Some(role) = stage
-                    .roles
-                    .iter()
-                    .find(|role| assigned.insert(role.name.to_ascii_lowercase()))
-            {
+            if !seat.role.is_empty() {
+                continue;
+            }
+            let free = stage
+                .roles
+                .iter()
+                .filter(|role| !assigned.contains(&role.name.to_ascii_lowercase()))
+                .min_by_key(|role| keep_ai && role.name == "RTS");
+            if let Some(role) = free {
+                assigned.insert(role.name.to_ascii_lowercase());
                 seat.role.clone_from(&role.name);
             }
         }
@@ -208,6 +221,7 @@ impl CampaignRoom {
 pub(super) struct CampaignSeries {
     id: String,
     manifest: CampaignManifest,
+    stock: Option<(String, Vec<stock::Brief>)>,
 }
 
 fn campaign_roots(state: &AppState) -> Vec<PathBuf> {
@@ -245,7 +259,11 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
             let result = confined_manifest(&root, &series_path)
                 .and_then(|path| Ok(CampaignManifest::load(path)?));
             match result {
-                Ok(manifest) => series.push(CampaignSeries { id, manifest }),
+                Ok(manifest) => series.push(CampaignSeries {
+                    id,
+                    manifest,
+                    stock: None,
+                }),
                 Err(error) => log::debug!("Campaign series {id} is unavailable: {error:#}"),
             }
         }
@@ -257,7 +275,50 @@ pub(super) fn discover(state: &AppState) -> Vec<CampaignSeries> {
             entry.id.clone(),
         )
     });
+    series.retain(|e| !e.id.starts_with("RS5D_"));
+    series.extend(stock::discover(state));
     series
+}
+
+/// One local catalogue per lobby visit. Discovery packets and lobby refreshes
+/// carry just the stage ID, never a host-provided display name or path.
+#[derive(Debug, Default)]
+pub(crate) struct StockListingLabels(
+    std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
+);
+
+impl StockListingLabels {
+    pub(crate) fn title(&self, state: &AppState, file: &str) -> String {
+        self.lookup(file, || stock::discover(state))
+    }
+
+    fn lookup(&self, file: &str, discover: impl FnOnce() -> Vec<CampaignSeries>) -> String {
+        let file = file.to_ascii_uppercase();
+        let stage = file.strip_suffix(".MAP").unwrap_or(&file);
+        if stage.len() > 25
+            || !["ALL", "SOV", "TRN"]
+                .iter()
+                .any(|side| stock::mission_id(stage, side))
+        {
+            return "待选关卡".to_owned();
+        }
+        let labels = self.0.get_or_init(|| {
+            let mut labels = std::collections::BTreeMap::new();
+            for series in discover() {
+                if let Some((caption, briefs)) = series.stock {
+                    let side = caption.rsplit('·').next().unwrap_or_default().trim();
+                    for (mission, brief) in series.manifest.stages.iter().zip(briefs) {
+                        labels.insert(
+                            mission.id.to_ascii_uppercase(),
+                            format!("{side} {}", brief.title),
+                        );
+                    }
+                }
+            }
+            labels
+        });
+        labels.get(stage).cloned().unwrap_or_else(|| stage.to_owned())
+    }
 }
 
 fn confined_manifest(root: &Path, series: &Path) -> Result<PathBuf> {
@@ -276,6 +337,9 @@ fn confined_manifest(root: &Path, series: &Path) -> Result<PathBuf> {
 }
 
 fn find_manifest(state: &AppState, id: &str) -> Result<(PathBuf, CampaignManifest)> {
+    if id.starts_with("RS5D_") {
+        return Ok((PathBuf::new(), stock::manifest(state, id)?));
+    }
     ensure!(is_logical_name(id), "invalid campaign series");
     for root in campaign_roots(state) {
         let Ok(entries) = file_system::read_dir(&root) else {
@@ -320,6 +384,9 @@ struct CampaignMap {
 }
 
 fn stage_map(state: &AppState, manifest_path: &Path, stage: &CampaignStage) -> Result<CampaignMap> {
+    if manifest_path.as_os_str().is_empty() {
+        return stock::map(state, stage);
+    }
     let series = manifest_path
         .parent()
         .context("campaign manifest has no series directory")?;
@@ -415,12 +482,17 @@ pub(crate) fn prepare_current(
     state: &AppState,
     room: &CampaignRoom,
 ) -> Result<PreparedCampaignStart> {
-    let (manifest, index, map) = verified_map(state, room)?;
-    let map_name = format!(
-        "{CAMPAIGNS}/{}/{}",
-        room.series,
-        manifest.stages[index].map.replace('\\', "/")
-    );
+    let (mut manifest, index, map) = verified_map(state, room)?;
+    let map_name = if room.is_stock() {
+        stock::bind_player(&mut manifest.stages[index], &map)?;
+        map.name.clone()
+    } else {
+        format!(
+            "{CAMPAIGNS}/{}/{}",
+            room.series,
+            manifest.stages[index].map.replace('\\', "/")
+        )
+    };
     let session = &state.match_state.session;
     let launch = session
         .network_setup()
@@ -430,6 +502,11 @@ pub(crate) fn prepare_current(
         &manifest.stages[index],
         index,
     )?;
+    let authored = if room.is_stock() {
+        room.launch_crew(authored)?
+    } else {
+        authored
+    };
     let primary_houses = authored.primary_house_names(&map.roster, &map.loaded.ini)?;
     let local_source = if session.local_connection_watches() {
         None
@@ -501,6 +578,8 @@ fn selected_room(
         effective_map_digest: map.effective_digest,
         attempt,
         player_limit: stage_player_limit(stage),
+        fps: previous.and_then(|room| room.fps),
+        operator_ai: previous.and_then(|room| room.operator_ai),
         difficulty,
         playing_sources,
         carry_over,
@@ -598,7 +677,9 @@ pub(crate) fn online_map_metadata(
     Ok((
         map.name,
         crate::app::match_runtime::session::NetworkMapMetadata {
-            display_name: stage.title(&crate::i18n::selected_language()).to_owned(),
+            display_name: stock::brief(state, room)
+                .map(|b| b.title.clone())
+                .unwrap_or_else(|| stage.title(&crate::i18n::selected_language()).to_owned()),
             player_capacity: i32::from(capacity),
             official: false,
             byte_length: i32::try_from(bytes)?,
@@ -623,6 +704,11 @@ pub(super) fn speed_and_options(state: &AppState) -> Result<i32> {
 }
 
 fn committed_room(state: &mut AppState, room: Option<CampaignRoom>) -> Result<()> {
+    if room.as_ref().is_some_and(CampaignRoom::is_stock)
+        && room.as_ref() == state.match_state.session.campaign_room()
+    {
+        return Ok(());
+    }
     let speed = speed_and_options(state)?;
     let campaign = room.is_some();
     state
@@ -635,6 +721,25 @@ fn committed_room(state: &mut AppState, room: Option<CampaignRoom>) -> Result<()
     }
     super::actions::queue(state, super::NetworkSetupRequest::PublishOptions);
     Ok(())
+}
+
+pub(super) fn set_stock_fps(
+    state: &mut AppState,
+    fps: crate::skirmish_launch::CoopOptions,
+) -> Result<()> {
+    let mut room = state
+        .match_state
+        .session
+        .campaign_room()
+        .filter(|r| r.is_stock())
+        .context("not a stock mission")?
+        .clone();
+    if room.stock_fps() == fps {
+        return Ok(());
+    }
+    room.fps = (fps != Default::default()).then_some(fps);
+    room.validate()?;
+    committed_room(state, Some(room))
 }
 
 pub(super) fn set_difficulty(state: &mut AppState, difficulty: i32) -> Result<()> {
@@ -707,6 +812,9 @@ pub(super) fn visible_stage(state: &AppState) -> Option<&CampaignStage> {
 
 pub(super) fn stage_label(state: &AppState) -> Option<String> {
     let room = state.match_state.session.campaign_room()?;
+    if let Some(b) = stock::brief(state, room) {
+        return Some(b.title.clone());
+    }
     Some(visible_stage(state).map_or_else(
         || room.stage.clone(),
         |stage| stage.title(&crate::i18n::selected_language()).to_owned(),
@@ -738,6 +846,13 @@ pub(super) fn setup_selectors(
 ) -> Vec<crate::ui::multiplayer_setup::SetupCombo> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE, SetupCombo};
 
+    if room.is_some_and(CampaignRoom::is_stock) {
+        return Vec::new();
+    }
+    let entries = &entries[..entries
+        .iter()
+        .position(|e| e.stock.is_some())
+        .unwrap_or(entries.len())];
     if (entries.is_empty() || !host) && room.is_none() {
         return Vec::new();
     }
@@ -819,6 +934,7 @@ pub(super) fn role_choices(
     Option<usize>,
 ) {
     let room = state.match_state.session.campaign_room();
+
     let assigned = room.and_then(|room| {
         room.playing_sources
             .iter()
@@ -869,17 +985,270 @@ fn stage_role_choices(
     (choices, Some(index))
 }
 
+/// Reopen the same stock mission for editing, without starting another match
+/// or carrying votes, connection indices, or a finished simulation forward.
+pub(crate) fn restore_stock(state: &mut AppState, room: CampaignRoom, speed: i32) {
+    if let Err(error) = restore_verified_stock(state, room, speed) {
+        log::warn!("Cannot restore finished mission settings: {error:#}");
+        super::room_notice(state, "无法恢复原关卡设置，请重新选择战役。");
+    }
+}
+
+fn restore_verified_stock(state: &mut AppState, room: CampaignRoom, speed: i32) -> Result<()> {
+    let session = &state.match_state.session;
+    ensure!(session.host() && room.is_stock() && session.campaign_room().is_some_and(CampaignRoom::is_stock),
+        "campaign setup is not available");
+    let (manifest, index, _) = verified_map(state, &room)?;
+    let stage = &manifest.stages[index];
+    let previous = room.playing_sources.clone();
+    let mut edited = room.with_roster(session.campaign_launch_humans(), stage);
+    edited.attempt = edited.attempt.checked_add(1).context("campaign attempt exhausted")?;
+    edited.validate()?;
+    let lan = !super::dialog(state).wol();
+    let pending = previous.into_iter()
+        .filter(|s| lan && edited.source(&s.player).is_none())
+        .map(|s| (s.player, s.role))
+        .collect();
+    state.match_state.session.accept_campaign_room(Some(edited), speed)?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.returning_pilots = pending;
+    }
+    super::invalidate_network_agreement(state)?;
+    report_local_files(state, true)?;
+    super::actions::queue(state, super::NetworkSetupRequest::PublishOptions);
+    Ok(())
+}
+
+// Reclaimed once by name, only when the role is still free. Manual changes
+// by the host always take precedence over later arrivals in a LAN rematch.
+fn offer_returning_seats<'a>(
+    room: &mut CampaignRoom,
+    hints: &mut Vec<(String, String)>,
+    names: impl Iterator<Item = &'a str>,
+) {
+    for name in names {
+        let Some(i) = hints.iter().position(|(p, _)| p.eq_ignore_ascii_case(name)) else {
+            continue;
+        };
+        let (_, role) = hints.remove(i);
+        if room.source(name).is_none() && !room.playing_sources.iter().any(|s| s.role == role) {
+            room.playing_sources.push(PlayingSource { player: name.to_owned(), role });
+        }
+    }
+}
+
+/// Persist host assignments on admission. A later join, including a player
+/// sorted before the host, must never reallocate an existing pilot's seat.
+pub(super) fn refresh_stock(state: &mut AppState) -> Result<()> {
+    let session = &state.match_state.session;
+    if !session.host() || !session.campaign_room().is_some_and(CampaignRoom::is_stock) {
+        return Ok(());
+    }
+    let mut room = session.campaign_room().context("no campaign")?.clone();
+    let manifest = load_manifest(state, &room)?;
+    let stage = manifest.stage(&room.stage).context("unknown campaign stage")?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        offer_returning_seats(
+            &mut room,
+            &mut protocol.returning_pilots,
+            session.campaign_launch_humans().map(|h| h.name.as_str()),
+        );
+    }
+    let updated = room.with_roster(session.campaign_launch_humans(), stage);
+    let speed = speed_and_options(state)?;
+    state.match_state.session.accept_campaign_room(Some(updated), speed)
+}
+
+/// The map picker works on a snapshot of local, verified catalogue indices.
+/// Only confirmation resolves the selection against the active game again.
+pub(crate) struct StockChoices {
+    pub(crate) series: Vec<crate::ui::skirmish_shell::StockSeries>,
+    pub(crate) selected_series: usize,
+    pub(crate) selected_stage: usize,
+}
+
+fn installed_stock(state: &AppState) -> impl Iterator<Item = &CampaignSeries> {
+    state
+        .frontend
+        .network_setup_protocol
+        .iter()
+        .flat_map(|p| p.campaign_catalog.iter())
+        .filter(|e| e.stock.is_some())
+}
+
+pub(crate) fn stock_file(state: &AppState) -> Option<&str> {
+    let room = state.match_state.session.campaign_room()?;
+    if !room.is_stock() {
+        return None;
+    }
+    Some(&visible_stage(state)?.map)
+}
+
+pub(crate) fn stock_label(state: &AppState) -> Option<&str> {
+    let room = state.match_state.session.campaign_room()?;
+    let entry = installed_stock(state).find(|s| s.id == room.series)?;
+    Some(&entry.stock.as_ref()?.0)
+}
+
+pub(crate) fn stock_choices(state: &AppState) -> Option<StockChoices> {
+    use crate::ui::skirmish_shell::{StockMission, StockSeries};
+    let room = state.match_state.session.campaign_room()?;
+    if !room.is_stock() {
+        return None;
+    }
+    let selected_series = installed_stock(state).position(|entry| {
+        entry.id == room.series && entry.manifest.digest == room.manifest_sha256
+    })?;
+    let selected_stage = installed_stock(state)
+        .nth(selected_series)?
+        .manifest
+        .stage_index(&room.stage)?;
+    let series = installed_stock(state)
+        .filter_map(|entry| {
+            let (caption, briefs) = entry.stock.as_ref()?;
+            let stages = entry
+                .manifest
+                .stages
+                .iter()
+                .zip(briefs)
+                .map(|(stage, b)| StockMission {
+                    title: b.title.clone(),
+                    objective: b.objective.clone(),
+                    file: stage.map.clone(),
+                })
+                .collect();
+            Some(StockSeries {
+                caption: caption.clone(),
+                stages,
+            })
+        })
+        .collect();
+    Some(StockChoices {
+        series,
+        selected_series,
+        selected_stage,
+    })
+}
+
+pub(crate) fn commit_stock_selection(
+    state: &mut AppState,
+    series: usize,
+    stage: usize,
+) -> Result<()> {
+    let session = &state.match_state.session;
+    ensure!(
+        session.host()
+            && !super::start_phase(state).in_progress()
+            && state
+                .frontend
+                .network_setup_protocol
+                .as_ref()
+                .is_some_and(|p| p.editable()),
+        "房间正在同步，暂时不能更换战役"
+    );
+    let previous = session
+        .campaign_room()
+        .filter(|r| r.is_stock())
+        .context("不在战役房间")?;
+    let entry = installed_stock(state).nth(series).context("战役不可用")?;
+    let mission = entry.manifest.stages.get(stage).context("关卡不可用")?;
+    if previous.series == entry.id && previous.stage == mission.id {
+        return Ok(());
+    }
+    // Bind the map and the side together. There is no intermediate
+    // publication of the other side's first mission.
+    let mut next = selected_room(state, &entry.id, &mission.id, None, Default::default())?;
+    next.difficulty = previous.difficulty;
+    next.fps = previous.fps;
+    next.operator_ai = previous.operator_ai;
+    next.attempt = previous
+        .attempt
+        .checked_add(1)
+        .context("campaign attempt exhausted")?;
+    next.playing_sources.clone_from(&previous.playing_sources);
+    next = next.with_roster(session.campaign_launch_humans(), mission);
+    next.validate()?;
+    committed_room(state, Some(next))
+}
+
+pub(super) fn open_stock(state: &mut AppState) -> Result<()> {
+    let entry = state
+        .frontend
+        .network_setup_protocol
+        .as_ref()
+        .and_then(|p| p.campaign_catalog.iter().find(|s| s.stock.is_some()))
+        .context("no built-in missions available")?;
+    let stage = entry.manifest.stages.first().context("no missions")?;
+    let selected = selected_room(state, &entry.id, &stage.id, None, Default::default())?;
+    committed_room(state, Some(selected))
+}
+
+pub(crate) fn objectives(state: &AppState) -> Option<&str> {
+    let room = state.match_state.session.campaign_room()?;
+    Some(stock::brief(state, room)?.objective.as_str())
+}
+
+pub(super) fn request_stock(state: &mut AppState, row: u8, request: u8) -> Result<()> {
+    let session = &state.match_state.session;
+    if session.host() {
+        return assign_stock(state, row, request, true);
+    }
+    let launch = session.network_setup().context("no roster")?;
+    ensure!(
+        launch.local_player().raw_slot_index == Some(row),
+        "another player's seat"
+    );
+    super::service::invalidate_local_acceptance(state)?;
+    super::actions::queue(state, super::NetworkSetupRequest::CrewJoin(request));
+    Ok(())
+}
+
+fn retire_seat_hints(hints: &mut Vec<(String, String)>, request: u8) {
+    // A decision about command supersedes the former RTS assignment, even
+    // if the host explicitly picked the AI level that was already displayed.
+    if matches!(request, 244..=246 | 253 | 254) {
+        hints.retain(|(_, role)| role != "RTS");
+    }
+}
+
+pub(super) fn assign_stock(state: &mut AppState, row: u8, request: u8, host: bool) -> Result<()> {
+    let mut room = publication(state)?
+        .filter(|r| r.is_stock())
+        .context("no stock campaign")?;
+    let human = state
+        .match_state
+        .session
+        .network_setup()
+        .and_then(|l| l.humans.iter().find(|h| h.raw_slot_index == Some(row)))
+        .context("unknown player")?;
+    room.change_seat(&human.name, request, host)?;
+    committed_room(state, Some(room))?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        retire_seat_hints(&mut protocol.returning_pilots, request);
+    }
+    Ok(())
+}
+
 pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) -> Result<()> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE};
 
+    let session = &state.match_state.session;
+    let stock = session.campaign_room().is_some_and(CampaignRoom::is_stock);
     ensure!(
         state.match_state.session.host(),
         "only the host assigns campaign roles"
     );
+    ensure!(!stock, "use the campaign chooser for stock missions");
     if control == CAMPAIGN_SERIES && value == 0 {
         return committed_room(state, None);
     }
-    if super::dialog(state).wol() && !crate::app::shell_wol::lobby_campaign_rooms(state) {
+    if super::dialog(state).wol()
+        && !(if stock {
+            crate::app::shell_wol::lobby_stock_campaign_rooms(state)
+        } else {
+            crate::app::shell_wol::lobby_campaign_rooms(state)
+        })
+    {
         super::chat_notice(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
         return Ok(());
     }
@@ -894,6 +1263,7 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
             let entry = entries
                 .get(usize::try_from(value - 1)?)
                 .context("unknown campaign series")?;
+            ensure!(stock == entry.stock.is_some(), "cannot change room type");
             let first = entry
                 .manifest
                 .stages
@@ -977,6 +1347,30 @@ mod tests {
     }
 
     #[test]
+    fn stock_listing_resolves_local_mission_and_never_uses_skirmish_title() {
+        let labels = StockListingLabels::default();
+        let unused = || panic!("invalid or cached IDs must not read the catalogue");
+        assert_eq!(labels.lookup("Dustbowl.mmx", unused), "待选关卡");
+        assert_eq!(labels.lookup("../ALL01UMD.MAP", unused), "待选关卡");
+        let mission = labels.lookup("all01umd.map", || {
+            vec![CampaignSeries {
+                id: "RS5D_YR_ALL".into(),
+                stock: Some(("尤里的复仇 · 盟军".into(), vec![stock::Brief {
+                    title: "01  光陰似箭".into(),
+                    objective: String::new(),
+                }])),
+                manifest: CampaignManifest::read(
+                    "campaign.ini",
+                    &b"[Stage ALL01UMD]\nMap=ALL01UMD.MAP\n"[..],
+                ).unwrap(),
+            }]
+        });
+        assert_eq!(mission, "盟军 01  光陰似箭");
+        assert_eq!(labels.lookup("ALL01UMD", unused), mission);
+        assert_eq!(labels.lookup("SOV02UMD.MAP", unused), "SOV02UMD");
+    }
+
+    #[test]
     fn installed_campaigns_keep_the_localized_stock_mode_as_choice_zero() {
         let manifest = CampaignManifest::read(
             "campaigns/match/campaign.ini",
@@ -985,6 +1379,7 @@ mod tests {
         .unwrap();
         let series = [CampaignSeries {
             id: "match".into(),
+            stock: None,
             manifest,
         }];
         let selectors = setup_selectors(&series, None, true, "Kooperativ");
@@ -1018,6 +1413,8 @@ mod tests {
             effective_map_digest: "b".repeat(64),
             attempt: 1,
             player_limit: 2,
+            fps: None,
+            operator_ai: None,
             difficulty: 2,
             playing_sources: vec![
                 PlayingSource {
@@ -1045,6 +1442,45 @@ mod tests {
             room.compile(launch.humans.iter(), stage, 0).is_err(),
             "minimum playing count"
         );
+    }
+
+    #[test]
+    fn returning_campaign_seats_are_reclaimed_once_without_stealing_live_roles() {
+        let mut room = CampaignRoom {
+            series: "RS5D_YR_SOV".into(),
+            stage: "SOV01UMD".into(),
+            manifest_sha256: "a".repeat(64),
+            map_sha256: "b".repeat(64),
+            effective_map_digest: "c".repeat(64),
+            attempt: 2,
+            player_limit: 5,
+            fps: None,
+            operator_ai: Some(crate::skirmish_launch::AiDifficulty::Hard),
+            difficulty: 2,
+            playing_sources: vec![PlayingSource { player: "Host".into(), role: "FPS2".into() }],
+            carry_over: Default::default(),
+        };
+        let mut seats = vec![
+            ("Guest".to_owned(), "FPS4".to_owned()),
+            ("Late".to_owned(), "FPS2".to_owned()),
+        ];
+        offer_returning_seats(&mut room, &mut seats, ["Host", "New"].into_iter());
+        assert_eq!(room.playing_sources.len(), 1);
+        offer_returning_seats(&mut room, &mut seats, ["guest", "Late"].into_iter());
+        assert_eq!(room.seat_player(4), Some("guest"));
+        assert_eq!(room.seat_player(2), Some("Host"));
+        assert!(room.computer_commands());
+        assert!(seats.is_empty());
+        assert_eq!(room.operator_level(), crate::skirmish_launch::AiDifficulty::Hard);
+        room.check_stock().unwrap();
+        let mut pending = vec![
+            ("Commander".to_owned(), "RTS".to_owned()),
+            ("Pilot".to_owned(), "FPS1".to_owned()),
+        ];
+        retire_seat_hints(&mut pending, 246);
+        offer_returning_seats(&mut room, &mut pending, ["Commander", "Pilot"].into_iter());
+        assert!(room.computer_commands());
+        assert_eq!(room.seat_player(1), Some("Pilot"));
     }
 
     #[test]
@@ -1078,6 +1514,8 @@ mod tests {
             effective_map_digest: "b".repeat(64),
             attempt: 1,
             player_limit: 2,
+            fps: None,
+            operator_ai: None,
             difficulty: 1,
             playing_sources: Vec::new(),
             carry_over: Default::default(),

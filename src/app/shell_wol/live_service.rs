@@ -69,7 +69,7 @@ use sign_in::{
 // The deployment sets this at build time; a runtime override supports staging.
 const DEFAULT_LOBBY_URL: &str = match option_env!("VERA20K_LOBBY_URL") {
     Some(value) => value,
-    None => "https://lobby.vera20k.org",
+    None => "https://47.108.255.31",
 };
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -427,10 +427,10 @@ const LOBBY_LOST_TEXT: &str = "VERA:OnlineConnectionLost";
 /// The lobby's own 426 reason when it gave a plain one, then where to get a
 /// newer build; without one, VERA's own sentence with the link.
 fn update_required_text(message: Option<&str>) -> String {
-    use crate::app::web_link::DOWNLOAD_PAGE;
+    let guidance = crate::i18n::tr("VERA:UpdateByHand");
     match message {
-        Some(reason) => format!("{reason} {DOWNLOAD_PAGE}"),
-        None => crate::i18n::tr_fill("VERA:OnlineUpdateRequired", &[("url", &DOWNLOAD_PAGE)]),
+        Some(reason) => format!("{reason} {guidance}"),
+        None => crate::i18n::tr_fill("VERA:OnlineUpdateRequired", &[("url", &guidance)]),
     }
 }
 

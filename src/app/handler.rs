@@ -887,10 +887,25 @@ impl App {
             }
             _ => {}
         }
+        // A synchronized radar clip owns its vote keys before the local pause
+        // filter. Chat and the menu keep their own Escape/Space behavior.
+        let radar_input = in_game
+            && !state.match_state.match_presentation.in_game_menu.is_open()
+            && crate::app::match_runtime::narrative_sync::radar_vote_active(state);
+        if radar_input
+            && matches!(code, KeyCode::Escape | KeyCode::Space)
+            && !state.match_state.match_presentation.message_list.editing()
+        {
+            if fresh_press {
+                crate::app::match_runtime::narrative_sync::request_skip(state);
+            }
+            state.match_state.input.keys_held.remove(&code);
+            return;
+        }
         // Shared pause still admits chat. The keyboard owner consumes chat
         // first, then blocks gameplay hotkeys.
         if !crate::app::input::hotkeys::input_admitted_while_paused(
-            locally_paused_at_event,
+            locally_paused_at_event && !radar_input,
             &event.logical_key,
         ) || (screen == ScreenPage::Skirmish
             && pressed
@@ -1384,10 +1399,13 @@ impl ApplicationHandler for App {
                 // while a movie plays, exactly as on every other platform.
                 #[cfg(target_os = "android")]
                 if matches!(touch.phase, winit::event::TouchPhase::Started)
-                    && let Some(movie) = state.frontend.fullscreen_movie.as_mut()
+                    && state.frontend.fullscreen_movie.is_some()
                 {
-                    log::info!("Touch skipped the movie");
-                    movie.abort();
+                    if crate::app::match_runtime::narrative_sync::owns_fullscreen(state) {
+                        crate::app::match_runtime::narrative_sync::request_skip(state);
+                    } else if let Some(movie)=state.frontend.fullscreen_movie.as_mut() {
+                        movie.abort();
+                    }
                     state.platform.window.request_redraw();
                     return;
                 }
@@ -1468,22 +1486,8 @@ impl ApplicationHandler for App {
                                     crate::app::input::camera_3d::hijack_aimed_or_nearest_unit(state);
                                     return;
                                 }
-                                KeyCode::KeyC
-                                    if state.match_state.input.camera_3d.fps_unit_id.is_some() =>
-                                {
-                                    crate::app::input::camera_3d::eject_to_fps_ghost(state);
-                                    return;
-                                }
-                                KeyCode::Backquote
-                                    if state.match_state.input.camera_3d.fps_active =>
-                                {
-                                    crate::app::input::camera_3d::toggle_fps_cursor_unlock(
-                                        state, false,
-                                    );
-                                    return;
-                                }
-                                KeyCode::Space if state.match_state.input.camera_3d.fps_active => {
-                                    crate::app::input::camera_3d::handle_fps_fire(state);
+                                KeyCode::Backquote if state.match_state.input.camera_3d.enabled => {
+                                    crate::app::input::camera_3d::toggle_view_lock(state);
                                     return;
                                 }
                                 KeyCode::KeyG if state.match_state.input.camera_3d.fps_active => {

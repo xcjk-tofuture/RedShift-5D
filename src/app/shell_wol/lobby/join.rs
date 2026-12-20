@@ -174,7 +174,11 @@ pub(super) fn joined(state: &mut AppState, result: Result<WolJoined, u32>) {
         close_wait(state);
         // As a guest, unless the lobby made this player the room's host
         // while the join slid in ([`host_changed`]).
-        let observe = state.frontend.multiplayer_shell_runtime.lan_observer();
+        let stock = joined.channel.game_flags & GAME_STOCK_CAMPAIGN != 0;
+        if stock {
+            state.frontend.multiplayer_shell_runtime.set_lan_observer(false);
+        }
+        let observe = !stock && state.frontend.multiplayer_shell_runtime.lan_observer();
         open_game_room(state, &listed, observe, None);
         return;
     }

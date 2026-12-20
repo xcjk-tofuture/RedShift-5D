@@ -222,10 +222,11 @@ pub(crate) fn append_online_records(state: &mut AppState) {
         return;
     }
     let ra2_dir = config.paths.ra2_dir.clone();
-    let maps_dir = config.paths.downloaded_maps_dir();
+    let maps_dirs: Vec<_> = config.paths.map_search_dirs().collect();
     let folders: Vec<&Path> = crate::map::source::mod_dir()
         .into_iter()
-        .chain([ra2_dir.as_path(), maps_dir.as_path()])
+        .chain(std::iter::once(ra2_dir.as_path()))
+        .chain(maps_dirs.iter().map(|dir| dir.as_path()))
         .collect();
     read_favorites(state);
     let library = &mut state.frontend.map_library;
@@ -446,6 +447,15 @@ fn favorites_path(state: &AppState) -> Option<std::path::PathBuf> {
 /// another map's lower-case file name.
 pub(crate) fn read_favorites(state: &mut AppState) -> std::collections::BTreeSet<String> {
     let favorites: std::collections::BTreeSet<String> = favorites_path(state)
+        .map(|path| {
+            if !crate::util::file_system::exists(&path)
+                && let Some(config) = &state.platform.game_config
+                && let Some(old) = config.paths.previous_user_dir()
+            {
+                return old.join(FAVORITES_FILE);
+            }
+            path
+        })
         .and_then(|path| crate::util::file_system::read(path).ok())
         .map(|bytes| {
             String::from_utf8_lossy(&bytes)

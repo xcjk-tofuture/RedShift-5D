@@ -1405,6 +1405,11 @@ impl WolLobbyState {
                 // The lists' GenericClick is the page's: the transcript has none.
                 PageEvent::Cue(PageCue::ListClick) => {}
                 PageEvent::Cue(cue) => out.push(WolLobbyEffect::Cue(cue)),
+                PageEvent::Activated(CAMPAIGN_CAPTION) if popup => {
+                    if let Some(node) = self.node(CREATE_CAMPAIGN) {
+                        let _ = self.gui.open_popup(node, 0);
+                    }
+                }
                 PageEvent::Activated(id) if popup => out.extend(
                     self.popup_activate(id)
                         .map(|a| WolLobbyEffect::Action(WolLobbyAction::Popup(a))),
@@ -1423,6 +1428,7 @@ impl WolLobbyState {
                     out.push(WolLobbyEffect::Action(WolLobbyAction::ObserverChanged(on)));
                 }
                 PageEvent::Toggled(CREATE_WATCHING, _) => self.step_watching(),
+                PageEvent::Picked(CREATE_CAMPAIGN, index) if popup => self.switch_campaign(index == 1),
                 // VERA: the lobby owner keeps the filter ([`Self::set_filter`]).
                 PageEvent::Toggled(id @ (HIDE_FULL | HIDE_LOCKED), _) if !popup => {
                     out.extend(self.activate(id).map(WolLobbyEffect::Action))

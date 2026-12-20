@@ -589,6 +589,18 @@ pub(super) fn request_setup(
         | NetworkSetupRequest::PublishCooperativeCampaign(_) => {
             service.publish_room_options(options(state)?);
         }
+        NetworkSetupRequest::CrewJoin(leader) | NetworkSetupRequest::CrewDifficulty(leader, _) => {
+            let Some(launch) = state.match_state.session.network_setup() else { return Ok(()) };
+            let human = launch.local_player();
+            let mut slot = serde_json::to_value(&human.slot)?;
+            slot["crew_leader"] = json!(leader);
+            if let NetworkSetupRequest::CrewDifficulty(_, level) = request {
+                slot["crew_difficulty"] = json!(level);
+            }
+            service.command("choices", json!({
+                "row":human.raw_slot_index,"slot":slot,"observer":human.is_observer()
+            }));
+        }
         NetworkSetupRequest::PlayerChoices {
             row,
             slot,
@@ -679,6 +691,11 @@ pub(super) fn request_setup(
                 let publication_request = if revision.is_none() {
                     Some(service.command_with_id("options", json!({"options":snapshot})))
                 } else {
+                    // Re-confirm the host's map_status/ready for this revision so a prior
+                    // 409 stale_revision cannot leave Start stuck with an unready host.
+                    let agreement = local_agreement(state, service.revision)?;
+                    let status = local_map_status(state, service);
+                    service.publish_options_agreement(agreement, status, true);
                     None
                 };
                 service.start_preparation = Some(StartPreparation {

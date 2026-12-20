@@ -457,7 +457,7 @@ fn answer(state: &mut AppState, request: WolServiceRequest) {
             id: SQUAD,
             squad: Ok(crate::ui::wol_lobby::WolSquad {
                 name: crate::i18n::tr("VERA:TestServiceClan"),
-                tag: "VERA".into(),
+                tag: "RS5D".into(),
             }),
         },
         WolServiceRequest::SquadInfo { id } => WolServiceEvent::Squad {

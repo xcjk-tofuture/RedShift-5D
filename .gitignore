@@ -25,7 +25,8 @@ Thumbs.db
 !/src/i18n/vera20k.*.subtitles.txt
 !.github/release/macos/requirements.txt
 !.github/release/icon.png
-!/src/app/vera_icon.png
+!/src/app/redshift.png
+!/src/app/redshift_light.png
 !/android/app/src/main/res/mipmap-*/*.png
 *.tmp
 *.map
@@ -160,6 +161,8 @@ Thumbs.db
 tools/vendor-eval/
 
 /*.md
+!/NOTICE.md
+!/docs/fps-control-modes.md
 !/README.md
 !/README.sv.md
 !/README.de.md
@@ -199,3 +202,6 @@ tools/vendor-eval/
 /android/local.properties
 /android/**/build/
 /android/app/src/main/jniLibs/
+
+# Local VXL previews extracted by the unit calibrator
+/tools/unit_calibrator/.vxl_cache/

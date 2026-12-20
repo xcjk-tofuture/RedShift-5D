@@ -48,6 +48,7 @@ mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
 mod view_3d;
+pub(crate) use view_3d::prewarm_3d_scene_for_match;
 mod view_3d_bridges;
 mod view_3d_hud;
 mod ai_order_hud;
@@ -451,8 +452,34 @@ pub(crate) fn render_game(
             )
         })
     });
-    let mut world =
-        build_instances::build_world_instances(state, vsw, vsh, bracket_palette, &cursor_targets);
+    let rw = state.render_width();
+    let rh = state.render_height();
+    let is_3d = state.match_state.input.camera_3d.enabled;
+    let fps_pip_active = is_3d
+        && state.match_state.input.camera_3d.fps_active
+        && state.match_state.input.camera_3d.fps_hud_radar_visible;
+    let pip_cam = if fps_pip_active {
+        let (px, py) =
+            crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32);
+        let pip = crate::app::renderer_state::FpsPip2dTarget::ensure(
+            &mut state.renderer.fps_pip_2d_target,
+            &state.renderer.gpu,
+            &state.renderer.batch_renderer,
+            rw.max(1),
+            rh.max(1),
+        );
+        pip.should_redraw([px, py]).then_some((px, py))
+    } else {
+        None
+    };
+    let mut world = build_instances::build_world_instances(
+        state,
+        vsw,
+        vsh,
+        bracket_palette,
+        &cursor_targets,
+        pip_cam,
+    );
     // The skip table the bodies just built name, before any of this picture's
     // command buffers (`PassSubmission` submits inside the draw passes).
     state
@@ -473,18 +500,11 @@ pub(crate) fn render_game(
     // Phase 3: Recompose the shroud ABuffer on the GPU, recorded into this
     // frame's encoder ahead of every reader: world blitters, surface lines
     // and A-gated surface stores all sample the same plane.
-    let rw = state.render_width();
-    let rh = state.render_height();
-    let fps_pip_active = state.match_state.input.camera_3d.enabled
-        && state.match_state.input.camera_3d.fps_active
-        && state.match_state.input.camera_3d.fps_hud_radar_visible;
-    let pip_cam = fps_pip_active.then(|| {
-        crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32)
-    });
     // F10 cone: the render feed reads through SimView getters. This site
     // holds `&mut state.shroud_buffer`, so it keeps the field chain and views
     // the runtime directly for split borrows.
-    if let Some(ref mut shroud_buf) = state.match_state.match_presentation.shroud_buffer
+    if (!is_3d || pip_cam.is_some())
+        && let Some(ref mut shroud_buf) = state.match_state.match_presentation.shroud_buffer
         && !state.match_state.sandbox_full_visibility
         && let (Some(rt), Some(owner)) =
             (state.match_state.sim_runtime.presentation(), &local_owner)
@@ -603,6 +623,7 @@ pub(crate) fn render_game(
     let sidebar = build_instances::build_sidebar_instances(state);
     let after_sidebar = render_started.map(|_| Instant::now());
 
+    crate::app::input::camera_3d::refresh_ghost_target(state);
     // Phase 6: Upload all instances to GPU buffer pool.
     let rendered_verdict = upload_to_gpu(state, encoder, &world, &debug, &ui, &sidebar);
     let after_upload = render_started.map(|_| Instant::now());
@@ -1015,6 +1036,7 @@ pub(crate) fn render_game(
             viewport_rect: &sidebar.viewport_rect,
             smooth_chrome: sidebar.smooth_chrome,
             smooth_command_bar: sidebar.smooth_command_bar,
+            fps_pip_redraw: pip_cam.is_some(),
         },
     );
     let finished = render_started.map(|_| Instant::now());
@@ -1309,7 +1331,8 @@ fn upload_to_gpu(
         let rad_h = lay.rad_h;
         let pip_x = ui_camera[0] + lay.rad_x0;
         let pip_y = ui_camera[1] + lay.rad_y0;
-        if let Some(uid) = state.match_state.input.camera_3d.fps_unit_id
+        let cam = &state.match_state.input.camera_3d;
+        if let Some(uid) = cam.fps_unit_id.or_else(|| cam.ghost_target.map(|(id, _)| id))
             && let (Some(rt), Some(frame), Some(atlas)) = (
                 state.match_state.sim_runtime.presentation(),
                 state.match_state.sim_runtime.frame(),
@@ -1364,8 +1387,17 @@ fn upload_to_gpu(
                 ..Default::default()
             });
         };
-        let (pip_cam_px, pip_cam_py) =
-            crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32);
+        let (pip_cam_px, pip_cam_py) = state
+            .renderer
+            .fps_pip_2d_target
+            .as_ref()
+            .and_then(|p| {
+                (p.last_cam_pos[0].is_finite() && p.last_cam_pos[1].is_finite())
+                    .then_some((p.last_cam_pos[0], p.last_cam_pos[1]))
+            })
+            .unwrap_or_else(|| {
+                crate::app::input::camera_3d::pip_2d_camera_top_left(state, rw as f32, rh as f32)
+            });
         let crop_ox = pip_cam_px + (rw as f32 - sc_w as f32) * 0.5;
         let crop_oy = pip_cam_py + (rh as f32 - sc_h as f32) * 0.5;
         let project_world_to_pip = |wx: f32, wy: f32, wz: f32| -> Option<[f32; 2]> {
@@ -1814,6 +1846,8 @@ fn upload_to_gpu(
     // Residual effects keep their existing uploads and pass ownership.
     pool.upload("cell_sparkles", &world.cell_sparkles);
     pool.upload("layout_field_art", &layout_field_art);
+    pool.upload("identity_fill", &world.identity.rectangles);
+    pool.upload("identity_text", &world.identity.text);
     pool.upload("super_timer_fill", &super_timer_fill);
     pool.upload("super_timer_text", &super_timer_text);
     pool.upload("build_text_fill", &build_text_fill);

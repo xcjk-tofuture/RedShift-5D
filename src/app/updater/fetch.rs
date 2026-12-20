@@ -14,19 +14,24 @@ use super::manifest::{self, Offer, Release, Version};
 
 /// The download base: `latest.json` and `releases/` sit below it
 /// (`.github/release/downloads.md`). A test build names its own server.
-const BASE_URL: &str = match option_env!("VERA20K_UPDATE_URL") {
+const BASE_URL: &str = match option_env!("REDSHIFT_5D_UPDATE_URL") {
     Some(url) => url,
-    None => "https://downloads.vera20k.org/",
+    None => "",
 };
 
 /// The base64 Ed25519 public key a manifest's signature must verify with
 /// (`.github/release/update-key.pub`). A test build names its own key.
-const PUBLIC_KEY: &str = match option_env!("VERA20K_UPDATE_KEY") {
+const PUBLIC_KEY: &str = match option_env!("REDSHIFT_5D_UPDATE_KEY") {
     Some(key) => key,
-    None => include_str!("../../../.github/release/update-key.pub"),
+    None => "",
 };
 
-const USER_AGENT: &str = concat!("VERA20k/", env!("CARGO_PKG_VERSION"), " updater");
+/// The fork never inherits another publisher's update channel or signing key.
+pub(super) fn configured() -> bool {
+    BASE_URL.starts_with("https://") && BASE_URL.ends_with('/') && !PUBLIC_KEY.is_empty()
+}
+
+const USER_AGENT: &str = concat!("RedShift-5D/", env!("CARGO_PKG_VERSION"), " updater");
 
 /// `latest.json` is under 1 KiB and a signature 88 bytes.
 const MAX_POINTER_BYTES: u64 = 64 * 1024;

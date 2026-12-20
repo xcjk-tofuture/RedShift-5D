@@ -29,6 +29,8 @@ pub(crate) const CREATE_NAME: u16 = 0x7FF0;
 pub(crate) const CREATE_RANKED: u16 = 0x7FF1;
 /// VERA's online popup's Watching box (no gamemd control).
 pub(crate) const CREATE_WATCHING: u16 = 0x7FF2;
+pub(crate) const CREATE_CAMPAIGN: u16 = 0x7FF3;
+pub(crate) const CAMPAIGN_CAPTION: u16 = 0x7FD3;
 /// VERA's online popup's Max players trackbar and Allow spectators box.
 pub(crate) const CREATE_PLAYERS: u16 = 0x7FE0;
 pub(crate) const CREATE_SPECTATORS: u16 = 0x7FE1;
@@ -127,6 +129,7 @@ pub(crate) enum WolPopupAction {
         ranked: Option<bool>,
         /// VERA's online popup's Watching.
         watching: Option<RoomWatching>,
+        stock_campaign: bool,
     },
     CreateCancelled,
     PasswordConfirmed(String),
@@ -144,6 +147,7 @@ pub(crate) struct WolLobbyPopup {
     pub(crate) root: NodeId,
     /// `0xC3` (else `0xE1`); VERA's online popup keeps its Watching here.
     pub(crate) create: Option<Option<RoomWatching>>,
+    classic: Option<(RoomLimits, bool, RoomWatching)>,
 }
 
 impl WolLobbyPopup {
@@ -167,8 +171,8 @@ impl WolLobbyPopup {
 fn popup_spec(create: bool, room: Option<RoomLimits>) -> NodeSpec {
     let online = room.is_some();
     use crate::ui::shell::geom::ShellAlign;
-    // A greyed caption takes 0x612F5F's colour, as the buttons' do.
-    let grey = Value::Rgba(vera20k_gui::Rgba(0x48, 0, 0, 0xFF));
+    // Locked campaign choices must stay legible on the brown panel.
+    let grey = Value::Rgba(vera20k_gui::Rgba(193,193,175,255));
     let caption = |id: u16| {
         BOXES
             .iter()
@@ -212,6 +216,9 @@ fn popup_spec(create: bool, room: Option<RoomLimits>) -> NodeSpec {
                     .with(Prop::Rejected, Value::Text(c1)),
             )
             .children([CREATE_RANKED, CREATE_WATCHING].map(checkbox))
+            .children(crate::ui::room_limits::mode_widgets(
+                CAMPAIGN_CAPTION, CREATE_CAMPAIGN, ShellAlign::V_CENTER,
+            ))
             .children(crate::ui::room_limits::widgets(
                 limits,
                 CREATE_PLAYERS,
@@ -273,6 +280,7 @@ pub(crate) fn create_rect(layout: &WolCreateGameLayout, id: u16) -> Option<RectP
         PASSWORD_CAPTION => return Some(layout.password_label),
         PLAYERS_CAPTION => return layout.room.map(|room| room.players_label),
         NAME_CAPTION => return layout.name.map(|(caption, _)| caption),
+        CAMPAIGN_CAPTION => return layout.campaign_label,
         STATUS => return Some(layout.status),
         POPUP_OK => Some(layout.ok),
         POPUP_CANCEL => Some(layout.cancel),
@@ -283,6 +291,7 @@ pub(crate) fn create_rect(layout: &WolCreateGameLayout, id: u16) -> Option<RectP
         CREATE_NAME => layout.name.map(|(_, rect)| rect),
         CREATE_RANKED => layout.ranked,
         CREATE_WATCHING => layout.watching,
+        CREATE_CAMPAIGN => layout.campaign,
         CREATE_PLAYERS => layout.room.map(|room| room.players),
         CREATE_SPECTATORS => layout.room.map(|room| room.spectators),
         _ => None,
@@ -314,6 +323,7 @@ impl WolLobbyState {
             dialog,
             root,
             create,
+            classic: None,
         });
     }
 
@@ -394,6 +404,9 @@ impl WolLobbyState {
 
     /// Box `id` is checked in the popup.
     pub(crate) fn popup_checked(&self, id: u16) -> bool {
+        if id == CREATE_CAMPAIGN {
+            return self.popup.is_some() && self.int(id, Prop::Selected) == Some(1);
+        }
         self.popup.is_some() && self.flag(id, Prop::Checked) == Some(true)
     }
 
@@ -435,6 +448,33 @@ impl WolLobbyState {
         }
     }
 
+    /// Switching back restores the in-progress classic settings, not the
+    /// last submitted room or the campaign's fixed limits.
+    pub(super) fn switch_campaign(&mut self, stock: bool) {
+        let Some(current) = self.room_limits() else { return };
+        let ranked = self.popup_checked(CREATE_RANKED);
+        let Some(popup) = self.popup.as_mut() else { return };
+        let Some(watching) = popup.watching() else { return };
+        if stock == popup.classic.is_some() {
+            return;
+        }
+        let (limits, ranked, watching) = if stock {
+            popup.classic = Some((current, ranked, watching));
+            (RoomLimits { players: 5, spectators: false }, false, RoomWatching::Off)
+        } else {
+            let Some(saved) = popup.classic.take() else { return };
+            saved
+        };
+        popup.create = Some(Some(watching));
+        self.set(CREATE_PLAYERS, Prop::Pos, Value::Int(i32::from(limits.players)));
+        self.set(CREATE_SPECTATORS, Prop::Checked, Value::Bool(limits.spectators));
+        self.set(CREATE_RANKED, Prop::Checked, Value::Bool(ranked));
+        self.set(CREATE_WATCHING, Prop::Checked, Value::Bool(watching != RoomWatching::Off));
+        for id in [CREATE_PLAYERS, CREATE_SPECTATORS, CREATE_RANKED, CREATE_WATCHING] {
+            self.set(id, Prop::Enabled, Value::Bool(!stock));
+        }
+    }
+
     /// VERA's Watching box steps to its next value on each press.
     pub(super) fn step_watching(&mut self) {
         let Some(Some(Some(watching))) = self.popup.as_mut().map(|popup| popup.create.as_mut())
@@ -459,7 +499,8 @@ impl WolLobbyState {
                 password,
                 clan: self.popup_checked(CREATE_CLAN),
                 limit: self.popup_checked(CREATE_LIMIT),
-                observe: self.popup_checked(CREATE_OBSERVE),
+                observe: !self.popup_checked(CREATE_CAMPAIGN) && self.popup_checked(CREATE_OBSERVE),
+                stock_campaign: self.popup_checked(CREATE_CAMPAIGN),
                 room: self.room_limits(),
                 name: self.room_name(),
                 ranked: self
@@ -513,6 +554,43 @@ mod tests {
             lobby.pointer(rect.x + 2, rect.y + 2, Some(false));
         }
         shown(lobby) != before
+    }
+
+    #[test]
+    fn stock_campaign_switch_limits_people_and_restores_classic_before_submit() {
+        let limits = RoomLimits { players: 12, spectators: true };
+        let mut popup = create(1024, false, 0, true, Some((limits, "Coop", true, RoomWatching::Live)));
+        let click = |lobby: &mut WolLobbyState, rect: RectPx| {
+            let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+            lobby.pointer(x, y, Some(true));
+            lobby.pointer(x, y, Some(false));
+        };
+        let mode = popup.node(CREATE_CAMPAIGN).unwrap();
+        let layout = crate::ui::shell::modal::wol_create_game_layout(800, 600, true);
+        assert_eq!(popup.int(CREATE_CAMPAIGN, Prop::Selected), Some(0));
+        click(&mut popup, layout.campaign.unwrap());
+        let list = popup.gui.combo_drop_down(mode).unwrap().popup;
+        click(&mut popup, list.row_rect(1).unwrap());
+        assert!(popup.popup_checked(CREATE_CAMPAIGN));
+        assert!(popup.gui.combo_drop_down(mode).is_none());
+        assert!(!popup.popup_enabled(CREATE_PLAYERS));
+        assert!(!popup.popup_enabled(CREATE_SPECTATORS));
+        assert!(matches!(
+            popup.popup_activate(POPUP_OK),
+            Some(WolPopupAction::CreateConfirmed {
+                stock_campaign: true, observe: false, ranked: Some(false),
+                room: Some(RoomLimits { players: 5, spectators: false }),
+                watching: Some(RoomWatching::Off), ..
+            })
+        ));
+        click(&mut popup, layout.campaign_label.unwrap());
+        let list = popup.gui.combo_drop_down(mode).unwrap().popup;
+        click(&mut popup, list.row_rect(0).unwrap());
+        assert!(!popup.popup_checked(CREATE_CAMPAIGN));
+        assert!(popup.popup_enabled(CREATE_PLAYERS));
+        assert_eq!(popup.room_limits(), Some(limits));
+        assert!(popup.popup_checked(CREATE_RANKED));
+        assert_eq!(popup.popup.as_ref().and_then(WolLobbyPopup::watching), Some(RoomWatching::Live));
     }
 
     fn enter(lobby: &mut WolLobbyState) -> Option<WolPopupAction> {
@@ -592,6 +670,7 @@ mod tests {
                 name: None,
                 ranked: None,
                 watching: None,
+                stock_campaign: false,
             })
         );
         let mut password = WolLobbyState::new(false, false);

@@ -256,6 +256,13 @@ pub enum FpsMeleeKind {
     DogBite,
     /// Terror Drone (kept so the existing melee arm does not regress).
     TerrorDrone,
+    Contact,
+}
+
+/// Stock contact-only animations carry no visible travelling projectile.
+pub fn contact_only(name: &str) -> bool {
+    matches!(name, "MUMY" | "SLAV" | "DNOA" | "DNOB" | "ALL" | "JOSH" | "POLARB" | "SQD"
+        | "DOG" | "ADOG" | "YDOG" | "YADOG" | "BRUT" | "BRUTE" | "DRON" | "WWLF")
 }
 
 /// The melee shape for a type, if any. Recognises the retail `BRUTE` spelling
@@ -267,6 +274,8 @@ pub fn fps_melee_kind(object: &ObjectType, type_name: &str) -> Option<FpsMeleeKi
     }
     match fps_special(object, type_name) {
         FpsSpecial::Dog => Some(FpsMeleeKind::DogBite),
+        FpsSpecial::Brute if matches!(upper.as_str(), "BRUTE" | "BRUT") => Some(FpsMeleeKind::BruteSmash),
+        _ if contact_only(&upper) => Some(FpsMeleeKind::Contact),
         FpsSpecial::Brute => Some(FpsMeleeKind::BruteSmash),
         _ => None,
     }
@@ -301,6 +310,7 @@ pub fn fps_melee_hit_damage(
                 0
             }
         }
+        FpsMeleeKind::Contact => weapon_damage,
         FpsMeleeKind::BruteSmash | FpsMeleeKind::TerrorDrone => weapon_damage.max(65),
     }
 }

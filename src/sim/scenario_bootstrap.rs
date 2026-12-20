@@ -301,6 +301,10 @@ impl ScenarioBootstrapRng {
                 if let Some((local_house, grants)) = network_roster {
                     finish_campaign_roster(&mut simulation, local_house, grants)
                         .map_err(FreshScenarioPrefixError::AuthoredCampaign)?;
+                    if let Some(launch) = network {
+                        launch.install_stock_crew(&mut simulation)
+                            .map_err(FreshScenarioPrefixError::AuthoredCampaign)?;
+                    }
                 } else {
                     initialize_campaign_current_house(
                         &mut simulation.session,

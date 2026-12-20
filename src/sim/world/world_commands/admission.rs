@@ -12,6 +12,47 @@ use crate::sim::intern::InternedId;
 use crate::sim::world::Simulation;
 
 impl Simulation {
+    // Possession is not authority over the whole base. Offline AI orders
+    // have no human sender and go through the ordinary actor checks.
+    pub(super) fn pilot_command(cmd: &Command) -> bool {
+        match cmd {
+            Command::SynchronizedRecord { record } => matches!(record.opcode(),
+                crate::sim::command::VERA_FPS_POSSESS_OPCODE
+                | crate::sim::command::VERA_FPS_INPUT_OPCODE),
+            Command::ExitMatch | Command::OpenOptions | Command::SetLatencyFudge { .. }
+            | Command::RemovePlayer { .. } | Command::Select { .. } | Command::MoveFlash { .. }
+            | Command::AssignControlGroup { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// A pilot can only steer mobile units of the shared House. A teammate's
+    /// claimed actor stays exclusive even if a selection predates the claim.
+    pub(super) fn pilot_tactical_order(&self, source: i8, cmd: &Command) -> bool {
+        use crate::sim::combat::TargetKind;
+        let Some(actor) = cmd.pilot_tactical_actor() else { return false };
+        let Some(owner) = self.command_sender_owner(source) else { return false };
+        // Visibility is evaluated for the authenticated House on every peer.
+        // Ground fire does not require (or acquire) a unit under the cursor.
+        let visible = |id| id != actor && self.network_aim_target(id, owner);
+        match *cmd {
+            Command::Attack { target_id, .. } if !visible(target_id) => return false,
+            Command::AttackMove { target, destination, .. } => {
+                if target.is_some() == destination.is_some() { return false; }
+                if let Some(TargetKind::Entity(id)) = target.or(destination)
+                    && !visible(id) { return false; }
+            }
+            _ => {}
+        }
+        self.substrate.entities.get(actor).is_some_and(|unit| {
+            owner == unit.owner()
+                && unit.is_live_on_map() && !unit.death.is_dying()
+                && !unit.lift.swap_active()
+                && (self.network_pilot_actor(source) == Some(actor)
+                    || self.network_pilot_candidate(source, actor))
+        })
+    }
+
     /// Direct owner comparison for component fixtures.
     #[cfg(test)]
     pub(crate) fn entity_owned_by_id(&self, command_owner: &str, stable_id: u64) -> bool {
@@ -122,6 +163,11 @@ impl Simulation {
         command: &Command,
         rules: &RuleSet,
     ) -> bool {
+        if let Some(source) = self.network_local_fps_source()
+            && !Self::pilot_command(command)
+        {
+            return self.pilot_tactical_order(source, command);
+        }
         if !self.session.has_custom_control_grants()
             || matches!(
                 command,
@@ -228,7 +274,7 @@ impl Simulation {
                 })
         };
         let actor_refused = |actor, capability| {
-            self.substrate
+            self.is_network_hero(actor) || self.substrate
                 .entities
                 .get(actor)
                 .is_some_and(|entity| house_refused(entity.owner(), capability))
@@ -402,6 +448,10 @@ impl Simulation {
             | crate::sim::command::VERA_PAID_SUPER_OPCODE
             | crate::sim::command::VERA_CYCLE_PRODUCER_OPCODE
             | SpecialPlaceRecord::OPCODE => CommandSubject::Primary(FullControl),
+            crate::sim::command::VERA_FPS_POSSESS_OPCODE
+            | crate::sim::command::VERA_FPS_INPUT_OPCODE => {
+                CommandSubject::Primary(PrimaryHouse)
+            }
             // Only decoded receivers above may execute synchronized records.
             _ => CommandSubject::Refused,
         }
@@ -416,7 +466,7 @@ impl Simulation {
         id: u64,
         capability: CommandCapability,
     ) -> bool {
-        self.substrate.entities.get(id).is_some_and(|entity| {
+        self.is_network_hero(id) || self.substrate.entities.get(id).is_some_and(|entity| {
             !self.command_house_allowed(command_owner, granted_source, entity.owner(), capability)
         })
     }

@@ -8,8 +8,7 @@ use crate::app::AppState;
 use crate::app::match_runtime::sim_host::SimWrite;
 use crate::app::match_runtime::sim_tick::screen_point_to_world_cell;
 use crate::sim::command::Command;
-use crate::sim::intern::InternedId;
-use crate::sim::world::{RtsDirective, RtsTarget};
+use crate::sim::world::{RtsAiTier, RtsDirective, RtsTarget};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum PlayMode {
@@ -22,10 +21,6 @@ pub(crate) enum PlayMode {
 impl PlayMode {
     pub(crate) fn controls_unit(self) -> bool {
         self != Self::Observer
-    }
-
-    pub(super) fn can_attach(self, player: Option<InternedId>, owner: InternedId) -> bool {
-        self != Self::Cooperative || player == Some(owner)
     }
 }
 
@@ -101,7 +96,7 @@ pub(super) fn handle_order_shortcut(state: &mut AppState, key: KeyCode) -> bool 
     ) else {
         return false;
     };
-    if !rts_delegated(state) || state.match_state.paused() {
+    if state.match_state.paused() {
         return false;
     }
     if !order_allowed_in_mode(order, play_mode(state).controls_unit()) {
@@ -141,6 +136,9 @@ impl PendingOrder {
 #[derive(Default)]
 pub(crate) struct ControlModeState {
     mode: PlayMode,
+    // An FPS pilot can retire their controls without surrendering the
+    // operator's house. Cleared with all other inputs on world replacement.
+    pilot_observing: bool,
     pending: Option<PendingOrder>,
     pressed_order: Option<AiOrder>,
     /// A left press swallowed by the FPS PiP HUD, so only its own release is
@@ -177,8 +175,74 @@ pub(crate) fn order_visual(
     }
 }
 
+pub(crate) fn network_crew(state: &AppState) -> bool {
+    state.match_state.session_mode().is_network()
+        && state.match_state.sim_runtime.presentation()
+            .is_some_and(|rt| rt.simulation.network_crew_active())
+}
+
+pub(crate) fn pilot_observing(state: &AppState) -> bool {
+    state.match_state.input.control_mode.pilot_observing
+}
+
+// The pilot map borrows the commander's HUD, never their production privileges.
+// Keep the local guard while the simulation snapshot is between frames.
+pub(crate) fn production_read_only(state: &AppState) -> bool {
+    state.match_state.input.camera_3d.pilot_map
+        || pilot_observing(state)
+        || pilot_source(state).is_some()
+}
+
+pub(crate) fn pilot_sidebar_action(action: &crate::ui::sidebar::SidebarAction) -> bool {
+    use crate::ui::sidebar::SidebarAction;
+    matches!(action, SidebarAction::None | SidebarAction::OpenPauseMenu
+        | SidebarAction::OpenDiplomacy | SidebarAction::Deploy)
+}
+
+pub(crate) fn observe_as_pilot(state: &mut AppState) -> bool {
+    if pilot_source(state).is_none() {
+        return false;
+    }
+    // Always submit the release, including when a pending possession has
+    // not reached this client yet. Keep control if the queue refuses it.
+    let Some(owner) = super::commands::preferred_command_owner(state) else {
+        return false;
+    };
+    if super::commands::schedule_fps_possess(state, &owner, None).is_none() {
+        return false;
+    }
+    cancel_pending_order(state);
+    let input = &mut state.match_state.input;
+    input.control_mode.pilot_observing = true;
+    input.keys_held.clear();
+    input.planning.reset();
+    input.formation_line.clear_key();
+    input.tactical_mouse.cancel_mouse_drag();
+    input.tactical_mouse.release();
+    input.follow_target = None;
+    input.cancel_building_placement();
+    super::dispatch::queue_selection_snapshot_command(state, Vec::new(), false);
+    camera_3d::reset_pilot_for_observation(state);
+    true
+}
+
+pub(crate) fn pilot_source(state: &AppState) -> Option<i8> {
+    if pilot_observing(state) || !state.match_state.session_mode().is_network()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return None;
+    }
+    state.match_state.sim_runtime.presentation()?.simulation.network_local_fps_source()
+}
+
 pub(crate) fn play_mode(state: &AppState) -> PlayMode {
-    state.match_state.input.control_mode.mode
+    if pilot_observing(state) {
+        PlayMode::Observer
+    } else if network_crew(state) {
+        PlayMode::Cooperative
+    } else {
+        state.match_state.input.control_mode.mode
+    }
 }
 
 pub(crate) fn modes_available(state: &AppState) -> bool {
@@ -197,6 +261,19 @@ pub(crate) fn rts_delegated(state: &AppState) -> bool {
         .sim_runtime
         .presentation()
         .is_some_and(|runtime| runtime.simulation.player_rts_delegated())
+}
+
+/// A campaign can accept squad orders while the player runs the base.
+/// Use the same gate for the HUD, Alt shortcuts and target confirmation.
+fn orders_available(state: &AppState) -> bool {
+    state.match_state.live_network.is_none()
+        && !state.match_state.match_diagnostics.is_replay_playback()
+        && !super::campaign_input::is_locked(state)
+        && state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .is_some_and(|runtime| runtime.simulation.player_rts_orders_available())
 }
 
 /// Orders drawn and clickable in the current play mode: all six while a unit
@@ -307,7 +384,7 @@ fn order_button_layout(
 }
 
 pub(crate) fn order_buttons(state: &AppState) -> Option<Vec<(AiOrder, [f32; 4])>> {
-    if state.match_state.match_presentation.in_game_menu.is_open() || !rts_delegated(state) {
+    if state.match_state.match_presentation.in_game_menu.is_open() || !orders_available(state) {
         return None;
     }
     let camera = &state.match_state.input.camera_3d;
@@ -440,7 +517,9 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
     if previous == mode {
         return true;
     }
-    if !set_rts_delegated(state, mode != PlayMode::Manual) {
+    let delegate_base = mode == PlayMode::Observer
+        || (mode == PlayMode::Cooperative && !is_campaign_scenario(state));
+    if !set_rts_delegated(state, mode, delegate_base) {
         return false;
     }
     state.match_state.input.control_mode.mode = mode;
@@ -463,22 +542,111 @@ pub(crate) fn set_play_mode(state: &mut AppState, mode: PlayMode) -> bool {
         }
     }
     camera_3d::apply_play_mode(state, previous);
+    let msg = match mode {
+        PlayMode::Manual => "已切换为手动 RTS 模式",
+        PlayMode::Cooperative if !delegate_base => {
+            "战役协作模式下按 Alt+1～6 指挥部队。基地由你管理，按 ESC 可开启 AI 托管。"
+        }
+        PlayMode::Cooperative => "已切换为协作模式 (AI 代理管理 RTS，ESC 可自由开关与调等级)",
+        PlayMode::Observer => "已切换为自动模式 (AI 全面托管，按 V/E 可附身单位实时观战，F5/右键切视角)",
+    };
+    crate::app::input::messages::post_selection_navigation_text(state, msg);
     true
 }
 
-pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
-    modes_available(state)
-        && play_mode(state) == PlayMode::Cooperative
-        && set_rts_delegated(state, !rts_delegated(state))
+/// Default campaign scenarios to Cooperative mode with manual RTS (AI delegation off).
+/// The player can freely toggle AI RTS delegation and AI skill tier in the ESC menu.
+pub(crate) fn apply_campaign_default_mode(state: &mut AppState) {
+    if state.match_state.match_diagnostics.is_replay_playback() || !modes_available(state) {
+        return;
+    }
+    if !is_campaign_scenario(state) {
+        return;
+    }
+    let previous = play_mode(state);
+    if !set_rts_delegated(state, PlayMode::Cooperative, false) {
+        return;
+    }
+    state.match_state.input.control_mode.mode = PlayMode::Cooperative;
+    camera_3d::apply_play_mode(state, previous);
+    crate::app::input::messages::post_selection_navigation_text(
+        state,
+        "战役协作模式下按 Alt+1～6 指挥部队。基地由你管理，按 ESC 可开启 AI 托管。",
+    );
 }
 
-fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
+pub(crate) fn rts_ai_tier(state: &AppState) -> RtsAiTier {
+    state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .map_or(RtsAiTier::Pro, |runtime| {
+            runtime.simulation.player_rts_ai_tier()
+        })
+}
+
+pub(crate) fn cycle_rts_ai_tier(state: &mut AppState) -> bool {
+    if !modes_available(state)
+        || !matches!(play_mode(state), PlayMode::Cooperative | PlayMode::Observer)
+    {
+        return false;
+    }
+    let updated = state
+        .match_state
+        .sim_runtime
+        .write_sim(SimWrite::Command)
+        .and_then(|runtime| runtime.simulation.cycle_player_rts_ai_tier());
+    if let Some(tier) = updated {
+        let msg = match tier {
+            RtsAiTier::Novice => "AI 等级已切换：新手（基础自动推进）",
+            RtsAiTier::Standard => "AI 等级已切换：普通（阵型集火 + 碉堡/驻扎/超武）",
+            RtsAiTier::Pro => "AI 等级已切换：专业（全微操：残血拉扯 + 反心控 + 磁电摔砸）",
+        };
+        crate::app::input::messages::post_selection_navigation_text(state, msg);
+        state.platform.window.request_redraw();
+        true
+    } else {
+        false
+    }
+}
+
+pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
+    if !(modes_available(state) && play_mode(state) == PlayMode::Cooperative) {
+        return false;
+    }
+    let next_delegated = !rts_delegated(state);
+    if set_rts_delegated(state, PlayMode::Cooperative, next_delegated) {
+        let msg = if next_delegated {
+            if is_campaign_scenario(state) {
+                "已开启战役辅助 AI（自动发展与防守，不擅自进攻/卖建筑/放超武，Alt+1～6 指挥）"
+            } else {
+                "已开启 AI 代理管理 RTS"
+            }
+        } else if is_campaign_scenario(state) {
+            "已关闭战役基地托管（切回手动基地 + Alt+1～6 快捷指挥）"
+        } else {
+            "已关闭 AI 代理，切回手动 RTS"
+        };
+        crate::app::input::messages::post_selection_navigation_text(state, msg);
+        true
+    } else {
+        false
+    }
+}
+
+fn set_rts_delegated(state: &mut AppState, mode: PlayMode, delegated: bool) -> bool {
+    let quick_orders = !delegated && mode == PlayMode::Cooperative && is_campaign_scenario(state);
     let accepted = state
         .match_state
         .sim_runtime
         .write_sim(SimWrite::Command)
         .is_some_and(|runtime| {
-            if runtime.simulation.set_player_rts_delegated(delegated) {
+            let installed = if quick_orders {
+                runtime.simulation.enable_campaign_quick_orders()
+            } else {
+                runtime.simulation.set_player_rts_delegated(delegated)
+            };
+            if installed {
                 runtime.simulation.clear_player_rts_directive();
                 true
             } else {
@@ -491,29 +659,25 @@ fn set_rts_delegated(state: &mut AppState, delegated: bool) -> bool {
         state.match_state.input.control_mode.pressed_hud = false;
         if delegated {
             state.match_state.input.cancel_building_placement();
-            if !state
-                .match_state
-                .match_diagnostics
-                .replay_excluded_by_rts_delegation
-            {
-                crate::app::match_runtime::sim_tick::close_replay_segment_for_new_timeline(state);
-                state
-                    .match_state
-                    .match_diagnostics
-                    .replay_excluded_by_rts_delegation = true;
-            }
+            exclude_rts_orders_from_replay(state);
         }
         state.platform.window.request_redraw();
     }
     accepted
 }
 
-/// Keep player RTS commands on the existing issue path. Local selection and
-/// match controls stay usable while the AI is managing the house.
-pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
-    if !rts_delegated(state) {
-        return true;
+fn exclude_rts_orders_from_replay(state: &mut AppState) {
+    if !state.match_state.match_diagnostics.replay_excluded_by_rts_delegation {
+        crate::app::match_runtime::sim_tick::close_replay_segment_for_new_timeline(state);
+        state.match_state.match_diagnostics.replay_excluded_by_rts_delegation = true;
     }
+}
+
+fn admits_delegated_command(
+    payload: &Command,
+    controls_unit: bool,
+    fps_unit_id: Option<u64>,
+) -> bool {
     matches!(
         payload,
         Command::Select { .. }
@@ -525,9 +689,70 @@ pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool
             | Command::Destruct
             | Command::CancelPaidSuperWeapon { .. }
             | Command::PlaceProducedMobile { .. }
+    ) || matches!(
+        payload,
+        Command::SynchronizedRecord { record }
+            if record.opcode() == crate::sim::command::VERA_FPS_POSSESS_OPCODE
     ) || matches!(payload, Command::Stop { entity_id }
-        if play_mode(state).controls_unit()
-            && state.match_state.input.camera_3d.fps_unit_id == Some(*entity_id))
+        if controls_unit && fps_unit_id == Some(*entity_id))
+}
+
+pub(crate) fn is_campaign_scenario(state: &AppState) -> bool {
+    state
+        .match_state
+        .sim_runtime
+        .presentation()
+        .is_some_and(|runtime| {
+            runtime.simulation.session().game_mode()
+                == crate::sim::scenario_session::ScenarioGameMode::Campaign
+        })
+}
+
+/// Whether the delegated AI currently locks out the player's own RTS commands.
+/// In Campaign Cooperative mode, the player can still issue RTS commands directly
+/// without losing AI assistance.
+pub(crate) fn rts_blocks_player_commands(state: &AppState) -> bool {
+    pilot_observing(state) || pilot_source(state).is_some()
+        || (rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit()))
+}
+
+fn observer_command(payload: &Command) -> bool {
+    matches!(payload, Command::ExitMatch | Command::OpenOptions | Command::Select { .. })
+}
+
+fn pilot_command(payload: &Command) -> bool {
+    use crate::sim::command::{VERA_FPS_INPUT_OPCODE, VERA_FPS_POSSESS_OPCODE};
+    match payload {
+        Command::ExitMatch | Command::OpenOptions => true,
+        Command::SynchronizedRecord { record } => {
+            matches!(record.opcode(), VERA_FPS_POSSESS_OPCODE | VERA_FPS_INPUT_OPCODE)
+        }
+        _ => false,
+    }
+}
+
+/// Keep player RTS commands on the existing issue path. Local selection and
+/// match controls stay usable while the AI is managing the house.
+pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
+    if pilot_observing(state) {
+        return observer_command(payload);
+    }
+    if pilot_source(state).is_some() {
+        // Camera state is local. The receiver separately validates the
+        // synchronized source and actor for each tactical move.
+        return pilot_command(payload)
+            || (state.match_state.input.camera_3d.pilot_map
+                && (matches!(payload, Command::Select { .. } | Command::MoveFlash { .. })
+                    || payload.pilot_tactical_actor().is_some()));
+    }
+    if !rts_blocks_player_commands(state) {
+        return true;
+    }
+    admits_delegated_command(
+        payload,
+        play_mode(state).controls_unit(),
+        state.match_state.input.camera_3d.fps_unit_id,
+    )
 }
 
 fn uses_fps_crosshair_targeting(
@@ -547,7 +772,7 @@ fn is_cooperative_fps(state: &AppState) -> bool {
 }
 
 pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
-    if !modes_available(state) || !rts_delegated(state) {
+    if !orders_available(state) {
         return false;
     }
     if !order_allowed_in_mode(order, play_mode(state).controls_unit()) {
@@ -571,26 +796,36 @@ pub(crate) fn issue_ai_order(state: &mut AppState, order: AiOrder) -> bool {
             "已切换：计划攻击（集结战力后推进）。",
         ),
         AiOrder::RallyForce => {
-            // Cooperative FPS possessor first, then the selected friendly
-            // unit, then a pointer pick; a ghost-roaming FPS player has neither.
+            let rally_msg = if is_campaign_scenario(state) {
+                "已下达：集结部队（全军向目标集结协同）。"
+            } else {
+                "已切换：集结部队（抽调就近小队协同）。"
+            };
+            // Cooperative FPS possessor first, then selected friendly unit, then crosshair friendly unit.
             if directive_admitted(state, RtsDirective::RallyForce(None)) {
-                return apply_directive_with_msg(
-                    state,
-                    RtsDirective::RallyForce(None),
-                    "已切换：集结部队（抽调就近小队协同）。",
-                );
+                return apply_directive_with_msg(state, RtsDirective::RallyForce(None), rally_msg);
             }
             if let Some(unit_id) = selected_rally_unit(state) {
                 return apply_directive_with_msg(
                     state,
                     RtsDirective::RallyForce(Some(unit_id)),
-                    "已切换：集结部队（抽调就近小队协同）。",
+                    rally_msg,
                 );
             }
             if is_cooperative_fps(state) {
+                let (entity, _) = camera_3d::pick_fps_crosshair_target(state);
+                if let Some(unit_id) = entity
+                    && directive_admitted(state, RtsDirective::RallyForce(Some(unit_id)))
+                {
+                    return apply_directive_with_msg(
+                        state,
+                        RtsDirective::RallyForce(Some(unit_id)),
+                        rally_msg,
+                    );
+                }
                 messages::post_selection_navigation_text(
                     state,
-                    "当前未附身或选中己方单位，无法集结部队。",
+                    "当前未附身或选中/瞄准己方单位，无法集结部队。",
                 );
                 return false;
             }
@@ -631,12 +866,16 @@ fn begin_pending_order(state: &mut AppState, order: AiOrder) -> bool {
 }
 
 fn apply_directive_with_msg(state: &mut AppState, directive: RtsDirective, text: &str) -> bool {
+    if !orders_available(state) {
+        return false;
+    }
     let accepted = state
         .match_state
         .sim_runtime
         .write_sim(SimWrite::Command)
         .is_some_and(|runtime| runtime.simulation.set_player_rts_directive(directive));
     if accepted {
+        exclude_rts_orders_from_replay(state);
         messages::post_selection_navigation_text(state, text);
         state.platform.window.request_redraw();
     }
@@ -1068,5 +1307,91 @@ mod tests {
             resolve_hud_button_click(None, AiOrder::RallyForce),
             HudClickAction::IssueOrder(AiOrder::RallyForce)
         );
+    }
+
+    #[test]
+    fn pilot_map_keeps_deployment_and_menu_but_blocks_base_actions() {
+        use crate::ui::sidebar::{SidebarAction, SidebarTab};
+        for action in [
+            SidebarAction::SelectTab(SidebarTab::all()[0]),
+            SidebarAction::CameoPress {
+                type_id: "E1".into(), right: false, shift: false, at_build_limit: false,
+            },
+            SidebarAction::ToggleRepairMode,
+            SidebarAction::ToggleSellMode,
+            SidebarAction::SuperWeaponPress { section: "Nuke".into(), right: false },
+        ] {
+            assert!(!pilot_sidebar_action(&action));
+        }
+        assert!(pilot_sidebar_action(&SidebarAction::Deploy));
+        assert!(pilot_sidebar_action(&SidebarAction::OpenPauseMenu));
+    }
+
+    #[test]
+    fn retired_pilot_can_open_the_menu_and_leave_but_never_reclaim_a_unit() {
+        let record = crate::sim::command::FpsPossessRecord {
+            entity_id: 42, house_id: 0, frame: 0,
+        }.encode().unwrap();
+        assert!(observer_command(&Command::OpenOptions));
+        assert!(observer_command(&Command::Select { entity_ids: Vec::new(), additive: false }));
+        assert!(observer_command(&Command::ExitMatch));
+        assert!(!observer_command(&Command::Destruct));
+        assert!(!observer_command(&Command::SynchronizedRecord { record }));
+        assert!(!observer_command(&Command::Move { entity_id: 42, target_rx: 3, target_ry: 4 }));
+        assert!(!ControlModeState::default().pilot_observing);
+    }
+
+    #[test]
+    fn pilot_can_release_but_cannot_issue_base_or_squad_commands() {
+        let release = crate::sim::command::FpsPossessRecord { entity_id: 0, house_id: 0, frame: 0 };
+        assert!(pilot_command(&Command::SynchronizedRecord { record: release.encode().unwrap() }));
+        assert!(pilot_command(&Command::ExitMatch));
+        assert!(!pilot_command(&Command::Stop { entity_id: 12 }));
+        assert!(!pilot_command(&Command::SellBuilding { entity_id: 12 }));
+        assert!(!pilot_command(&Command::Destruct));
+    }
+
+    #[test]
+    fn delegated_rts_admits_fps_possess_sync_command() {
+        let possess_rec = crate::sim::command::FpsPossessRecord {
+            house_id: 0,
+            frame: 0,
+            entity_id: 42,
+        }
+        .encode()
+        .unwrap();
+        let release_rec = crate::sim::command::FpsPossessRecord {
+            house_id: 0,
+            frame: 0,
+            entity_id: 0,
+        }
+        .encode()
+        .unwrap();
+        assert!(admits_delegated_command(
+            &Command::SynchronizedRecord {
+                record: possess_rec,
+            },
+            true,
+            Some(42),
+        ));
+        assert!(admits_delegated_command(
+            &Command::SynchronizedRecord {
+                record: release_rec,
+            },
+            false,
+            None,
+        ));
+        assert!(admits_delegated_command(
+            &Command::Stop { entity_id: 42 },
+            true,
+            Some(42),
+        ));
+        assert!(!admits_delegated_command(
+            &Command::Stop { entity_id: 99 },
+            true,
+            Some(42),
+        ));
+        assert!(PlayMode::Cooperative.controls_unit());
+        assert!(!PlayMode::Observer.controls_unit());
     }
 }

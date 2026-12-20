@@ -435,6 +435,9 @@ pub(crate) fn place_ready_building_at_cell(
     type_id: &str,
     cursor_cell: (u16, u16),
 ) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     // The original producer refuses a null current product and uses the
     // issuer captured by ManualPlace, rather than choosing a House again.
     let Some(issuer) = state.match_state.input.building_placement_issuer() else {
@@ -1064,6 +1067,35 @@ pub(crate) fn roundtrip_ordinary_local_megamission(
     }
 }
 
+/// Encode local intent under the same source as possession. The simulation
+/// derives the weapon, muzzle, ranges and resource costs on every machine.
+pub(super) fn schedule_fps_input(
+    state: &mut AppState,
+    actor: u64,
+    input: crate::sim::command::FpsInput,
+) -> Option<u64> {
+    let source = super::control_modes::pilot_source(state)?;
+    let owner = preferred_command_owner(state)?;
+    let sim = &state.match_state.sim_runtime.runtime()?.simulation;
+    if sim.network_pilot_actor(source) != Some(actor) {
+        return None;
+    }
+    let record = sim.encode_fps_input_record(sim.interner().get(&owner)?, actor, input)?;
+    try_schedule_command(state, &owner, Command::SynchronizedRecord { record })
+}
+
+/// Queue a synchronized FPS unit possession/release record (`0` releases).
+pub(crate) fn schedule_fps_possess(
+    state: &mut AppState,
+    owner: &str,
+    entity_id: Option<u64>,
+) -> Option<u64> {
+    let sim = &state.match_state.sim_runtime.runtime()?.simulation;
+    let owner_id = sim.interner().get(owner)?;
+    let record = sim.encode_fps_possess_record(owner_id, entity_id)?;
+    try_schedule_command(state, owner, Command::SynchronizedRecord { record })
+}
+
 /// Queue one ordinary deterministic command and return its actual execute tick.
 ///
 /// Tactical certification records this raw issue ordinal. Offline input does
@@ -1096,6 +1128,7 @@ pub(crate) fn try_schedule_command(
     {
         return None;
     }
+    let claim_id = manual_claim_actor(&payload);
     let runtime = state.match_state.sim_runtime.write_sim(SimWrite::Command)?;
     let sim = &runtime.simulation;
     let command_owner = if sim.session().has_custom_control_grants() {
@@ -1105,12 +1138,50 @@ pub(crate) fn try_schedule_command(
     } else {
         None
     };
-    schedule_rules_command_in_sim(
+    let scheduled = schedule_rules_command_in_sim(
         &mut runtime.simulation,
         &runtime.resources.rules,
         command_owner.as_deref().unwrap_or(owner),
         payload,
-    )
+    );
+    if scheduled.is_some()
+        && let Some(actor_id) = claim_id
+    {
+        runtime.simulation.claim_manual_rts_units(&[actor_id]);
+    }
+    scheduled
+}
+
+fn manual_claim_actor(payload: &Command) -> Option<u64> {
+    match *payload {
+        Command::Move { entity_id, .. }
+        | Command::MoveToObject { entity_id, .. }
+        | Command::Stop { entity_id }
+        | Command::Attack {
+            attacker_id: entity_id,
+            ..
+        }
+        | Command::ForceAttackCell {
+            attacker_id: entity_id,
+            ..
+        }
+        | Command::AttackMove { entity_id, .. }
+        | Command::Guard { entity_id, .. }
+        | Command::MegaMission { entity_id, .. }
+        | Command::DeployMcv { entity_id }
+        | Command::PlantC4 {
+            attacker_id: entity_id,
+            ..
+        }
+        | Command::CaptureBuilding {
+            engineer_id: entity_id,
+            ..
+        }
+        | Command::UnloadPassengers {
+            transport_id: entity_id,
+        } => Some(entity_id),
+        _ => None,
+    }
 }
 
 /// Frames past the relay's head, or past MaxAhead, that a command sent now
@@ -1207,7 +1278,7 @@ pub(crate) fn schedule_command(state: &mut AppState, owner: &str, payload: Comma
 }
 
 pub(super) fn selection_input_has_capacity(state: &mut AppState, count: usize) -> bool {
-    if super::control_modes::rts_delegated(state) {
+    if super::control_modes::rts_blocks_player_commands(state) {
         return false;
     }
     let blocked = state

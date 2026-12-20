@@ -277,18 +277,21 @@ fn setup_request(
             &active_game_name(state).unwrap_or_default(),
             text,
         )?,
-        NetworkSetupRequest::PlayerChoices { slot, observer, .. } => {
-            let message = LanMessage::player_choices(
-                &local_name(state),
-                format!(
+        NetworkSetupRequest::PlayerChoices { .. } | NetworkSetupRequest::CrewJoin(_)
+        | NetworkSetupRequest::CrewDifficulty(..) => {
+            let body = match request {
+                NetworkSetupRequest::PlayerChoices { slot, observer, .. } => format!(
                     "R{},{},{},{}",
                     slot.country_shell_value(*observer),
                     slot.color_shell_value(),
                     slot.start_position.shell_value(),
                     slot.team.shell_value()
-                )
-                .as_bytes(),
-            )?
+                ),
+                NetworkSetupRequest::CrewJoin(leader) => format!("J{leader}"),
+                NetworkSetupRequest::CrewDifficulty(leader, level) => format!("D{leader},{}", level.as_i32()),
+                _ => unreachable!(),
+            };
+            let message = LanMessage::player_choices(&local_name(state), body.as_bytes())?
             .with_session_proof(
                 &state
                     .match_state
@@ -325,9 +328,9 @@ fn setup_request(
                         .session
                         .network_player_ready(launch.local_player_index)
                 });
-            if *ready && !accepted {
-                // A late peer's retained full-options application can retract
-                // local acceptance while an older A1 waits in this FIFO.
+            if *ready != accepted {
+                // A revision or a newer click can supersede either A1 or
+                // A0 while an earlier request waits in this FIFO.
                 return Ok(true);
             }
             short_options(state, if *ready { "A1" } else { "A0" })?

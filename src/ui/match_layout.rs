@@ -442,7 +442,7 @@ impl std::fmt::Display for LayoutProblem {
             ),
             LayoutProblemKind::NewerVersion => write!(
                 f,
-                "{place}: made for a newer VERA20k (this one reads Version={FORMAT_VERSION}); the original interface is used"
+                "{place}: made for a newer RedShift-5D (this one reads Version={FORMAT_VERSION}); the original interface is used"
             ),
             LayoutProblemKind::UnknownPart => write!(
                 f,

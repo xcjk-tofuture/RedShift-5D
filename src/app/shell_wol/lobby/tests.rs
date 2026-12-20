@@ -88,7 +88,7 @@ fn normal_test_service_keeps_the_simplified_ui_and_only_vera20k_online() {
     assert_eq!(lobby.lobbies[0].name, "Lob_41_2");
     assert_eq!(lobby.ui.page_spec().stacked.len(), 6);
     let names = lobby_base_names(visit.modern_ui(), str::to_owned);
-    assert_eq!(WolLobbyRow::joined_name(2, &names), "VERA20K Online");
+    assert_eq!(WolLobbyRow::joined_name(2, &names), "RedShift-5D Online");
     visit.set_legacy_ui(true);
     let mut legacy = new_runner(
         Runner::Lobby,

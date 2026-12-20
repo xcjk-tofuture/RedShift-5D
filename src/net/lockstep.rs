@@ -83,7 +83,7 @@ pub fn wol_start_timing(
     // Jump table 0x79561C; `ja` at 0x794F8B is unsigned.
     let (max_ahead, owner_frame_rate) = speed_frame_budget(game_speed);
     let frame_send_rate =
-        if matches!(game_speed, 0 | 1) || game_speed == i32::from(GAME_SPEED_90_TPS) {
+        if matches!(game_speed, 0 | 1) || crate::sim::game_options::extended_frame_rate(game_speed).is_some() {
             const { NonZeroU8::new(10).unwrap() }
         } else {
             const { NonZeroU8::new(5).unwrap() }
@@ -135,6 +135,8 @@ pub fn wol_start_timing(
 fn speed_frame_budget(game_speed: i32) -> (i32, i32) {
     match game_speed as u32 {
         speed if speed == u32::from(GAME_SPEED_90_TPS) => (60, 90),
+        9 => (80, 120),
+        10 => (100, 144),
         0 => (40, 60),
         1 => (40, 45),
         2 => (30, 30),

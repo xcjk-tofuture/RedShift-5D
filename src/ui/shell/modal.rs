@@ -353,6 +353,8 @@ pub struct WolCreateGameLayout {
     pub ranked: Option<RectPx>,
     /// VERA's online popup's Watching box, below Ranked game.
     pub watching: Option<RectPx>,
+    pub campaign_label: Option<RectPx>,
+    pub campaign: Option<RectPx>,
     pub ok: RectPx,
     pub cancel: RectPx,
     /// Its own status line `0x695`.
@@ -410,6 +412,8 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         name: None,
         ranked: None,
         watching: None,
+        campaign_label: None,
+        campaign: None,
         ok: child(33, 128, 83, 15),
         cancel: child(184, 128, 83, 15),
         status,
@@ -426,10 +430,12 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         w: right - rect.x,
         ..rect
     };
-    let check = |index| RectPx {
-        h: 18,
-        ..field(game_options_form_row(dialog, index).1)
-    };
+    // Leave two full combo rows below the mode and above the buttons.
+    // The edits and slider keep the same columns as the in-room options.
+    let check = |index: i32| RectPx::new(
+        players.x, dialog.y + 117 + 25 * (index - 3), right - players.x, 18,
+    );
+    let campaign = RectPx::new(players.x, check(7).y, ONLINE_CREATE_PLAYERS_WIDTH, 24);
     let ok = RectPx::new(name_label.x, dialog.y + 292, layout.ok.w, layout.ok.h);
     WolCreateGameLayout {
         password_label,
@@ -448,12 +454,14 @@ pub fn wol_create_game_layout(screen_w: i32, screen_h: i32, online: bool) -> Wol
         name: Some((name_label, field(name))),
         ranked: Some(check(5)),
         watching: Some(check(6)),
+        campaign_label: Some(RectPx { y: campaign.y, h: campaign.h, ..name_label }),
+        campaign: Some(campaign),
         ok,
         cancel: RectPx {
             x: right - ok.w,
             ..ok
         },
-        status: RectPx::new(name_label.x, dialog.y + 246, right - name_label.x, 34),
+        status: RectPx::new(name_label.x, dialog.y + 263, right - name_label.x, 26),
         ..layout
     }
 }
@@ -483,6 +491,8 @@ vera20k_gui::scaled_rects!(WolCreateGameLayout {
     name,
     ranked,
     watching,
+    campaign_label,
+    campaign,
     ok,
     cancel,
     status
@@ -656,11 +666,13 @@ pub struct LanCreateGameLayout {
     pub scale: geom::ShellScale,
     pub dialog: RectPx,
     pub room: crate::ui::room_limits::RoomLimitsLayout,
+    pub campaign_label: RectPx,
+    pub campaign: RectPx,
     pub ok: RectPx,
     pub cancel: RectPx,
 }
 
-vera20k_gui::scaled_rects!(LanCreateGameLayout { [scale] dialog, room, ok, cancel });
+vera20k_gui::scaled_rects!(LanCreateGameLayout { [scale] dialog, room, campaign_label, campaign, ok, cancel });
 
 /// The Create Game box drawn and hit on the LAN lobby's shell mapping.
 pub fn lan_create_game_layout_on(
@@ -674,8 +686,8 @@ pub fn lan_create_game_layout_on(
 pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayout {
     let native = wol_create_game_layout(screen_w, screen_h, false);
     let field = modal_child(native.dialog, geom::child_window(133, 47, 140, 12));
-    let clan = native.clan.expect("the native box has its clan row");
-    let players = RectPx::new(field.x, field.y, 129, 22);
+    let campaign = RectPx::new(field.x, native.ok.y - 78, ONLINE_CREATE_PLAYERS_WIDTH, 24);
+    let players = RectPx::new(field.x, campaign.y - 62, 129, 22);
     LanCreateGameLayout {
         scale: geom::RETAIL_SCALE,
         dialog: native.dialog,
@@ -686,8 +698,10 @@ pub fn lan_create_game_layout(screen_w: i32, screen_h: i32) -> LanCreateGameLayo
                 ..native.password_label
             },
             players,
-            spectators: RectPx::new(field.x, clan.y, field.w, clan.h),
+            spectators: RectPx::new(field.x, campaign.y - 30, field.w, 20),
         },
+        campaign_label: RectPx { y: campaign.y, h: campaign.h, ..native.password_label },
+        campaign,
         ok: native.ok,
         cancel: native.cancel,
     }
@@ -1038,6 +1052,27 @@ mod tests {
     }
 
     #[test]
+    fn mode_faces_and_both_rows_clear_the_other_controls_at_each_scale() {
+        use vera20k_gui::shell::combobox::{ComboPopup, combo_face_rect};
+        for (w, h) in [(800, 600), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440)] {
+            let scale = geom::shell_scale(w, h);
+            let lan = lan_create_game_layout_on(w, h, scale);
+            let wol = wol_create_game_layout_on(w, h, true, scale);
+            for (label, value, before, button) in [
+                (lan.campaign_label, lan.campaign, lan.room.spectators, lan.ok),
+                (wol.campaign_label.unwrap(), wol.campaign.unwrap(), wol.watching.unwrap(), wol.ok),
+            ] {
+                let face = combo_face_rect(value, scale);
+                let popup = ComboPopup::new(face, scale, 2, 2, 0);
+                assert!(label.x + label.w <= value.x);
+                assert!(before.y + before.h <= face.y);
+                assert!(face.y + face.h <= popup.rect.y);
+                assert!(popup.rect.y + popup.rect.h <= button.y);
+            }
+        }
+    }
+
+    #[test]
     fn lan_create_game_box_and_controls_follow_a_wide_lobby() {
         let retail = lan_create_game_layout(800, 600);
         let scale = geom::shell_scale(1600, 900);
@@ -1045,6 +1080,9 @@ mod tests {
         assert_eq!(wide.scale, scale);
         assert_eq!(wide.dialog, scale.scale_rect(retail.dialog));
         assert_eq!(wide.room.players, scale.scale_rect(retail.room.players));
+        assert_eq!(wide.campaign, scale.scale_rect(retail.campaign));
+        assert!(wide.campaign.y >= wide.room.spectators.y + wide.room.spectators.h);
+        assert!(wide.campaign.y + wide.campaign.h <= wide.ok.y);
         assert_eq!(
             wide.room.spectators,
             scale.scale_rect(retail.room.spectators)
@@ -1102,17 +1140,21 @@ mod tests {
             room.spectators,
             online.ranked.unwrap(),
             watching,
+            online.campaign.unwrap(),
         ];
         let pitch = options.option_labels[1].1.y - name_label.y;
         for (index, row) in rows.into_iter().enumerate() {
-            assert_eq!((row.x, row.y), (bar.x, bar.y + index as i32 * pitch));
+            let dy = if index < 3 { index as i32 * pitch } else { 87 + 25 * (index as i32 - 3) };
+            assert_eq!((row.x, row.y), (bar.x, bar.y + dy));
             assert_eq!(
                 online.setting_label(row),
-                name_label.translate(0, index as i32 * pitch)
+                name_label.translate(0, dy)
             );
             assert!(row.x + row.w <= online.dialog.x + online.dialog.w - ONLINE_STATUS_INSET);
         }
-        assert!(watching.y + watching.h <= online.status.y);
+        let campaign = online.campaign.unwrap();
+        assert!(watching.y + watching.h <= campaign.y);
+        assert!(campaign.y + campaign.h <= online.status.y);
         assert!(online.status.y + online.status.h <= online.ok.y);
         assert_eq!(online.cancel.y, online.ok.y);
         assert!(online.cancel.y + online.cancel.h <= online.dialog.y + online.dialog.h);

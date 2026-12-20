@@ -955,6 +955,9 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
                     .multiplayer_shell_runtime
                     .mark_gameplay_scenario_return_pending();
             }
+            crate::app::input::control_modes::apply_campaign_default_mode(state);
+            crate::app::presentation::render::prewarm_3d_scene_for_match(state);
+            crate::app::match_runtime::network_match::post_network_match_welcome(state);
             log::info!("Transitioned to InGame after scenario installation");
         }
         Err(err) => {

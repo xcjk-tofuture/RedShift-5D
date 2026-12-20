@@ -73,6 +73,20 @@ pub(crate) fn in_game_key_edge(
     }
     let is_escape = matches!(edge.logical, Key::Named(NamedKey::Escape));
     let locked = crate::app::input::campaign_input::is_locked(state);
+    // Accept the physical /? key with or without Shift, plus other layouts'
+    // actual question marks. Chat and modal editors have already had priority.
+    let input = &mut state.match_state.input;
+    if !locked && !paused_at_event
+        && !input.hotkey_modifiers.control_key() && !input.hotkey_modifiers.alt_key()
+        && (edge.physical == KeyCode::Slash
+            || matches!(edge.logical, Key::Character(s) if matches!(s.as_str(), "?" | "？")))
+        && input.camera_3d.toggle_unit_help(edge.state.is_pressed(), edge.repeat)
+    {
+        if edge.state.is_pressed() && !edge.repeat {
+            state.platform.window.request_redraw();
+        }
+        return;
+    }
     let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
     let mut resolution = state.match_state.input.hotkey_bindings.resolve_event(
         binding_key,
@@ -84,6 +98,20 @@ pub(crate) fn in_game_key_edge(
     // for the Escape base key even if its ordinary binding cannot execute.
     if locked && is_escape {
         resolution = hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::Options);
+    }
+    // Pilots keep their tactical map, possession and deploy keys even
+    // when the RTS keyboard layout assigns them to another action.
+    if edge.state.is_pressed() && !locked && !paused_at_event
+        && (edge.physical == KeyCode::F3
+            || (edge.physical == KeyCode::KeyE && !state.match_state.input.hotkey_modifiers.alt_key()
+                && !state.match_state.input.hotkey_modifiers.control_key())
+            || (edge.physical == KeyCode::KeyG && state.match_state.input.camera_3d.fps_active))
+        && crate::app::input::control_modes::pilot_source(state).is_some()
+    {
+        if !edge.repeat {
+            crate::app::input::dispatch::handle_hotkey_pressed(state, resolution, edge.physical);
+        }
+        return;
     }
     // VERA ferry: while its drop click is armed, the Planning Mode key marks
     // the clicks that add waypoints and does not open Planning Mode.

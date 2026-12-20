@@ -120,12 +120,12 @@ type PreviewColorPair = ([u8; 3], [u8; 3]);
 /// selected independent file. It is discarded with the preview; there is no
 /// mutable asset/Cell authority or invalidation state here.
 #[derive(Default)]
-struct PreviewPalette {
+pub(crate) struct PreviewPalette {
     tiles: std::collections::HashMap<PreviewColorPair, [PreviewColorPair; 13]>,
 }
 
 impl PreviewPalette {
-    fn tile_colors(&mut self, pair: PreviewColorPair, level: u8) -> PreviewColorPair {
+    pub(crate) fn tile_colors(&mut self, pair: PreviewColorPair, level: u8) -> PreviewColorPair {
         use crate::util::native_color::{interpolate_rgb8, scale_rgb8};
         use crate::util::native_x87::{NativeF32Bits, NativeF64Bits, X87Chop53};
         assert!(

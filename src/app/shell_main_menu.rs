@@ -86,7 +86,7 @@ pub(crate) fn clear_typed_codes_for_network_session(state: &mut AppState) {
 /// The startup error card's title and text, in the language in use: the card
 /// draws VERA's bundled fonts, so any script and any path shows as it is.
 /// `menu_assets` says the game archives loaded; `details` is the failure.
-/// A `windows` player starts vera20k.exe from a folder of their choosing; the
+/// A `windows` player starts RedShift-5D.exe from a folder of their choosing; the
 /// macOS app and the Linux AppImage keep config.toml in their data folder and
 /// set up the game folder on first launch (`app_bundle`).
 fn shell_error_card(
@@ -1808,12 +1808,12 @@ mod status_error_tests {
         let log = Path::new("~/.local/share/VERA20k/logs/ra2.log");
         let (title, text) = shell_error_card(false, &files, false, None, Some(log), "missing");
         assert_eq!(title, "Game files not found");
-        assert!(!text.contains("vera20k.exe"), "{text}");
+        assert!(!text.contains("RedShift-5D.exe"), "{text}");
         assert!(text.contains("VERA20k/config.toml"), "{text}");
         assert!(text.contains("VERA20k/logs/ra2.log"), "{text}");
 
         let (_, text) = shell_error_card(true, &files, false, None, Some(log), "missing");
-        assert!(text.contains("Copy vera20k.exe"), "{text}");
+        assert!(text.contains("Copy RedShift-5D.exe"), "{text}");
     }
 
     #[test]

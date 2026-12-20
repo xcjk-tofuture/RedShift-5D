@@ -331,7 +331,11 @@ pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64
     start_verdict_theme(state, outcome, wall_ms);
     let title = crate::app::match_runtime::scenario_exit::outcome_title(outcome);
     let detail = crate::app::match_runtime::scenario_exit::outcome_detail(outcome);
-    let destination = if state.match_state.session.network_authored_start().is_some() {
+    // A stock mission is a single lockstep match. It has no campaign.ini
+    // routes to vote on; use the ordinary multiplayer result and room return.
+    let destination = if state.match_state.session.network_authored_start()
+        .is_some_and(|start| !start.authored.is_stock_mission())
+    {
         super::scenario_exit::ScenarioExitDestination::AuthoredCampaignResult(outcome)
     } else {
         super::scenario_exit::scenario_exit_destination(
@@ -685,7 +689,11 @@ fn build_score_screen_model(
     // match never reached that edge, so it reads the live rows instead: the
     // page still shows what the player earned, and leaving consumes none of
     // the Scenario RNG draws the latch owns.
-    let snapshot = if aborted {
+    let stock_mission = state.match_state.session.network_authored_start()
+        .is_some_and(|start| start.authored.is_stock_mission());
+    let snapshot = if aborted || (stock_mission && sim.terminal_score_snapshot().is_none()) {
+        // Stock mission triggers can resolve before a multiplayer scoreboard
+        // is latched. Read the completed world without modifying its RNG.
         sim.live_score_snapshot()
     } else {
         let Some(snapshot) = sim.terminal_score_snapshot() else {
@@ -3020,6 +3028,15 @@ fn finish_simulation_frame(
                 }
                 LifecycleOutput::LaserUpdate { frame } => {
                     state.match_state.match_presentation.lasers.update(frame);
+                }
+                LifecycleOutput::PilotLaserCreated(birth) => {
+                    let runtime = state.match_state.sim_runtime.runtime();
+                    let presentation = &mut state.match_state.match_presentation;
+                    let colors = &presentation.house_color_map;
+                    presentation.lasers.create_pilot(birth, |owner| house_laser_rgb(runtime, colors, owner));
+                }
+                LifecycleOutput::PilotBoltCreated(birth) => {
+                    state.match_state.match_presentation.electric_bolts.create_pilot(birth);
                 }
                 LifecycleOutput::LaserCreated(birth) => {
                     let runtime = state.match_state.sim_runtime.runtime();

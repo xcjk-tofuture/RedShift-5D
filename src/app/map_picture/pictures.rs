@@ -67,7 +67,8 @@ pub(crate) fn picture_for_map(state: &mut AppState, map_index: usize) -> Option<
             let mod_folder = mods
                 .active
                 .as_ref()
-                .map(|active| paths.mods_dir().join(&active.folder));
+                .and_then(|active| crate::app::mods::find_folder(paths, &active.folder))
+                .map(|(_, dir)| dir);
             let folder = super::generation_folder(
                 &paths.map_pictures_dir(),
                 &paths.ra2_dir,
@@ -186,7 +187,7 @@ fn start(
     request: &MapPictureRequest,
     mod_args: &[std::ffi::OsString],
 ) -> Result<std::process::Child> {
-    let executable = std::env::current_exe().context("find VERA20k's executable")?;
+    let executable = std::env::current_exe().context("find RedShift-5D's executable")?;
     let mut command = std::process::Command::new(executable);
     command
         .args(request.args())

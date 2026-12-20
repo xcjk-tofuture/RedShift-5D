@@ -84,7 +84,7 @@ fn reason(state: &AppState) -> Option<String> {
     match interruption(state)? {
         NetworkInterruption::NewerClientRequired => Some(crate::i18n::tr_fill(
             "VERA:MatchNeedsNewerVera",
-            &[("url", &crate::app::web_link::DOWNLOAD_PAGE)],
+            &[("url", &crate::i18n::tr("VERA:UpdateByHand"))],
         )),
         NetworkInterruption::ConnectionFailed if online(state) => {
             Some(crate::i18n::tr("VERA:GameServerConnectionFailed"))

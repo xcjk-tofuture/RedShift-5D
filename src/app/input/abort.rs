@@ -15,6 +15,9 @@ use crate::ui::shell::page::PageEvent;
 /// while the local House is not defeated. Saved campaigns recover their
 /// continuation inputs at successful load and also offer Restart.
 fn select_abort_secondary(state: &AppState) -> AbortSecondary {
+    if super::control_modes::pilot_observing(state) {
+        return AbortSecondary::Hidden;
+    }
     secondary_for(
         state.match_state.session_mode(),
         state.match_state.startup.installed_campaign().is_some(),

@@ -48,6 +48,17 @@ pub(super) struct HudEntityAnchor {
     pub dist_to_focus: f32,
 }
 
+/// Palette IDs for the charged surfaces in fs_voxel. A lab's Force
+/// Shield or a radar's paratroopers do not turn it into a superweapon.
+pub(super) fn ready_super_palette(
+    entity: &crate::app::presentation::frame::ObjectRecord,
+    visible: bool,
+) -> Option<u8> {
+    if !visible || entity.category() != EntityCategory::Structure { return None; }
+    entity.hud.super_charges().iter().find_map(|line|
+        crate::app::presentation::ui_overlays::super_ready_material(line.ready_kind))
+}
+
 fn screen_to_ndc(viewport_rect: [u32; 4], px: f32, py: f32, ndc_z: f32) -> Vec3 {
     let vw = viewport_rect[2].max(1) as f32;
     let vh = viewport_rect[3].max(1) as f32;
@@ -390,8 +401,25 @@ pub(super) fn append_3d_tactical_aids(
         .is_selected_action_active(sim.session().binary_frame());
     let (fps_hijack_target, fps_aim_pick) = if fps_active {
         let (aim_x, aim_y) = camera_3d::fps_aim_screen_point(state);
-        let hijack = camera_3d::find_hijack_target_under_reticle(state);
-        let pick = camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, fps_unit_id).or(hijack);
+        let ghost_pilot = fps_unit_id.is_none() && sim.network_local_fps_source().is_some();
+        let hijack = if ghost_pilot {
+            state.match_state.input.camera_3d.ghost_target.map(|(id, _)| id)
+        } else {
+            camera_3d::find_hijack_target_under_reticle(state)
+        };
+        // E may offer a nearby friendly unit. That wider cone must never
+        // color the weapon reticle or put a target marker over that unit.
+        let pick = if ghost_pilot {
+            hijack
+        } else if fps_unit_id.is_none() {
+            camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, None).or(hijack)
+        } else if matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(),
+            "ENGINEER" | "SENGINEER" | "YENGINEER" | "ENGI" | "SPY")
+        {
+            camera_3d::pick_entity_id_under_ray(state, aim_x, aim_y, fps_unit_id)
+        } else {
+            camera_3d::fps_weapon_pick(state)
+        };
         (hijack, pick)
     } else {
         (None, None)
@@ -449,7 +477,7 @@ pub(super) fn append_3d_tactical_aids(
                     overlay,
                     viewer_id,
                     disguised,
-                    focused_flag.then_some(entity.stable_id()),
+                    _focused_flag.then_some(entity.stable_id()),
                     px,
                     py,
                 )
@@ -484,17 +512,7 @@ pub(super) fn append_3d_tactical_aids(
                 }
                 false
             } else {
-                use crate::sim::combat::veterancy::{raw_is_elite, raw_is_negative, raw_is_veteran};
-                let raw = entity.veterancy.raw();
-                let frm = if raw_is_veteran(raw) {
-                    Some(14)
-                } else if raw_is_elite(raw) {
-                    Some(15)
-                } else if raw_is_negative(raw) {
-                    Some(19)
-                } else {
-                    None
-                };
+                let frm = crate::app::presentation::ui_overlays::stock_rank_frame(entity.veterancy.raw());
                 if let (Some(f), Some(shape)) = (frm, overlay.pips())
                     && let Some(inst) = shape.instance(f, (px + ui_cam[0], py + ui_cam[1]), 0.0)
                 {
@@ -509,13 +527,18 @@ pub(super) fn append_3d_tactical_aids(
                               entity: &crate::app::presentation::frame::ObjectRecord,
                               text: &str,
                               cx: f32,
-                              cy: f32| {
-        let tint = crate::app::presentation::ui_overlays::status_text_tint(
-            sim,
-            entity,
-            house_color_map,
-            &rules.house_color_ramps,
-        );
+                              cy: f32,
+                              charged: bool| {
+        let tint = if charged {
+            crate::app::presentation::ui_overlays::SUPER_READY_GOLD
+        } else {
+            crate::app::presentation::ui_overlays::status_text_tint(
+                sim,
+                entity,
+                house_color_map,
+                &rules.house_color_ramps,
+            )
+        };
         let anchor = [cx.round() as i32, cy.round() as i32];
         let measure = bit_font.compute_text_rect(text, anchor, 0x149, [4, 2]);
         let clipped = crate::util::rect::clip_rect(measure, tactical_clip);
@@ -538,11 +561,55 @@ pub(super) fn append_3d_tactical_aids(
         badges.font_glyphs.extend(label.text);
     };
     let cam_3d_hud = &state.match_state.input.camera_3d;
+    let fps_possessors: std::collections::BTreeMap<u64, String> = if sim.network_crew_active() {
+        crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame)
+    } else {
+        sim
+            .fps_possessed_actors()
+            .into_iter()
+            .filter_map(|(opt_source, eid)| {
+                let ent = frame.object(eid)?;
+                let raw = interner.resolve(ent.type_ref());
+                let unit_name = rules
+                    .object(raw)
+                    .map(|o| crate::assets::csf_file::type_ui_name(o.ui_name.as_deref(), csf_opt))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| raw.to_owned());
+                let player_name = opt_source
+                    .and_then(|src| {
+                        crate::app::match_runtime::network_match::house_source(
+                            &state.match_state.session,
+                            sim,
+                            i32::from(src),
+                        )
+                        .map(|idx| {
+                            crate::app::match_runtime::network_match::participant_name(
+                                &state.match_state.session,
+                                idx,
+                            )
+                        })
+                    })
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| {
+                        state
+                            .match_state
+                            .session
+                            .local_player_name()
+                            .map(str::to_owned)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| crate::app::presentation::house_ui::house_ui_name(state, ent.owner()).unwrap_or_else(|| interner.resolve(ent.owner()).to_owned()));
+                Some((eid, format!("{player_name} · {unit_name}")))
+            })
+            .collect()
+    };
     for entity in frame.objects() {
         let id = entity.stable_id();
+        let hide_local_1p =
+            fps_active && !cam_3d_hud.fps_third_person && Some(id) == fps_unit_id;
         if !entity.is_object_alive()
             || entity.in_limbo()
-            || Some(id) == fps_unit_id
+            || hide_local_1p
             || (!cam_3d_hud.fps_third_person && cam_3d_hud.fps_garrison_host_id == Some(id))
         {
             continue;
@@ -614,8 +681,9 @@ pub(super) fn append_3d_tactical_aids(
                             || (hp_ratio < 0.999 && anchor.dist_to_focus <= 28.0));
                     if show_hp {
                         let focused = anchor.selected || anchor.attacked_recently || is_aimed;
-                        let alpha = if focused || has_occupied_garrison { 0.88 } else { 0.48 };
-                        let bg_alpha = if focused || has_occupied_garrison { 0.90 } else { 0.50 };
+                        let side = crate::app::presentation::ui_overlays::bar_side(sim, entity, viewer_id);
+                        let alpha = if focused || has_occupied_garrison { 0.98 } else { 0.78 };
+                        let bg_alpha = if focused || has_occupied_garrison { 0.95 } else { 0.80 };
                         let bar_w = match cat {
                             EntityCategory::Infantry => 22.0,
                             EntityCategory::Structure => {
@@ -631,8 +699,9 @@ pub(super) fn append_3d_tactical_aids(
                         let y1 = y0 + bar_h;
                         let border_col = if anchor.selected {
                             [1.0, 0.96, 0.62, 0.90]
-                        } else if !anchor.is_friendly && anchor.attacked_recently {
-                            [1.0, 0.28, 0.20, 0.92]
+                        } else if let Some(side) = side {
+                            let [r,g,b] = side.tint();
+                            [r, g, b, if focused { 1.0 } else { 0.87 }]
                         } else {
                             [0.03, 0.04, 0.06, bg_alpha]
                         };
@@ -660,6 +729,14 @@ pub(super) fn append_3d_tactical_aids(
                             0.232,
                             [hp_col[0], hp_col[1], hp_col[2], alpha],
                         );
+                        if let Some(side) = side {
+                            crate::app::presentation::ui_overlays::relation_tab(side, |x,y,w,h,[r,g,b]| {
+                                let tx = x0 - 6. + x;
+                                let ty = ((y0 + y1) * 0.5).round() + y;
+                                screen_hud.rect(hud_solid_verts, tx, ty, tx+w, ty+h, 0.224,
+                                    [r, g, b, 1.]);
+                            });
+                        }
                         garrison_row_y = y1 + 2.0;
                         bar_right_opt = Some((x1 + 9.0, (y0 + y1) * 0.5));
                         bar_left_top = Some((x0, y0));
@@ -804,8 +881,18 @@ pub(super) fn append_3d_tactical_aids(
                             }
                         }
                     };
-                    push_2d_status_box(badges, entity, &text, sx, stack_y - 9.0);
+                    push_2d_status_box(badges, entity, &text, sx, stack_y - 9.0, false);
                     stack_y -= 18.0;
+                }
+
+                // Friendly supers remain legible without hovering. Hostile
+                // providers still require the prior visibility and focus gates.
+                if in_screen && (is_local_owner || anchor.is_friendly || anchor.selected || is_aimed)
+                    && ready_super_palette(entity, anchor.fog_visible).is_some()
+                {
+                    let ready = csf_opt.map_or(std::borrow::Cow::Borrowed("READY"), |c| c.text("TXT_READY"));
+                    push_2d_status_box(badges, entity, &ready, sx, stack_y - 9., true);
+                    stack_y -= 18.;
                 }
 
                 // 3) Status Markers: Green wrench to LEFT of health bar for repair (no 2D animated SHP),
@@ -913,6 +1000,21 @@ pub(super) fn append_3d_tactical_aids(
                             }
                             stack_y -= 20.0;
                         }
+                    }
+                }
+
+                // 3b) The pilot badge and name are independent of veterancy.
+                if in_screen && !is_fps_1p_self
+                    && let Some(name) = fps_possessors.get(&id)
+                {
+                    if sim.is_network_hero(id) {
+                        let label = crate::app::presentation::ui_overlays::pilot_nameplate(
+                            bit_font, name, sx + ui_cam[0], stack_y - 11. + ui_cam[1],
+                        );
+                        badges.white_rects.extend(label.rectangles);
+                        badges.font_glyphs.extend(label.text);
+                    } else {
+                        push_2d_status_box(badges, entity, name, sx, stack_y - 11., false);
                     }
                 }
             }
@@ -1566,7 +1668,7 @@ pub(super) fn append_3d_tactical_aids(
             hud_add_verts,
             cx,
             cy,
-            "VIEW LOCKED [TAB] | 2D HOTKEYS",
+            "VIEW LOCKED  ~  2D HOTKEYS",
             1.8,
             [0.04, 0.07, 0.11, 0.88],
             [0.32, 0.82, 1.0, 0.92],
@@ -1580,29 +1682,15 @@ pub(super) fn append_3d_tactical_aids(
     if fps_active {
         let hijack_target = fps_hijack_target;
         let pick = fps_aim_pick;
-        let self_owner = local_owner_name
-            .as_deref()
-            .or(state.match_state.input.camera_3d.fps_unit_owner.as_deref());
-        let picked_obj = pick.and_then(|pid| frame.object(pid));
-        let aim_is_enemy = picked_obj.map(|ent| {
-            self_owner.is_some_and(|local| {
-                if interner.resolve(ent.owner()) == local {
-                    return false;
-                }
-                !state
-                    .match_state
-                    .sim_runtime
-                    .presentation()
-                    .and_then(|rt| {
-                        let sim = &rt.simulation;
-                        let local_id = sim.interner().get(local)?;
-                        Some(sim.house_alliances().is_allied(sim.interner(), local_id, ent.owner()))
-                    })
-                    .unwrap_or(false)
-            })
-        });
-        let aim_is_hijackable = hijack_target.is_some();
-        if let Some(pid) = pick
+        let aim_is_enemy = pick.and_then(|pid| frame.object(pid))
+            .and_then(|obj| crate::app::presentation::ui_overlays::bar_side(sim, obj, viewer_id))
+            .map(|side| side == crate::app::presentation::ui_overlays::BarSide::Enemy);
+        let aim_is_hijackable = hijack_target.is_some()
+            && sim.network_local_fps_source().is_none_or(|source| {
+                sim.network_pilot_cooldown(source) == 0 && !cam_3d_hud.waiting_for_pilot()
+            });
+        if (fps_unit_id.is_none() || camera_3d::fps_uses_target_lock(state))
+            && let Some(pid) = pick
             && let Some(anchor) = anchor_by_id.get(&pid)
         {
             let lock_col = match aim_is_enemy {
@@ -1673,6 +1761,45 @@ pub(super) fn append_3d_tactical_aids(
             hud_solid_verts,
             hud_add_verts,
         );
+        if fps_unit_id.is_none() && cam_3d_hud.fps_hud_radar_visible
+            && let Some((uid, aimed)) = cam_3d_hud.ghost_target
+            && let Some(ent) = frame.object(uid)
+        {
+            let lay = camera_3d::fps_pip_hud_layout(viewport_rect);
+            let raw = interner.resolve(ent.type_ref());
+            let obj = rules.object(raw);
+            let name = obj.map(|o| crate::assets::csf_file::type_ui_name(o.ui_name.as_deref(), csf_opt))
+                .filter(|name| !name.is_empty()).unwrap_or_else(|| raw.to_owned());
+            let health = (ent.health.current() as f32 / obj.map_or(1, |o| o.strength.max(1)) as f32)
+                .clamp(0., 1.);
+            let accent = if aim_is_hijackable { [0.38, 1., 0.72, 1.] } else { [1., 0.76, 0.3, 1.] };
+            let x = (lay.st_x0 + lay.st_x1) * 0.5;
+            let y = lay.card_y0 + (lay.card_y1 - lay.card_y0) * 0.35;
+            let s = lay.scale;
+            screen_hud.rect(hud_solid_verts, lay.ic_x0, lay.card_y0, lay.st_x1, lay.card_y1,
+                0.060, [0.025, 0.055, 0.075, 0.97]);
+            screen_hud.rect(hud_add_verts, lay.ic_x0, lay.card_y0, lay.st_x1, lay.card_y0 + 2.,
+                0.012, accent);
+            let label = if bit_font.compute_text_rect(&name, [0, 0], 0x149, [4, 2])[2] as f32
+                <= lay.st_x1 - lay.st_x0 { name.as_str() } else { raw };
+            push_2d_status_box(badges, ent, label, x, y, false);
+            if presentation.sidebar_cameo_atlas.as_ref()
+                .is_none_or(|atlas| atlas.cameo(raw, false).is_none())
+            {
+                screen_hud.text(hud_solid_verts, hud_add_verts, raw, (lay.ic_x0 + lay.ic_x1) * 0.5,
+                    (lay.card_y0 + lay.card_y1) * 0.5, (1.55 * s).max(1.), 0.02, 0.01, accent);
+            }
+            let hint = if cam_3d_hud.waiting_for_pilot() { "SYNC" }
+                else if !aim_is_hijackable { "WAIT" }
+                else if aimed { "V  POSSESS" } else { "V  NEAREST" };
+            screen_hud.text(hud_solid_verts, hud_add_verts, hint, x, lay.card_y1 - (17. * s).max(14.),
+                (1.7 * s).max(1.25), 0.02, 0.01, accent);
+            screen_hud.rect(hud_solid_verts, lay.hp_bar_x0, lay.card_y1 - 7.,
+                lay.hp_bar_x1, lay.card_y1 - 3., 0.02, [0.17, 0.18, 0.22, 1.]);
+            screen_hud.rect(hud_solid_verts, lay.hp_bar_x0, lay.card_y1 - 7.,
+                lay.hp_bar_x0 + health * (lay.hp_bar_x1 - lay.hp_bar_x0),
+                lay.card_y1 - 3., 0.01, accent);
+        }
         if let Some(uid) = fps_unit_id
             && let Some(ent) = frame.object(uid)
         {
@@ -1788,7 +1915,7 @@ fn append_fps_crosshair(
     let is_kirov = unit_code == "ZEP";
     let is_missile = matches!(
         unit_code,
-        "DREAD" | "BSUB" | "V3" | "AEGIS" | "DEST" | "SUB" | "SQD" | "DLPH" | "FV" | "HTK"
+        "DREAD" | "DRED" | "VLAD" | "BSUB" | "V3" | "AEGIS" | "DEST" | "SUB" | "SQD" | "DLPH" | "FV" | "HTK"
     );
 
     // World laser / bomb-drop / melee range reticle on ground along the crosshair ray
@@ -1874,6 +2001,37 @@ fn append_fps_crosshair(
             col,
         );
     };
+
+    if let Some(rt) = state.match_state.sim_runtime.presentation()
+        && let Some(source) = rt.simulation.network_local_fps_source()
+        && let Some(settings) = rt.simulation.network_hero_settings()
+    {
+        let remaining = rt.simulation.network_cooldown_seconds(source);
+        let ghost = cam_3d.fps_unit_id.is_none();
+        let label = if cam_3d.waiting_for_pilot() {
+            "FPS   SYNC".to_owned()
+        } else if remaining > 0 {
+            let action = if ghost { "GHOST   RESPAWN" } else { "HERO   SWITCH" };
+            format!("{action}   {}S", remaining)
+        } else if ghost {
+            "GHOST   V   POSSESS".to_owned()
+        } else {
+            format!("HERO   DMG {}%   ARM {}%", settings.damage_percent, settings.armor_percent)
+        };
+        let y = viewport_rect[1] as f32 + 27.0;
+        let pixel = if viewport_rect[2] >= 1152 { 3.0 } else { 2.0 };
+        let half = 2.0 * pixel * label.len() as f32 + 12.0;
+        let color = if ghost { [0.4, 0.92, 1., 1.] } else { [1., 0.86, 0.24, 1.] };
+        push_hud_rect(fx_solid_verts, mid_x - half, y - 14., mid_x + half, y + 14.,
+            0.035, [0.03, 0.06, 0.10, 0.90]);
+        push_hud_text(fx_solid_verts, fx_add_verts, &label, mid_x, y, pixel, color);
+        if remaining > 0 {
+            let duration = if ghost { settings.death_seconds } else { settings.switch_seconds };
+            let progress = 1.0 - (remaining as f32 / (f32::from(duration) * 15.).max(1.)).clamp(0., 1.);
+            push_hud_rect(fx_solid_verts, mid_x - half, y + 13., mid_x - half + 2. * half * progress,
+                y + 15., 0.028, color);
+        }
+    }
 
     let push_hud_quad = |verts: &mut Vec<FxVertex3D>,
                          x0: f32,
@@ -1962,10 +2120,17 @@ fn append_fps_crosshair(
     let combat_capable = cam_3d
         .fps_unit_id
         .is_none_or(|uid| camera_3d::fps_unit_has_combat_capability(state, uid));
+    let using_unit_model_fp = cam_3d.fps_use_model_fp
+        && (viewmodel_cat.is_some_and(|c| c != EntityCategory::Infantry)
+            || cam_3d.fps_fp_eye_local.is_some());
+    // Do not draw the generic human fallback over an animal POV.
+    let animal_view = matches!(cam_3d.fps_unit_type_upper.as_str(),
+        "COW" | "ALL" | "JOSH" | "CAML" | "POLARB" | "DNOA" | "DNOB");
     if let Some(cat) = viewmodel_cat
-        && combat_capable
+        && combat_capable && !animal_view
         && !cam_3d.fps_third_person
         && !has_3d_viewmodel
+        && !using_unit_model_fp
         && !(ads_held && cam_3d.is_sniper_unit())
     {
         let unit_code = cockpit_label.unwrap_or("").trim();
@@ -1985,7 +2150,7 @@ fn append_fps_crosshair(
         } else {
             0.0
         };
-        let held_pulse = if firing_held || state.match_state.input.keys_held.contains(&winit::keyboard::KeyCode::Space) {
+        let held_pulse = if firing_held {
             (now_secs as f32 * 22.0).sin().max(0.0) * 0.45
         } else {
             0.0
@@ -2215,7 +2380,7 @@ fn append_fps_crosshair(
                     }
                     // Dreadnought / Boomer missile deck: each tube tracks its live
                     // docked spawner slot (`ReadyDocked`) without camera recoil kick.
-                    "DREAD" | "DRED" | "BSUB" => {
+                    "DREAD" | "DRED" | "VLAD" | "BSUB" => {
                         let (cur, max) = spawner_ammo.map_or((0, 0), |(c, m, _)| {
                             (c.max(0), m.max(0))
                         });
@@ -2636,8 +2801,8 @@ fn append_fps_crosshair(
                         }
                     }
                     // Brute / Guard Dog: articulated knuckles/paws with shading
-                    "BRUTE" | "DOG" | "ADOG" => {
-                        let is_dog = matches!(unit_code, "DOG" | "ADOG");
+                    "BRUTE" | "DOG" | "ADOG" | "YDOG" | "YADOG" => {
+                        let is_dog = matches!(unit_code, "DOG" | "ADOG" | "YDOG" | "YADOG");
                         let paw_col = if is_dog { [0.42, 0.28, 0.16, 1.0] } else { [0.58, 0.45, 0.36, 1.0] };
                         let paw_hi = if is_dog { [0.54, 0.38, 0.24, 1.0] } else { [0.70, 0.56, 0.46, 1.0] };
                         for side in [-1.0_f32, 1.0_f32] {
@@ -3307,7 +3472,7 @@ fn append_fps_crosshair(
                     push_hud_text(
                         fx_solid_verts,
                         fx_add_verts,
-                        "F EXIT",
+                        if is_tr { "G EXIT" } else { "F EXIT" },
                         st_x1 - 54.0 * s,
                         card_y0 + 31.0 * s,
                         (1.45 * s).max(1.05),
@@ -3330,6 +3495,21 @@ fn append_fps_crosshair(
                         card_y0 - 8.5 * s,
                         (1.45 * s).max(1.05),
                         [0.38, 1.0, 0.76, 0.98],
+                    );
+                } else if cam_3d.fps_unit_is_transport {
+                    let hint = if cam_3d.fps_unit_manual_vtol_capable && !cam_3d.fps_unit_air_landed {
+                        "F LAND"
+                    } else {
+                        "F LOAD  R OUT"
+                    };
+                    push_hud_text(
+                        fx_solid_verts,
+                        fx_add_verts,
+                        hint,
+                        st_x1 - 88.0 * s,
+                        card_y0 + 31.0 * s,
+                        (1.25 * s).max(0.9),
+                        [0.86, 0.88, 0.36, 0.92],
                     );
                 } else if cam_3d.fps_unit_manual_vtol_capable {
                     let air_tag = if cam_3d.fps_unit_air_landed { "F LAND" } else { "F AIR" };
@@ -3356,16 +3536,6 @@ fn append_fps_crosshair(
                         card_y0 + 31.0 * s,
                         (1.5 * s).max(1.1),
                         [0.36, 0.95, 1.0, 0.95],
-                    );
-                } else if cam_3d.fps_unit_is_transport {
-                    push_hud_text(
-                        fx_solid_verts,
-                        fx_add_verts,
-                        "G EXIT",
-                        st_x1 - 54.0 * s,
-                        card_y0 + 31.0 * s,
-                        (1.5 * s).max(1.1),
-                        [0.86, 0.88, 0.36, 0.92],
                     );
                 } else if cam_3d.fps_unit_is_deployed {
                     push_hud_text(
@@ -3568,7 +3738,7 @@ fn append_fps_crosshair(
                         }
                     }
                 }
-            } else {
+            } else if cam_3d.ghost_target.is_none() {
                 // Ghost Free-Roam banner above radar
                 push_hud_rect(fx_solid_verts, rad_x0, card_y1 - 30.0 * s, rad_x0 + 116.0 * s, card_y1, 0.060, [0.04, 0.05, 0.07, 0.90]);
                 push_hud_text(
@@ -4120,11 +4290,13 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '7' => [0b111, 0b001, 0b001, 0b010, 0b010],
         '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '~' => [0b000, 0b010, 0b101, 0b000, 0b000],
         '_' => [0b000, 0b000, 0b000, 0b000, 0b111],
         '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
         '*' => [0b101, 0b010, 0b111, 0b010, 0b101],
         '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
         _ => [0b000; 5],
     }
 }

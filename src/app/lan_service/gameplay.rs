@@ -217,8 +217,10 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
     // timing rows; no first probe, vote or local clock can replace this value.
     let ordering_clock =
         crate::net::live_commands::relay_clock(mode, startup_transport, full_houses.len())?;
+    let pilot_lan = mode == LiveCommandMode::Lan && state.match_state.session.lan_has_pilots();
     let frame_send_rate = ordering_clock.map_or_else(
         || {
+            if pilot_lan { return std::num::NonZeroU8::MIN; }
             online_timing.map_or(const { std::num::NonZeroU8::new(5).unwrap() }, |timing| {
                 timing.frame_send_rate
             })
@@ -226,6 +228,8 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
         |_| std::num::NonZeroU8::MIN,
     );
     let rate = std::num::NonZeroU32::from(frame_send_rate);
+    log::info!("Multiplayer input: mode={mode:?} pilot_lan={pilot_lan} send_every={} ahead={:?} speed={}",
+        rate, sim.session().network_max_ahead_frames(), sim.session().game_options().game_speed);
     let sim = &mut state
         .match_state
         .sim_runtime

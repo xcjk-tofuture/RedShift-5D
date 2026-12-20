@@ -1075,7 +1075,7 @@ fn idle_mcv_near(
             // The FPS pilot owns this unit: the economy director may never
             // move or deploy it, even when it looks like an idle expansion MCV.
             entity.owner() == owner
-                && sim.fps_controlled_entity != Some(id)
+                && !sim.directly_piloted(id)
                 && sim.order_actor_admits(id)
                 && entity.category() == EntityCategory::Unit
                 && entity.is_ai_alive()
@@ -1260,7 +1260,7 @@ fn step_expansion(
             // The player may take the expansion MCV with FPS control at any
             // time. Never move or deploy a piloted unit; wait for release and
             // keep the timeout so an abandoned expansion still backs off.
-            if sim.fps_controlled_entity == Some(mcv) || !sim.order_actor_admits(mcv) {
+            if sim.directly_piloted(mcv) || !sim.order_actor_admits(mcv) {
                 if now.saturating_sub(started) > EXPANSION_TIMEOUT_FRAMES {
                     set_phase(
                         sim,
@@ -1436,7 +1436,7 @@ fn route_clearance_escorts(
         .filter(|entity| {
             let id = entity.stable_id();
             entity.owner() == owner
-                && sim.fps_controlled_entity != Some(id)
+                && !sim.directly_piloted(id)
                 && sim.order_actor_admits(id)
                 && matches!(entity.category(), EntityCategory::Unit)
                 && entity.is_ai_alive()
@@ -1597,7 +1597,7 @@ pub(crate) fn delegated_economy_tick(
     owner: InternedId,
     registry: Option<&OverlayTypeRegistry>,
 ) {
-    if !sim.player_rts_delegated() || sim.session.current_house() != Some(owner) {
+    if !sim.network_ai_operator(owner) && (!sim.player_rts_delegated() || sim.session.current_house() != Some(owner)) {
         return;
     }
     let now = sim.session.binary_frame() as i32;
@@ -1684,6 +1684,7 @@ pub(crate) fn managed_house(sim: &Simulation, owner: InternedId) -> bool {
         return false;
     };
     house.ai_production().economy_expansion().enhanced
+        || sim.network_ai_operator(owner)
         || (sim.player_rts_delegated() && sim.session.current_house() == Some(owner))
 }
 

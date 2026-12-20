@@ -230,7 +230,7 @@ pub(crate) fn paint_wol_lobby_children(
 /// The game list's cells (`0x00781480`): the name, the ping and the type,
 /// password and limit icons; a full game's row greys. The modern list keeps
 /// one retail icon, a password game's lock, in the first icon column, and
-/// that row's name starts at the next one. A -1 ping is the text "???"; the
+/// that row's name starts at the next one. Only native uses "???" for -1; the
 /// modern list centres it under its Ping header (`ping_x`, base pixels into
 /// a row `row_w` wide) instead of starting it at the retail column, and a
 /// match to watch shows its tag there instead, light blue. A room's tag ends
@@ -259,6 +259,7 @@ fn game_cells(
                 false => GAME_TYPE_X,
             };
             let ping = match game.ping {
+                -1 if modern => "未测".to_owned(),
                 -1 => "???".to_owned(),
                 ping => ping.to_string(),
             };
@@ -410,8 +411,11 @@ pub(crate) fn paint_wol_lobby_popup(
             .zip(TITLE..)
             .find(|((control, _), title)| i32::from(*control) == id || i32::from(*title) == id)
     };
-    // Online, a box shows its value beside it: Yes or No, or Watching's.
+    let mode_open = ui.node(CREATE_CAMPAIGN)
+        .is_some_and(|node| ui.gui().combo_drop_down(node).is_some());
+    // The drop-down occupies the status strip until the choice is made.
     let text_of = |id: i32| match u16::try_from(id).ok()? {
+        STATUS if mode_open => Some(String::new()),
         STATUS => Some(status.to_owned()),
         CREATE_WATCHING if modern => {
             let key = popup.watching()?.label_key();
@@ -438,7 +442,9 @@ pub(crate) fn paint_wol_lobby_popup(
             .and_then(|id| u16::try_from(id).ok())
             .is_some_and(|id| ui.popup_caret_visible(id))
     };
+    let art = |id| (id == i32::from(CAMPAIGN_CAPTION)).then_some(ButtonArt::Caption);
     let style = GuiStyle {
+        art_of: Some(&art),
         text_of: Some(&text_of),
         enabled_of: Some(&enabled_of),
         caret_of: Some(&caret_of),
@@ -471,6 +477,13 @@ pub(crate) fn paint_wol_lobby_popup(
         .controls
         .extend(paint_ids(sprites.collect::<Vec<_>>()).controls);
     paint.texts = paint_ids(texts.collect::<Vec<_>>()).texts;
+    if modern && popup.create.is_some() {
+        let mode = paint_ids(vec![CAMPAIGN_CAPTION, CREATE_CAMPAIGN]);
+        paint.controls.extend(mode.controls);
+        paint.controls.extend(mode.popup);
+        paint.texts.extend(mode.texts);
+        paint.texts.extend(mode.popup_texts);
+    }
     paint
 }
 

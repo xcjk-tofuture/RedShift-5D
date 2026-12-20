@@ -39,8 +39,8 @@ fn kicks_guest(state: &AppState, action: &SetupAction) -> bool {
     let SetupAction::Select { control, value } = *action else {
         return false;
     };
-    // 0 keeps the guest; the other two move it.
-    !matches!(value, 0 | MOVE_TO_SPECTATORS | GIVE_SEAT)
+    // Only the vacancy and AI items are kicks. Crew actions stay locked during GO.
+    matches!(value, 2..=7)
         && matches!(SetupColumn::decode(control), Some((SetupColumn::Player, _)))
         && super::view(state)
             .and_then(|view| view.combo(control).map(|combo| combo.row))
@@ -107,7 +107,8 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
             Ok(())
         }
         SetupAction::ChooseMap => {
-            if state.match_state.session.campaign_room().is_none()
+            if state.match_state.session.campaign_room().is_none_or(|room| room.is_stock())
+                && !super::start_phase(state).in_progress()
                 && state.match_state.session.host()
                 && state
                     .frontend
@@ -128,6 +129,14 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
         SetupAction::Select { control, value } => select(state, control, value),
         SetupAction::Join { control } => join(state, control),
         SetupAction::DropRow { row, group } => drop_row(state, row, group),
+        SetupAction::Chat(text)
+            if String::from_utf16_lossy(&text)
+                .split_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("/fps")) =>
+        {
+            crew_command(state, &String::from_utf16_lossy(&text))
+        }
         SetupAction::Chat(text) if dialog.wol() => {
             super::wol::chat(state, text);
             Ok(())
@@ -209,9 +218,217 @@ pub(super) fn queue(state: &mut AppState, request: NetworkSetupRequest) {
     }
 }
 
+pub(super) fn publish_crew(
+    state: &mut AppState,
+    crew: crate::skirmish_launch::CoopOptions,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        state.match_state.session.host()
+            && state.match_state.session.campaign_room().is_none_or(|r| r.is_stock())
+            && !super::start_phase(state).in_progress()
+            && state
+                .frontend
+                .network_setup_protocol
+                .as_ref()
+                .is_some_and(|p| !p.locked),
+        "crew settings are host only before GO"
+    );
+    if let Err(reason) = crew.validate() {
+        super::room_notice(state, &reason);
+        return Ok(());
+    }
+    if state.match_state.session.campaign_room().is_some_and(|r| r.is_stock()) {
+        return super::campaign_room::set_stock_fps(state,crew);
+    }
+    let mut options = state.match_state.session.network_setup().context("no setup")?.options.clone();
+    options.host_rules.coop = crew;
+    state.match_state.session.set_network_options(options)?;
+    host_option_edited(state)?;
+    queue(state, NetworkSetupRequest::PublishOptions);
+    // The live control values provide feedback without a blocking modal.
+    if !super::dialog(state).modern {
+        super::room_notice(state, &format!("FPS 伤害 {}% 减伤 {}% 射速 {}% 射程 {}% 换人 {}秒 阵亡 {}秒",
+            crew.damage_percent, crew.armor_percent, crew.rof_percent, crew.range_percent,
+            crew.switch_seconds, crew.death_seconds));
+    }
+    Ok(())
+}
+
+/// Resolve an authenticated peer request or the host's own choice.
+pub(super) fn assign_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::Result<()> {
+    anyhow::ensure!(super::crew_editable(state) && state.match_state.session.host(), "房间已锁定");
+    let session = &mut state.match_state.session;
+    if (RTS_TEAM..=RTS_INDEPENDENT).contains(&leader) {
+        let team = (leader != RTS_INDEPENDENT).then_some(leader - RTS_TEAM);
+        session.join_network_operator(row, team)?;
+        return publish_seats(state);
+    }
+    let launch = session.network_setup().context("no setup")?;
+    // LAN and online guests can take over their own AI or yield their own seat.
+    // Keep all linked pilots in the same House when changing its operator.
+    if leader == 253 || leader == 254 {
+        let group = launch.crew_members(row);
+        let ai = launch.options.host_rules.coop.ai_rows & group != 0;
+        let owner = launch.crew_leader_row(row) == Some(row);
+        anyhow::ensure!(group != 0 && if leader == 253 { ai } else { !ai && owner },
+            "不能替换其他玩家的运营席");
+        if group.count_ones() > 1 || leader == 253 {
+            return edit_crew(state, row, if ai { CREW_OPERATOR } else { CREW_AI });
+        }
+    }
+    let (leader, ai) = if leader == 254 {
+        anyhow::ensure!(launch.crew_members(row).count_ones() == 1, "切换运营方需要房主操作");
+        (row, true)
+    } else {
+        let ai = row != leader && (session.network_display_ai(leader).is_some()
+            || (launch.options.host_rules.coop.ai_rows & launch.crew_members(leader)) != 0);
+        (leader, ai)
+    };
+    session.assign_network_crew(row, leader, ai)?;
+    publish_seats(state)
+}
+
+fn publish_seats(state: &mut AppState) -> anyhow::Result<()> {
+    host_option_edited(state)?;
+    queue(state, NetworkSetupRequest::PublishRoster);
+    queue(state, NetworkSetupRequest::PublishOptions);
+    if super::dialog(state).wol() { queue(state, NetworkSetupRequest::Advertise); }
+    Ok(())
+}
+
+fn choose_crew(state: &mut AppState, row: u8, leader: u8) -> anyhow::Result<()> {
+    if !state.match_state.session.host() {
+        return super::request_crew_join(state, leader);
+    }
+    if let Err(reason) = assign_crew(state, row, leader) {
+        super::room_notice(state, &reason.to_string());
+    }
+    Ok(())
+}
+
+fn edit_crew(state: &mut AppState, row: u8, value: i32) -> anyhow::Result<()> {
+    let launch = state
+        .match_state
+        .session
+        .network_setup()
+        .context("no setup")?;
+    let mut crew = launch.options.host_rules.coop;
+    let next = |n: u16, choices: &[u16]| {
+        choices
+            .iter()
+            .copied()
+            .find(|&v| v > n)
+            .unwrap_or(choices[0])
+    };
+    match value {
+        CREW_OPERATOR | CREW_AI => {
+            let group = launch.crew_members(row);
+            anyhow::ensure!(group != 0, "expected seated player");
+            if value == CREW_AI && group.count_ones() == 1 && super::dialog(state).modern {
+                return choose_crew(state, row, 254);
+            }
+            if value == CREW_AI && group.count_ones() > 4 {
+                super::room_notice(state, "AI 运营最多带 4 名 FPS 玩家，请先调整出生点。");
+                return Ok(());
+            }
+            let difficulty = launch.crew_difficulty(row).as_i32() as u8;
+            for (member, key) in crew.crew_leaders.iter_mut().enumerate() {
+                if group & (1 << member) != 0 {
+                    *key = row + 1;
+                    crew.ai_levels[member] = difficulty;
+                }
+            }
+            crew.ai_rows &= !group;
+            crew.operator_rows &= !group;
+            if value == CREW_AI {
+                crew.ai_rows |= 1 << row;
+            } else {
+                crew.operator_rows |= 1 << row;
+            }
+        }
+        CREW_DAMAGE => {
+            crew.damage_percent = next(
+                crew.damage_percent,
+                &[100, 110, 125, 150, 175, 200, 250, 300],
+            )
+        }
+        CREW_ARMOR => {
+            crew.armor_percent = next(crew.armor_percent, &[0, 10, 20, 25, 30, 40, 50, 60, 75])
+        }
+        CREW_SWITCH => {
+            crew.switch_seconds = next(crew.switch_seconds, &[0, 2, 5, 10, 15, 20, 30, 60, 120])
+        }
+        CREW_DEATH => {
+            crew.death_seconds = next(crew.death_seconds, &[0, 5, 10, 15, 20, 30, 45, 60, 90, 120])
+        }
+        CREW_ROF => crew.rof_percent = next(crew.rof_percent, &[100, 125, 150, 175, 200, 250, 300]),
+        CREW_RANGE => {
+            crew.range_percent = next(crew.range_percent, &[100, 125, 150, 175, 200, 250, 300])
+        }
+        CREW_DEFAULTS => {
+            crew = crate::skirmish_launch::CoopOptions {
+                ai_rows: crew.ai_rows,
+                operator_rows: crew.operator_rows,
+                crew_leaders: crew.crew_leaders,
+                ai_levels: crew.ai_levels,
+                ..Default::default()
+            }
+        }
+        _ => anyhow::bail!("unknown crew setting"),
+    }
+    publish_crew(state, crew)
+}
+
+fn crew_command(state: &mut AppState, text: &str) -> anyhow::Result<()> {
+    let session = &state.match_state.session;
+    if !session.host()
+        || session.campaign_room().is_some()
+        || super::start_phase(state).in_progress()
+    {
+        super::room_notice(state, "只有普通联机房间的房主能在开局前调整 FPS 设置。");
+        return Ok(());
+    }
+    let mut crew = session
+        .network_setup()
+        .context("no setup")?
+        .options
+        .host_rules
+        .coop;
+    let fields = text
+        .split_whitespace()
+        .skip(1)
+        .map(str::parse::<u16>)
+        .collect::<Result<Vec<_>, _>>();
+    match fields.as_deref() {
+        Ok([damage, armor, switch, death, extra @ ..]) if extra.len() <= 2 => {
+            crew.damage_percent = *damage;
+            crew.armor_percent = *armor;
+            crew.switch_seconds = *switch;
+            crew.death_seconds = *death;
+            if let Some(rof) = extra.first() {
+                crew.rof_percent = *rof;
+            }
+            if let Some(range) = extra.get(1) {
+                crew.range_percent = *range;
+            }
+        }
+        _ => {
+            super::room_notice(
+                state,
+                "房主输入 /fps 125 20 5 10 150 200 依次设置伤害%、减伤%、换人秒数、阵亡秒数、射速%、射程%。后两项可省略。",
+            );
+            return Ok(());
+        }
+    }
+    publish_crew(state, crew)
+}
+
 fn toggle(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "disabled checkbox");
+    if control == CREW_RESET {
+        return edit_crew(state, 0, CREW_DEFAULTS);
+    }
     let mut options = state
         .match_state
         .session
@@ -223,9 +440,7 @@ fn toggle(state: &mut AppState, control: u16) -> anyhow::Result<()> {
         0x54E => {
             crate::skirmish_launch::click_short_game(&mut options.short_game, &mut options.bases)
         }
-        BASES => {
-            crate::skirmish_launch::click_bases(&mut options.bases, &mut options.short_game)
-        }
+        BASES => crate::skirmish_launch::click_bases(&mut options.bases, &mut options.short_game),
         // C2's other hidden session checkboxes: Multi-Engineer (0x78FB2B),
         // Harvester Truce (0x78FBBB) and Fog of War (0x78FC07).
         MULTI_ENGINEER => options.multi_engineer = !options.multi_engineer,
@@ -278,6 +493,22 @@ fn trackbar(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()
         .ok_or_else(|| anyhow::anyhow!("unknown setup slider"))?
         .range;
     let value = range.stepped(range.set_up(value));
+    if let Some(n) = CREW_BARS.iter().position(|&id| id == control) {
+        let mut crew = state.match_state.session.network_setup().context("no setup")?.options.host_rules.coop;
+        let field = match n {
+            0 => &mut crew.damage_percent,
+            1 => &mut crew.armor_percent,
+            2 => &mut crew.rof_percent,
+            3 => &mut crew.range_percent,
+            4 => &mut crew.switch_seconds,
+            _ => &mut crew.death_seconds,
+        };
+        if *field != value as u16 {
+            *field = value as u16;
+            publish_crew(state, crew)?;
+        }
+        return Ok(());
+    }
     if control == DIFFICULTY && state.match_state.session.campaign_room().is_some() {
         return super::campaign_room::set_difficulty(state, value);
     }
@@ -322,7 +553,7 @@ fn trackbar(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()
             .clone();
         let before = options.clone();
         match control {
-            SPEED => {
+            SPEED | MISSION_SPEED => {
                 options.game_speed =
                     crate::ui::shell::game_speed::SpeedContext::Network.stored_speed(value)
             }
@@ -370,6 +601,19 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
         combo.choices.iter().any(|choice| choice.value == value),
         "selection no longer belongs to this popup"
     );
+    if current.stock_campaign && value!=2 {
+        let launch=state.match_state.session.network_setup().context("no campaign setup")?;
+        let local=launch.local_player().raw_slot_index.context("missing local seat")?;
+        if combo.selected.and_then(|i|combo.choices.get(i)).is_some_and(|item|item.value==value){return Ok(());}
+        let (target,request)=match value {
+            CREW_AI_EASY..=CREW_AI_HARD => (local,244+(value-CREW_AI_EASY) as u8),
+            CREW_OPERATOR=>(if combo.row==u8::MAX{local}else{combo.row},253),
+            CREW_AI=>(combo.row,254),
+            n if n>=MISSION_COMMANDER && state.match_state.session.host()=>(u8::try_from(n-MISSION_COMMANDER)?,253),
+            _=>return Ok(()),
+        };
+        return super::campaign_room::request_stock(state,target,request);
+    }
     let room_role = state.match_state.session.campaign_room().is_some()
         && matches!(
             SetupColumn::decode(control),
@@ -398,6 +642,30 @@ fn select(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()> 
     let (column, _) =
         SetupColumn::decode(control).ok_or_else(|| anyhow::anyhow!("unknown setup combo"))?;
     let row = usize::from(combo.row);
+    if column == SetupColumn::Player && (CREW_AI_EASY..=CREW_AI_HARD).contains(&value) {
+        let difficulty = match value {
+            CREW_AI_EASY => AiDifficulty::Easy,
+            CREW_AI_NORMAL => AiDifficulty::Normal,
+            CREW_AI_HARD => AiDifficulty::Hard,
+            _ => unreachable!(),
+        };
+        if combo.selected.map(|index| combo.choices[index].value) != Some(value) {
+            super::request_crew_difficulty(state, combo.row, difficulty)?;
+        }
+        return Ok(());
+    }
+    if column == SetupColumn::Player && (value == CREW_SOLO || value >= CREW_TRANSFER) {
+        let target = if value == CREW_SOLO { combo.row } else { (value - CREW_TRANSFER) as u8 };
+        return choose_crew(state, combo.row, target);
+    }
+    if column == SetupColumn::Player && matches!(value, CREW_OPERATOR | CREW_AI)
+        && !state.match_state.session.host()
+    {
+        return choose_crew(state, combo.row, if value == CREW_OPERATOR { 253 } else { 254 });
+    }
+    if column == SetupColumn::Player && (CREW_OPERATOR..=CREW_DEFAULTS).contains(&value) {
+        return edit_crew(state, combo.row, value);
+    }
     // VERA's host moves a guest as the guest's own choices would: into a
     // seat or to the spectators from its Player list; its side, colour,
     // start and team from the rest of its row, below.
@@ -541,6 +809,9 @@ fn commit_row(
         queue(state, NetworkSetupRequest::PublishOptions);
         return Ok(());
     }
+    if super::dialog(state).manual_ready() {
+        super::service::invalidate_local_acceptance(state)?;
+    }
     if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         // The host's answer may put the guest here (`service::tell_moved`).
         protocol.asked_place = Some((slot.team, observer));
@@ -559,6 +830,13 @@ fn commit_row(
 fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "Join is not offered");
+    if let Some(n) = crew_join_row(control) {
+        let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n] else { return Ok(()) };
+        let row = state.match_state.session.network_setup().context("no setup")?
+            .local_player().raw_slot_index.context("no local seat")?;
+        if current.stock_campaign {return super::campaign_room::request_stock(state,row,leader);}
+        return choose_crew(state, row, if leader == row { 254 } else { leader });
+    }
     let group = current
         .header_button(control)
         .ok_or_else(|| anyhow::anyhow!("no header Join"))?
@@ -572,6 +850,24 @@ fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let row = local
         .raw_slot_index
         .ok_or_else(|| anyhow::anyhow!("the local player has no row"))?;
+    // A mixed room uses one authenticated join path. An ordinary slot
+    // edit cannot detach a follower and would silently leave it behind.
+    let session = &state.match_state.session;
+    if current.dialog.modern && !current.campaign
+        && session.network_team_room()
+        && session.network_setup().is_some_and(|l| l.mode.class.policy().shared_start_positions)
+    {
+        let request = match group {
+            SetupGroup::Team(t) => Some(RTS_TEAM + t),
+            SetupGroup::Players => Some(RTS_INDEPENDENT),
+            _ => None,
+        };
+        if let Some(request) = request
+            && !(local.is_observer() && session.network_no_open_player_row() && session.network_queue_open())
+        {
+            return choose_crew(state, row, request);
+        }
+    }
     let mut slot = local.slot.clone();
     let observer = match group {
         SetupGroup::Team(team) => {
@@ -607,6 +903,15 @@ fn drop_row(state: &mut AppState, row: u8, group: SetupGroup) -> anyhow::Result<
         _ => LaunchTeam::None,
     };
     let observer = group == SetupGroup::Spectators;
+    if let SetupGroup::Team(target) = group
+        && current.dialog.modern && !current.campaign
+        && session.network_setup().is_some_and(|l| {
+            l.mode.class.policy().shared_start_positions
+                && l.humans.iter().any(|h| h.raw_slot_index == Some(row))
+        })
+    {
+        return choose_crew(state, row, RTS_TEAM + target);
+    }
     let change = put_on_team(state, row, team, observer)?;
     super::service::publish_choices(state, change);
     Ok(())
@@ -708,14 +1013,16 @@ pub(super) fn accept(state: &mut AppState) -> anyhow::Result<()> {
         .network_setup()
         .expect("view has setup")
         .local_player_index;
-    state
-        .match_state
-        .session
-        .set_network_player_ready(index, true)?;
+    let ready = !current.dialog.manual_ready() || !state.match_state.session.network_player_ready(index);
+    state.match_state.session.set_network_player_ready(index, ready)?;
     if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.start_requested = false;
+        if current.dialog.manual_ready() {
+            protocol.online_ready_intent = current.dialog.wol() && ready;
+            protocol.requests.retain(|r| !matches!(r, NetworkSetupRequest::Ready(_)));
+        }
     }
-    queue(state, NetworkSetupRequest::Ready(true));
+    queue(state, NetworkSetupRequest::Ready(ready));
     Ok(())
 }
 
@@ -742,6 +1049,7 @@ pub(super) fn try_commit_start(state: &mut AppState, agreed_seed: u32) -> anyhow
     if campaign.is_none()
         && let Some(launch) = state.match_state.session.network_setup()
     {
+        launch.network_crew().map_err(anyhow::Error::msg)?;
         state
             .frontend
             .multiplayer_shell_runtime
@@ -802,6 +1110,14 @@ pub(super) fn try_commit_start(state: &mut AppState, agreed_seed: u32) -> anyhow
     let dialog = super::dialog(state);
     let room_return = if !dialog.modern || super::external(state) {
         NetworkRoomReturn::Lobby
+    } else if (dialog.wol() || dialog.host)
+        && !super::quick_match(state)
+        && let Some(room) = state.match_state.session.campaign_room().filter(|r| r.is_stock())
+    {
+        NetworkRoomReturn::Stock {
+            room: Box::new(room.clone()),
+            game_speed: super::campaign_room::speed_and_options(state)?,
+        }
     } else if dialog.wol() {
         if super::quick_match(state) {
             NetworkRoomReturn::Lobby
@@ -850,6 +1166,34 @@ pub(crate) fn open_choose_map(state: &mut AppState) {
     // The shared chooser remains a transaction over the selected map. The
     // admitted setup is not edited until Use Map commits its result, and the
     // offline Skirmish dialog's retained selection is never touched.
+    if state.match_state.session.campaign_room().is_some() {
+        if !state.match_state.session.host()
+            || super::start_phase(state).in_progress()
+            || !state
+                .frontend
+                .network_setup_protocol
+                .as_ref()
+                .is_some_and(|p| p.editable())
+        {
+            return;
+        }
+        state.frontend.campaign_thumbnails.clear();
+        let Some(choices) = super::campaign_room::stock_choices(state) else {
+            return;
+        };
+        let layout = crate::app::frontend::shell_layout::choose_map_layout(state);
+        let Some(modal) = crate::ui::skirmish_shell::ChooseMapModalState::open_campaign(
+            choices.series,
+            choices.selected_series,
+            choices.selected_stage,
+            &layout,
+        ) else {
+            return;
+        };
+        crate::ui::skirmish_shell::choose_map_page::close(&mut state.frontend.shell_controller);
+        state.frontend.skirmish_shell_state.choose_map_modal = Some(modal);
+        return;
+    }
     let Some(launch) = state.match_state.session.network_setup() else {
         return;
     };
@@ -880,6 +1224,10 @@ pub(crate) fn commit_map_selection(
             .as_ref()
             .is_some_and(|p| !p.locked),
         "setup is locked"
+    );
+    anyhow::ensure!(
+        state.match_state.session.campaign_room().is_none(),
+        "campaign missions cannot be chosen as skirmish maps"
     );
     let mode = crate::skirmish_modes::mode_by_id(&state.frontend.skirmish_modes, mode_id)
         .ok_or_else(|| anyhow::anyhow!("unknown chosen game mode"))?;

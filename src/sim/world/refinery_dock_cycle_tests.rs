@@ -55,7 +55,7 @@ fn credits(s: &Scene) -> i32 {
 }
 
 /// Advance one production frame; returns the owner's credits after it.
-fn frame(s: &mut Scene) -> i32 {
+pub(super) fn frame(s: &mut Scene) -> i32 {
     frame_with_effects(s, &[], &mut crate::sim::world::FrameEffects::default())
 }
 
@@ -132,7 +132,7 @@ fn returning_input() -> serde_json::Value {
     })
 }
 
-fn returning_scene() -> Scene {
+pub(super) fn returning_scene() -> Scene {
     scene(&returning_input())
 }
 

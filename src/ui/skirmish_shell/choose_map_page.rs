@@ -124,6 +124,7 @@ pub fn sync_page(
     let gui = controller.gui_mut();
     page::ensure_built(gui, root, spec);
     page::sync_rects(gui, root, |id| match id {
+        0x583 | 0x7120 if modal.is_campaign() => None,
         MODE_LIST => Some(surface(layout.mode_list)),
         MAP_LIST => Some(surface(layout.map_list)),
         // Shown (so it takes typing) but with an empty rect, so presses
@@ -143,7 +144,7 @@ pub fn sync_page(
         (
             MODE_LIST,
             layout.mode_list,
-            modal.mode_rows().len(),
+            modal.mode_row_count(),
             modal.mode_top_index,
             modal.selected_mode_row(),
         ),
@@ -223,13 +224,35 @@ pub fn show_texts(
         .filter(|author| !author.is_empty())
         .map(|author| crate::i18n::tr_fill("VERA:MapAuthor", &[("author", &author)]));
     let column = [
-        (0x6C5, label("GUI:UseMap", "Use Map")),
+        (
+            0x6C5,
+            if modal.is_campaign() {
+                label("GUI:OK", "OK")
+            } else {
+                label("GUI:UseMap", "Use Map")
+            },
+        ),
         (0x5C0, label("GUI:Cancel", "Cancel")),
         (0x583, label("GUI:CreateRandomMap", "Create Random Map")),
         (0x7120, label(favorite, "")),
-        (AUTHOR, author.unwrap_or_default()),
+        (
+            AUTHOR,
+            modal
+                .campaign_file()
+                .map(str::to_owned)
+                .or(author)
+                .unwrap_or_default(),
+        ),
     ];
-    let headings = HEADINGS.map(|(id, key, fallback)| (id, label(key, fallback)));
+    let headings = if modal.is_campaign() {
+        [
+            (0x7130, crate::i18n::tr("VERA:ChooseCampaign")),
+            (0x7131, crate::i18n::tr("VERA:CampaignSeries")),
+            (0x7132, crate::i18n::tr("VERA:CampaignMission")),
+        ]
+    } else {
+        HEADINGS.map(|(id, key, fallback)| (id, label(key, fallback)))
+    };
     let gui = controller.gui_mut();
     for (id, text) in headings
         .into_iter()

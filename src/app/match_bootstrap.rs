@@ -393,6 +393,14 @@ impl PreparedCampaignStartup {
         self.launch_options.as_ref()?.scenario_directory.as_deref()
     }
 
+    /// Direct entry to an installed mission for a new opening save. No
+    /// previous mission was played, so there is no campaign carry-over.
+    pub(crate) fn for_opening_save(mut self, number: u8) -> Self {
+        self.mission_counter = i32::from(number);
+        self.play_action_movie = false;
+        self
+    }
+
     pub fn mission_counter(&self) -> i32 {
         self.mission_counter
     }

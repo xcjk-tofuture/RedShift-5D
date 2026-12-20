@@ -52,6 +52,18 @@ pub(super) fn emit_projectile_shrapnel(
     else {
         return;
     };
+    emit_shrapnel_at(world, rules, detonation.source_id, parent_projectile, location);
+}
+
+/// The original bullet and direct-control hits share the same ring walk,
+/// child projectiles and bolt births. The parent damage belongs to the caller.
+pub(in crate::sim) fn emit_shrapnel_at(
+    world: &mut Simulation,
+    rules: &RuleSet,
+    source_id: u64,
+    parent_projectile: &crate::rules::projectile_type::ProjectileType,
+    location: ProjectileCoord,
+) {
     let Some(child_weapon_name) = parent_projectile.shrapnel_weapon.as_deref() else {
         return;
     };
@@ -66,7 +78,7 @@ pub(super) fn emit_projectile_shrapnel(
     };
 
     // 46A336..46A3C2: negative count uses the original firer's GetCoords.
-    let firer = world.substrate.entities.get(detonation.source_id);
+    let firer = world.substrate.entities.get(source_id);
     let distance_cells = firer.map_or(0, |firer| {
         let coord = crate::sim::movement::ground_pose::object_get_coords(
             firer,
@@ -176,7 +188,7 @@ pub(super) fn emit_projectile_shrapnel(
                 rules.general.line_trail_color_override,
             ),
             flat: child_projectile.flat,
-            source_id: detonation.source_id,
+            source_id,
             origin: location,
             target,
             initial_target_position: target_coord,
@@ -252,7 +264,7 @@ pub(super) fn emit_projectile_shrapnel(
             let _ = laser::create(
                 world,
                 rules,
-                detonation.source_id,
+                source_id,
                 target,
                 0,
                 child_weapon,
@@ -270,7 +282,7 @@ pub(super) fn emit_projectile_shrapnel(
             electric_bolt::create(
                 world,
                 rules,
-                detonation.source_id,
+                source_id,
                 target,
                 child_weapon,
                 location,
@@ -301,7 +313,7 @@ pub(super) fn emit_projectile_shrapnel(
         };
         let target = match ground_head(world, cell) {
             Some(crate::sim::occupancy::CellObjectMember::Entity(id)) => {
-                if id == detonation.source_id {
+                if id == source_id {
                     continue;
                 }
                 let Some(target) = world.substrate.entities.get(id) else {

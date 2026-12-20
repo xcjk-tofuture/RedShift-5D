@@ -205,8 +205,32 @@ fn list_surface(window: RectPx) -> RectPx {
     RectPx::new(window.x, window.y, window.w + 1, window.h + 1)
 }
 
+/// Stock campaigns are local missions, never scenario-catalog records.
+/// Keep the room snapshot separate so search, previews and confirmation
+/// all resolve the same stage without changing either player's lobby.
+#[derive(Debug, Clone)]
+pub(crate) struct StockMission {
+    pub(crate) title: String,
+    pub(crate) objective: String,
+    pub(crate) file: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StockSeries {
+    pub(crate) caption: String,
+    pub(crate) stages: Vec<StockMission>,
+}
+
+#[derive(Debug, Clone)]
+struct CampaignPicker {
+    series: Vec<StockSeries>,
+    active: usize,
+    rows: Vec<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChooseMapModalState {
+    campaign: Option<CampaignPicker>,
     pub saved_selection: ChooseMapSelection,
     /// FillModeList binds the mode object to the row (`0x005D6298`),
     /// and Use Map keeps that object as the current mode (`0x005E7367`).
@@ -327,6 +351,7 @@ impl ChooseMapModalState {
             .or_else(|| modes.first())
             .map_or(current_mode_id, |mode| mode.id);
         let mut state = Self {
+            campaign: None,
             saved_selection: ChooseMapSelection {
                 mode: current_mode_id.into(),
                 record_index: current_record_index,
@@ -376,6 +401,96 @@ impl ChooseMapModalState {
         });
         state.scroll_map_selection_to_top(layout);
         state
+    }
+
+    pub(crate) fn open_campaign(
+        series: Vec<StockSeries>,
+        active: usize,
+        stage: usize,
+        layout: &ChooseMapModalLayout,
+    ) -> Option<Self> {
+        series.get(active)?.stages.get(stage)?;
+        let mut modal = Self::open(
+            ChooseMapContext::Network {
+                observer: false,
+                tournament_room: false,
+                clan_room: false,
+            },
+            0,
+            None,
+            &[],
+            &[],
+            layout,
+        );
+        modal.campaign = Some(CampaignPicker {
+            series,
+            active,
+            rows: Vec::new(),
+        });
+        modal.mode_top_index = active.min(modal.mode_geometry(layout).max_top);
+        modal.filter_campaign(Some(stage), layout);
+        Some(modal)
+    }
+
+    pub(crate) fn is_campaign(&self) -> bool {
+        self.campaign.is_some()
+    }
+
+    pub(crate) fn mode_row_count(&self) -> usize {
+        self.campaign
+            .as_ref()
+            .map_or(self.mode_rows.len(), |picker| picker.series.len())
+    }
+
+    pub(crate) fn campaign_series_at(&self, row: usize) -> Option<&StockSeries> {
+        self.campaign.as_ref()?.series.get(row)
+    }
+
+    pub(crate) fn campaign_mission_at(&self, row: usize) -> Option<&StockMission> {
+        let picker = self.campaign.as_ref()?;
+        picker
+            .series
+            .get(picker.active)?
+            .stages
+            .get(*picker.rows.get(row)?)
+    }
+
+    pub(crate) fn campaign_selection(&self) -> Option<(usize, usize)> {
+        let picker = self.campaign.as_ref()?;
+        Some((
+            picker.active,
+            *picker.rows.get(self.highlighted_filtered_index?)?,
+        ))
+    }
+
+    pub(crate) fn campaign_file(&self) -> Option<&str> {
+        Some(
+            &self
+                .campaign_mission_at(self.highlighted_filtered_index?)?
+                .file,
+        )
+    }
+
+    fn filter_campaign(&mut self, preferred: Option<usize>, layout: &ChooseMapModalLayout) {
+        let Some(picker) = &mut self.campaign else {
+            return;
+        };
+        let query = self.search.trim().to_lowercase();
+        picker.rows = picker.series[picker.active]
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| {
+                query.is_empty()
+                    || stage.title.to_lowercase().contains(&query)
+                    || stage.file.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.highlighted_filtered_index = preferred
+            .and_then(|index| picker.rows.iter().position(|&stage| stage == index))
+            .or_else(|| (!picker.rows.is_empty()).then_some(0));
+        self.scroll_map_selection_to_top(layout);
     }
 
     /// The listed game types, top row first.
@@ -471,7 +586,9 @@ impl ChooseMapModalState {
     }
 
     fn map_row_indices(&self) -> &[usize] {
-        if self.random_maps_selected() {
+        if let Some(picker) = &self.campaign {
+            &picker.rows
+        } else if self.random_maps_selected() {
             &self.filtered_seed_indices
         } else {
             &self.filtered_record_indices
@@ -506,7 +623,7 @@ impl ChooseMapModalState {
         records: &[SkirmishScenarioRecord],
         layout: &ChooseMapModalLayout,
     ) {
-        if self.row_labels.is_none() {
+        if !self.is_campaign() && self.row_labels.is_none() {
             self.rebuild_keeping_highlight(modes, records, layout);
         }
     }
@@ -532,7 +649,7 @@ impl ChooseMapModalState {
     pub fn mode_geometry(&self, layout: &ChooseMapModalLayout) -> ShellListGeometry {
         ShellListGeometry::new(
             list_surface(layout.mode_list),
-            self.mode_rows.len(),
+            self.mode_row_count(),
             self.mode_top_index,
             ListMetrics::scaled(layout.scale),
         )
@@ -554,6 +671,9 @@ impl ChooseMapModalState {
 
     /// The row of the selected game type in the game-type list.
     pub fn selected_mode_row(&self) -> Option<usize> {
+        if let Some(picker) = &self.campaign {
+            return Some(picker.active);
+        }
         self.mode_rows
             .iter()
             .position(|mode| *mode == self.selected_mode)
@@ -684,7 +804,10 @@ impl ChooseMapModalState {
         layout: &ChooseMapModalLayout,
     ) {
         self.search = text.chars().take(SEARCH_MAX_CHARS).collect();
-        if self.row_labels.is_none() {
+        if self.is_campaign() {
+            let preferred = self.campaign_selection().map(|(_, stage)| stage);
+            self.filter_campaign(preferred, layout);
+        } else if self.row_labels.is_none() {
             self.rebuild_keeping_highlight(modes, records, layout);
         }
     }
@@ -810,6 +933,15 @@ impl ChooseMapModalState {
         records: &[SkirmishScenarioRecord],
         last_mode_row: &mut Option<usize>,
     ) -> bool {
+        if let Some(picker) = &mut self.campaign {
+            if picker.active == row || row >= picker.series.len() {
+                return false;
+            }
+            picker.active = row;
+            self.search.clear();
+            self.filter_campaign(None, layout);
+            return true;
+        }
         let Some(&mode) = self.mode_rows.get(row) else {
             return false;
         };
@@ -852,6 +984,9 @@ impl ChooseMapModalState {
     /// maps.
     pub fn button_enabled(&self, button: ChooseMapModalButton) -> bool {
         match button {
+            ChooseMapModalButton::UseMap0x6c5 if self.is_campaign() => {
+                self.campaign_selection().is_some()
+            }
             ChooseMapModalButton::CreateRandomMap0x583 => self.random_map_button_enabled(),
             ChooseMapModalButton::UseMap0x6c5 if self.random_maps_selected() => {
                 self.selected_saved_seed().is_some()
@@ -1020,6 +1155,110 @@ mod tests {
         record.display_name = name.to_string();
         record.game_modes.clear();
         record
+    }
+
+    fn mission(file: &str, title: &str) -> StockMission {
+        StockMission {
+            title: title.to_owned(),
+            file: file.to_owned(),
+            objective: format!("Briefing for {title}"),
+        }
+    }
+
+    #[test]
+    fn campaign_rows_follow_the_active_room_and_filter_without_remapping_maps() {
+        let layout = compute_choose_map_modal_layout(800, 600);
+        let series = vec![
+            StockSeries {
+                caption: "Allied".into(),
+                stages: vec![mission("ALL01.MAP", "First")],
+            },
+            StockSeries {
+                caption: "Soviet".into(),
+                stages: vec![
+                    mission("SOV01.MAP", "Second"),
+                    mission("SOV02.MAP", "Third"),
+                ],
+            },
+        ];
+        let mut modal = ChooseMapModalState::open_campaign(series, 1, 1, &layout).unwrap();
+        assert_eq!(modal.selected_mode_row(), Some(1));
+        assert_eq!(modal.mode_row_count(), 2);
+        assert_eq!(modal.campaign_selection(), Some((1, 1)));
+        assert_eq!(modal.campaign_file(), Some("SOV02.MAP"));
+        assert!(modal.selected_record_index().is_none());
+        assert!(modal.accept_selection().is_none());
+        assert!(!modal.button_enabled(ChooseMapModalButton::Favorite));
+        assert!(!modal.button_enabled(ChooseMapModalButton::CreateRandomMap0x583));
+        modal.set_search("thi".into(), &[], &[], &layout);
+        assert_eq!(modal.highlighted_filtered_index, Some(0));
+        assert_eq!(modal.map_row_count(), 1);
+        assert_eq!(modal.campaign_selection(), Some((1, 1)));
+        // Late arrival of the online map list cannot change this selection.
+        modal.refresh(&[], &[record("Another")], &layout);
+        assert_eq!(modal.campaign_file(), Some("SOV02.MAP"));
+        modal.set_search("sov01".into(), &[], &[], &layout);
+        assert_eq!(modal.campaign_selection(), Some((1, 0)));
+        modal.set_search("no match".into(), &[], &[], &layout);
+        assert!(modal.campaign_file().is_none());
+        assert!(!modal.button_enabled(ChooseMapModalButton::UseMap0x6c5));
+        assert!(modal.button_enabled(ChooseMapModalButton::Cancel0x5c0));
+        let mut last = Some(0);
+        // A previous skirmish mode click must not suppress the series change.
+        let row = modal.mode_geometry(&layout).row(0);
+        assert_eq!(
+            mouse_down(
+                &mut modal,
+                &layout,
+                &[],
+                &[],
+                &mut last,
+                (row.x + 2, row.y + 2),
+                Instant::now(),
+            ),
+            ChooseMapListPress::RowClicked { rebuilt: true }
+        );
+        assert_eq!(last, Some(0));
+        assert_eq!(modal.search, "");
+        assert_eq!(modal.campaign_file(), Some("ALL01.MAP"));
+        assert_eq!(modal.campaign_selection(), Some((0, 0)));
+        assert!(modal.button_enabled(ChooseMapModalButton::UseMap0x6c5));
+        assert!(!modal.click_mode_row(99, &layout, &[], &[], &mut last));
+        assert_eq!(modal.campaign_file(), Some("ALL01.MAP"));
+    }
+
+    #[test]
+    fn campaign_mission_rows_keep_their_own_preview_and_scroll_to_the_current_stage() {
+        let layout = compute_choose_map_modal_layout(800, 600);
+        let series = vec![StockSeries {
+            caption: "Missions".into(),
+            stages: (0..40)
+                .map(|n| mission(&format!("M{n}.MAP"), "Stage"))
+                .collect(),
+        }];
+        assert!(ChooseMapModalState::open_campaign(series.clone(), 0, 40, &layout).is_none());
+        let mut modal = ChooseMapModalState::open_campaign(series, 0, 38, &layout).unwrap();
+        let geometry = modal.map_geometry(&layout);
+        assert!(modal.map_top_index > 0);
+        assert_eq!(modal.map_top_index, geometry.max_top);
+        let row = geometry.row(1);
+        assert_eq!(
+            mouse_down(
+                &mut modal,
+                &layout,
+                &[],
+                &[],
+                &mut None,
+                (row.x + 2, row.y + 2),
+                Instant::now(),
+            ),
+            ChooseMapListPress::RowClicked { rebuilt: false }
+        );
+        assert_eq!(modal.campaign_selection(), Some((0, geometry.max_top + 1)));
+        assert_eq!(
+            modal.campaign_file().unwrap(),
+            format!("M{}.MAP", geometry.max_top + 1)
+        );
     }
 
     #[test]

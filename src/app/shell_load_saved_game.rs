@@ -235,6 +235,15 @@ impl App {
             .repository
             .browser_entries()
             .into_iter()
+            .filter(|(entry, _)| {
+                mode == SavedSeedMode::Load
+                    || state.persistence.repository.writable_slot(&entry.path)
+            })
+            // The base game and expansion have incompatible fixed art.
+            // Openings are not overwrite slots. Delete still lists both editions.
+            .filter(|(entry, _)| {
+                show_campaign_entry(&entry.path, mode, crate::util::ra2_launch::enabled())
+            })
             .map(|(entry, last_write_time)| {
                 saved_game_row(entry, last_write_time, mode, &other_version)
             })
@@ -249,6 +258,21 @@ impl App {
             crate::map::rmg::saved_seeds::new_slot_file_time(crate::util::time::SystemTime::now()),
             visible_rows,
         )
+    }
+}
+
+fn show_campaign_entry(path: &std::path::Path, mode: SavedSeedMode, ra2: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let original = name.starts_with("Opening_RA2_");
+    if !original && !name.starts_with("Opening_YR_") {
+        return true;
+    }
+    match mode {
+        SavedSeedMode::Load => original == ra2,
+        SavedSeedMode::Save => false,
+        SavedSeedMode::Delete => true,
     }
 }
 
@@ -287,6 +311,23 @@ mod tests {
     use super::*;
     use crate::sim::snapshot::GameSnapshot;
     use crate::ui::skirmish_shell::SavedSeedBrowserState;
+
+    #[test]
+    fn load_lists_openings_for_the_current_edition_and_all_player_saves() {
+        for ra2 in [true, false] {
+            for (file, expected) in [
+                ("Opening_YR_ALL01UMD.sav", !ra2),
+                ("Opening_RA2_SOV01T.sav", ra2),
+                ("save_manual.bin", true),
+                ("ALL01T.sav", true),
+            ] {
+                let path = std::path::Path::new(file);
+                assert_eq!(super::show_campaign_entry(path, super::SavedSeedMode::Load, ra2), expected);
+                assert_eq!(super::show_campaign_entry(path, super::SavedSeedMode::Save, ra2), !file.starts_with("Opening_"));
+                assert!(super::show_campaign_entry(path, super::SavedSeedMode::Delete, ra2));
+            }
+        }
+    }
 
     #[test]
     fn a_save_from_another_build_stays_listed_for_load_and_delete_but_not_loadable() {

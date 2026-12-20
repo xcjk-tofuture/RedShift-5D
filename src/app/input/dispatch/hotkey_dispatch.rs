@@ -175,6 +175,13 @@ fn handle_hotkey_pressed_inner(
     if matches!(physical_code, KeyCode::F3 | KeyCode::KeyV) {
         crate::app::input::control_modes::cancel_pending_order(state);
     }
+    if physical_code == KeyCode::KeyE && state.match_state.input.camera_3d.pilot_map
+        && !state.match_state.input.hotkey_modifiers.alt_key()
+        && !state.match_state.input.hotkey_modifiers.control_key()
+    {
+        crate::app::input::camera_3d::attach_from_pilot_map(state);
+        return;
+    }
     if physical_code == KeyCode::F3 {
         crate::app::input::camera_3d::toggle_3d_mode(state);
         return;
@@ -192,26 +199,21 @@ fn handle_hotkey_pressed_inner(
         return;
     }
     let mods = state.match_state.input.hotkey_modifiers;
-    if physical_code == KeyCode::KeyV && !mods.control_key() && !mods.alt_key() {
-        crate::app::input::camera_3d::toggle_fps_roleplay(state);
-        return;
+    use crate::app::input::camera_3d::{self, ViewKey};
+    match state.match_state.input.camera_3d.view_key(physical_code) {
+        Some(ViewKey::Lock) if !mods.control_key() && !mods.alt_key() => {
+            return camera_3d::toggle_view_lock(state);
+        }
+        Some(ViewKey::Possession) if !mods.control_key() && !mods.alt_key() => {
+            return camera_3d::toggle_fps_roleplay(state);
+        }
+        Some(ViewKey::Vertical) => return,
+        _ => {}
     }
     if state.match_state.input.camera_3d.fps_active {
         match physical_code {
-            KeyCode::Backquote => {
-                crate::app::input::camera_3d::toggle_fps_cursor_unlock(state, true);
-                return;
-            }
             KeyCode::KeyE => {
                 crate::app::input::camera_3d::hijack_aimed_or_nearest_unit(state);
-                return;
-            }
-            KeyCode::KeyC if state.match_state.input.camera_3d.fps_unit_id.is_some() => {
-                crate::app::input::camera_3d::eject_to_fps_ghost(state);
-                return;
-            }
-            KeyCode::Space => {
-                crate::app::input::camera_3d::handle_fps_fire(state);
                 return;
             }
             KeyCode::KeyG => {
@@ -264,16 +266,6 @@ fn handle_hotkey_pressed_inner(
             }
             _ => {}
         }
-    }
-    if state.match_state.input.camera_3d.enabled
-        && !state.match_state.input.camera_3d.fps_active
-        && physical_code == KeyCode::Tab
-        && !mods.control_key()
-        && !mods.alt_key()
-        && !is_offline_skirmish_observer(state)
-    {
-        crate::app::input::camera_3d::toggle_rts_view_lock(state);
-        return;
     }
     if state.match_state.input.camera_3d.enabled
         && !state.match_state.input.camera_3d.rts_view_locked
@@ -352,6 +344,9 @@ fn handle_hotkey_pressed_inner(
 /// their completed-building tail; a tab that is already active still runs it,
 /// because native only skips the switch, not the tail.
 fn select_sidebar_tab_command(state: &mut AppState, index: i32) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     if crate::app::input::campaign_input::is_locked(state) {
         return;
     }
@@ -577,7 +572,8 @@ fn dispatch_retail_hotkey(state: &mut AppState, command: HotkeyCommand) {
         }
         #[cfg(feature = "phobos")]
         HotkeyCommand::ToggleSwSidebar => {
-            if state
+            if !crate::app::input::control_modes::production_read_only(state)
+                && state
                 .rules()
                 .is_some_and(|rules| rules.sw_sidebar.toggle_key_enabled)
                 && crate::app::presentation::sw_sidebar::toggle(state)
@@ -712,6 +708,9 @@ pub(super) fn press_super_weapon(
     right: bool,
     gui_sound: bool,
 ) {
+    if crate::app::input::control_modes::production_read_only(state) {
+        return;
+    }
     let ares = state
         .rules()
         .is_some_and(crate::rules::ruleset::RuleSet::ares_form);

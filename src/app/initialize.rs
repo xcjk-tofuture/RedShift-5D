@@ -381,8 +381,13 @@ impl App {
                 Ok(config)
             });
         let mut game_config = startup_asset_or_error(game_config, &mut main_menu_shell_error);
+        let local_seat = crate::util::single_instance::local_seat();
+        if local_seat > 0 && let Some(config) = game_config.as_mut() {
+            config.paths.use_local_seat(local_seat)?;
+            log::info!("Local LAN window {} uses {}", local_seat + 1, config.paths.settings_dir().display());
+        }
         if let Some(config) = &game_config {
-            crate::map::source::set_downloaded_maps_dir(config.paths.downloaded_maps_dir());
+            crate::map::source::set_downloaded_map_folders(&config.paths);
             crate::render::locomotor_visual::set_high_terrain_building_lift(
                 config.graphics.high_terrain_building_lift,
             );
@@ -402,7 +407,10 @@ impl App {
         let profile_screen = crate::app::persistence::options_profile::player_launch_window_size(
             options_load.startup_shell_screen,
         );
-        let options_profile = options_load.retained_profile;
+        let mut options_profile = options_load.retained_profile;
+        if local_seat > 0 {
+            options_profile.full_screen = false;
+        }
         // RA2 mode holds for the whole launch, as the mod does: the `-ra2`
         // switch or the saved Options choice, before any archive or CSF opens.
         if let Some(config) = game_config.as_mut() {
@@ -491,13 +499,18 @@ impl App {
         // A hidden run's window has a title of its own, so a second launch's
         // single-instance search (`util::single_instance`) finds the player's.
         let title = if capture {
-            concat!("VERA20K hidden run ", env!("CARGO_PKG_VERSION"))
+            concat!("RedShift-5D hidden run ", env!("CARGO_PKG_VERSION"))
         } else {
             super::WINDOW_TITLE
         };
         // On Windows the window opens hidden and is shown, painted black, once
         // winit has sized and placed it (`black_window_background`).
         let show_when_placed = cfg!(windows) && window_visible;
+        let title = if local_seat > 0 {
+            format!("{title} [LAN {}]", local_seat + 1)
+        } else {
+            title.to_owned()
+        };
         let mut window_attrs: WindowAttributes = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(inner_size)
@@ -517,7 +530,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland as _;
-            window_attrs = window_attrs.with_name("vera20k", "vera20k");
+            window_attrs = window_attrs.with_name("redshift-5d", "redshift-5d");
         }
         // macOS full screen hides the menu bar and Dock instead of revealing
         // them at the edges the player scrolls against, where the system would
@@ -564,8 +577,13 @@ impl App {
         window.set_cursor_visible(false);
         #[cfg(windows)]
         if show_when_placed {
+            super::window_icon::WindowIcon::install_class_icons(&window);
             black_window_background(&window, true);
             window.set_visible(true);
+            // Refresh the shell button once the hidden startup window is shown.
+            if let Some(icon) = &window_icon {
+                icon.show_on(&window);
+            }
         }
         #[cfg(target_os = "macos")]
         if let Some(icon) = &window_icon {
@@ -975,7 +993,7 @@ impl App {
                     crate::app::frontend::skirmish_session::skirmish_global_defaults(
                         &skirmish_shell_state,
                     );
-                let multiplayer_shell_runtime =
+                let mut multiplayer_shell_runtime =
                     crate::app::frontend::skirmish_session::MultiplayerShellRuntime::initialize(
                         frontend_seed.value,
                         &mut process_assets,
@@ -986,6 +1004,10 @@ impl App {
                         startup_rules.as_ref(),
                         skirmish_defaults,
                     );
+                let local_seat = crate::util::single_instance::local_seat();
+                if local_seat > 0 {
+                    multiplayer_shell_runtime.set_lan_name(&format!("LocalP{}", local_seat + 1));
+                }
                 multiplayer_shell_runtime.hydrate_shell(
                     &mut skirmish_shell_state,
                     scenario_catalog.shell_maps(),
@@ -1320,6 +1342,7 @@ impl App {
                 random_map_generation: None,
                 random_map_retention: RandomMapGenerationRetention::default(),
                 skirmish_preview_texture: None,
+                campaign_thumbnails: Default::default(),
                 preview_zoom: None,
                 loading_progress:
                     crate::app::loading::pump::LoadingProgressState::standard_skirmish(),
@@ -1379,6 +1402,7 @@ impl App {
                 wol_capture_provider: None,
                 lan: None,
                 multiplayer_setup: None,
+                stock_campaign_room: false,
                 room_limits: Default::default(),
                 wol_room_name: None,
                 wol_room_unranked: false,
@@ -1445,6 +1469,15 @@ impl App {
             ),
         };
 
+                if capture_dimensions.is_none()
+                    && let Some(config) = &state.platform.game_config
+                    && let Some(previous) = config.paths.previous_user_dir()
+                {
+                    state
+                        .persistence
+                        .repository
+                        .include_previous_saves(&previous);
+                }
                 // The saved cursor-lock choice; the first focus applies it.
                 state.platform.cursor_confined = state.persistence.options_profile.lock_cursor;
                 // Project all three retained profile gains before any player can start

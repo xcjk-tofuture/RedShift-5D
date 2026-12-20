@@ -174,7 +174,7 @@ mod tests {
             localized(&line).as_deref(),
             Some(
                 "6 players are online: 2 in this lobby, 1 in a game room, 1 playing and \
-                 2 elsewhere. 1 game is hidden because it runs another VERA20k version. \
+                 2 elsewhere. 1 game is hidden because it runs another RedShift-5D version. \
                  Team A 54%, {count} 46%."
             )
         );

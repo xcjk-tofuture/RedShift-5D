@@ -63,6 +63,9 @@ pub struct MapPictureRequest {
     markers: Option<PathBuf>,
     /// The parent game's temporary mod files, borrowed for this picture.
     pub(crate) prepared_mod: Option<PathBuf>,
+    /// Optional save description. This path reuses the hidden window and
+    /// verified map source but loads a real campaign in place of a preview.
+    campaign_save: Option<String>,
 }
 
 /// The world rectangle a picture shows.
@@ -88,6 +91,7 @@ impl MapPictureRequest {
             max_size: canvas::MAX_PICTURE,
             markers: None,
             prepared_mod: None,
+            campaign_save: None,
         }
     }
 }
@@ -126,6 +130,7 @@ pub(crate) fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
         .map_err(|_| anyhow::anyhow!("the map name is not valid UTF-8"))?;
     let (mut sha256, mut output, mut area, mut max_size, mut markers, mut prepared_mod) =
         (None, None, None, None, None, None);
+    let mut campaign_save = None;
     while let Some(flag) = args.next() {
         // The parent's RA2 mode (`pictures::start`), which
         // `util::ra2_launch::configure` has already read.
@@ -142,6 +147,7 @@ pub(crate) fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
             Some("--max-size") => &mut max_size,
             Some("--markers") => &mut markers,
             Some("--prepared-mod") => &mut prepared_mod,
+            Some("--campaign-save") => &mut campaign_save,
             _ => bail!("unknown map-picture option {}", flag.to_string_lossy()),
         };
         ensure!(
@@ -177,10 +183,23 @@ pub(crate) fn parse_args(args: Vec<OsString>) -> Result<MapPictureRequest> {
             .filter(|&(width, height): &(u32, u32)| width > 0 && height > 0)
             .context("--max-size is <width>x<height>")?,
     };
+    let output = PathBuf::from(output.context("missing --output")?);
+    let campaign_save = campaign_save.map(|s| s.into_string()
+        .map_err(|_| anyhow::anyhow!("invalid save title"))).transpose()?;
+    if let Some(title) = &campaign_save {
+        let file = output.to_str().context("invalid campaign filename")?;
+        ensure!(!title.trim().is_empty() && title.encode_utf16().count() <= 44
+            && !title.chars().any(char::is_control), "invalid campaign title");
+        ensure!(crate::map::source::is_logical_name(file) && !file.contains(['/', '\\'])
+            && file.ends_with(".sav") && file.len() <= 120, "expected one .sav filename");
+        ensure!(markers.is_none() && area == PictureArea::Preview && prepared_mod.is_none(),
+            "a campaign save cannot also request a picture");
+    }
     Ok(MapPictureRequest {
         map,
         sha256,
-        output: output.context("missing --output")?.into(),
+        output,
+        campaign_save,
         area,
         max_size,
         markers: markers.map(PathBuf::from),
@@ -198,6 +217,9 @@ impl MapPictureRequest {
             "--output".into(),
             self.output.clone().into(),
         ];
+        if let Some(name) = &self.campaign_save {
+            args.extend(["--campaign-save".into(), name.into()]);
+        }
         if self.area == PictureArea::View {
             args.extend(["--area".into(), "view".into()]);
         }
@@ -306,6 +328,17 @@ mod tests {
         let mut ra2 = args.clone();
         ra2.push("-ra2".into());
         assert_eq!(parse_args(ra2).unwrap(), menus);
+        let mut campaign = MapPictureRequest {
+            map: "ALL01UMD.MAP".into(),
+            campaign_save: Some("Allied 01".into()),
+            output: "VERA_YR_ALL01UMD.sav".into(),
+            ..menus.clone()
+        };
+        assert_eq!(parse_args(campaign.args()).unwrap(), campaign);
+        for bad in ["../save.sav", "other/file.sav", "other\\file.sav", "image.png"] {
+            campaign.output = bad.into();
+            assert!(parse_args(campaign.args()).is_err());
+        }
         let tool = MapPictureRequest {
             area: PictureArea::View,
             max_size: (1200, 1200),

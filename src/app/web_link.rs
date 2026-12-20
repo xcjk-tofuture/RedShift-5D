@@ -1,46 +1,9 @@
-//! Web pages the game opens in the player's own browser: the updater's
-//! download pages and, from the online lobby's player card, a player's
-//! profile on vera20k.org. Also a folder in the system's file manager: the
-//! Mods page's Open Mods Folder.
+//! Desktop folder launcher and optional RedShift-5D web integrations.
+//! Guest nicknames must not be forwarded to another project's profiles.
 
-/// VERA20k's website: the download page, the online login page's news, and
-/// the players' profiles.
-pub(crate) const WEBSITE: &str = "https://vera20k.org/";
-
-/// Where every text sends a player for a newer VERA20k: the website, which
-/// links the stable releases. The texts that name it in their own words say
-/// vera20k.org.
-pub(crate) const DOWNLOAD_PAGE: &str = WEBSITE;
-
-/// The player's ranked profile on the website, for a lobby player name
-/// ([`crate::ui::wol_account::valid_name`], so the path needs no escapes),
-/// in the game's language ([`crate::i18n::selected_language`]).
-pub(crate) fn profile_url(name: &str) -> Option<String> {
-    profile_url_in(&crate::i18n::selected_language(), name)
-}
-
-/// vera20k.org's languages besides English, by VERA's language tag, with the
-/// prefix their pages live under (the website's `LOCALES`, site-locales.mjs).
-const WEBSITE_LANGUAGES: [(&str, &str); 9] = [
-    ("zh-CN", "zh/"),
-    ("de", "de/"),
-    ("es", "es/"),
-    ("pt-BR", "pt-br/"),
-    ("sv", "sv/"),
-    ("tr", "tr/"),
-    ("ru", "ru/"),
-    ("ar", "ar/"),
-    ("th", "th/"),
-];
-
-/// The profile in `language`: under the website's prefix for it, and in
-/// English, at the root, for a language the website lacks.
-fn profile_url_in(language: &str, name: &str) -> Option<String> {
-    let prefix = WEBSITE_LANGUAGES
-        .iter()
-        .find(|(tag, _)| tag.eq_ignore_ascii_case(language))
-        .map_or("", |(_, prefix)| prefix);
-    crate::ui::wol_account::valid_name(name).then(|| format!("{WEBSITE}{prefix}players/{name}"))
+/// No ranked profiles are hosted by the independent beta service.
+pub(crate) fn profile_url(_name: &str) -> Option<String> {
+    None
 }
 
 /// Show `folder` in the system's file manager. False where none could be
@@ -114,18 +77,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_game_opens_the_profile_in_its_language_where_the_website_has_it() {
-        assert_eq!(
-            profile_url_in("zh-CN", "Tanya").as_deref(),
-            Some("https://vera20k.org/zh/players/Tanya")
-        );
-        assert_eq!(
-            profile_url_in("pt-BR", "Tanya").as_deref(),
-            Some("https://vera20k.org/pt-br/players/Tanya")
-        );
-        assert_eq!(
-            profile_url_in("fr", "Tanya").as_deref(),
-            Some("https://vera20k.org/players/Tanya")
-        );
+    fn guest_names_have_no_external_profile() {
+        assert!(profile_url("Tanya").is_none());
     }
 }

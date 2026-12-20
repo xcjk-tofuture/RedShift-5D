@@ -175,6 +175,12 @@ impl MatchLaunchDescriptor {
                 });
             }
         }
+        if (session.options.host_rules.coop != Default::default()
+            || (session.humans.len() > 1 && session.humans.iter().all(|h| h.raw_slot_index.is_some())))
+            && session.network_crew().is_err()
+        {
+            return Err(UnresolvedShellChoice { ai_slot: None, choice: "network crew" });
+        }
         Ok(Self {
             session,
             rule_policy_override: None,
@@ -313,6 +319,9 @@ pub fn initialize_skirmish_launch_houses(
         .unwrap_or(0);
     sim.session.install_scenario_side(scenario_side);
     install_shared_house_sources(sim, &slots, session.local_player_index);
+    if sim.session().game_mode().is_network() {
+        sim.install_network_crew(session, &slots);
+    }
     let observers = slots
         .iter()
         .filter(|slot| slot.observer)

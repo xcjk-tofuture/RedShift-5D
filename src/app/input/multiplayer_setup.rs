@@ -28,6 +28,7 @@ pub(crate) fn roster_frame(
     state: &AppState,
     teams: bool,
     room_size: bool,
+    crew: bool,
 ) -> crate::ui::multiplayer_setup::RosterFrame {
     let mut layout = page_layout(state);
     layout.fit_team_bar(
@@ -35,6 +36,7 @@ pub(crate) fn roster_frame(
         teams,
         room_size,
     );
+    if crew { layout.fit_crew_bar(); }
     layout.roster_frame()
 }
 
@@ -54,6 +56,8 @@ pub(crate) fn layout_of(state: &AppState, view: &SetupView) -> MultiplayerSetupL
         layout.arrange_roster(&view.places);
         let shown = |id| view.trackbars.iter().any(|bar| bar.id == id && bar.visible);
         layout.fit_team_bar(view.dialog, shown(TEAM_COUNT), shown(ROOM_SIZE));
+        if shown(CREW_BARS[0]) { layout.fit_crew_bar(); }
+        if view.stock_campaign { layout.arrange_mission(); }
     } else if view.pages.len() > 1 {
         layout.arrange_extended_rows();
     }

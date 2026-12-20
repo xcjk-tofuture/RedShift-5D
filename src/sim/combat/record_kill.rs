@@ -573,7 +573,14 @@ impl crate::sim::world::Simulation {
             .object_type(victim.type_ref(), rules)
             .map_or(0, |object| rules.cost_of(object, victim_house.as_ref()));
         self.record_kill_tag_prefix(victim_id, source, context.reborrow());
-        let fps_controlled = self.fps_controlled_entity.zip(self.session.current_house());
+        let fps_controlled = self.fps_controlled_entity.and_then(|id| {
+            let owner = if self.network_crew_active() {
+                self.substrate.entities.get(id).map(|unit| unit.owner())
+            } else {
+                self.session.current_house()
+            };
+            owner.map(|house| (id, house))
+        });
         let promote_now = record_the_kill(
             &mut self.substrate.entities,
             &mut self.houses,

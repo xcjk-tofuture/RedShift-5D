@@ -278,7 +278,7 @@ impl ScenarioCatalog {
             crate::map::source::mod_dir()
                 .into_iter()
                 .chain(std::iter::once(root))
-                .chain(crate::map::source::downloaded_maps_dir())
+                .chain(crate::map::source::downloaded_map_folders())
                 .filter_map(|dir| crate::util::file_system::read_dir(dir).ok())
                 .flatten()
                 .filter_map(|entry| Some(entry.ok()?.path()))

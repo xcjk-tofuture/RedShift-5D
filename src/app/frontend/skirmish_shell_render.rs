@@ -840,6 +840,17 @@ fn render_skirmish_shell_with_atlas(
     if let Some(buffers) = zoom_buffers.as_ref() {
         draw_zoom(&mut pass, state, atlas, buffers);
     }
+    // A network map picker replaces the room. Retain its own composition
+    // for the screenshot key instead of leaving the last slide frame there.
+    if choose_map_layout.is_some() && state.frontend.shell_route == crate::app::shell_route::ShellRoute::NetworkSetup {
+        drop(pass);
+        let gpu=&state.renderer.gpu;
+        let presenter=&state.renderer.shell_surface_presenter;
+        presenter.stage_cursor_free_composition(&state.renderer.retail_screenshot_frame_cache,
+            &gpu.device,encoder,(gpu.config.width,gpu.config.height));
+        pass=in_game_shell::begin_shell_pass(encoder,"Network chooser cursor",
+            &presenter.source_render_view(),&state.renderer.depth_view,wgpu::LoadOp::Load,wgpu::LoadOp::Load);
+    }
     // Software cursor draws last, on top of all chrome/controls/modals.
     if let (Some((buffer, count)), Some(texture)) = (cursor_buffer.as_ref(), cursor_texture) {
         state

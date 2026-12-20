@@ -42,6 +42,7 @@ pub enum PauseMenuButton {
     PlayCooperative,
     PlayObserver,
     RtsHandoff,
+    AiTier,
 }
 
 impl PauseMenuButton {
@@ -53,7 +54,7 @@ impl PauseMenuButton {
         Self::Abort,
         Self::Resume,
     ];
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::GameControls,
         Self::Load,
         Self::Save,
@@ -66,6 +67,7 @@ impl PauseMenuButton {
         Self::PlayCooperative,
         Self::PlayObserver,
         Self::RtsHandoff,
+        Self::AiTier,
     ];
 }
 
@@ -112,6 +114,7 @@ impl PauseMenuTemplate {
             PauseMenuButton::PlayCooperative => 0x7E63,
             PauseMenuButton::PlayObserver => 0x7E64,
             PauseMenuButton::RtsHandoff => 0x7E65,
+            PauseMenuButton::AiTier => 0x7E66,
             button => self.control(button).map_or(0, |control| control.id),
         }
     }
@@ -266,7 +269,7 @@ impl InternetSlider {
     pub const fn range(self) -> TrackbarRange {
         match self {
             Self::Connection => TrackbarRange::new(0, 3, 1),
-            Self::Speed => TrackbarRange::new(0, super::game_speed::MAX_POSITION, 1),
+            Self::Speed => TrackbarRange::new(0, super::game_speed::NETWORK_MAX_POSITION, 1),
         }
     }
 
@@ -302,6 +305,8 @@ impl InternetSlider {
             (Self::Speed, 4) => ("TXT_FAST", "Fast"),
             (Self::Speed, 5) => ("TXT_FASTER", "Faster"),
             (Self::Speed, 6) => ("VERA:GameSpeed60", "60 ticks/s"),
+            (Self::Speed, 8) => ("VERA:GameSpeed120", "120 ticks/s"),
+            (Self::Speed, 9) => ("VERA:GameSpeed144", "144 ticks/s"),
             (Self::Speed, _) => ("VERA:GameSpeed90", "90 ticks/s"),
         }
     }
@@ -357,6 +362,7 @@ impl PauseMenuLayout {
         height: i32,
         [button_width, button_height]: [i32; 2],
         can_handoff: bool,
+        can_select_ai_tier: bool,
     ) {
         use PauseMenuButton::*;
 
@@ -367,7 +373,8 @@ impl PauseMenuLayout {
         );
         let controls = [PlayManual, PlayCooperative, PlayObserver]
             .into_iter()
-            .chain(can_handoff.then_some(RtsHandoff));
+            .chain(can_handoff.then_some(RtsHandoff))
+            .chain(can_select_ai_tier.then_some(AiTier));
         for (row, button) in controls.enumerate() {
             self.buttons[button as usize] =
                 Some(first.translate(0, row as i32 * (button_height + 4)));
@@ -507,6 +514,7 @@ pub fn spec(template: PauseMenuTemplate, positions: [i32; 2], keyboard_help: &st
             &PauseMenuButton::PlayCooperative,
             &PauseMenuButton::PlayObserver,
             &PauseMenuButton::RtsHandoff,
+            &PauseMenuButton::AiTier,
         ])
         .map(|button| {
             let help = match button {
@@ -737,17 +745,14 @@ mod tests {
             (width as u32, height as u32),
         );
         let native = menu;
-        menu.show_match_controls(width, height, [125, 25], true);
+        menu.show_match_controls(width, height, [125, 25], true, true);
         let originals = native
             .buttons()
             .map(|(_, rect)| rect)
-            .chain(options.buttons.iter().map(|&(_, rect)| rect))
-            .chain(options.labels.iter().map(|&(rect, _)| rect))
-            .chain(options.checkboxes.iter().map(|&(_, rect)| rect))
-            .chain(options.trackbars.iter().map(|&(_, rect)| rect))
+            .chain(options.controls.iter().map(|&(_, rect)| rect))
             .collect::<Vec<_>>();
         let mut previous_bottom = 0;
-        for button in [PlayManual, PlayCooperative, PlayObserver, RtsHandoff] {
+        for button in [PlayManual, PlayCooperative, PlayObserver, RtsHandoff, AiTier] {
             let rect = menu.button(button).unwrap();
             assert!(rect.y >= previous_bottom && rect.y + rect.h < menu.footer.y);
             for existing in &originals {
@@ -762,25 +767,27 @@ mod tests {
             previous_bottom = rect.y + rect.h;
         }
         let mut manual = native;
-        manual.show_match_controls(width, height, [125, 25], false);
+        manual.show_match_controls(width, height, [125, 25], false, false);
         assert!(manual.button(PlayObserver).is_some());
         assert!(manual.button(RtsHandoff).is_none());
+        assert!(manual.button(AiTier).is_none());
     }
 
-    /// The match controls are the three play modes and, only when the local
-    /// player may hand the house to the AI, the handoff toggle. AI order rows
-    /// do not exist in the menu at all.
+    /// The match controls are the three play modes, the RTS handoff toggle in
+    /// Cooperative mode, and the AI skill tier selector in Cooperative/Observer.
     #[test]
     fn match_controls_hold_only_modes_and_the_handoff_toggle() {
         use PauseMenuButton::*;
 
         let (width, height) = (640, 480);
         let shell = in_game_shell::allied_fixture_layout(width, height);
-        for (can_handoff, expected) in [(true, 4), (false, 3)] {
+        for (can_handoff, can_select_ai_tier, expected) in
+            [(true, true, 5), (false, true, 4), (false, false, 3)]
+        {
             let mut menu =
                 pause_menu_layout(width, height, shell, [125, 25], PauseMenuTemplate::Offline);
-            menu.show_match_controls(width, height, [125, 25], can_handoff);
-            let rows = [PlayManual, PlayCooperative, PlayObserver, RtsHandoff]
+            menu.show_match_controls(width, height, [125, 25], can_handoff, can_select_ai_tier);
+            let rows = [PlayManual, PlayCooperative, PlayObserver, RtsHandoff, AiTier]
                 .into_iter()
                 .filter_map(|button| menu.button(button).map(|rect| (button, rect)))
                 .collect::<Vec<_>>();

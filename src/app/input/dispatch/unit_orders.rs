@@ -14,6 +14,9 @@ use crate::sim::world::ControlProjection;
 /// ->639FD0 ends the walk with ScoldSound and no StopSound; it is only
 /// reached for a qualifying object.
 pub(super) fn queue_stop_for_selected(state: &mut AppState) {
+    if crate::app::input::control_modes::pilot_observing(state) {
+        return;
+    }
     let sim = state
         .match_state
         .sim_runtime
@@ -42,7 +45,9 @@ pub(super) fn queue_stop_for_selected(state: &mut AppState) {
         );
         return;
     }
-    if !super::commands::selection_input_has_capacity(state, selected_ids.len()) {
+    if !state.match_state.input.camera_3d.pilot_map
+        && !super::commands::selection_input_has_capacity(state, selected_ids.len())
+    {
         return;
     }
     // VERA ferry: Stop also ends the selected transports' routes.
@@ -99,7 +104,8 @@ pub(super) fn queue_stop_orders(
     let owner = sim.interner().resolve(owner).to_owned();
     // A qualifying Stop actor already passed the same tactical check as
     // the ordinary issue gate. Release the read before writing the OutList.
-    selected.retain(|&id| stop_qualifies(sim, &control, rules, id));
+    selected.retain(|&id| stop_qualifies(sim, &control, rules, id)
+        && sim.can_issue_local_command_with(&control, &Command::Stop { entity_id: id }, rules));
     for entity_id in selected {
         let payload = Command::Stop { entity_id };
         if super::commands::schedule_command_in_sim(sim, &owner, payload).is_none() {
@@ -122,6 +128,9 @@ pub(super) fn queue_stop_orders(
 /// The input ledger already contains pending selection order; never sort it
 /// or require that the selected bits have reached the simulation yet.
 pub(super) fn queue_guard_for_selected(state: &mut AppState) {
+    if crate::app::input::control_modes::pilot_observing(state) {
+        return;
+    }
     if state.match_state.input.planning.active() {
         crate::app::input::planning_mode::refuse(
             state,
@@ -158,6 +167,9 @@ pub(super) fn queue_guard_for_selected(state: &mut AppState) {
 /// ScatterCommand536D80 ->730FE0 uses the same pending selection-order
 /// owner as Guard. No per-object voice or selection-voice latch is involved.
 pub(super) fn queue_scatter_for_selected(state: &mut AppState) {
+    if crate::app::input::control_modes::pilot_observing(state) {
+        return;
+    }
     let selected = selected_stable_ids_in_order(
         state
             .match_state
@@ -296,6 +308,9 @@ pub(super) fn queue_area_guard_orders(
 
 /// The deploy key over the selection ([`deploy_key_commands`]).
 pub(super) fn queue_deploy_undeploy_for_selected(state: &mut AppState) {
+    if crate::app::input::control_modes::pilot_observing(state) {
+        return;
+    }
     let selected_ids = selected_stable_ids_in_order(
         state
             .match_state

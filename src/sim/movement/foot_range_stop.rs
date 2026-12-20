@@ -68,17 +68,19 @@ impl Simulation {
                     rules,
                     &self.interner,
                 );
-                return Some(distance < range);
+                return Some(distance < self.pilot_tactical_range(id, range));
             }
             let terrain = self.resolved_terrain.as_ref()?;
             let cell = terrain.native_cell_identity(((xyz.x / 256) as i16, (xyz.y / 256) as i16));
             // Reuse the existing range/source owners with the SAME weapon;
             // selecting again against a Cell would change the native slot. An
             // empty slot is never in range (0x006F7237), after the lookup.
+            let weapon = selected?.weapon;
             combat::in_range::cell_target_in_range(
                 actor,
                 cell,
-                selected?.weapon,
+                weapon,
+                self.pilot_tactical_range(id, weapon.range_leptons),
                 rules,
                 &self.interner,
                 terrain,

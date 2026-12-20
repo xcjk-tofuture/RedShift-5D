@@ -550,6 +550,12 @@ pub const TARGET_HOUSE_OPCODE: u8 = 0x33;
 pub const TARGET_HOUSE_PAYLOAD_LEN: u8 = 2 + VERA_PAID_SUPER_PAYLOAD_LEN;
 /// `CycleProducerRecord`'s one category byte.
 pub const VERA_CYCLE_PRODUCER_PAYLOAD_LEN: u8 = 1;
+/// VERA FPS possession sync opcode (`FpsPossessRecord`: 8-byte `entity_id`, `0` = clear).
+pub const VERA_FPS_POSSESS_OPCODE: u8 = 0x34;
+pub const VERA_FPS_POSSESS_PAYLOAD_LEN: u8 = 8;
+/// VERA-only, goes through the ordinary sender-authenticated Event channel.
+pub const VERA_FPS_INPUT_OPCODE: u8 = 0x35;
+pub const VERA_FPS_INPUT_PAYLOAD_LEN: u8 = 30;
 
 /// Original byte table8208EC, indexed by the 47 Event opcodes (0..2E).
 /// RESPONSE_TIME1B starts at Event+0D; ADDPLAYER1F carries external storage.
@@ -568,6 +574,8 @@ pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
         // Constructor4C65E0's object token, as SELL carries.
         VERA_EJECT_BUNKER_OPCODE => event_body_len(ObjectAction::Sell.opcode()),
         VERA_CYCLE_PRODUCER_OPCODE => Some(VERA_CYCLE_PRODUCER_PAYLOAD_LEN),
+        VERA_FPS_POSSESS_OPCODE => Some(VERA_FPS_POSSESS_PAYLOAD_LEN),
+        VERA_FPS_INPUT_OPCODE => Some(VERA_FPS_INPUT_PAYLOAD_LEN),
         TARGET_HOUSE_OPCODE => Some(TARGET_HOUSE_PAYLOAD_LEN),
         // Ares 3.0 1006A130: TrenchRedirectClick (0x60) carries 10 bytes. Only
         // a game Ares plays in raises one (`context_order`'s trench Enter).
@@ -848,6 +856,133 @@ impl CycleProducerRecord {
             frame: record.frame_stamp(),
             category,
         })
+    }
+}
+
+/// Synchronized FPS possession marker (`entity_id == 0` clears possession for `house_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpsPossessRecord {
+    pub house_id: i8,
+    pub frame: i32,
+    pub entity_id: u64,
+}
+impl FpsPossessRecord {
+    pub fn encode(self) -> Result<CommandRecord, CommandRecordError> {
+        CommandRecord::encode(
+            VERA_FPS_POSSESS_OPCODE,
+            i32::from(self.house_id),
+            self.frame,
+            &self.entity_id.to_le_bytes(),
+        )
+    }
+    pub fn decode(record: &CommandRecord) -> Option<Self> {
+        if record.opcode() != VERA_FPS_POSSESS_OPCODE {
+            return None;
+        }
+        let payload = record.payload();
+        let entity_id = u64::from_le_bytes(payload[..8].try_into().ok()?);
+        Some(Self {
+            house_id: record.house_id(),
+            frame: record.frame_stamp(),
+            entity_id,
+        })
+    }
+}
+
+/// The player supplies an intent, never a weapon, speed, damage or muzzle.
+/// Inputs travel in the regular DoList with quantised stick and aim coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FpsInput {
+    Move { x: f32, z: f32, facing: u16 },
+    /// Fixed gun aligning before the first shot. This never authorizes a shot.
+    AimMove { x: f32, z: f32, facing: u16 },
+    Fire { target: Option<u64>, point: [f32; 3], force: bool },
+    HoldFire { target: Option<u64>, point: [f32; 3], force: bool },
+    Interact { target: Option<u64>, cell: Option<(u16, u16)>, force: bool },
+    Deploy,
+    Special { target: Option<u64> },
+    ReleaseFire,
+    Teleport { point: [f32; 3] },
+}
+
+impl FpsInput {
+    /// The actor binds delayed inputs to the possession that sent them.
+    pub fn encode(self, source: i8, frame: i32, actor: u64) -> Option<CommandRecord> {
+        if source < 0 || actor == 0 {
+            return None;
+        }
+        let mut data = [0; VERA_FPS_INPUT_PAYLOAD_LEN as usize];
+        data[2..10].copy_from_slice(&actor.to_le_bytes());
+        let point_bytes = |p: [f32; 3]| {
+            if p.iter().any(|v| !v.is_finite() || v.abs() > 4096.0) {
+                return None;
+            }
+            Some(p.map(|v| (v * 256.0).round() as i32))
+        };
+        let (kind, flags, target, values) = match self {
+            Self::Move { x, z, facing } | Self::AimMove { x, z, facing } => {
+                if !(x * x + z * z <= 1.351 * 1.351) {
+                    return None;
+                }
+                (0, u8::from(matches!(self,Self::AimMove{..})), None, [(x * 4096.).round() as i32, (z * 4096.).round() as i32, i32::from(facing)])
+            }
+            Self::Fire { target, point, force } => (1, force as u8, target, point_bytes(point)?),
+            Self::HoldFire { target, point, force } => (7, force as u8, target, point_bytes(point)?),
+            Self::Interact { target, cell, force } => {
+                let (x, y) = cell.unwrap_or_default();
+                (2, force as u8 | ((cell.is_some() as u8) << 1), target, [x.into(), y.into(), 0])
+            }
+            Self::Deploy => (3, 0, None, [0; 3]),
+            Self::Special { target } => (4, 0, target, [0; 3]),
+            Self::ReleaseFire => (5, 0, None, [0; 3]),
+            Self::Teleport { point } => (6, 0, None, point_bytes(point)?),
+        };
+        data[0] = kind;
+        data[1] = flags;
+        data[10..18].copy_from_slice(&target.unwrap_or_default().to_le_bytes());
+        for (dst, value) in data[18..].chunks_exact_mut(4).zip(values) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        CommandRecord::encode(VERA_FPS_INPUT_OPCODE, source.into(), frame, &data).ok()
+    }
+
+    pub fn decode(record: &CommandRecord) -> Option<(u64, Self)> {
+        if record.opcode() != VERA_FPS_INPUT_OPCODE || record.house_id() < 0 {
+            return None;
+        }
+        let d = record.payload();
+        let actor = u64::from_le_bytes(d[2..10].try_into().ok()?);
+        let raw_id = u64::from_le_bytes(d[10..18].try_into().ok()?);
+        let target = (raw_id != 0).then_some(raw_id);
+        let mut values = [0; 3];
+        for (value, bytes) in values.iter_mut().zip(d[18..30].chunks_exact(4)) {
+            *value = i32::from_le_bytes(bytes.try_into().ok()?);
+        }
+        let point = values.map(|v| v as f32 / 256.);
+        let force = d[1] & 1 != 0;
+        let action = match d[0] {
+            0 => {
+                let (x,z,facing)=(values[0] as f32/4096.,values[1] as f32/4096.,values[2].try_into().ok()?);
+                if d[1]==1 {Self::AimMove{x,z,facing}} else {Self::Move{x,z,facing}}
+            }
+            1 => Self::Fire { target, point, force },
+            2 => Self::Interact {
+                target,
+                cell: if d[1] & 2 != 0 {
+                    Some((values[0].try_into().ok()?, values[1].try_into().ok()?))
+                } else { None },
+                force,
+            },
+            3 => Self::Deploy,
+            4 => Self::Special { target },
+            5 => Self::ReleaseFire,
+            6 => Self::Teleport { point },
+            7 => Self::HoldFire { target, point, force },
+            _ => return None,
+        };
+        // Reject unused flag bits, oversized input and noncanonical padding.
+        let canonical = action.encode(record.house_id(), record.frame_stamp(), actor)?;
+        (canonical.payload() == d).then_some((actor, action))
     }
 }
 
@@ -1947,6 +2082,18 @@ impl Command {
         }
     }
 
+    /// The tactical map never grants a pilot economic or deploy authority.
+    /// Use this same list for input, previews and synchronized execution.
+    pub fn pilot_tactical_actor(&self) -> Option<u64> {
+        match *self {
+            Self::Move { entity_id, .. } | Self::Stop { entity_id }
+            | Self::AttackMove { entity_id, .. } => Some(entity_id),
+            Self::Attack { attacker_id, .. }
+            | Self::ForceAttackCell { attacker_id, .. } => Some(attacker_id),
+            _ => None,
+        }
+    }
+
     /// Actor of an ordinary MegaMission DTO. Scheduling and PlanningMode
     /// cancellation share this classification; internal mission changes do not
     /// pass through it. Event4C72xx clears planning tokens before retasking.
@@ -2256,6 +2403,36 @@ mod tests {
         );
         cycle.payload_mut()[0] = 6;
         assert!(super::CycleProducerRecord::decode(&cycle).is_none());
+        let possess = super::FpsPossessRecord {
+            house_id: 2,
+            frame: 99,
+            entity_id: 12345,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            super::FpsPossessRecord::decode(&possess),
+            Some(super::FpsPossessRecord {
+                house_id: 2,
+                frame: 99,
+                entity_id: 12345,
+            })
+        );
+        let release = super::FpsPossessRecord {
+            house_id: 2,
+            frame: 100,
+            entity_id: 0,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            super::FpsPossessRecord::decode(&release),
+            Some(super::FpsPossessRecord {
+                house_id: 2,
+                frame: 100,
+                entity_id: 0,
+            })
+        );
     }
 
     #[test]

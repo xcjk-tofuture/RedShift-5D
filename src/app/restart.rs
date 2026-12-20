@@ -42,8 +42,8 @@ pub(crate) fn start_again_if_asked() {
         .spawn()
     });
     match started {
-        Ok(_) => log::info!("Starting VERA20k again"),
-        Err(error) => log::warn!("Could not start VERA20k again: {error}"),
+        Ok(_) => log::info!("Starting RedShift-5D again"),
+        Err(error) => log::warn!("Could not start RedShift-5D again: {error}"),
     }
     log::logger().flush();
 }

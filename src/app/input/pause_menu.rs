@@ -154,11 +154,13 @@ pub(crate) fn current_layout(state: &AppState) -> Option<PauseMenuLayout> {
         None => {}
     }
     if category == Some(Category::GameControls) && control_modes::modes_available(state) {
+        let mode = control_modes::play_mode(state);
         layout.show_match_controls(
             shell.width,
             shell.height,
             shell.button_size,
-            control_modes::play_mode(state) == PlayMode::Cooperative,
+            mode == PlayMode::Cooperative,
+            matches!(mode, PlayMode::Cooperative | PlayMode::Observer),
         );
     }
     Some(layout)
@@ -443,7 +445,11 @@ pub(crate) fn on_open(state: &mut AppState) {
     let speed_position = u8::try_from(options.game_speed_position()).unwrap_or(0);
     let csf = state.process_assets.csf.as_ref();
     let label = |key: &str, fallback: &str| crate::i18n::label(csf, key, fallback);
-    let speed_names = (0..=crate::ui::shell::game_speed::MAX_POSITION)
+    let last = match context {
+        crate::ui::shell::game_speed::SpeedContext::Network => crate::ui::shell::game_speed::NETWORK_MAX_POSITION,
+        crate::ui::shell::game_speed::SpeedContext::Offline => crate::ui::shell::game_speed::MAX_POSITION,
+    };
+    let speed_names = (0..=last)
         .map(|position| label(context.label_key(context.stored_speed(position)), ""))
         .collect();
     let speed_caption = label("GUI:GameSpeed", "Game Speed");
@@ -509,6 +515,7 @@ pub(crate) fn match_control_caption(
     state: &AppState,
     button: PauseMenuButton,
 ) -> Option<&'static str> {
+    use crate::sim::world::RtsAiTier;
     use PauseMenuButton::*;
     Some(match button {
         PlayManual => "VERA:PlayModeManual",
@@ -516,6 +523,11 @@ pub(crate) fn match_control_caption(
         PlayObserver => "VERA:PlayModeObserver",
         RtsHandoff if control_modes::rts_delegated(state) => "VERA:TakeRtsControl",
         RtsHandoff => "VERA:DelegateRtsControl",
+        AiTier => match control_modes::rts_ai_tier(state) {
+            RtsAiTier::Novice => "VERA:AiTierNovice",
+            RtsAiTier::Standard => "VERA:AiTierStandard",
+            RtsAiTier::Pro => "VERA:AiTierPro",
+        },
         _ => return None,
     })
 }
@@ -576,6 +588,7 @@ pub(crate) fn hovered_help(state: &AppState) -> Option<&str> {
             PauseMenuButton::PlayCooperative => Some("VERA:PlayModeCooperativeHelp"),
             PauseMenuButton::PlayObserver => Some("VERA:PlayModeObserverHelp"),
             PauseMenuButton::RtsHandoff => Some("VERA:RtsHandoffHelp"),
+            PauseMenuButton::AiTier => Some("VERA:AiTierHelp"),
             _ => None,
         };
     }
@@ -694,6 +707,9 @@ fn activate(state: &mut AppState, button: PauseMenuButton) {
         }
         PauseMenuButton::RtsHandoff => {
             control_modes::toggle_rts_control(state);
+        }
+        PauseMenuButton::AiTier => {
+            control_modes::cycle_rts_ai_tier(state);
         }
     }
 }
@@ -946,7 +962,9 @@ mod tests {
             "TXT_MEDIUM"
         );
         // TBM_SETPOS ignores an out-of-range value.
-        assert_eq!(InternetPauseControls::open(5, 9).positions, [0, 0]);
+        assert_eq!(InternetPauseControls::open(5, 11).positions, [0, 0]);
+        assert_eq!(InternetPauseControls::open(1, 9).positions, [2, 8]);
+        assert_eq!(InternetPauseControls::open(1, 10).positions, [2, 9]);
     }
 
     #[test]

@@ -608,6 +608,15 @@ pub(super) fn paint_control(
                     )),
                     SHELL_CONTROL_DEPTH - 0.00003,
                 );
+            } else {
+                // Custom widths have no baked frame. Match the existing
+                // bevel on the outer rail and the value plaque.
+                let at=scale.derive_rect(rect, |r|RectPx::new(r.x-2,r.y-2,r.w+4,r.h+4));
+                push_ownerdraw_two_pixel_bevel_frame_px(out,chrome.white_pixel,at,SHELL_CONTROL_DEPTH-0.00003);
+                if plaque {
+                    let number=scale.derive_rect(rect,|r|RectPx::new(r.x+r.w-PLAQUE_RESERVE,r.y-2,PLAQUE_RESERVE+2,r.h+4));
+                    push_ownerdraw_two_pixel_bevel_frame_px(out,chrome.white_pixel,number,SHELL_CONTROL_DEPTH-0.00003);
+                }
             }
         }
         ControlPaint::Combo {
@@ -622,6 +631,9 @@ pub(super) fn paint_control(
             // chrome-only.
             if let Some(face) = combo_face_entry(chrome, rect, scale) {
                 push_entry(out, face, combo_face_rect(rect, scale), SHELL_CONTROL_DEPTH);
+            } else {
+                push_ownerdraw_two_pixel_bevel_frame_px(out,chrome.white_pixel,
+                    combo_face_rect(rect,scale),SHELL_CONTROL_DEPTH);
             }
             if let (Some(tint), Some(white)) = (swatch, chrome.white_pixel) {
                 push_tinted_entry(
@@ -1311,6 +1323,21 @@ mod tests {
         assert_eq!(out[0].position, [95.0, 135.0]);
         assert_eq!(out[0].size, [207.0, 24.0]);
         assert_eq!(out[0].uv_origin, face.uv_origin);
+    }
+
+    #[test]
+    fn unsupported_face_widths_keep_the_outer_bevel() {
+        let pixel=SkirmishShellChromeEntry{uv_origin:[0.;2],uv_size:[1.;2],pixel_size:[1.;2]};
+        let chrome=ControlChrome{white_pixel:Some(pixel),..Default::default()};
+        let rect=RectPx::new(30,50,164,24);
+        for kind in [ControlPaint::Combo{rect,swatch:None,open:false,disabled:false},
+            ControlPaint::Trackbar{rect,thumb_left:10,plaque:false,disabled:false}] {
+            let mut out=vec![];
+            paint_control(&mut out,&chrome,kind,crate::ui::shell::geom::RETAIL_SCALE);
+            assert!(out.len()>=8);
+            assert!(out.iter().any(|s|s.size[0]>=rect.w as f32-2.));
+            assert!(out.iter().any(|s|s.size[1]>=rect.h as f32-2.));
+        }
     }
 
     #[test]

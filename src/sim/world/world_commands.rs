@@ -279,6 +279,28 @@ impl Simulation {
         overlay_registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
+        if self.network_crew_active() {
+            // Decode ordinary orders only. Planning and auxiliary orders
+            // must not mutate state before the actor/target checks below.
+            if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd)
+                && cmd.pilot_tactical_actor().is_none()
+                && !matches!(cmd, Command::SynchronizedRecord { record }
+                    if Some(record.house_id()) == sender
+                    && MegaMissionRecord::decode(record).is_some_and(|m|
+                        m.auxiliary == MegaMissionTarget::Null))
+            {
+                return false;
+            }
+            if let Command::SynchronizedRecord { record } = cmd
+                && matches!(record.opcode(),
+                    crate::sim::command::VERA_FPS_INPUT_OPCODE | crate::sim::command::VERA_FPS_POSSESS_OPCODE)
+                && (sender != Some(record.house_id())
+                    || !self.network_fps_source(record.house_id())
+                    || self.command_sender_owner(record.house_id()) != self.interner.get(command_owner))
+            {
+                return false;
+            }
+        }
         let fps_unit = self.local_fps_controlled_entity();
         if let Some(id) = fps_unit
             && matches!(cmd, Command::PlanningRecord { record }
@@ -349,8 +371,18 @@ impl Simulation {
         };
         let granted_source =
             sender.and_then(|source| self.resolve_command_grant_source(command_owner, source));
+        let pilot_order = sender.is_some_and(|source| self.network_fps_source(source))
+            && !Self::pilot_command(cmd);
+        if pilot_order {
+            let source = sender.expect("checked pilot source");
+            if self.command_sender_owner(source) != self.interner.get(command_owner)
+                || !self.pilot_tactical_order(source, cmd)
+            {
+                return false;
+            }
+        }
         if (has_grants && sender.is_some() && granted_source.is_none())
-            || self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None)
+            || (!pilot_order && self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None))
         {
             return false;
         }
@@ -378,7 +410,7 @@ impl Simulation {
         if !planned && let Some(actor) = ordinary_actor {
             self.planning_detach_actor(actor);
         }
-        match cmd {
+        let accepted = match cmd {
             Command::OpenOptions => {
                 // Execute_DoList64C8D8..64C911 dispatches OPTIONS only for
                 // the current House. Event4C7929 suppresses playback, then
@@ -480,6 +512,53 @@ impl Simulation {
                         overlay_registry,
                         frame_effects,
                     );
+                }
+                if let Some((actor, input)) = crate::sim::command::FpsInput::decode(record) {
+                    return self.apply_network_input(
+                        record.house_id(), actor, input, rules, overlay_registry, frame_effects,
+                    );
+                }
+                if let Some(event) = crate::sim::command::FpsPossessRecord::decode(record) {
+                    let Some(owner) = self.interner.get(command_owner) else {
+                        return false;
+                    };
+                    if !self.houses.contains_key(&owner) {
+                        return false;
+                    }
+                    let Some(source) = self
+                        .executing_sender(sender, owner)
+                        .or_else(|| self.houses.index_of(owner).and_then(|i| i8::try_from(i).ok()))
+                    else {
+                        return false;
+                    };
+                    let entity_id = (event.entity_id != 0).then_some(event.entity_id);
+                    if self.network_crew_active() {
+                        let previous = self.network_pilot_actor(source);
+                        let accepted = self.apply_network_possession(source, owner, entity_id);
+                        if accepted && entity_id != previous && let Some(id) = entity_id {
+                            // Stop through the class setter before the pilot's first input.
+                            // A failed or repeated request must not interrupt an order.
+                            self.assign_null_destination(id, rules, overlay_registry, frame_effects);
+                            let _ = self.assign_target_represented(id, None, rules, frame_effects);
+                            self.open_topped_passengers_take_target(id, None, rules, frame_effects);
+                            crate::sim::spawn_manager::clear_all_spawn_targets(self, id, rules, frame_effects);
+                            self.take_direct_steering(id, rules);
+                        }
+                        return accepted;
+                    }
+                    if let Some(id) = entity_id {
+                        let Some(ent) = self.substrate.entities.get(id) else {
+                            return false;
+                        };
+                        if !ent.lifecycle.object_alive()
+                            || ent.lifecycle.in_limbo()
+                            || !self.house_is_friendly_possessable(Some(owner), ent.owner())
+                        {
+                            return false;
+                        }
+                    }
+                    self.record_fps_possess(source, entity_id);
+                    return true;
                 }
                 self.apply_production_record(record, rules, overlay_registry, frame_effects)
             }
@@ -685,6 +764,12 @@ impl Simulation {
                 // `0x004C7639..0x004C7650`: an open-topped transport's riders
                 // let go of their targets too.
                 self.open_topped_passengers_take_target(*entity_id, None, rules, frame_effects);
+                if pilot_order {
+                    self.end_pilot_path(*entity_id);
+                    if self.is_network_hero(*entity_id) {
+                        self.take_direct_steering(*entity_id, rules);
+                    }
+                }
                 // `0x004C7655..0x004C765F`: only a Unit (vt+0x2C is 1) goes on
                 // to the miner arm and `0x004C769C..0x004C76AC`, which takes a
                 // Slave Miner off its hunt (`sim::slave_manager`). A selected
@@ -1119,6 +1204,7 @@ impl Simulation {
                 // event, before later records may choose another publisher.
                 if let Some(sender) = sender {
                     self.session.retire_network_command_source(sender);
+                    self.retire_crew_source(sender);
                 }
                 if house_left && self.other_undefeated_humans(owner) == 0 {
                     self.flag_house_to_die(owner);
@@ -1209,6 +1295,7 @@ impl Simulation {
                 // REMOVEPLAYER is synchronized source loss, distinct from
                 // DESTRUCT/defeat: a connected WOL observer remains a publisher.
                 self.session.retire_network_command_source(source);
+                self.retire_crew_source(source);
                 true
             }
             // Event4C6ED2 resolves Techno and detaches planning6386E0 above,
@@ -1547,7 +1634,13 @@ impl Simulation {
                 };
                 crate::sim::deploy::issue_order(self, unit_id, rules, frame_effects)
             }
+        };
+        // A rejected command must never suspend direct control. Stop does
+        // its own cleanup above and has no MegaMission actor.
+        if accepted && pilot_order && let Some(id) = cmd.megamission_actor() {
+            self.begin_pilot_path(id);
         }
+        accepted
     }
 
     fn apply_superweapon_command_for_house(

@@ -440,6 +440,100 @@ pub(crate) fn post_caught_up(state: &mut AppState) {
     }
 }
 
+/// Announce multiplayer participants and FPS controls once a LAN/WOL match starts.
+pub(crate) fn post_network_match_welcome(state: &mut AppState) {
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return;
+    }
+    let player_names: Vec<String> = nodes(&state.match_state.session)
+        .into_iter()
+        .map(|src| participant_name(&state.match_state.session, src))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let players = if player_names.is_empty() {
+        state
+            .match_state
+            .session
+            .local_player_name()
+            .unwrap_or("Commander")
+            .to_owned()
+    } else {
+        player_names.join(", ")
+    };
+    let text = if state.match_state.sim_runtime.presentation()
+        .is_some_and(|rt| rt.simulation.network_crew_active())
+    {
+        format!("协作对战 · {players}")
+    } else {
+        crate::i18n::tr_fill("VERA:MultiplayerMatchReady", &[("players", &players)])
+    };
+    crate::app::input::messages::post_relay_notice(state, &text);
+    crate::app::input::camera_3d::start_network_camera(state);
+}
+
+/// Drain synchronized FPS possession events and announce them in multiplayer chat notices.
+pub(crate) fn post_fps_possess_changes(state: &mut AppState) {
+    if !state.match_state.session_mode().is_network() {
+        return;
+    }
+    let notices = state
+        .match_state
+        .sim_runtime
+        .write_sim(SimWrite::Command)
+        .map(|rt| rt.simulation.take_fps_possess_notices())
+        .unwrap_or_default();
+    if notices.is_empty() {
+        return;
+    }
+    let csf = state.process_assets.csf.as_ref();
+    let mut formatted = Vec::with_capacity(notices.len());
+    {
+        let Some(rt) = state.match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let sim = &rt.simulation;
+        let rules = &rt.resources.rules;
+        for (source, entity_id) in notices {
+            let player_name = house_source(&state.match_state.session, sim, i32::from(source))
+                .map(|idx| participant_name(&state.match_state.session, idx))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("P{}", i32::from(source) + 1));
+            let text = match entity_id {
+                Some(eid) => {
+                    let unit_name = sim
+                        .entities()
+                        .get(eid)
+                        .map(|actor| {
+                            let raw = sim.interner().resolve(actor.type_ref());
+                            rules
+                                .object(raw)
+                                .map(|o| {
+                                    crate::assets::csf_file::type_ui_name(
+                                        o.ui_name.as_deref(),
+                                        csf,
+                                    )
+                                })
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| raw.to_owned())
+                        })
+                        .unwrap_or_else(|| format!("#{eid}"));
+                    crate::i18n::tr_fill(
+                        "VERA:PlayerPossessedUnit",
+                        &[("name", &player_name), ("unit", &unit_name)],
+                    )
+                }
+                None => crate::i18n::tr_fill("VERA:PlayerReleasedUnit", &[("name", &player_name)]),
+            };
+            formatted.push(text);
+        }
+    }
+    for text in formatted {
+        crate::app::input::messages::post_relay_notice(state, &text);
+    }
+}
+
 /// The dialog delay and timeout ProcessNetwork passes this wait from its
 /// GameMode's 837340 row (`LiveCommandMode::wait_timing`).
 pub(crate) fn live_wait_periods(info: LiveWaitInfo) -> (u32, u32) {
@@ -507,6 +601,8 @@ pub(crate) struct NetworkMatchWait {
     /// `[0x00A8BB28]`: one is handled per dialog pass; opening clears them.
     received_votes: VecDeque<(usize, usize)>,
     wait: Option<ConnectionWait>,
+    // A confirmed EXIT may outlive multiple individual wait/recovery cycles.
+    exit_deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +612,18 @@ enum WaitTimeout {
 }
 
 impl NetworkMatchWait {
+    /// Prefer the synchronized EXIT, but a vanished host can stop Queue_AI
+    /// even while the relay keeps responding. Never wait on a game tick to
+    /// enforce a local exit. No deadline exists until the player confirms.
+    pub(crate) fn confirm_exit(&mut self, now_ms: u64, queued: bool) {
+        let deadline = now_ms.saturating_add(if queued { 5_000 } else { 0 });
+        self.exit_deadline_ms = Some(self.exit_deadline_ms.map_or(deadline, |old| old.min(deadline)));
+    }
+
+    pub(crate) fn exit_expired(&self, now_ms: u64) -> bool {
+        self.exit_deadline_ms.is_some_and(|deadline| now_ms >= deadline)
+    }
+
     /// Kick proposal `0x1C` from `voter` against `target`, both participant
     /// indices. One dialog pass consumes one queued vote, so a repeated
     /// proposal is queued once: a peer resending its vote cannot push
@@ -1271,6 +1379,19 @@ mod tests {
     use super::*;
     use crate::app::match_runtime::session::SessionMode;
     use crate::net::live_commands::LiveCommandMode;
+
+    #[test]
+    fn confirmed_exit_is_bounded_without_peer_progress() {
+        let mut wait = NetworkMatchWait::default();
+        assert!(!wait.exit_expired(u64::MAX));
+        wait.confirm_exit(100, true);
+        wait.confirm_exit(4_900, true);
+        assert!(!wait.exit_expired(5_099));
+        assert!(wait.exit_expired(5_100));
+        let mut rejected = NetworkMatchWait::default();
+        rejected.confirm_exit(100, false);
+        assert!(rejected.exit_expired(100));
+    }
 
     /// The countdown is the timeout's remaining buckets /60: 33 when 0xEA
     /// opens on a LAN stall, 0 once the timeout fires.

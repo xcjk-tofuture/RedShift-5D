@@ -131,6 +131,18 @@ pub struct AuthoredCampaignStart {
     pub(crate) difficulty: i32,
     pub(crate) mission_counter: i32,
     pub(crate) carry_over: StageCarryOver,
+    /// Stock missions retain the admission order of the campaign sources,
+    /// independent of the client-local ordering of the lobby.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stock_crew: Option<StockCampaignCrew>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StockCampaignCrew {
+    pilots: Vec<bool>,
+    ai: Option<crate::skirmish_launch::AiDifficulty>,
+    options: crate::skirmish_launch::CoopOptions,
 }
 
 /// Transport and local view for one client constructing the shared campaign.
@@ -158,9 +170,28 @@ impl AuthoredCampaignStart {
             difficulty,
             mission_counter,
             carry_over,
+            stock_crew: None,
         };
         start.validate()?;
         Ok(start)
+    }
+
+    /// Roles already identify the map's Player House. Only the real command
+    /// sources have seats. An AI operator neither creates a House nor sends
+    /// network traffic under a synthetic identity.
+    pub fn with_stock_crew(
+        mut self,
+        pilots: Vec<bool>,
+        ai: Option<crate::skirmish_launch::AiDifficulty>,
+        options: crate::skirmish_launch::CoopOptions,
+    ) -> anyhow::Result<Self> {
+        self.stock_crew = Some(StockCampaignCrew { pilots, ai, options });
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn is_stock_mission(&self) -> bool {
+        self.stock_crew.is_some()
     }
 
     pub const fn difficulty(&self) -> i32 {
@@ -184,6 +215,19 @@ impl AuthoredCampaignStart {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(crew) = &self.stock_crew {
+            crew.options.validate().map_err(anyhow::Error::msg)?;
+            let pilots = crew.pilots.iter().filter(|&&pilot| pilot).count();
+            anyhow::ensure!(
+                !self.roles.is_empty()
+                    && self.roles.len() == crew.pilots.len()
+                    && pilots <= 4
+                    && self.roles.len() - pilots == usize::from(crew.ai.is_none())
+                    && self.grants.is_empty()
+                    && self.roles.iter().all(|r| r.house.eq_ignore_ascii_case(&self.roles[0].house)),
+                "a stock campaign requires one operator and up to four pilots on one House"
+            );
+        }
         anyhow::ensure!(
             self.rule_policy.bootstrap() == BootstrapRuleProfile::Campaign
                 && !self.rule_policy.counts_player_control_as_human()
@@ -324,6 +368,18 @@ impl AuthoredCampaignLaunch<'_> {
             "an authored network campaign requires a lockstep session"
         );
         let (sources, grants) = self.start.resolve_roster(roster, ini)?;
+        if self.start.is_stock_mission() {
+            // Mirror the room and the stock campaign's first-House fallback
+            // for maps without a usable Basic.Player.
+            let requested = campaign_player_name(ini);
+            let player = roster.houses.iter()
+                .find(|h| h.name.eq_ignore_ascii_case(&requested))
+                .or_else(|| roster.houses.first());
+            anyhow::ensure!(
+                player.is_some_and(|p| self.start.roles[0].house.eq_ignore_ascii_case(&p.name)),
+                "campaign crew must control the mission's Player House"
+            );
+        }
         // The first source supplies the initial camera for a connection-level
         // watcher. No source or House is assigned to that connection.
         let view_source = usize::try_from(self.local_source.unwrap_or(0))?;
@@ -338,6 +394,15 @@ impl AuthoredCampaignLaunch<'_> {
             sim.install_watcher();
         }
         Ok((usize::from(view_house), grants))
+    }
+
+    pub(super) fn install_stock_crew(self, sim: &mut Simulation) -> anyhow::Result<()> {
+        if let Some(crew) = &self.start.stock_crew {
+            let owner = sim.session.current_house()
+                .ok_or_else(|| anyhow::anyhow!("stock campaign has no Player House"))?;
+            sim.install_campaign_crew(owner, &crew.pilots, crew.ai, crew.options);
+        }
+        Ok(())
     }
 }
 

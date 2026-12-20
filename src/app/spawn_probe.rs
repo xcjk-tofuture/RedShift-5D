@@ -612,9 +612,19 @@ pub(crate) fn run_desktop(
         None => config,
     };
     // RA2 mode as startup takes it: `-ra2` or VERA.INI's choice.
-    config.use_ra2_mode(existing_ra2_mode(config.paths.settings_dir()));
-    let personal_rules = existing_personal_rules(config.paths.settings_dir())?;
-    let ares = ares.unwrap_or_else(|| existing_ares_setting(config.paths.settings_dir()));
+    // A probe before the first ordinary launch must not create a profile.
+    let current = config.paths.settings_dir();
+    let profile = if crate::app::persistence::profile_file::path(current).exists() {
+        current.to_owned()
+    } else {
+        config
+            .paths
+            .previous_user_dir()
+            .unwrap_or_else(|| current.to_owned())
+    };
+    config.use_ra2_mode(existing_ra2_mode(&profile));
+    let personal_rules = existing_personal_rules(&profile)?;
+    let ares = ares.unwrap_or_else(|| existing_ares_setting(&profile));
     let map = map
         .map(|path| {
             ensure_file(path)?;

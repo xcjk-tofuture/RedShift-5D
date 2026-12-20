@@ -477,6 +477,30 @@ impl App {
     /// the session, then slide the dialog out before the launch.
     pub(crate) fn start_game_from_shell(state: &mut AppState) {
         Self::note_skirmish_scenario(state);
+        // The local inspection map owns the whole roster. Ordinary opponent
+        // validation and generated forces would turn it into a live skirmish.
+        if let Some(map) = state.frontend.scenario_catalog.shell_maps()
+            .get(state.frontend.skirmish_shell_state.selected_map_idx)
+            && map.file_name.eq_ignore_ascii_case("unit-inspection.map")
+            && let Some(session) = crate::app::initialize::quickplay_launch_session(
+                map.file_name.clone(), &state.frontend.skirmish_modes)
+        {
+            Self::leave_shell_dialog(state, ShellSlideKind::Skirmish, move |state| {
+                Self::teardown_skirmish_shell(state);
+                state.frontend.shell_route = ShellRoute::Skirmish;
+                state.match_state.input.zoom_level = 1.0;
+                state.match_state.input.zoom_target = 1.0;
+                crate::app::frontend::skirmish_session::prepare_external_skirmish_countries(
+                    &mut state.process_assets, &session,
+                );
+                let seed = crate::app::match_bootstrap::read_match_seed(
+                    &mut crate::app::match_bootstrap::OrdinaryMatchSeedClock,
+                );
+                crate::app::loading::pump::begin_loading(state,
+                    crate::app::loading::pump::LoadingRequest::unverified_legacy_skirmish(session, seed));
+            });
+            return;
+        }
         match crate::ui::skirmish_shell::launch_session(
             &state.frontend.skirmish_shell_state,
             state.frontend.scenario_catalog.shell_maps(),
@@ -834,8 +858,9 @@ impl App {
             x,
             y,
         );
+        let campaign = modal.is_campaign();
         Self::play_cues(state, input.cues);
-        if input.rebuilt {
+        if input.rebuilt && !campaign {
             Self::refresh_saved_random_maps(state);
             Self::list_cooperative_campaigns(state, true);
         }
@@ -895,9 +920,40 @@ impl App {
         let Some(modal) = frontend.skirmish_shell_state.choose_map_modal.as_mut() else {
             return;
         };
+        if !modal.button_enabled(fired_button) {
+            return;
+        }
         // Every way out slides `0x6B` out first (`0x007757E0` ->
         // `ShellDialog__SlideOutAndWait`); its result runs afterwards.
         let then: crate::app::frontend::shell_transition::ShellExitThen = match fired_button {
+            // A mission has no skirmish record. Never run download, AI
+            // eviction or scenario persistence for a campaign room.
+            ChooseMapModalButton::UseMap0x6c5 if modal.is_campaign() => {
+                let Some((series, stage)) = modal.campaign_selection() else {
+                    return;
+                };
+                Box::new(move |state: &mut AppState| {
+                    use crate::app::shell_network_setup::campaign_room;
+                    if state.frontend.shell_route != ShellRoute::NetworkSetup
+                        || chooser(state).and_then(|m| m.campaign_selection())
+                            != Some((series, stage))
+                    {
+                        return;
+                    }
+                    match campaign_room::commit_stock_selection(state, series, stage) {
+                        Ok(()) => Self::close_choose_map_modal(state),
+                        Err(error) => {
+                            log::warn!("Could not accept campaign mission: {error:#}");
+                            if let Some(modal) = chooser(state) {
+                                modal.statics.hover(
+                                    &crate::i18n::tr("VERA:CampaignRoomUnavailable"),
+                                    crate::util::time::Instant::now(),
+                                );
+                            }
+                        }
+                    }
+                })
+            }
             // VERA: a saved map of the Random Maps folder opens in the
             // generator, which loads its seed and uses it.
             ChooseMapModalButton::UseMap0x6c5 if modal.random_maps_selected() => {
@@ -1135,7 +1191,7 @@ impl App {
             && shell
                 .choose_map_modal
                 .as_ref()
-                .is_none_or(|modal| modal.message_box.is_none())
+                .is_none_or(|modal| modal.message_box.is_none() && !modal.is_campaign())
             && shell
                 .random_map_setup_modal
                 .as_ref()
@@ -1148,6 +1204,15 @@ impl App {
     pub(super) fn answer_choose_map_prompt_key(state: &mut AppState, enter: bool) -> bool {
         use crate::ui::shell::modal::control::OK;
         use vera20k_gui::{InputEvent, Key};
+        if chooser(state).is_some_and(|modal| modal.is_campaign()) {
+            let button = if enter {
+                ChooseMapModalButton::UseMap0x6c5
+            } else {
+                ChooseMapModalButton::Cancel0x5c0
+            };
+            Self::choose_map_button(state, button);
+            return true;
+        }
         let Some((prompt, shell_box)) = Self::sync_choose_map_prompt(state) else {
             return false;
         };
@@ -1295,6 +1360,10 @@ impl App {
             .skirmish_shell_state
             .choose_map_modal
             .as_ref();
+        // The campaign lists have no multiplayer game-mode tooltips.
+        if modal.is_some_and(|modal| modal.is_campaign()) {
+            return;
+        }
         let Some(target) = modal.and_then(|modal| {
             crate::ui::skirmish_shell::choose_map_page::hover_target(gui, modal, x, y)
         }) else {

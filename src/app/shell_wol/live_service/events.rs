@@ -336,6 +336,9 @@ pub(super) fn apply_event(
                 }
             }
             if authored {
+                // The mission roster is authoritative. Classic country, colour
+                // and observer preferences do not apply to a shared House.
+                service.room.pending_choices=None;
                 maps::cancel(state, service);
             } else {
                 maps::received_options(state, service, generated)?;
@@ -354,6 +357,14 @@ pub(super) fn apply_event(
             service.publish_options_agreement(agreement, status, state.match_state.session.host());
         }
         "choices" => {
+            if let Some(leader) = payload["slot"]["crew_leader"].as_u64() {
+                if let (Some(from), Ok(leader)) = (payload["from"].as_str(), u8::try_from(leader)) {
+                    let difficulty = payload["slot"].get("crew_difficulty")
+                        .map(|value| serde_json::from_value(value.clone())).transpose()?;
+                    service_event(state, WolServiceEvent::CrewJoin { from: from.to_owned(), leader, difficulty });
+                }
+                return Ok(());
+            }
             #[derive(Deserialize)]
             struct Payload {
                 from: String,

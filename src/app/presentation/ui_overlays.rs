@@ -771,6 +771,337 @@ pub(crate) struct StatusTextOverlayInstances {
     pub text: Vec<SpriteInstance>,
 }
 
+/// Resolve the controller from its network source, not its shared House.
+/// A lent frame has no entity store, so use the captured object's visibility.
+pub(crate) fn pilot_labels(
+    state: &AppState,
+    sim: &crate::sim::world::Simulation,
+    frame: &PresentationFrame,
+) -> BTreeMap<u64, String> {
+    let mut labels = BTreeMap::new();
+    if !sim.network_crew_active() {
+        return labels;
+    }
+    let viewer = sim.session().current_house();
+    for (source, _) in sim.session().network_sources(sim.houses().len()) {
+        if !sim.network_fps_source(source) { continue; }
+        let Some(id) = sim.network_pilot_actor(source) else { continue };
+        let Some(ent) = frame.object(id) else { continue };
+        if !ent.is_object_alive() || ent.health.current() <= 0 || ent.in_limbo()
+            || ent.passenger_role.is_inside_transport() || ent.sinking.is_active()
+            || ent.seen.disguised_to_observer || ent.seen.disguise_hides_house
+            || ent.seen.visual_character == 5
+            || admitted_techno_observer(sim, ent, viewer).is_none()
+        {
+            continue;
+        }
+        if let Some(v) = viewer
+            && !sim.session().watcher_observes() && !sim.session().is_observer_house(v)
+            && !crate::sim::combat::combat_weapon::is_ally_by_object(
+                Some(sim.house_alliances()), sim.interner(), v, ent.owner(),
+            )
+            && !crate::app::presentation::instances::cell_shows_objects(
+                v, sim.fog(), ent.position.rx(), ent.position.ry(), sim.session().game_options().fog_of_war,
+            )
+        {
+            continue;
+        }
+        if let Some(name) = pilot_name(state, sim, source) {
+            labels.insert(id, name);
+        }
+    }
+    labels
+}
+
+/// A small two-colour helix keeps player control visually separate from
+/// the stock rank stars. Both cameras share the same font and pixel geometry.
+pub(crate) fn pilot_nameplate(font: &BitFont, name: &str, cx: f32, cy: f32) -> StatusTextOverlayInstances {
+    let text = font.truncate_to_width(name, 110);
+    let width = font.text_width(&text) as f32;
+    let height = font.cell_height().ceil().max(15.) + 4.;
+    let left = (cx - (width + 23.) * 0.5).round();
+    let top = (cy - height * 0.5).round();
+    let mut label = StatusTextOverlayInstances::default();
+    let mut rect = |x, y, w, h, tint| label.rectangles.push(SpriteInstance {
+        position: [left + x, top + y], size: [w, h],
+        uv_size: [1., 1.], tint, alpha: 1., ..Default::default()
+    });
+    rect(0., 0., width + 23., height, [0.012, 0.028, 0.046]);
+    rect(0., 0., 2., height, [1., 0.83, 0.19]);
+    let y = ((height - 11.) * 0.5).floor();
+    let gold = [1., 0.83, 0.19];
+    let cyan = [0.27, 0.92, 1.];
+    for dy in [1., 5., 9.] {
+        rect(7., y + dy, 6., 1., [0.43, 0.60, 0.66]);
+    }
+    for (i, x) in [0., 0., 1., 3., 5., 6., 5., 3., 1., 0., 0.].into_iter().enumerate() {
+        rect(5. + x, y + i as f32, 3., 1., gold);
+        rect(11. - x, y + i as f32, 3., 1., cyan);
+    }
+    label.text = font.build_text(&text, left + 18., top + 2., 1., 0., [1.; 3], [0., 0.]);
+    label
+}
+
+
+/// Identification uses the visible House only. No marker can be used to
+/// distinguish a disguised Spy from the House whose uniform it is wearing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarSide {
+    Own,
+    Ally,
+    Enemy,
+}
+
+impl BarSide {
+    pub(crate) fn tint(self) -> [f32; 3] {
+        match self {
+            Self::Own => [0.12, 0.78, 1.0],
+            Self::Ally => [0.28, 1.0, 0.66],
+            Self::Enemy => [1.0, 0.19, 0.10],
+        }
+    }
+}
+
+pub(crate) fn bar_side(
+    sim: &crate::sim::world::Simulation,
+    entity: &ObjectRecord,
+    viewer: Option<crate::sim::intern::InternedId>,
+) -> Option<BarSide> {
+    let viewer = viewer?;
+    if sim.session().watcher_observes() || sim.session().is_observer_house(viewer)
+        || entity.seen.disguise_hides_house || entity.seen.visual_character == 5
+        || entity.health.current() <= 0 || !entity.is_object_alive()
+    {
+        return None;
+    }
+    let owner = if entity.seen.disguised_to_observer {
+        entity.disguise.as_ref()?.house()?
+    } else {
+        entity.owner()
+    };
+    let interner = sim.interner();
+    if sim.houses().get(&owner)?.multiplay_passive()
+        || interner.resolve(owner).eq_ignore_ascii_case("Neutral")
+    {
+        return None;
+    }
+    Some(if owner == viewer {
+        BarSide::Own
+    } else if sim.house_alliances().is_allied(interner, viewer, owner) {
+        BarSide::Ally
+    } else {
+        BarSide::Enemy
+    })
+}
+
+/// A short down-pointing red tab for hostile forces, a straight blue or
+/// green end cap for friendly ones. HP pips still carry damage colour.
+pub(crate) fn relation_tab(
+    side: BarSide,
+    mut rect: impl FnMut(f32, f32, f32, f32, [f32; 3]),
+) {
+    let ink = side.tint();
+    let dark = [0.02, 0.03, 0.04];
+    if side == BarSide::Enemy {
+        rect(-4., -3., 8., 7., dark);
+        rect(-3., -2., 6., 2., ink);
+        rect(-2., 0., 4., 1., ink);
+        rect(-1., 1., 2., 2., ink);
+    } else {
+        rect(-2., -3., 4., 7., dark);
+        rect(-1., -2., 2., 5., ink);
+    }
+}
+
+/// Wheel zoom resamples the world first. Project the anchor once, then
+/// build the name, DNA glyph and relation tab in the final pixel grid.
+pub(crate) struct TacticalTags {
+    camera: [f32; 2],
+    ui: [f32; 2],
+    zoom: f32,
+    raster: Option<crate::render::bit_font::TextRaster>,
+    centers: Vec<[f32; 2]>,
+    pub stamps: StatusTextOverlayInstances,
+}
+
+impl TacticalTags {
+    pub(crate) fn new(state: &AppState) -> Self {
+        let batch = &state.renderer.batch_renderer;
+        Self {
+            camera: batch.camera_uniform().camera_pos,
+            ui: batch.ui_camera_uniform().camera_pos,
+            zoom: state.match_state.input.zoom_level,
+            raster: crate::app::presentation::window_ui::battlefield_raster(state),
+            centers: Vec::new(),
+            stamps: StatusTextOverlayInstances::default(),
+        }
+    }
+
+    fn point(&self, world: [f32; 2], offset: [f32; 2]) -> [f32; 2] {
+        let p = std::array::from_fn(|i|
+            (world[i] - self.camera[i]) * self.zoom + offset[i] + self.ui[i]);
+        if let Some(raster) = self.raster {
+            raster.point(p).map(f32::round)
+        } else {
+            std::array::from_fn(|i| (p[i] - self.ui[i]).round() + self.ui[i])
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self, sim: &crate::sim::world::Simulation,
+        viewer: Option<crate::sim::intern::InternedId>, entity: &ObjectRecord,
+        rules: &RuleSet, font: &BitFont, name: Option<&str>, show_bar: bool,
+    ) {
+        // The pilot label has passed its own fog, disguise and observer gates.
+        // Spectators get names without inheriting any player's side colours.
+        let side = viewer.filter(|&owner| show_bar && (entity.owner() == owner
+            || crate::app::presentation::instances::cell_shows_objects(
+                owner, sim.fog(), entity.position.rx(), entity.position.ry(),
+                sim.session().game_options().fog_of_war,
+            )))
+            .and_then(|owner| bar_side(sim, entity, Some(owner)));
+        if side.is_none() && name.is_none() {
+            return;
+        }
+        let coord = entity.hud.get_coords;
+        let (x, y) = crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
+        let Some(obj) = sim.interner().object_type(entity.type_ref(), rules) else { return };
+        let delta = obj.pixel_selection_bracket_delta as f32;
+        let point = if entity.category() == EntityCategory::Structure {
+            let (sx, sy) = BuildingBarGeometry::new(rules, obj).first_pip(x, y);
+            self.point([sx, sy], [7., -2.])
+        } else {
+            let margin = if entity.category() == EntityCategory::Infantry { 13. } else { 23. };
+            self.point([x,y], [-margin, delta - 24.])
+        };
+        if let Some(side) = side {
+            relation_tab(side, |dx,dy,w,h,tint| self.stamps.rectangles.push(SpriteInstance {
+                position: [point[0]+dx,point[1]+dy], size: [w,h], uv_size: [1.,1.],
+                tint, alpha: 1., ..Default::default()
+            }));
+        }
+        if let Some(name) = name {
+            let [cx, mut cy] = self.point([x,y],[0.,delta - 34.]);
+            let line = font.cell_height().ceil() + 5.;
+            cy -= line * 0.5;
+            // The room has at most 30 sources. Spread stacked pilot tags
+            // independently of health bars and do not disturb unit positions.
+            for _ in 0..3 {
+                if !self.centers.iter().any(|[x,y]| (cx-x).abs()<120. && (cy-y).abs()<line) {
+                    break;
+                }
+                cy -= line;
+            }
+            self.centers.push([cx,cy]);
+            let mut label = pilot_nameplate(font, name, cx, cy);
+            self.stamps.rectangles.append(&mut label.rectangles);
+            self.stamps.text.append(&mut label.text);
+        }
+    }
+}
+
+/// Unit vector on the HUD: forward points up, camera-right points right.
+/// Map distances use horizontal cells and deliberately ignore flight height.
+fn bearing(dx: f32, dz: f32, forward: glam::Vec3) -> ([f32; 2], f32) {
+    let cells = dx.hypot(dz);
+    if cells < 0.01 {
+        return ([0., 0.], 0.);
+    }
+    ([(-dx * forward.z + dz * forward.x) / cells,
+      (-dx * forward.x - dz * forward.z) / cells], cells)
+}
+
+impl TacticalTags {
+    /// An attached first-person pilot sees the other pilots of their actual
+    /// House, including those outside the view frustum. Never use a remote
+    /// unit's apparent disguise or an alliance to grant a tracking signal.
+    pub(crate) fn crew_bearings(
+        &mut self, state: &AppState, sim: &crate::sim::world::Simulation,
+        frame: &PresentationFrame,
+    ) {
+        let cam = &state.match_state.input.camera_3d;
+        if !cam.fps_active || cam.fps_third_person || sim.session().watcher_observes() {
+            return;
+        }
+        let Some(source) = sim.network_local_fps_source() else { return };
+        let Some(mine) = sim.network_pilot_actor(source) else { return };
+        let Some(local) = frame.object(mine) else { return };
+        let Some(house) = sim.session().network_source_house(source) else { return };
+        if cam.fps_unit_id != Some(mine) || !local.is_object_alive()
+            || local.in_limbo() || local.health.current() <= 0
+            || sim.houses().order().get(house) != Some(&local.owner())
+            || sim.session().is_observer_house(local.owner()) {
+            return;
+        }
+        let xy = |o: &ObjectRecord| [
+            f32::from(o.position.rx()) + o.position.sub_x().to_num::<f32>() / 256.,
+            f32::from(o.position.ry()) + o.position.sub_y().to_num::<f32>() / 256.,
+        ];
+        let [x, z] = xy(local);
+        let forward = cam.flat_forward();
+        let (vx, vy, _, vh) = crate::app::input::camera::tactical_viewport_px(state);
+        let mut origin = [vx as f32 + 10. + self.ui[0],
+            vy as f32 + (vh as f32 * 0.2).max(48.) + self.ui[1]];
+        if let Some(raster) = self.raster {
+            origin = raster.point(origin).map(f32::round);
+        } else {
+            origin = std::array::from_fn(|i| (origin[i] - self.ui[i]).round() + self.ui[i]);
+        }
+        let font = &state.renderer.bit_font;
+        let height = font.cell_height().ceil().max(15.) + 4.;
+        for (peer, peer_house) in sim.session().network_sources(sim.houses().len()) {
+            if peer == source || peer_house != house || !sim.network_fps_source(peer) { continue; }
+            let Some(id) = sim.network_pilot_actor(peer) else { continue };
+            let Some(obj) = frame.object(id) else { continue };
+            if obj.owner() != local.owner() || !obj.is_object_alive() || obj.in_limbo()
+                || obj.passenger_role.is_inside_transport() || obj.sinking.is_active()
+                || obj.health.current() <= 0 || obj.in_tube || obj.seen.visual_character == 5 {
+                continue;
+            }
+            let Some(name) = pilot_name(state, sim, peer) else { continue };
+            let [tx, tz] = xy(obj);
+            let ([ax, ay], dist) = bearing(tx - x, tz - z, forward);
+            let name = font.truncate_to_width(&name, 84);
+            let distance = format!("{dist:.0}格");
+            let left = origin[0];
+            let top = origin[1];
+            let ink = BarSide::Own.tint();
+            let mut quad = |x,y,w,h,tint| self.stamps.rectangles.push(SpriteInstance {
+                position: [left+x,top+y], size: [w,h], uv_size: [1.,1.], tint,
+                alpha: 0.96, ..Default::default()
+            });
+            let width = 113. + font.text_width(&distance) as f32;
+            quad(0., 0., width, height, [0.015,0.047,0.067]);
+            quad(0., 0., 2., height, ink);
+            // A filled rotating arrowhead; a square identifies co-located allies.
+            let center = (height * 0.5).floor();
+            if dist < 0.01 {
+                quad(10., center - 2., 5., 5., ink);
+            } else {
+                for (t, radius) in [(5.,0), (3.,1), (1.,2), (-1.,3), (-3.,1), (-5.,1)] {
+                    for i in -radius..=radius {
+                        let side = i as f32 * 1.6;
+                        quad(11. + (t*ax - side*ay).round(), center - 1. + (t*ay + side*ax).round(), 2., 2., ink);
+                    }
+                }
+            }
+            self.stamps.text.extend(font.build_text(&name, left+23., top+2., 1., 0., [1.;3], [0.;2]));
+            self.stamps.text.extend(font.build_text(&distance, left+109., top+2., 1., 0., ink, [0.;2]));
+            origin[1] += height + 3.;
+        }
+    }
+}
+
+fn pilot_name(
+    state: &AppState, sim: &crate::sim::world::Simulation, source: i8,
+) -> Option<String> {
+    let session = &state.match_state.session;
+    let index = crate::app::match_runtime::network_match::house_source(session, sim, i32::from(source))?;
+    let name = crate::app::match_runtime::network_match::participant_name(session, index);
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+    (!name.is_empty()).then_some(name)
+}
+
 /// One label's two material spans in a frame-local upload. Rectangle and
 /// glyph stores stay together when several Building labels overlap.
 #[derive(Debug)]
@@ -1046,6 +1377,43 @@ pub(crate) fn build_control_group_status_instances(
     )
 }
 
+/// The model, tactical label and 3D badge share the same per-provider
+/// readiness. A post-click ability or an ordinary support power is excluded.
+pub(crate) fn super_ready_material(
+    kind: Option<crate::rules::superweapon_type::SuperWeaponKind>,
+) -> Option<u8> {
+    use crate::rules::superweapon_type::SuperWeaponKind::*;
+    match kind? {
+        MultiMissile => Some(1),
+        IronCurtain => Some(2),
+        LightningStorm => Some(3),
+        ChronoSphere => Some(4),
+        PsychicDominator => Some(5),
+        GeneticConverter => Some(6),
+        _ => None,
+    }
+}
+
+pub(crate) const SUPER_READY_GOLD: [f32; 3] = [1.0, 0.86, 0.25];
+
+fn charge_rows(
+    lines: &[crate::sim::superweapon::SuperChargeLine],
+    visible: bool,
+    allied: bool,
+    timers: bool,
+) -> &[crate::sim::superweapon::SuperChargeLine] {
+    if !visible {
+        &[]
+    } else if timers {
+        lines
+    } else if allied {
+        lines.iter().find(|line| super_ready_material(line.ready_kind).is_some())
+            .map_or(&[], std::slice::from_ref)
+    } else {
+        &[]
+    }
+}
+
 /// Building43E7B0 -> Techno70AA60 Power/Drain and PRIMARY, called from
 /// Tactical6D957A after Ground2. The caller supplies this frame's native +99 body
 /// opportunities; successful glyph/body pixels are not the admission fact.
@@ -1108,12 +1476,13 @@ pub(crate) fn build_building_status_render_instances(
             entity.position.ry(),
             sim.session().game_options().fog_of_war,
         );
-        let lines: &[crate::sim::superweapon::SuperChargeLine] =
-            if superweapon_building_timers && visible {
-                entity.hud.super_charges()
-            } else {
-                &[]
-            };
+        let lines = charge_rows(
+            entity.hud.super_charges(),
+            visible,
+            entity.owner() == current_house_id
+                || sim.house_alliances().is_allied(sim.interner(), current_house_id, entity.owner()),
+            superweapon_building_timers,
+        );
         // VERA's convenience status rows (reload, building repair): the same
         // frozen capture, gated by ConvenienceHelp, drawn for every visible friendly
         // building like the Super lines. `allied` is true for the local house
@@ -1163,11 +1532,17 @@ pub(crate) fn build_building_status_render_instances(
             // `*` marks a Super this building charges itself (the Superweapon
             // Limit's per-building shots) rather than the House's one shared
             // charge that a radar or a battle lab provides.
-            let text = format!(
-                "{}{name} {}",
-                if line.own { "*" } else { "" },
-                crate::app::presentation::super_timers::time_text(seconds),
-            );
+            let charged = super_ready_material(line.ready_kind).is_some();
+            let text = if charged {
+                format!("{}{name}  {}", if line.own { "*" } else { "" }, csf.text("TXT_READY"))
+            } else {
+                format!(
+                    "{}{name} {}",
+                    if line.own { "*" } else { "" },
+                    crate::app::presentation::super_timers::time_text(seconds),
+                )
+            };
+            let tint = if charged { SUPER_READY_GOLD } else { tint };
             let anchor = [
                 anchor[0],
                 anchor[1].wrapping_add(line_height.wrapping_mul(row as i32 + 1)),
@@ -1911,11 +2286,28 @@ fn ares_insignia_visible(
 /// star as three stars and three stars as the green ammo pip.
 #[cfg(not(feature = "phobos"))]
 fn stock_rank_frames() -> (usize, usize, usize) {
-    if crate::util::ra2_launch::enabled() {
+    stock_rank_frames_for(crate::util::ra2_launch::enabled())
+}
+
+#[cfg(not(feature = "phobos"))]
+fn stock_rank_frames_for(ra2: bool) -> (usize, usize, usize) {
+    if ra2 {
         (13, 14, 18)
     } else {
         (14, 15, 19)
     }
+}
+
+/// Rank vtable 70A990 reads the raw accumulator. Keep 2D, 3D overhead
+/// insignia and the pilot card on the same game-specific strip.
+#[cfg(not(feature = "phobos"))]
+pub(crate) fn stock_rank_frame(raw: crate::util::native_x87::NativeF32Bits) -> Option<usize> {
+    use crate::sim::combat::veterancy::{raw_is_elite, raw_is_negative, raw_is_veteran};
+    let (veteran, elite, negative) = stock_rank_frames();
+    if raw_is_veteran(raw) { Some(veteran) }
+    else if raw_is_elite(raw) { Some(elite) }
+    else if raw_is_negative(raw) { Some(negative) }
+    else { None }
 }
 
 /// Frame of the filled Ammo magazine pip on PIPS2.SHP (stock ORCA/Harrier
@@ -2246,21 +2638,7 @@ pub(crate) fn techno_extras_for_parent(
     // Ares way ([`ares_insignia_draw`]).
     #[cfg(not(feature = "phobos"))]
     if !ares_form && !disguised && character != 5 {
-        use crate::sim::combat::veterancy::{raw_is_elite, raw_is_negative, raw_is_veteran};
-        //70A999's +88 getter is discarded (Unit741490, Building459EE0);
-        // there is no Trainable gate.70A9B2/C2/D2 tests the raw accumulator,
-        // not the cached/quantized rank. A negative value selects frame19.
-        let raw = entity.veterancy.raw();
-        let (veteran_frame, elite_frame, negative_frame) = stock_rank_frames();
-        let frame = if raw_is_veteran(raw) {
-            Some(veteran_frame)
-        } else if raw_is_elite(raw) {
-            Some(elite_frame)
-        } else if raw_is_negative(raw) {
-            Some(negative_frame)
-        } else {
-            None
-        };
+        let frame = stock_rank_frame(entity.veterancy.raw());
         if let (Some(frame), Some(shape)) = (frame, overlay.pips()) {
             let (dx, dy) = if entity.category() == EntityCategory::Infantry {
                 (5.0, 2.0)
@@ -2321,7 +2699,13 @@ pub(crate) fn techno_extras_for_parent(
             });
         strip.rank_insignia = strip.rank.is_some().then_some(insignia).flatten();
     }
-    let widened = health_strip_widened(
+    let pilot_badge = sim.is_network_hero(entity.stable_id())
+        && !disguised && character != 5;
+    let pilot_visible = pilot_badge && local_owner_id.is_some_and(|viewer|
+        entity.owner() == viewer || crate::app::presentation::instances::cell_shows_objects(
+            viewer, sim.fog(), entity.position.rx(), entity.position.ry(), sim.session().game_options().fog_of_war,
+        ));
+    let widened = pilot_visible || health_strip_widened(
         sim,
         entity,
         health_bars,
@@ -3127,6 +3511,81 @@ mod mind_control_pip_tests;
 
 #[cfg(all(test, tests_app_presentation))]
 mod tests {
+
+    #[test]
+    fn super_ready_badge_respects_vision_and_the_actual_shot() {
+        use crate::rules::superweapon_type::SuperWeaponKind;
+        let mut names = crate::sim::intern::StringInterner::default();
+        let mut lines = [crate::sim::superweapon::SuperChargeLine {
+            super_id: names.intern("NukeSpecial"),
+            own: true,
+            left: 0,
+            ready_kind: None,
+        }];
+        assert!(super::charge_rows(&lines, true, true, false).is_empty());
+        lines[0].ready_kind = Some(SuperWeaponKind::MultiMissile);
+        assert_eq!(super::charge_rows(&lines, true, true, false), &lines);
+        assert!(super::charge_rows(&lines, false, true, true).is_empty());
+        assert!(super::charge_rows(&lines, true, false, false).is_empty());
+        assert_eq!(super::charge_rows(&lines, true, false, true), &lines);
+        lines[0].ready_kind = Some(SuperWeaponKind::GenericWarhead);
+        assert!(super::charge_rows(&lines, true, true, false).is_empty());
+    }
+
+    #[test]
+    fn crew_bearing_is_camera_relative_even_behind_the_viewer() {
+        assert_eq!(bearing(120., 0., glam::Vec3::X), ([0., -1.], 120.));
+        assert_eq!(bearing(120., 0., glam::Vec3::Z), ([-1., 0.], 120.));
+        assert_eq!(bearing(0., -60., glam::Vec3::Z), ([0., 1.], 60.));
+        assert_eq!(bearing(0., 0., glam::Vec3::Z), ([0., 0.], 0.));
+    }
+
+    #[test]
+    fn identity_tabs_respect_the_seen_house_and_cloak() {
+        let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+            "[VehicleTypes]\n0=TANK\n[TANK]\nStrength=100\n",
+        )).unwrap();
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 7);
+        let viewer = sim.interner().get("Americans");
+        sim.session_mut_for_test().set_current_house_for_test(viewer);
+        let id = sim.spawn_object("TANK", "Russians", 6, 7, 0, &rules).unwrap();
+        let mut record = ObjectRecord::of_test_sim(&sim, &rules, id);
+        assert_eq!(bar_side(&sim, &record, None), None);
+        assert_eq!(bar_side(&sim, &record, viewer), Some(BarSide::Enemy));
+        record.seen.disguised_to_observer = true;
+        let mut worn = crate::sim::cloak_disguise::DisguiseRuntime::new(0);
+        worn.acquire(0, None, viewer);
+        record.disguise = Some(worn);
+        assert_eq!(bar_side(&sim, &record, viewer), Some(BarSide::Own));
+        record.seen.disguise_hides_house = true;
+        assert_eq!(bar_side(&sim, &record, viewer), None);
+        record.seen.disguise_hides_house = false;
+        record.seen.visual_character = 5;
+        assert_eq!(bar_side(&sim, &record, viewer), None);
+    }
+
+    #[test]
+    fn pilot_titles_snap_after_camera_and_both_zoom_stages() {
+        let tags = TacticalTags {
+            camera: [26.25, 42.5],
+            ui: [26.25, 42.5],
+            raster: Some(crate::render::bit_font::TextRaster {
+                origin: [2., 8.], camera: [26.25, 42.5], scale: 1.5,
+            }),
+            zoom: 0.5,
+            centers: Vec::new(),
+            stamps: Default::default(),
+        };
+        assert_eq!(tags.point([66.25, 142.5], [0., -34.]), [32., 32.]);
+    }
+
+    #[cfg(not(feature = "phobos"))]
+    #[test]
+    fn base_game_and_expansion_use_their_own_veterancy_strips() {
+        assert_eq!(super::stock_rank_frames_for(true), (13, 14, 18));
+        assert_eq!(super::stock_rank_frames_for(false), (14, 15, 19));
+    }
+
     /// RA2's PIPS2.SHP lacks the magenta pip YR inserts at frame 12, so the
     /// filled Ammo magazine sits one slot earlier than in YR. Using YR's 13
     /// on RA2's strip selects the dark empty magazine and a loaded aircraft

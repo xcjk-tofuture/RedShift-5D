@@ -575,6 +575,8 @@ trait SpawnHost {
     fn owner_locomotor_swap(&self) -> bool;
     /// The owner type's `MissileSpawn=` (`+0xD68`, `0x006B7392`).
     fn owner_missile_spawn(&self) -> bool;
+    /// VERA-only: a piloted launcher can replenish its spent rocket faster.
+    fn missile_regen_frames(&self, base: i32) -> i32 { base }
     /// `Burst=` of the owner's GetWeapon(0) (vt+0x3F8), `None` without a
     /// WeaponType (`0x006B73DC..0x006B73E2`).
     fn owner_weapon_burst(&self) -> Option<i32>;
@@ -925,8 +927,9 @@ fn pointer_expired(host: &mut impl SpawnHost, expired: u64) {
         if host.child_health(expired) > 0 && !host.child_tracked(expired) && !missile {
             return;
         }
+        let base = manager.regen_rate as i32;
+        let regen = if missile { host.missile_regen_frames(base) } else { base };
         let manager = host.manager();
-        let regen = manager.regen_rate as i32;
         let slot = &mut manager.slots[index];
         slot.spawn = None;
         slot.state = SpawnSlotState::Regenerating;
@@ -1188,7 +1191,7 @@ impl Simulation {
             .interner
             .resolve(parent.type_ref())
             .to_ascii_uppercase();
-        if !matches!(parent_type.as_str(), "V3" | "DRED" | "DREAD" | "BSUB") {
+        if !matches!(parent_type.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB") {
             return false;
         }
         let Some(manager) = parent.spawn_manager.as_ref() else {
@@ -1373,6 +1376,11 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     }
 
     fn owner_is_moving(&mut self) -> bool {
+        // A pilot's old RTS Drive/Ship path is suspended. Its destination
+        // can stay latched after a takeover, even when the hull is still.
+        if self.sim.is_network_hero(self.owner_id) && !self.sim.network_tactical_move(self.owner_id) {
+            return self.sim.fps_is_walking(self.owner_id);
+        }
         self.sim
             .substrate
             .entities
@@ -1381,6 +1389,9 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     }
 
     fn owner_is_moving_now(&mut self) -> bool {
+        if self.sim.is_network_hero(self.owner_id) && !self.sim.network_tactical_move(self.owner_id) {
+            return self.sim.fps_is_walking(self.owner_id);
+        }
         let rules = self.context.rules();
         let sim = &*self.sim;
         sim.substrate
@@ -1407,6 +1418,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
 
     fn owner_missile_spawn(&self) -> bool {
         self.owner_type().is_some_and(|kind| kind.missile_spawn)
+    }
+
+    fn missile_regen_frames(&self, base: i32) -> i32 {
+        if base > 0 && self.sim.is_network_hero(self.owner_id) {
+            ((base as f32 / self.sim.fps_rof_mult()).round() as i32).max(1)
+        } else {
+            base
+        }
     }
 
     fn owner_weapon_burst(&self) -> Option<i32> {
@@ -1457,6 +1476,47 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             return false;
         };
         let sim = &*self.sim;
+        let los = crate::sim::combat::line_of_fire::LineOfFireInputs {
+            overlay_grid: sim.overlay_grid.as_ref(),
+            overlay_registry: self.context.registry(),
+            alliances: Some(&sim.house_alliances),
+            buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(sim)),
+        };
+        if sim.fps_owns_steering(self.owner_id) && self.manager_ref().missile_family.is_some() {
+            // The input owner has already picked the launcher (including
+            // Boomer's secondary). Re-selecting here can choose a torpedo,
+            // or reject an FPS target against the unscaled RTS range.
+            use crate::map::resolved_terrain::NativeCellQuery;
+            use crate::sim::combat::in_range::{self, RangeTarget};
+            let Some(owner) = sim.substrate.entities.get(self.owner_id) else {
+                return false;
+            };
+            let Some(weapon) = crate::sim::world::fps_units_sov_yuri::fps_launcher_weapon(
+                sim, self.owner_id, rules,
+            ) else {
+                return false;
+            };
+            let target = match target {
+                TargetKind::Entity(id) => {
+                    let Some(entity) = sim.substrate.entities.get(id).filter(|e| e.is_live_on_map())
+                    else { return false };
+                    RangeTarget::Techno(entity)
+                }
+                TargetKind::Cell(rx, ry) => {
+                    if terrain.cell(rx, ry).is_none() { return false; }
+                    let Some(cell) = target.cell_identity(terrain) else { return false };
+                    RangeTarget::Cell(cell)
+                }
+            };
+            let cells = NativeCellQuery::canonical(terrain);
+            let Some(source) = in_range::fire_source_for_target(
+                owner, target, &weapon, &cells, (rules, &sim.interner),
+            ) else { return false };
+            return in_range::compute_range_target(
+                owner, source, target, &weapon, weapon.range_leptons, rules, &sim.interner, &cells, &los,
+                Some(&sim.substrate.entities),
+            );
+        }
         crate::sim::combat::can_fire_at_target(
             sim,
             rules,
@@ -1465,12 +1525,7 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             &target,
             terrain,
             Some(&sim.house_alliances),
-            &crate::sim::combat::line_of_fire::LineOfFireInputs {
-                overlay_grid: sim.overlay_grid.as_ref(),
-                overlay_registry: self.context.registry(),
-                alliances: Some(&sim.house_alliances),
-                buildings: Some(crate::sim::combat::line_of_fire::CellBuildings::of(sim)),
-            },
+            &los,
         )
     }
 

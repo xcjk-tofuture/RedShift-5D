@@ -299,7 +299,7 @@ impl Simulation {
         rules: &RuleSet,
         ctx: &mut ObjectAiCtx<'_>,
     ) {
-        if self.fps_controlled_entity == Some(id) {
+        if self.fps_owns_steering(id) {
             return;
         }
         let Some(ArrivalStep::Scan {

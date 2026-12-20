@@ -34,6 +34,36 @@ const FPS_SHORE_RULES: &str = r#"
 0=MTNK
 1=HOVR
 2=FAST
+3=SUB
+4=BSUB
+
+[SUB]
+Strength=400
+Naval=yes
+Speed=5
+SpeedType=Float
+MovementZone=Water
+Locomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}
+Primary=Torpedo
+
+[BSUB]
+Strength=800
+Naval=yes
+Speed=5
+SpeedType=Float
+MovementZone=Water
+Locomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}
+Primary=Torpedo
+
+[Torpedo]
+Damage=100
+ROF=80
+Range=8
+Projectile=TestTorp
+Warhead=SA
+
+[TestTorp]
+Level=yes
 
 [MTNK]
 Strength=300
@@ -67,6 +97,7 @@ Foot=0%
 Track=0%
 Wheel=0%
 Hover=100%
+Float=100%
 "#;
 
 fn fps_shore_fixture() -> (Simulation, RuleSet, OverlayTypeRegistry) {
@@ -97,6 +128,383 @@ fn set_fps_shore_cell(sim: &mut Simulation, rules: &RuleSet, rx: u16, ry: u16, l
 }
 
 #[test]
+fn fps_elite_tesla_hits_launch_two_real_fragments_from_the_victim() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let rules = &retail.rules;
+    for kind in ["SHK", "TTNK"] {
+        for elite in [false, true] {
+            let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+            sim.intern_rule_type_ids(rules);
+            sim.resolve_type_handles(rules);
+            let source = sim.spawn_object(kind, "Americans", 13, 16, 64, rules).unwrap();
+            let victim = sim.spawn_object("MTNK", "Russians", 16, 16, 0, rules).unwrap();
+            let left = sim.spawn_object("MTNK", "Russians", 16, 15, 0, rules).unwrap();
+            let right = sim.spawn_object("MTNK", "Russians", 16, 17, 0, rules).unwrap();
+            sim.spawn_object("MTNK", "Americans", 17, 16, 0, rules).unwrap();
+            if elite {
+                sim.substrate.entities.get_mut(source).unwrap().veterancy.set_elite();
+            }
+            sim.set_fps_controlled_entity(Some(source));
+            sim.spawn_fps_bullet_with_target(
+                source, Some(victim), [13.5, 0.45, 16.5], [1.0, 0.0, 0.0],
+                rules, [1.0; 3], true,
+            ).unwrap();
+            sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+            let children = sim.projectiles().iter().filter(|(_, p)| p.source_id() == source)
+                .map(|(_, p)| p).collect::<Vec<_>>();
+            assert_eq!(children.len(), if elite { 2 } else { 0 }, "{kind}");
+            if elite {
+                for target in [left, right] {
+                    assert!(children.iter().any(|p| {
+                        p.target() == crate::sim::projectile::ProjectileTarget::Entity(target)
+                            && p.launch_origin().x / 256 == 16
+                            && p.launch_origin().y / 256 == 16
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fps_racks_use_distinct_ports_and_elite_followup_without_an_extra_trigger() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    for kind in ["FV", "BSUB"] {
+        for elite in [false, true] {
+            let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+            sim.intern_rule_type_ids(rules);
+            sim.resolve_type_handles(rules);
+            if kind == "BSUB" {
+                for x in 10..=20 {
+                    set_fps_shore_cell(&mut sim, rules, x, 16, LandType::Water);
+                }
+            }
+            let id = sim.spawn_object(kind, "Americans", 10, 16, 64, rules).unwrap();
+            if elite {
+                sim.substrate.entities.get_mut(id).unwrap().veterancy.set_elite();
+            }
+            sim.set_fps_controlled_entity(Some(id));
+            sim.set_fps_aim_world_hint(Some([16.5, 0.2, 16.5]));
+            sim.spawn_fps_bullet_with_ports(
+                id, None, [10.5, 0.7, 16.3], [1.0, 0.0, 0.0], rules, [1.0; 3], false,
+                Some([10.5, 0.7, 16.7]),
+            ).unwrap();
+            assert_eq!(sim.fps_bullets.len(), 2, "{kind}");
+            assert_eq!(sim.fps_bullets[0].start_pos[2], 16.3);
+            assert_eq!(sim.fps_bullets[1].start_pos[2], 16.7);
+            assert!(sim.fps_bullets[0].vel[2] > 0. && sim.fps_bullets[1].vel[2] < 0.);
+            if kind == "FV" {
+                assert_eq!(sim.fps_bullets[0].damage, if elite { 116 } else { 25 });
+            }
+            for _ in 0..2 {
+                sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+            }
+            assert_eq!(sim.fps_bullets.len(), if kind == "FV" && elite { 4 } else { 2 }, "{kind} elite={elite}");
+            assert!(sim.fps_salvos.is_empty());
+        }
+    }
+}
+
+#[test]
+fn boomer_switches_by_hit_each_shot_and_a_shoreline_hull_wins_over_land() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    // The synthetic map has no theater WaterSet. Separate its default
+    // tile 0 from water tiles so the retail land-targeting check sees land.
+    sim.resolved_terrain.as_mut().unwrap().set_projectile_water_set_base(1000);
+    for x in 10..=16 {
+        set_fps_shore_cell(&mut sim, rules, x, 16, LandType::Water);
+    }
+    let id = sim.spawn_object("BSUB", "Americans", 10, 16, 64, rules).unwrap();
+    let ship = sim.spawn_object("DEST", "Russians", 16, 16, 0, rules).unwrap();
+    sim.set_fps_controlled_entity(Some(id));
+    let land = [21.5, 0.0, 16.5];
+    let sea = [14.5, 0.0, 16.5];
+    assert!(!sim.fps_boomer_uses_cruise(id, Some(ship), land, rules));
+    assert!(sim.fps_boomer_uses_cruise(id, None, land, rules));
+    // The lent-frame HUD can query the same tiles without touching the actor store.
+    assert!(!sim.fps_boomer_land_cell(14, 16));
+    assert!(sim.fps_boomer_land_cell(21, 16));
+    assert!(!sim.fps_handle_special_r(id, None, rules, None, &mut FrameEffects::default()).consumed);
+    for (point, expected) in [(sea, 2), (land, 2), (sea, 4)] {
+        sim.fps_fire_cooldown_ticks = 0;
+        sim.set_fps_aim_world_hint(Some(point));
+        sim.spawn_fps_bullet_with_target(
+            id, None, [10.5, 0.5, 16.5], [1.0, -0.1, 0.0], rules, [1.0; 3], false,
+        ).expect("ready Boomer shot");
+        assert_eq!(sim.fps_bullets.len(), expected);
+        assert!(sim.fps_bullets.iter().all(|b| b.projectile_name == "TORP"));
+    }
+    let rack = sim.substrate.entities.get(id).unwrap().spawn_manager.as_ref().unwrap();
+    assert!(rack.count_docked_spawns() < rack.slots().len());
+}
+
+#[test]
+fn fps_missile_tracks_a_moving_low_hitbox_through_terminal_flight() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    let id = sim.spawn_object("FV", "Americans", 10, 16, 64, rules).unwrap();
+    let dog = sim.spawn_object("DOG", "Russians", 14, 16, 0, rules).unwrap();
+    let original_hp = sim.substrate.entities.get(dog).unwrap().health.current();
+    sim.update_fps_entity_local_bounds(&[(dog, [-0.15, 0.02, -0.15], [0.15, 0.21, 0.15])]);
+    sim.set_fps_controlled_entity(Some(id));
+    sim.spawn_fps_bullet_with_target(
+        id, Some(dog), [10.5, 0.7, 16.5], [1.0, 0.0, 0.0], rules, [1.0; 3], false,
+    ).unwrap();
+    for tick in 0..18 {
+        sim.substrate.entities.get_mut(dog).unwrap().position
+            .put_world_xy([14 * 256 + 128, 16 * 256 + 128 + tick * 20]);
+        sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+        if sim.fps_impact_events.iter().any(|ev| ev.target_id == Some(dog)) {
+            let damage: i32 = sim.fps_impact_events.iter()
+                .filter(|ev| ev.target_id == Some(dog)).map(|ev| ev.damage_dealt).sum();
+            assert_eq!(sim.substrate.entities.get(dog).unwrap().health.current(), original_hp - damage);
+            return;
+        }
+    }
+    panic!("locked missile failed to intersect the moving dog's bounds");
+}
+
+#[test]
+fn changing_pilots_keeps_each_submarines_own_reload() {
+    let (mut sim, rules, _) = fps_shore_fixture();
+    for x in 10..=11 {
+        set_fps_shore_cell(&mut sim, &rules, x, 15, LandType::Water);
+    }
+    let sub = sim.spawn_object("SUB", "Americans", 10, 15, 0, &rules).unwrap();
+    let boomer = sim.spawn_object("BSUB", "Americans", 11, 15, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(sub));
+    sim.fps_fire_cooldown_ticks = 80;
+    sim.set_fps_controlled_entity(None);
+    sim.set_fps_controlled_entity(Some(boomer));
+    assert_eq!(sim.fps_fire_cooldown_ticks, 0);
+    sim.fps_fire_cooldown_ticks = 40;
+    sim.set_fps_controlled_entity(Some(sub));
+    assert_eq!(sim.fps_fire_cooldown_ticks, 80);
+    sim.set_fps_controlled_entity(Some(boomer));
+    assert_eq!(sim.fps_fire_cooldown_ticks, 40);
+}
+
+#[test]
+fn fps_torpedoes_cross_open_water_but_stop_at_the_first_shore() {
+    for (kind, muzzle_y, shore) in [
+        ("SUB", -0.2, false),
+        ("BSUB", 1.2, false),
+        ("SUB", 0.0, true),
+    ] {
+        let (_, rules, registry) = fps_shore_fixture();
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 31);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        // Flood the whole channel and rebuild navigation before placing ships.
+        crate::sim::arena_fixture::flood(&mut sim, &rules, 32,
+            (10..=19).filter(|&x| !shore || x != 14)
+                .flat_map(|x| (14..=16).map(move |y| (x,y))));
+        sim.resolved_terrain.as_mut().unwrap().set_projectile_water_set_base(1000);
+        let sub = sim
+            .spawn_object_with_overlay_registry(kind, "Americans", 10, 15, 0, &rules, &registry)
+            .unwrap();
+        let target = sim
+            .spawn_object_with_overlay_registry("SUB", "Russians", 18, 15, 0, &rules, &registry)
+            .unwrap();
+        sim.set_fps_combat_scales(100, 100);
+        sim.set_fps_aim_world_hint(Some([18.5, 0.0, 15.5]));
+        sim.spawn_fps_bullet_with_target(
+            sub,
+            Some(target),
+            [10.5, muzzle_y, 15.5],
+            [1.0, -0.3, 0.0],
+            &rules,
+            [1.0; 3],
+            false,
+        )
+        .expect("fire at a distant ship");
+        for _ in 0..8 {
+            sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+        }
+        let impact = sim.fps_impact_events.last().expect("ship or shore");
+        if shore {
+            assert!((14.0..15.0).contains(&impact.hit_pos[0]));
+            assert_eq!(
+                sim.substrate.entities.get(target).unwrap().health.current(),
+                400
+            );
+        } else {
+            assert_eq!(impact.target_id, Some(target), "{kind} at {:?}, ship {:?}",
+                impact.hit_pos, crate::sim::movement::ground_pose::position_world_xy(
+                    &sim.entities().get(target).unwrap().position));
+            assert!(impact.damage_dealt > 0);
+        }
+    }
+}
+
+// These collision fixtures drive toward obstacles east of the spawn.
+fn drive_east(sim: &mut Simulation, speed: f32) {
+    let id = sim.fps_controlled_entity.unwrap();
+    let frame = sim.session.binary_frame();
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0x4000, frame);
+    sim.set_fps_direct_move(Some((speed, 0.0, 0x4000)));
+}
+
+#[test]
+fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(tank));
+    assert!(sim.fps_hull_steering(tank));
+    sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0x4000, 0);
+    let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
+        &s.entities().get(tank).unwrap().position);
+    let before = xy(&sim);
+    // Looking west, hull east: S drives west without turning the nose around.
+    sim.set_fps_direct_move(Some((1., 0., 0xc000)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let after = xy(&sim);
+    assert!(after[0] < before[0]);
+    assert_eq!(after[1], before[1]);
+    assert_eq!(sim.entities().get(tank).unwrap().body_facing.current(0), 0x4000);
+    // D rotates about the centre.
+    sim.set_fps_direct_move(Some((1., 0., 0)));
+    for _ in 0..8 {
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    }
+    assert_eq!(xy(&sim), after);
+    assert!(sim.entities().get(tank).unwrap().body_facing.current(0) > 0x4000);
+    // During a reversing turn the centre moves only along the new hull axis.
+    sim.set_fps_direct_move(Some((-0.707, 0.707, 0)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let [x, z] = xy(&sim);
+    let [hx, hz] = Simulation::fps_hull_axis(sim.entities().get(tank).unwrap().body_facing.current(0));
+    let (dx, dz) = ((x - after[0]) as f32, (z - after[1]) as f32);
+    assert!(dx * hx + dz * hz < 0.);
+    assert!((dx * hz - dz * hx).abs() < 1.);
+}
+
+#[test]
+fn fps_w_tracks_aim_without_strafing_and_s_keeps_the_hull() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(tank));
+    let unit = sim.substrate.entities.get_mut(tank).unwrap();
+    unit.body_facing.snap(0x4000, 0);
+    unit.barrel_facing = Some(crate::sim::movement::FacingClass::new(0x4000, 8));
+    let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
+        &s.entities().get(tank).unwrap().position);
+    let heading = |sim: &Simulation| sim.entities().get(tank).unwrap()
+        .body_facing.current(sim.session.binary_frame());
+    let drive = |sim: &mut Simulation, frame, aim, throttle| {
+        sim.session.set_binary_frame_for_test(frame);
+        let [x, z] = Simulation::fps_hull_axis(aim);
+        sim.set_fps_direct_move(Some((x * throttle, z * throttle, aim)));
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    };
+    let start = xy(&sim);
+    drive(&mut sim, 0, 0xc000, 0.);
+    assert_eq!(heading(&sim), 0x4000);
+    assert_eq!(xy(&sim), start);
+    drive(&mut sim, 1, 0xc000, 1.);
+    assert_ne!(heading(&sim), 0x4000);
+    assert_eq!(xy(&sim), start, "do not drive away while turning around");
+    for frame in 2..52 {
+        let before = xy(&sim);
+        drive(&mut sim, frame, 0xc000, 1.);
+        let after = xy(&sim);
+        let [x, z] = Simulation::fps_hull_axis(heading(&sim));
+        let dx = (after[0] - before[0]) as f32;
+        let dz = (after[1] - before[1]) as f32;
+        assert!((dx*z - dz*x).abs() < 1.);
+    }
+    assert_eq!(heading(&sim), 0xc000);
+    let before = xy(&sim);
+    assert!(before[0] < start[0]);
+    drive(&mut sim, 52, 0, -1.);
+    assert_eq!(heading(&sim), 0xc000);
+    assert!(xy(&sim)[0] > before[0]);
+    assert_eq!(sim.entities().get(tank).unwrap().barrel_facing.as_ref().unwrap().destination(), 0);
+    drive(&mut sim, 53, 0x4000, 0.);
+    assert_eq!(heading(&sim), 0xc000);
+    // Facing west, looking north: W+A must turn left despite the reticle
+    // being to the right. Releasing A immediately restores mouse steering.
+    sim.set_fps_direct_move(Some((-0.707, -0.707, 0)));
+    sim.step_fps_direct_control(Some(&rules), Some(&registry));
+    let manual = heading(&sim);
+    assert!(manual < 0xc000);
+    drive(&mut sim, 54, 0, 1.);
+    assert!(heading(&sim) > manual);
+}
+
+#[test]
+fn fps_fixed_gun_turns_for_fire_and_drives_on_the_new_heading() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(tank));
+    let unit=sim.substrate.entities.get_mut(tank).unwrap();
+    unit.body_facing.snap(0,0);
+    unit.barrel_facing=None;
+    let xy=|s:&Simulation|crate::sim::movement::ground_pose::position_world_xy(&s.entities().get(tank).unwrap().position);
+    let heading=|s:&Simulation|s.entities().get(tank).unwrap().body_facing.current(s.session.binary_frame());
+    let origin=xy(&sim);
+    sim.set_fps_direct_move(Some((0.,0.,0x4000)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    assert_eq!(heading(&sim),0);
+    sim.set_fps_firing_held(true);
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    assert!((1..0x4000).contains(&heading(&sim)));
+    for _ in 0..32 {sim.step_fps_direct_control(Some(&rules),Some(&registry));}
+    assert_eq!(heading(&sim),0x4000);
+    assert_eq!(xy(&sim),origin);
+    // A moving trigger uses the same turn and forward axis, including reverse.
+    sim.set_fps_direct_move(Some((0.,-1.,0)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    let h=heading(&sim);
+    assert!(h>0 && h<0x4000);
+    let [x,z]=Simulation::fps_hull_axis(h);
+    let pos=xy(&sim);
+    assert!(((pos[0]-origin[0]) as f32*z-(pos[1]-origin[1]) as f32*x).abs()<1.);
+    sim.set_fps_firing_held(false);
+    sim.set_fps_direct_move(Some((0.,0.,0x8000)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    assert_eq!(heading(&sim),h);
+    // Network turn intent alone does not fire and takes the short arc through zero.
+    sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0xff00,0);
+    sim.set_fps_direct_move(Some((0.,0.,0x0100)));
+    sim.step_pilot_motion(Some(&rules),Some(&registry),&mut FrameEffects::default(),true);
+    assert_eq!(heading(&sim),0x0100);
+    assert!(sim.fps_bullets.is_empty());
+    sim.set_fps_firing_held(true);
+    sim.set_fps_direct_move(Some((-1.,0.,0)));
+    sim.step_fps_direct_control(Some(&rules),Some(&registry));
+    let step=u16::from(fps_body_rot_from(rules.object("MTNK")))*224;
+    assert_eq!(heading(&sim),0x0100u16.wrapping_sub(step));
+}
+
+#[test]
+fn fps_hover_movement_preserves_the_locomotor_height() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let hover = sim.spawn_object("HOVR", "Americans", 10, 10, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(hover));
+    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    for height in [42, 51, 37] {
+        let entity = sim.substrate.entities.get_mut(hover).unwrap();
+        entity.position.put_z(height);
+        let before = crate::sim::movement::ground_pose::position_world_xy(&entity.position);
+        sim.step_fps_direct_control(Some(&rules), Some(&registry));
+        let pos = &sim.substrate.entities.get(hover).unwrap().position;
+        assert_ne!(crate::sim::movement::ground_pose::position_world_xy(pos), before);
+        assert_eq!(pos.exact_z_leptons(), Some(height));
+    }
+}
+
+#[test]
 fn fps_tank_stops_with_its_hull_on_land_and_hovercraft_crosses_the_shore() {
     let (mut sim, rules, registry) = fps_shore_fixture();
     for ry in 14..=18 {
@@ -111,7 +519,7 @@ fn fps_tank_stops_with_its_hull_on_land_and_hovercraft_crosses_the_shore() {
         .expect("spawn hovercraft");
     for id in [tank, hover] {
         sim.set_fps_controlled_entity(Some(id));
-        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        drive_east(&mut sim, 1.0);
         for _ in 0..32 {
             sim.step_fps_direct_control(Some(&rules), Some(&registry));
         }
@@ -149,7 +557,7 @@ fn fps_tank_cannot_skip_a_water_cell_between_dry_endpoints() {
     // Sprint's 1.35 multiplier at INI Speed=100 can cover a whole water
     // cell in one step, while both the start and endpoint sit on land.
     sim.set_fps_controlled_entity(Some(tank));
-    sim.set_fps_direct_move(Some((1.35, 0.0, 0)));
+    drive_east(&mut sim, 1.35);
     sim.step_fps_direct_control(Some(&rules), Some(&registry));
     let position = &sim.substrate.entities.get(tank).unwrap().position;
     assert_eq!(
@@ -173,7 +581,7 @@ fn fps_tank_only_crosses_water_on_a_reachable_bridge_deck() {
             .spawn_object_with_overlay_registry("MTNK", "Americans", 15, ry, 0, &rules, &registry)
             .expect("spawn tank");
         sim.set_fps_controlled_entity(Some(tank));
-        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        drive_east(&mut sim, 1.0);
         for _ in 0..32 {
             sim.step_fps_direct_control(Some(&rules), Some(&registry));
         }
@@ -720,7 +1128,7 @@ fn fps_tank_crushes_enemy_infantry_and_blocks_clipping_into_noncrushable_tank() 
         .expect("spawn blocking MTNK");
 
     sim.set_fps_controlled_entity(Some(tank));
-    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    drive_east(&mut sim, 1.0);
     for _ in 0..45 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
     }
@@ -793,6 +1201,139 @@ fn fps_bullet_uses_synced_model_local_bounds() {
 }
 
 #[test]
+fn sniper_passes_sov09u_light_but_not_solid_cover() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    // SOV09U offset by (-73, -21). The lamp stands in front of the GIs.
+    for (cover, blocked) in [("INGALITE", false), ("GAPOWR", true)] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+        sim.intern_rule_type_ids(rules);
+        sim.resolve_type_handles(rules);
+        let sniper = sim.spawn_object("SNIPE", "Americans", 10, 10, 64, rules).unwrap();
+        let obstacle = sim.spawn_object(cover, "Russians", 12, 13, 0, rules).unwrap();
+        let gi = sim.spawn_object("E1", "Russians", 14, 17, 0, rules).unwrap();
+        let xy = crate::sim::movement::ground_pose::position_world_xy(
+            &sim.entities().get(gi).unwrap().position,
+        );
+        let point = [xy[0] as f32 / 256.0, 0.45, xy[1] as f32 / 256.0];
+        sim.set_fps_controlled_entity(Some(sniper));
+        sim.set_fps_combat_scales(150, 800);
+        sim.set_fps_aim_world_hint(Some(point));
+        sim.spawn_fps_bullet_with_target(
+            sniper, Some(gi), [10.5, 0.56, 10.5], [point[0] - 10.5, -0.11, point[2] - 10.5],
+            rules, [1.; 3], false,
+        ).unwrap();
+        sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+        let hit = sim.fps_impact_events().last().unwrap();
+        assert_eq!(hit.target_id, Some(if blocked { obstacle } else { gi }), "{cover}");
+        if !blocked { assert!(hit.damage_dealt > 0); }
+    }
+}
+
+#[test]
+fn ifv_hits_the_wall_face_at_each_height_despite_endpoint_rounding() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    for y in [0.25, 1.4, 2.8] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+        sim.intern_rule_type_ids(rules);
+        sim.resolve_type_handles(rules);
+        let fv = sim.spawn_object("FV", "Americans", 10, 10, 0, rules).unwrap();
+        let lab = sim.spawn_object("GATECH", "Russians", 15, 10, 0, rules).unwrap();
+        let (w, h) = rules.object("GATECH").unwrap().foundation.dimensions();
+        let z = 10.0 + f32::from(h) * 0.5;
+        let face = 15.0 + f32::from(w) * 0.5 - 1.5;
+        sim.update_fps_entity_local_bounds(&[(lab, [-1.5, 0., -1.], [1.5, 3.8, 1.])]);
+        sim.set_fps_controlled_entity(Some(fv));
+        sim.set_fps_combat_scales(150, 800);
+        sim.set_fps_aim_world_hint(Some([face - 0.00001, y, z]));
+        sim.spawn_fps_bullet_with_target(
+            fv, Some(lab), [10.5, 0.8, z], [face - 10.5, y - 0.8, 0.], rules, [1.; 3], false,
+        ).unwrap();
+        for _ in 0..40 {
+            sim.step_fps_bullets(rules, Some(rules.overlay_registry()), &mut FrameEffects::default());
+            if sim.fps_bullets().is_empty() { break; }
+        }
+        assert!(sim.fps_impact_events().iter().any(|hit|
+            hit.target_id == Some(lab) && hit.damage_dealt > 0 && !hit.secondary_hit
+        ), "missile failed at height {y}");
+    }
+}
+
+#[test]
+fn fps_walls_only_intercept_the_visible_panel_or_post() {
+    let cast = |z, y, mask| super::fps_wall_panel_t("GAWALL", mask, [-1., y, z], [2., 0., 0.]);
+    assert!(cast(0., 0.5, 5).is_some());
+    assert!(cast(0., 0.7, 5).is_none());
+    assert!(cast(0., 0.7, 3).is_some());
+    assert!(cast(0.47, 0.5, 3).is_none());
+    assert!(cast(-0.47, 0.5, 3).is_some());
+    assert!(cast(-0.47, 0.7, 3).is_none());
+}
+
+#[test]
+fn manual_ifv_rounds_do_not_retarget_the_picked_unit() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    let id = sim.spawn_object("FV", "Americans", 10, 16, 64, rules).unwrap();
+    let other = sim.spawn_object("HTNK", "Russians", 15, 19, 0, rules).unwrap();
+    let point = [15.5, 0.5, 16.5];
+    sim.set_fps_controlled_entity(Some(id));
+    sim.set_fps_aim_world_hint(Some(point));
+    sim.spawn_fps_bullet_with_target(
+        id, Some(other), [10.5, 0.5, 16.5], [1., 0., 0.], rules, [1.; 3], false,
+    ).unwrap();
+    assert_eq!(sim.fps_bullets.len(), 2);
+    for round in &sim.fps_bullets {
+        assert_eq!(round.target_id, None);
+        assert_eq!(round.target_pos, Some(point));
+    }
+}
+
+#[test]
+fn wall_interception_follows_the_selected_projectile_and_crossing_height() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+        return;
+    };
+    let rules = &retail.rules;
+    let registry = rules.overlay_registry();
+    let wall_id = registry.id_for_name("GAWALL").expect("retail wall");
+    for (kind, height, blocked) in [
+        ("YURI", 0.4, false),
+        ("YURIPR", 0.4, false),
+        ("MIND", 0.4, false),
+        ("E1", 0.4, true),
+        ("E1", 1.7, false),
+    ] {
+        let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+        sim.intern_rule_type_ids(rules);
+        sim.resolve_type_handles(rules);
+        let source = sim.spawn_object(kind, "Americans", 10, 10, 64, rules).unwrap();
+        let tank = sim.spawn_object("HTNK", "Russians", 13, 10, 0, rules).unwrap();
+        let mut grid = OverlayGrid::new(32, 32);
+        grid.place_overlay(11, 10, wall_id, 0);
+        sim.overlay_grid = Some(grid);
+        sim.set_fps_controlled_entity(Some(source));
+        sim.spawn_fps_bullet_with_target(
+            source, Some(tank), [10.5, height, 10.5], [1.0, (0.4 - height) / 3.0, 0.0],
+            rules, [1.0; 3], false,
+        ).expect("shot admitted");
+        for _ in 0..4 {
+            sim.step_fps_bullets(rules, Some(registry), &mut FrameEffects::default());
+        }
+        let impact = sim.fps_impact_events().last().expect("impact");
+        assert_eq!(impact.target_id, (!blocked).then_some(tank), "{kind} at {height}");
+        if kind != "E1" {
+            let target = sim.entities().get(tank).unwrap();
+            assert_eq!(target.seldom.mind_control.controller(), Some(source));
+        }
+    }
+}
+
+#[test]
 fn fps_battle_fortress_crushes_concrete_walls_and_enemy_tanks_while_normal_tank_stops_at_wall() {
     let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
         "[OverlayTypes]\n0=GAWALL\n1=GASAND\n[GAWALL]\nWall=yes\nCrushable=no\nStrength=100\nArmor=concrete\n[GASAND]\nWall=yes\nCrushable=yes\nStrength=100\nArmor=wood\n[VehicleTypes]\n0=BFRT\n1=MTNK\n[BFRT]\nStrength=600\nCost=2000\nSpeed=5\nSpeedType=Track\nMovementZone=CrusherAll\nCrusher=yes\nOmniCrusher=yes\nOmniCrushResistant=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[MTNK]\nStrength=300\nCost=900\nSpeed=6\nSpeedType=Track\nMovementZone=Crusher\nCrusher=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
@@ -823,7 +1364,7 @@ fn fps_battle_fortress_crushes_concrete_walls_and_enemy_tanks_while_normal_tank_
         .spawn_object_with_overlay_registry("MTNK", "Russians", 12, 10, 0, &rules, &registry)
         .expect("spawn enemy MTNK");
     sim.set_fps_controlled_entity(Some(bfrt));
-    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    drive_east(&mut sim, 1.0);
     for _ in 0..45 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
     }
@@ -846,7 +1387,7 @@ fn fps_battle_fortress_crushes_concrete_walls_and_enemy_tanks_while_normal_tank_
         .spawn_object_with_overlay_registry("MTNK", "Americans", 10, 14, 0, &rules, &registry)
         .expect("spawn MTNK");
     sim.set_fps_controlled_entity(Some(mtnk));
-    sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+    drive_east(&mut sim, 1.0);
     for _ in 0..25 {
         sim.step_fps_direct_control(Some(&rules), Some(&registry));
     }
@@ -864,11 +1405,12 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
          [VehicleTypes]\n0=SREF\n1=MGTK\n[SREF]\nStrength=150\nSpeed=5\nPrimary=Comet\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
          [MGTK]\nStrength=200\nSpeed=6\nPrimary=MirageGun\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
          [M60]\nDamage=15\nROF=20\nRange=6\nWarhead=SA\nProjectile=InvisibleLow\n\
-         [GGIMissile]\nDamage=60\nROF=30\nRange=8\nWarhead=AP\nProjectile=CannonProj\n\
+         [GGIMissile]\nDamage=60\nROF=30\nRange=8\nSpeed=30\nWarhead=AP\nProjectile=CannonProj\n\
          [Comet]\nDamage=100\nROF=60\nRange=8\nWarhead=CometWH\nProjectile=InvisibleLow\nIsLaser=yes\n\
          [MirageGun]\nDamage=100\nROF=60\nRange=7\nWarhead=MirageWH\nProjectile=InvisibleLow\n\
-         [SA]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
-         [AP]\nWood=yes\nVerses=100%,100%,100%,100%,100%\n\
+         [Warheads]\n2=AP\n3=CometWH\n4=MirageWH\n\
+         [SA]\nWood=no\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [AP]\nWood=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
          [CometWH]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
          [MirageWH]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
          [InvisibleLow]\nInviso=yes\n[CannonProj]\nImage=120MM\n",
@@ -929,10 +1471,15 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
         .set_infantry_doing_verified(28)
         .unwrap();
     sim.fps_fire_cooldown_ticks = 0;
+    // Give the guided round an actual trunk-height endpoint. With no aim
+    // point the distant fallback makes its launch arc clear the trunk.
+    sim.set_fps_aim_world_hint(Some([13.5, 0.4, 10.5]));
     assert!(sim
         .spawn_fps_bullet(ggi, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.6, 0.2], false)
         .is_some());
-    for _ in 0..8 {
+    assert_eq!(sim.fps_bullets.last().unwrap().warhead_name, "AP");
+    // Retail MissileLauncher has Speed=30, about 0.3 cells per tick.
+    for _ in 0..16 {
         sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     let hp_after_ggi = sim.terrain_objects.get(tree_id).map_or(0, |t| t.health());
@@ -1045,6 +1592,195 @@ fn fps_rof_and_range_multipliers_scale_from_vanilla_weapon_stats() {
     assert!(
         sim.substrate.entities.get(tower).unwrap().health.current() < 400,
         "4.0x range (20 cells) must hit target 12 cells away"
+    );
+}
+
+#[test]
+fn campaign_supports_rts_delegation_and_friendly_only_possession_sync() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nCost=200\nSpeed=4\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    let british = sim.interner.intern("British");
+    let russians = sim.interner.intern("Russians");
+    let neutral = sim.interner.intern("Neutral");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 1000, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        british, 1, None, false, 1000, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        russians, 2, None, false, 1000, 10,
+    ));
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        neutral, 3, None, false, 0, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(americans));
+
+    // Campaign mode admits RTS delegation and manual RTS handoff.
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Campaign);
+    assert!(sim.player_rts_delegation_available());
+    assert!(sim.set_player_rts_delegated(true));
+    assert!(sim.set_player_rts_delegated(false));
+
+    // Allies and Neutral alliances: Neutral/Civilian/Special must NEVER be possessable.
+    let mut graph = crate::map::houses::HouseAllianceMap::default();
+    graph.entry("AMERICANS".to_string()).or_default().extend([
+        "BRITISH".to_string(),
+        "NEUTRAL".to_string(),
+    ]);
+    graph
+        .entry("BRITISH".to_string())
+        .or_default()
+        .insert("AMERICANS".to_string());
+    sim.house_alliances = crate::sim::house_diplomacy::HouseAlliances::new(graph);
+
+    assert!(sim.house_is_friendly_possessable(Some(americans), americans));
+    assert!(sim.house_is_friendly_possessable(Some(americans), british));
+    assert!(!sim.house_is_friendly_possessable(Some(americans), russians));
+    assert!(!sim.house_is_friendly_possessable(Some(americans), neutral));
+
+    let ally_unit = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "British", 10, 10, 0, &rules, &registry)
+        .expect("spawn ally unit");
+    let enemy_unit = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "Russians", 12, 10, 0, &rules, &registry)
+        .expect("spawn enemy unit");
+    let neutral_unit = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "Neutral", 14, 10, 0, &rules, &registry)
+        .expect("spawn neutral unit");
+
+    let mut fx = FrameEffects::default();
+    let ally_rec = sim
+        .encode_fps_possess_record(americans, Some(ally_unit))
+        .expect("encode ally possess");
+    assert!(sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord { record: ally_rec },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+    assert!(sim
+        .fps_possessed_actors()
+        .iter()
+        .any(|&(src, id)| src == Some(0) && id == ally_unit));
+    assert_eq!(sim.take_fps_possess_notices(), vec![(0, Some(ally_unit))]);
+
+    let enemy_rec = sim
+        .encode_fps_possess_record(americans, Some(enemy_unit))
+        .expect("encode enemy possess");
+    assert!(!sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord { record: enemy_rec },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+    let neutral_rec = sim
+        .encode_fps_possess_record(americans, Some(neutral_unit))
+        .expect("encode neutral possess");
+    assert!(!sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord {
+            record: neutral_rec,
+        },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+
+    // Releasing clears the possessed actor and emits notice.
+    let release_rec = sim
+        .encode_fps_possess_record(americans, None)
+        .expect("encode release");
+    assert!(sim.apply_command_with_overlays(
+        None,
+        "Americans",
+        &Command::SynchronizedRecord {
+            record: release_rec,
+        },
+        &rules,
+        Some(&registry),
+        &mut fx,
+    ));
+    assert!(sim.fps_possessed_actors().is_empty());
+    assert_eq!(sim.take_fps_possess_notices(), vec![(0, None)]);
+}
+
+#[test]
+fn campaign_rally_gathers_all_combat_units_and_respects_manual_claims() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nCost=200\nSpeed=4\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\nPrimary=M60\n[M60]\nDamage=15\nROF=20\nRange=4\nProjectile=Invisible\nWarhead=SA\n[Invisible]\n[SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+    );
+    let americans = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        americans, 0, None, true, 1000, 10,
+    ));
+    sim.session.set_current_house_for_test(Some(americans));
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Campaign);
+    assert!(sim.set_player_rts_delegated(true));
+
+    let leader = sim
+        .spawn_object_with_overlay_registry("SOLDIER", "Americans", 20, 20, 0, &rules, &registry)
+        .expect("spawn leader");
+    sim.set_fps_controlled_entity(Some(leader));
+
+    let mut squad = Vec::new();
+    for i in 0..10_u16 {
+        let id = sim
+            .spawn_object_with_overlay_registry(
+                "SOLDIER",
+                "Americans",
+                6 + i,
+                6,
+                0,
+                &rules,
+                &registry,
+            )
+            .expect("spawn squad member");
+        squad.push(id);
+    }
+
+    // Manual claim protects specific units from AI re-tasking.
+    let claimed = squad[0];
+    sim.claim_manual_rts_units(&[claimed]);
+    let mut fx = FrameEffects::default();
+    let mut generated = Vec::new();
+    sim.update_player_rts(&rules, americans, Some(&registry), &mut fx, &mut generated);
+    assert!(
+        generated.iter().all(|cmd| {
+            !matches!(
+                cmd.payload,
+                Command::Move { entity_id, .. } | Command::AttackMove { entity_id, .. } if entity_id == claimed
+            )
+        }),
+        "AI must not override manually claimed unit"
+    );
+
+    // Campaign RallyForce clears claims and gathers ALL 10 combat units (>6 cap).
+    assert!(sim.set_player_rts_directive(crate::sim::world::RtsDirective::RallyForce(None)));
+    generated.clear();
+    sim.update_player_rts(&rules, americans, Some(&registry), &mut fx, &mut generated);
+    let ordered_ralliers: std::collections::BTreeSet<u64> = generated
+        .iter()
+        .filter_map(|cmd| match cmd.payload {
+            Command::Move { entity_id, .. } | Command::AttackMove { entity_id, .. } => {
+                Some(entity_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ordered_ralliers.len(),
+        10,
+        "all 10 combat units should rally in Campaign mode"
     );
 }
 

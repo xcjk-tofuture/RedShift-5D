@@ -1086,7 +1086,7 @@ impl OptionsDialogState {
                     let base = id.value_base();
                     let position = base + i32::from(self.trackbar_position(id));
                     node.with(Prop::Min, Value::Int(base))
-                        .with(Prop::Max, Value::Int(base + i32::from(id.maximum())))
+                        .with(Prop::Max, Value::Int(base + i32::from(self.slider_maximum(id))))
                         .with(Prop::Step, Value::Int(1))
                         .with(Prop::Pos, Value::Int(position))
                         .with(
@@ -1324,7 +1324,7 @@ impl OptionsDialogState {
             i32::from(self.trackbar_position(id)),
             window,
             id.plaque_reserve(),
-            i32::from(id.maximum()),
+            i32::from(self.slider_maximum(id)),
             scale,
         )
     }

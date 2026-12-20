@@ -23,16 +23,30 @@ fn same_named_games_keep_each_host_endpoint() {
     let mut service = service();
     let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
     let other = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1236);
-    service.record_advertised_game(host, "Host".into(), false, 10);
-    service.record_advertised_game(other, "Host".into(), true, 11);
+    let campaign = LanMessage::room_advertisement("Host", false, true).unwrap()
+        .with_stock_stage("ALL01UMD");
+    let campaign = LanMessage::decode(campaign.as_bytes()).unwrap();
+    assert_eq!(campaign.advertised_stock_stage(), Some("ALL01UMD"));
+    let LanPayload::Advertisement { flags } = campaign.payload() else {
+        panic!("expected a room advertisement")
+    };
+    service.record_advertised_game(host, campaign.name(), flags, campaign.advertised_stock_stage(), 10);
+    service.record_advertised_game(other, "Host".into(), 1, None, 11);
+    assert!(service.stock_campaign_game(endpoint_id(host)));
+    assert!(!service.stock_campaign_game(endpoint_id(other)));
     let original = service
         .game(endpoint_id(host))
         .expect("original host's advertisement");
     assert!(!original.open);
     assert_eq!(original.last_seen, 10);
 
-    service.record_advertised_game(host, "Host".into(), true, 12);
+    assert_eq!(original.stock_stage.as_deref(), Some("ALL01UMD"));
+    service.record_advertised_game(host, "Host".into(), 3, Some("SOV02UMD"), 11);
+    assert_eq!(service.game(endpoint_id(host)).unwrap().stock_stage.as_deref(), Some("SOV02UMD"));
+    service.record_advertised_game(host, "Host".into(), 1, None, 12);
+    assert!(!service.stock_campaign_game(endpoint_id(host)));
     let reopened = service.game(endpoint_id(host)).unwrap();
+    assert!(reopened.stock_stage.is_none());
     assert!(reopened.open);
     assert_eq!(reopened.last_seen, 12);
     assert_eq!(service.game(endpoint_id(other)).unwrap().last_seen, 11);
@@ -54,7 +68,7 @@ fn full_discovery_tables_ignore_new_senders_and_refresh_listed_ones() {
     let mut service = service();
     let games = senders(MAX_LAN_GAMES, MAX_LAN_GAMES_PER_ADDRESS);
     for &sender in &games {
-        service.record_advertised_game(sender, "Host".into(), false, 10);
+        service.record_advertised_game(sender, "Host".into(), 0, None, 10);
     }
     let players = senders(MAX_LAN_PARTICIPANTS, MAX_LAN_PARTICIPANTS_PER_ADDRESS);
     let presence = LanMessage::presence("Guest", 0, 0).unwrap();
@@ -80,7 +94,7 @@ fn full_discovery_tables_ignore_new_senders_and_refresh_listed_ones() {
             .all(|peer| !refused_players.contains(&peer.endpoint))
     );
 
-    service.record_advertised_game(games[0], "Host".into(), true, 12);
+    service.record_advertised_game(games[0], "Host".into(), 1, None, 12);
     let refreshed = service.game(endpoint_id(games[0])).unwrap();
     assert!(refreshed.open);
     assert_eq!(refreshed.last_seen, 12);
@@ -1576,4 +1590,21 @@ fn loading_survivor_connections_handoff_the_original_majority_certificate() {
     assert_eq!(live.primary_addr().unwrap(), address);
     assert_eq!(live.connections().peers().collect::<Vec<_>>(), [(1, third)]);
     assert_eq!(live.into_transport().primary_addr().unwrap(), address);
+}
+
+#[cfg(windows)]
+#[test]
+fn local_lan_windows_have_disjoint_ports_and_find_each_other() {
+    let mut ports = std::collections::BTreeSet::new();
+    for seat in 0..crate::util::single_instance::LOCAL_CLIENTS {
+        let (bind, peers) = super::LanService::local_endpoints(seat);
+        assert!(ports.insert(bind.primary.port()));
+        assert!(ports.insert(bind.alternate.port()));
+        assert_eq!(bind.primary.ip().is_loopback(), seat != 0);
+        for other in 0..crate::util::single_instance::LOCAL_CLIENTS {
+            let remote = super::LanService::local_endpoints(other).0;
+            let address = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, remote.primary.port());
+            assert_eq!(peers.contains(&address), seat != other);
+        }
+    }
 }

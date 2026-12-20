@@ -1,4 +1,4 @@
-//! VERA20k — entry point.
+//! RedShift-5D — entry point.
 //!
 //! Runs the CLI-only switches (replay verification, retail data check, language
 //! file check, the version, the headless spawn probe and random-map file), then delegates
@@ -25,6 +25,16 @@ use anyhow::Result;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Establish the taskbar group before winit creates its event target.
+        // SAFETY: the application ID is a static, NUL-terminated UTF-16 string.
+        let _ = unsafe {
+            windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                windows::core::w!("RedShift5D.Desktop.Game"),
+            )
+        };
+    }
     // `-ra2` selects the original Red Alert 2 non-md INI roots. Record it
     // before any CLI switch below can load config, so every GameConfig::load
     // resolves the same roots. The saved Options choice is read with VERA.INI

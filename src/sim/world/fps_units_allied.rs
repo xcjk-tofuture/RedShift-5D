@@ -134,6 +134,13 @@ pub(crate) fn fps_special_facility_interact_f(
                 return None;
             }
             let obj = sim.object_type(e.type_ref(), rules)?;
+            // A transport's F is reserved for boarding. A nearby grinder must
+            // never recycle the carrier or eject its occupants on a missed aim.
+            if matches!(e.category(), EntityCategory::Unit | EntityCategory::Aircraft)
+                && obj.passengers > 0
+            {
+                return None;
+            }
             Some((e.category(), e.owner(), obj.engineer))
         })
     else {
@@ -200,6 +207,14 @@ pub(crate) fn fps_special_facility_interact_f(
     }
 
     let resolved_target = resolve_target(sim, target_id, aim_cell);
+    // Never redirect a deliberate disguise to a nearby grinder or reactor.
+    if resolved_target.and_then(|id| sim.substrate.entities.get(id))
+        .is_some_and(|target| target.category() == EntityCategory::Infantry)
+        && sim.substrate.entities.get(unit_id)
+            .and_then(|e| sim.object_type(e.type_ref(), rules)).is_some_and(|o| o.agent)
+    {
+        return FpsUnitActionOutcome::noop();
+    }
     let is_friendly_facility = |sim_ref: &Simulation, bid: u64| -> Option<(bool, bool, bool)> {
         let b = sim_ref.substrate.entities.get(bid)?;
         if b.category() != EntityCategory::Structure || !entity_is_usable(b) {
@@ -353,7 +368,7 @@ pub(crate) fn fps_special_facility_interact_f(
 }
 
 /// F interaction: engineer repair/capture, spy infiltration/disguise, C4,
-/// garrison, transport load/unload, chrono-miner harvest and Dolphin rescue.
+/// garrison, passenger boarding, chrono-miner harvest and Dolphin rescue.
 ///
 /// `target_id` is the entity under the FPS crosshair; `aim_cell` is the
 /// terrain cell under it when no entity was picked (used to resolve a
@@ -380,7 +395,7 @@ pub fn fps_allied_interact_f(
     let category = entity.category();
     let is_engineer = object.engineer;
     let is_spy = object.agent && object.infiltrate;
-    let has_c4 = object.c4;
+    let has_c4 = super::fps_specials_b::has_c4(entity, object, rules);
     let is_occupier = object.occupier;
     let passengers = object.passengers;
     let is_chrono_harvester = object.teleporter && object.harvester;
@@ -493,6 +508,42 @@ pub fn fps_allied_special_r(
 // Engineer
 // ---------------------------------------------------------------------------
 
+/// Direct-control equivalent of the BombDisarm warhead. Resolve contact
+/// at the target footprint so even a large building can be serviced from its edge.
+/// No fallback projectile and no ownership change on a failed disarm.
+pub fn fps_engineer_disarm(
+    sim: &mut Simulation,
+    actor: u64,
+    target: Option<u64>,
+    rules: &RuleSet,
+) -> Option<super::FpsInteractResult> {
+    let victim = target?;
+    let engineer = sim.substrate.entities.get(actor)?;
+    let ty = sim.object_type(engineer.type_ref(), rules)?;
+    if !ty.engineer || !entity_is_usable(engineer) || actor == victim
+        || !sim.bomb_carriers().contains(&victim)
+    {
+        return None;
+    }
+    let weapon = ty.primary().and_then(|name| rules.weapon(name))
+        .filter(|w| rules.weapon_warhead(w).is_some_and(|wh| wh.bomb_disarm))?;
+    let reach = i64::from(weapon.range_leptons.max(0));
+    let message = if !sim.bomb_detachable(victim, rules) {
+        "无法拆除此炸弹"
+    } else if !within_reach(sim, rules, actor, victim, reach * reach) {
+        "靠近目标后再拆弹"
+    } else {
+        Simulation::bomb_defuse(&mut sim.substrate, &mut sim.bombs, &mut sim.sound_events, victim);
+        sim.fps_pending_infantry_fire = Some(actor);
+        "炸弹已拆除"
+    };
+    Some(super::FpsInteractResult {
+        consumed: true,
+        message: Some(message.to_string()),
+        ..Default::default()
+    })
+}
+
 fn engineer_interact(
     sim: &mut Simulation,
     unit_id: u64,
@@ -554,8 +605,7 @@ fn engineer_interact(
             overlay_registry,
             effects,
         ) {
-            return FpsUnitActionOutcome::done("工程师已进入多功能步兵车")
-                .with_tracer(entity_tracer(sim, unit_id, target_id));
+            return FpsUnitActionOutcome::done("工程师已进入多功能步兵车");
         }
         return FpsUnitActionOutcome {
             consumed: true,
@@ -596,7 +646,6 @@ fn engineer_interact(
                 .and_then(|entity| sim.object_type(entity.type_ref(), rules))
                 .is_some_and(|object| object.bridge_repair_hut);
             if bridge_hut {
-                let tracer = entity_tracer(sim, unit_id, target_id);
                 match crate::sim::world::bridge_orchestrator::repair_from_engineer(
                     sim,
                     rules,
@@ -605,7 +654,7 @@ fn engineer_interact(
                 ) {
                     Ok(true) => {
                         consume_entity(sim, unit_id, rules, overlay_registry, effects);
-                        FpsUnitActionOutcome::done("工程师已修复桥梁").with_tracer(tracer)
+                        FpsUnitActionOutcome::done("工程师已修复桥梁")
                     }
                     Ok(false) => FpsUnitActionOutcome::done("桥梁无需维修"),
                     Err(_) => FpsUnitActionOutcome {
@@ -615,10 +664,9 @@ fn engineer_interact(
                     },
                 }
             } else {
-                let tracer = entity_tracer(sim, unit_id, target_id);
                 crate::sim::production::engineer_repair(sim, rules, target_id);
                 consume_entity(sim, unit_id, rules, overlay_registry, effects);
-                FpsUnitActionOutcome::done("工程师已修复建筑").with_tracer(tracer)
+                FpsUnitActionOutcome::done("工程师已修复建筑")
             }
         }
         EngineerBuildingAction::Repair(false) => FpsUnitActionOutcome::done("建筑无需维修"),
@@ -627,11 +675,10 @@ fn engineer_interact(
             else {
                 return FpsUnitActionOutcome::noop();
             };
-            let tracer = entity_tracer(sim, unit_id, target_id);
             sim.announce_building_capture(target_id, capture_owner, rules);
             sim.change_owner_with_rules(target_id, capture_owner, rules, overlay_registry, effects);
             consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome::done("工程师已占领建筑").with_tracer(tracer)
+            FpsUnitActionOutcome::done("工程师已占领建筑")
         }
         EngineerBuildingAction::Damage if rules.ares_form() => {
             let (strength, share) = sim
@@ -658,12 +705,11 @@ fn engineer_interact(
                     effects,
                 );
             }
-            let tracer = entity_tracer(sim, unit_id, target_id);
             consume_entity(sim, unit_id, rules, overlay_registry, effects);
             FpsUnitActionOutcome {
                 consumed: true,
                 message: Some("工程师已破坏建筑".to_string()),
-                tracer,
+                tracer: None,
                 new_attached_id: None,
                 target_damage: (damage > 0).then_some((target_id, damage, damage >= strength)),
             }
@@ -679,9 +725,8 @@ fn engineer_interact(
                 .unwrap_or(actor_owner);
             sim.announce_building_capture(target_id, capture_owner, rules);
             sim.change_owner_with_rules(target_id, capture_owner, rules, overlay_registry, effects);
-            let tracer = entity_tracer(sim, unit_id, target_id);
             consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome::done("工程师已占领建筑").with_tracer(tracer)
+            FpsUnitActionOutcome::done("工程师已占领建筑")
         }
         EngineerBuildingAction::NoEnter => FpsUnitActionOutcome {
             consumed: true,
@@ -771,20 +816,14 @@ fn spy_interact(
     }
 
     if target_category == EntityCategory::Infantry {
-        if allied {
-            return FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("不能伪装成己方步兵".to_string()),
-                ..FpsUnitActionOutcome::default()
-            };
+        // The worn uniform follows the chosen infantryman's actual or apparent
+        // house. Only building infiltration above is restricted to enemies.
+        if unit_id == target_id || !sim.substrate.entities.get(target_id).is_some_and(entity_is_usable) {
+            return FpsUnitActionOutcome::done("请选择另一名存活的步兵");
         }
-        if !within_reach(sim, rules, unit_id, target_id, REACH_4_0_CELLS_SQ) {
-            return FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("距离目标太远".to_string()),
-                ..FpsUnitActionOutcome::default()
-            };
-        }
+        // MakeupKit Range=-2 applies across the map. The camera already
+        // checks the viewer's fog when picking the infantryman. Only the
+        // building branch above requires physical proximity.
         // `InfantryClass::DisguiseAs @ 0x00522700`: the spy wears the
         // target infantryman's own disguise (or its type and owner).
         sim.disguise_as(unit_id, Some(target_id), true, rules);
@@ -796,7 +835,6 @@ fn spy_interact(
             .is_some_and(|disguise| disguise.is_disguised());
         return if disguised {
             FpsUnitActionOutcome::done("间谍已取得伪装")
-                .with_tracer(entity_tracer(sim, unit_id, target_id))
         } else {
             FpsUnitActionOutcome {
                 consumed: true,
@@ -816,6 +854,10 @@ fn spy_interact(
 // ---------------------------------------------------------------------------
 // SEAL / Tanya
 // ---------------------------------------------------------------------------
+
+pub(super) fn c4_in_reach(sim: &Simulation, rules: &RuleSet, actor: u64, building: u64) -> bool {
+    within_reach(sim, rules, actor, building, REACH_2_5_CELLS_SQ)
+}
 
 fn c4_interact(
     sim: &mut Simulation,
@@ -936,23 +978,15 @@ fn c4_interact(
             ..FpsUnitActionOutcome::default()
         };
     }
-    if !within_reach(sim, rules, unit_id, target_id, REACH_2_5_CELLS_SQ) {
+    if !c4_in_reach(sim, rules, unit_id, target_id) {
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("距离目标太远".to_string()),
             ..FpsUnitActionOutcome::default()
         };
     }
-    // The FPS press is the arrival: stand the saboteur on the nearest
-    // foundation cell and let `fps_plant_c4` run the per-cell owner.
-    let Some(cell) = nearest_foundation_cell(sim, rules, unit_id, target_id) else {
-        return FpsUnitActionOutcome {
-            consumed: true,
-            message: Some("找不到可安放 C4 的位置".to_string()),
-            ..FpsUnitActionOutcome::default()
-        };
-    };
-    move_to_cell(sim, unit_id, cell);
+    // Native planters walk onto the foundation; a Chrono Commando stays
+    // outside. Let the shared plant path choose the appropriate arrival.
     if sim.fps_plant_c4(unit_id, target_id, rules, overlay_registry, effects) {
         FpsUnitActionOutcome::done("C4 已安放").with_tracer(entity_tracer(sim, unit_id, target_id))
     } else {
@@ -1071,32 +1105,35 @@ fn transport_interact(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> FpsUnitActionOutcome {
-    // NightHawk: land first, then load nearby infantry or take back off on F
-    // (R / G remain available to unload passengers without grounding the craft forever).
-    if type_name == "SHAD" && !sim.fps_air_landed() {
+    // Helicopters keep the existing landing / untargeted takeoff control.
+    // An attempted pickup (even if it fails) leaves a grounded craft in place.
+    let helicopter = matches!(type_name, "SHAD" | "HIND");
+    if helicopter && !sim.fps_air_landed() {
         sim.set_fps_air_landed(true);
-        return FpsUnitActionOutcome::done("夜鹰已降落");
+        return FpsUnitActionOutcome::done("运输直升机已降落");
     }
-    let allows_vehicles = type_name == "LCRF";
-    let cargo_count = sim
-        .substrate
-        .entities
-        .get(unit_id)
-        .and_then(|carrier| carrier.passenger_role().cargo())
-        .map_or(0, |cargo| cargo.count());
-
-    // Aimed passenger first, then a nearby one when the hold is empty.
-    let aimed = target_id.filter(|&target| {
-        target != unit_id
-            && eligible_passenger(sim, rules, unit_id, target, allows_vehicles)
-            && within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ)
-    });
-    let candidate = aimed.or_else(|| {
-        if cargo_count > 0 {
-            return None;
+    let allows_vehicles = matches!(type_name, "LCRF" | "SAPC" | "YHVR" | "YAPC");
+    let cargo = sim.substrate.entities.get(unit_id).and_then(|e| e.passenger_role().cargo());
+    let loaded = cargo.is_some_and(|c| c.count() > 0);
+    let full = cargo.is_some_and(|c| c.total_size() >= c.capacity() as i32);
+    let candidate = if let Some(target) = target_id {
+        if full {
+            return FpsUnitActionOutcome::done("载具已满");
         }
+        if target == unit_id || !eligible_passenger(sim, rules, unit_id, target, allows_vehicles) {
+            return FpsUnitActionOutcome::done("目标无法登车");
+        }
+        if !within_reach(sim, rules, unit_id, target, REACH_4_0_CELLS_SQ) {
+            return FpsUnitActionOutcome::done("请靠近乘客后再装载");
+        }
+        Some(target)
+    } else if helicopter && loaded {
+        None
+    } else if full {
+        return FpsUnitActionOutcome::done("载具已满");
+    } else {
         nearest_eligible_passenger(sim, rules, unit_id, allows_vehicles, REACH_3_5_CELLS_SQ)
-    });
+    };
     if let Some(passenger) = candidate {
         let arm = if sim
             .substrate
@@ -1127,28 +1164,12 @@ fn transport_interact(
         };
     }
 
-    if type_name == "SHAD" {
+    if helicopter {
         sim.set_fps_air_landed(false);
-        return FpsUnitActionOutcome::done("夜鹰已升空");
+        return FpsUnitActionOutcome::done("运输直升机已升空");
     }
-
-    if cargo_count > 0 {
-        let unloaded = transport_unload_all(sim, unit_id, rules, overlay_registry, effects);
-        return if unloaded > 0 {
-            FpsUnitActionOutcome::done(format!("已卸载 {unloaded} 名乘客"))
-        } else {
-            FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("当前没有安全的卸载位置".to_string()),
-                ..FpsUnitActionOutcome::default()
-            }
-        };
-    }
-    FpsUnitActionOutcome {
-        consumed: true,
-        message: None,
-        ..FpsUnitActionOutcome::default()
-    }
+    // F never routes to unload, including an occupied hold with no candidate.
+    FpsUnitActionOutcome::done("附近没有可装载的乘客")
 }
 
 fn eligible_passenger(
@@ -1165,6 +1186,7 @@ fn eligible_passenger(
         return false;
     };
     if !entity_is_usable(passenger)
+        || sim.is_network_hero(passenger_id)
         || passenger.passenger_role().is_inside_transport()
         || passenger.passenger_role().is_transport()
     {
@@ -1803,50 +1825,13 @@ pub fn fps_step_mirage_disguise(
     is_firing: bool,
     rules: &RuleSet,
 ) {
-    let Some((category, can_disguise, disguise_when_still, already)) =
-        sim.substrate.entities.get(unit_id).and_then(|entity| {
-            let object = sim.object_type(entity.type_ref(), rules)?;
-            Some((
-                entity.category(),
-                object.can_disguise,
-                object.disguise_when_still,
-                entity
-                    .seldom.disguise
-                    .as_ref()
-                    .is_some_and(|disguise| disguise.is_disguised()),
-            ))
-        })
-    else {
-        return;
-    };
-    if category != EntityCategory::Unit || !(can_disguise || disguise_when_still) {
-        return;
-    }
-    let frame = sim.session.binary_frame();
-    if is_moving || is_firing {
-        if let Some(disguise) = sim
-            .substrate
-            .entities
-            .get_mut(unit_id)
-            .and_then(|entity| entity.seldom.disguise.as_mut())
-        {
-            disguise.clear_unit();
-        }
-        return;
-    }
-    if already || rules.general.default_mirage_disguises.is_empty() {
-        return;
-    }
-    let last = rules.general.default_mirage_disguises.len() - 1;
-    let picked = sim.scenario_rng.next_range_i32_inclusive(0, last as i32) as usize;
-    let disguise_type = sim
-        .interner
-        .intern(&rules.general.default_mirage_disguises[picked]);
-    sim.substrate.entities.note_look(unit_id);
-    if let Some(entity) = sim.substrate.entities.get_mut(unit_id) {
-        entity
-            .disguise_mut(frame)
-            .acquire(frame, Some(disguise_type), None);
+    // Share the RTS tree pick, reveal timer and adjacent-infantry checks.
+    // A second independent pick bypasses the timer and changes trees every
+    // tick while the RTS pass is trying to keep the vehicle exposed.
+    if let Err(cause) = sim.update_unit_disguise_with_pilot(
+        unit_id, rules, Some(is_moving || is_firing),
+    ) {
+        log::debug!("Piloted Unit {unit_id} could not update camouflage: {cause}");
     }
 }
 
@@ -2661,6 +2646,7 @@ Value=25
 9=CARRIER
 10=AMCV
 11=MGTK
+12=BFRT
 [AircraftTypes]
 0=ORCA
 1=HORNET
@@ -2718,6 +2704,12 @@ Speed=6
 Passengers=1
 SizeLimit=1
 Gunner=yes
+[BFRT]
+Strength=600
+Speed=4
+Passengers=5
+SizeLimit=2
+OpenTopped=yes
 [LCRF]
 Strength=400
 Armor=light
@@ -2876,9 +2868,11 @@ Range=5
 Projectile=Invisible
 Warhead=SA
 [Sonic]
-Damage=100
+Damage=4
+AmbientDamage=10
+IsSonic=yes
 ROF=60
-Range=10
+Range=6
 Projectile=Invisible
 Warhead=SA
 [Squid]
@@ -3060,6 +3054,42 @@ Warhead=SA
     }
 
     #[test]
+    fn spy_can_copy_friendly_infantry_without_entering_a_friendly_building() {
+        let (mut sim, rules, registry) = scene();
+        let spy = spawn(&mut sim, &rules, "SPY", "Americans", 10, 10);
+        let gi = spawn(&mut sim, &rules, "GI", "Americans", 12, 10);
+        let response = sim.fps_handle_interact_f(spy, Some(gi), None, false, &rules,
+            Some(&registry), &mut FrameEffects::default());
+        assert!(response.consumed && response.tracer.is_none());
+        let mask = sim.substrate.entities.get(spy).unwrap().seldom.disguise.as_ref().unwrap();
+        assert_eq!(mask.type_id(), Some(sim.substrate.entities.get(gi).unwrap().type_ref()));
+        assert_eq!(mask.house(), Some(sim.substrate.entities.get(gi).unwrap().owner()));
+        let refinery = spawn(&mut sim, &rules, "GAREFN", "Americans", 11, 12);
+        sim.fps_handle_interact_f(spy, Some(refinery), None, false, &rules, Some(&registry),
+            &mut FrameEffects::default());
+        assert!(!is_consumed(&sim, spy));
+    }
+
+    #[test]
+    fn spy_copies_distant_infantry_but_cannot_infiltrate_at_that_distance() {
+        let (mut sim, rules, registry) = scene();
+        let spy = spawn(&mut sim, &rules, "SPY", "Americans", 10, 10);
+        let foe = spawn(&mut sim, &rules, "GI", "Russians", 24, 19);
+        let refinery = spawn(&mut sim, &rules, "GAREFN", "Russians", 22, 22);
+        let act = |sim: &mut Simulation, tid| {
+            sim.fps_handle_interact_f(
+                spy, Some(tid), None, false, &rules, Some(&registry), &mut FrameEffects::default(),
+            )
+        };
+        assert!(act(&mut sim, foe).consumed);
+        let mask = sim.entities().get(spy).unwrap().seldom.disguise.as_ref().unwrap();
+        assert_eq!(mask.type_id(), Some(sim.entities().get(foe).unwrap().type_ref()));
+        assert_eq!(mask.house(), Some(sim.entities().get(foe).unwrap().owner()));
+        assert!(act(&mut sim, refinery).consumed);
+        assert!(!is_consumed(&sim, spy));
+    }
+
+    #[test]
     fn spy_takes_an_enemy_infantrymans_disguise() {
         let (mut sim, rules, registry) = scene();
         let spy = spawn(&mut sim, &rules, "SPY", "Americans", 10, 10);
@@ -3074,6 +3104,10 @@ Warhead=SA
             &mut FrameEffects::default(),
         );
         assert!(outcome.consumed, "{outcome:?}");
+        assert!(outcome.tracer.is_none());
+        sim.set_fps_controlled_entity(Some(spy));
+        sim.set_fps_direct_move(Some((0.12, 0.0, 0)));
+        sim.set_fps_direct_move(None);
         let russian = sim.interner.intern("Russians");
         let spy = sim.substrate.entities.get(spy).expect("spy survives");
         assert!(
@@ -3161,6 +3195,47 @@ Warhead=SA
             1
         );
         assert!(is_consumed(&sim, gi));
+    }
+
+    #[test]
+    fn transport_f_keeps_the_first_four_when_a_fifth_is_far_or_the_hold_is_full() {
+        for kind in ["BFRT", "LCRF"] {
+            let (mut sim, rules, registry) = scene();
+            let carrier = spawn(&mut sim, &rules, kind, "Americans", 10, 10);
+            sim.set_fps_controlled_entity(Some(carrier));
+            let load = |sim: &mut Simulation, target| {
+                let out = sim.fps_handle_interact_f(
+                    carrier, target, None, false, &rules, Some(&registry),
+                    &mut FrameEffects::default(),
+                );
+                assert!(out.consumed && out.new_attached_id.is_none(), "{kind}: {out:?}");
+            };
+            let cargo = |sim: &Simulation| {
+                sim.substrate.entities.get(carrier).unwrap()
+                    .passenger_role().cargo().unwrap().passengers().to_vec()
+            };
+            for x in 9..13 {
+                let pax = spawn(&mut sim, &rules, "GI", "Americans", x, 11);
+                load(&mut sim, Some(pax));
+            }
+            let four = cargo(&sim);
+            assert_eq!(four.len(), 4);
+            let fifth = spawn(&mut sim, &rules, "GI", "Americans", 20, 10);
+            load(&mut sim, Some(fifth));
+            load(&mut sim, None);
+            assert_eq!(cargo(&sim), four, "{kind}");
+            move_to_cell(&mut sim, fifth, (11, 10));
+            load(&mut sim, Some(fifth));
+            let five = cargo(&sim);
+            assert_eq!(five.len(), 5);
+            let extra = spawn(&mut sim, &rules, "GI", "Americans", 9, 10);
+            load(&mut sim, Some(extra));
+            load(&mut sim, None);
+            assert_eq!(cargo(&sim), five, "{kind}");
+            assert!(!is_consumed(&sim, extra));
+            assert_eq!(sim.toggle_fps_deploy(&rules, Some(&registry)), Ok(true));
+            assert!(cargo(&sim).is_empty());
+        }
     }
 
     #[test]
@@ -3483,6 +3558,41 @@ Warhead=SA
                 .is_some_and(|rtb| rtb.airfield_id == pad),
             "ORCA RTB tracks target airfield for flight + timed reload"
         );
+    }
+
+    #[test]
+    fn dolphin_pulse_hits_the_whole_strip_once_and_draws_one_full_wave() {
+        let (mut sim, rules, registry) = scene();
+        sim.set_fps_combat_scales(100, 100);
+        let dolphin = spawn(&mut sim, &rules, "DLPH", "Americans", 10, 10);
+        let near = spawn(&mut sim, &rules, "SUB", "Russians", 12, 10);
+        let ally = spawn(&mut sim, &rules, "SUB", "Americans", 13, 10);
+        let far = spawn(&mut sim, &rules, "SUB", "Russians", 15, 10);
+        let side = spawn(&mut sim, &rules, "SUB", "Russians", 12, 11);
+        let behind = spawn(&mut sim, &rules, "SUB", "Russians", 9, 10);
+        let beyond = spawn(&mut sim, &rules, "SUB", "Russians", 17, 10);
+        let start = [10.5, 0.4, 10.5];
+        sim.spawn_fps_bullet_with_target(
+            dolphin, Some(near), start, [1.0, -0.3, 0.0], &rules, [1.0; 3], false,
+        )
+        .expect("manual sonic shot");
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+
+        for id in [near, far] {
+            assert_eq!(sim.substrate.entities.get(id).unwrap().health.current(), 190);
+        }
+        for id in [ally, side, behind, beyond] {
+            assert_eq!(sim.substrate.entities.get(id).unwrap().health.current(), 200);
+        }
+        let events = sim.fps_impact_events();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|ev| ev.sonic));
+        let mut waves = events.iter().filter(|ev| !ev.secondary_hit);
+        let wave = waves.next().expect("one full-length wave");
+        assert_eq!(wave.start_pos, start);
+        assert_eq!(wave.hit_pos, [16.5, 0.4, 10.5]);
+        assert!(waves.next().is_none());
+        assert!(sim.fps_bullets().is_empty());
     }
 
     #[test]
@@ -3890,7 +4000,16 @@ Warhead=SA
         );
         assert!(is_consumed(&sim, gi));
 
-        // Third F with passengers onboard and no remaining nearby candidate takes off cleanly
+        // Missing the next pickup must not toggle flight or eject anyone.
+        let distant = spawn(&mut sim, &rules, "GI", "Americans", 19, 10);
+        let miss = sim.fps_handle_interact_f(
+            shad, Some(distant), None, false, &rules, Some(&registry),
+            &mut FrameEffects::default(),
+        );
+        assert!(miss.consumed && sim.fps_air_landed());
+        assert!(is_consumed(&sim, gi) && !is_consumed(&sim, distant));
+
+        // F with passengers onboard and no remaining nearby candidate takes off cleanly
         // instead of prematurely ejecting passengers or trapping the aircraft grounded.
         let takeoff_out = fps_allied_interact_f(
             &mut sim,
@@ -4096,7 +4215,8 @@ Warhead=SA
             ent.barrel_facing = Some(crate::sim::movement::FacingClass::new(0x4000, 8));
         }
         let target_facing = 0x8000_u16;
-        sim.set_fps_direct_move(Some((0.0, 1.0, target_facing)));
+        // Hold D while looking east. The hull turns independently from the camera.
+        sim.set_fps_direct_move(Some((0.0, 1.0, 0x4000)));
         let _ = sim.advance_tick(&[], Some(&rules), None, None, 15);
         let ent1 = sim.substrate.entities.get(tank).unwrap();
         let f1 = ent1.body_facing.current(sim.session.binary_frame());
@@ -4214,6 +4334,7 @@ Warhead=SA
         // Shooting at empty air well above head (rock_world_y + 0.65) must miss,
         // while shooting through the body center (rock_world_y) must connect.
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
+            launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),
             shooter_owner: americans,
@@ -4227,6 +4348,7 @@ Warhead=SA
             warhead_id: sim.interner.intern("SA"),
             color: [1.0, 0.9, 0.4],
             is_beam: false,
+            is_sonic: false,
             is_electric: false,
             is_prism: false,
             is_dog_bite: false,
@@ -4256,6 +4378,7 @@ Warhead=SA
         );
 
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
+            launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),
             shooter_owner: americans,
@@ -4269,6 +4392,7 @@ Warhead=SA
             warhead_id: sim.interner.intern("SA"),
             color: [1.0, 0.9, 0.4],
             is_beam: false,
+            is_sonic: false,
             is_electric: false,
             is_prism: false,
             is_dog_bite: false,
@@ -4508,7 +4632,8 @@ Warhead=SA
 
         let tank = spawn(&mut sim, &rules, "MTNK", "Americans", 15, 15);
         sim.take_fps_unit_control(tank, &rules);
-        sim.set_fps_direct_move(Some((1.0, 0.0, 0)));
+        sim.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0x4000, 0);
+        sim.set_fps_direct_move(Some((1.0, 0.0, 0x4000)));
 
         for _ in 0..45 {
             sim.step_fps_direct_control_with_effects(

@@ -1,0 +1,665 @@
+//! Network skirmish crews ride the existing ordered sender -> House mapping.
+//! Only synchronized records change pilots. Viewers and camera state never
+//! enter the roster, the cooldown clock, AI decisions or damage scaling.
+use super::{FrameEffects, Simulation, player_rts::PlayerRts};
+use crate::rules::{overlay_types::OverlayTypeRegistry, ruleset::RuleSet};
+use crate::sim::{
+    command::CommandEnvelope, intern::InternedId, scenario_bootstrap::NormalizedSkirmishSlot,
+};
+use crate::skirmish_launch::{CoopOptions, SkirmishLaunchSession};
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+const FRAMES_PER_SECOND: u64 = 15;
+
+#[derive(Clone, Hash)]
+struct Seat {
+    owner: InternedId,
+    pilot: bool,
+    ready_at: u64,
+    retired: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct NetworkCrew {
+    options: Option<CoopOptions>,
+    cooldown_hz: u16,
+    seats: BTreeMap<i8, Seat>,
+    heroes: BTreeMap<u64, i8>,
+    // An ordered cell move temporarily gives steering to the pathfinder.
+    // Keep possession, combat bonuses and AI exclusion intact on every peer.
+    pub(super) paths: BTreeMap<u64, [i32; 2]>,
+    pub(super) operators: BTreeMap<InternedId, PlayerRts>,
+    pub(super) orders: Vec<CommandEnvelope>,
+    pub(super) planning_for: Option<InternedId>,
+}
+
+impl Simulation {
+    /// Map-authored missions bind all admitted participants to the existing
+    /// Player House. Reuse the skirmish driver's synchronized crew state.
+    pub(crate) fn install_campaign_crew(
+        &mut self,
+        owner: InternedId,
+        pilots: &[bool],
+        ai: Option<crate::skirmish_launch::AiDifficulty>,
+        options: CoopOptions,
+    ) {
+        let mut crew = NetworkCrew {
+            options: Some(options),
+            ..Default::default()
+        };
+        for (source, &pilot) in pilots.iter().enumerate() {
+            crew.seats.insert(
+                source as i8,
+                Seat { owner, pilot, ready_at: 0, retired: false },
+            );
+        }
+        if let Some(level) = ai {
+            crew.operators.insert(owner, PlayerRts::network_operator(owner, level));
+        }
+        self.crew = crew;
+    }
+
+    pub(crate) fn install_network_crew(
+        &mut self,
+        launch: &SkirmishLaunchSession,
+        slots: &[NormalizedSkirmishSlot],
+    ) {
+        let roles = match launch.network_crew() {
+            Ok(roles) => roles,
+            Err(reason) => {
+                log::warn!("Invalid crew assignment: {reason}");
+                return;
+            }
+        };
+        let mut crew = NetworkCrew {
+            options: Some(launch.options.host_rules.coop),
+            ..Default::default()
+        };
+        for slot in slots.iter().filter(|s| s.is_human && !s.observer) {
+            let Some(owner) = self.interner.get(&slot.owner_name) else {
+                continue;
+            };
+            for controller in &slot.controllers {
+                let (row, pilot, ai) = roles[controller.human_index];
+                crew.seats.insert(
+                    controller.source,
+                    Seat {
+                        owner,
+                        pilot,
+                        ready_at: 0,
+                        retired: false,
+                    },
+                );
+                if ai {
+                    crew.operators
+                        .entry(owner)
+                        .or_insert_with(|| PlayerRts::network_operator(owner, launch.crew_difficulty(row)));
+                }
+            }
+        }
+        self.crew = crew;
+    }
+
+    pub fn network_crew_active(&self) -> bool {
+        self.crew.options.is_some()
+    }
+
+    pub fn network_hero_settings(&self) -> Option<CoopOptions> {
+        self.crew.options
+    }
+
+    pub fn network_ai_operator(&self, owner: InternedId) -> bool {
+        self.crew.planning_for == Some(owner) || self.crew.operators.contains_key(&owner)
+    }
+
+    pub fn network_fps_source(&self, source: i8) -> bool {
+        self.crew
+            .seats
+            .get(&source)
+            .is_some_and(|s| s.pilot && !s.retired)
+    }
+
+    pub fn network_local_fps_source(&self) -> Option<i8> {
+        self.local_admitted_command_source()
+            .filter(|&src| self.network_fps_source(src))
+    }
+
+    pub fn network_pilot_actor(&self, source: i8) -> Option<u64> {
+        self.fps_possessed_peers
+            .get(&source)
+            .copied()
+            .filter(|id| self.crew.heroes.get(id) == Some(&source))
+    }
+
+    pub(super) fn crew_clock_hz(&self) -> u16 {
+        self.session.network_command_timing().map(|t| t.frames_per_second())
+            .filter(|&rate| rate > 0).unwrap_or(FRAMES_PER_SECOND as u16)
+    }
+
+    pub fn network_cooldown_seconds(&self, source: i8) -> u32 {
+        self.network_pilot_cooldown(source).div_ceil(u32::from(self.crew_clock_hz()))
+    }
+
+    pub fn network_pilot_cooldown(&self, source: i8) -> u32 {
+        self.crew.seats.get(&source).map_or(0, |seat| {
+            seat.ready_at.saturating_sub(self.session.tick()) as u32
+        })
+    }
+
+    pub fn network_tactical_move(&self, id: u64) -> bool {
+        self.crew.paths.contains_key(&id)
+    }
+
+    /// Only direct input owns weapons in 3D. A retained F3 claim keeps
+    /// its bonuses and AI exclusion while native missions steer and fire.
+    #[inline]
+    pub(crate) fn fps_owns_steering(&self, id: u64) -> bool {
+        self.directly_piloted(id) && !self.network_tactical_move(id)
+    }
+
+    /// Scale only a positive maximum. Native minimum range, obstruction,
+    /// projectile arc and special range sentinels still belong to InRange.
+    pub(crate) fn pilot_tactical_range(&self, id: u64, base: i32) -> i32 {
+        if base <= 0 || !self.network_tactical_move(id) { return base; }
+        let percent = self.network_hero_settings().map_or(100, |opts| opts.range_percent);
+        ((i64::from(base) * i64::from(percent) + 50) / 100).min(i64::from(i32::MAX)) as i32
+    }
+
+    pub(crate) fn pilot_tactical_rearm(&self, id: u64, frames: i32) -> i32 {
+        if frames > 0 && self.network_tactical_move(id) {
+            ((frames as f32 / self.fps_rof_mult()).round() as i32).max(1)
+        } else {
+            frames
+        }
+    }
+
+    pub fn is_network_hero(&self, id: u64) -> bool {
+        self.crew.heroes.contains_key(&id)
+    }
+
+    #[inline]
+    pub(crate) fn directly_piloted(&self, id: u64) -> bool {
+        self.fps_controlled_entity == Some(id) || self.is_network_hero(id)
+    }
+
+    fn crew_alive(&self, owner: InternedId) -> bool {
+        self.houses
+            .get(&owner)
+            .is_some_and(|h| !h.is_defeated() && !h.has_lost() && !h.is_to_die())
+    }
+
+    fn release_pilot(&mut self, source: i8, died: bool) {
+        let Some(old) = self.network_pilot_actor(source) else {
+            return;
+        };
+        self.retire_network_driver(source);
+        self.crew.heroes.remove(&old);
+        self.record_fps_possess(source, None);
+        let hz = u64::from(self.crew_clock_hz());
+        if died && let Some(seat) = self.crew.seats.get_mut(&source) {
+            let seconds = self.crew.options.unwrap_or_default().death_seconds;
+            seat.ready_at = self
+                .session
+                .tick()
+                .saturating_add(u64::from(seconds) * hz);
+        }
+    }
+
+    /// A conversion is not a kill. A yard goes back to RTS; a Slave Miner
+    /// and its refinery remain the same pilot's unit through both conversions.
+    /// Only the successful placement owner knows the exact successor id.
+    pub(super) fn handoff_deployed_actor(&mut self, old: u64, new: u64, rules: &RuleSet) {
+        if !self.directly_piloted(old) {
+            return;
+        }
+        let retained = self.substrate.entities.get(old).zip(self.substrate.entities.get(new))
+            .is_some_and(|(source, destination)| {
+                source.owner() == destination.owner() && destination.is_live_on_map()
+                    && [source, destination].iter().any(|e| {
+                        self.object_type(e.type_ref(), rules).is_some_and(|ty|
+                            super::fps_specials_a::fps_is_deployed_miner_building(ty, rules))
+                    })
+            });
+        if let Some(&source) = self.crew.heroes.get(&old) {
+            self.retire_network_driver(source);
+            self.crew.heroes.remove(&old);
+            if retained {
+                self.crew.heroes.insert(new, source);
+            }
+            self.record_fps_possess(source, retained.then_some(new));
+        } else if self.fps_controlled_entity == Some(old) {
+            self.set_fps_controlled_entity(retained.then_some(new));
+        }
+    }
+
+    pub(super) fn retire_crew_source(&mut self, source: i8) {
+        self.release_pilot(source, false);
+        let Some(seat) = self.crew.seats.get_mut(&source) else {
+            return;
+        };
+        seat.retired = true;
+        let owner = seat.owner;
+        // A surviving squad must still have exactly one operator after its
+        // commander disconnects. The last departure follows normal defeat.
+        if !self
+            .crew
+            .seats
+            .values()
+            .any(|s| s.owner == owner && !s.retired)
+        {
+            self.crew.operators.remove(&owner);
+            self.crew.orders.retain(|c| c.owner != owner);
+        } else if !self
+            .crew
+            .seats
+            .values()
+            .any(|s| s.owner == owner && !s.pilot && !s.retired)
+        {
+            self.crew
+                .operators
+                .entry(owner)
+                .or_insert_with(|| PlayerRts::network_operator(owner, crate::skirmish_launch::AiDifficulty::Hard));
+        }
+    }
+
+    pub(super) fn prune_network_possessions(&mut self) {
+        // Rebase only on shared timing transitions, never on local render FPS.
+        let hz = self.crew_clock_hz();
+        let old = self.crew.cooldown_hz;
+        if old != hz {
+            let now = self.session.tick();
+            if old != 0 {
+                for seat in self.crew.seats.values_mut().filter(|s| s.ready_at > now) {
+                    let ticks = (seat.ready_at - now).saturating_mul(u64::from(hz));
+                    seat.ready_at = now.saturating_add(ticks.div_ceil(u64::from(old)));
+                }
+            }
+            self.crew.cooldown_hz = hz;
+        }
+        // Defer removal until after the ordered iteration. Death or capture
+        // in the same frame as a release must not bypass the penalty.
+        let mut expired = Vec::new();
+        for (&id, &source) in &self.crew.heroes {
+            let owner = self.crew.seats[&source].owner;
+            if !self.crew_alive(owner)
+                || !self.substrate.entities.get(id).is_some_and(|e| {
+                    e.owner() == owner && e.is_live_on_map() && !e.death.is_dying()
+                })
+            {
+                expired.push(source);
+            }
+        }
+        for source in expired {
+            self.release_pilot(source, true);
+        }
+    }
+
+    /// Shared by the ghost preview and the authoritative claim. A cooldown
+    /// delays the claim, but a pilot can still inspect a potential next unit.
+    pub fn network_pilot_candidate(&self, source: i8, id: u64) -> bool {
+        let Some(seat) = self.crew.seats.get(&source) else { return false };
+        seat.pilot && !seat.retired && !self.is_network_hero(id)
+            && self.substrate.entities.get(id).is_some_and(|unit| {
+                unit.owner() == seat.owner
+                    && unit.category() != crate::map::entities::EntityCategory::Structure
+                    && unit.is_live_on_map()
+                    && !unit.death.is_dying()
+                    && unit.seldom.spawn_owner_id.owner().is_none()
+                    && !unit.lift.swap_active()
+            })
+    }
+
+    pub(super) fn apply_network_possession(
+        &mut self,
+        source: i8,
+        owner: InternedId,
+        entity_id: Option<u64>,
+    ) -> bool {
+        self.prune_network_possessions();
+        if !self
+            .crew
+            .seats
+            .get(&source)
+            .is_some_and(|s| s.pilot && !s.retired && s.owner == owner)
+            || !self.crew_alive(owner)
+        {
+            return false;
+        }
+        let current = self.network_pilot_actor(source);
+        if current == entity_id {
+            return true;
+        }
+        let Some(id) = entity_id else {
+            // A release is always allowed. It never shortens an outstanding timer.
+            self.release_pilot(source, false);
+            return true;
+        };
+        if self.network_pilot_cooldown(source) > 0 || !self.network_pilot_candidate(source, id) {
+            return false;
+        }
+        if let Some(previous) = current {
+            self.retire_network_driver(source);
+            self.crew.heroes.remove(&previous);
+        }
+        self.crew.heroes.insert(id, source);
+        self.record_fps_possess(source, Some(id));
+        let cd = self.crew.options.unwrap_or_default().switch_seconds;
+        let hz = u64::from(self.crew_clock_hz());
+        if let Some(seat) = self.crew.seats.get_mut(&source) {
+            seat.ready_at = self
+                .session
+                .tick()
+                .saturating_add(u64::from(cd) * hz);
+        }
+        true
+    }
+
+    pub(crate) fn network_hero_damage(&self, attacker: u64, target: u64, damage: i32) -> i32 {
+        let Some(opts) = self.crew.options else {
+            return damage;
+        };
+        if damage <= 0 || self.crew.heroes.is_empty() {
+            return damage;
+        }
+        let heroic_source = self.is_network_hero(attacker)
+            || self
+                .substrate
+                .entities
+                .get(attacker)
+                .and_then(|e| e.seldom.spawn_owner_id.owner())
+                .is_some_and(|id| self.is_network_hero(id));
+        let offense = if heroic_source {
+            i64::from(opts.damage_percent)
+        } else {
+            100
+        };
+        let remaining = if self.is_network_hero(target) {
+            100 - i64::from(opts.armor_percent)
+        } else {
+            100
+        };
+        ((i64::from(damage) * offense * remaining + 5000) / 10000).clamp(1, i64::from(i32::MAX))
+            as i32
+    }
+
+    // Deterministic AI runs on all peers. Its orders must never be copied to
+    // the local player's outbound network queue or attributed to a pilot.
+    pub(super) fn execute_crew_orders(
+        &mut self,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) {
+        let mut orders = std::mem::take(&mut self.crew.orders);
+        for cmd in orders.drain(..) {
+            use crate::sim::command::Command;
+            let actor = match cmd.payload {
+                Command::Stop { entity_id } | Command::DeployMcv { entity_id } => Some(entity_id),
+                _ => cmd.payload.megamission_actor(),
+            };
+            if !self.crew_alive(cmd.owner)
+                || !self.network_ai_operator(cmd.owner)
+                || actor.is_some_and(|id| self.is_network_hero(id)
+                        || self.crew.operators.get(&cmd.owner).is_some_and(|ai| ai.walking_for_player(id)))
+            {
+                continue;
+            }
+            let name = self.interner.resolve(cmd.owner).to_owned();
+            self.apply_command_with_overlays(None, &name, &cmd.payload, rules, registry, effects);
+        }
+        self.crew.orders = orders;
+    }
+
+    pub(crate) fn crew_checksum(&self) -> Option<u64> {
+        if self.crew.seats.values().all(|s| !s.pilot) {
+            return None;
+        }
+        let mut h = crate::util::state_hasher::StateHasher::new();
+        self.hash_network_crew(&mut h);
+        Some(h.finish())
+    }
+
+    pub(super) fn hash_network_crew(&self, h: &mut impl Hasher) {
+        let Some(opts) = self.crew.options else {
+            return;
+        };
+        // Hash resolved ownership rather than local-first lobby vector indices.
+        opts.damage_percent.hash(h);
+        opts.armor_percent.hash(h);
+        opts.rof_percent.hash(h);
+        opts.range_percent.hash(h);
+        opts.switch_seconds.hash(h);
+        opts.death_seconds.hash(h);
+        self.crew.cooldown_hz.hash(h);
+        self.crew.seats.hash(h);
+        self.crew.heroes.hash(h);
+        self.crew.paths.hash(h);
+        for (owner, driver) in &self.crew.operators {
+            owner.hash(h);
+            driver.hash_network_operator(h);
+        }
+        if !self.crew.orders.is_empty() {
+            if let Ok(bytes) = crate::util::save_codec::serialize(&self.crew.orders) {
+                bytes.hash(h);
+            }
+        }
+        self.network_inputs_hash().hash(h);
+    }
+}
+
+#[cfg(all(test, tests_sim_world_c_o))]
+mod tests {
+    use super::*;
+    use crate::sim::house_state::HouseState;
+
+    #[test]
+    fn network_fixed_gun_aligns_before_a_shot_without_firing_or_moving() {
+        use crate::sim::command::FpsInput;
+        let (mut world,rules,registry)=crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[VehicleTypes]\n0=TNKD\n[TNKD]\nStrength=300\nSpeed=5\nROT=6\nTurret=no\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n");
+        let owner=world.interner.intern("Americans");
+        world.houses.register(HouseState::new(owner,0,None,true,0,10));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.crew.options=Some(CoopOptions::default());
+        world.crew.seats.insert(0,Seat{owner,pilot:true,ready_at:0,retired:false});
+        let actor=world.spawn_object("TNKD",owner,15,15,0,&rules).unwrap();
+        assert!(world.apply_network_possession(0,owner,Some(actor)));
+        world.substrate.entities.get_mut(actor).unwrap().body_facing.snap(0,0);
+        let heading=|sim:&Simulation|sim.entities().get(actor).unwrap().body_facing.current(sim.session.binary_frame());
+        let mut other=world.clone();
+        for sim in [&mut world,&mut other] {
+            let aim=FpsInput::AimMove{x:0.,z:0.,facing:0x8000};
+            let record=aim.encode(0,10,actor).unwrap();
+            let (_,input)=FpsInput::decode(&record).unwrap();
+            assert!(sim.apply_network_input(0,actor,input,&rules,Some(&registry),&mut FrameEffects::empty()));
+            for _ in 0..32 {sim.step_network_drivers(&rules,Some(&registry),&mut FrameEffects::empty());}
+            assert_eq!(heading(sim),0x8000);
+            assert!(sim.fps_bullets.is_empty());
+            assert_eq!(sim.entities().get(actor).unwrap().position.rx(),15);
+            let look=FpsInput::Move{x:0.,z:0.,facing:0x4000};
+            assert!(sim.apply_network_input(0,actor,look,&rules,Some(&registry),&mut FrameEffects::empty()));
+            sim.step_network_drivers(&rules,Some(&registry),&mut FrameEffects::empty());
+            assert_eq!(heading(sim),0x8000);
+            // W updates the simulated heading through ordinary Move on each
+            // peer, even without a trigger or a second input record.
+            let forward = FpsInput::Move { x: 1., z: 0., facing: 0x4000 };
+            assert!(sim.apply_network_input(0, actor, forward, &rules, Some(&registry), &mut FrameEffects::empty()));
+            sim.step_network_drivers(&rules, Some(&registry), &mut FrameEffects::empty());
+            assert!((0x4000..0x8000).contains(&heading(sim)));
+            for _ in 0..24 {
+                sim.step_network_drivers(&rules, Some(&registry), &mut FrameEffects::empty());
+            }
+            assert_eq!(heading(sim), 0x4000);
+            assert!(sim.fps_bullets.is_empty());
+        }
+        assert_eq!(world.state_hash(),other.state_hash());
+    }
+
+    #[test]
+    fn chrono_commando_pilot_plants_from_the_perimeter_without_firing_a_round() {
+        use crate::sim::command::FpsInput;
+        let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[InfantryTypes]\n0=CCOMAND\n[BuildingTypes]\n0=LAB\n\
+             [CCOMAND]\nStrength=100\nSpeed=5\nTeleporter=yes\nPrimary=ChronoMP5\nSecondary=FakeC4\n\
+             [ChronoMP5]\nDamage=20\nROF=20\n[FakeC4]\nDamage=5000\nROF=10\nRange=1.5\n\
+             [LAB]\nStrength=1000\nCanC4=yes\n",
+        );
+        let owner = world.interner.intern("Americans");
+        let other = world.interner.intern("Russians");
+        world.houses.register(HouseState::new(owner, 0, None, true, 0, 10));
+        world.houses.register(HouseState::new(other, 1, None, true, 0, 20));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.session.game_options_mut_for_test().shroud = false;
+        world.session.game_options_mut_for_test().fog_of_war = false;
+        world.crew.options = Some(CoopOptions::default());
+        world.crew.seats.insert(0, Seat { owner, pilot: true, ready_at: 0, retired: false });
+        let actor = world.spawn_object("CCOMAND", owner, 15, 15, 0, &rules).unwrap();
+        let lab = world.spawn_object("LAB", other, 16, 15, 0, &rules).unwrap();
+        assert!(world.apply_network_possession(0, owner, Some(actor)));
+        let shot = FpsInput::HoldFire { target: Some(lab), point: [16.5, 0.1, 15.5], force: false };
+        assert!(world.apply_network_input(
+            0, actor, shot, &rules, Some(&registry), &mut FrameEffects::empty()
+        ));
+        let charge = world.entities().get(lab).unwrap().building.pending_c4_detonation.pending().unwrap();
+        assert_eq!(charge.source_entity_id(), Some(actor));
+        assert_eq!(world.entities().get(actor).unwrap().position.rx(), 15);
+        assert!(world.fps_bullets.is_empty());
+    }
+
+    #[test]
+    fn pilot_deploys_into_building_without_death_or_cross_seat_claim() {
+        use crate::rules::ini_parser::IniFile;
+        use crate::sim::command::FpsInput;
+        // Use the deployment fixture's clear, buildable foundation, not a
+        // cell-entry map with a synthetic bridge catalogue and overlay grid.
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+                &crate::sim::arena_fixture::clear_ground_ini(
+                "[General]\nBaseUnit=AMCV\n\
+                 [VehicleTypes]\n0=AMCV\n1=SMIN\n[BuildingTypes]\n0=GACNST\n1=YAREFN\n\
+                 [AMCV]\nStrength=450\nSpeed=5\nROT=5\nDeploysInto=GACNST\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+                 [SMIN]\nStrength=2000\nSpeed=3\nROT=5\nDeploysInto=YAREFN\nResourceGatherer=yes\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+                 [GACNST]\nConstructionYard=yes\nStrength=1000\n\
+                 [YAREFN]\nStrength=2000\nUndeploysInto=SMIN\nDeployFacing=0\n"),
+                &IniFile::from_str("[GACNST]\nFoundation=4x3\n[YAREFN]\nFoundation=2x2\n"),
+            ).unwrap();
+        let mut world = Simulation::new();
+        crate::sim::arena_fixture::flat_arena(&mut world, &rules);
+        let owner = world.interner.intern("Americans");
+        world.houses.register(HouseState::new(owner, 0, None, true, 0, 10));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.session.install_network_timing(10);
+        // The AMCV must count as a base before the first yard is complete.
+        // Otherwise the first House update defeats its crew during the turn.
+        world.session.game_options_mut_for_test().short_game = true;
+        world.crew.options = Some(CoopOptions { switch_seconds: 0, ..CoopOptions::default() });
+        world.crew.seats.insert(0, Seat { owner, pilot: true, ready_at: 0, retired: false });
+        for (name, destination, x, heading) in [("AMCV", "GACNST", 15, 0), ("SMIN", "YAREFN", 20, 128)] {
+            let actor = world.spawn_object(name, owner, x, 15, heading, &rules).unwrap();
+            assert!(world.apply_network_possession(0, owner, Some(actor)));
+            assert!(world.apply_network_input(
+                0, actor, FpsInput::Deploy, &rules, None, &mut FrameEffects::default()
+            ));
+            assert!(crate::sim::mcv_deploy::deploying(&world, actor, &rules));
+            for _ in 0..180 {
+                world.advance_tick(&[], Some(&rules), None, None, 15);
+                assert!(world.crew_alive(owner), "{name}: house defeated during conversion");
+                if world.substrate.entities.get(actor).is_none() { break; }
+            }
+            let successor = world.substrate.entities.iter_sorted().find(|(_, e)| {
+                e.owner() == owner && world.interner.resolve(e.type_ref()).eq_ignore_ascii_case(destination)
+            }).map(|(id, _)| id).unwrap_or_else(|| panic!(
+                "{name} failed to deploy at frame {}: {:?}",
+                world.session.binary_frame(),
+                world.entities().get(actor).map(|e| (
+                    e.mission.current().known(), e.mission.handler_state(),
+                    e.body_facing_dir(world.session.binary_frame()), e.seldom.mcv_deploy_pending.is_pending(),
+                ))
+            ));
+            assert!(!world.is_network_hero(actor));
+            assert_eq!(world.network_pilot_actor(0), (name == "SMIN").then_some(successor));
+            assert_eq!(world.network_pilot_cooldown(0), 0);
+        }
+    }
+
+    #[test]
+    fn first_claim_wins_and_release_cannot_skip_either_timer() {
+        let (mut world, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nSpeed=5\n",
+        );
+        let owner = world.interner.intern("Americans");
+        let other = world.interner.intern("Russians");
+        world
+            .houses
+            .register(HouseState::new(owner, 0, None, true, 0, 10));
+        world
+            .houses
+            .register(HouseState::new(other, 1, None, true, 0, 20));
+        world
+            .session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.crew.options = Some(CoopOptions::default());
+        for source in 0..3 {
+            world.crew.seats.insert(
+                source,
+                Seat {
+                    owner,
+                    pilot: source != 0,
+                    ready_at: 0,
+                    retired: false,
+                },
+            );
+        }
+        let a = world
+            .spawn_object("SOLDIER", owner, 15, 15, 0, &rules)
+            .unwrap();
+        let b = world
+            .spawn_object("SOLDIER", owner, 16, 15, 0, &rules)
+            .unwrap();
+        let enemy = world
+            .spawn_object("SOLDIER", other, 17, 15, 0, &rules)
+            .unwrap();
+        assert!(!world.network_pilot_candidate(0, a));
+        assert!(!world.network_pilot_candidate(1, enemy));
+        assert!(world.network_pilot_candidate(1, a));
+        assert!(!world.apply_network_possession(0, owner, Some(a)));
+        assert!(!world.apply_network_possession(1, owner, Some(enemy)));
+        assert!(world.apply_network_possession(1, owner, Some(a)));
+        assert!(!world.network_pilot_candidate(2, a));
+        assert!(world.network_pilot_candidate(1, b));
+        assert!(!world.apply_network_possession(2, owner, Some(a)));
+        assert_eq!(world.network_hero_damage(a, enemy, 100), 125);
+        assert_eq!(world.network_hero_damage(enemy, a, 100), 80);
+        assert_eq!(world.network_hero_damage(enemy, b, 100), 100);
+        assert_eq!(world.fps_rof_mult(), 1.5);
+        assert_eq!(world.fps_range_mult(), 2.0);
+        assert!(!world.apply_network_possession(1, owner, Some(b)));
+        assert!(world.apply_network_possession(1, owner, None));
+        assert!(!world.apply_network_possession(1, owner, Some(b)));
+        world.session.set_tick_for_test(75);
+        assert!(world.apply_network_possession(1, owner, Some(b)));
+        world
+            .substrate
+            .entities
+            .get_mut(b)
+            .unwrap()
+            .health
+            .set_for_test(0);
+        world.prune_network_possessions();
+        assert_eq!(world.network_pilot_actor(1), None);
+        assert_eq!(world.network_pilot_cooldown(1), 150);
+        world.session.set_tick_for_test(224);
+        assert!(!world.apply_network_possession(1, owner, Some(a)));
+        world.session.set_tick_for_test(225);
+        assert!(world.apply_network_possession(1, owner, Some(a)));
+        world.retire_crew_source(0);
+        assert!(world.network_ai_operator(owner));
+        world.retire_crew_source(1);
+        assert!(!world.is_network_hero(a));
+        assert!(!world.apply_network_possession(1, owner, Some(a)));
+        world.retire_crew_source(2);
+        assert!(!world.network_ai_operator(owner));
+    }
+}

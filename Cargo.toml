@@ -1,8 +1,10 @@
 [package]
-name = "vera20k"
-version = "0.4.1"
+name = "redshift-5d"
+version = "1.0.1"
+license = "GPL-3.0-only"
+default-run = "RedShift-5D"
 edition = "2024"
-description = "Vera20k Engine — a from-scratch Rust engine for Red Alert 2: Yuri's Revenge"
+description = "RedShift-5D — RTS and direct unit control in a shared 3D battlefield"
 autobins = false
 # Shipped as release builds (.github/workflows/release.yml), never on crates.io.
 publish = false
@@ -17,9 +19,12 @@ members = ["src", "gui", "services/relay-protocol", "services/relay", "android"]
 # Plain `cargo build`/`cargo test --lib` cover both crates.
 default-members = [".", "src"]
 
-# Main game client
-[[bin]]
+# Keep the internal crate name for existing engine integrations.
+[lib]
 name = "vera20k"
+
+[[bin]]
+name = "RedShift-5D"
 path = "src/main.rs"
 
 # Headless, JSON-emitting asset browser for automated callers.

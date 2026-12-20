@@ -1025,7 +1025,9 @@ pub(crate) fn show_status_notices(state: &mut AppState) {
     let delay_ms = message_delay_timeout_ms(rules.general.message_delay_minutes);
     let network =
         crate::app::match_runtime::network_match::recovery_notice(state).map(crate::i18n::tr);
+    let vote = crate::app::match_runtime::narrative_sync::radar_notice(state);
     let pause = crate::app::input::pause_menu::multiplayer_control(state)
+        .filter(|_| vote.is_none())
         .and_then(|control| control.status)
         .map(crate::i18n::tr);
     let diagnostics = &state.match_state.match_diagnostics;
@@ -1042,6 +1044,7 @@ pub(crate) fn show_status_notices(state: &mut AppState) {
     for (slot, text, timeout_ms) in [
         (NoticeSlot::Network, network, None),
         (NoticeSlot::Pause, pause, None),
+        (NoticeSlot::RadarVote, vote, None),
         (NoticeSlot::Replay, replay, replay_ms),
     ] {
         let post = text

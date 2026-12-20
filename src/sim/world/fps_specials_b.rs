@@ -97,7 +97,7 @@ pub struct FpsSpecialProfile {
     pub deploy: FpsDeployAction,
     /// `Teleporter=` or a Teleport locomotor.
     pub chrono_teleport: bool,
-    /// `C4=` (or an Ares rank ability), for target-dependent `PlantC4`.
+    /// Direct-control sabotage, including the Chrono Commando's FakeC4.
     pub c4: bool,
 }
 
@@ -108,7 +108,19 @@ pub fn fps_unit_can_chrono_teleport(object: &ObjectType) -> bool {
     object.teleporter || object.locomotor == LocomotorKind::Teleport
 }
 
-fn has_c4(entity: &GameEntity, object: &ObjectType, rules: &RuleSet) -> bool {
+/// Stock CCOMAND deliberately uses Secondary=FakeC4 instead of C4=yes.
+/// Keep this exception local to direct control; RTS uses the secondary weapon.
+fn chrono_c4(object: &ObjectType) -> bool {
+    object.id.eq_ignore_ascii_case("CCOMAND")
+        && object
+            .weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY)
+            .is_some_and(|name| name.eq_ignore_ascii_case("FakeC4"))
+}
+
+pub(super) fn has_c4(entity: &GameEntity, object: &ObjectType, rules: &RuleSet) -> bool {
+    if chrono_c4(object) {
+        return true;
+    }
     if rules.ares_form() {
         crate::sim::combat::veterancy::holds_c4(entity.veterancy.rank_kind(), object)
     } else {
@@ -168,7 +180,9 @@ pub fn fps_deploy_action(sim: &Simulation, id: u64, rules: &RuleSet) -> FpsDeplo
 
 /// Whether one live unit can use the FPS chrono-jump path.
 pub fn fps_unit_has_chrono_jump(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
-    fps_special_profile(sim, id, rules).is_some_and(|profile| profile.chrono_teleport)
+    sim.substrate.entities.get(id)
+        .and_then(|entity| sim.object_type(entity.type_ref(), rules))
+        .is_some_and(fps_unit_can_chrono_teleport)
 }
 
 /// Recovery time for one direct WASD chrono-walking step, scaled by the
@@ -275,6 +289,16 @@ pub fn fps_c4_target_admits(sim: &Simulation, saboteur: u64, target: u64, rules:
     if !has_c4(attacker, attacker_type, rules) {
         return false;
     }
+    if (chrono_c4(attacker_type) || matches!(attacker_type.id.as_str(), "SEAL" | "GHOST"))
+        && crate::sim::combat::combat_weapon::is_ally_by_object(
+            Some(&sim.house_alliances),
+            &sim.interner,
+            attacker.owner(),
+            building.owner(),
+        )
+    {
+        return false;
+    }
     if building.category() != EntityCategory::Structure
         || !building.lifecycle.object_alive()
         || building.death.is_dying()
@@ -316,6 +340,62 @@ pub fn fps_click_action(
     profile.click
 }
 
+/// Centers of the five barrel ends measured on the retail BFRT voxel mesh,
+/// in body-local VXL coordinates. Cargo order follows AlternateFLH0..4
+/// (InfantryClass::GetFLH @ 0x00523250). The original 2D offsets put the
+/// rear pair beyond the barrel ends when applied directly to the 3D mesh.
+pub fn battle_fortress_port_vxl(port: usize) -> Option<[f32; 3]> {
+    [
+        [8.28, 30.83, 19.82],
+        [8.28, -31.77, 19.82],
+        [-15.37, 30.83, 16.84],
+        [-15.37, -31.77, 16.84],
+        [35.88, -0.47, 23.29],
+    ]
+    .get(port)
+    .copied()
+}
+
+const VOXELS_PER_CELL: f32 = 30.0 * std::f32::consts::SQRT_2;
+
+/// Sample the transport at firing time, including repeat shots while moving.
+/// The driver's cached camera ray supplies the aim point only.
+fn transport_body_world(sim: &Simulation, hull: &GameEntity, rules: &RuleSet) -> glam::Mat4 {
+    use crate::map::terrain::ELEVATION_TO_WORLD;
+    use crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+    use glam::{Mat4, Vec3, Vec4};
+
+    let terrain = sim.resolved_terrain.as_ref();
+    let loc = crate::sim::movement::ground_pose::object_location(hull, terrain);
+    let center = Vec3::new(
+        loc.x as f32 / 256.0,
+        loc.z as f32 / GROUND_LEVEL_HEIGHT_LEPTONS as f32 * ELEVATION_TO_WORLD,
+        loc.y as f32 / 256.0,
+    );
+    let slope = terrain
+        .and_then(|grid| grid.cell(hull.position.rx(), hull.position.ry()))
+        .filter(|_| !hull.on_bridge())
+        .map_or(0, |cell| cell.slope_type);
+    let facing = hull.body_facing.current(sim.session.binary_frame());
+    let pose = crate::map::voxel_pose::ground_locomotor_matrix(
+        slope,
+        None,
+        crate::util::direction_tables::step32_from_facing16(facing),
+        hull.rocking.as_ref().map_or([0.; 2], |r| r.angles_native()),
+        rules
+            .object_voxel_half_sizes(sim.interner.resolve(hull.type_ref()))
+            .unwrap_or_default(),
+    );
+    // VXL +Y is map north, +Z is up. One cell spans 30√2 voxels.
+    let scale = 1.0 / VOXELS_PER_CELL;
+    Mat4::from_cols(
+        Vec4::X * scale,
+        -Vec4::Z * scale,
+        Vec4::Y * scale,
+        center.extend(1.0),
+    ) * pose
+}
+
 /// One passenger's co-fired shot out of an `OpenTopped=` transport (`BFRT`):
 /// presentation and the FPS fire path consume this instead of reaching into
 /// the cargo hold themselves.
@@ -323,6 +403,8 @@ pub fn fps_click_action(
 pub struct FpsOpenToppedShot {
     /// The firing passenger's stable id.
     pub passenger_id: u64,
+    /// Muzzle in world cells at this shot's launch.
+    pub origin: [f32; 3],
     pub weapon_name: String,
     pub warhead_name: String,
     pub projectile_name: String,
@@ -335,6 +417,47 @@ pub struct FpsOpenToppedShot {
     pub color: [f32; 3],
     pub is_beam: bool,
     pub is_electric: bool,
+}
+
+/// A capability query needs the same weapon choices as actual fire, but
+/// must not build muzzle matrices or allocate a full volley per frame.
+fn passenger_weapon<'r>(
+    sim: &Simulation,
+    passenger_id: u64,
+    airborne: bool,
+    rules: &'r RuleSet,
+) -> Option<(&'r crate::rules::weapon_type::WeaponType, Option<&'r WarheadType>)> {
+    let passenger = sim.substrate.entities.get(passenger_id)?;
+    // Embarked riders are in Limbo by design.
+    if !passenger.is_object_alive() || passenger.health.current() <= 0 {
+        return None;
+    }
+    let object = sim.object_type(passenger.type_ref(), rules)?;
+    if object.engineer {
+        return None;
+    }
+    let rank = passenger.veterancy.rank();
+    let primary = || crate::sim::combat::combat_weapon::primary_for_tier(object, rank);
+    let name = if airborne
+        || object.open_transport_weapon == 1
+        || (object.open_transport_weapon < 0 && object.deployer)
+    {
+        crate::sim::combat::combat_weapon::secondary_for_tier(object, rank).or_else(primary)
+    } else {
+        primary()
+    }?;
+    let weapon = rules.weapon(name)?;
+    let warhead = weapon.warhead.as_deref().and_then(|name| rules.warhead(name));
+    (weapon.damage > 0 && !warhead.is_some_and(|wh| wh.bomb_disarm)).then_some((weapon, warhead))
+}
+
+pub(super) fn armed_passenger(sim: &Simulation, hull: &GameEntity, rules: &RuleSet) -> bool {
+    hull.passenger_role().cargo().is_some_and(|cargo| {
+        cargo.passengers().iter().any(|&id| {
+            passenger_weapon(sim, id, false, rules).is_some()
+                || passenger_weapon(sim, id, true, rules).is_some()
+        })
+    })
 }
 
 /// The shots a `BFRT`-style `OpenTopped=yes` transport's passengers can add
@@ -360,42 +483,32 @@ pub fn fps_open_topped_passenger_shots(
         return Vec::new();
     };
     let mut shots = Vec::new();
-    for &passenger_id in cargo.passengers() {
-        let Some(passenger) = sim.substrate.entities.get(passenger_id) else {
+    let mut body_world = None;
+    for (port, &passenger_id) in cargo.passengers().iter().enumerate() {
+        let Some((weapon, warhead)) = passenger_weapon(sim, passenger_id, aim_airborne, rules) else {
             continue;
         };
-        // Boarded transport passengers legitimately reside in Limbo while inside
-        // the cargo hold (`board_passenger` calls `techno_limbo_with_context`),
-        // so only alive & positive-HP status gates passenger co-firing.
-        if !passenger.is_object_alive() || passenger.health.current() <= 0 {
-            continue;
-        }
-        let Some(object) = sim.object_type(passenger.type_ref(), rules) else {
-            continue;
-        };
-        let rank = passenger.veterancy.rank();
-        let weapon_name = if aim_airborne
-            || object.open_transport_weapon == 1
-            || (object.open_transport_weapon < 0 && object.deployer)
+        let body = body_world.get_or_insert_with(|| transport_body_world(sim, transport, rules));
+        let muzzle = if transport_object.id.eq_ignore_ascii_case("BFRT")
+            && let Some(tip) = battle_fortress_port_vxl(port)
         {
-            crate::sim::combat::combat_weapon::secondary_for_tier(object, rank)
-                .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(object, rank))
+            glam::Vec3::from_array(tip)
         } else {
-            crate::sim::combat::combat_weapon::primary_for_tier(object, rank)
+            let flh = transport_object.alternate_fire_flh(port);
+            let height = if flh == Default::default() {
+                // No authored port. Keep the fallback on the deck above terrain.
+                0.55
+            } else {
+                flh.height as f32 * crate::map::terrain::ELEVATION_TO_WORLD
+                    / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32
+            };
+            glam::Vec3::new(flh.forward as f32 / 256.0, flh.lateral as f32 / 256.0, height)
+                * VOXELS_PER_CELL
         };
-        let Some(weapon) = weapon_name.and_then(|name| rules.weapon(name)) else {
-            continue;
-        };
-        if weapon.damage <= 0 {
-            continue;
-        }
-        let warhead = weapon
-            .warhead
-            .as_deref()
-            .and_then(|name| rules.warhead(name));
         let (color, is_beam, is_electric) = open_topped_shot_style(weapon, warhead);
         shots.push(FpsOpenToppedShot {
             passenger_id,
+            origin: body.transform_point3(muzzle).to_array(),
             weapon_name: weapon.id.clone(),
             warhead_name: weapon.warhead.clone().unwrap_or_default(),
             projectile_name: weapon.projectile.clone().unwrap_or_default(),
@@ -652,11 +765,9 @@ impl Simulation {
         true
     }
 
-    /// Plant C4 on an admissible building from the FPS fire button, reusing
-    /// `InfantryClass::Per_Cell_Process` (`c4_plant`). The plant happens on the
-    /// building's own cell, as native `Can_Enter_Cell` admits a `C4=`
-    /// infantryman there; from further away this refuses and the caller may
-    /// fall back to `Command::PlantC4` for the walk-in.
+    /// FPS sabotage uses the nearest edge of the foundation for both click and F.
+    /// Ordinary C4 infantry still enter the cell via Sabotage. FakeC4 uses the
+    /// same trigger, flash, fuse and attribution without teleporting inside.
     pub fn fps_plant_c4(
         &mut self,
         saboteur: u64,
@@ -665,81 +776,52 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
-        if !fps_c4_target_admits(self, saboteur, building, rules) {
-            return false;
-        }
-        let (infantry_cell, foundation) = {
-            let Some(infantry) = self.substrate.entities.get(saboteur) else {
-                return false;
-            };
-            let Some(kind) = self.substrate.entities.get(building) else {
-                return false;
-            };
-            let Some(target_type) = self.object_type(kind.type_ref(), rules) else {
-                return false;
-            };
-            (
-                (infantry.position.rx(), infantry.position.ry()),
-                (
-                    kind.position.rx(),
-                    kind.position.ry(),
-                    target_type.foundation.dimensions(),
-                ),
-            )
-        };
-        let (bx, by, (fw, fh)) = foundation;
-        let max_bx = bx.saturating_add(fw.max(1)).saturating_sub(1);
-        let max_by = by.saturating_add(fh.max(1)).saturating_sub(1);
-        let cx = infantry_cell.0.clamp(bx, max_bx);
-        let cy = infantry_cell.1.clamp(by, max_by);
-        let dx = i32::from(infantry_cell.0) - i32::from(cx);
-        let dy = i32::from(infantry_cell.1) - i32::from(cy);
-        if dx * dx + dy * dy > 6 {
-            return false;
-        }
-        // When standing adjacent to a large building's outer perimeter, step
-        // onto the nearest foundation cell so `infantry_per_cell_c4` lands on
-        // the structure regardless of which wall the saboteur approached.
-        if infantry_cell.0 < bx
-            || infantry_cell.1 < by
-            || infantry_cell.0 > max_bx
-            || infantry_cell.1 > max_by
+        if !fps_c4_target_admits(self, saboteur, building, rules)
+            || !super::fps_units_allied::c4_in_reach(self, rules, saboteur, building)
         {
-            crate::sim::world::fps_units_allied::move_to_cell(self, saboteur, (cx, cy));
+            return false;
         }
-        let frame = self.session.binary_frame();
-        if self
+        let arrival = if self
             .substrate
-            .mission_assign_exact(
-                saboteur,
-                MissionId::from_known(MissionType::Sabotage),
-                frame,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        if self
-            .assign_destination_represented(
-                saboteur,
-                Some(NavTargetRef::object(building)),
-                rules,
-                effects,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        if self
-            .infantry_per_cell_c4(saboteur, rules, registry, effects)
-            .is_err()
-        {
-            return false;
-        }
-        self.substrate
             .entities
-            .get(building)
-            .is_some_and(|building| building.building.pending_c4_detonation.pending().is_some())
+            .get(saboteur)
+            .and_then(|unit| self.object_type(unit.type_ref(), rules))
+            .is_some_and(chrono_c4)
+        {
+            self.plant_c4_on_building(saboteur, building, rules, registry, effects)
+        } else {
+            let Some(cell) =
+                super::fps_units_allied::nearest_foundation_cell(self, rules, saboteur, building)
+            else {
+                return false;
+            };
+            super::fps_units_allied::move_to_cell(self, saboteur, cell);
+            let frame = self.session.binary_frame();
+            if self
+                .substrate
+                .mission_assign_exact(
+                    saboteur,
+                    MissionId::from_known(MissionType::Sabotage),
+                    frame,
+                )
+                .is_err()
+                || self
+                    .assign_destination_represented(
+                        saboteur,
+                        Some(NavTargetRef::object(building)),
+                        rules,
+                        effects,
+                    )
+                    .is_err()
+            {
+                return false;
+            }
+            self.infantry_per_cell_c4(saboteur, rules, registry, effects)
+        };
+        arrival.is_ok()
+            && self.substrate.entities.get(building).is_some_and(|building| {
+                building.building.pending_c4_detonation.pending().is_some()
+            })
     }
 
     /// If an FPS-piloted Terror Drone (`DRON`) is currently inside a vehicle via
@@ -1061,6 +1143,7 @@ RadSiteWarhead=RadSite
 13=ZeroWH
 14=CustomPsyWH
 15=SplashWH
+16=BombDisarm
 [Projectiles]
 0=Invisible
 1=AAHeatSeeker
@@ -1093,7 +1176,16 @@ Secondary=RedEye2
 [ENGINEER]
 Strength=75
 Speed=4
+Engineer=yes
+Primary=DefuseKit
 Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}
+[DefuseKit]
+Damage=1
+Range=1.5
+Projectile=Invisible
+Warhead=BombDisarm
+[BombDisarm]
+BombDisarm=yes
 [IVAN]
 Strength=100
 Speed=4
@@ -1136,8 +1228,7 @@ Primary=MP5
 Strength=125
 Speed=4
 Locomotor={4A582747-9839-11d1-B709-00A024DDAFD1}
-C4=yes
-Primary=MP5
+Primary=ChronoMP5
 Secondary=FakeC4
 [SNIPE]
 Strength=125
@@ -1268,6 +1359,12 @@ Range=8
 Projectile=Invisible
 Warhead=TemporalWH
 [MP5]
+Damage=20
+ROF=20
+Range=6
+Projectile=Invisible
+Warhead=SA
+[ChronoMP5]
 Damage=20
 ROF=20
 Range=6
@@ -1467,6 +1564,38 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
     }
 
     #[test]
+    fn fps_mind_control_captures_with_feedback_but_no_tracer() {
+        use crate::sim::world::LifecycleOutput;
+
+        let rules = rules();
+        for (kind, beam) in [("MIND", false), ("YURI", true)] {
+            let mut sim = scene(&rules);
+            let caster = spawn(&mut sim, &rules, kind, "Americans", 10, 10);
+            let tank = spawn(&mut sim, &rules, "HTNK", "Russians", 12, 10);
+            sim.spawn_fps_bullet_with_target(
+                caster,
+                Some(tank),
+                [10.5, 0.4, 10.5],
+                [1.0, 0.0, 0.0],
+                &rules,
+                [1.0; 3],
+                beam,
+            )
+            .expect("manual psychic attack");
+            sim.step_fps_bullets(&rules, None, &mut FrameEffects::default());
+
+            let victim = sim.substrate.entities.get(tank).unwrap();
+            assert_eq!(victim.seldom.mind_control.controller(), Some(caster));
+            let impact = sim.fps_impact_events().last().expect("target feedback");
+            assert_eq!(impact.target_id, Some(tank));
+            assert!(impact.hit_enemy && impact.secondary_hit);
+            assert!(!sim.lifecycle_outputs.as_slice().iter().any(|output| {
+                matches!(output, LifecycleOutput::LaserCreated(_) | LifecycleOutput::PilotLaserCreated(_))
+            }));
+        }
+    }
+
+    #[test]
     fn mind_control_hit_reaches_the_capture_owner() {
         let rules = rules();
         let mut sim = scene(&rules);
@@ -1505,6 +1634,25 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         ));
         assert!(sim.bomb_carriers().contains(&tank));
         assert!(sim.substrate.entities.get(tank).unwrap().bomb.is_some());
+    }
+
+    #[test]
+    fn engineer_disarms_only_within_reach_and_never_launches_a_bullet() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let ivan = spawn(&mut sim, &rules, "IVAN", "Russians", 10, 10);
+        let hull = spawn(&mut sim, &rules, "HTNK", "Americans", 11, 10);
+        let near = spawn(&mut sim, &rules, "ENGINEER", "Americans", 12, 10);
+        let far = spawn(&mut sim, &rules, "ENGINEER", "Americans", 16, 10);
+        sim.bomb_attach(ivan, Some(hull), None, &rules);
+        assert!(!sim.fps_entity_has_combat_weapon(near, &rules));
+        for actor in [far, near] {
+            let response = sim.fps_handle_interact_f(actor, Some(hull), None, false,
+                &rules, None, &mut FrameEffects::default());
+            assert!(response.consumed && response.tracer.is_none());
+            assert_eq!(sim.bomb_carriers().contains(&hull), actor == far);
+            assert!(sim.fps_bullets().is_empty());
+        }
     }
 
     #[test]
@@ -1904,12 +2052,42 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
     }
 
     #[test]
+    fn yuri_ifv_fires_its_equipped_area_weapon_at_the_hull_without_a_reticle_round() {
+        let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else {
+            return;
+        };
+        let rules = &retail.rules;
+        for (rider, weapon) in [("YURI", "CRMindControl"), ("YURIPR", "CRSuperMindBlast")] {
+            let mut sim = scene(rules);
+            let id = spawn(&mut sim, rules, "FV", "Americans", 10, 10);
+            let obj = rules.object("FV").unwrap();
+            let mode = rules.object(rider).unwrap().ifv_mode;
+            sim.substrate.entities.get_mut(id).unwrap().set_gunner_weapon(mode, obj, rules.ares());
+            assert!(sim.fps_gunner_psi_pulse(id, rules));
+            sim.set_fps_aim_world_hint(Some([20.5, 0., 10.5]));
+            let shot = sim.spawn_fps_bullet_with_target(
+                id, None, [10.5, 0.3, 10.5], [1., 0., 0.], rules, [1.; 3], false,
+            );
+            assert_eq!(shot.as_deref(), Some(""));
+            assert!(sim.fps_bullets().is_empty());
+            let events = sim.fire_events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(sim.interner.resolve(events[0].weapon_id), weapon);
+            assert_eq!(events[0].target, TargetKind::Cell(10, 10));
+            assert!(sim.fps_fire_cooldown_ticks > 0);
+            sim.substrate.entities.get_mut(id).unwrap().set_gunner_weapon(0, obj, rules.ares());
+            assert!(!sim.fps_gunner_psi_pulse(id, rules));
+        }
+    }
+
+    #[test]
     fn open_topped_passengers_emit_ground_and_aa_shots() {
         let rules = rules();
         let mut sim = scene(&rules);
         let bfrt = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
         let ggi = spawn(&mut sim, &rules, "GGI", "Americans", 11, 10);
         let engineer = spawn(&mut sim, &rules, "ENGINEER", "Americans", 12, 10);
+        assert!(!sim.fps_entity_has_combat_weapon(bfrt, &rules));
         sim.substrate
             .entities
             .get_mut(bfrt)
@@ -1919,8 +2097,9 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             .unwrap()
             .set_passengers_for_test(vec![ggi, engineer]);
 
+        assert!(sim.fps_entity_has_combat_weapon(bfrt, &rules));
         let ground = fps_open_topped_passenger_shots(&sim, bfrt, false, &rules);
-        assert_eq!(ground.len(), 1, "the unarmed Engineer adds no shot");
+        assert_eq!(ground.len(), 1, "engineers never add a combat shot");
         assert_eq!(ground[0].passenger_id, ggi);
         assert_eq!(ground[0].weapon_name, "MP5");
         assert_eq!(ground[0].damage, 20);
@@ -1940,6 +2119,50 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             fps_open_topped_passenger_shots(&sim, closed, false, &rules).is_empty(),
             "a closed transport does not relay passenger fire"
         );
+    }
+
+    #[test]
+    fn bfrt_manual_and_guard_fire_share_the_cargo_port_after_turning() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let hull = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+        let engineer = spawn(&mut sim, &rules, "ENGINEER", "Americans", 11, 10);
+        let ggi = spawn(&mut sim, &rules, "GGI", "Americans", 12, 10);
+        let enemy = spawn(&mut sim, &rules, "HTNK", "Russians", 14, 10);
+        let transport = sim.substrate.entities.get_mut(hull).unwrap();
+        transport.position.put_world_xy([10 * 256 + 128; 2]);
+        transport.body_facing = crate::sim::movement::FacingClass::new(0x4000, 4);
+        transport
+            .passenger_role_mut_for_test()
+            .cargo_mut()
+            .unwrap()
+            .set_passengers_for_test(vec![engineer, ggi]);
+        sim.set_fps_controlled_entity(Some(hull));
+        let manual = |sim: &mut Simulation| {
+            sim.fps_passenger_cooldowns.clear();
+            assert_eq!(
+                sim.spawn_open_topped_ready_passengers(
+                    hull, [14.0, 2.0, 10.5], [1.0, 0.0, 0.0], None, false, &rules,
+                ),
+                1
+            );
+            sim.fps_bullets.pop().unwrap().start_pos
+        };
+        let [x, y, z] = manual(&mut sim);
+        // With the hull facing +X, the second port is on the +Z side.
+        assert!((10.65..10.75).contains(&x) && (11.2..11.3).contains(&z));
+        let transport = sim.substrate.entities.get_mut(hull).unwrap();
+        transport.body_facing = crate::sim::movement::FacingClass::new(0xc000, 4);
+        transport.position.put_world_xy([11 * 256 + 128, 10 * 256 + 128]);
+        let turned = manual(&mut sim);
+        assert!((turned[0] + x - 22.0).abs() < 0.01);
+        assert!((turned[2] + z - 21.0).abs() < 0.01);
+        assert_eq!(turned[1], y);
+        sim.fps_passenger_cooldowns.clear();
+        sim.step_fps_open_topped_auto_fire(hull, &rules);
+        let guard = sim.fps_bullets.pop().unwrap();
+        assert_eq!(guard.target_id, Some(enemy));
+        assert_eq!(guard.start_pos, turned);
     }
 
     /// Yuri Prime's `DeployFire=` `SuperPsiWave` is `AffectsAllies=no`: it
@@ -2181,8 +2404,8 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         );
     }
 
-    /// P2: Chrono Commando (`CCOMAND`) walks by teleport (`deploy = None`),
-    /// plants C4 on admissible enemy buildings, and fires `MP5` on infantry.
+    /// Stock Chrono Commando walks by teleport, plants on enemy buildings
+    /// without a C4 flag and fires ChronoMP5 on infantry.
     #[test]
     fn ccomand_attacks_buildings_with_c4_and_walks_by_teleport() {
         let rules = rules();
@@ -2192,6 +2415,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         let foe_inf = spawn(&mut sim, &rules, "SEAL", "Russians", 15, 10);
 
         let profile = fps_special_profile(&sim, ccomand, &rules).expect("CCOMAND profile");
+        assert!(!rules.object("CCOMAND").unwrap().c4);
         assert!(profile.chrono_teleport);
         assert_eq!(profile.deploy, FpsDeployAction::None);
         assert!(profile.c4);
@@ -2203,13 +2427,20 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             fps_click_action(&sim, ccomand, Some(foe_inf), &rules),
             FpsClickAction::Fire
         );
-        assert!(sim.fps_plant_c4(
+        let own = spawn(&mut sim, &rules, "LAB", "Americans", 10, 10);
+        let far = spawn(&mut sim, &rules, "LAB", "Russians", 18, 10);
+        assert!(!fps_c4_target_admits(&sim, ccomand, own, &rules));
+        assert!(!sim.fps_plant_c4(ccomand, far, &rules, None, &mut FrameEffects::default()));
+        let result = sim.fps_handle_interact_f(
             ccomand,
-            lab,
+            Some(lab),
+            None,
+            false,
             &rules,
             Some(rules.overlay_registry()),
-            &mut FrameEffects::default()
-        ));
+            &mut FrameEffects::default(),
+        );
+        assert!(result.consumed, "{result:?}");
         assert!(
             sim.substrate
                 .entities

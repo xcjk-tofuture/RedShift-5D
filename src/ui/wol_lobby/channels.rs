@@ -32,6 +32,8 @@ const LOBBY_CROWDED: i32 = 0x1A;
 pub(crate) const CHANNEL_KEYED: u32 = 0x100;
 /// `+0x20` bits written by the create path `0x00789B60`.
 pub(crate) const GAME_CLAN: u32 = 0x100;
+/// RedShift's own stock mission flag, distinct from ranked bits 0x1800.
+pub(crate) const GAME_STOCK_CAMPAIGN: u32 = 0x2000;
 pub(crate) const GAME_LIMIT_640: u32 = 0x200;
 pub(crate) const GAME_LIMIT_800: u32 = 0x400;
 /// Quick Match / World Domination games (`>> 0xB & 1`, `>> 0xC & 1`).

@@ -46,7 +46,25 @@ pub(crate) fn save_game(
     )
 }
 
+/// Create an independent mission opening with the normal presentation,
+/// terrain and rule state. Never replace a player's save or the autosave.
+pub(crate) fn save_campaign_opening(
+    state: &mut AppState,
+    description: &str,
+    filename: &str,
+) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(crate::map::source::is_logical_name(filename)
+        && !filename.contains(['/', '\\']) && filename.ends_with(".sav")
+        && state.match_state.startup.installed_campaign().is_some(),
+        "invalid campaign opening");
+    let path = save(state, Some(description), SaveDestination::CampaignCopy(filename))?;
+    // Verify with the same resource admission and world restoration used by Load.
+    restore_save_file(state, &path).map_err(|err| anyhow::anyhow!("restore {}: {err:?}", path.display()))?;
+    Ok(path)
+}
+
 enum SaveDestination<'a> {
+    CampaignCopy(&'a str),
     New,
     Existing(&'a Path),
     InitialCampaign(&'a str),
@@ -346,6 +364,7 @@ impl PreparedSave<'_> {
                 SaveDestination::Existing(path) => repository
                     .overwrite_existing(path, &bytes)
                     .map(|()| path.to_path_buf()),
+                SaveDestination::CampaignCopy(filename) => repository.write_named(filename, &bytes),
                 SaveDestination::InitialCampaign(filename) => {
                     repository.write_initial_campaign(filename, &bytes)
                 }

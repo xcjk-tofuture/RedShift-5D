@@ -18,6 +18,12 @@ relays when they are far apart. Relay admission handles client source-address ch
 the relay orders modern online commands while clients retain simulation authority. Matches are between
 VERA20k clients; legacy IPX and gamemd wire compatibility are not supported.
 
+In modern LAN rooms each guest clicks **准备** when their map is ready.
+Click **取消准备** to withdraw. The host starts after all guests have
+confirmed the current room settings. A new settings revision or a rematch
+requires a fresh vote. The existing A1/A0 packets carry the decision.
+Online rooms retain the service's automatic revision acknowledgements.
+
 ## Current production path
 
 The Network menu enters the LAN lobby. The physical service handles discovery,
@@ -1126,6 +1132,35 @@ by the room agreement before either side can enter a continuation.
 
 ### Multiplayer Campaign rooms
 
+For a built-in campaign, choose Campaign in the LAN or Internet Create Game
+mode list. The host selects a mission with the map browser. The room admits
+up to five players on the mission's side with at most four FPS pilots.
+A roster with only pilots delegates RTS to the computer. Internet games
+need two or more people. Each peer reads its own verified map.
+
+For stock missions the Internet lobby lists the validated stage filename in
+`room_summary.map` and in the scenario field of `ex_info`. Clients resolve
+the localized title on their own installation. Deploy the service first.
+Rolling the service back can leave the row pending until the next upgrade.
+A missing or invalid stage never falls back to the last skirmish map.
+LAN advertisements store `RS5D`, one length byte, and a 5–25 byte ASCII
+alphanumeric mission ID in the unused colour and participant area. Older
+clients ignore the extension. Refreshing a classic room clears the stage.
+
+Stock mission options use the `stock_campaign_rooms` capability. The optional
+`room.fps` value carries the six numeric FPS settings from CoopOptions.
+The optional operator_ai field selects Easy, Normal or Hard and defaults to
+Normal. CrewJoin requests 240–243 choose an empty FPS child seat. Codes
+244–246 delegate the sender's RTS seat or adjust an existing computer.
+The RTS/FPS roster alone assigns roles, so the crew row masks must be zero
+and leader and difficulty arrays are omitted. A missing value selects
+default bonuses and cooldowns. Speed remains the room game_speed. Publish
+the matching lobby validator before admitting the client build. Roll back
+the client pin with the validator. Clients with different pins use
+separate rooms.
+
+#### External mission series
+
 Choose an installed series and stage in the room’s mode and map controls. The
 host sets the difficulty and assigns a distinct role to every playing
 connection. Clients check the stage’s minimum and effective maximum player
@@ -1165,6 +1200,15 @@ game says there that online campaign rooms are unavailable. LAN remains availabl
 the same installed series and matching builds.
 
 #### Cutscenes and stage changes
+
+Esc or Space requests a skip for the current fullscreen sequence. On LAN and
+WOL the reliable campaign channel carries a vote (tag 9) to the host. The
+host counts each admitted playing source once per boundary and simulation
+tick and broadcasts the tally (tag 10, first facts byte, remaining bytes
+zero). A strict majority ends the sequence for everyone. The existing
+readiness barrier still applies. Duplicate votes and old tallies cannot
+release the next cutscene. Watchers have no vote. Single-player playback
+ends locally without waiting for network input.
 
 Campaign controls share the existing global channel. Each record
 carries a stage attempt and either the LAN room scope or the authenticated WOL

@@ -29,6 +29,7 @@ struct Barrier {
     playing_sources: Vec<usize>,
     deadline_ms: u64,
     movie_pause: bool,
+    radar_only: bool,
     timed: bool,
     sent_ready: bool,
     release_batch: Option<GlobalBatch>,
@@ -57,6 +58,7 @@ pub(crate) struct NarrativeSync {
     aborted: Option<Point>,
     last_chrono_step: Option<u32>,
     opening_queued: bool,
+    skip: SkipBallot,
 }
 
 impl NarrativeSync {
@@ -92,6 +94,32 @@ impl NarrativeSync {
         } else {
             HostRelease::Wait
         }
+    }
+
+    pub(crate) fn radar_waiting(&self) -> bool {
+        self.radar_playing && self.barrier.is_some()
+    }
+
+    fn radar_vote(&self) -> bool {
+        self.barrier.as_ref().is_some_and(|b| b.radar_only)
+    }
+
+    pub(crate) fn skip_radar(&self) -> bool {
+        self.radar_vote() && self.skip.passed
+    }
+
+    fn accept_skip(&mut self, point: Point) -> bool {
+        let Some(barrier) = &self.barrier else { return false };
+        if barrier.point != point || !barrier.movie_pause || self.skip.passed
+            || self.skip.votes(point) <= barrier.playing_sources.len() / 2
+        {
+            return false;
+        }
+        self.skip.passed = true;
+        // Do not clear a queued radar message in a fullscreen vote.
+        let radar = barrier.radar_only;
+        self.clips.retain(|clip| matches!(clip, Clip::Radar(_)) != radar);
+        true
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -141,6 +169,19 @@ pub(crate) fn receive(state: &mut AppState, source: usize, signal: Signal) {
     let playing = session.network_connected_source_indices();
     let sync = &mut state.match_state.match_presentation.narrative_sync;
     match signal {
+        Signal::NarrativeSkipVote { boundary, tick }
+            if session.host() && boundary == sync.completed.saturating_add(1) =>
+        {
+            sync.skip.record(source, Point { boundary, tick }, playing);
+        }
+        Signal::NarrativeSkipTally {
+            boundary,
+            tick,
+            votes,
+        } if from_host && !session.host() && boundary == sync.completed.saturating_add(1) => {
+            sync.skip
+                .report(Point { boundary, tick }, usize::from(votes), playing.len());
+        }
         Signal::NarrativeReady { boundary, tick } if session.host() => {
             sync.record_ready(source, Point { boundary, tick }, playing);
         }
@@ -155,6 +196,197 @@ pub(crate) fn receive(state: &mut AppState, source: usize, signal: Signal) {
             sync.aborted = Some(Point { boundary, tick });
         }
         _ => {}
+    }
+}
+
+/// Votes belong to exactly one presentation boundary. A second clip in the
+/// same opening sequence uses the same ballot. Later triggers start fresh.
+#[derive(Default)]
+struct SkipBallot {
+    voters: BTreeMap<usize, Point>,
+    requested: bool,
+    sent: bool,
+    published: usize,
+    delivery: Option<(GlobalBatch, u64)>,
+    tally: Option<(Point, usize)>,
+    passed: bool,
+}
+
+impl SkipBallot {
+    fn record(&mut self, source: usize, point: Point, playing: &[usize]) {
+        if playing.contains(&source) {
+            self.voters.insert(source, point);
+        }
+    }
+
+    fn count(&self, point: Point, playing: &[usize]) -> usize {
+        playing
+            .iter()
+            .filter(|source| self.voters.get(source) == Some(&point))
+            .count()
+    }
+
+    fn report(&mut self, point: Point, votes: usize, players: usize) {
+        if votes > 0 && votes <= players && self.tally.is_none_or(|(p, n)| p != point || votes > n)
+        {
+            self.tally = Some((point, votes));
+        }
+    }
+
+    fn votes(&self, point: Point) -> usize {
+        self.tally
+            .filter(|(p, _)| *p == point)
+            .map_or(0, |(_, votes)| votes)
+    }
+}
+
+pub(crate) fn radar_vote_active(state: &AppState) -> bool {
+    state.match_state.match_presentation.narrative_sync.radar_vote()
+        && !state.match_state.session.local_connection_watches()
+}
+
+pub(crate) fn radar_notice(state: &AppState) -> Option<String> {
+    if !radar_vote_active(state) {
+        return None;
+    }
+    let sync = &state.match_state.match_presentation.narrative_sync;
+    let b = sync.barrier.as_ref()?;
+    let votes = sync.skip.votes(b.point);
+    let needed = b.playing_sources.len() / 2 + 1;
+    let phase = if sync.radar_playing { "雷达通讯" } else { "等待队友完成通讯" };
+    Some(if sync.skip.passed {
+        "跳过已通过，正在同步".to_owned()
+    } else if sync.skip.requested {
+        format!("{phase} · 已投跳过票 {votes}/{needed}")
+    } else {
+        format!("{phase} · Esc / 空格投票跳过 {votes}/{needed}")
+    })
+}
+
+pub(crate) fn request_skip(state: &mut AppState) {
+    if (!owns_fullscreen(state) && !radar_vote_active(state))
+        || state.match_state.session.local_connection_watches()
+    {
+        return;
+    }
+    state
+        .match_state
+        .match_presentation
+        .narrative_sync
+        .skip
+        .requested = true;
+    state.platform.window.request_redraw();
+}
+
+/// The host is the only publisher. Each press is identified by the admitted
+/// transport endpoint, never by a player id supplied in the vote.
+pub(crate) fn skip_status(state: &AppState) -> Option<(usize, usize, bool)> {
+    if !owns_fullscreen(state) || state.match_state.session.local_connection_watches() {
+        return None;
+    }
+    let sync = &state.match_state.match_presentation.narrative_sync;
+    let barrier = sync.barrier.as_ref()?;
+    Some((
+        sync.skip.votes(barrier.point),
+        barrier.playing_sources.len() / 2 + 1,
+        sync.skip.requested,
+    ))
+}
+
+fn poll_skip(state: &mut AppState, now: u64) {
+    let session = &state.match_state.session;
+    let Some(local) = network_match::local_source(session) else {
+        return;
+    };
+    let host = session.host();
+    let Some(host_source) = crate::app::lan_service::campaign_host_source(state) else {
+        return;
+    };
+    let sync = &mut state.match_state.match_presentation.narrative_sync;
+    let Some(b) = sync.barrier.as_ref() else {
+        return;
+    };
+    if !b.movie_pause || !b.playing_sources.contains(&local) {
+        return;
+    }
+    let point = b.point;
+    let Point { boundary, tick } = point;
+    // Retain only the latest vote/tally. A reliable packet can expire
+    // during a long outage, even while the movie barrier remains active.
+    if let Some((batch, deadline)) = sync.skip.delivery {
+        if state
+            .match_state
+            .live_network
+            .as_ref()
+            .is_some_and(|live| live.global().batch_delivered(batch))
+        {
+            sync.skip.delivery = None;
+        } else if now >= deadline {
+            sync.skip.delivery = None;
+            if host {
+                sync.skip.published = 0;
+            } else {
+                sync.skip.sent = false;
+            }
+        }
+    }
+    let send_vote = sync.skip.requested && !sync.skip.sent && !sync.skip.passed;
+    if host {
+        if send_vote {
+            sync.skip.record(local, point, &b.playing_sources);
+            sync.skip.sent = true;
+        }
+        let count = sync.skip.count(point, &b.playing_sources);
+        if count > sync.skip.published {
+            let peers = b
+                .playing_sources
+                .iter()
+                .copied()
+                .filter(|&id| id != local)
+                .collect::<Vec<_>>();
+            let signal = Signal::NarrativeSkipTally {
+                boundary,
+                tick,
+                votes: count as u8,
+            };
+            let delivery = if peers.is_empty() {
+                None
+            } else {
+                let Some(CampaignControlSend::Queued(batch)) =
+                    crate::app::lan_service::send_campaign_control(state, &peers, signal)
+                else {
+                    return;
+                };
+                Some((batch, now.saturating_add(12_000)))
+            };
+            let threshold = (peers.len() + 1) / 2 + 1;
+            let skip = &mut state.match_state.match_presentation.narrative_sync.skip;
+            skip.delivery = delivery;
+            skip.report(point, count, peers.len() + 1);
+            skip.published = count;
+            log::info!("Campaign movie vote {boundary}: {count}/{threshold}");
+        }
+    } else if send_vote {
+        if let Some(CampaignControlSend::Queued(batch)) =
+            crate::app::lan_service::send_campaign_control(
+                state,
+                &[host_source],
+                Signal::NarrativeSkipVote { boundary, tick },
+            )
+        {
+            let skip = &mut state.match_state.match_presentation.narrative_sync.skip;
+            skip.sent = true;
+            skip.delivery = Some((batch, now.saturating_add(12_000)));
+        }
+    }
+    let sync = &mut state.match_state.match_presentation.narrative_sync;
+    if sync.accept_skip(point) {
+        if owns_fullscreen(state) {
+            App::finish_fullscreen_movie(state);
+        }
+        log::info!("Campaign movie skip accepted at {boundary}/{tick}");
+        // finish_or_wait still collects real Ready from each player. Nobody
+        // advances the simulation merely because the tally passed.
     }
 }
 
@@ -207,6 +439,9 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
     let sync = &mut state.match_state.match_presentation.narrative_sync;
     if sync.barrier.is_none() && (timed || chrono || !sync.clips.is_empty()) {
         let movie_pause = !sync.clips.is_empty();
+        let radar_only = movie_pause && sync.clips.iter().all(|c| matches!(c, Clip::Radar(_)));
+        log::info!("Campaign hold {} at tick {tick}: radar_only={radar_only} timed={timed} chrono={chrono}",
+            sync.completed.saturating_add(1));
         let session = &state.match_state.session;
         sync.barrier = Some(Barrier {
             point: Point {
@@ -216,6 +451,7 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
             playing_sources: session.network_connected_source_indices().to_vec(),
             deadline_ms: wall_ms.saturating_add(HOLD_TIMEOUT_MS),
             movie_pause,
+            radar_only,
             timed,
             sent_ready: false,
             release_batch: None,
@@ -258,6 +494,7 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
         }
         return;
     }
+    poll_skip(state, wall_ms);
     play_next_clip(state);
     finish_or_wait(state, chrono, wall_ms);
 }
@@ -266,7 +503,7 @@ fn play_next_clip(state: &mut AppState) {
     if state.frontend.fullscreen_movie.is_some() {
         return;
     }
-    let radar_pending = crate::app::radar_movie::has_pending(state);
+    let radar_pending = crate::app::radar_movie::shared_pending(state);
     let sync = &mut state.match_state.match_presentation.narrative_sync;
     if sync.radar_playing && radar_pending {
         return;
@@ -290,12 +527,8 @@ fn play_next_clip(state: &mut AppState) {
         Some(Clip::Radar(index)) => {
             // The FIFO presents the clip; its usual local pause credit is
             // supplied by the synchronized scenario services instead.
-            crate::app::radar_movie::enqueue(state, index, false);
-            state
-                .match_state
-                .match_presentation
-                .narrative_sync
-                .radar_playing = crate::app::radar_movie::has_pending(state);
+            let admitted = crate::app::radar_movie::enqueue_shared(state, index);
+            state.match_state.match_presentation.narrative_sync.radar_playing = admitted;
         }
         None => {}
     }
@@ -324,6 +557,9 @@ fn finish_or_wait(state: &mut AppState, chrono: bool, wall_ms: u64) {
         || wall_ms >= barrier.deadline_ms
         || playing != barrier.playing_sources
     {
+        log::warn!("Campaign hold {}/{} failed: radar={} ready={}/{} deadline={} aborted={}",
+            point.boundary, point.tick, sync.radar_playing, sync.ready.len(),
+            barrier.playing_sources.len(), wall_ms >= barrier.deadline_ms, sync.aborted == Some(point));
         if host {
             let _ = crate::app::lan_service::send_campaign_control(
                 state,
@@ -422,7 +658,10 @@ fn release(state: &mut AppState, wall_ms: u64) {
     let Some(barrier) = sync.barrier.take() else {
         return;
     };
+    log::info!("Campaign hold {} released at tick {}", barrier.point.boundary, barrier.point.tick);
+    sync.radar_playing = false;
     sync.completed = barrier.point.boundary;
+    sync.skip = SkipBallot::default();
     sync.ready.clear();
     sync.release = None;
     sync.aborted = None;
@@ -447,6 +686,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skip_ballot_counts_only_current_players_once_and_never_a_tie() {
+        let p = Point {
+            boundary: 1,
+            tick: 0,
+        };
+        for n in 1..=5 {
+            let players = (0..n).collect::<Vec<_>>();
+            let mut ballot = SkipBallot::default();
+            ballot.record(12, p, &players);
+            ballot.record(
+                0,
+                Point {
+                    boundary: 1,
+                    tick: 99,
+                },
+                &players,
+            );
+            assert_eq!(ballot.count(p, &players), 0);
+            for id in 0..n {
+                ballot.record(id, p, &players);
+                ballot.record(id, p, &players);
+                let count = ballot.count(p, &players);
+                assert_eq!(count, id + 1);
+                ballot.report(p, count, n);
+                ballot.report(p, 1, n);
+                ballot.report(p, n + 1, n);
+                assert_eq!(ballot.votes(p), count);
+                assert_eq!(ballot.votes(p) >= n / 2 + 1, 2 * count > n);
+                assert_eq!(
+                    ballot.votes(Point {
+                        boundary: 2,
+                        tick: 0
+                    }),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_running_scenario_movie_preserves_only_its_active_narrative_service() {
         let mut sync = NarrativeSync::default();
         sync.clips.push_back(Clip::Fullscreen(0));
@@ -463,12 +742,48 @@ mod tests {
             playing_sources: vec![0],
             deadline_ms: HOLD_TIMEOUT_MS,
             movie_pause: true,
+            radar_only: false,
             timed: false,
             sent_ready: false,
             release_batch: None,
         });
         assert!(sync.owns_fullscreen(Some(&MovieReturn::RunningScenario)));
         assert!(!sync.owns_fullscreen(Some(&MovieReturn::StartupIntro)));
+    }
+
+    #[test]
+    fn all01_radar_vote_cannot_bypass_ready_or_consume_other_media() {
+        let point = Point { boundary: 2, tick: 28_322 };
+        let mut sync = NarrativeSync {
+            completed: 1,
+            radar_playing: true,
+            barrier: Some(Barrier {
+                point,
+                playing_sources: vec![0, 1],
+                deadline_ms: HOLD_TIMEOUT_MS,
+                movie_pause: true,
+                radar_only: true,
+                timed: false,
+                sent_ready: false,
+                release_batch: None,
+            }),
+            ..Default::default()
+        };
+        sync.clips.push_back(Clip::Radar(3));
+        sync.clips.push_back(Clip::Fullscreen(4));
+        sync.skip.report(point, 1, 2);
+        assert!(!sync.accept_skip(point));
+        assert!(!sync.skip_radar());
+        sync.skip.report(point, 2, 2);
+        assert!(sync.accept_skip(point));
+        assert!(sync.skip_radar());
+        assert!(!sync.accept_skip(point));
+        assert!(matches!(sync.clips.front(), Some(Clip::Fullscreen(4))));
+        sync.record_ready(0, point, &[0, 1]);
+        assert!(matches!(sync.host_release(false), HostRelease::Wait));
+        sync.record_ready(1, point, &[0, 1]);
+        assert!(matches!(sync.host_release(false), HostRelease::Send));
+        assert!(sync.pending());
     }
 
     #[test]
@@ -482,6 +797,7 @@ mod tests {
             playing_sources: vec![0, 1],
             deadline_ms: HOLD_TIMEOUT_MS,
             movie_pause: true,
+            radar_only: false,
             timed: false,
             sent_ready: false,
             release_batch: None,

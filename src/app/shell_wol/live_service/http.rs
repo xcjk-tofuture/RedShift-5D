@@ -160,6 +160,14 @@ fn account_call(request: &crate::ui::wol_account::AccountRequest) -> (&'static s
             name,
             email,
             password,
+        } if email.is_empty() => (
+            "/v1/accounts/register",
+            json!({"name": name, "password": password}),
+        ),
+        AccountRequest::Register {
+            name,
+            email,
+            password,
         } => (
             "/v1/accounts/register",
             json!({"name": name, "email": email, "password": password}),
@@ -198,6 +206,15 @@ fn account_result(
     response: Result<Value, RequestFailure>,
 ) -> Result<super::AccountSuccess, String> {
     use crate::ui::wol_account::valid_name;
+    if let super::AccountRequest::Register { name, email, .. } = request
+        && email.is_empty()
+    {
+        let reply = response.map_err(sign_in_refusal)?;
+        if reply["registered"] != true || reply["name"].as_str() != Some(name.as_str()) {
+            return Err(crate::i18n::tr("VERA:LobbyAccountsUnavailable"));
+        }
+        return Ok(super::AccountSuccess::Accepted);
+    }
     let super::AccountRequest::Delete { identifier, .. } = request else {
         return response
             .map(|_| super::AccountSuccess::Accepted)
@@ -345,6 +362,7 @@ pub(super) enum Response {
         lobby_visits: bool,
         /// The lobby offers `campaign_rooms`.
         campaign_rooms: bool,
+        stock_campaign_rooms:bool,
     },
     LoginFailed {
         attempt: u64,
@@ -424,7 +442,7 @@ pub(super) enum TranslateFailure {
 
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
 pub(super) const USER_AGENT: &str =
-    concat!("VERA20k/", env!("CARGO_PKG_VERSION"), " multiplayer-client");
+    concat!("RedShift-5D/", env!("CARGO_PKG_VERSION"), " multiplayer-client");
 // The server retains1024 events and returns at most256 at a time. Permit
 // concurrent arrivals too, but never release cleanup on a partial history.
 const MAX_CLEANUP_DRAIN_BATCHES: usize = 8;
@@ -477,6 +495,8 @@ enum RequestFailure {
     InvalidOptions,
     /// 409 `stale_revision` ([`CommandFailure::StaleRevision`]).
     StaleRevision,
+    /// Other documented 409/400 static reason codes (no secret/body content).
+    Reason(u16, &'static str),
     /// 426 `upgrade_required` (docs/lobby-protocol.md), with the lobby's
     /// message when it is one short line of plain text.
     UpgradeRequired(Option<String>),
@@ -632,6 +652,12 @@ impl RequestFailure {
             },
             Some("invalid_options") if status == 400 => Self::InvalidOptions,
             Some("stale_revision") if status == 409 => Self::StaleRevision,
+            Some("not_ready") if status == 409 => Self::Reason(409, "not_ready"),
+            Some("map_pending") if status == 409 => Self::Reason(409, "map_pending"),
+            Some("map_changed") if status == 409 => Self::Reason(409, "map_changed"),
+            Some("player_not_in_room") if status == 409 => Self::Reason(409, "player_not_in_room"),
+            Some("not_in_room") if status == 409 => Self::Reason(409, "not_in_room"),
+            Some("request_conflict") if status == 409 => Self::Reason(409, "request_conflict"),
             Some("maintenance") if status == 503 => {
                 Self::Maintenance(plain_message(value.as_ref()))
             }
@@ -694,7 +720,8 @@ impl RequestFailure {
     fn account(status: u16, code: Option<&str>, value: Option<&Value>) -> Self {
         let message = plain_message(value).unwrap_or_else(|| {
             crate::i18n::tr(match code {
-                Some("name_claimed") => "VERA:NameHasAccount",
+                Some("name_claimed") => "VERA:LobbyNameTaken",
+                Some("account_in_use") => "VERA:LobbyNameInUse",
                 Some("wrong_password") => "VERA:WrongPassword",
                 Some("no_account") => "VERA:NoSuchAccount",
                 Some("account_locked") => "VERA:AccountLocked",
@@ -713,7 +740,10 @@ impl RequestFailure {
 
     fn command_failure(&self, operation: &str) -> CommandFailure {
         match self {
-            Self::AlreadyFinished if operation == "finish" => CommandFailure::AlreadyFinished,
+            // A host that disconnected can leave older lobbies with no
+            // room for a late report. Its absence is terminal only for finish.
+            Self::AlreadyFinished | Self::Reason(409, "not_in_room" | "player_not_in_room")
+                if operation == "finish" => CommandFailure::AlreadyFinished,
             // `watch` of a match that ended or that this player may not watch.
             Self::AlreadyFinished if operation == "watch" => {
                 CommandFailure::Rejected(crate::app::shell_wol::lobby::WATCH_UNKNOWN_MATCH)
@@ -733,7 +763,9 @@ impl RequestFailure {
 
     fn status(&self) -> u16 {
         match self {
-            Self::Status(status) | Self::ChannelRejected { status, .. } => *status,
+            Self::Status(status)
+            | Self::ChannelRejected { status, .. }
+            | Self::Reason(status, _) => *status,
             Self::SessionNameClaimed(_) => 403,
             Self::SessionNameInUse
             | Self::LostCursor
@@ -744,6 +776,26 @@ impl RequestFailure {
             Self::UpgradeRequired(_) => 426,
             Self::Maintenance(_) | Self::Full(_) => 503,
             Self::Account { status, .. } => *status,
+        }
+    }
+
+    fn reason_code(&self) -> &'static str {
+        match self {
+            Self::SessionNameInUse => "name_unavailable",
+            Self::SessionNameClaimed(_) => "name_claimed",
+            Self::LostCursor => "lost_cursor",
+            Self::AlreadyFinished => "unknown_match",
+            Self::MatchActive => "match_active",
+            Self::InvalidOptions => "invalid_options",
+            Self::StaleRevision => "stale_revision",
+            Self::Reason(_, code) => code,
+            Self::ChannelRejected { .. } => "channel_rejected",
+            Self::UpgradeRequired(_) => "upgrade_required",
+            Self::Maintenance(_) => "maintenance",
+            Self::Full(_) => "full",
+            Self::Account { .. } => "account",
+            Self::Status(0) => "transport",
+            Self::Status(_) => "http_status",
         }
     }
 }
@@ -1351,6 +1403,7 @@ macro_rules! serial_driver {
                                 nickname: session.nickname,
                                 motd: session.motd,
                                 lobby_visits: session.features.iter().any(|feature| feature == "visit_lobby"),
+                                stock_campaign_rooms: session.features.iter().any(|f|f=="stock_campaign_rooms"),
                                 campaign_rooms: session.features.iter().any(|feature| feature == "campaign_rooms"),
                                 sign_in_token: session
                                     .sign_in_token
@@ -1464,11 +1517,12 @@ macro_rules! serial_driver {
                 };
                 let completed = result.is_ok();
                 if let Err(error) = &result {
-                    // Static operation names and numeric status only: request
-                    // bodies, headers and transport errors can carry secrets.
+                    // Static operation names, status and documented static code
+                    // only: request bodies, headers and transport errors can carry secrets.
                     log::warn!(
-                        "Online command failed: operation={operation}, status={}",
-                        error.status()
+                        "Online command failed: operation={operation}, status={}, reason={}",
+                        error.status(),
+                        error.reason_code()
                     );
                 }
                 match result {
@@ -1478,17 +1532,20 @@ macro_rules! serial_driver {
                     Err(error)
                         if !platform_await!(client.session_failed(error.clone(), &output)) && operation != "renew_relay" =>
                     {
+                        let failure = error.command_failure(operation);
                         let _ = output.send(if operation == "start" {
                             Response::StartRejected {
                                 id,
-                                retryable: error.command_failure(operation)
-                                    == CommandFailure::Retryable,
+                                retryable: matches!(
+                                    failure,
+                                    CommandFailure::Retryable | CommandFailure::StaleRevision
+                                ),
                             }
                         } else {
                             Response::CommandFailed {
                                 id,
                                 operation,
-                                failure: error.command_failure(operation),
+                                failure,
                             }
                         });
                     }
@@ -1762,6 +1819,9 @@ mod tests {
             CommandFailure::InvalidOptions
         );
         let left = RequestFailure::response(409, br#"{"error":{"code":"player_not_in_room"}}"#);
+        assert_eq!(left.command_failure("finish"), CommandFailure::AlreadyFinished);
+        let closed = RequestFailure::response(409, br#"{"error":{"code":"not_in_room"}}"#);
+        assert_eq!(closed.command_failure("finish"), CommandFailure::AlreadyFinished);
         assert_eq!(
             left.command_failure("options"),
             CommandFailure::Rejected(0x8000_4005)
@@ -2521,6 +2581,27 @@ mod tests {
             account_result(&email, Err(legacy)),
             Err(crate::i18n::tr("VERA:DeleteUseUsername"))
         );
+    }
+
+    #[test]
+    fn username_registration_confirms_the_requested_identity_before_sign_in() {
+        use crate::ui::wol_account::{AccountRequest, AccountSuccess};
+        let request = AccountRequest::Register {
+            name: "Tanya".into(),
+            email: String::new(),
+            password: "example-password".into(),
+        };
+        assert_eq!(
+            account_call(&request),
+            (
+                "/v1/accounts/register",
+                json!({"name":"Tanya","password":"example-password"})
+            )
+        );
+        let answer = |name| account_result(&request, Ok(json!({"registered":true,"name":name})));
+        assert_eq!(answer("Tanya"), Ok(AccountSuccess::Accepted));
+        assert!(answer("SomeoneElse").is_err());
+        assert!(account_result(&request, Ok(json!({}))).is_err());
     }
 
     #[test]

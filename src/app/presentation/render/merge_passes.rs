@@ -164,10 +164,11 @@ pub(super) fn draw_native_object_pass<'a>(
                 continue;
             }
             ObjectTexture::CombatLight(index) => {
-                let lights = lights.expect("a System light has this frame's prepared renderer");
-                let record = ground.light_record_base + index;
-                if let Some(rect) = lights.footprint(record, tactical) {
-                    stages.push(StageKind::Light, rect, StageItem::Light(record));
+                if let Some(lights) = lights {
+                    let record = ground.light_record_base + index;
+                    if let Some(rect) = lights.footprint(record, tactical) {
+                        stages.push(StageKind::Light, rect, StageItem::Light(record));
+                    }
                 }
                 cursor += 1;
                 continue;

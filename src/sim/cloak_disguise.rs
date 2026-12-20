@@ -1126,6 +1126,18 @@ impl crate::sim::world::Simulation {
         id: u64,
         rules: &crate::rules::ruleset::RuleSet,
     ) -> Result<(), String> {
+        self.update_unit_disguise_with_pilot(id, rules, None)
+    }
+
+    /// A pilot steps after the live object pass. A suspended Drive can still
+    /// hold an old destination, so only the driver's step may decide whether
+    /// a piloted camouflage vehicle should drop or acquire its tree.
+    pub(crate) fn update_unit_disguise_with_pilot(
+        &mut self,
+        id: u64,
+        rules: &crate::rules::ruleset::RuleSet,
+        pilot_exposed: Option<bool>,
+    ) -> Result<(), String> {
         use crate::map::cell_index::NativeCellIdentity;
         use crate::map::entities::EntityCategory;
         use crate::map::resolved_terrain::NativeCellQuery;
@@ -1144,10 +1156,14 @@ impl crate::sim::world::Simulation {
             return Ok(());
         }
         let frame = self.session.binary_frame();
-        // Both original calls ask ILoco+10, not the queued Move/NavCom. The
-        // predicate has no intervening simulation writer on this route.
-        let moving = crate::sim::movement::motion_query::is_moving(entity)
-            .ok_or_else(|| format!("UpdateDisguise7468C0: Unit {id} has no locomotor"))?;
+        let moving = match pilot_exposed {
+            Some(exposed) if object_type.disguise_when_still => exposed,
+            Some(_) => return Ok(()),
+            None if object_type.disguise_when_still && self.fps_owns_steering(id) => return Ok(()),
+            // Both native calls ask ILoco+10, not the queued Move/NavCom.
+            None => crate::sim::movement::motion_query::is_moving(entity)
+                .ok_or_else(|| format!("UpdateDisguise7468C0: Unit {id} has no locomotor"))?,
+        };
         let acquire = !entity
             .seldom
             .disguise

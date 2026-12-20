@@ -787,7 +787,7 @@ mod native {
                     Err(fs::TryLockError::WouldBlock) => {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
-                            "another copy of VERA20K is adding a mod; try again",
+                            "another copy of RedShift-5D is adding a mod; try again",
                         ));
                     }
                     Err(fs::TryLockError::Error(error)) => return Err(error),

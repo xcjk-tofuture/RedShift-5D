@@ -171,6 +171,7 @@ pub(crate) struct FrontendState {
     /// BC/BD control interaction; values are projected from MatchSession.
     pub(crate) multiplayer_setup: Option<crate::ui::multiplayer_setup::MultiplayerSetupState>,
     /// The host's last Create Game choices, which its next VERA room takes.
+    pub(crate) stock_campaign_room: bool,
     pub(crate) room_limits: crate::ui::room_limits::RoomLimits,
     /// The host's last Room name in VERA's online lobby, which its next
     /// Create Game shows; `None` until one is typed.
@@ -253,6 +254,9 @@ pub(crate) struct FrontendState {
     pub(crate) random_map_retention: RandomMapGenerationRetention,
     pub(crate) skirmish_preview_texture:
         Option<crate::app::frontend::skirmish_shell_render::SkirmishPreviewTexture>,
+    /// Recently visited local campaign missions, including unavailable pictures.
+    pub(crate) campaign_thumbnails:
+        std::collections::VecDeque<(String, Option<crate::map::preview::DecodedPreview>)>,
     /// VERA's enlarged map preview, while it shows.
     pub(crate) preview_zoom: Option<crate::app::frontend::preview_zoom::PreviewZoom>,
     pub(crate) loading_progress: crate::app::loading::pump::LoadingProgressState,

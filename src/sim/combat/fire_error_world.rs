@@ -711,7 +711,9 @@ impl FireQuery for WorldQuery<'_, '_> {
         let firer = subject.firer;
         // Standalone 3D FPS direct-control mode scales effective weapon reach by user's `fps_range_percent`
         // and lifts MinimumRange so players can shoot smoothly at distant reticles.
-        if subject.world.fps_controlled_entity == Some(firer.stable_id()) {
+        if subject.world.fps_controlled_entity == Some(firer.stable_id())
+            && !subject.world.network_tactical_move(firer.stable_id())
+        {
             let src = crate::sim::movement::ground_pose::position_world_xy(&firer.position);
             let dx = i64::from(target_pt.0) - i64::from(src[0]);
             let dy = i64::from(target_pt.1) - i64::from(src[1]);
@@ -734,6 +736,7 @@ impl FireQuery for WorldQuery<'_, '_> {
                     firer,
                     cell,
                     weapon,
+                    subject.world.pilot_tactical_range(firer.stable_id(), weapon.range_leptons),
                     subject.rules,
                     &subject.world.interner,
                     terrain,

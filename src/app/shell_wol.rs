@@ -255,6 +255,7 @@ pub(crate) struct WolVisit {
     /// VERA: the lobby takes Multiplayer Campaign rooms: its sign-in offered
     /// `campaign_rooms` and it has refused no campaign room's options since.
     lobby_campaign_rooms: bool,
+    lobby_stock_campaign_rooms:bool,
     /// `![0xB77DC0]`: connected to a server. A WOLAPI creation
     /// (`0x00786485`) and a failed login clear it, a connect sets it, and a
     /// lost connection outside a match clears it.
@@ -322,6 +323,7 @@ impl WolVisit {
             lobby_watches: None,
             lobby_visits: false,
             lobby_campaign_rooms: false,
+            lobby_stock_campaign_rooms:false,
             connected: false,
             disconnected: false,
             relogin: None,
@@ -461,6 +463,10 @@ pub(crate) fn lobby_watches(state: &AppState) -> Option<bool> {
         .wol
         .as_ref()
         .and_then(|visit| visit.lobby_watches)
+}
+
+pub(crate) fn lobby_stock_campaign_rooms(state:&AppState)->bool {
+    state.frontend.wol.as_ref().is_some_and(|v|v.lobby_stock_campaign_rooms)
 }
 
 /// VERA: whether the online lobby takes Multiplayer Campaign rooms.

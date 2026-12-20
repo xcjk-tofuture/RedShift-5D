@@ -1777,9 +1777,17 @@ impl OptionsDialogState {
         let speed = LauncherTrackbarId::GameSpeed;
         self.game_speed_caption = speed_caption;
         self.game_speed_names = speed_names;
-        self.values[speed] = admitted_initial_position(speed_position.into(), speed.maximum());
+        self.values[speed] = admitted_initial_position(speed_position.into(), self.slider_maximum(speed));
         self.in_game_sound_label = sound_label;
         self.in_match = true;
+    }
+
+    fn slider_maximum(&self, id: LauncherTrackbarId) -> u8 {
+        if id == LauncherTrackbarId::GameSpeed && !self.game_speed_names.is_empty() {
+            self.game_speed_names.len().saturating_sub(1).min(u8::MAX as usize) as u8
+        } else {
+            id.maximum()
+        }
     }
 
     pub(crate) fn trackbar_position(&self, id: LauncherTrackbarId) -> u8 {
@@ -1793,7 +1801,7 @@ impl OptionsDialogState {
     /// captions and queues preview/cue work only after the integer position
     /// actually changes; the accepted projection remains owned by `0x0055FAA0`.
     fn set_trackbar_position(&mut self, id: LauncherTrackbarId, position: u8) {
-        if position > id.maximum()
+        if position > self.slider_maximum(id)
             || !self.trackbar_enabled(id)
             || self.trackbar_position(id) == position
         {
@@ -2647,7 +2655,7 @@ mod tests {
             .flat_map(|page| page.settings())
             .collect();
         assert_eq!(
-            count(|s| matches!(s, Setting::List(_))),
+            placed.iter().filter(|s| matches!(s, Setting::List(_))).count(),
             9 + usize::from(HAS_GRAPHICS_API)
         );
         for (index, setting) in placed.iter().enumerate() {

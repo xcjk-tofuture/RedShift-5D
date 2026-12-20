@@ -51,12 +51,15 @@ pub(crate) fn render_multiplayer_setup(
     let leaving = exit.is_some();
     let wave = exit.or_else(|| state.frontend.shell_first_paint_slide.clone());
     let sliding = wave.is_some();
-    if let Some(index) = view.selected_map_index {
-        ensure_map_preview_texture(state, index, layout.map_preview);
-    } else if !view.dialog.host {
-        super::preview::ensure_received_preview_texture(state);
-    } else {
-        state.frontend.skirmish_preview_texture = None;
+    let campaign_preview = super::preview::ensure_campaign_preview_texture(state, false);
+    if !campaign_preview {
+        if let Some(index) = view.selected_map_index {
+            ensure_map_preview_texture(state, index, layout.map_preview);
+        } else if !view.dialog.host {
+            super::preview::ensure_received_preview_texture(state);
+        } else {
+            state.frontend.skirmish_preview_texture = None;
+        }
     }
     let zoom_layout = ensure_zoom_texture(state, scale, !sliding);
     let heading = state.csf_label(view.page().title_key, view.page().title_key);
@@ -413,6 +416,98 @@ pub(crate) fn render_multiplayer_setup(
                 }
             }
         }
+        // The crew footer is part of the room itself, below the scrolling
+        // roster. Guests see the same six values with read-only sliders.
+        if let Some(panel) = layout.crew_bar {
+            push_rect_outline(&mut controls, atlas, panel, ROSTER_BOX_RGB, SHELL_CONTROL_DEPTH);
+            texts.push(sized(
+                "FPS 接管增益与冷却", layout.crew_caption, ShellAlign::V_CENTER,
+                SHELL_LABEL_TEXT_RGB, SHELL_CONTROL_TEXT_DEPTH, 0.93,
+            ));
+            if view.dialog.host {
+                let rgb = if look.target == Some(CREW_RESET) || look.pressed(CREW_RESET) {
+                    [1.0, 1.0, 1.0]
+                } else { ROOM_TEXT_RGB };
+                push_rect_outline(&mut controls, atlas, layout.crew_reset, ROSTER_BOX_RGB, SHELL_CONTROL_DEPTH);
+                texts.push(sized(
+                    "恢复默认", layout.crew_reset, ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                    rgb, SHELL_CONTROL_TEXT_DEPTH, 0.9,
+                ));
+            }
+            for (n, label) in ["伤害", "减伤", "射速", "射程", "换人", "阵亡"].iter().enumerate() {
+                texts.push(sized(
+                    label, layout.crew_labels[n], ShellAlign::V_CENTER,
+                    SHELL_LABEL_TEXT_RGB, SHELL_CONTROL_TEXT_DEPTH, 0.9,
+                ));
+            }
+            for (row, role) in view.crew_rows.iter().enumerate() {
+                let Some(role) = role else { continue };
+                let band = layout.roster_rows[row];
+                let cells = &layout.combos[row];
+                if matches!(role, CrewRow::Pilot | CrewRow::Join { .. }) {
+                    let x = (band.x + cells[0].x) / 2;
+                    let center = band.y + band.h / 2;
+                    let h = if view.stock_campaign {if row==4{band.h/2}else{band.h}}
+                        else if matches!(role, CrewRow::Pilot) { band.h } else { band.h / 2 };
+                    for line in [
+                        RectPx::new(x, band.y, 1, h),
+                        RectPx::new(x, center, (cells[0].x - x - 2).max(1), 1),
+                    ] {
+                        push_solid_rect(&mut controls, atlas, line, ROOM_CLOSED_TEXT_RGB, SHELL_SWATCH_DEPTH);
+                    }
+                }
+                match role {
+                    CrewRow::Join { count, .. } => {
+                        let id = CREW_JOIN + row as u16;
+                        let rgb = if !view.enabled(id) { ROOM_CLOSED_TEXT_RGB }
+                            else if look.target == Some(id) || look.pressed(id) { [1., 1., 1.] }
+                            else { ROOM_TEXT_RGB };
+                        let word = if *count == 4 { "FPS 已满" } else { "+ 加入 FPS" };
+                        texts.push(sized(
+                            word, cells[0], ShellAlign::V_CENTER, rgb,
+                            SHELL_CONTROL_TEXT_DEPTH, 0.9,
+                        ));
+                        if view.stock_campaign { continue; }
+                        texts.push(sized(
+                            &format!("FPS {count}/4"),
+                            RectPx::new(cells[1].x, band.y, band.x + band.w - cells[1].x - 5, band.h),
+                            ShellAlign::V_CENTER | ShellAlign::H_RIGHT, rgb,
+                            SHELL_CONTROL_TEXT_DEPTH, 0.85,
+                        ));
+                    }
+                    CrewRow::Pilot if !view.dialog.manual_ready() => {
+                        let ready = view.row_icons[row].as_ref().is_some_and(|icon| icon.accepted);
+                        let status = RectPx::new(cells[2].x, band.y, band.x + band.w - cells[2].x, band.h);
+                        texts.push(sized(
+                            if ready { "已准备" } else { "未准备" }, status,
+                            ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                            if ready { ROOM_TEXT_RGB } else { SHELL_LABEL_TEXT_RGB },
+                            SHELL_CONTROL_TEXT_DEPTH, 0.86,
+                        ));
+                    }
+                    CrewRow::Operator | CrewRow::Pilot => {}
+                }
+            }
+        }
+        for (row, status) in view.lan_status.iter().enumerate() {
+            let Some(status) = *status else { continue };
+            let band = layout.roster_rows[row];
+            let cells = &layout.combos[row];
+            let left = if view.campaign || matches!(view.crew_rows[row], Some(CrewRow::Pilot)) {
+                cells[2].x
+            } else {
+                let last = cells[if view.team_header { 4 } else { 3 }];
+                last.x + last.w
+            };
+            let width = (band.x + band.w - left).max(1);
+            let fit = width as f32 / (font.text_width(status).max(1) as f32 * scale.factor());
+            texts.push(sized(
+                status, RectPx::new(left, band.y, width, band.h),
+                ShellAlign::V_CENTER | ShellAlign::H_CENTER,
+                if status == "未准备" { SHELL_LABEL_TEXT_RGB } else { ROOM_TEXT_RGB },
+                SHELL_CONTROL_TEXT_DEPTH, fit.min(0.86),
+            ));
+        }
         // VERA's roster marks the local player's row with a dark band.
         if layout.roster {
             for (row, icon) in view.row_icons.iter().enumerate() {
@@ -556,7 +651,11 @@ pub(crate) fn render_multiplayer_setup(
                 && !matches!(bar.id, SUPERWEAPON_LIMIT | TECH_LEVEL)
         }) {
             let bar_scale = layout.control_scale(bar.id);
-            let text_factor = (bar_scale != scale).then(|| scale.factor() * ROSTER_TEXT_SCALE);
+            let text_factor = if CREW_BARS.contains(&bar.id) {
+                Some(scale.factor() * 0.78)
+            } else {
+                (bar_scale != scale).then(|| scale.factor() * ROSTER_TEXT_SCALE)
+            };
             let style = GuiStyle {
                 text_factor,
                 ..room_style
@@ -564,6 +663,47 @@ pub(crate) fn render_multiplayer_setup(
             let bar = paint_ids(page_root, &[bar.id], bar_scale, style);
             controls.extend(bar.controls);
             texts.extend(bar.texts);
+        }
+        if let Some(panel) = layout.mission {
+            use crate::app::shell_network_setup::campaign_room;
+            for rect in [panel.roster,panel.detail] {
+                push_rect_outline(&mut controls,atlas,rect,ROSTER_BOX_RGB,SHELL_CONTROL_DEPTH);
+            }
+            let middle=ShellAlign::V_CENTER|ShellAlign::SINGLE_LINE;
+            let centered=middle|ShellAlign::H_CENTER;
+            texts.push(sized("状态",panel.status,ShellAlign::H_CENTER,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,roster_size));
+            let current=state.match_state.session.network_setup().map_or(0,|l|l.humans.len());
+            let series=campaign_room::stock_label(state).unwrap_or("战役模式");
+            let title=format!("{series}   {}", view.map_label);
+            let pilots=state.match_state.session.campaign_room().map_or(0,|r|r.pilot_count());
+            texts.push(sized(&format!("FPS  {pilots}/4"),panel.pilots,ShellAlign::H_RIGHT,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.91));
+            texts.push(sized("游戏速度",panel.speed_label,middle,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.92));
+            let fit=panel.title.w as f32/(font.text_width(&title).max(1) as f32*scale.factor());
+            texts.push(sized(&title,panel.title,middle,SHELL_LABEL_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,fit.clamp(0.78,1.0)));
+            texts.push(sized(&format!("{current} / 5"),panel.count,middle|ShellAlign::H_RIGHT,
+                ROOM_TEXT_RGB,SHELL_CONTROL_TEXT_DEPTH,0.95));
+            texts.push(sized("战役难度",panel.difficulty,middle,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.92));
+            let selected=view.trackbars.iter().find(|b| b.id==DIFFICULTY).map(|b|b.value);
+            for (i,key) in ["VERA:DifficultyEasy","VERA:DifficultyNormal","VERA:DifficultyHard"].into_iter().enumerate() {
+                let color=if selected==Some(i as i32) {SHELL_LABEL_TEXT_RGB}else{ROOM_TEXT_RGB};
+                texts.push(sized(&crate::i18n::tr(key),panel.levels[i],centered,color,
+                    SHELL_CONTROL_TEXT_DEPTH,0.87));
+            }
+            texts.push(sized("任务目标",panel.objective_label,middle,SHELL_LABEL_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.98));
+            let objective=campaign_room::objectives(state).unwrap_or("未找到对应任务，请检查本地战役文件。");
+            let height=panel.objective.h as f32;
+            let size=[0.95_f32,0.89,0.84,0.8,0.75].into_iter().find(|factor|{
+                let f=scale.factor()*factor;
+                font.wrap_layout(objective,(panel.objective.w as f32/f).floor() as u32).height as f32*f<=height
+            }).unwrap_or(0.72);
+            texts.push(sized(objective,panel.objective,ShellAlign::NONE,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,size));
         }
         if let Some(description) = &view.cooperative_description {
             texts.push(text(
@@ -574,7 +714,7 @@ pub(crate) fn render_multiplayer_setup(
                 SHELL_CONTROL_TEXT_DEPTH,
             ));
         }
-        if view.cooperative || view.campaign {
+        if view.cooperative || (view.campaign && !view.stock_campaign) {
             for (key, x) in [("TXT_Easy", 170), ("TXT_Normal", 295), ("TXT_Hard", 430)] {
                 texts.push(text(
                     &state.csf_label(key, key),
@@ -658,7 +798,8 @@ pub(crate) fn render_multiplayer_setup(
                     .as_ref()
                     .and_then(|protocol| protocol.received_preview_bounds())
                     .or(received_bounds.as_ref())
-                    .or(own_bounds.as_ref());
+                    .or(own_bounds.as_ref())
+                    .filter(|_| !campaign_preview);
                 overlay.zoom = zoom_layout
                     .as_ref()
                     .map(|zoom_layout| zoom_draws(state, atlas, zoom_layout, bounds, scale));
@@ -967,8 +1108,26 @@ fn push_roster_cell(
         return;
     };
     let scale = layout.page.scale;
-    let lit = pointed && view.enabled(combo.id) && roster_cell_opens(combo);
-    let rgb = if lit { [1.0, 1.0, 1.0] } else { ROOM_TEXT_RGB };
+    let selectable=view.enabled(combo.id) && roster_cell_opens(combo);
+    let lit = pointed && selectable;
+    let mut rect=rect;
+    if view.stock_campaign && selectable && matches!(SetupColumn::decode(combo.id),Some((SetupColumn::Player,_))) {
+        let edge=if lit {[0.86,0.88,0.82]} else {ROSTER_BOX_RGB};
+        let frame=scale.derive_rect(rect,|r|RectPx::new(r.x,r.y+1,r.w-2,r.h-2));
+        push_rect_outline(controls,atlas,frame,edge,SHELL_SWATCH_DEPTH);
+        if selectable && let Some(arrow)=if pointed {atlas.combo_arrow_down_pressed}else{atlas.combo_arrow_down_released} {
+            let at=scale.derive_rect(frame,|r|RectPx::new(r.x+r.w-18,r.y+3,16,16));
+            push_entry_fitted(controls,arrow,at,scale,SHELL_SWATCH_DEPTH);
+        }
+        rect=scale.derive_rect(frame,|r|RectPx::new(r.x+5,r.y,r.w-if selectable {25}else{9},r.h));
+    }
+    let pilot = SetupColumn::decode(combo.id)
+        .is_some_and(|(_, row)| matches!(view.crew_rows[row], Some(CrewRow::Pilot)));
+    let rgb = if view.stock_campaign && !lit {ROOM_TEXT_RGB} else if !combo.enabled && team_add_ai_row(combo.id).is_some() {
+        ROOM_CLOSED_TEXT_RGB
+    } else if lit { [1.0, 1.0, 1.0] } else if pilot && !combo.enabled {
+        [0.45, 0.66, 0.42]
+    } else { ROOM_TEXT_RGB };
     if let Some(swatch) = item.swatch {
         let chip = scale.derive_rect(rect, |rect| {
             RectPx::new(
@@ -999,6 +1158,11 @@ fn push_roster_cell(
         }
         _ => ShellAlign::V_CENTER,
     };
+    let size = if pilot {0.86} else {ROSTER_TEXT_SCALE};
+    let (size,align) = if view.stock_campaign {
+        let width=state.renderer.bit_font.text_width(&item.text).max(1) as f32;
+        (size.min((rect.w as f32 / (width*scale.factor())).max(0.72)),align|ShellAlign::SINGLE_LINE)
+    } else {(size,align)};
     texts.push(shell_text::draw_in_rect_scaled(
         &state.renderer.bit_font,
         &item.text,
@@ -1007,7 +1171,7 @@ fn push_roster_cell(
         align,
         [0.0; 2],
         SHELL_CONTROL_TEXT_DEPTH,
-        scale.factor() * ROSTER_TEXT_SCALE,
+        scale.factor() * size,
     ));
 }
 
@@ -1026,13 +1190,31 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
         );
     }
     if let Some(spec) = view.page().button(id) {
+        if view.stock_campaign && id==CHOOSE_MAP {
+            return Some(crate::i18n::tr("VERA:ChooseCampaign"));
+        }
+        if view.dialog.manual_ready() && matches!(id, ACCEPT | START) {
+            let session = &state.match_state.session;
+            let launch = session.network_setup()?;
+            if id == ACCEPT {
+                return Some(if session.network_player_ready(launch.local_player_index) {
+                    "取消准备"
+                } else { "准备" }.to_owned());
+            }
+            let waiting = (0..launch.humans.len())
+                .filter(|&i| i != launch.local_player_index && !session.network_player_ready(i))
+                .count();
+            if waiting > 0 && !view.locked {
+                return Some(format!("等待准备 ({waiting})"));
+            }
+        }
         let key = spec.csf_key;
         let label = view.dialog.button_label(id);
         return Some(label.map_or_else(|| state.csf_label(key, key), crate::i18n::tr));
     }
     let bar = view.trackbars.iter().find(|bar| bar.id == id)?;
     Some(match id {
-        SPEED => {
+        SPEED | MISSION_SPEED => {
             let context = crate::ui::shell::game_speed::SpeedContext::Network;
             context.value_text(context.stored_speed(bar.value))
         }
@@ -1042,6 +1224,8 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
             .trackbar_bounds
             .credits_from_visual_position(bar.value)
             .to_string(),
+        id if CREW_BARS[..4].contains(&id) => format!("{}%", bar.value),
+        id if CREW_BARS[4..].contains(&id) => format!("{}s", bar.value),
         // 1 is Teams Off.
         TEAM_COUNT if bar.value < 2 => crate::i18n::tr("VERA:TeamsOff"),
         SUPERWEAPON_LIMIT => crate::ui::skirmish_shell::game_options::superweapon_limit_text(

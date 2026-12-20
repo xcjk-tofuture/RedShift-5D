@@ -28,6 +28,7 @@ pub use hit_test::{
 pub use launch::{launch_session, pack_launch_session_without_start_validation};
 pub use opponent_scroll::{opponent_scroll_geometry, opponent_scroll_rows};
 
+pub(crate) use choose_map::{StockMission, StockSeries};
 pub use choose_map::{
     ChooseMapContext, ChooseMapModalState, ChooseMapPrompt, ChooseMapPromptAnswer,
     ChooseMapPromptButton, ChooseMapPromptKind, ChooseMapSelection, FAVORITES_ROW, ONLINE_MAPS_ROW,

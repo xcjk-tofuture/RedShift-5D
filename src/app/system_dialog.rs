@@ -360,12 +360,12 @@ fn show_error(title: &str, message: &str) {
 
     let shown = match DialogTool::installed() {
         Some(DialogTool::Zenity) => Command::new("zenity")
-            .args(["--error", "--no-markup", "--title=VERA20k"])
+            .args(["--error", "--no-markup", "--title=RedShift-5D"])
             .arg(format!("--text={title}\n\n{message}"))
             .status()
             .is_ok(),
         Some(DialogTool::Kdialog) => Command::new("kdialog")
-            .args(["--title", "VERA20k", "--error"])
+            .args(["--title", "RedShift-5D", "--error"])
             .arg(format!("{title}\n\n{message}"))
             .status()
             .is_ok(),
@@ -424,14 +424,14 @@ fn show_warning_beside(title: String, message: String) {
         Some(DialogTool::Zenity) => {
             let mut command = Command::new("zenity");
             command
-                .args(["--warning", "--no-markup", "--title=VERA20k"])
+                .args(["--warning", "--no-markup", "--title=RedShift-5D"])
                 .arg(format!("--text={title}\n\n{message}"));
             command
         }
         Some(DialogTool::Kdialog) => {
             let mut command = Command::new("kdialog");
             command
-                .args(["--title", "VERA20k", "--sorry"])
+                .args(["--title", "RedShift-5D", "--sorry"])
                 .arg(format!("{title}\n\n{message}"));
             command
         }

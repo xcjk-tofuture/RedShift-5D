@@ -51,6 +51,94 @@ impl DeckSpan {
         self.deck.raised
     }
 
+    // One SHP body for each longitudinal row. Do not stretch a single
+    // damaged sprite (or its lane markings) over the entire bridge.
+    pub(super) fn sections(self) -> impl Iterator<Item = (Self, bool)> {
+        (self.along.0..=self.along.1).map(move |along| {
+            let section = Self {
+                along: (along, along),
+                ..self
+            };
+            let pier = self.raised()
+                && along - self.along.0 >= 2
+                && self.along.1 - along >= 2
+                && along % 4 == 0;
+            (section, pier)
+        })
+    }
+
+    pub(super) fn native_panel<'a>(
+        self,
+        pier: bool,
+        terrain: &ResolvedTerrainGrid,
+        overlays: &OverlayGrid,
+        names: &std::collections::BTreeMap<u8, String>,
+        high: Option<&'a crate::render::bridge_atlas::BridgeAtlas>,
+        low: Option<&'a crate::render::overlay_atlas::OverlayAtlas>,
+    ) -> Option<(
+        crate::render::world_3d::BridgePanel,
+        &'a crate::render::batch::BatchTexture,
+        Mat4,
+    )> {
+        use crate::app::presentation::instances::bridges::compute_bridge_body_shp_frame;
+        use crate::render::overlay_atlas::OverlaySpriteKey;
+        use crate::render::world_3d::BridgePanel;
+        let raised = self.raised();
+        let along = self.along.0;
+        let wood = self.deck.wood;
+        let width = if raised { 4.0 } else { 3.0 };
+        let model = self.model_for(
+            ([-0.5, -1.75, -width / 2.0], [0.5, 0.25, width / 2.0]),
+            width,
+        )?;
+        (self.across.0..=self.across.1).find_map(|across| {
+            let (x, z) = if self.deck.along_x {
+                (along, across)
+            } else {
+                (across, along)
+            };
+            let cell = terrain.cell(x, z)?;
+            if raised && cell.bridge_flags() & BRIDGE_FLAG_ANCHOR_SELF == 0 {
+                return None;
+            }
+            let overlay = overlays.cell(x, z);
+            let name = names.get(&overlay.overlay_id?)?;
+            let state = overlay.overlay_data;
+            let (art, texture, along_x) = if raised {
+                let atlas = high?;
+                let frame = compute_bridge_body_shp_frame(state, x, z);
+                let art = *atlas.body_entry(name, u16::from(frame))?;
+                // Only the standard canvases have the native isometric origins.
+                if frame >= 18 || art.pixel_size != (if wood { [253., 242.] } else { [180., 180.] })
+                {
+                    return None;
+                }
+                (art, &atlas.texture, frame < 9)
+            } else {
+                let atlas = low?;
+                // The two flanking low-bridge cells can carry empty frames
+                // 0 and 2. Frame 1 owns the complete transverse deck.
+                let lookup = |frame| atlas.get(&OverlaySpriteKey { name: name.clone(), frame });
+                let art = *lookup(i32::from(state)).or_else(|| lookup(1))?;
+                if art.pixel_size[0] < 90.0 || art.pixel_size[1] < 45.0 {
+                    return None;
+                }
+                (art, &atlas.texture, self.deck.along_x)
+            };
+            Some((
+                BridgePanel {
+                    wood,
+                    raised,
+                    along_x,
+                    pier,
+                    art,
+                },
+                texture,
+                model,
+            ))
+        })
+    }
+
     pub(super) fn asset_keys(self) -> (&'static str, Option<&'static str>) {
         if self.deck.wood {
             (
@@ -94,7 +182,11 @@ impl DeckSpan {
         })
     }
 
-    pub(super) fn model(self, (min, max): ([f32; 3], [f32; 3])) -> Option<Mat4> {
+    pub(super) fn model(self, bounds: ([f32; 3], [f32; 3])) -> Option<Mat4> {
+        self.model_for(bounds, if self.deck.wood { 2.0 } else { 3.16 })
+    }
+
+    fn model_for(self, (min, max): ([f32; 3], [f32; 3]), target_across: f32) -> Option<Mat4> {
         let size_x = max[0] - min[0];
         let size_z = max[2] - min[2];
         if !size_x.is_finite() || !size_z.is_finite() || size_x <= 0.0 || size_z <= 0.0 {
@@ -107,7 +199,6 @@ impl DeckSpan {
         // lanes inside ~95.3% of total Z width, with concrete railings outside that.
         // Scaling across width to 3.16 aligns the 3.0-cell asphalt surface directly
         // with the shore ramp road (`land=1`) while seating the railings along curbs.
-        let target_across = if self.deck.wood { 2.0 } else { 3.16 };
         let across_width = extent(self.across).min(target_across);
         // High bridges stamp 4 structural across slots `[anchor-2 ..= anchor+1]`
         // around a 3-lane shore ramp road `[anchor-1, anchor, anchor+1]` whose true
@@ -170,7 +261,7 @@ pub(super) fn deck_spans(terrain: &ResolvedTerrainGrid, overlays: &OverlayGrid) 
                     raised: true,
                     wood: matches!(id, 237 | 238),
                     along_x,
-                    level: i16::from(owner.level as i8) + 4,
+                    level: i16::from(owner.high_bridge_art_base_level() as i8) + 4,
                 },
                 !matches!(state, DamageState::Healthy { .. }),
             )
@@ -362,12 +453,28 @@ mod tests {
             across: (40, 43),
             damaged: false,
         };
+        let sections: Vec<_> = span.sections().collect();
+        assert_eq!(sections.len(), 8);
+        assert_eq!(sections.iter().filter(|(_, pier)| *pier).count(), 1);
+        for (i, (section, _)) in sections.iter().enumerate() {
+            let m = section.model_for(([-0.5, -1.75, -2.0], [0.5, 0.25, 2.0]), 4.0).unwrap();
+            let start = m.transform_point3(Vec3::new(-0.5, 0.0, 0.0));
+            let end = m.transform_point3(Vec3::new(0.5, 0.0, 0.0));
+            assert_eq!((start.x, end.x), (20.0 + i as f32, 21.0 + i as f32));
+            assert_eq!(start.z, 42.5);
+        }
         let model = span.model(([-6.0, -1.0, -2.5], [6.0, 1.0, 2.5])).unwrap();
         let min_edge = model.transform_point3(Vec3::new(-6.0, 0.0, -2.5));
         let max_edge = model.transform_point3(Vec3::new(6.0, 0.0, 2.5));
         // 4 structural cells (40..=43 -> anchor 42 -> road center 42.5),
         // concrete width 3.16 -> [40.92, 44.08] matching the [41.0, 44.0] ramp road.
-        assert!(min_edge.abs_diff_eq(Vec3::new(20.0, 4.0 * ELEVATION_TO_WORLD + 0.04, 40.92), 0.001));
-        assert!(max_edge.abs_diff_eq(Vec3::new(28.0, 4.0 * ELEVATION_TO_WORLD + 0.04, 44.08), 0.001));
+        assert!(min_edge.abs_diff_eq(
+            Vec3::new(20.0, 4.0 * ELEVATION_TO_WORLD + 0.04, 40.92),
+            0.001
+        ));
+        assert!(max_edge.abs_diff_eq(
+            Vec3::new(28.0, 4.0 * ELEVATION_TO_WORLD + 0.04, 44.08),
+            0.001
+        ));
     }
 }

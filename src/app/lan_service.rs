@@ -108,6 +108,8 @@ struct DiscoveryRecord {
     endpoint: SocketAddrV4,
     name: String,
     open: bool,
+    stock_campaign: bool,
+    stock_stage: Option<String>,
     last_seen: u32,
 }
 
@@ -172,6 +174,7 @@ pub(crate) struct LanService {
     // playing, and its loading is nobody's business but its own.
     online_restore: bool,
     games: Vec<DiscoveryRecord>,
+    stock_labels: crate::app::shell_network_setup::campaign_room::StockListingLabels,
     /// Radio observations for BB only; never admitted as gameplay endpoints.
     observed_participants: Vec<ObservedParticipant>,
     selected_game: Option<u64>,
@@ -195,13 +198,35 @@ pub(crate) struct LanService {
 
 impl LanService {
     pub(crate) fn open() -> std::io::Result<Self> {
-        // IPv4 adaptation: limited broadcast on the OS-selected interface.
-        // Explicit interface/target selection remains a separate transport
-        // option; never reinterpret retail IPX DestNet/NetCard as IPv4 values.
-        Self::open_on(
-            UdpBindConfig::default(),
-            &[SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_LAN_PORT)],
-        )
+        let (bind, targets) = Self::local_endpoints(crate::util::single_instance::local_seat());
+        Self::open_on(bind, &targets)
+    }
+
+    /// The original window remains reachable on the physical LAN. Additional
+    /// players use loopback only. Every pair is separated by four ports so
+    /// the alternate endpoint (+2) never overlaps a different primary.
+    fn local_endpoints(seat: u8) -> (UdpBindConfig, Vec<SocketAddrV4>) {
+        let loopback = |slot: u8| SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            if slot == 0 { DEFAULT_LAN_PORT } else { 32130 + u16::from(slot) * 4 },
+        );
+        let mut targets = Vec::new();
+        let bind = if seat == 0 {
+            targets.push(SocketAddrV4::new(Ipv4Addr::BROADCAST, DEFAULT_LAN_PORT));
+            UdpBindConfig::default()
+        } else {
+            let primary = loopback(seat);
+            UdpBindConfig {
+                primary,
+                alternate: SocketAddrV4::new(Ipv4Addr::LOCALHOST, primary.port() + 2),
+            }
+        };
+        if cfg!(windows) {
+            targets.extend((0..crate::util::single_instance::LOCAL_CLIENTS)
+                .filter(|&slot| slot != seat)
+                .map(loopback));
+        }
+        (bind, targets)
     }
 
     /// The same physical service with explicit interfaces for two independent
@@ -239,6 +264,7 @@ impl LanService {
             online_timing: None,
             online_restore: false,
             games: Vec::new(),
+            stock_labels: Default::default(),
             observed_participants: Vec::new(),
             selected_game: None,
             pending_host: None,
@@ -410,6 +436,14 @@ impl LanService {
             && proof.version == super::shell_network_setup::agreement::version()
     }
 
+    /// A changed room may be waiting for the previous map or options
+    /// fragments to drain. Ready votes still name the previous revision.
+    pub(crate) fn pending_options_revision(&self) -> bool {
+        self.deferred_setup.iter().any(|request| {
+            matches!(request, super::shell_network_setup::NetworkSetupRequest::PublishOptions)
+        })
+    }
+
     pub(super) fn queued_setup_count(&self) -> usize {
         self.pending_setup.len()
             + self
@@ -503,6 +537,20 @@ impl LanService {
             .find(|record| endpoint_id(record.endpoint) == id)
     }
 
+    /// Discovery labels are presentation only. Actual participation comes
+    /// from the checked campaign options published by the admitted host.
+    pub(crate) fn stock_campaign_game(&self, id: u64) -> bool {
+        self.game(id).is_some_and(|game| game.stock_campaign)
+    }
+
+    pub(crate) fn stock_game_title(&self, state: &AppState, id: u64) -> Option<String> {
+        if !self.stock_campaign_game(id) {
+            return None;
+        }
+        let file = self.game(id)?.stock_stage.as_deref().unwrap_or_default();
+        Some(self.stock_labels.title(state, file))
+    }
+
     /// The lobby's game ID is the sender endpoint. VERA: gamemd's receive
     /// (`0x005E018D..0x005E0233`) finds the row by name and moves its address
     /// only when the game turns open, so same-named hosts share one row; here
@@ -514,9 +562,13 @@ impl LanService {
         &mut self,
         endpoint: SocketAddrV4,
         name: String,
-        open: bool,
+        flags: u32,
+        stage: Option<&str>,
         now: u32,
     ) {
+        let open = flags & 1 != 0;
+        let stock_campaign = flags & 2 != 0;
+        let stock_stage = stage.filter(|_| stock_campaign).map(str::to_owned);
         if let Some(record) = self
             .games
             .iter_mut()
@@ -524,6 +576,8 @@ impl LanService {
         {
             record.name = name;
             record.open = open;
+            record.stock_campaign = stock_campaign;
+            record.stock_stage = stock_stage;
             record.last_seen = now;
         } else if self.games.len() < MAX_LAN_GAMES
             && self
@@ -537,6 +591,8 @@ impl LanService {
                 endpoint,
                 name,
                 open,
+                stock_campaign,
+                stock_stage,
                 last_seen: now,
             });
         }
@@ -1881,7 +1937,7 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .accept_setup_keepalive(&state.match_state.session, &incoming, &message, now)?;
                 let differs = match keepalive {
                     SetupKeepalive::OtherBuild(name) => Some(format!(
-                        "direct participant {name} runs another VERA20k build"
+                        "direct participant {name} runs another RedShift-5D build"
                     )),
                     SetupKeepalive::OtherRules(name) => Some(format!(
                         "direct participant {name}: {}",
@@ -1987,12 +2043,6 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                 {
                     return Ok(());
                 }
-                anyhow::ensure!(text.first() == Some(&b'R'), "unknown player choices text");
-                let text = crate::util::native_string::widen_bytes(&text[1..]);
-                let values: Vec<_> = crate::rules::ini_value::strtok(&text, &[','])
-                    .map(crate::rules::ini_value::crt_atoi)
-                    .collect();
-                anyhow::ensure!(values.len() >= 4, "incomplete player choices");
                 let name = message.name();
                 let launch = state
                     .match_state
@@ -2007,6 +2057,33 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .network_endpoint_source(incoming.source)
                     .filter(|&source| launch.humans[source].name.eq_ignore_ascii_case(&name))
                     .ok_or_else(|| anyhow::anyhow!("player choices sender is not admitted"))?;
+                if let Some(body) = text.strip_prefix(b"D") {
+                    use crate::skirmish_launch::AiDifficulty;
+                    if let Some((row, level)) = std::str::from_utf8(body).ok().and_then(|s| s.split_once(','))
+                        && let Ok(row) = row.parse::<u8>()
+                    {
+                        let difficulty = match level {
+                            "0" => AiDifficulty::Hard,
+                            "1" => AiDifficulty::Normal,
+                            "2" => AiDifficulty::Easy,
+                            _ => return Ok(()),
+                        };
+                        super::shell_network_setup::accept_crew_difficulty(state, source, row, difficulty);
+                    }
+                    return Ok(());
+                }
+                if let Some(body) = text.strip_prefix(b"J") {
+                    if let Some(leader) = std::str::from_utf8(body).ok().and_then(|s| s.parse::<u8>().ok()) {
+                        super::shell_network_setup::accept_crew_join(state, source, leader);
+                    }
+                    return Ok(());
+                }
+                anyhow::ensure!(text.first() == Some(&b'R'), "unknown player choices text");
+                let text = crate::util::native_string::widen_bytes(&text[1..]);
+                let values: Vec<_> = crate::rules::ini_value::strtok(&text, &[','])
+                    .map(crate::rules::ini_value::crt_atoi)
+                    .collect();
+                anyhow::ensure!(values.len() >= 4, "incomplete player choices");
                 let mut choices =
                     received_choices(values[0], values[1], &launch.humans[source].slot)?;
                 choices.start_position = if values[2] < 0 {
@@ -2125,8 +2202,9 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                 .lan_service
                 .as_mut()
                 .ok_or_else(closed_visit)?;
-            let open = flags & 1 != 0;
-            service.record_advertised_game(incoming.source, name, open, now);
+            service.record_advertised_game(
+                incoming.source, name, flags, message.advertised_stock_stage(), now,
+            );
             project_games(state);
         }
         LanPayload::Discovery => {
@@ -2138,7 +2216,12 @@ fn receive(state: &mut AppState, incoming: GlobalMessage, now: u32) -> anyhow::R
                     .first()
                     .map(|human| human.name.clone())
                     .unwrap_or_default();
-                let advertisement = LanMessage::advertisement(&name, true)?;
+                let campaign = state.match_state.session.campaign_room()
+                    .filter(|room| room.is_stock());
+                let mut advertisement = LanMessage::room_advertisement(&name, true, campaign.is_some())?;
+                if let Some(room) = campaign {
+                    advertisement = advertisement.with_stock_stage(room.stage());
+                }
                 send(state, &advertisement, direct(incoming.source), true);
             }
         }
@@ -2581,6 +2664,8 @@ fn receive_campaign_control(state: &mut AppState, incoming: GlobalMessage) -> an
     };
     match record.signal {
         Signal::NarrativeReady { .. }
+        | Signal::NarrativeSkipVote { .. }
+        | Signal::NarrativeSkipTally { .. }
         | Signal::NarrativeRelease { .. }
         | Signal::NarrativeAbort { .. } => {
             super::match_runtime::narrative_sync::receive(state, source, record.signal);

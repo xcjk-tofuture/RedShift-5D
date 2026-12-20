@@ -1066,9 +1066,9 @@ impl LocalFramePacer {
 enum PacingTimer {
     Buckets(u32),
     Milliseconds(u32),
-    /// VERA's extra preset uses alternating 11/12 ms deadlines. A fixed
-    /// 11 ms interval would run at 90.9 ticks/s instead of the requested 90.
-    NinetyHz,
+    /// Use fractional deadlines so the high-speed presets don't drift
+    /// to 91, 125 or 167 Hz from integer millisecond truncation.
+    ExactHz(u16),
 }
 
 impl PacingTimer {
@@ -1085,9 +1085,9 @@ impl PacingTimer {
     fn length(self, start: u32) -> u32 {
         match self {
             Self::Buckets(length) | Self::Milliseconds(length) => length,
-            Self::NinetyHz => {
-                let phase = u64::from(start) * 90 % 1000;
-                (1000 - phase).div_ceil(90) as u32
+            Self::ExactHz(rate) => {
+                let phase = u64::from(start) * u64::from(rate) % 1000;
+                (1000 - phase).div_ceil(u64::from(rate)) as u32
             }
         }
     }
@@ -1114,22 +1114,22 @@ impl PacingTimer {
         match self {
             Self::Buckets(length) => (length << FRAME_BUCKET_SHIFT) as f32,
             Self::Milliseconds(length) => length as f32,
-            Self::NinetyHz => 1000.0 / 90.0,
+            Self::ExactHz(rate) => 1000.0 / f32::from(rate),
         }
     }
 }
 
 fn pacing_timer(game_speed: u8, network_fps: Option<u16>) -> Option<PacingTimer> {
     if let Some(fps) = network_fps {
-        return Some(if fps == 90 {
-            PacingTimer::NinetyHz
+        return Some(if matches!(fps, 90 | 120 | 144) {
+            PacingTimer::ExactHz(fps)
         } else {
             PacingTimer::Milliseconds(network_interval_ms(fps))
         });
     }
     (game_speed != 0).then(|| {
-        if game_speed == crate::sim::game_options::GAME_SPEED_90_TPS {
-            PacingTimer::NinetyHz
+        if let Some(rate) = crate::sim::game_options::extended_frame_rate(i32::from(game_speed)) {
+            PacingTimer::ExactHz(rate)
         } else {
             PacingTimer::Buckets(u32::from(
                 game_speed.clamp(MIN_TIMED_GAME_SPEED, MAX_TIMED_GAME_SPEED),
@@ -1600,6 +1600,18 @@ mod tests {
         assert!(!pacer.catch_up_continues(started + std::time::Duration::from_millis(50)));
         pacer.begin_service_pass(started, 8, false);
         assert!(!pacer.catch_up_continues(started));
+    }
+
+    #[test]
+    fn high_rate_deadlines_do_not_accumulate_rounding_error() {
+        for fps in [90, 120, 144] {
+            let tick = pacing_timer(0, Some(fps)).unwrap();
+            let mut start = 0;
+            for _ in 0..fps {
+                start = tick.due_ms(start);
+            }
+            assert_eq!(start, 1000);
+        }
     }
 
     #[test]

@@ -536,7 +536,7 @@ impl WolCapture {
         layout: &crate::ui::wol_login::WolLoginLayout,
     ) -> Result<()> {
         use crate::ui::wol_account::{
-            AccountFormAction, AccountRequest, AccountSuccess, FORM_OK, FormKind,
+            AccountFormAction, AccountRequest, AccountSuccess, EMAIL_ACCOUNTS, FORM_OK, FormKind,
         };
         use crate::ui::wol_login::{CREATE_ACCOUNT, DELETE_ACCOUNT, FORGOT_PASSWORD};
         const PASSWORD: &str = "s3cret-pw";
@@ -545,6 +545,15 @@ impl WolCapture {
             WolTarget::ModernDeleteAccount => DELETE_ACCOUNT,
             _ => CREATE_ACCOUNT,
         };
+        if control == FORGOT_PASSWORD && !EMAIL_ACCOUNTS {
+            let (login, ui) = login_mut(state)?;
+            ensure!(
+                !login.button_enabled(ui, control),
+                "recovery should be disabled"
+            );
+            self.event(frame, "password recovery unavailable");
+            return Ok(());
+        }
         welcome_click(state, button(layout, control)?);
         match target {
             WolTarget::ModernForgotPassword => {
@@ -563,15 +572,28 @@ impl WolCapture {
                 self.event(frame, "Forgot Password: code and new password typed");
             }
             WolTarget::ModernDeleteAccount => {
-                account_type(state, &["player+delete@example.com", PASSWORD]);
-                self.event(frame, "Delete Account: email and password typed");
+                account_type(state, &["Player", PASSWORD]);
+                self.event(frame, "Delete Account: username and password typed");
             }
             _ => {
-                account_type(state, &["Player", "player@example.com", PASSWORD, PASSWORD]);
+                if EMAIL_ACCOUNTS {
+                    account_type(state, &["Player", "player@example.com", PASSWORD, PASSWORD]);
+                } else {
+                    account_type(state, &["Player", PASSWORD, PASSWORD]);
+                }
                 self.event(frame, "Create Account filled in");
                 if target == WolTarget::ModernAccountCode {
                     let (login, ui) = login_mut(state)?;
                     let form = login.account.as_mut().context("Create Account")?;
+                    if !EMAIL_ACCOUNTS {
+                        ensure!(
+                            matches!(form.activate(ui, FORM_OK), Some(AccountFormAction::Send(_)))
+                                && form.answered(ui, Ok(AccountSuccess::Accepted)).is_some(),
+                            "registration did not offer to sign in"
+                        );
+                        self.event(frame, "registration accepted without a mail code");
+                        return Ok(());
+                    }
                     ensure!(
                         matches!(form.activate(ui, FORM_OK), Some(AccountFormAction::Send(_)))
                             && form.answered(ui, Ok(AccountSuccess::Accepted)).is_none()

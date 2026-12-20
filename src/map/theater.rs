@@ -767,6 +767,55 @@ fn theater_def(name: &str) -> Option<&'static TheaterDef> {
         .map(|(_, def)| def)
 }
 
+/// Campaign maps often omit PreviewPack. Read the same Pack5 cells and TMP
+/// radar colours as the map loader, without mounting a theater or consuming
+/// the next match's tile-variant RNG. Only terrain is shown: mission waypoints
+/// are script locations, not multiplayer start positions.
+pub fn campaign_terrain_preview(
+    map: &crate::map::map_file::MapFile,
+    assets: &AssetManager,
+) -> Option<crate::map::preview::DecodedPreview> {
+    use crate::map::rmg::preview::{PreviewCell, PreviewPalette, render_preview};
+    let def = theater_def(&map.header.theater)?;
+    let archives = assets.theater_archives_unmounted(def.mix_archives);
+    let read = |file: &str| assets.resolve_ref_with_unmounted(file, &archives).map(|(_, b)| b);
+    let ini = IniFile::from_bytes(read(&theater_ini_name(assets, def.control_name))?).ok()?;
+    let lookup = parse_tileset_sections(&ini, def.extension).ok()?;
+    let field = crate::map::playfield::PlayfieldBounds::from_map_header(&map.header);
+    let mut palette = PreviewPalette::default();
+    let mut tiles = HashMap::new();
+    let mut cells = Vec::with_capacity(map.cells.len());
+    for cell in &map.cells {
+        if !field.contains_geometry_packed(i32::from(cell.rx), i32::from(cell.ry)) {
+            continue;
+        }
+        let tile = if map.iso_map_pack_lookups.is_empty() {
+            cell.tile_index
+        } else {
+            lookup.translate_legacy_map_tile_index(cell.tile_index)
+        };
+        let tile = if tile == NO_TILE || tile == i32::from(u16::MAX) { 0 } else { tile };
+        // Decode each distinct TMP once. Drop its full pixel/depth planes
+        // immediately and keep just the two RGB samples for each sub-tile.
+        let colors = tiles.entry(tile).or_insert_with(|| {
+            let tmp = TmpFile::from_bytes(read(lookup.filename(tile)?)?).ok()?;
+            Some(tmp.tiles.into_iter().map(|t| t.map(|v| (v.radar_left, v.radar_right)))
+                .collect::<Vec<_>>())
+        });
+        let Some(pair) = colors.as_ref()
+            .and_then(|row| row.get(usize::from(cell.sub_tile))).copied().flatten()
+        else { continue };
+        let (left, right) = palette.tile_colors(pair, cell.z.min(12));
+        cells.push(PreviewCell { x: cell.rx, y: cell.ry, left, right });
+    }
+    let image = render_preview(&cells, &[])?;
+    Some(crate::map::preview::DecodedPreview {
+        width: image.width,
+        height: image.height,
+        rgba: image.rgba,
+    })
+}
+
 /// Result of loading theater data: tilesets, palettes, extension, raw INI bytes.
 pub struct TheaterData {
     pub lookup: TilesetLookup,

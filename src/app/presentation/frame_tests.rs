@@ -49,13 +49,43 @@ fn a_frame_finds_records_by_id_and_keeps_one_display_order() {
                 false,
             ));
     }
+    sim.set_fps_controlled_entity(Some(7));
     let frame = PresentationFrame::of_test(&sim, crate::rules::ruleset::RuleSet::empty_for_test());
+    assert_eq!(frame.pilot_input(7).unwrap().hull, sim.fps_hull_steering(7));
+    assert!(frame.pilot_input(3).is_none());
     for id in [3, 7, 20] {
         assert_eq!(frame.object(id).map(|record| record.stable_id()), Some(id));
     }
     assert!(frame.object(8).is_none() && frame.object(21).is_none());
     let order = frame.display_order(&sim);
     assert!(std::ptr::eq(order, frame.display_order(&sim)));
+}
+
+#[test]
+fn a_frame_rebuilds_garrison_links_from_live_hosts() {
+    use crate::sim::{combat::Health, game_entity::GameEntity};
+
+    let mut sim = Simulation::new();
+    let owner = sim.intern("Americans");
+    for (id, name, category) in [
+        (1, "GI", EntityCategory::Infantry),
+        (2, "CACIV", EntityCategory::Structure),
+    ] {
+        let kind = sim.intern(name);
+        let mut entity = GameEntity::new_at_frame_zero_for_test(
+            id, 10, 10, 0, 0, owner, Health::new(100), kind, category, 0, 5, false,
+        );
+        entity.lifecycle.set_in_limbo_for_test(id == 1);
+        if id == 2 {
+            entity.passenger_role_mut_for_test().set_occupants_for_test(vec![1], 0);
+        }
+        sim.entities_mut_for_test().insert(entity);
+    }
+    let rules = crate::rules::ruleset::RuleSet::empty_for_test();
+    let frame = PresentationFrame::of_test(&sim, rules);
+    assert_eq!(frame.fps_embarked_host(1), Some((2, FpsEmbarkedKind::Garrison)));
+    sim.entity_mut_for_test(2).unwrap().lifecycle.set_in_limbo_for_test(true);
+    assert_eq!(PresentationFrame::of_test(&sim, rules).fps_embarked_host(1), None);
 }
 
 /// The building walk lists exactly the Structure records, in stable-id
