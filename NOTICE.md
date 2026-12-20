@@ -18,3 +18,17 @@ The Bink decoder and xBR scaler incorporate work from FFmpeg, distributed here u
 Noto and Unifont notices are in src/render/fonts in the source archive and LICENSES in the desktop package.
 
 Red Alert and Command & Conquer are trademarks of Electronic Arts. Original game assets, third-party models, and community modifications are separate from this source license.
+
+## 中文修改与署名说明
+
+红移 5D 是基于 VERA20K 的独立桌面修改版。上游版权所有者为 Halvor Nikolai Rusten 和 VERA20K 贡献者，版权年份为 2026 年。本项目与上游开发者及 Electronic Arts 无隶属关系，未获得其赞助或背书。保留上游版权、许可和免责声明。[上游法律声明](LEGAL.md) 作为来源说明保留。
+
+1.0.0 合并了战役电脑运营和战术指令改进，涵盖基地管理、任务目标保护、驻军指令和建筑开火点。局域网与互联网战役使用相同的任务保护逻辑。此版本还包含第一与第三人称直控、战术视角切换、多人协作席位、持久账号、独立底盘转向、水体与地形表现、战斗特效、雷鸣潜艇自动选弹、部署交接及超时空突击队爆破。Windows 图标使用红移 5D 标志，版本号跟随软件包。
+
+修改版代码按 [GPLv3](LICENSE-GPL) 和适用的[上游附加条款](LEGAL.md) 提供。图标源文件随代码提供，适用同一代码许可。软件不提供担保。Windows 测试包附带对应源代码。
+
+- 本项目包含 Ares 贡献者和 [Phobos 开发者](https://github.com/Phobos-developers/Phobos) 的工作。
+- Bink 解码器与 xBR 缩放器采用 FFmpeg 的部分代码，以 GPLv3 或更高版本分发。解码器版权属于 Peter Ross（2007–2011）、Daniel Verkamp（2009）及 Konstantin Shishkov（2009）。缩放器版权属于 Hyllian/Jararaca（2011–2012）及 Arwa Arif（2014）。
+- Noto 和 Unifont 字体声明位于源码的 `src/render/fonts` 和 Windows 包的 `LICENSES` 目录。
+
+Red Alert 和 Command & Conquer 为 Electronic Arts 的商标。原版资源、第三方模型及社区模组单独适用各自授权。
