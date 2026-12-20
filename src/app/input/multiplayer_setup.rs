@@ -57,6 +57,7 @@ pub(crate) fn layout_of(state: &AppState, view: &SetupView) -> MultiplayerSetupL
         let shown = |id| view.trackbars.iter().any(|bar| bar.id == id && bar.visible);
         layout.fit_team_bar(view.dialog, shown(TEAM_COUNT), shown(ROOM_SIZE));
         if shown(CREW_BARS[0]) { layout.fit_crew_bar(); }
+        if view.stock_campaign { layout.arrange_mission(); }
     } else if view.pages.len() > 1 {
         layout.arrange_extended_rows();
     }

@@ -936,6 +936,7 @@ fn on_game_options_page(view: &SetupView, page: RoomBox, id: u16) -> bool {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SetupView {
+    pub(crate) stock_campaign: bool,
     pub(crate) campaign: bool,
     pub(crate) first_row: usize,
     pub(crate) row_count: usize,
@@ -1040,7 +1041,7 @@ impl SetupView {
                 self.crew_rows[crew_join_row(id).unwrap()], Some(CrewRow::Join { enabled: true, .. })
             ),
             START => self.dialog.host,
-            CHOOSE_MAP => self.dialog.host && !self.campaign,
+            CHOOSE_MAP => self.dialog.host && (!self.campaign || self.stock_campaign),
             PAGE => self.dialog.wol(),
             PREVIOUS_ROWS => self.first_row > 0,
             NEXT_ROWS => self.first_row + self.page_len < self.row_count,
@@ -1335,6 +1336,7 @@ pub(crate) struct MultiplayerSetupLayout {
     pub(crate) roster_page_label: RectPx,
     /// In VERA's roster, the area it scrolls in, its scrollbar at the right.
     pub(crate) roster_area: RectPx,
+    pub(crate) mission:Option<MissionLayout>,
     /// In VERA's roster, where its entries' parts stand across it.
     roster_columns: RosterColumns,
     /// In VERA's room, the chat's column at 800x600: its left edge and
@@ -1440,6 +1442,7 @@ impl MultiplayerSetupLayout {
             roster_navigation: [at(PREVIOUS_ROWS), at(NEXT_ROWS)],
             roster_page_label: at(0xFF05),
             roster_area: RectPx::new(0, 0, 0, 0),
+            mission:None,
             roster_columns: RosterColumns::new(RectPx::new(0, 0, ROSTER_W + ROSTER_SPARE_W, 0)),
             roster_bottom: ROSTER_BOTTOM,
             flags: std::array::from_fn(|row| rect(240, 36 + row as i32 * 26, 49, 21)),
@@ -1969,6 +1972,70 @@ impl MultiplayerSetupLayout {
                 ListMetrics::scaled(self.page.scale),
             )
         })
+    }
+}
+
+/// All campaign controls share the same scaled roster column, including
+/// their hit rectangles. The right panel remains the ordinary map panel.
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct MissionLayout {
+    pub roster:RectPx,
+    pub status:RectPx,
+    pub detail:RectPx,
+    pub title:RectPx,
+    pub count:RectPx,
+    pub difficulty:RectPx,
+    pub levels:[RectPx;3],
+    pub objective_label:RectPx,
+    pub objective:RectPx,
+}
+impl MultiplayerSetupLayout {
+    pub(crate) fn arrange_mission(&mut self) {
+        let scale=self.page.scale;
+        let area=scale.base_rect(self.roster_area);
+        let x=area.x;
+        let w=area.w;
+        let place=|dx,y,width,height|scale.scale_rect(RectPx::new(x+dx,y,width,height));
+        let role_x=w*47/100;
+        let status_x=w*76/100;
+        let name_w=role_x-30;
+        let role_w=status_x-role_x-5;
+        let status_w=w-status_x-6;
+        self.labels=vec![
+            ("GUI:Players",place(22,ROSTER_LABEL_Y,name_w,ROSTER_LABEL_H)),
+            ("VERA:CampaignRole",place(role_x,ROSTER_LABEL_Y,role_w,ROSTER_LABEL_H)),
+        ];
+        let row_top=ROSTER_TOP+4;
+        let row_h=24;
+        for i in 0..5 {
+            let y=row_top+i as i32*row_h;
+            self.roster_rows[i]=place(4,y,w-8,row_h);
+            self.combos[i][0]=place(22,y,name_w,row_h);
+            self.combos[i][1]=place(role_x,y,role_w,row_h);
+            self.combos[i][2]=place(status_x,y,status_w,row_h);
+        }
+        let end=row_top+5*row_h+4;
+        let panel_y=end+ROOM_GAP;
+        let inset=14;
+        let line=w-2*inset;
+        let top=panel_y+10;
+        let slider_w=(w-128).clamp(120,294);
+        let slider_x=w-inset-20-slider_w;
+        let bar_y=top+42;
+        if let Some((_,bar))=self.trackbars.iter_mut().find(|(id,_)|*id==DIFFICULTY) {
+            *bar=place(slider_x,bar_y,slider_w,22);
+        }
+        self.mission=Some(MissionLayout{
+            roster:place(0,area.y,w,end-area.y),
+            status:place(status_x,ROSTER_LABEL_Y,status_w,ROSTER_LABEL_H),
+            detail:place(0,panel_y,w,area.y+area.h-panel_y),
+            title:place(inset,top,line-64,24),
+            count:place(w-inset-60,top,60,24),
+            difficulty:place(inset,bar_y,slider_x-inset-12,22),
+            levels:std::array::from_fn(|i|place(slider_x-24+(slider_w-12)*i as i32/2,bar_y+23,60,22)),
+            objective_label:place(inset,bar_y+60,line,23),
+            objective:place(inset,bar_y+90,line,(area.y+area.h-inset-bar_y-90).max(1)),
+        });
     }
 }
 
@@ -2683,6 +2750,7 @@ mod tests {
     /// VERA's online room for its host, with nothing in it.
     fn vera_room_view() -> SetupView {
         SetupView {
+            stock_campaign:false,
             campaign: false,
             first_row: 0,
             row_count: 8,
@@ -2768,6 +2836,34 @@ mod tests {
     /// groups' boxes and left of the chat, a team scrolled into keeps its
     /// header pinned on top, and the last place shows the last entry. No
     /// header is left at the foot without its first row.
+    #[test]
+    fn campaign_room_keeps_five_rows_and_difficulty_beside_chat() {
+        for (width,height) in [(640,480),(800,600),(1024,768),(1366,768),(1920,1080),(2560,1080)] {
+            for host in [true,false] {
+                for flavor in [SetupFlavor::Lan,SetupFlavor::Wol] {
+                    let dialog=dialog(host,flavor,true);
+                    let mut layout=MultiplayerSetupLayout::new(dialog,width,height,true);
+                    layout.fit_team_bar(dialog,false,false);
+                    layout.arrange_mission();
+                    let m=layout.mission.unwrap();
+                    assert!(m.detail.x+m.detail.w<=layout.chat_log.x);
+                    assert!(m.detail.y>m.roster.y+m.roster.h);
+                    assert!(m.difficulty.w>0 && m.objective.h>0);
+                    assert!(m.objective.y+m.objective.h<=m.detail.y+m.detail.h);
+                    assert!(m.levels[2].x+m.levels[2].w<=m.detail.x+m.detail.w);
+                    for row in 0..5 {
+                        let [name,role,status,..]=layout.combos[row];
+                        assert!(name.x+name.w<role.x && role.x+role.w<status.x);
+                        assert_eq!(name.x,layout.labels[0].1.x);
+                        assert_eq!(role.x,layout.labels[1].1.x);
+                        assert_eq!(status.x,m.status.x);
+                        assert!(status.y+status.h<m.detail.y);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn vera_roster_stacks_teams_and_scrolls() {
         use RosterItem::{Header, Row};

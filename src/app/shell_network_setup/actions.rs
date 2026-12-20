@@ -107,7 +107,8 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
             Ok(())
         }
         SetupAction::ChooseMap => {
-            if state.match_state.session.campaign_room().is_none()
+            if state.match_state.session.campaign_room().is_none_or(|room| room.is_stock())
+                && !super::start_phase(state).in_progress()
                 && state.match_state.session.host()
                 && state
                     .frontend
@@ -1146,6 +1147,33 @@ pub(crate) fn open_choose_map(state: &mut AppState) {
     // The shared chooser remains a transaction over the selected map. The
     // admitted setup is not edited until Use Map commits its result, and the
     // offline Skirmish dialog's retained selection is never touched.
+    if state.match_state.session.campaign_room().is_some() {
+        if !state.match_state.session.host()
+            || super::start_phase(state).in_progress()
+            || !state
+                .frontend
+                .network_setup_protocol
+                .as_ref()
+                .is_some_and(|p| p.editable())
+        {
+            return;
+        }
+        let Some(choices) = super::campaign_room::stock_choices(state) else {
+            return;
+        };
+        let layout = crate::app::frontend::shell_layout::choose_map_layout(state);
+        let Some(modal) = crate::ui::skirmish_shell::ChooseMapModalState::open_campaign(
+            choices.series,
+            choices.selected_series,
+            choices.selected_stage,
+            &layout,
+        ) else {
+            return;
+        };
+        crate::ui::skirmish_shell::choose_map_page::close(&mut state.frontend.shell_controller);
+        state.frontend.skirmish_shell_state.choose_map_modal = Some(modal);
+        return;
+    }
     let Some(launch) = state.match_state.session.network_setup() else {
         return;
     };
@@ -1176,6 +1204,10 @@ pub(crate) fn commit_map_selection(
             .as_ref()
             .is_some_and(|p| !p.locked),
         "setup is locked"
+    );
+    anyhow::ensure!(
+        state.match_state.session.campaign_room().is_none(),
+        "campaign missions cannot be chosen as skirmish maps"
     );
     let mode = crate::skirmish_modes::mode_by_id(&state.frontend.skirmish_modes, mode_id)
         .ok_or_else(|| anyhow::anyhow!("unknown chosen game mode"))?;

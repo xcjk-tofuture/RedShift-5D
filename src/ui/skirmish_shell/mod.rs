@@ -28,7 +28,7 @@ pub use layout::{
     compute_random_map_setup_layout, compute_saved_seed_layout, compute_setups_layout,
     random_map_setup_dropdown_rect, FRAMED_EDIT_TEXT_INSET,
 };
-pub(crate) use state::CountryMenuCatalog;
+pub(crate) use state::{CountryMenuCatalog, StockMission, StockSeries};
 pub(crate) use state::status_help_key_for_hover_with_catalog;
 pub use state::{
     ADVANCED_RANGE, AcceptOutcome, CUSTOM_PRESET_SLOTS, ChooseMapContext, ChooseMapHoverTarget,

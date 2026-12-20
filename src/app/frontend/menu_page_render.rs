@@ -315,7 +315,18 @@ pub(crate) fn active_page_title_text(
         ShellSlideKind::Keyboard => crate::ui::shell::keyboard::KEYBOARD_PAGE.title_key,
         ShellSlideKind::LanLobby => crate::ui::lan_shell::PAGE.title_key,
         ShellSlideKind::NetworkSetup(dialog) => dialog.page().title_key,
-        ShellSlideKind::ChooseMap => crate::ui::skirmish_shell::CHOOSE_MAP_TITLE_KEY,
+        ShellSlideKind::ChooseMap => {
+            if state
+                .frontend
+                .skirmish_shell_state
+                .choose_map_modal
+                .as_ref()
+                .is_some_and(|modal| modal.is_campaign())
+            {
+                return crate::i18n::tr("VERA:ChooseCampaign");
+            }
+            crate::ui::skirmish_shell::CHOOSE_MAP_TITLE_KEY
+        }
         ShellSlideKind::RandomMap => crate::ui::skirmish_shell::RANDOM_MAP_TITLE_KEY,
         // The Options heading is the dialog's own resolved label.
         ShellSlideKind::Options => {

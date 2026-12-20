@@ -387,6 +387,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     let room = session.network_room();
     let dialog = super::dialog(state);
     let campaign = session.campaign_room().is_some();
+    let stock_campaign=session.campaign_room().is_some_and(|r|r.is_stock());
     // 0x4E5C5B..0x4E5C90, 0x4E5FD5..0x4E6004: a WOL clan room hides every
     // team combo and the team header 0x794.
     let clan_room = dialog.wol() && room.clan;
@@ -707,7 +708,12 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             });
         let ai_choices = [(4, "GUI:AIEasy"), (5, "GUI:AINormal"), (6, "GUI:AIHard")];
         let mut players = Vec::new();
-        if several && !campaign {
+        if stock_campaign {
+            players.push(SetupChoice {value:slot_value,text:slot_label.clone(),swatch:None,greyed:false});
+            if host && !is_local && human.is_some() {
+                players.push(SetupChoice{value:2,text:crate::i18n::tr("VERA:Kick"),swatch:None,greyed:false});
+            }
+        } else if several && !campaign {
             // VERA's host kicks a person to an Open seat, puts an AI in an
             // Open seat or retunes one, removes a seat (3, Closed), and
             // opens a removed one from the Add slot row.
@@ -915,6 +921,13 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             choices: players,
         });
         if campaign {
+            if stock_campaign && let Some((_,player))=human {
+                row_icons[visible_row]=Some(SetupRowIcon{
+                    local:is_local,host:lan_status[visible_row]==Some("房主"),
+                    accepted:lan_status[visible_row]!=Some("未准备"), country:None,
+                    badge:dialog.wol().then(||player_badge(state,&player.name)).flatten()
+                });
+            }
             if let Some((_, human)) = human.filter(|(_, human)| !human.is_observer()) {
                 let (choices, selected) = super::campaign_room::role_choices(state, &human.name);
                 combos.push(SetupCombo {
@@ -1264,6 +1277,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     }
     Some(SetupView {
         campaign,
+        stock_campaign,
         first_row,
         row_count,
         page_len: listing.page_len,
@@ -1310,7 +1324,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         headers,
         lobby_enabled: dialog.wol() && crate::app::shell_wol::lobby_visits(state),
         drag_rows,
-        mode_label: if launch.selected_map_file.is_none() {
+        mode_label: if stock_campaign { "战役模式".into() } else if launch.selected_map_file.is_none() {
             label(state, "GUI:None")
         } else {
             stock_mode_label

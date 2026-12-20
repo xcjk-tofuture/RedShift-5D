@@ -650,7 +650,11 @@ pub(super) fn speed_and_options(state: &AppState) -> Result<i32> {
 }
 
 fn committed_room(state: &mut AppState, room: Option<CampaignRoom>) -> Result<()> {
-    if room.as_ref().is_some_and(CampaignRoom::is_stock) && room.as_ref()==state.match_state.session.campaign_room(){return Ok(());}
+    if room.as_ref().is_some_and(CampaignRoom::is_stock)
+        && room.as_ref() == state.match_state.session.campaign_room()
+    {
+        return Ok(());
+    }
     let speed = speed_and_options(state)?;
     let campaign = room.is_some();
     state
@@ -769,8 +773,8 @@ pub(super) fn setup_selectors(
 ) -> Vec<crate::ui::multiplayer_setup::SetupCombo> {
     use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE, SetupCombo};
 
-    if let Some(room) = room.filter(|r| r.is_stock()) {
-        return stock::selectors(entries, room, host);
+    if room.is_some_and(CampaignRoom::is_stock) {
+        return Vec::new();
     }
     let entries = &entries[..entries
         .iter()
@@ -912,12 +916,127 @@ fn stage_role_choices(
 
 /// Persist host assignments on admission. A later join, including a player
 /// sorted before the host, must never reallocate an existing pilot's seat.
-pub(super) fn refresh_stock(state:&mut AppState)->Result<()>{
-    let session=&state.match_state.session;
-    if !session.host() || !session.campaign_room().is_some_and(CampaignRoom::is_stock) {return Ok(());}
-    let updated=publication(state)?;
-    let speed=speed_and_options(state)?;
-    state.match_state.session.accept_campaign_room(updated,speed)
+pub(super) fn refresh_stock(state: &mut AppState) -> Result<()> {
+    let session = &state.match_state.session;
+    if !session.host() || !session.campaign_room().is_some_and(CampaignRoom::is_stock) {
+        return Ok(());
+    }
+    let updated = publication(state)?;
+    let speed = speed_and_options(state)?;
+    state
+        .match_state
+        .session
+        .accept_campaign_room(updated, speed)
+}
+
+/// The map picker works on a snapshot of local, verified catalogue indices.
+/// Only confirmation resolves the selection against the active game again.
+pub(crate) struct StockChoices {
+    pub(crate) series: Vec<crate::ui::skirmish_shell::StockSeries>,
+    pub(crate) selected_series: usize,
+    pub(crate) selected_stage: usize,
+}
+
+fn installed_stock(state: &AppState) -> impl Iterator<Item = &CampaignSeries> {
+    state
+        .frontend
+        .network_setup_protocol
+        .iter()
+        .flat_map(|p| p.campaign_catalog.iter())
+        .filter(|e| e.stock.is_some())
+}
+
+pub(crate) fn stock_file(state: &AppState) -> Option<&str> {
+    let room = state.match_state.session.campaign_room()?;
+    if !room.is_stock() {
+        return None;
+    }
+    Some(&visible_stage(state)?.map)
+}
+
+pub(crate) fn stock_label(state: &AppState) -> Option<&str> {
+    let room = state.match_state.session.campaign_room()?;
+    let entry = installed_stock(state).find(|s| s.id == room.series)?;
+    Some(&entry.stock.as_ref()?.0)
+}
+
+pub(crate) fn stock_choices(state: &AppState) -> Option<StockChoices> {
+    use crate::ui::skirmish_shell::{StockMission, StockSeries};
+    let room = state.match_state.session.campaign_room()?;
+    if !room.is_stock() {
+        return None;
+    }
+    let selected_series = installed_stock(state).position(|entry| {
+        entry.id == room.series && entry.manifest.digest == room.manifest_sha256
+    })?;
+    let selected_stage = installed_stock(state)
+        .nth(selected_series)?
+        .manifest
+        .stage_index(&room.stage)?;
+    let series = installed_stock(state)
+        .filter_map(|entry| {
+            let (caption, briefs) = entry.stock.as_ref()?;
+            let stages = entry
+                .manifest
+                .stages
+                .iter()
+                .zip(briefs)
+                .map(|(stage, b)| StockMission {
+                    title: b.title.clone(),
+                    objective: b.objective.clone(),
+                    file: stage.map.clone(),
+                })
+                .collect();
+            Some(StockSeries {
+                caption: caption.clone(),
+                stages,
+            })
+        })
+        .collect();
+    Some(StockChoices {
+        series,
+        selected_series,
+        selected_stage,
+    })
+}
+
+pub(crate) fn commit_stock_selection(
+    state: &mut AppState,
+    series: usize,
+    stage: usize,
+) -> Result<()> {
+    let session = &state.match_state.session;
+    ensure!(
+        session.host()
+            && !super::start_phase(state).in_progress()
+            && state
+                .frontend
+                .network_setup_protocol
+                .as_ref()
+                .is_some_and(|p| p.editable()),
+        "房间正在同步，暂时不能更换战役"
+    );
+    let previous = session
+        .campaign_room()
+        .filter(|r| r.is_stock())
+        .context("不在战役房间")?;
+    let entry = installed_stock(state).nth(series).context("战役不可用")?;
+    let mission = entry.manifest.stages.get(stage).context("关卡不可用")?;
+    if previous.series == entry.id && previous.stage == mission.id {
+        return Ok(());
+    }
+    // Bind the map and the side together. There is no intermediate
+    // publication of the other side's first mission.
+    let mut next = selected_room(state, &entry.id, &mission.id, None, Default::default())?;
+    next.difficulty = previous.difficulty;
+    next.attempt = previous
+        .attempt
+        .checked_add(1)
+        .context("campaign attempt exhausted")?;
+    next.playing_sources.clone_from(&previous.playing_sources);
+    next = next.with_roster(session.campaign_launch_humans(), mission);
+    next.validate()?;
+    committed_room(state, Some(next))
 }
 
 pub(super) fn open_stock(state: &mut AppState) -> Result<()> {
@@ -973,8 +1092,12 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
                 == Some(row),
             "other player's slot"
         );
-        if let (Some(room),Some(launch))=(session.campaign_room(),session.network_setup())
-            && room.playing_sources.iter().any(|s|s.player.eq_ignore_ascii_case(&launch.local_player().name) && (s.role=="RTS")== (value==0)) {
+        if let (Some(room), Some(launch)) = (session.campaign_room(), session.network_setup())
+            && room.playing_sources.iter().any(|s| {
+                s.player.eq_ignore_ascii_case(&launch.local_player().name)
+                    && (s.role == "RTS") == (value == 0)
+            })
+        {
             return Ok(());
         }
         super::service::invalidate_local_acceptance(state)?;
@@ -988,11 +1111,17 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
         state.match_state.session.host(),
         "only the host assigns campaign roles"
     );
+    ensure!(!stock, "use the campaign chooser for stock missions");
     if control == CAMPAIGN_SERIES && value == 0 {
-        ensure!(!stock, "cannot change room type");
         return committed_room(state, None);
     }
-    if super::dialog(state).wol() && !(if stock {crate::app::shell_wol::lobby_stock_campaign_rooms(state)}else{crate::app::shell_wol::lobby_campaign_rooms(state)}) {
+    if super::dialog(state).wol()
+        && !(if stock {
+            crate::app::shell_wol::lobby_stock_campaign_rooms(state)
+        } else {
+            crate::app::shell_wol::lobby_campaign_rooms(state)
+        })
+    {
         super::chat_notice(state, "VERA:CampaignRoomOnlineUnsupported", &[]);
         return Ok(());
     }
@@ -1013,14 +1142,7 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
                 .stages
                 .first()
                 .context("campaign has no stages")?;
-            let mut selected=selected_room(state,&entry.id,&first.id,None,Default::default())?;
-            if let Some(previous)=session.campaign_room().filter(|r|r.is_stock()) {
-                selected.playing_sources.clone_from(&previous.playing_sources);
-                selected.difficulty=previous.difficulty;
-                selected=selected.with_roster(session.campaign_launch_humans(),first);
-                selected.validate()?;
-            }
-            return Ok(Some(selected));
+            return selected_room(state, &entry.id, &first.id, None, Default::default()).map(Some);
         }
         let room = state
             .match_state
@@ -1031,7 +1153,6 @@ pub(super) fn select(state: &mut AppState, control: u16, row: u8, value: i32) ->
         let index = usize::try_from(value)?;
         if control == CAMPAIGN_STAGE {
             let stage = entry.manifest.stages.get(index).context("unknown stage")?;
-            if stock && stage.id==room.stage {return Ok(Some(room.clone()));}
             return selected_room(state, &entry.id, &stage.id, Some(room), Default::default())
                 .map(Some);
         }

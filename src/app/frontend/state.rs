@@ -254,6 +254,9 @@ pub(crate) struct FrontendState {
     pub(crate) random_map_retention: RandomMapGenerationRetention,
     pub(crate) skirmish_preview_texture:
         Option<crate::app::frontend::skirmish_shell_render::SkirmishPreviewTexture>,
+    /// Recently visited local campaign missions, including unavailable pictures.
+    pub(crate) campaign_thumbnails:
+        std::collections::VecDeque<(String, Option<crate::map::preview::DecodedPreview>)>,
     /// VERA's enlarged map preview, while it shows.
     pub(crate) preview_zoom: Option<crate::app::frontend::preview_zoom::PreviewZoom>,
     pub(crate) loading_progress: crate::app::loading::pump::LoadingProgressState,

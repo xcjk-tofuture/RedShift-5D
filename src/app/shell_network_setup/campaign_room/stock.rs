@@ -260,52 +260,6 @@ pub(super) fn brief<'a>(state: &'a AppState, room: &CampaignRoom) -> Option<&'a 
         .get(series.manifest.stage_index(&room.stage)?)
 }
 
-pub(super) fn selectors(
-    entries: &[CampaignSeries],
-    room: &CampaignRoom,
-    host: bool,
-) -> Vec<crate::ui::multiplayer_setup::SetupCombo> {
-    use crate::ui::multiplayer_setup::{CAMPAIGN_SERIES, CAMPAIGN_STAGE, SetupCombo};
-    let series = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| Some(choice(i as i32 + 1, s.stock.as_ref()?.0.clone())))
-        .collect::<Vec<_>>();
-    let index = entries.iter().position(|s| s.id == room.series);
-    let selected = index.and_then(|n| series.iter().position(|s| s.value == n as i32 + 1));
-    let active = selected_series(entries, room);
-    let stages = active
-        .and_then(|e| e.stock.as_ref())
-        .map(|(_, briefs)| {
-            briefs
-                .iter()
-                .enumerate()
-                .map(|(i, b)| choice(i as i32, b.title.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    vec![
-        SetupCombo {
-            id: CAMPAIGN_SERIES,
-            row: 0,
-            enabled: host,
-            visible: true,
-            selected,
-            choices: series,
-            list_w: 245,
-        },
-        SetupCombo {
-            id: CAMPAIGN_STAGE,
-            row: 0,
-            enabled: host,
-            visible: true,
-            selected: active.and_then(|e| e.manifest.stage_index(&room.stage)),
-            choices: stages,
-            list_w: 300,
-        },
-    ]
-}
-
 pub(super) fn role_choices(state: &AppState, name: &str) -> (Vec<SetupChoice>, Option<usize>) {
     let Some(room) = state.match_state.session.campaign_room() else {
         return (vec![], None);

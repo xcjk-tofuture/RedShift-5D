@@ -625,7 +625,7 @@ fn choose_map_rows(
 ) -> HostRows {
     let (count, top, shown) = match modes {
         true => (
-            modal.mode_rows().len(),
+            modal.mode_row_count(),
             modal.mode_top_index,
             modal.mode_geometry(layout).visible_rows,
         ),
@@ -636,6 +636,13 @@ fn choose_map_rows(
         ),
     };
     let name = |row: usize| -> Option<String> {
+        if modal.is_campaign() {
+            return Some(if modes {
+                modal.campaign_series_at(row)?.caption.clone()
+            } else {
+                modal.campaign_mission_at(row)?.title.clone()
+            });
+        }
         if modes {
             let chosen = modal.mode_rows().get(row)?;
             return Some(if chosen.id == crate::ui::skirmish_shell::ONLINE_MAPS_ROW {
@@ -694,8 +701,37 @@ fn push_choose_map_search_text(
     let scale = layout.scale;
     let depth = SHELL_DROPDOWN_TEXT_DEPTH - 0.00009;
     let geometry = modal.map_geometry(layout);
+    // Use the open strip below the two stock lists for the highlighted
+    // mission's briefing. The right column retains its native preview art.
+    if let Some(mission) = modal
+        .highlighted_filtered_index
+        .and_then(|row| modal.campaign_mission_at(row))
+    {
+        let pad = (scale.factor() * 10.0).round() as i32;
+        let y = layout.map_list.y + layout.map_list.h + pad;
+        let area = RectPx::new(
+            layout.mode_list.x,
+            y,
+            layout.map_list.x + layout.map_list.w - layout.mode_list.x,
+            (layout.status_help.y - y - pad).max(0),
+        );
+        if area.h > 0 {
+            push_text_draw(
+                out,
+                state,
+                &mission.objective,
+                rect_to_text_rect(area),
+                SHELL_LABEL_TEXT_RGB,
+                ShellAlign::NONE,
+                depth,
+                scale.factor(),
+            );
+        }
+    }
     let empty = if modal.map_row_count() > 0 {
         None
+    } else if modal.is_campaign() {
+        Some(tr("VERA:NoMatchingMission"))
     } else if modal.random_maps_selected() && modal.search.is_empty() {
         Some(tr("VERA:NoRandomMaps"))
     } else if modal.online_maps_selected() {
@@ -742,7 +778,11 @@ fn push_choose_map_search_text(
     let display_search = map_search_display(state, &modal.search);
     let hint;
     let search = if display_search.is_empty() {
-        hint = tr("VERA:MapSearchHint");
+        hint = tr(if modal.is_campaign() {
+            "VERA:MissionSearchHint"
+        } else {
+            "VERA:MapSearchHint"
+        });
         &*hint
     } else {
         let box_w = scale.base_rect(layout.map_search).w;

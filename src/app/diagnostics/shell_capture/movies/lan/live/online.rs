@@ -43,6 +43,8 @@ pub(super) struct LiveRoundFlow {
     config: Option<LiveOnlineConfig>,
     random_map_input: Option<RandomMapInput>,
     phase: RoundPhase,
+    mission_step:u8,
+    chosen_file:Option<String>,
     rounds: Vec<Value>,
     current_round: Option<Value>,
     // The first round whose latency measurement was incomplete. Its receipt is
@@ -90,6 +92,8 @@ impl LiveRoundFlow {
             config,
             random_map_input: None,
             phase,
+            mission_step:0,
+            chosen_file:None,
             rounds: Vec::new(),
             current_round: None,
             latency_failure: None,
@@ -220,6 +224,56 @@ impl LiveRoundFlow {
     // Use an explicit observation-only prefix so tactical tests stay strict.
     fn observe_map(&self)->Option<&str>{
         self.config.as_ref()?.map.as_deref()?.strip_prefix("observe:")
+    }
+
+    /// Exercise the controls a player uses, including the handoff back to
+    /// the room. The output stays inside this capture's isolated client root.
+    fn campaign_picker_step(&mut self, state:&mut AppState, frame:u32)->Result<()> {
+        let shot = |s:&mut AppState|s.match_state.input.retail_screenshot_requested=true;
+        if self.mission_step==2 {
+            if online_setup_settled(state,true) {
+                setup_button(state,crate::ui::multiplayer_setup::CHOOSE_MAP)?;
+                self.mission_step+=1;
+            }
+            return Ok(());
+        }
+        if self.mission_step==6 {
+            if online_setup_settled(state,true) {
+                let file=setup::campaign_room::stock_file(state).context("missing mission after selection")?;
+                ensure!(self.chosen_file.as_deref()==Some(file),"room did not keep the chosen mission");
+                ensure!(state.frontend.skirmish_preview_texture.is_some(),"host mission thumbnail missing");
+                self.record(frame,&format!("Host selected mission {file}"));
+                shot(state);
+                self.phase=RoundPhase::HostReady;
+            }
+            return Ok(());
+        }
+        if !MoviesCapture::slide_settled(state, ShellSlideKind::ChooseMap) {return Ok(());}
+        let layout=crate::app::frontend::shell_layout::choose_map_layout(state);
+        let Some(modal)=state.frontend.skirmish_shell_state.choose_map_modal.as_ref()
+            .filter(|m|m.statics.is_terminal()) else {return Ok(())};
+        ensure!(modal.is_campaign(),"room opened the skirmish list");
+        match self.mission_step {
+            3 => {
+                let point=list_row_point(modal.mode_geometry(&layout),1,modal.mode_top_index);
+                chooser_press(state,point);
+            }
+            4 => {
+                ensure!(modal.campaign_selection().is_some_and(|(s,_)|s==1),"series click missed");
+                let point=list_row_point(modal.map_geometry(&layout),1,modal.map_top_index);
+                chooser_press(state,point);
+                shot(state);
+            }
+            5 => {
+                ensure!(modal.campaign_selection()==Some((1,1)),"mission click missed");
+                self.chosen_file=Some(modal.campaign_file().context("selected mission")?.to_owned());
+                let rect=layout.rect(0x6C5);
+                chooser_press(state,(rect.x+rect.w/2,rect.y+rect.h/2));
+            }
+            _=>anyhow::bail!("invalid campaign picker step"),
+        }
+        self.mission_step+=1;
+        Ok(())
     }
 
     fn online_config(&self) -> &LiveOnlineConfig {
@@ -684,16 +738,28 @@ impl LiveRoundFlow {
                     .is_some_and(|lobby| lobby.ui.popup.is_some());
                 if open {
                     let layout = crate::app::shell_wol::lobby::create_layout(state);
-                    if self.observe_map()==Some("campaign") && !state.frontend.wol.as_ref()
-                        .and_then(|visit|visit.lobby()).is_some_and(|lobby|lobby.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)) {
-                        let toggle=layout.campaign.context("campaign toggle")?;
-                        // Only the checkbox icon is a press target. Its
-                        // expanded caption is help text, not a push button.
-                        click(state,RectPx::new(toggle.x,toggle.y,6,6));
-                        ensure!(state.frontend.wol.as_ref().and_then(|v|v.lobby())
-                            .is_some_and(|l|l.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)),"campaign checkbox did not toggle");
-                        self.record(frame,"Campaign mode selected");
-                        return Ok(());
+                    if self.observe_map()==Some("campaign") {
+                        use vera20k_gui::shell::combobox::{ComboPopup,combo_face_rect};
+                        let control=layout.campaign.context("campaign mode combo")?;
+                        let scale=crate::app::shell_wol::lobby::popup_scale(state);
+                        let face=combo_face_rect(control,scale);
+                        if self.mission_step==0 {
+                            click(state,face);
+                            state.match_state.input.retail_screenshot_requested=true;
+                            self.mission_step=1;
+                            return Ok(());
+                        }
+                        if self.mission_step==1 {
+                            let list=ComboPopup::new(face,scale,2,2,0);
+                            click(state,list.row_rect(1).context("campaign row")?);
+                            let lobby=state.frontend.wol.as_ref().and_then(|v|v.lobby()).context("online popup")?;
+                            ensure!(lobby.ui.popup_checked(wol_lobby::CREATE_CAMPAIGN)
+                                && lobby.ui.room_limits().is_some_and(|l|l.players==5 && !l.spectators),"campaign selection did not lock five seats");
+                            self.record(frame,"Campaign selected from mode list");
+                            state.match_state.input.retail_screenshot_requested=true;
+                            self.mission_step=2;
+                            return Ok(());
+                        }
                     }
                     click(state, layout.ok);
                     self.record(frame, "Create Game confirmed");
@@ -744,12 +810,7 @@ impl LiveRoundFlow {
                 }
             }
             RoundPhase::HostSetup if self.observe_map()==Some("campaign") => {
-                if online_setup_settled(state,true) {
-                    let room=state.match_state.session.campaign_room().context("missing campaign")?;
-                    ensure!(room.is_stock(),"incorrect campaign type");
-                    self.record(frame,&format!("Host selected mission {}",room.stage()));
-                    self.phase=RoundPhase::HostReady;
-                }
+                self.campaign_picker_step(state,frame)?;
             }
             RoundPhase::HostSetup => {
                 let selected = self.observe_map().map(str::to_owned).or_else(||self.online_config().map.clone());
@@ -859,7 +920,13 @@ impl LiveRoundFlow {
                 // the guest's choices before touching its normal toggle.
                 let country_was_selected = core.country_selected;
                 if self.observe_map()==Some("campaign") {
-                    if !state.match_state.session.campaign_room().is_some_and(|r|r.is_stock()) {return Ok(());}
+                    if !setup::campaign_room::stock_file(state).is_some_and(|f|f.starts_with("SOV02")) {return Ok(());}
+                    ensure!(state.frontend.skirmish_preview_texture.is_some(),"guest mission thumbnail missing");
+                    if self.mission_step==0{
+                        state.match_state.input.retail_screenshot_requested=true;
+                        self.mission_step=1;
+                        return Ok(());
+                    }
                 } else {core.select_country(state)?;}
                 if !country_was_selected && core.country_selected {
                     // One normal control edit per frame.

@@ -51,12 +51,15 @@ pub(crate) fn render_multiplayer_setup(
     let leaving = exit.is_some();
     let wave = exit.or_else(|| state.frontend.shell_first_paint_slide.clone());
     let sliding = wave.is_some();
-    if let Some(index) = view.selected_map_index {
-        ensure_map_preview_texture(state, index, layout.map_preview);
-    } else if !view.dialog.host {
-        super::preview::ensure_received_preview_texture(state);
-    } else {
-        state.frontend.skirmish_preview_texture = None;
+    let campaign_preview = super::preview::ensure_campaign_preview_texture(state, false);
+    if !campaign_preview {
+        if let Some(index) = view.selected_map_index {
+            ensure_map_preview_texture(state, index, layout.map_preview);
+        } else if !view.dialog.host {
+            super::preview::ensure_received_preview_texture(state);
+        } else {
+            state.frontend.skirmish_preview_texture = None;
+        }
     }
     let zoom_layout = ensure_zoom_texture(state, scale, !sliding);
     let heading = state.csf_label(view.page().title_key, view.page().title_key);
@@ -659,12 +662,36 @@ pub(crate) fn render_multiplayer_setup(
             controls.extend(bar.controls);
             texts.extend(bar.texts);
         }
-        if let Some(objective) = crate::app::shell_network_setup::campaign_room::objectives(state) {
-            let area = scale.base_rect(layout.roster_area);
-            let line = |y, h| scale.scale_rect(RectPx::new(area.x + 14, y, area.w - 28, h));
-            texts.push(sized("任务目标",line(247,27),ShellAlign::NONE,SHELL_LABEL_TEXT_RGB,SHELL_CONTROL_TEXT_DEPTH,1.0));
-            texts.push(sized(objective,line(279,(area.y+area.h-290).max(60)),ShellAlign::NONE,
-                ROOM_TEXT_RGB,SHELL_CONTROL_TEXT_DEPTH,0.86));
+        if let Some(panel) = layout.mission {
+            use crate::app::shell_network_setup::campaign_room;
+            for rect in [panel.roster,panel.detail] {
+                push_rect_outline(&mut controls,atlas,rect,ROSTER_BOX_RGB,SHELL_CONTROL_DEPTH);
+            }
+            let middle=ShellAlign::V_CENTER|ShellAlign::SINGLE_LINE;
+            let centered=middle|ShellAlign::H_CENTER;
+            texts.push(sized("状态",panel.status,ShellAlign::H_CENTER,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,roster_size));
+            let current=state.match_state.session.network_setup().map_or(0,|l|l.humans.len());
+            let series=campaign_room::stock_label(state).unwrap_or("战役模式");
+            let title=format!("{series}   {}", view.map_label);
+            let fit=panel.title.w as f32/(font.text_width(&title).max(1) as f32*scale.factor());
+            texts.push(sized(&title,panel.title,middle,SHELL_LABEL_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,fit.clamp(0.78,1.0)));
+            texts.push(sized(&format!("{current} / 5"),panel.count,middle|ShellAlign::H_RIGHT,
+                ROOM_TEXT_RGB,SHELL_CONTROL_TEXT_DEPTH,0.95));
+            texts.push(sized("战役难度",panel.difficulty,middle,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.92));
+            let selected=view.trackbars.iter().find(|b| b.id==DIFFICULTY).map(|b|b.value);
+            for (i,key) in ["VERA:DifficultyEasy","VERA:DifficultyNormal","VERA:DifficultyHard"].into_iter().enumerate() {
+                let color=if selected==Some(i as i32) {SHELL_LABEL_TEXT_RGB}else{ROOM_TEXT_RGB};
+                texts.push(sized(&crate::i18n::tr(key),panel.levels[i],centered,color,
+                    SHELL_CONTROL_TEXT_DEPTH,0.87));
+            }
+            texts.push(sized("任务目标",panel.objective_label,middle,SHELL_LABEL_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.98));
+            let objective=campaign_room::objectives(state).unwrap_or("未找到对应任务，请检查本地战役文件。");
+            texts.push(sized(objective,panel.objective,ShellAlign::NONE,ROOM_TEXT_RGB,
+                SHELL_CONTROL_TEXT_DEPTH,0.89));
         }
         if let Some(description) = &view.cooperative_description {
             texts.push(text(
@@ -675,7 +702,7 @@ pub(crate) fn render_multiplayer_setup(
                 SHELL_CONTROL_TEXT_DEPTH,
             ));
         }
-        if view.cooperative || view.campaign {
+        if view.cooperative || (view.campaign && !view.stock_campaign) {
             for (key, x) in [("TXT_Easy", 170), ("TXT_Normal", 295), ("TXT_Hard", 430)] {
                 texts.push(text(
                     &state.csf_label(key, key),
@@ -759,7 +786,8 @@ pub(crate) fn render_multiplayer_setup(
                     .as_ref()
                     .and_then(|protocol| protocol.received_preview_bounds())
                     .or(received_bounds.as_ref())
-                    .or(own_bounds.as_ref());
+                    .or(own_bounds.as_ref())
+                    .filter(|_| !campaign_preview);
                 overlay.zoom = zoom_layout
                     .as_ref()
                     .map(|zoom_layout| zoom_draws(state, atlas, zoom_layout, bounds, scale));
@@ -1106,6 +1134,11 @@ fn push_roster_cell(
         }
         _ => ShellAlign::V_CENTER,
     };
+    let size = if pilot {0.86} else {ROSTER_TEXT_SCALE};
+    let (size,align) = if view.stock_campaign {
+        let width=state.renderer.bit_font.text_width(&item.text).max(1) as f32;
+        (size.min((rect.w as f32 / (width*scale.factor())).max(0.72)),align|ShellAlign::SINGLE_LINE)
+    } else {(size,align)};
     texts.push(shell_text::draw_in_rect_scaled(
         &state.renderer.bit_font,
         &item.text,
@@ -1114,7 +1147,7 @@ fn push_roster_cell(
         align,
         [0.0; 2],
         SHELL_CONTROL_TEXT_DEPTH,
-        scale.factor() * if pilot { 0.86 } else { ROSTER_TEXT_SCALE },
+        scale.factor() * size,
     ));
 }
 
@@ -1133,6 +1166,9 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
         );
     }
     if let Some(spec) = view.page().button(id) {
+        if view.stock_campaign && id==CHOOSE_MAP {
+            return Some(crate::i18n::tr("VERA:ChooseCampaign"));
+        }
         if view.dialog.manual_ready() && matches!(id, ACCEPT | START) {
             let session = &state.match_state.session;
             let launch = session.network_setup()?;
