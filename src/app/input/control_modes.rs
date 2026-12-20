@@ -567,7 +567,13 @@ pub(crate) fn toggle_rts_control(state: &mut AppState) -> bool {
     let next_delegated = !rts_delegated(state);
     if set_rts_delegated(state, PlayMode::Cooperative, next_delegated) {
         let msg = if next_delegated {
-            "已开启 AI 代理管理 RTS"
+            if is_campaign_scenario(state) {
+                "已开启战役辅助 AI（自动发展与防守，不擅自进攻/卖建筑/放超武，Alt+1～6 指挥）"
+            } else {
+                "已开启 AI 代理管理 RTS"
+            }
+        } else if is_campaign_scenario(state) {
+            "已关闭战役基地托管（切回手动基地 + Alt+1～6 快捷指挥）"
         } else {
             "已关闭 AI 代理，切回手动 RTS"
         };
