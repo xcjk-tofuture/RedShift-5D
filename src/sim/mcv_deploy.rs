@@ -311,6 +311,15 @@ pub(crate) fn guard_queues_unload(sim: &Simulation, id: u64, rules: &RuleSet) ->
     })
 }
 
+/// A piloted DeploysInto unit still needs the ordinary Unload turn, placement
+/// check and retry. While that transaction owns the hull, WASD must not also
+/// overwrite the facing or suspend its locomotor.
+pub(crate) fn deploying(sim: &Simulation, id: u64, rules: &RuleSet) -> bool {
+    sim.substrate.entities.get(id).is_some_and(|e| {
+        e.mission.current().known() == Some(MissionType::Unload) && is_mcv(sim, e, rules)
+    })
+}
+
 pub(crate) fn is_mcv(sim: &Simulation, entity: &GameEntity, rules: &RuleSet) -> bool {
     entity.category() == EntityCategory::Unit
         && sim

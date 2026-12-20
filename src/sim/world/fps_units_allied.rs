@@ -395,7 +395,7 @@ pub fn fps_allied_interact_f(
     let category = entity.category();
     let is_engineer = object.engineer;
     let is_spy = object.agent && object.infiltrate;
-    let has_c4 = object.c4;
+    let has_c4 = super::fps_specials_b::has_c4(entity, object, rules);
     let is_occupier = object.occupier;
     let passengers = object.passengers;
     let is_chrono_harvester = object.teleporter && object.harvester;
@@ -855,6 +855,10 @@ fn spy_interact(
 // SEAL / Tanya
 // ---------------------------------------------------------------------------
 
+pub(super) fn c4_in_reach(sim: &Simulation, rules: &RuleSet, actor: u64, building: u64) -> bool {
+    within_reach(sim, rules, actor, building, REACH_2_5_CELLS_SQ)
+}
+
 fn c4_interact(
     sim: &mut Simulation,
     unit_id: u64,
@@ -974,23 +978,15 @@ fn c4_interact(
             ..FpsUnitActionOutcome::default()
         };
     }
-    if !within_reach(sim, rules, unit_id, target_id, REACH_2_5_CELLS_SQ) {
+    if !c4_in_reach(sim, rules, unit_id, target_id) {
         return FpsUnitActionOutcome {
             consumed: true,
             message: Some("距离目标太远".to_string()),
             ..FpsUnitActionOutcome::default()
         };
     }
-    // The FPS press is the arrival: stand the saboteur on the nearest
-    // foundation cell and let `fps_plant_c4` run the per-cell owner.
-    let Some(cell) = nearest_foundation_cell(sim, rules, unit_id, target_id) else {
-        return FpsUnitActionOutcome {
-            consumed: true,
-            message: Some("找不到可安放 C4 的位置".to_string()),
-            ..FpsUnitActionOutcome::default()
-        };
-    };
-    move_to_cell(sim, unit_id, cell);
+    // Native planters walk onto the foundation; a Chrono Commando stays
+    // outside. Let the shared plant path choose the appropriate arrival.
     if sim.fps_plant_c4(unit_id, target_id, rules, overlay_registry, effects) {
         FpsUnitActionOutcome::done("C4 已安放").with_tracer(entity_tracer(sim, unit_id, target_id))
     } else {

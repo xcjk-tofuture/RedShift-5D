@@ -3020,6 +3020,7 @@ impl Simulation {
         // 0x00739971..0x007399B2: the building takes the unit's voice handle
         // and latch, so a line the unit is speaking plays on.
         self.move_unit_voice(stable_id, new_sid);
+        self.handoff_deployed_actor(stable_id, new_sid, rules);
         self.uninit_with_context(
             stable_id,
             super::UninitContext::new(rules).with_effects(frame_effects),
@@ -3263,6 +3264,7 @@ impl Simulation {
         // BuildingClass::Mission_Selling 0x0044A0D4..0x0044A115: the unit
         // takes the building's voice handle and latch.
         self.move_unit_voice(sid, new_sid);
+        self.handoff_deployed_actor(sid, new_sid, rules);
         // Cell clicks, object clicks (event 0x1E) and the SlaveManager
         // relocation share ArchiveTarget; conversion sends the new Unit to
         // that existing goal, a Cell or an object: vt+0x480

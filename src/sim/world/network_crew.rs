@@ -181,6 +181,33 @@ impl Simulation {
         }
     }
 
+    /// A conversion is not a kill. A yard goes back to RTS; a Slave Miner
+    /// and its refinery remain the same pilot's unit through both conversions.
+    /// Only the successful placement owner knows the exact successor id.
+    pub(super) fn handoff_deployed_actor(&mut self, old: u64, new: u64, rules: &RuleSet) {
+        if !self.directly_piloted(old) {
+            return;
+        }
+        let retained = self.substrate.entities.get(old).zip(self.substrate.entities.get(new))
+            .is_some_and(|(source, destination)| {
+                source.owner() == destination.owner() && destination.is_live_on_map()
+                    && [source, destination].iter().any(|e| {
+                        self.object_type(e.type_ref(), rules).is_some_and(|ty|
+                            super::fps_specials_a::fps_is_deployed_miner_building(ty, rules))
+                    })
+            });
+        if let Some(&source) = self.crew.heroes.get(&old) {
+            self.retire_network_driver(source);
+            self.crew.heroes.remove(&old);
+            if retained {
+                self.crew.heroes.insert(new, source);
+            }
+            self.record_fps_possess(source, retained.then_some(new));
+        } else if self.fps_controlled_entity == Some(old) {
+            self.set_fps_controlled_entity(retained.then_some(new));
+        }
+    }
+
     pub(super) fn retire_crew_source(&mut self, source: i8) {
         self.release_pilot(source, false);
         let Some(seat) = self.crew.seats.get_mut(&source) else {
@@ -400,6 +427,94 @@ impl Simulation {
 mod tests {
     use super::*;
     use crate::sim::house_state::HouseState;
+
+    #[test]
+    fn chrono_commando_pilot_plants_from_the_perimeter_without_firing_a_round() {
+        use crate::sim::command::FpsInput;
+        let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[InfantryTypes]\n0=CCOMAND\n[BuildingTypes]\n0=LAB\n\
+             [CCOMAND]\nStrength=100\nSpeed=5\nTeleporter=yes\nPrimary=ChronoMP5\nSecondary=FakeC4\n\
+             [ChronoMP5]\nDamage=20\nROF=20\n[FakeC4]\nDamage=5000\nROF=10\nRange=1.5\n\
+             [LAB]\nStrength=1000\nCanC4=yes\n",
+        );
+        let owner = world.interner.intern("Americans");
+        let other = world.interner.intern("Russians");
+        world.houses.register(HouseState::new(owner, 0, None, true, 0, 10));
+        world.houses.register(HouseState::new(other, 1, None, true, 0, 20));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.session.game_options_mut_for_test().shroud = false;
+        world.session.game_options_mut_for_test().fog_of_war = false;
+        world.crew.options = Some(CoopOptions::default());
+        world.crew.seats.insert(0, Seat { owner, pilot: true, ready_at: 0, retired: false });
+        let actor = world.spawn_object("CCOMAND", owner, 15, 15, 0, &rules).unwrap();
+        let lab = world.spawn_object("LAB", other, 16, 15, 0, &rules).unwrap();
+        assert!(world.apply_network_possession(0, owner, Some(actor)));
+        let shot = FpsInput::HoldFire { target: Some(lab), point: [16.5, 0.1, 15.5], force: false };
+        assert!(world.apply_network_input(
+            0, actor, shot, &rules, Some(&registry), &mut FrameEffects::empty()
+        ));
+        let charge = world.entities().get(lab).unwrap().building.pending_c4_detonation.pending().unwrap();
+        assert_eq!(charge.source_entity_id(), Some(actor));
+        assert_eq!(world.entities().get(actor).unwrap().position.rx(), 15);
+        assert!(world.fps_bullets.is_empty());
+    }
+
+    #[test]
+    fn pilot_deploys_into_building_without_death_or_cross_seat_claim() {
+        use crate::rules::ini_parser::IniFile;
+        use crate::sim::command::FpsInput;
+        // Use the deployment fixture's clear, buildable foundation, not a
+        // cell-entry map with a synthetic bridge catalogue and overlay grid.
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(
+                &crate::sim::arena_fixture::clear_ground_ini(
+                "[General]\nBaseUnit=AMCV\n\
+                 [VehicleTypes]\n0=AMCV\n1=SMIN\n[BuildingTypes]\n0=GACNST\n1=YAREFN\n\
+                 [AMCV]\nStrength=450\nSpeed=5\nROT=5\nDeploysInto=GACNST\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+                 [SMIN]\nStrength=2000\nSpeed=3\nROT=5\nDeploysInto=YAREFN\nResourceGatherer=yes\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+                 [GACNST]\nConstructionYard=yes\nStrength=1000\n\
+                 [YAREFN]\nStrength=2000\nUndeploysInto=SMIN\nDeployFacing=0\n"),
+                &IniFile::from_str("[GACNST]\nFoundation=4x3\n[YAREFN]\nFoundation=2x2\n"),
+            ).unwrap();
+        let mut world = Simulation::new();
+        crate::sim::arena_fixture::flat_arena(&mut world, &rules);
+        let owner = world.interner.intern("Americans");
+        world.houses.register(HouseState::new(owner, 0, None, true, 0, 10));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        world.session.install_network_timing(10);
+        // The AMCV must count as a base before the first yard is complete.
+        // Otherwise the first House update defeats its crew during the turn.
+        world.session.game_options_mut_for_test().short_game = true;
+        world.crew.options = Some(CoopOptions { switch_seconds: 0, ..CoopOptions::default() });
+        world.crew.seats.insert(0, Seat { owner, pilot: true, ready_at: 0, retired: false });
+        for (name, destination, x, heading) in [("AMCV", "GACNST", 15, 0), ("SMIN", "YAREFN", 20, 128)] {
+            let actor = world.spawn_object(name, owner, x, 15, heading, &rules).unwrap();
+            assert!(world.apply_network_possession(0, owner, Some(actor)));
+            assert!(world.apply_network_input(
+                0, actor, FpsInput::Deploy, &rules, None, &mut FrameEffects::default()
+            ));
+            assert!(crate::sim::mcv_deploy::deploying(&world, actor, &rules));
+            for _ in 0..180 {
+                world.advance_tick(&[], Some(&rules), None, None, 15);
+                assert!(world.crew_alive(owner), "{name}: house defeated during conversion");
+                if world.substrate.entities.get(actor).is_none() { break; }
+            }
+            let successor = world.substrate.entities.iter_sorted().find(|(_, e)| {
+                e.owner() == owner && world.interner.resolve(e.type_ref()).eq_ignore_ascii_case(destination)
+            }).map(|(id, _)| id).unwrap_or_else(|| panic!(
+                "{name} failed to deploy at frame {}: {:?}",
+                world.session.binary_frame(),
+                world.entities().get(actor).map(|e| (
+                    e.mission.current().known(), e.mission.handler_state(),
+                    e.body_facing_dir(world.session.binary_frame()), e.seldom.mcv_deploy_pending.is_pending(),
+                ))
+            ));
+            assert!(!world.is_network_hero(actor));
+            assert_eq!(world.network_pilot_actor(0), (name == "SMIN").then_some(successor));
+            assert_eq!(world.network_pilot_cooldown(0), 0);
+        }
+    }
 
     #[test]
     fn first_claim_wins_and_release_cannot_skip_either_timer() {

@@ -44,6 +44,19 @@ impl Simulation {
             let Some(cell) = terrain.cell(rx, ry) else {
                 return false;
             };
+            // Direct flight can stop anywhere in a cell, including astride a
+            // cliff edge. Check the four adjoining landing surfaces before
+            // committing the descent, not just the flat tile at the centre.
+            if self.directly_piloted(id)
+                && [(0, -1), (1, 0), (0, 1), (-1, 0)].into_iter().any(|(dx, dy)| {
+                    rx.checked_add_signed(dx)
+                        .zip(ry.checked_add_signed(dy))
+                        .and_then(|(x, y)| terrain.cell(x, y))
+                        .is_none_or(|n| n.level != cell.level || n.slope_type != 0)
+                })
+            {
+                return false;
+            }
             if cell.slope_type != 0
                 || cell.ground_walk_blocked
                 || cell.base_ground_walk_blocked

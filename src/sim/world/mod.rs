@@ -1069,7 +1069,7 @@ pub struct Simulation {
     /// Static meshes shared with the last local firing pose, never lockstep state.
     #[serde(skip)]
     pub(crate) fps_cover: std::sync::Arc<FpsCover>,
-    /// Soviet/Yuri per-unit FPS mode state (Boris/Boomer weapon toggles, virus
+    /// Soviet/Yuri per-unit FPS mode state (Boris weapon toggle, virus
     /// clouds, Mastermind overload and Flying Disc hover timers).
     #[serde(skip)]
     pub(crate) fps_sov_yuri_state: fps_units_sov_yuri::FpsSovYuriModeState,
@@ -2296,7 +2296,8 @@ impl Simulation {
         let kind = self.interner.resolve(unit.type_ref());
         match kind.to_ascii_uppercase().as_str() {
             "BORIS" => return self.fps_boris_is_airstrike_mode(id),
-            "BSUB" => return self.fps_boomer_is_cruise_mode(id),
+            // The exact hit selects the Boomer weapon. A nearby land target must not steal a water shot.
+            "BSUB" => return false,
             "SPY" | "TELE" | "V3" | "DRED" | "DREAD" | "VLAD" | "CARRIER" | "ZEP" => return true,
             _ if unit.category() == EntityCategory::Aircraft => return true,
             _ => {}
@@ -2403,15 +2404,35 @@ impl Simulation {
             == Some(&fps_units_sov_yuri::FpsBorisWeaponMode::LaserAirstrike)
     }
 
-    /// Whether the given piloted Boomer (`BSUB`) is explicitly switched to
-    /// cruise-missile mode (`R`).
-    pub fn fps_boomer_is_cruise_mode(&self, unit_id: u64) -> bool {
-        self.fps_sov_yuri_state
-            .boomer_mode
-            .get(&unit_id)
-            .copied()
-            .unwrap_or_default()
-            == fps_units_sov_yuri::FpsBoomerWeaponMode::CruiseMissile
+    /// Target an exposed water surface with a torpedo. The reticle can ask
+    /// about a cell even while the simulation thread owns the entity store.
+    pub fn fps_boomer_land_cell(&self, x: u16, y: u16) -> bool {
+        use crate::sim::combat::combat_weapon::{TargetFacts, cell_target_facts};
+        match cell_target_facts(x, y, self.resolved_terrain.as_ref()) {
+            TargetFacts::Cell { land_type, tile_in_water_set, bridge_flag } =>
+                bridge_flag || (land_type != crate::rules::terrain_rules::LandType::Water.as_index()
+                    && !tile_in_water_set),
+            _ => false,
+        }
+    }
+
+    /// BSUB uses the same LandTargeting=2 / NavalTargeting=7 decision as RTS
+    /// (TechnoClass::What_Weapon_Should_I_Use, 0x006F3671 and 0x006F3754).
+    /// For a hull overlapping the coast use its occupied cell, not the terrain
+    /// behind it. The HUD and both firing paths consume this same decision.
+    pub fn fps_boomer_uses_cruise(
+        &self, actor: u64, hit: Option<u64>, point: [f32; 3], rules: &RuleSet,
+    ) -> bool {
+        use crate::sim::combat::{TargetKind, combat_weapon};
+        let Some(unit) = self.substrate.entities.get(actor) else { return false };
+        let Some(obj) = self.object_type(unit.type_ref(), rules) else { return false };
+        let target = hit.map(TargetKind::Entity).unwrap_or_else(||
+            TargetKind::Cell(point[0].floor() as u16, point[2].floor() as u16));
+        combat_weapon::select_weapon_against(
+            rules, unit, obj, &combat_weapon::attacker_facts(unit, obj),
+            Some(&target), self, &self.interner, self.resolved_terrain.as_ref(),
+            Some(&self.house_alliances),
+        ).is_some_and(|(slot, _)| slot == 1)
     }
 
     /// `F` interaction for the piloted unit: Allied adapter first, then the
@@ -2851,7 +2872,6 @@ impl Simulation {
             }
             EntityCategory::Unit | EntityCategory::Aircraft => {
                 let ent_ref = self.substrate.entities.get(id).expect("live entity");
-                let (deploy_rx, deploy_ry) = (ent_ref.position.rx(), ent_ref.position.ry());
                 let is_mcv = crate::sim::mcv_deploy::is_mcv(self, ent_ref, rules);
                 let fires_on_deploy = crate::sim::deploy::unit_fires_on_deploy(self, ent_ref, rules);
                 let is_simple = crate::sim::unit_simple_deploy::is_simple_deployer(self, ent_ref, rules);
@@ -2863,9 +2883,10 @@ impl Simulation {
                     if !crate::sim::deploy::issue_order(self, id, rules, effects) {
                         return Err("当前地形或状态无法展开基地车");
                     }
-                    let _ = self
-                        .substrate
-                        .mission_commence_exact(id, self.session.binary_frame());
+                    self.substrate
+                        .mission_commence_exact(id, self.session.binary_frame())
+                        .map_err(|_| "无法开始展开")?;
+                    self.fps_direct_move = None;
                     Ok(true)
                 } else if fires_on_deploy {
                     self.unit_deploy_fire_unload(id, rules, overlay_registry, effects);
@@ -2886,7 +2907,7 @@ impl Simulation {
                         Ok(false)
                     } else {
                         if deploy_to_land
-                            && !self.can_deploy_to_land_at(id, (deploy_rx, deploy_ry), rules)
+                            && !self.can_deploy_slash_unload(id, rules)
                         {
                             return Err("下面地形不够平，无法部署");
                         }
@@ -3155,6 +3176,9 @@ impl Simulation {
         let Some(id) = self.fps_controlled_entity else {
             return;
         };
+        if rules.is_some_and(|r| crate::sim::mcv_deploy::deploying(self, id, r)) {
+            return;
+        }
         // A borrowed Jumpjet must finish its own approach, drop and restoration.
         // Do not clear its NavCom or drive it as player-controlled aircraft.
         if self.is_magnet_airborne(id) || self.substrate.entities.get(id)
@@ -4392,11 +4416,6 @@ impl Simulation {
                 && (raw_type.eq_ignore_ascii_case("SCHP")
                     || obj.is_some_and(|o| o.is_simple_deployer)));
         let raw_type_upper = raw_type.to_ascii_uppercase();
-        // The spawner below handles land targets and explicit cruise mode.
-        // Camera pitch must not veto a torpedo aimed at a ship.
-        let bsub_torpedo_mode =
-            raw_type_upper == "BSUB" && !self.fps_boomer_is_cruise_mode(shooter_id);
-        let is_torpedo = bsub_torpedo_mode || raw_type_upper == "SUB";
         let gunner_slot = ent.current_weapon_number();
         let is_gunner_unit = obj.is_some_and(|o| o.gunner);
         let is_gattling_unit = obj.is_some_and(|o| o.is_gattling);
@@ -4609,22 +4628,20 @@ impl Simulation {
                 return None;
             }
         }
-        // V3 / Dreadnought / Boomer cruise mode: launch the real interceptable
-        // spawn-manager rockets when the pool has a ready round, and never
-        // conjure an unlinked phantom bullet out of thin air.
-        if matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "VLAD" | "BSUB") {
-            let sov_state = std::mem::take(&mut self.fps_sov_yuri_state);
+        let boomer = raw_type_upper == "BSUB";
+        let cruise = boomer && self.fps_boomer_uses_cruise(shooter_id, target_id, resolved_aim.1, rules);
+        let is_torpedo = (boomer && !cruise) || raw_type_upper == "SUB";
+        // Only a selected rack can launch. A reload or rejected launch must
+        // not fall through to a torpedo or an unlinked ballistic projectile.
+        if cruise || matches!(raw_type_upper.as_str(), "V3" | "DRED" | "DREAD" | "VLAD") {
             let volley = fps_units_sov_yuri::fps_try_fire_spawner_missiles(
                 self,
-                &sov_state,
                 shooter_id,
                 aim,
                 rules,
                 Some(rules.overlay_registry()),
                 &mut FrameEffects::default(),
             );
-            self.fps_sov_yuri_state = sov_state;
-            let manager_handled = volley.is_some();
             if let Some(outcome) = volley.filter(|outcome| outcome.consumed) {
                 self.fps_fire_cooldown_ticks = self.fps_network_gate(30);
                 // The launched rockets and the reticle hitmarker are the
@@ -4632,13 +4649,11 @@ impl Simulation {
                 self.fps_fire_feedback = None;
                 self.emit_fps_special_feedback(outcome.tracer, target_id, rules);
                 // A validated launch has no FPS bullet. Use its actual rack
-                // weapon (including Boomer cruise mode) for the firing cue.
+                // weapon (including Boomer land strikes) for the firing cue.
                 return Some(fps_units_sov_yuri::fps_launcher_weapon(self, shooter_id, rules)
                     .and_then(|weapon| weapon.report.into_iter().next()).unwrap_or_default());
             }
-            if !bsub_torpedo_mode || manager_handled {
-                return None;
-            }
+            return None;
         }
         // `Ammo=` aircraft (ORCA/BEAG and any Aircraft) spend one round per
         // shot and refuse at zero until the `R` RTB refills them.
@@ -4678,7 +4693,7 @@ impl Simulation {
                     }
                         .or_else(|| crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16))
                         .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
-                } else if bsub_torpedo_mode {
+                } else if boomer {
                     crate::sim::combat::combat_weapon::primary_for_tier(o, vet_u16)
                         .or_else(|| o.weapon_at(crate::rules::object_type::WEAPON_SLOT_PRIMARY))
                 } else if use_deployed_secondary {
@@ -4988,7 +5003,7 @@ impl Simulation {
                 0.0_f32,
                 ticks,
                 effective_range_cells * effective_range_cells,
-                if bsub_torpedo_mode { raw_dmg } else { raw_dmg.max(95) },
+                if boomer { raw_dmg } else { raw_dmg.max(95) },
                 cell_spread.max(0.75),
             )
         } else if raw_type_upper == "SCHP" && use_deployed_secondary {
@@ -5248,7 +5263,7 @@ impl Simulation {
         // Both Boomer tubes fire once per trigger at every rank. Only the
         // elite empty IFV gets a second pair. CruiseLauncher uses its own pool.
         let ifv_rack = raw_type_upper == "FV" && gunner_slot <= 0 && homing_shot;
-        let paired = bsub_torpedo_mode || ifv_rack;
+        let paired = boomer || ifv_rack;
         let burst = weapon.map_or(1, |w| w.burst);
         if paired && burst >= 2 {
             let tip = glam::Vec3::from_array(bullet_origin);
@@ -6968,10 +6983,17 @@ impl Simulation {
                 })
         {
             if is_landing && fly_h <= 16 {
+                let valid = self.substrate.entities.get(pilot).is_some_and(|e| {
+                    self.can_deploy_to_land_at(pilot, (e.position.rx(), e.position.ry()), rules)
+                });
                 if let Some(e) = self.substrate.entities.get_mut(pilot) {
                     e.clear_landing_for_deploy();
                 }
-                let _ = self.update_unit_simple_deploy(pilot, true, rules, effects);
+                if valid {
+                    let _ = self.update_unit_simple_deploy(pilot, true, rules, effects);
+                } else {
+                    self.fps_air_landed = false;
+                }
             } else if is_deploying {
                 let _ = self.update_unit_simple_deploy(pilot, !is_deployed, rules, effects);
             }

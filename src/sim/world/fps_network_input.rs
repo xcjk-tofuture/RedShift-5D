@@ -365,6 +365,13 @@ impl Simulation {
             let Some(unit) = world.substrate.entities.get(actor) else {
                 return false;
             };
+            // A carried-over refinery can pack up again. Possession never
+            // grants arbitrary structure movement or weapon commands.
+            if unit.category() == crate::map::entities::EntityCategory::Structure
+                && !matches!(input, FpsInput::Deploy | FpsInput::ReleaseFire)
+            {
+                return false;
+            }
             if world.network_tactical_move(actor)
                 && !matches!(input, FpsInput::Move { .. } | FpsInput::ReleaseFire)
             {
@@ -434,6 +441,18 @@ impl Simulation {
                                 actor, target, None, false, rules, registry, effects,
                             )
                             .consumed;
+                    }
+                    // The lockstep path bypasses camera_3d's local Sabotage
+                    // dispatch. Resolve the same building click on every peer
+                    // and stop any retained rifle burst before arming the fuse.
+                    if matches!(kind.as_str(), "CCOMAND" | "GHOST" | "SEAL")
+                        && let Some(building) = target
+                        && super::fps_specials_b::fps_c4_target_admits(world, actor, building, rules)
+                    {
+                        driver.repeat = None;
+                        world.fps_firing_held = false;
+                        world.fps_force_fire_held = false;
+                        return world.fps_plant_c4(actor, building, rules, registry, effects);
                     }
                     world.fps_firing_held = true;
                     world.fps_force_fire_held = force;
@@ -553,7 +572,9 @@ impl Simulation {
         let Some(obj) = rules.object(kind) else {
             return false;
         };
-        let index = if obj.gunner {
+        let index = if kind.eq_ignore_ascii_case("BSUB") {
+            i32::from(self.fps_boomer_uses_cruise(actor, target, aim, rules))
+        } else if obj.gunner {
             unit.current_weapon_number().max(0)
         } else {
             i32::from(unit.is_deployed() && obj.weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY).is_some())
@@ -714,9 +735,6 @@ impl Simulation {
         self.fps_passenger_cooldowns.hash(&mut h);
         let state = &self.fps_sov_yuri_state;
         for (id, m) in &state.boris_mode {
-            (*id, *m as u8).hash(&mut h);
-        }
-        for (id, m) in &state.boomer_mode {
             (*id, *m as u8).hash(&mut h);
         }
         state.pending_boris.hash(&mut h);

@@ -284,7 +284,8 @@ impl Simulation {
         // after Stop. Network pilots already integrate their input once in
         // LogicVector. Do not apply an old Walk/Drive step on top of WASD.
         // Hover keeps its own height cycle and borrowed locomotors still run.
-        let direct = self.fps_owns_steering(stable_id);
+        let direct = self.fps_owns_steering(stable_id)
+            && !crate::sim::mcv_deploy::deploying(self, stable_id, rules);
         let piloted_air = direct
             && matches!(kind, LocomotorKind::Fly | LocomotorKind::Jumpjet);
         let piloted_ground = direct && self.is_network_hero(stable_id)
@@ -1081,7 +1082,8 @@ impl Simulation {
         }
         let _building_area = was_structure
             .then(|| crate::sim::frame_profile::area(crate::sim::frame_profile::phase::BUILDINGS));
-        let saved_fps_pose = (sim.fps_owns_steering(stable_id)).then(|| {
+        let saved_fps_pose = (sim.fps_owns_steering(stable_id)
+            && !crate::sim::mcv_deploy::deploying(sim, stable_id, rules)).then(|| {
             sim.substrate
                 .entities
                 .get(stable_id)

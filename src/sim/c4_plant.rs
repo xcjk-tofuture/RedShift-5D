@@ -328,6 +328,20 @@ impl Simulation {
         else {
             return self.infantry_per_cell_c4_cell(id, rules, registry, effects);
         };
+        self.plant_c4_on_building(id, building, rules, registry, effects)
+    }
+
+    /// Shared building arm after the caller has admitted the planter and contact.
+    /// A directly controlled Chrono Commando plants from the perimeter without
+    /// giving its teleporter an RTS Sabotage destination inside the building.
+    pub(crate) fn plant_c4_on_building(
+        &mut self,
+        id: u64,
+        building: u64,
+        rules: &RuleSet,
+        registry: Option<&OverlayTypeRegistry>,
+        effects: &mut FrameEffects<'_>,
+    ) -> Result<C4Arrival, FrameAdvanceError> {
         // 0x0051A507..0x0051A51C: the building's Tag hears event 1 with the
         // planter as actor on every arrival, before the refusals below.
         // Synchronous actions may change either object; both are reloaded.

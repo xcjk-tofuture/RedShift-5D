@@ -97,7 +97,7 @@ pub struct FpsSpecialProfile {
     pub deploy: FpsDeployAction,
     /// `Teleporter=` or a Teleport locomotor.
     pub chrono_teleport: bool,
-    /// `C4=` (or an Ares rank ability), for target-dependent `PlantC4`.
+    /// Direct-control sabotage, including the Chrono Commando's FakeC4.
     pub c4: bool,
 }
 
@@ -108,7 +108,19 @@ pub fn fps_unit_can_chrono_teleport(object: &ObjectType) -> bool {
     object.teleporter || object.locomotor == LocomotorKind::Teleport
 }
 
-fn has_c4(entity: &GameEntity, object: &ObjectType, rules: &RuleSet) -> bool {
+/// Stock CCOMAND deliberately uses Secondary=FakeC4 instead of C4=yes.
+/// Keep this exception local to direct control; RTS uses the secondary weapon.
+fn chrono_c4(object: &ObjectType) -> bool {
+    object.id.eq_ignore_ascii_case("CCOMAND")
+        && object
+            .weapon_at(crate::rules::object_type::WEAPON_SLOT_SECONDARY)
+            .is_some_and(|name| name.eq_ignore_ascii_case("FakeC4"))
+}
+
+pub(super) fn has_c4(entity: &GameEntity, object: &ObjectType, rules: &RuleSet) -> bool {
+    if chrono_c4(object) {
+        return true;
+    }
     if rules.ares_form() {
         crate::sim::combat::veterancy::holds_c4(entity.veterancy.rank_kind(), object)
     } else {
@@ -273,6 +285,16 @@ pub fn fps_c4_target_admits(sim: &Simulation, saboteur: u64, target: u64, rules:
         return false;
     };
     if !has_c4(attacker, attacker_type, rules) {
+        return false;
+    }
+    if (chrono_c4(attacker_type) || matches!(attacker_type.id.as_str(), "SEAL" | "GHOST"))
+        && crate::sim::combat::combat_weapon::is_ally_by_object(
+            Some(&sim.house_alliances),
+            &sim.interner,
+            attacker.owner(),
+            building.owner(),
+        )
+    {
         return false;
     }
     if building.category() != EntityCategory::Structure
@@ -735,11 +757,9 @@ impl Simulation {
         true
     }
 
-    /// Plant C4 on an admissible building from the FPS fire button, reusing
-    /// `InfantryClass::Per_Cell_Process` (`c4_plant`). The plant happens on the
-    /// building's own cell, as native `Can_Enter_Cell` admits a `C4=`
-    /// infantryman there; from further away this refuses and the caller may
-    /// fall back to `Command::PlantC4` for the walk-in.
+    /// FPS sabotage uses the nearest edge of the foundation for both click and F.
+    /// Ordinary C4 infantry still enter the cell via Sabotage. FakeC4 uses the
+    /// same trigger, flash, fuse and attribution without teleporting inside.
     pub fn fps_plant_c4(
         &mut self,
         saboteur: u64,
@@ -748,81 +768,52 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         effects: &mut FrameEffects<'_>,
     ) -> bool {
-        if !fps_c4_target_admits(self, saboteur, building, rules) {
-            return false;
-        }
-        let (infantry_cell, foundation) = {
-            let Some(infantry) = self.substrate.entities.get(saboteur) else {
-                return false;
-            };
-            let Some(kind) = self.substrate.entities.get(building) else {
-                return false;
-            };
-            let Some(target_type) = self.object_type(kind.type_ref(), rules) else {
-                return false;
-            };
-            (
-                (infantry.position.rx(), infantry.position.ry()),
-                (
-                    kind.position.rx(),
-                    kind.position.ry(),
-                    target_type.foundation.dimensions(),
-                ),
-            )
-        };
-        let (bx, by, (fw, fh)) = foundation;
-        let max_bx = bx.saturating_add(fw.max(1)).saturating_sub(1);
-        let max_by = by.saturating_add(fh.max(1)).saturating_sub(1);
-        let cx = infantry_cell.0.clamp(bx, max_bx);
-        let cy = infantry_cell.1.clamp(by, max_by);
-        let dx = i32::from(infantry_cell.0) - i32::from(cx);
-        let dy = i32::from(infantry_cell.1) - i32::from(cy);
-        if dx * dx + dy * dy > 6 {
-            return false;
-        }
-        // When standing adjacent to a large building's outer perimeter, step
-        // onto the nearest foundation cell so `infantry_per_cell_c4` lands on
-        // the structure regardless of which wall the saboteur approached.
-        if infantry_cell.0 < bx
-            || infantry_cell.1 < by
-            || infantry_cell.0 > max_bx
-            || infantry_cell.1 > max_by
+        if !fps_c4_target_admits(self, saboteur, building, rules)
+            || !super::fps_units_allied::c4_in_reach(self, rules, saboteur, building)
         {
-            crate::sim::world::fps_units_allied::move_to_cell(self, saboteur, (cx, cy));
+            return false;
         }
-        let frame = self.session.binary_frame();
-        if self
+        let arrival = if self
             .substrate
-            .mission_assign_exact(
-                saboteur,
-                MissionId::from_known(MissionType::Sabotage),
-                frame,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        if self
-            .assign_destination_represented(
-                saboteur,
-                Some(NavTargetRef::object(building)),
-                rules,
-                effects,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        if self
-            .infantry_per_cell_c4(saboteur, rules, registry, effects)
-            .is_err()
-        {
-            return false;
-        }
-        self.substrate
             .entities
-            .get(building)
-            .is_some_and(|building| building.building.pending_c4_detonation.pending().is_some())
+            .get(saboteur)
+            .and_then(|unit| self.object_type(unit.type_ref(), rules))
+            .is_some_and(chrono_c4)
+        {
+            self.plant_c4_on_building(saboteur, building, rules, registry, effects)
+        } else {
+            let Some(cell) =
+                super::fps_units_allied::nearest_foundation_cell(self, rules, saboteur, building)
+            else {
+                return false;
+            };
+            super::fps_units_allied::move_to_cell(self, saboteur, cell);
+            let frame = self.session.binary_frame();
+            if self
+                .substrate
+                .mission_assign_exact(
+                    saboteur,
+                    MissionId::from_known(MissionType::Sabotage),
+                    frame,
+                )
+                .is_err()
+                || self
+                    .assign_destination_represented(
+                        saboteur,
+                        Some(NavTargetRef::object(building)),
+                        rules,
+                        effects,
+                    )
+                    .is_err()
+            {
+                return false;
+            }
+            self.infantry_per_cell_c4(saboteur, rules, registry, effects)
+        };
+        arrival.is_ok()
+            && self.substrate.entities.get(building).is_some_and(|building| {
+                building.building.pending_c4_detonation.pending().is_some()
+            })
     }
 
     /// If an FPS-piloted Terror Drone (`DRON`) is currently inside a vehicle via
@@ -1229,8 +1220,7 @@ Primary=MP5
 Strength=125
 Speed=4
 Locomotor={4A582747-9839-11d1-B709-00A024DDAFD1}
-C4=yes
-Primary=MP5
+Primary=ChronoMP5
 Secondary=FakeC4
 [SNIPE]
 Strength=125
@@ -1361,6 +1351,12 @@ Range=8
 Projectile=Invisible
 Warhead=TemporalWH
 [MP5]
+Damage=20
+ROF=20
+Range=6
+Projectile=Invisible
+Warhead=SA
+[ChronoMP5]
 Damage=20
 ROF=20
 Range=6
@@ -2398,8 +2394,8 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         );
     }
 
-    /// P2: Chrono Commando (`CCOMAND`) walks by teleport (`deploy = None`),
-    /// plants C4 on admissible enemy buildings, and fires `MP5` on infantry.
+    /// Stock Chrono Commando walks by teleport, plants on enemy buildings
+    /// without a C4 flag and fires ChronoMP5 on infantry.
     #[test]
     fn ccomand_attacks_buildings_with_c4_and_walks_by_teleport() {
         let rules = rules();
@@ -2409,6 +2405,7 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         let foe_inf = spawn(&mut sim, &rules, "SEAL", "Russians", 15, 10);
 
         let profile = fps_special_profile(&sim, ccomand, &rules).expect("CCOMAND profile");
+        assert!(!rules.object("CCOMAND").unwrap().c4);
         assert!(profile.chrono_teleport);
         assert_eq!(profile.deploy, FpsDeployAction::None);
         assert!(profile.c4);
@@ -2420,13 +2417,20 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
             fps_click_action(&sim, ccomand, Some(foe_inf), &rules),
             FpsClickAction::Fire
         );
-        assert!(sim.fps_plant_c4(
+        let own = spawn(&mut sim, &rules, "LAB", "Americans", 10, 10);
+        let far = spawn(&mut sim, &rules, "LAB", "Russians", 18, 10);
+        assert!(!fps_c4_target_admits(&sim, ccomand, own, &rules));
+        assert!(!sim.fps_plant_c4(ccomand, far, &rules, None, &mut FrameEffects::default()));
+        let result = sim.fps_handle_interact_f(
             ccomand,
-            lab,
+            Some(lab),
+            None,
+            false,
             &rules,
             Some(rules.overlay_registry()),
-            &mut FrameEffects::default()
-        ));
+            &mut FrameEffects::default(),
+        );
+        assert!(result.consumed, "{result:?}");
         assert!(
             sim.substrate
                 .entities

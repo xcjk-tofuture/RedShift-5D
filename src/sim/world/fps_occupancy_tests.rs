@@ -40,11 +40,19 @@ const FPS_SHORE_RULES: &str = r#"
 [SUB]
 Strength=400
 Naval=yes
+Speed=5
+SpeedType=Float
+MovementZone=Water
+Locomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}
 Primary=Torpedo
 
 [BSUB]
 Strength=800
 Naval=yes
+Speed=5
+SpeedType=Float
+MovementZone=Water
+Locomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}
 Primary=Torpedo
 
 [Torpedo]
@@ -89,6 +97,7 @@ Foot=0%
 Track=0%
 Wheel=0%
 Hover=100%
+Float=100%
 "#;
 
 fn fps_shore_fixture() -> (Simulation, RuleSet, OverlayTypeRegistry) {
@@ -200,6 +209,43 @@ fn fps_racks_use_distinct_ports_and_elite_followup_without_an_extra_trigger() {
 }
 
 #[test]
+fn boomer_switches_by_hit_each_shot_and_a_shoreline_hull_wins_over_land() {
+    let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
+    let rules = &retail.rules;
+    let mut sim = crate::sim::arena_fixture::rival_arena(rules, 31);
+    sim.intern_rule_type_ids(rules);
+    sim.resolve_type_handles(rules);
+    // The synthetic map has no theater WaterSet. Separate its default
+    // tile 0 from water tiles so the retail land-targeting check sees land.
+    sim.resolved_terrain.as_mut().unwrap().set_projectile_water_set_base(1000);
+    for x in 10..=16 {
+        set_fps_shore_cell(&mut sim, rules, x, 16, LandType::Water);
+    }
+    let id = sim.spawn_object("BSUB", "Americans", 10, 16, 64, rules).unwrap();
+    let ship = sim.spawn_object("DEST", "Russians", 16, 16, 0, rules).unwrap();
+    sim.set_fps_controlled_entity(Some(id));
+    let land = [21.5, 0.0, 16.5];
+    let sea = [14.5, 0.0, 16.5];
+    assert!(!sim.fps_boomer_uses_cruise(id, Some(ship), land, rules));
+    assert!(sim.fps_boomer_uses_cruise(id, None, land, rules));
+    // The lent-frame HUD can query the same tiles without touching the actor store.
+    assert!(!sim.fps_boomer_land_cell(14, 16));
+    assert!(sim.fps_boomer_land_cell(21, 16));
+    assert!(!sim.fps_handle_special_r(id, None, rules, None, &mut FrameEffects::default()).consumed);
+    for (point, expected) in [(sea, 2), (land, 2), (sea, 4)] {
+        sim.fps_fire_cooldown_ticks = 0;
+        sim.set_fps_aim_world_hint(Some(point));
+        sim.spawn_fps_bullet_with_target(
+            id, None, [10.5, 0.5, 16.5], [1.0, -0.1, 0.0], rules, [1.0; 3], false,
+        ).expect("ready Boomer shot");
+        assert_eq!(sim.fps_bullets.len(), expected);
+        assert!(sim.fps_bullets.iter().all(|b| b.projectile_name == "TORP"));
+    }
+    let rack = sim.substrate.entities.get(id).unwrap().spawn_manager.as_ref().unwrap();
+    assert!(rack.count_docked_spawns() < rack.slots().len());
+}
+
+#[test]
 fn fps_missile_tracks_a_moving_low_hitbox_through_terminal_flight() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
     let rules = &retail.rules;
@@ -255,16 +301,15 @@ fn fps_torpedoes_cross_open_water_but_stop_at_the_first_shore() {
         ("BSUB", 1.2, false),
         ("SUB", 0.0, true),
     ] {
-        let (mut sim, rules, registry) = fps_shore_fixture();
-        let enemy = sim.interner.intern("Russians");
-        sim.houses.register(crate::sim::house_state::HouseState::new(
-            enemy, 1, None, false, 0, 20,
-        ));
-        for x in 10..=19 {
-            if !shore || x != 14 {
-                set_fps_shore_cell(&mut sim, &rules, x, 15, LandType::Water);
-            }
-        }
+        let (_, rules, registry) = fps_shore_fixture();
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 31);
+        sim.intern_rule_type_ids(&rules);
+        sim.resolve_type_handles(&rules);
+        // Flood the whole channel and rebuild navigation before placing ships.
+        crate::sim::arena_fixture::flood(&mut sim, &rules, 32,
+            (10..=19).filter(|&x| !shore || x != 14)
+                .flat_map(|x| (14..=16).map(move |y| (x,y))));
+        sim.resolved_terrain.as_mut().unwrap().set_projectile_water_set_base(1000);
         let sub = sim
             .spawn_object_with_overlay_registry(kind, "Americans", 10, 15, 0, &rules, &registry)
             .unwrap();
@@ -294,7 +339,9 @@ fn fps_torpedoes_cross_open_water_but_stop_at_the_first_shore() {
                 400
             );
         } else {
-            assert_eq!(impact.target_id, Some(target), "{kind}");
+            assert_eq!(impact.target_id, Some(target), "{kind} at {:?}, ship {:?}",
+                impact.hit_pos, crate::sim::movement::ground_pose::position_world_xy(
+                    &sim.entities().get(target).unwrap().position));
             assert!(impact.damage_dealt > 0);
         }
     }
@@ -1297,11 +1344,12 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
          [VehicleTypes]\n0=SREF\n1=MGTK\n[SREF]\nStrength=150\nSpeed=5\nPrimary=Comet\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
          [MGTK]\nStrength=200\nSpeed=6\nPrimary=MirageGun\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
          [M60]\nDamage=15\nROF=20\nRange=6\nWarhead=SA\nProjectile=InvisibleLow\n\
-         [GGIMissile]\nDamage=60\nROF=30\nRange=8\nWarhead=AP\nProjectile=CannonProj\n\
+         [GGIMissile]\nDamage=60\nROF=30\nRange=8\nSpeed=30\nWarhead=AP\nProjectile=CannonProj\n\
          [Comet]\nDamage=100\nROF=60\nRange=8\nWarhead=CometWH\nProjectile=InvisibleLow\nIsLaser=yes\n\
          [MirageGun]\nDamage=100\nROF=60\nRange=7\nWarhead=MirageWH\nProjectile=InvisibleLow\n\
-         [SA]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
-         [AP]\nWood=yes\nVerses=100%,100%,100%,100%,100%\n\
+         [Warheads]\n2=AP\n3=CometWH\n4=MirageWH\n\
+         [SA]\nWood=no\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [AP]\nWood=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
          [CometWH]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
          [MirageWH]\nWood=no\nVerses=100%,100%,100%,100%,100%\n\
          [InvisibleLow]\nInviso=yes\n[CannonProj]\nImage=120MM\n",
@@ -1362,10 +1410,15 @@ fn fps_tree_destruction_follows_warhead_wood_flag() {
         .set_infantry_doing_verified(28)
         .unwrap();
     sim.fps_fire_cooldown_ticks = 0;
+    // Give the guided round an actual trunk-height endpoint. With no aim
+    // point the distant fallback makes its launch arc clear the trunk.
+    sim.set_fps_aim_world_hint(Some([13.5, 0.4, 10.5]));
     assert!(sim
         .spawn_fps_bullet(ggi, [10.5, 0.4, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.6, 0.2], false)
         .is_some());
-    for _ in 0..8 {
+    assert_eq!(sim.fps_bullets.last().unwrap().warhead_name, "AP");
+    // Retail MissileLauncher has Speed=30, about 0.3 cells per tick.
+    for _ in 0..16 {
         sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
     }
     let hp_after_ggi = sim.terrain_objects.get(tree_id).map_or(0, |t| t.health());
