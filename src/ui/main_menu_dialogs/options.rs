@@ -240,6 +240,7 @@ pub(crate) enum LauncherButton {
     /// The in-game menu's Sound, which opens gamemd's Sound Controls (`0xB8`)
     /// and its song list.
     InGameSound,
+    PilotReset,
 }
 
 impl LauncherButton {
@@ -253,6 +254,8 @@ impl LauncherButton {
                 | Self::SetWindowSize
                 | Self::InGameKeyboard
                 | Self::InGameSound
+                | Self::Category(Category::Pilot)
+                | Self::PilotReset
         )
     }
 }
@@ -908,6 +911,70 @@ impl LauncherOptionsLabels {
     }
 }
 
+/// Persist real values, not notch indices: later inserting a step must not
+/// change anyone's controls. Each setting has one ordered list of legal values.
+macro_rules! pilot_settings {
+    ($($id:ident => $field:ident = $default:literal, $steps:expr;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct PilotTuning {
+            $(pub(crate) $field: u16,)+
+        }
+
+        impl Default for PilotTuning {
+            fn default() -> Self {
+                Self { $($field: $default,)+ }
+            }
+        }
+
+        impl PilotTuning {
+            pub(crate) const IDS: &'static [LauncherTrackbarId] = &[$(LauncherTrackbarId::$id,)+];
+
+            pub(crate) fn position(self, id: LauncherTrackbarId) -> u8 {
+                let value = match id {
+                    $(LauncherTrackbarId::$id => self.$field,)+
+                    _ => return 0,
+                };
+                fps_scale_position_for_percent(id.pilot_steps(), value)
+            }
+
+            pub(crate) fn set(&mut self, id: LauncherTrackbarId, value: u16) {
+                let steps = id.pilot_steps();
+                let pos = fps_scale_position_for_percent(steps, value);
+                if let Some(&stored) = steps.get(usize::from(pos)) {
+                    match id {
+                        $(LauncherTrackbarId::$id => self.$field = stored,)+
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl LauncherTrackbarId {
+            pub(crate) const fn pilot_steps(self) -> &'static [u16] {
+                match self {
+                    $(Self::$id => &$steps,)+
+                    _ => &[],
+                }
+            }
+        }
+    };
+}
+
+pilot_settings! {
+    PilotSteering => steering = 0, [0, 1, 2, 3, 4];
+    PilotTurn => turn = 100, [50, 75, 100, 125, 150, 175, 200, 250, 300, 350, 400];
+    PilotSpeed => speed = 100, [50, 75, 100, 110, 125, 150, 175, 200, 250, 300];
+    PilotDamage => damage = 100, [25, 50, 75, 100, 125, 150, 175, 200, 250, 300, 400, 500];
+    PilotReduction => reduction = 0, [0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90];
+    PilotLook => look = 100, [25, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300];
+    PilotAds => ads = 100, [25, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300];
+    PilotInvert => invert = 0, [0, 1];
+    PilotFov => fov = 62, [50, 55, 60, 62, 65, 70, 75, 80, 85, 90, 95];
+    PilotDistance => distance = 100, [50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200];
+    PilotShoulder => shoulder = 2, [0, 1, 2];
+    PilotShake => shake = 100, [0, 25, 50, 75, 100, 125, 150];
+}
+
 /// The sliders, in [`LauncherOptionsValues::positions`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LauncherTrackbarId {
@@ -926,6 +993,18 @@ pub(crate) enum LauncherTrackbarId {
     FpsRangeScale,
     /// Number of build cameos shown per sidebar row.
     SidebarColumns,
+    PilotSteering,
+    PilotTurn,
+    PilotSpeed,
+    PilotDamage,
+    PilotReduction,
+    PilotLook,
+    PilotAds,
+    PilotInvert,
+    PilotFov,
+    PilotDistance,
+    PilotShoulder,
+    PilotShake,
     /// The in-game menu's Game Speed, the slider of gamemd's Game Controls
     /// (`0xBBB` control `0x529`). The profile pack leaves it out: the menu
     /// sets it up with [`OptionsDialogState::set_in_game_controls`] and
@@ -969,6 +1048,7 @@ impl LauncherTrackbarId {
             }
             Self::FpsRofScale => (FPS_ROF_SCALE_STEPS.len() - 1) as u8,
             Self::FpsRangeScale => (FPS_RANGE_SCALE_STEPS.len() - 1) as u8,
+            _ if !self.pilot_steps().is_empty() => self.pilot_steps().len() as u8 - 1,
             _ => self.steps().len() as u8 - 1,
         }
     }
@@ -990,6 +1070,11 @@ impl LauncherTrackbarId {
             Self::Score | Self::Sound | Self::Voice | Self::SidebarColumns => 50,
             _ => 0,
         }
+    }
+
+    pub(crate) const fn solo_only(self) -> bool {
+        matches!(self, Self::FpsRofScale | Self::FpsRangeScale | Self::PilotDamage
+            | Self::PilotSpeed | Self::PilotTurn | Self::PilotReduction | Self::PilotSteering)
     }
 
     const fn is_audio(self) -> bool {
@@ -1276,8 +1361,20 @@ pub(crate) const ROWS: &[Row] = {
             "GUI:ScrollRate",
             "STT:MainOptSliderScroll"
         ),
-        row!(Controls, Slider(FpsRofScale), "FpsRofScale"),
-        row!(Controls, Slider(FpsRangeScale), "FpsRangeScale"),
+        row!(Pilot, Slider(FpsRofScale), "FpsRofScale"),
+        row!(Pilot, Slider(FpsRangeScale), "FpsRangeScale"),
+        row!(Pilot, Slider(PilotSteering), "PilotSteering"),
+        row!(Pilot, Slider(PilotTurn), "PilotTurn"),
+        row!(Pilot, Slider(PilotSpeed), "PilotSpeed"),
+        row!(Pilot, Slider(PilotDamage), "PilotDamage"),
+        row!(Pilot, Slider(PilotReduction), "PilotReduction"),
+        row!(Pilot, Slider(PilotLook), "PilotLook"),
+        row!(Pilot, Slider(PilotAds), "PilotAds"),
+        row!(Pilot, Slider(PilotInvert), "PilotInvert"),
+        row!(Pilot, Slider(PilotFov), "PilotFov"),
+        row!(Pilot, Slider(PilotDistance), "PilotDistance"),
+        row!(Pilot, Slider(PilotShoulder), "PilotShoulder"),
+        row!(Pilot, Slider(PilotShake), "PilotShake"),
         row!(Controls, Checkbox(RightClickOrders), "RightClickOrders"),
         row!(Controls, Checkbox(MinimapBeacons), "MinimapBeacons"),
         row!(Controls, Checkbox(MouseWheelZoom), "MouseWheelZoom"),
@@ -1327,6 +1424,7 @@ pub enum Category {
     Interface,
     Audio,
     Controls,
+    Pilot,
     General,
     LauncherMain,
     Enhancements,
@@ -1371,6 +1469,7 @@ impl Category {
             Self::Interface => "GUI:UIOptions",
             Self::Audio => "GUI:AudioOptions",
             Self::Controls => "VERA:Controls",
+            Self::Pilot => "VERA:PilotSettings",
             Self::General => "VERA:General",
             Self::LauncherMain => "GUI:OptionsMenu",
             Self::Enhancements => "VERA:EnhancementsDebug",
@@ -1388,6 +1487,7 @@ impl Category {
             Self::Interface => Some("VERA:InterfacePageHelp"),
             Self::Audio => Some("VERA:AudioPageHelp"),
             Self::Controls => Some("VERA:ControlsPageHelp"),
+            Self::Pilot => Some("VERA:PilotSettingsHelp"),
             Self::General => Some("VERA:GeneralPageHelp"),
             Self::Enhancements => Some("VERA:EnhancementsDebugHelp"),
             Self::Extensions => Some("VERA:ExtensionsOptionsHelp"),
@@ -1427,6 +1527,7 @@ pub(crate) enum LauncherOptionsEvent {
     FpsRofScaleChanged(u16),
     /// VERA's 1P/3P FPS weapon-range multiplier in percent (`100` = `1.0x`).
     FpsRangeScaleChanged(u16),
+    PilotChanged(LauncherTrackbarId, u16),
     ScorePreview(f32),
     SoundPreview(f32),
     VoicePreview(f32),
@@ -1510,6 +1611,18 @@ impl Default for LauncherOptionsValues {
                 FPS_ROF_DEFAULT_POSITION,
                 FPS_RANGE_DEFAULT_POSITION,
                 0,
+                PilotTuning::default().position(LauncherTrackbarId::PilotSteering),
+                PilotTuning::default().position(LauncherTrackbarId::PilotTurn),
+                PilotTuning::default().position(LauncherTrackbarId::PilotSpeed),
+                PilotTuning::default().position(LauncherTrackbarId::PilotDamage),
+                PilotTuning::default().position(LauncherTrackbarId::PilotReduction),
+                PilotTuning::default().position(LauncherTrackbarId::PilotLook),
+                PilotTuning::default().position(LauncherTrackbarId::PilotAds),
+                PilotTuning::default().position(LauncherTrackbarId::PilotInvert),
+                PilotTuning::default().position(LauncherTrackbarId::PilotFov),
+                PilotTuning::default().position(LauncherTrackbarId::PilotDistance),
+                PilotTuning::default().position(LauncherTrackbarId::PilotShoulder),
+                PilotTuning::default().position(LauncherTrackbarId::PilotShake),
                 0,
             ],
             sidebar: SidebarSize::default(),
@@ -1607,6 +1720,7 @@ pub(crate) struct OptionsDialogState {
     /// Whether the dialog is the in-game menu's: a running match greys what
     /// it keeps as it began.
     in_match: bool,
+    pub(crate) network_pilot: bool,
     launcher_audio_available: bool,
     pending_cues: Vec<PageCue>,
     pending_events: Vec<LauncherOptionsEvent>,
@@ -1664,7 +1778,7 @@ impl OptionsDialogState {
             Slider::HouseColorStrength,
             Slider::FpsRofScale,
             Slider::FpsRangeScale,
-        ] {
+        ].into_iter().chain(PilotTuning::IDS.iter().copied()) {
             values[slider] = values[slider].min(slider.maximum());
         }
         Self {
@@ -1680,6 +1794,7 @@ impl OptionsDialogState {
             game_speed_names: Vec::new(),
             in_game_sound_label: String::new(),
             in_match: false,
+            network_pilot: false,
             launcher_audio_available,
             pending_cues: Vec::new(),
             pending_events: Vec::new(),
@@ -1726,7 +1841,9 @@ impl OptionsDialogState {
     /// output device (`Audio__HasOutputDevice @ 0x00407000`). VERA's in-game
     /// menu also greys the ones a match keeps as it began.
     pub(crate) const fn trackbar_enabled(&self, id: LauncherTrackbarId) -> bool {
-        (!id.is_audio() || self.launcher_audio_available) && !(self.in_match && id.fixed_in_match())
+        (!id.is_audio() || self.launcher_audio_available)
+            && !(self.in_match && id.fixed_in_match())
+            && !(self.network_pilot && id.solo_only())
     }
 
     /// Whether a button window is enabled: BBB's init disables its Sound
@@ -1829,6 +1946,10 @@ impl OptionsDialogState {
             LauncherTrackbarId::FpsRangeScale => {
                 self.pending_cues.push(PageCue::ListClick);
                 LauncherOptionsEvent::FpsRangeScaleChanged(fps_range_percent_for_position(position))
+            }
+            id if !id.pilot_steps().is_empty() => {
+                self.pending_cues.push(PageCue::ListClick);
+                LauncherOptionsEvent::PilotChanged(id, id.pilot_steps()[usize::from(position)])
             }
             // 61E609..61E6DD: a changed position plays the cue. Game Speed
             // applies when the menu closes. The strength is a once-per-drag

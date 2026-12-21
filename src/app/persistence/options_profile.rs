@@ -307,6 +307,7 @@ pub(crate) struct RetailOptionsProfile {
     pub(crate) fps_rof_percent: u16,
     /// `[VERA] FpsRangePercent=`: 1P/3P FPS weapon-range multiplier in percent (`100` = `1.0x`, default `300`).
     pub(crate) fps_range_percent: u16,
+    pub(crate) pilot: crate::ui::main_menu_dialogs::options::PilotTuning,
     /// `[VERA] TranslateChat=` and `TranslateMatches=`: the language other
     /// players' online chat is translated into (off by default) and whether
     /// a match's chat is too (on by default). Only the online lobby's Options
@@ -463,6 +464,7 @@ impl Default for RetailOptionsProfile {
             render_style_3d: crate::ui::main_menu_dialogs::options::RenderStyle3D::Ra2VplExact,
             fps_rof_percent: 300,
             fps_range_percent: 300,
+            pilot: Default::default(),
             chat_translation: Default::default(),
             language: None,
             skipped_update: String::new(),
@@ -491,7 +493,7 @@ pub(crate) struct FormattedProfileSections {
     pub(crate) audio: [(&'static str, String); 7],
     pub(crate) network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
-    pub(crate) vera: [(&'static str, String); 47],
+    pub(crate) vera: [(&'static str, String); 59],
 }
 
 impl RetailOptionsLoad {
@@ -590,6 +592,12 @@ impl RetailOptionsLoad {
 }
 
 impl RetailOptionsProfile {
+    pub(crate) fn apply_pilot_settings(&self, sim: &mut crate::sim::world::Simulation) {
+        let p = self.pilot;
+        sim.set_fps_combat_scales(self.fps_rof_percent, self.fps_range_percent);
+        sim.set_fps_drive_options(p.damage, p.speed, p.reduction, p.turn, p.steering as u8);
+    }
+
     /// The YR Original Style box as this start plays it. RA2 Mode paints the
     /// shell with RA2 art: the YR style (GLSMD.PAL / GLSLMD.SHP, the
     /// Cooperative setup art, the YR menu movie) lives in md archives RA2
@@ -782,6 +790,25 @@ impl RetailOptionsProfile {
                 crate::ui::main_menu_dialogs::options::RenderStyle3D::from_ini_value(
                     vera.read_int("RenderStyle3D", self.render_style_3d.ini_value()),
                 );
+            use crate::ui::main_menu_dialogs::options::LauncherTrackbarId as Slider;
+            for (slider, key) in [
+                (Slider::PilotSteering, "PilotSteering"),
+                (Slider::PilotTurn, "PilotTurn"),
+                (Slider::PilotSpeed, "PilotSpeed"),
+                (Slider::PilotDamage, "PilotDamage"),
+                (Slider::PilotReduction, "PilotReduction"),
+                (Slider::PilotLook, "PilotLook"),
+                (Slider::PilotAds, "PilotAds"),
+                (Slider::PilotInvert, "PilotInvert"),
+                (Slider::PilotFov, "PilotFov"),
+                (Slider::PilotDistance, "PilotDistance"),
+                (Slider::PilotShoulder, "PilotShoulder"),
+                (Slider::PilotShake, "PilotShake"),
+            ] {
+                let current = slider.pilot_steps()[usize::from(self.pilot.position(slider))];
+                let value = vera.read_int(key, i32::from(current)).clamp(0, i32::from(u16::MAX));
+                self.pilot.set(slider, value as u16);
+            }
             let raw_rof = vera.read_int("FpsRofPercent", i32::from(self.fps_rof_percent));
             self.fps_rof_percent = crate::ui::main_menu_dialogs::options::fps_rof_percent_for_position(
                 crate::ui::main_menu_dialogs::options::fps_scale_position_for_percent(
@@ -1015,6 +1042,18 @@ impl RetailOptionsProfile {
                 ("RenderStyle3D", self.render_style_3d.ini_value().to_string()),
                 ("FpsRofPercent", self.fps_rof_percent.to_string()),
                 ("FpsRangePercent", self.fps_range_percent.to_string()),
+                ("PilotSteering", self.pilot.steering.to_string()),
+                ("PilotTurn", self.pilot.turn.to_string()),
+                ("PilotSpeed", self.pilot.speed.to_string()),
+                ("PilotDamage", self.pilot.damage.to_string()),
+                ("PilotReduction", self.pilot.reduction.to_string()),
+                ("PilotLook", self.pilot.look.to_string()),
+                ("PilotAds", self.pilot.ads.to_string()),
+                ("PilotInvert", self.pilot.invert.to_string()),
+                ("PilotFov", self.pilot.fov.to_string()),
+                ("PilotDistance", self.pilot.distance.to_string()),
+                ("PilotShoulder", self.pilot.shoulder.to_string()),
+                ("PilotShake", self.pilot.shake.to_string()),
             ],
         }
     }
@@ -2334,6 +2373,22 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
                 "RenderStyle3D={value} survives the profile writer"
             );
         }
+    }
+
+    #[test]
+    fn pilot_settings_round_trip_and_bound_out_of_range_edits() {
+        let startup = RetailStartupOptions::default();
+        let input = b"[VERA]\nPilotSteering=1\nPilotFov=900\nPilotLook=175\nPilotTurn=200\nPilotReduction=-5\nPilotShoulder=0\nPilotDamage=150\n";
+        let profile = load_snapshot(&startup, input).retained_profile;
+        assert_eq!(profile.pilot.steering, 1);
+        assert_eq!(profile.pilot.fov, 95);
+        assert_eq!(profile.pilot.look, 175);
+        assert_eq!(profile.pilot.turn, 200);
+        assert_eq!(profile.pilot.reduction, 0);
+        assert_eq!(profile.pilot.shoulder, 0);
+        assert_eq!(profile.pilot.damage, 150);
+        let written = profile.transform_settings(input);
+        assert_eq!(load_snapshot(&startup, &written).retained_profile.pilot, profile.pilot);
     }
 
     #[test]

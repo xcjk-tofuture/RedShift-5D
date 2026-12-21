@@ -456,6 +456,7 @@ pub(crate) fn on_open(state: &mut AppState) {
     let sound_label = label("GUI:Sound", "Sound");
     let mut dialog = App::launcher_options_from_state(state);
     dialog.set_in_game_controls(speed_caption, speed_names, speed_position, sound_label);
+    dialog.network_pilot = !state.match_state.session_mode().is_single_player();
     dialog.select_category(category);
     let opened = dialog.pack();
     let opened_profile = state.persistence.options_profile.clone();

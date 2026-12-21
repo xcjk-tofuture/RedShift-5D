@@ -7,6 +7,7 @@ use crate::map::terrain::ELEVATION_TO_WORLD;
 use crate::render::world_3d::sample_terrain_world_y;
 use crate::sim::game_entity::GameEntity;
 use crate::sim::command::FpsInput;
+use crate::ui::main_menu_dialogs::options::PilotTuning;
 use super::control_modes::{network_crew, pilot_source};
 use super::commands::schedule_fps_input;
 use glam::{Mat4, Vec3, Vec4};
@@ -143,6 +144,7 @@ pub(crate) struct Camera3DState {
     pub(crate) rts_locked_level: f32,
     // Standalone 3D FPS mode (`V` key)
     pub(crate) fps_active: bool,
+    pub(crate) pilot_tuning: PilotTuning,
     pub(crate) fps_hud_radar_visible: bool,
     pub(crate) fps_unit_id: Option<u64>,
     /// Local HUD only. Never enters network commands or the simulation checksum.
@@ -267,6 +269,7 @@ impl Default for Camera3DState {
             rts_view_locked: false,
             rts_locked_level: 0.0,
             fps_active: false,
+            pilot_tuning: PilotTuning::default(),
             fps_hud_radar_visible: true,
             fps_unit_id: None,
             unit_help_open: false,
@@ -418,6 +421,32 @@ impl Camera3DState {
         }
     }
 
+    /// Raw capture and unlocked RMB drag have different pixel scales, but
+    /// use the same independent hip-fire / ADS preferences and pitch sign.
+    fn pilot_mouse_look(&mut self, dx: f32, dy: f32, drag: bool) {
+        let (yaw, pitch) = if drag {
+            (0.0048, 0.0042)
+        } else {
+            let base = if !self.fps_ads_held {
+                0.0034
+            } else if self.is_sniper_unit() {
+                0.0009
+            } else {
+                0.0017
+            };
+            (base, base)
+        };
+        let scale = f32::from(if self.fps_ads_held {
+            self.pilot_tuning.ads
+        } else {
+            self.pilot_tuning.look
+        }) / 100.0;
+        self.fps_yaw = (self.fps_yaw + dx * yaw * scale).rem_euclid(TAU);
+        let vertical = if self.pilot_tuning.invert == 0 { -dy } else { dy };
+        self.turn_pitch(vertical * pitch * scale);
+        self.fps_last_mouselook_secs = self.last_step_secs.unwrap_or(0.0);
+    }
+
     fn turn_pitch(&mut self, delta: f32) {
         let min = if self.fps_unit_id.is_none() { -1.48 } else { -0.78 };
         self.fps_pitch = (self.fps_pitch + delta).clamp(min, 0.92);
@@ -539,6 +568,7 @@ impl Camera3DState {
             let shake_rem = self
                 .last_step_secs
                 .map_or(0.0_f32, |now| ((self.fps_damage_flash_until_secs - now) / 0.22).clamp(0.0, 1.0) as f32);
+            let shake_rem = shake_rem * (f32::from(self.pilot_tuning.shake) / 100.0);
             let shake_phase = self.last_step_secs.unwrap_or(0.0) as f32 * 42.0;
             let pitch_eff = self.fps_pitch + shake_phase.sin() * 0.0055 * shake_rem;
             let yaw_eff = self.fps_yaw + (shake_phase * 1.37).cos() * 0.0045 * shake_rem;
@@ -562,7 +592,13 @@ impl Camera3DState {
                         self.target_cell[1],
                     );
                     let dist = if self.fps_ads_held { 1.45 } else { 2.75 };
-                    let mut p = shoulder_anchor + right * 0.32 - look_dir * dist;
+                    let dist = dist * (f32::from(self.pilot_tuning.distance) / 100.0);
+                    let offset = match self.pilot_tuning.shoulder {
+                        0 => -0.32,
+                        1 => 0.0,
+                        _ => 0.32,
+                    };
+                    let mut p = shoulder_anchor + right * offset - look_dir * dist;
                     let min_y = if look_dir.y > 0.0 {
                         base_y + self.fps_eye_offset_y + 0.25
                     } else {
@@ -623,7 +659,7 @@ impl Camera3DState {
                     26.0_f32
                 }
             } else {
-                62.0_f32
+                f32::from(self.pilot_tuning.fov)
             };
             let near = if self.fps_unit_id.is_some()
                 && !self.fps_third_person
@@ -877,14 +913,13 @@ fn sync_sim_fps_control(state: &mut AppState, unit_id: Option<u64>) {
         return;
     }
     let viewer_name = crate::app::input::commands::preferred_local_owner_name(state);
-    let rof_percent = state.persistence.options_profile.fps_rof_percent;
-    let range_percent = state.persistence.options_profile.fps_range_percent;
+    let profile = &state.persistence.options_profile;
     if let Some(rt) = state
         .match_state
         .sim_runtime
         .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
     {
-        rt.simulation.set_fps_combat_scales(rof_percent, range_percent);
+        profile.apply_pilot_settings(&mut rt.simulation);
         rt.simulation.set_fps_viewer_name(viewer_name.as_deref());
         if let Some(id) = unit_id {
             rt.simulation.take_fps_unit_control(id, &rt.resources.rules);
@@ -1878,6 +1913,8 @@ pub(crate) fn fps_aim_screen_point(state: &AppState) -> (f32, f32) {
 
 /// Keep the FPS camera locked onto the possessed unit (or fall back smoothly to Ghost on death).
 pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
+    // Also refresh the local camera before a network pilot has claimed a unit.
+    state.match_state.input.camera_3d.pilot_tuning = state.persistence.options_profile.pilot;
     let Some(unit_id) = state.match_state.input.camera_3d.fps_unit_id else {
         return;
     };
@@ -2190,18 +2227,7 @@ pub(crate) fn handle_fps_raw_motion(state: &mut AppState, dx: f32, dy: f32) {
         return;
     }
     let cam = &mut state.match_state.input.camera_3d;
-    let sens = if cam.fps_ads_held {
-        if cam.is_sniper_unit() {
-            0.0009
-        } else {
-            0.0017
-        }
-    } else {
-        0.0034
-    };
-    cam.fps_yaw = (cam.fps_yaw + dx * sens).rem_euclid(TAU);
-    cam.turn_pitch(-dy * sens);
-    cam.fps_last_mouselook_secs = cam.last_step_secs.unwrap_or(0.0);
+    cam.pilot_mouse_look(dx, dy, false);
     state.platform.window.request_redraw();
 }
 
@@ -3618,8 +3644,7 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
 
     if cam.orbit_dragging {
         if cam.fps_active {
-            cam.fps_yaw = (cam.fps_yaw + dx * 0.0048).rem_euclid(TAU);
-            cam.turn_pitch(-dy * 0.0042);
+            cam.pilot_mouse_look(dx, dy, true);
         } else {
             cam.yaw = (cam.yaw + dx * ORBIT_SENSITIVITY).rem_euclid(TAU);
             cam.pitch = (cam.pitch + dy * ORBIT_SENSITIVITY).clamp(MIN_PITCH, MAX_PITCH);
@@ -5243,6 +5268,54 @@ mod tests {
             center_dir.dot(expected_dir) > 0.999,
             "center_dir={center_dir:?}, expected={expected_dir:?}"
         );
+    }
+
+    #[test]
+    fn pilot_mouse_preferences_apply_to_capture_and_drag_without_changing_sniper_zoom() {
+        let mut cam = Camera3DState::default();
+        cam.fps_yaw = 0.0;
+        cam.fps_pitch = 0.0;
+        cam.pilot_tuning.look = 200;
+        cam.pilot_tuning.ads = 50;
+        cam.pilot_mouse_look(10., 10., false);
+        assert!((cam.fps_yaw - 0.068).abs() < 1e-6);
+        assert!((cam.fps_pitch + 0.068).abs() < 1e-6);
+        cam.fps_ads_held = true;
+        cam.fps_unit_type_upper = "SNIPE".into();
+        cam.pilot_tuning.invert = 1;
+        cam.pilot_mouse_look(10., 10., false);
+        assert!((cam.fps_pitch + 0.0635).abs() < 1e-6);
+        cam.pilot_mouse_look(10., 10., true);
+        assert!((cam.fps_pitch + 0.0425).abs() < 1e-6);
+        assert!((cam.fps_yaw - 0.0965).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pilot_camera_adjusts_the_shoulder_and_fov_without_moving_the_reticle() {
+        let mut cam = Camera3DState::default();
+        cam.fps_unit_id = Some(1);
+        cam.fps_third_person = true;
+        cam.fps_yaw = 0.0;
+        cam.fps_pitch = 0.0;
+        cam.target_cell = [10., 10.];
+        let (right, _, _, default_view) = cam.matrices(1., 0.);
+        cam.pilot_tuning.shoulder = 0;
+        cam.pilot_tuning.distance = 150;
+        cam.pilot_tuning.fov = 85;
+        cam.pilot_tuning.shake = 0;
+        cam.last_step_secs = Some(2.0);
+        cam.fps_damage_flash_until_secs = 2.1;
+        let (left, _, _, wide_view) = cam.matrices(1., 0.);
+        assert!(right.z > 10. && left.z < 10. && left.x < right.x);
+        assert!(wide_view.row(0).truncate().length() < default_view.row(0).truncate().length());
+        let center = wide_view.project_point3(left + Vec3::X * 10.);
+        assert!(center.truncate().length() < 1e-5);
+        cam.pilot_tuning.shoulder = 1;
+        assert_eq!(cam.matrices(1., 0.).0.z, 10.);
+        cam.fps_ads_held = true;
+        let zoom = cam.matrices(1., 0.).3;
+        cam.pilot_tuning.fov = 62;
+        assert_eq!(cam.matrices(1., 0.).3, zoom);
     }
 
     #[test]
