@@ -540,7 +540,7 @@ impl LauncherOptionsLayout {
             })
             .collect();
         let end = if category == Category::Pilot {
-            // Two seven-row columns using the stock 181x22 slider art.
+            // Keep both columns above the 640x480 status line with stock 181x22 tracks.
             // Coordinates are in the 800x600 shell, including its sidebar.
             for (solo, x, key) in [(true, 125, "VERA:PilotCombat"), (false, 354, "VERA:PilotCamera")] {
                 let label = |id| Control::Label(id);
@@ -550,16 +550,16 @@ impl LauncherOptionsLayout {
                     _ => None,
                 });
                 for (i, id) in sliders.enumerate() {
-                    let y = 102 + i as i32 * 50;
+                    let y = 96 + i as i32 * 44;
                     let setting = Setting::Slider(id);
                     controls.push((label(PageLabel::Caption(setting)), px(RectPx::new(x, y, 116, 18))));
                     controls.push((label(PageLabel::Step(id)), px(RectPx::new(x + 116, y, 65, 18))));
-                    controls.push((Control::Setting(setting), px(RectPx::new(x, y + 20, 181, 22))));
+                    controls.push((Control::Setting(setting), px(RectPx::new(x, y + 18, 181, 22))));
                 }
             }
-            controls.push((Control::Button(LauncherButton::PilotReset), px(RectPx::new(125, 462, 125, 24))));
+            controls.push((Control::Button(LauncherButton::PilotReset), px(RectPx::new(125, 492, 125, 24))));
             controls.push((Control::Label(PageLabel::Localized("VERA:PilotTip")),
-                px(RectPx::new(265, 466, 280, 18))));
+                px(RectPx::new(265, 495, 280, 18))));
             0
         } else {
             page_rows(&mut controls, &settings, first_row, px)
@@ -862,7 +862,8 @@ impl OptionsDialogState {
             return Cow::Owned(match id {
                 S::PilotSteering => tr(["VERA:PilotHybrid", "VERA:PilotTank", "VERA:PilotFollow", "VERA:PilotCar", "VERA:PilotOmni"][index]),
                 S::PilotShoulder => tr(["VERA:PilotLeft", "VERA:PilotCenter", "VERA:PilotRight"][index]),
-                S::PilotInvert => tr(["VERA:PilotOff", "VERA:PilotOn"][index]),
+                S::PilotHeadshotScale => format!("{:.2}x", f32::from(value) / 100.0),
+                S::PilotHeadshots | S::PilotNearbyHp | S::PilotInvert => tr(["VERA:PilotOff", "VERA:PilotOn"][index]),
                 S::PilotFov => format!("{value}°"),
                 _ => format!("{value}%"),
             });
@@ -1858,13 +1859,21 @@ mod tests {
         dialog.shell_mouse_up(entry.x + 5, entry.y + 5, &landing);
         assert_eq!(dialog.category(), Category::Pilot);
         let layout = in_game(size, Category::Pilot, false);
-        assert_eq!(trackbars(&layout).len(), 14);
+        assert_eq!(trackbars(&layout).len(), 17);
+        assert_eq!(dialog.trackbar_position(S::PilotHeadshots), 0);
+        assert_eq!(dialog.slider_step(S::PilotHeadshotScale), "2.00x");
+        assert_eq!(dialog.trackbar_position(S::PilotNearbyHp), 1);
+        dialog.set_trackbar_position(S::PilotHeadshots, 1);
+        dialog.set_trackbar_position(S::PilotNearbyHp, 0);
         dialog.set_trackbar_position(S::PilotSteering, 4);
         dialog.set_trackbar_position(S::PilotFov, 0);
         assert_eq!(dialog.slider_step(S::PilotFov), "50°");
         dialog.network_pilot = true;
         assert!(!dialog.trackbar_enabled(S::FpsRofScale));
         assert!(!dialog.trackbar_enabled(S::PilotTurn));
+        assert!(!dialog.trackbar_enabled(S::PilotHeadshots));
+        assert!(!dialog.trackbar_enabled(S::PilotHeadshotScale));
+        assert!(dialog.trackbar_enabled(S::PilotNearbyHp));
         assert!(dialog.trackbar_enabled(S::PilotLook));
         dialog.activate_button(LauncherButton::PilotReset);
         assert_eq!(dialog.trackbar_position(S::PilotSteering), 4);
@@ -1873,6 +1882,8 @@ mod tests {
         dialog.activate_button(LauncherButton::PilotReset);
         assert_eq!(dialog.trackbar_position(S::PilotSteering), 0);
         assert_eq!(dialog.trackbar_position(S::PilotShoulder), 2);
+        assert_eq!(dialog.trackbar_position(S::PilotHeadshots), 0);
+        assert_eq!(dialog.trackbar_position(S::PilotNearbyHp), 1);
     }
 
     /// Game Controls has Options in the sidebar row under it. Options gives

@@ -131,6 +131,20 @@ fn jumpjet_air_pose(phase: f32, piloted: bool) -> (f32, Mat4) {
     (bob, Mat4::IDENTITY)
 }
 
+fn gunner_fx(shot: crate::sim::world::GunnerShot) -> WeaponVfxKind {
+    use crate::sim::world::GunnerShot as G;
+    match shot {
+        G::Rifle | G::Sniper => WeaponVfxKind::SmallArms,
+        G::Flak => WeaponVfxKind::Flak,
+        G::Heavy => WeaponVfxKind::TankCannon,
+        G::Missile => WeaponVfxKind::Rocket,
+        G::Virus | G::Radiation => WeaponVfxKind::Radiation,
+        G::Chrono => WeaponVfxKind::Chrono,
+        G::Tesla => WeaponVfxKind::Tesla,
+        G::Laser | G::Psychic | G::Repair => WeaponVfxKind::Prism,
+    }
+}
+
 fn unit_weapon_fx(unit: &str) -> WeaponVfxKind {
     match unit {
         "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST" | "SCHD" | "XCOMET"
@@ -145,7 +159,7 @@ fn unit_weapon_fx(unit: &str) -> WeaponVfxKind {
         "DLPH" => WeaponVfxKind::Sonic,
         "CAOS" => WeaponVfxKind::Chaos,
         "SUB" | "BSUB" => WeaponVfxKind::Torpedo,
-        "V3" | "DRED" | "VLAD" | "FV" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
+        "V3" | "DRED" | "VLAD" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
         _ => WeaponVfxKind::SmallArms,
     }
 }
@@ -1116,7 +1130,7 @@ pub(super) fn render_3d_tactical_pass(
 ) {
     camera_3d::step_held_keys(state, wall_clock_secs());
 
-    let health_bar_mode = state.health_bar_mode();
+    let nearby_hp = state.persistence.options_profile.pilot.nearby_hp != 0;
     let sandbox_full_visibility = state.match_state.sandbox_full_visibility;
     let local_owner_name = crate::app::input::commands::preferred_local_owner_name(state);
 
@@ -1340,7 +1354,7 @@ pub(super) fn render_3d_tactical_pass(
         .input
         .camera_3d
         .fps_kill_feed
-        .retain(|(_, _, born)| now_secs - *born <= 2.60);
+        .retain(|entry| now_secs - entry.born <= 2.60);
 
     let impact_owner = crate::app::input::commands::preferred_local_owner(state);
     let directly_controlled = crate::app::input::control_modes::play_mode(state).controls_unit();
@@ -1415,15 +1429,23 @@ pub(super) fn render_3d_tactical_pass(
             continue;
         }
         let from_visible = (!network && to_visible) || impact_fog_visible(&state.match_state.sim_runtime, from);
-        let is_magnet_impact =
-            ev.is_beam && ev.color[0] > 0.72 && ev.color[1] < 0.36 && ev.color[2] > 0.85;
+        // Psychic Jab is also purple. Only the Magnetron has a separately
+        // rendered held beam; never suppress gunner fire by its RGB value.
+        let is_magnet_impact = ev.is_beam && ev.gunner.is_none()
+            && ev.shooter_id.is_some_and(|id| {
+                state.match_state.sim_runtime.presentation().is_some_and(|rt| {
+                    rt.simulation.entities().get(id).is_some_and(|entity| {
+                        rt.simulation.interner().resolve(entity.type_ref()).eq_ignore_ascii_case("TELE")
+                    })
+                })
+            });
         let impact_kind = ev.passenger.and_then(|rider| {
             state.match_state.sim_runtime.presentation().map(|rt| {
                 unit_weapon_fx(rt.simulation.interner().resolve(rider.infantry_type))
             })
-        }).unwrap_or(fps_unit_vfx_kind);
+        }).or_else(|| ev.gunner.map(gunner_fx)).unwrap_or(fps_unit_vfx_kind);
         let socketed = ev.launch_port.is_some()
-            && (ev.passenger.is_some() || (pilot.is_some() && ev.shooter_id == pilot));
+            && (ev.passenger.is_some() || ev.gunner.is_some() || (pilot.is_some() && ev.shooter_id == pilot));
         if ev.contact_only || ev.secondary_hit {
             // Contact animation and damage feedback only.
         } else if ev.sonic && from_visible {
@@ -1486,6 +1508,7 @@ pub(super) fn render_3d_tactical_pass(
                 if to_visible {
                     world_3d.vfx.mark_entity_hit(tid, now_secs + 0.24);
                     world_3d.vfx.mark_entity_attacked(tid, now_secs + 4.5);
+                    world_3d.vfx.mark_player_target(tid, now_secs);
                 }
             }
             let mut kill_reward: Option<(String, i32)> = None;
@@ -1526,9 +1549,14 @@ pub(super) fn render_3d_tactical_pass(
                 kill_reward = Some((lbl, pts));
             }
             let cam = &mut state.match_state.input.camera_3d;
-            cam.fps_hitmarker_until_secs = now_secs + 0.28;
-            cam.fps_hit_was_kill = ev.killed;
-            cam.fps_last_hit_damage = ev.damage_dealt;
+            // A simultaneous, nonlethal splash must not erase the kill confirmation.
+            if ev.killed || (ev.damage_dealt > 0
+                && (!cam.fps_hit_was_kill || cam.fps_hitmarker_until_secs <= now_secs))
+            {
+                cam.fps_hitmarker_until_secs = now_secs + if ev.killed { 0.28 } else { 0.16 };
+                cam.fps_hit_was_kill = ev.killed;
+                cam.fps_last_hit_damage = ev.damage_dealt;
+            }
             if ev.damage_dealt > 0 && cam.damage_popups_enabled && to_visible {
                 cam.fps_damage_popups
                     .push((to + Vec3::Y * 0.60, ev.damage_dealt, ev.killed, now_secs));
@@ -1536,7 +1564,12 @@ pub(super) fn render_3d_tactical_pass(
             if let Some((lbl, pts)) = kill_reward {
                 cam.fps_total_score = cam.fps_total_score.saturating_add(pts);
                 cam.fps_last_score_secs = now_secs;
-                cam.fps_kill_feed.push((lbl, pts, now_secs));
+                cam.fps_kill_feed.push(camera_3d::KillFeedEntry {
+                    label: lbl,
+                    points: pts,
+                    born: now_secs,
+                    headshot: ev.headshot_kill,
+                });
                 if cam.fps_kill_feed.len() > 5 {
                     cam.fps_kill_feed.remove(0);
                 }
@@ -1909,6 +1942,27 @@ pub(super) fn render_3d_tactical_pass(
             HashMap::new()
         };
 
+        // A local gunner's locked missile can take several seconds to land.
+        // Free-aim rounds identify their actual victim in the impact pass above.
+        for round in sim.fps_bullets() {
+            if Some(round.shooter_id) == fps_unit_id && !round.is_repair
+                && let Some(target) = round.target_id
+            {
+                world_3d.vfx.mark_player_target(target, now_secs);
+            }
+        }
+        let player_attacker = |actor: &crate::app::presentation::frame::ObjectRecord| {
+            Some(actor.stable_id()) == fps_unit_id
+                || (!cam_state.fps_active && actor.selection.is_selected()
+                    && viewer_id == Some(actor.owner()) && !sim.is_network_hero(actor.stable_id()))
+        };
+        for fire in &pending_fire_events {
+            if let crate::sim::combat::TargetKind::Entity(target) = fire.target
+                && frame.object(fire.attacker_id).is_some_and(player_attacker)
+            {
+                world_3d.vfx.mark_player_target(target, now_secs);
+            }
+        }
         for entity in frame.objects() {
             // The map can retain a dying infantry body until its SHP sequence
             // ends. It still needs its matching voxel frame for that interval.
@@ -1917,6 +1971,12 @@ pub(super) fn render_3d_tactical_pass(
                     crate::render::world_3d::infantry_death_action(action));
             if entity.in_limbo() || (!entity.is_object_alive() && !dying_pose && !entity.sinking.is_active()) {
                 continue;
+            }
+            if !nearby_hp && player_attacker(entity)
+                && let Some(crate::sim::combat::TargetKind::Entity(target)) = sim.entities()
+                    .get(entity.stable_id()).and_then(|e| e.attack_target.target())
+            {
+                world_3d.vfx.mark_player_target(target, now_secs);
             }
             let sinking = entity.sinking.is_active() && entity.category() == EntityCategory::Unit;
             let first_voxel = voxel_draws.len();
@@ -2431,7 +2491,6 @@ pub(super) fn render_3d_tactical_pass(
                     moving, (entity.stable_id() % 113) as f32 / 113.0,
                 );
             }
-            let _ = health_bar_mode;
             let wants_health_bar = fog_visible && !sinking
                 && matches!(
                     cat,
@@ -2442,7 +2501,7 @@ pub(super) fn render_3d_tactical_pass(
                 )
                 && object_type
                     .is_some_and(|obj| obj.strength > 0 && !obj.ares_firestorm_wall())
-                && (!is_passive || selected);
+                && (!is_passive || selected || !nearby_hp);
 
             let mut entity_max_y = entity_world_y
                 + match cat {
@@ -5425,11 +5484,7 @@ pub(super) fn render_3d_tactical_pass(
                 .anim_coord(anim_id)
                 .unwrap_or_else(|| anim.world_coord());
             let type_name = interner.resolve(anim.type_id()).to_ascii_uppercase();
-            // The 3D shot already supplies the muzzle flash. The three stock
-            // OccupantAnim sprites use a 2D offset and belong only in the RTS pass.
-            if matches!(type_name.as_str(),
-                "CDGAS" | "GUNFIRE" | "RING1" | "GUNFIRE2" | "UCFLASH" | "UCCONS" | "UCINIT"
-            ) {
+            if weapon_anim_replaced(&type_name) {
                 hidden_3d_effect_ids.insert(anim_id);
                 continue;
             }
@@ -6083,7 +6138,16 @@ pub(super) fn render_3d_tactical_pass(
             let is_gat_wpn = wname_up.contains("GATTLING");
             let is_chaos_wpn = wname_up.contains("CHAOS");
             let is_chrono_wpn = wname_up.contains("NEUTRON") || wname_up.contains("CHRONO");
-            let wvfx = if is_electric {
+            // An RTS IFV also uses the weapon recorded at FireAt, not the
+            // occupant at redraw time. A high-damage MP5 is still a rifle.
+            let gunner = if shooter == "FV" {
+                wpn.zip(rules).map(|(w, r)| crate::sim::world::GunnerShot::for_weapon(w, r))
+            } else {
+                None
+            };
+            let wvfx = if let Some(shot) = gunner {
+                gunner_fx(shot)
+            } else if is_electric {
                 WeaponVfxKind::Tesla
             } else if is_mirage_ray {
                 WeaponVfxKind::Mirage
@@ -6118,7 +6182,9 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 WeaponVfxKind::SmallArms
             };
-            let color = if is_mirage_ray {
+            let color = if let Some(shot) = gunner {
+                shot.tracer().0
+            } else if is_mirage_ray {
                 [1.0, 0.44, 0.14]
             } else if is_chaos_wpn {
                 [0.86, 0.34, 0.96]
@@ -6445,7 +6511,8 @@ pub(super) fn render_3d_tactical_pass(
     world_3d.vfx.follow_pilot_beams(pilot, pilot_ports, rider_tip);
     for (ev, beam) in pilot_impacts {
         let tip = ev.passenger.map(|p| rider_tip(p.id).unwrap_or(Vec3::from_array(ev.start_pos)))
-            .or_else(|| launch_tip(ev.shooter_id, ev.launch_port));
+            .or_else(|| launch_tip(ev.shooter_id, ev.launch_port))
+            .or_else(|| ev.gunner.map(|_| Vec3::from_array(ev.start_pos)));
         let to = Vec3::from_array(ev.hit_pos);
         if let Some(kind) = beam {
             let from = tip.unwrap_or_else(|| Vec3::from_array(ev.start_pos));
@@ -6486,6 +6553,7 @@ pub(super) fn render_3d_tactical_pass(
             let launch = b.passenger.map(|rider| {
                 if b.age_ticks <= 1 { rider_tip(rider.id).unwrap_or(raw) } else { raw }
             }).or_else(|| launch_tip(Some(b.shooter_id), b.launch_port))
+                .or_else(|| b.gunner.map(|_| raw))
                 .filter(|_| b.age_ticks <= 8)
                 .map(|tip| world_3d.vfx.fps_launch_sample(id, tip, b.age_ticks));
             let start = launch.map_or(raw, |(tip, _)| tip);
@@ -6508,8 +6576,11 @@ pub(super) fn render_3d_tactical_pass(
                 .or_else(|| frame.object(b.shooter_id).map(|e| e.type_ref()))
                 .or_else(|| sim.entities().get(b.shooter_id).map(|e| e.type_ref()))
                 .map(|kind| interner.resolve(kind).to_ascii_uppercase());
-            let vis_kind =
-                classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref());
+            let vis_kind = match b.gunner {
+                Some(crate::sim::world::GunnerShot::Flak) => ProjectileVisKind::Flak,
+                Some(crate::sim::world::GunnerShot::Missile) => ProjectileVisKind::Missile,
+                _ => classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref()),
+            };
             if let Some((tip, true)) = launch
                 && matches!(vis_kind, ProjectileVisKind::Shell | ProjectileVisKind::Flak)
             {
@@ -7356,20 +7427,13 @@ pub(super) fn render_3d_tactical_pass(
         if inst.size[0] <= 0.5 || inst.size[1] <= 0.5 {
             return;
         }
-        let page_opt = match target {
-            // Skip ALL SHP/terrain embedded shadow frames in 3D mode
-            ObjectTexture::SpriteAtlasEdit(_, TerrainPiece::Shadow)
-            | ObjectTexture::TerrainShp(TerrainPiece::Shadow) => return,
-            ObjectTexture::ShpPage(p) | ObjectTexture::SpriteAtlasEdit(p, _) => Some(p),
-            ObjectTexture::TerrainShp(TerrainPiece::Body) => None,
-            _ => return,
-        };
+        if !world_billboard_allowed(target, owner_id, &replaced_terrain_ids) {
+            return;
+        }
+        let page_opt = if let ObjectTexture::ShpPage(page) = target { Some(page) } else { None };
         if owner_id.is_some_and(|oid| {
             replaced_entity_ids.contains(&oid) || hidden_3d_effect_ids.contains(&oid)
         }) {
-            return;
-        }
-        if terrain_billboard_replaced(target, owner_id, &replaced_terrain_ids) {
             return;
         }
         // Project the original animated WAKE1 frame onto the sea, centred on
@@ -7989,14 +8053,21 @@ pub(super) fn render_3d_tactical_pass(
                 cam_3d.fps_unit_type_upper.as_str(),
                 "SREF" | "ATESLA" | "SHK" | "TTNK" | "CLEG" | "CCOMAND" | "DISK" | "DESO"
             );
-            if is_optical_1p {
+            let gunner = fps_unit_id.and_then(|id| {
+                let rt = state.match_state.sim_runtime.presentation()?;
+                rt.simulation.fps_gunner_shot(id, &rt.resources.rules)
+            });
+            if is_optical_1p || gunner.is_some_and(|g| g.tracer().1) {
                 push_star_flare(
                     &mut vm_fx_verts,
                     mw,
                     0.095 * fade + 0.024,
                     Vec3::X,
                     Vec3::Y,
-                    [0.62, 0.94, 1.0, 0.85 * fade],
+                    {
+                        let [r, g, b] = gunner.map_or([0.62, 0.94, 1.0], |shot| shot.tracer().0);
+                        [r, g, b, 0.85 * fade]
+                    },
                     roll,
                 );
             } else {
@@ -8080,15 +8151,32 @@ fn rotate_around_vxl_pivot(piv: Vec3, angle_z: f32) -> Mat4 {
     Mat4::from_translation(piv) * Mat4::from_rotation_z(angle_z) * Mat4::from_translation(-piv)
 }
 
-/// Terrain SHP instances retain their owning simulation object through the
-/// draw plan. A cropped frame's projected anchor can land in a different cell.
-fn terrain_billboard_replaced(
+/// Stock weapon flashes are separate AnimClass objects, not the bullet.
+/// CRM60 uses the eight compass sprites; CRFlakGuyGun uses GUNFIRE.
+fn weapon_anim_replaced(name: &str) -> bool {
+    matches!(name,
+        "CDGAS" | "GUNFIRE" | "GUNFIRE2" | "RING1" | "UCFLASH" | "UCCONS" | "UCINIT"
+        | "MGUN-N" | "MGUN-NE" | "MGUN-E" | "MGUN-SE"
+        | "MGUN-S" | "MGUN-SW" | "MGUN-W" | "MGUN-NW"
+    )
+}
+
+/// Only the 3D pass filters the shared plan; 2D and PiP need all pieces.
+/// Both projectile builders in instances/projectiles.rs submit the SHP body
+/// as SpriteAtlasEdit. A round can already be gone from the live projectile
+/// list when that display plan is drawn, so its ID alone is insufficient.
+fn world_billboard_allowed(
     target: ObjectTexture,
     owner_id: Option<u64>,
     replaced_terrain_ids: &HashSet<u64>,
 ) -> bool {
-    matches!(target, ObjectTexture::TerrainShp(TerrainPiece::Body))
-        && owner_id.is_some_and(|id| replaced_terrain_ids.contains(&id))
+    match target {
+        ObjectTexture::ShpPage(_) => true,
+        ObjectTexture::TerrainShp(TerrainPiece::Body) => {
+            !owner_id.is_some_and(|id| replaced_terrain_ids.contains(&id))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(all(test, tests_app_presentation_render))]
@@ -8195,6 +8283,17 @@ mod tests {
     }
 
     #[test]
+    fn ifv_weapon_fx_is_bound_to_the_launch_loadout() {
+        use crate::sim::world::GunnerShot as G;
+        assert_eq!(gunner_fx(G::Rifle), WeaponVfxKind::SmallArms);
+        assert_eq!(gunner_fx(G::Sniper), WeaponVfxKind::SmallArms);
+        assert_eq!(gunner_fx(G::Missile), WeaponVfxKind::Rocket);
+        assert_eq!(gunner_fx(G::Tesla), WeaponVfxKind::Tesla);
+        assert_eq!(gunner_fx(G::Radiation), WeaponVfxKind::Radiation);
+        assert_eq!(gunner_fx(G::Chrono), WeaponVfxKind::Chrono);
+    }
+
+    #[test]
     fn ifv_turrets_use_separate_calibrations_without_changing_the_empty_hull() {
         let ifv_turret_key = |id: &str, index| ifv_turret_mount(id, index).map(|(key, _)| key);
         assert_eq!(ifv_turret_key("FV", 0), None);
@@ -8287,14 +8386,27 @@ mod tests {
     fn terrain_billboard_keeps_fallback_for_each_unreplaced_owner() {
         let replaced = HashSet::from([10]);
         let terrain_body = ObjectTexture::TerrainShp(TerrainPiece::Body);
-        assert!(terrain_billboard_replaced(terrain_body, Some(10), &replaced));
-        assert!(!terrain_billboard_replaced(terrain_body, Some(11), &replaced));
-        assert!(!terrain_billboard_replaced(terrain_body, None, &replaced));
-        assert!(!terrain_billboard_replaced(
-            ObjectTexture::ShpPage(0),
-            Some(10),
-            &replaced,
-        ));
+        assert!(!world_billboard_allowed(terrain_body, Some(10), &replaced));
+        assert!(world_billboard_allowed(terrain_body, Some(11), &replaced));
+        assert!(world_billboard_allowed(terrain_body, None, &replaced));
+        assert!(world_billboard_allowed(ObjectTexture::ShpPage(0), Some(10), &replaced));
+    }
+
+    #[test]
+    fn ifv_shots_never_billboard_stale_projectiles_or_directional_flashes() {
+        let replaced = HashSet::new();
+        for part in [TerrainPiece::Body, TerrainPiece::Shadow] {
+            let bullet = ObjectTexture::SpriteAtlasEdit(3, part);
+            assert!(!world_billboard_allowed(bullet, None, &replaced));
+            assert!(!world_billboard_allowed(bullet, Some(17), &replaced));
+        }
+        assert!(world_billboard_allowed(ObjectTexture::ShpPage(3), Some(17), &replaced));
+        for dir in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] {
+            assert!(weapon_anim_replaced(&format!("MGUN-{dir}")));
+        }
+        assert!(weapon_anim_replaced("GUNFIRE"));
+        assert!(!weapon_anim_replaced("MGUN-NORTH"));
+        assert!(!weapon_anim_replaced("WAKE1"));
     }
 
     #[test]

@@ -169,6 +169,54 @@ fn fps_elite_tesla_hits_launch_two_real_fragments_from_the_victim() {
 }
 
 #[test]
+fn fps_ifv_keeps_the_selected_gunner_weapon_in_flight() {
+    let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=FV\n[FV]\nStrength=200\nSpeed=6\nGunner=yes\nPassengers=1\nSizeLimit=2\n\
+         TurretCount=4\nWeaponCount=17\nWeapon8=CRNuke\nWeapon17=CRMissileLauncher\nWeapon1=HoverMissile\nWeapon2=RepairBullet\n\
+         Weapon3=CRM60\nWeapon4=CRFlakGuyGun\nWeapon5=CRMP5\nWeapon6=AWPE\nWeapon7=CRElectricBolt\n\
+         [InfantryTypes]\n2=E1\n[E1]\nStrength=100\nSpeed=4\nSize=1\nIFVMode=2\n\
+         [HoverMissile]\nDamage=25\nROF=20\nRange=6\nProjectile=AAHeatSeeker2\nWarhead=SA\n\
+         [CRM60]\nDamage=25\nROF=20\nRange=6\nProjectile=InvisibleLow\nWarhead=SA\n\
+         [CRElectricBolt]\nDamage=60\nROF=20\nRange=6\nProjectile=InvisibleLow\nIsElectricBolt=yes\nWarhead=SA\n\
+         [CRMissileLauncher]\nDamage=30\nROF=20\nRange=6\nProjectile=AAHeatSeeker2\nWarhead=SA\nBurst=2\n\
+         [CRNuke]\nDamage=200\nROF=15\nWarhead=SA\nRadLevel=500\nSuicide=yes\n\
+         [AWPE]\nDamage=125\nRange=10\nWarhead=SA\nProjectile=InvisibleLow\n\
+         [CRFlakGuyGun]\nDamage=25\nRange=6\nProjectile=FlakTProj\nWarhead=SA\n\
+         [CRMP5]\nDamage=125\nRange=6\nProjectile=InvisibleLow\nWarhead=SA\n\
+         [RepairBullet]\nDamage=-50\nRange=4\nProjectile=InvisibleLow\nWarhead=SA\n\
+         [Projectiles]\n0=InvisibleLow\n1=AAHeatSeeker2\n2=FlakTProj\n[InvisibleLow]\nInviso=yes\n\
+         [AAHeatSeeker2]\nROT=60\n[FlakTProj]\nFlakScatter=yes\n",
+    );
+    let owner = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(owner, 0, None, true, 0, 10));
+    let fv = sim.spawn_object("FV", owner, 10, 10, 0, &rules).unwrap();
+    let gi = sim.spawn_object("E1", owner, 11, 10, 0, &rules).unwrap();
+    assert_eq!(sim.fps_gunner_shot(fv, &rules), Some(GunnerShot::Missile));
+    assert!(crate::sim::passenger::board_passenger(&mut sim, &rules, gi, fv,
+        crate::sim::passenger::BoardingArm::InfantryTransport, None, &mut FrameEffects::default()));
+    sim.set_fps_controlled_entity(Some(fv));
+    assert!(sim.spawn_fps_bullet(fv, [10.5,0.5,10.5], [1.,0.,0.], &rules, [1.;3], true).is_some());
+    assert_eq!(sim.fps_bullets.len(), 1);
+    let rifle = sim.fps_bullets.pop().unwrap();
+    assert_eq!(rifle.projectile_name, "InvisibleLow");
+    assert!(!rifle.is_beam && !rifle.is_explosive && rifle.homing_turn_rad == 0.);
+    for (slot, kind) in [(1, GunnerShot::Repair), (3, GunnerShot::Flak),
+        (4, GunnerShot::Rifle), (5, GunnerShot::Sniper), (6, GunnerShot::Tesla), (0, GunnerShot::Missile)] {
+        sim.substrate.entities.get_mut(fv).unwrap().set_gunner_weapon(slot, rules.object("FV").unwrap(), rules.ares());
+        assert_eq!(sim.fps_gunner_shot(fv, &rules), Some(kind));
+    }
+    assert_eq!(rifle.gunner, Some(GunnerShot::Rifle));
+    sim.substrate.entities.get_mut(fv).unwrap().set_gunner_weapon(16, rules.object("FV").unwrap(), rules.ares());
+    sim.fps_fire_cooldown_ticks = 0;
+    assert!(sim.spawn_fps_bullet(fv, [10.5,0.5,10.5], [1.,0.,0.], &rules, [1.;3], false).is_some());
+    assert_eq!(sim.fps_bullets.len(), 2);
+    assert!(sim.fps_bullets.iter().all(|b| b.gunner == Some(GunnerShot::Missile) && b.damage == 30));
+    sim.substrate.entities.get_mut(fv).unwrap().set_gunner_weapon(7, rules.object("FV").unwrap(), rules.ares());
+    assert_eq!(sim.fps_gunner_shot(fv, &rules), Some(GunnerShot::Heavy));
+    assert_eq!(fps_specials_b::fps_click_action(&sim, fv, None, &rules), fps_specials_b::FpsClickAction::Suicide);
+}
+
+#[test]
 fn fps_racks_use_distinct_ports_and_elite_followup_without_an_extra_trigger() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
     let rules = &retail.rules;
@@ -1236,6 +1284,57 @@ fn fps_tank_crushes_enemy_infantry_and_blocks_clipping_into_noncrushable_tank() 
         dist >= 150.0,
         "FPS tank must not clip through non-crushable enemy tank (dist={dist:.1})"
     );
+}
+
+#[test]
+fn fps_headshot_uses_first_contact_and_only_marks_lethal_direct_hits() {
+    let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nSpeed=6\nPrimary=Cannon\n\
+         [Cannon]\nDamage=40\nROF=15\nRange=10\nProjectile=Shell\nWarhead=SA\n\
+         [Projectiles]\n0=Shell\n[Shell]\nImage=120MM\n",
+    );
+    for (index, name) in ["Americans", "Russians"].into_iter().enumerate() {
+        let house = world.interner.intern(name);
+        world.houses.register(crate::sim::house_state::HouseState::new(
+            house, index as i32, None, index == 0, 0, 10,
+        ));
+    }
+    let shooter = world.spawn_object("MTNK", "Americans", 10, 10, 0, &rules).unwrap();
+    let victim = world.spawn_object("ENGINEER", "Russians", 12, 10, 0, &rules).unwrap();
+    world.substrate.entities.get_mut(victim).unwrap().position.put_world_xy([12 * 256 + 128, 10 * 256 + 128]);
+    world.update_fps_entity_local_bounds(&[(victim, [-0.3, 0., -0.3], [0.3, 1.4, 0.3])]);
+    world.set_fps_controlled_entity(Some(shooter));
+    let fire = |mut sim: Simulation, height: f32, offset: f32, beam: bool| {
+        assert!(sim.spawn_fps_bullet(shooter, [10.5, height, 10.5 + offset],
+            [1., 0., 0.], &rules, [1.; 3], beam).is_some());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+        let hit = sim.fps_impact_events().iter().find(|e| e.target_id == Some(victim)).unwrap();
+        (hit.damage_dealt, hit.headshot_kill)
+    };
+    assert_eq!(fire(world.clone(), 1.2, 0., false), (40, false));
+    world.set_fps_headshots(true, 150);
+    assert_eq!(fire(world.clone(), 1.2, 0., false), (60, false));
+    world.set_fps_headshots(true, 200);
+    assert_eq!(fire(world.clone(), 0.65, 0., false), (40, false));
+    assert_eq!(fire(world.clone(), 1.2, 0.28, false), (40, false));
+    assert_eq!(fire(world.clone(), 1.2, 0., true), (40, false));
+    assert!(fire(world.clone(), 1.2, 0., false).1);
+    world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+    assert_eq!(fire(world, 1.2, 0., false), (40, false));
+}
+
+#[test]
+fn fps_headshot_prone_volume_follows_the_front_of_the_pose() {
+    let bounds = ([-0.5, 0., -0.2], [0.5, 0.35, 0.2]);
+    let shot = |x, facing| infantry_head_contact(
+        [x, 0.21, -1.], [0., 0., 2.], 0.4, bounds, Some([facing, 0.]),
+    );
+    assert!(shot(0.33, 1.));
+    assert!(!shot(0.33, -1.));
+    assert!(!shot(0., 1.));
+    // The first step can stop just inside the outside face of the target.
+    let bounds = ([2.96, 0., -0.3], [3.56, 1.4, 0.3]);
+    assert!(infantry_head_contact([0., 1.2, 0.], [3., 0., 0.], 2.96 / 3., bounds, None));
 }
 
 #[test]

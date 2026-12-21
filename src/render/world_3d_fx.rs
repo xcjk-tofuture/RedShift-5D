@@ -326,6 +326,8 @@ pub struct Vfx3dState {
     prev_enemy_hp: HashMap<u64, i32>,
     entity_hit_until: HashMap<u64, f64>,
     entity_attacked_until: HashMap<u64, f64>,
+    /// Distinct from ambient damage, which includes fights between other players.
+    player_target_until: HashMap<u64, f64>,
     live_fps_bullets: Vec<(Vec3, Vec3, [f32; 3])>,
     last_time_secs: Option<f64>,
     last_smoke_emit_secs: f64,
@@ -354,6 +356,7 @@ impl Default for Vfx3dState {
             prev_enemy_hp: HashMap::new(),
             entity_hit_until: HashMap::new(),
             entity_attacked_until: HashMap::new(),
+            player_target_until: HashMap::new(),
             live_fps_bullets: Vec::new(),
             last_time_secs: None,
             last_smoke_emit_secs: 0.0,
@@ -489,6 +492,7 @@ impl Vfx3dState {
         self.proj_muzzle_shift.retain(|_, (_, age)| *age < 0.22);
         self.entity_hit_until.retain(|_, &mut t| t > now_secs);
         self.entity_attacked_until.retain(|_, &mut t| t > now_secs);
+        self.player_target_until.retain(|_, &mut t| t > now_secs);
 
         (dt, emit_smoke_tick)
     }
@@ -499,6 +503,14 @@ impl Vfx3dState {
 
     pub fn mark_entity_attacked(&mut self, entity_id: u64, until_secs: f64) {
         self.entity_attacked_until.insert(entity_id, until_secs);
+    }
+
+    pub(crate) fn mark_player_target(&mut self, id: u64, now: f64) {
+        self.player_target_until.insert(id, now + 4.5);
+    }
+
+    pub(crate) fn was_player_target(&self, id: u64, now: f64) -> bool {
+        self.player_target_until.get(&id).is_some_and(|&until| until > now)
     }
 
     pub fn was_entity_attacked_recently(&self, entity_id: u64, now_secs: f64) -> bool {

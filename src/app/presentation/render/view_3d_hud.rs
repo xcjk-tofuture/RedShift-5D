@@ -48,6 +48,46 @@ pub(super) struct HudEntityAnchor {
     pub dist_to_focus: f32,
 }
 
+impl HudEntityAnchor {
+    fn show_world_hp(&self, nearby: bool, player_target: bool, aimed: bool, fps: bool) -> bool {
+        if !nearby {
+            return self.selected || player_target;
+        }
+        self.selected
+            || self.attacked_recently
+            || aimed
+            || self.garrison.is_some_and(|(cur, _)| cur > 0)
+            || (self.is_friendly && self.dist_to_focus <= 38.0)
+            || self.dist_to_focus <= (if fps { 20.0 } else { 16.0 })
+            || (self.hp_bar.is_some_and(|(ratio, _)| ratio < 0.999) && self.dist_to_focus <= 28.0)
+    }
+}
+
+#[cfg(all(test, tests_app_presentation_render))]
+mod health_bar_tests {
+    use super::HudEntityAnchor;
+    use crate::render::world_3d_fx::Vfx3dState;
+
+    #[test]
+    fn nearby_hp_off_ignores_hover_and_bystander_damage_but_keeps_personal_targets() {
+        let mut fx = Vfx3dState::default();
+        fx.mark_entity_attacked(9, 12.0);
+        let mut anchor = HudEntityAnchor {
+            stable_id: 9, cx: 0., cz: 0., ground_y: 0., max_y: 1., fw: 1, fh: 1,
+            house_rgb: [1.; 3], fog_visible: true, selected: false,
+            hp_bar: Some((0.5, [1.; 3])), garrison: Some((2, 5)), is_friendly: true,
+            attacked_recently: fx.was_entity_attacked_recently(9, 1.), dist_to_focus: 3.,
+        };
+        assert!(anchor.show_world_hp(true, false, false, true));
+        assert!(!anchor.show_world_hp(false, fx.was_player_target(9, 1.), true, true));
+        fx.mark_player_target(9, 1.);
+        assert!(anchor.show_world_hp(false, fx.was_player_target(9, 1.1), false, true));
+        assert!(!anchor.show_world_hp(false, fx.was_player_target(9, 6.), false, false));
+        anchor.selected = true;
+        assert!(anchor.show_world_hp(false, false, false, false));
+    }
+}
+
 /// Palette IDs for the charged surfaces in fs_voxel. A lab's Force
 /// Shield or a radar's paratroopers do not turn it into a superweapon.
 pub(super) fn ready_super_palette(
@@ -350,6 +390,7 @@ pub(super) fn append_3d_tactical_aids(
 ) {
     let presentation = &state.match_state.match_presentation;
     let fps_active = state.match_state.input.camera_3d.fps_active;
+    let nearby_hp = state.persistence.options_profile.pilot.nearby_hp != 0;
     let Some(sim_pres) = state.match_state.sim_runtime.presentation() else {
         if fps_active {
             append_fps_crosshair(
@@ -668,19 +709,14 @@ pub(super) fn append_3d_tactical_aids(
                 let mut bar_left_top = None;
                 let mut garrison_row_y = stack_y;
                 if let Some((hp_ratio, hp_col)) = anchor.hp_bar {
-                    let near_fov_r = if fps_active { 20.0 } else { 16.0 };
                     let has_occupied_garrison = anchor.garrison.is_some_and(|(cur, _)| cur > 0);
+                    let player_target = !nearby_hp && state.renderer.world_3d_renderer.as_ref()
+                        .is_some_and(|world| world.vfx.was_player_target(id, now_secs));
                     let show_hp = !is_fps_1p_self
                         && in_screen
-                        && (anchor.selected
-                            || anchor.attacked_recently
-                            || is_aimed
-                            || has_occupied_garrison
-                            || (anchor.is_friendly && anchor.dist_to_focus <= 38.0)
-                            || anchor.dist_to_focus <= near_fov_r
-                            || (hp_ratio < 0.999 && anchor.dist_to_focus <= 28.0));
+                        && anchor.show_world_hp(nearby_hp, player_target, is_aimed, fps_active);
                     if show_hp {
-                        let focused = anchor.selected || anchor.attacked_recently || is_aimed;
+                        let focused = anchor.selected || anchor.attacked_recently || is_aimed || player_target;
                         let side = crate::app::presentation::ui_overlays::bar_side(sim, entity, viewer_id);
                         let alpha = if focused || has_occupied_garrison { 0.98 } else { 0.78 };
                         let bg_alpha = if focused || has_occupied_garrison { 0.95 } else { 0.80 };
@@ -1913,10 +1949,23 @@ fn append_fps_crosshair(
     let unit_code = cockpit_label.unwrap_or("").trim();
     let is_melee = matches!(unit_code, "BRUT" | "DOG" | "ADOG" | "YDOG" | "YADOG" | "DRON");
     let is_kirov = unit_code == "ZEP";
-    let is_missile = matches!(
+    let gunner = cam_3d.fps_unit_id.and_then(|id| {
+        let rt = state.match_state.sim_runtime.presentation()?;
+        rt.simulation.fps_gunner_shot(id, &rt.resources.rules)
+    });
+    let is_missile = if let Some(shot) = gunner {
+        shot == crate::sim::world::GunnerShot::Missile
+    } else { matches!(
         unit_code,
         "DREAD" | "DRED" | "VLAD" | "BSUB" | "V3" | "AEGIS" | "DEST" | "SUB" | "SQD" | "DLPH" | "FV" | "HTK"
-    );
+    ) };
+    // Spring open only for a confirmed shot; holding fire during reload
+    // must not keep the sight expanded or pulse the weapon model.
+    let shot_age = (now_secs - cam_3d.fps_last_shot_secs) as f32;
+    let recovery = if matches!(unit_code, "APOC" | "MTNK" | "HTNK" | "LTNK" | "SNIPE" | "VIRUS") {
+        0.30
+    } else { 0.16 };
+    let shot_kick = (1.0 - shot_age.max(0.) / recovery).clamp(0., 1.).powi(2);
 
     // World laser / bomb-drop / melee range reticle on ground along the crosshair ray
     let mut melee_in_range = true;
@@ -2143,19 +2192,7 @@ fn append_fps_crosshair(
         let phase = now_secs as f32 * if moving { 9.5 } else { 2.0 };
         let bob_x = if moving { phase.cos() * 7.5 } else { phase.cos() * 1.2 };
         let bob_y = if moving { (phase * 2.0).sin().abs() * 6.5 } else { phase.sin() * 1.0 };
-        let shot_age = (now_secs - cam_3d.fps_last_shot_secs) as f32;
-        let shot_kick = if (0.0..0.16).contains(&shot_age) {
-            let t = 1.0 - shot_age / 0.16;
-            t * t
-        } else {
-            0.0
-        };
-        let held_pulse = if firing_held {
-            (now_secs as f32 * 22.0).sin().max(0.0) * 0.45
-        } else {
-            0.0
-        };
-        let fire_pulse = shot_kick.max(held_pulse);
+        let fire_pulse = shot_kick;
         let recoil_y = fire_pulse * 14.0;
         let recoil_x = fire_pulse * 9.0;
         let vx0 = viewport_rect[0] as f32;
@@ -2434,7 +2471,7 @@ fn append_fps_crosshair(
                         }
                     }
                     // IFV / Flak Track / Mirage: agile twin autocannon or slender masked barrel
-                    "FV" | "HTK" => {
+                    "FV" | "HTK" if is_missile => {
                         for dx in [-14.0_f32, 16.0_f32] {
                             let tip_x = mid_x + 36.0 + dx + bob_x * 0.4 + recoil_x * 0.5;
                             let tip_y = mid_y + vp_h * 0.15 + bob_y * 0.4 + recoil_y * 0.6;
@@ -3162,13 +3199,7 @@ fn append_fps_crosshair(
             push_hud_rect(fx_add_verts, x0, y0, x1, y1, 0.012, effective_ret_col);
         }
     } else {
-        let gap = if ads_held {
-            4.5
-        } else if firing_held {
-            9.5
-        } else {
-            6.0
-        };
+        let gap = if ads_held { 4.0 + 1.4 * shot_kick } else { 6.0 + 4.5 * shot_kick };
         let len = if ads_held { 18.0 } else if is_missile { 11.0 } else { 10.0 };
         let thick = if ads_held { 1.5 } else { 1.7 };
         for (x0, y0, x1, y1) in [
@@ -3236,21 +3267,21 @@ fn append_fps_crosshair(
         }
     }
 
-    // FPS Hitmarker ('X' flash on confirmed bullet impact; red double-X + KILL badge on kill)
+    // Keep the center clear. White confirms damage, red confirms a kill.
     let hit_rem = (cam_3d.fps_hitmarker_until_secs - now_secs) as f32;
     if hit_rem > 0.0 {
-        let ha = (hit_rem / 0.26).clamp(0.0, 1.0);
         let is_kill = cam_3d.fps_hit_was_kill;
-        let pop = 0.85 + 0.45 * ha;
+        let ha = (hit_rem / if is_kill { 0.22 } else { 0.14 }).clamp(0.0, 1.0);
+        let pop = 0.90 + 0.26 * ha * ha;
         let hcol = if is_kill {
             [1.0, 0.18, 0.14, 0.98 * ha]
         } else if cam_3d.fps_last_hit_damage > 0 {
-            [1.0, 0.92, 0.58, 0.96 * ha]
+            [0.98, 0.99, 1.0, 0.96 * ha]
         } else {
             [0.75, 0.80, 0.88, 0.72 * ha]
         };
         let h_in = 5.5_f32 * pop;
-        let h_out = (if is_kill { 20.0_f32 } else { 15.0_f32 }) * pop;
+        let h_out = (if is_kill { 17.0_f32 } else { 12.0_f32 }) * pop;
         let hw = if is_kill { 2.1_f32 } else { 1.6_f32 };
         let h_dark = [0.02, 0.02, 0.03, 0.80 * ha];
         for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
@@ -3296,8 +3327,8 @@ fn append_fps_crosshair(
     // Battlefield-style Kill Score Reward Feed & Persistent FPS Score below center reticle
     let mut y_off = 0.0_f32;
     if !cam_3d.fps_kill_feed.is_empty() {
-        for (idx, (lbl, pts, born)) in cam_3d.fps_kill_feed.iter().rev().enumerate() {
-            let age = (now_secs - *born) as f32;
+        for (idx, entry) in cam_3d.fps_kill_feed.iter().rev().enumerate() {
+            let age = (now_secs - entry.born) as f32;
             if !(0.0..=2.60).contains(&age) || idx >= 4 {
                 continue;
             }
@@ -3308,7 +3339,7 @@ fn append_fps_crosshair(
             };
             let pop_slide = (1.0 - (age / 0.18).min(1.0)) * 10.0;
             let cy = mid_y + 74.0 + y_off + pop_slide;
-            let banner = format!("{lbl}  +{pts}");
+            let banner = format!("{}  +{}", entry.label, entry.points);
             let col = if idx == 0 {
                 [1.0, 0.78, 0.20, alpha]
             } else {
@@ -3323,7 +3354,31 @@ fn append_fps_crosshair(
                 0.048,
                 [0.03, 0.05, 0.07, 0.72 * alpha],
             );
-            push_hud_text(fx_solid_verts, fx_add_verts, &banner, mid_x, cy, 2.2, col);
+            // Match the pixel HUD without relying on an installed emoji font.
+            let text_x = if entry.headshot {
+                let left = (mid_x - (banner.chars().count() as f32 * 4.0 + 10.0)).round();
+                let top = cy.round() - 7.;
+                const SKULL: [u16; 14] = [
+                    0b000111111000, 0b001111111100, 0b011111111110, 0b111111111111,
+                    0b111111111111, 0b100011110001, 0b100011110001, 0b110011110011,
+                    0b011110011110, 0b001100001100, 0b000111111000, 0b000101101000,
+                    0b000101101000, 0b000101101000,
+                ];
+                for (row, bits) in SKULL.into_iter().enumerate() {
+                    for x in 0..12 {
+                        if bits & (1 << x) != 0 {
+                            let px = left + x as f32;
+                            let py = top + row as f32;
+                            push_hud_rect(fx_solid_verts, px, py, px + 1., py + 1., 0.016,
+                                [1., 0.88, 0.62, alpha]);
+                        }
+                    }
+                }
+                mid_x + 9.
+            } else {
+                mid_x
+            };
+            push_hud_text(fx_solid_verts, fx_add_verts, &banner, text_x, cy, 2.2, col);
             y_off += 21.0;
         }
     }

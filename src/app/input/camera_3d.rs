@@ -115,6 +115,40 @@ pub(crate) fn fps_pip_hud_layout(viewport_rect: [u32; 4]) -> FpsPipHudLayout {
 }
 
 
+#[derive(Debug, Clone)]
+pub(crate) struct KillFeedEntry {
+    pub label: String,
+    pub points: i32,
+    pub born: f64,
+    pub headshot: bool,
+}
+
+/// A shot queues an impulse. Its first frame stays on the accepted ray;
+/// later frames share the same raised line of sight for drawing and shooting.
+#[derive(Debug, Default, Clone, Copy)]
+struct Recoil {
+    lift: f32,
+    impulse: f32,
+    recovery: f32,
+}
+
+impl Recoil {
+    fn advance(&mut self, dt: f32) {
+        if self.lift == 0.0 && self.impulse == 0.0 {
+            return;
+        }
+        // Closed-form difference of two exponentials. No accumulated camera
+        // drift, even when a second round fires before the first settles.
+        let slow = (-self.recovery * dt).exp();
+        let fast = (-95.0 * dt).exp();
+        self.lift = self.lift * slow + self.impulse * (slow - fast);
+        self.impulse *= fast;
+        if self.lift + self.impulse < 0.00001 {
+            *self = Self::default();
+        }
+    }
+}
+
 /// Free-camera state for the 3D perspective tactical pass (`F3` toggle).
 #[derive(Debug, Clone)]
 pub(crate) struct Camera3DState {
@@ -155,6 +189,7 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_embarked_kind: Option<crate::sim::world::FpsEmbarkedKind>,
     pub(crate) fps_yaw: f32,
     pub(crate) fps_pitch: f32,
+    recoil: Recoil,
     pub(crate) fps_eye_offset_y: f32,
     pub(crate) fps_base_world_y: Option<f32>,
     pub(crate) fps_ghost_y_offset: f32,
@@ -190,8 +225,7 @@ pub(crate) struct Camera3DState {
     /// `(dir_to_attacker_xz, expires_at_secs, damage_amount)`
     pub(crate) fps_damage_indicators: Vec<(Vec3, f64, i32)>,
     pub(crate) fps_damage_popups: Vec<(Vec3, i32, bool, f64)>,
-    /// `(reward_label, points, born_secs)` for Battlefield-style kill score feed
-    pub(crate) fps_kill_feed: Vec<(String, i32, f64)>,
+    pub(crate) fps_kill_feed: Vec<KillFeedEntry>,
     pub(crate) fps_total_score: i32,
     pub(crate) fps_last_score_secs: f64,
     pub(crate) fps_pending_tracers: Vec<(Vec3, Vec3, [f32; 3], bool)>,
@@ -278,6 +312,7 @@ impl Default for Camera3DState {
             fps_embarked_kind: None,
             fps_yaw: FRAC_PI_4 + std::f32::consts::PI,
             fps_pitch: -0.08,
+            recoil: Recoil::default(),
             fps_eye_offset_y: 0.65,
             fps_base_world_y: None,
             fps_ghost_y_offset: 0.0,
@@ -449,7 +484,43 @@ impl Camera3DState {
 
     fn turn_pitch(&mut self, delta: f32) {
         let min = if self.fps_unit_id.is_none() { -1.48 } else { -0.78 };
-        self.fps_pitch = (self.fps_pitch + delta).clamp(min, 0.92);
+        // Pulling down consumes the kick first. Auto-recovery may only
+        // remove the uncorrected lift, never push the sight below the aim.
+        let pull = (-delta).clamp(0.0, self.recoil.lift);
+        if pull > 0.0 {
+            self.recoil.impulse *= 1.0 - pull / self.recoil.lift;
+            self.recoil.lift -= pull;
+        }
+        self.fps_pitch = (self.fps_pitch + (delta + pull)).clamp(min, 0.92);
+        self.recoil.lift = self.recoil.lift.min(0.92 - self.fps_pitch);
+    }
+
+    fn kick_for_shot(&mut self, gunner: Option<crate::sim::world::GunnerShot>) {
+        use crate::sim::world::GunnerShot;
+        let kind = self.fps_unit_type_upper.as_str();
+        let (impulse, recovery) = match gunner {
+            Some(GunnerShot::Sniper | GunnerShot::Virus) => (0.014, 11.0),
+            Some(GunnerShot::Heavy) => (0.018, 9.0),
+            Some(GunnerShot::Rifle | GunnerShot::Flak) => (0.004, 16.0),
+            Some(_) => return,
+            None => match kind {
+                "SNIPE" | "VIRUS" => (0.014, 11.0),
+                "APOC" | "HTNK" | "MTNK" | "LTNK" | "TNKD" | "SCHP" => (0.018, 9.0),
+                "YTNK" | "BFRT" | "HTK" => (0.003, 20.0),
+                "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "SUB" | "ZEP" | "CARRIER"
+                | "CAOS" | "TELE" | "MIND" | "DLPH" | "FV" | "SPY" | "ENGINEER"
+                | "SENGINEER" | "YENGINEER" | "ENGI" | "" => return,
+                _ if crate::sim::world::fps_specials_a::contact_only(kind)
+                    || fps_tracer_style_for_type(kind).1 => return,
+                _ if self.fps_unit_is_deployed => (0.003, 19.0),
+                _ => (0.005, 16.0),
+            },
+        };
+        let ads = if self.fps_ads_held { if self.is_sniper_unit() { 0.32 } else { 0.55 } } else { 1.0 };
+        let gain = ads * if self.fps_third_person { 0.65 } else { 1.0 };
+        let cap = (0.018_f32 * gain - self.recoil.lift).max(0.);
+        self.recoil.impulse = (self.recoil.impulse + impulse * gain).min(cap);
+        self.recoil.recovery = recovery;
     }
 
     pub(crate) fn reset_angles(&mut self) {
@@ -508,6 +579,8 @@ impl Camera3DState {
     }
 
     pub(crate) fn clear_drag(&mut self) {
+        self.recoil = Recoil::default();
+        self.fps_vm_ads_t = 0.0;
         self.orbit_dragging = false;
         self.pan_dragging = false;
         self.right_press_anchor = None;
@@ -570,7 +643,8 @@ impl Camera3DState {
                 .map_or(0.0_f32, |now| ((self.fps_damage_flash_until_secs - now) / 0.22).clamp(0.0, 1.0) as f32);
             let shake_rem = shake_rem * (f32::from(self.pilot_tuning.shake) / 100.0);
             let shake_phase = self.last_step_secs.unwrap_or(0.0) as f32 * 42.0;
-            let pitch_eff = self.fps_pitch + shake_phase.sin() * 0.0055 * shake_rem;
+            let lift = if self.fps_unit_id.is_some() { self.recoil.lift } else { 0.0 };
+            let pitch_eff = (self.fps_pitch + lift).min(0.92) + shake_phase.sin() * 0.0055 * shake_rem;
             let yaw_eff = self.fps_yaw + (shake_phase * 1.37).cos() * 0.0045 * shake_rem;
             let cos_p = pitch_eff.cos();
             let sin_p = pitch_eff.sin();
@@ -591,7 +665,7 @@ impl Camera3DState {
                         base_y + self.fps_eye_offset_y + 0.50,
                         self.target_cell[1],
                     );
-                    let dist = if self.fps_ads_held { 1.45 } else { 2.75 };
+                    let dist = 2.75 - 1.30 * self.fps_vm_ads_t;
                     let dist = dist * (f32::from(self.pilot_tuning.distance) / 100.0);
                     let offset = match self.pilot_tuning.shoulder {
                         0 => -0.32,
@@ -650,16 +724,12 @@ impl Camera3DState {
             };
             let look_at = eye + look_dir;
             let view = Mat4::look_at_rh(eye, look_at, Vec3::Y);
-            let fov_deg = if self.fps_unit_id.is_none() && !self.fps_ads_held {
-                self.ghost_fov
-            } else if self.fps_ads_held {
-                if self.is_sniper_unit() {
-                    14.0_f32
-                } else {
-                    26.0_f32
-                }
+            let fov_deg = if self.fps_unit_id.is_none() {
+                if self.fps_ads_held { 26.0 } else { self.ghost_fov }
             } else {
-                f32::from(self.pilot_tuning.fov)
+                let hip = f32::from(self.pilot_tuning.fov);
+                let zoom = if self.is_sniper_unit() { 14.0 } else { 26.0 };
+                hip + (zoom - hip) * self.fps_vm_ads_t
             };
             let near = if self.fps_unit_id.is_some()
                 && !self.fps_third_person
@@ -1418,6 +1488,13 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
         cam.network_shot_seen = fired;
         cam.fps_shot_count = cam.fps_shot_count.wrapping_add(1);
         cam.fps_last_shot_secs = now;
+        // A queued network command can be refused. Only the confirmed
+        // fire frame for this camera's current pilot produces an impulse.
+        if actor == previous && cam.fps_active && let Some(id) = actor {
+            let gunner = state.match_state.sim_runtime.presentation()
+                .and_then(|rt| rt.simulation.fps_gunner_shot(id, &rt.resources.rules));
+            cam.kick_for_shot(gunner);
+        }
     }
 }
 
@@ -2318,8 +2395,12 @@ fn fps_tracer_style_for_type(type_upper: &str) -> ([f32; 3], bool) {
         "SREF" | "ATESLA" => ([0.35, 0.92, 1.0], true),
         "SHK" | "TESLA" | "TTNK" => ([0.45, 0.80, 1.0], true),
         "MGTK" => ([1.0, 0.44, 0.14], true),
-        "CLEG" | "CIVAN" | "CCOMAND" => ([0.25, 0.85, 1.0], true),
-        "DESO" | "VIRUS" => ([0.32, 1.0, 0.35], true),
+        // Virusgun and ChronoMP5 are rifles. Tint their tracers without
+        // classifying the projectile as a radiation or temporal beam.
+        "CLEG" | "CIVAN" => ([0.25, 0.85, 1.0], true),
+        "CCOMAND" => ([0.25, 0.85, 1.0], false),
+        "DESO" => ([0.32, 1.0, 0.35], true),
+        "VIRUS" => ([0.32, 1.0, 0.35], false),
         "YURI" | "YURIPR" | "INIT" => ([0.85, 0.35, 1.0], true),
         _ => ([1.0, 0.78, 0.28], false),
     }
@@ -2468,29 +2549,8 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             let gat_st = obj
                 .filter(|o| o.is_gattling)
                 .map(|_| ent.gattling_stage());
-            let g_style = obj.filter(|o| o.gunner).and_then(|o| {
-                let wname = o.weapon_at(ent.current_weapon_number().max(0) as usize)?;
-                let w = rules.weapon(wname)?;
-                let is_temp = w
-                    .warhead
-                    .as_deref()
-                    .and_then(|wh| rules.warhead(wh))
-                    .is_some_and(|wh| wh.temporal);
-                let style = if w.damage < 0 {
-                    ([0.35, 1.0, 0.55], true)
-                } else if w.is_electric_bolt {
-                    ([0.45, 0.80, 1.0], true)
-                } else if w.is_rad_beam || w.rad_level > 0 {
-                    ([0.32, 1.0, 0.35], true)
-                } else if is_temp {
-                    ([0.25, 0.85, 1.0], true)
-                } else if w.is_laser || w.is_big_laser || w.is_sonic || w.is_railgun {
-                    ([0.35, 0.92, 1.0], true)
-                } else {
-                    ([1.0, 0.78, 0.28], false)
-                };
-                Some(style)
-            });
+            let g_style = rt.simulation.fps_gunner_shot(unit_id, rules)
+                .map(crate::sim::world::GunnerShot::tracer);
             Some((upper, ent.veterancy.rank_kind(), g_style, gat_st))
         })
         .unwrap_or_else(|| {
@@ -2896,9 +2956,7 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
         state.match_state.input.camera_3d.fps_smooth_aim_yaw = syaw;
     }
 
-    let is_sniper = state.match_state.input.camera_3d.is_sniper_unit();
     let third_person = state.match_state.input.camera_3d.fps_third_person;
-    let ads_held = state.match_state.input.camera_3d.fps_ads_held;
     let bsub_torpedo = unit_type_upper == "BSUB"
         && state.match_state.sim_runtime.presentation().is_some_and(|rt|
             !rt.simulation.fps_boomer_uses_cruise(
@@ -2959,6 +3017,13 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             is_beam,
             paired_port,
         );
+        if rep.is_some() && let Some(round) = rt.simulation.fps_bullets().get(count_before)
+            && round.shooter_id == unit_id && round.passenger.is_none()
+            && round.melee_kind.is_none() && !round.is_beam && !round.is_repair
+            && !round.is_sonic && !round.is_mind_control(&rt.resources.rules)
+        {
+            state.match_state.input.camera_3d.kick_for_shot(round.gunner);
+        }
         // Emit only after the simulation accepted a physical round. Its start
         // belongs to the firing frame, even if recoil moves the next frame.
         if rep.is_some() && local_ports.is_none() && (third_person || (unit_cat != EntityCategory::Infantry
@@ -3001,23 +3066,6 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
         }
         cam.fps_last_shot_secs = now_secs;
         cam.fps_shot_count = cam.fps_shot_count.wrapping_add(1);
-        // Ballistic ships fire heavy missiles; the hull must not jolt/wobble.
-        let kick = if matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB") {
-            0.0
-        } else if is_sniper && ads_held {
-            0.0005
-        } else if let Some(st) = gat_stage_opt {
-            match st {
-                0 => 0.0012,
-                1 => 0.0010,
-                _ => 0.0008,
-            }
-        } else if matches!(unit_type_upper.as_str(), "APOC" | "HTNK" | "MTNK" | "V3" | "SNIPE") {
-            0.0035
-        } else {
-            0.0018
-        };
-        cam.fps_pitch = (cam.fps_pitch + kick).clamp(-0.78, 0.92);
         if !report_sound.is_empty() {
             let sound_id = state.rules().map_or_else(
                 || crate::rules::ruleset::SoundName::Unlisted(report_sound.as_str().into()),
@@ -3722,6 +3770,10 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
     if !state.match_state.input.camera_3d.enabled || state.match_state.paused() {
         return;
     }
+    let cam = &mut state.match_state.input.camera_3d;
+    if let Some(last) = cam.last_step_secs {
+        cam.recoil.advance((now_secs - last).max(0.) as f32);
+    }
     sync_network_camera(state, now_secs);
     sync_fps_camera_pose(state);
     let dt = match state.match_state.input.camera_3d.last_step_secs {
@@ -3768,6 +3820,16 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 return;
             }
             let sprint = held.contains(&KeyCode::ShiftLeft) || held.contains(&KeyCode::ShiftRight);
+            // The shoulder, sight and projection use one transition,
+            // advanced before the first aim ray is resolved this frame.
+            let cam = &mut state.match_state.input.camera_3d;
+            let ads_target = if cam.fps_ads_held { 1.0 } else { 0.0 };
+            let ads_delta = ads_target - cam.fps_vm_ads_t;
+            cam.fps_vm_ads_t = if ads_delta.abs() < 0.002 {
+                ads_target
+            } else {
+                ads_target - ads_delta * (-17.0 * dt).exp()
+            };
             let aim_yaw_rad = if state.match_state.input.camera_3d.fps_third_person {
                 if let Some((eye, vp_mat, vp)) = active_camera_state_and_vp(state) {
                     let (ax, ay) = fps_aim_screen_point(state);
@@ -3943,9 +4005,6 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             cam.fps_smooth_turn_bank += (target_bank - cam.fps_smooth_turn_bank) * bank_alpha;
             cam.fps_smooth_pitch_lean +=
                 (target_pitch_lean - cam.fps_smooth_pitch_lean) * bank_alpha;
-            let ads_target = if cam.fps_ads_held { 1.0 } else { 0.0 };
-            let ads_delta = ads_target - cam.fps_vm_ads_t;
-            cam.fps_vm_ads_t += ads_delta * (dt * 14.0).min(1.0);
             if moving
                 || cam.fps_firing_held || cam.pending_trigger.is_some()
                 || (now_secs - cam.fps_last_shot_secs) < 0.25
@@ -3953,7 +4012,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
                 || aim_err.abs() > 0.002
                 || cam.fps_smooth_turn_bank.abs() > 0.002
                 || cam.fps_smooth_pitch_lean.abs() > 0.002
-                || ads_delta.abs() > 0.005
+                || cam.recoil.lift > 0.0 || ads_delta.abs() >= 0.002
             {
                 state.platform.window.request_redraw();
             }
@@ -5271,6 +5330,52 @@ mod tests {
     }
 
     #[test]
+    fn tinted_rifle_shots_are_not_beams() {
+        assert!(!fps_tracer_style_for_type("VIRUS").1);
+        assert!(!fps_tracer_style_for_type("CCOMAND").1);
+        assert!(fps_tracer_style_for_type("DESO").1);
+        assert!(fps_tracer_style_for_type("CLEG").1);
+    }
+
+    #[test]
+    fn pilot_recoil_preserves_the_launch_ray_and_does_not_pull_down_after_compensation() {
+        let mut cam = Camera3DState::default();
+        cam.fps_unit_id = Some(1);
+        cam.fps_unit_type_upper = "SNIPE".into();
+        cam.fps_pitch = 0.0;
+        cam.kick_for_shot(None);
+        assert_eq!(cam.recoil.lift, 0.0);
+        let mut fast = cam.clone();
+        for _ in 0..4 { fast.recoil.advance(1.0 / 120.0); }
+        cam.recoil.advance(1.0 / 30.0);
+        assert!(cam.recoil.lift > 0.0);
+        assert!((fast.recoil.lift - cam.recoil.lift).abs() < 1e-6);
+        let (eye, _, _, vp) = cam.matrices(1.0, 0.0);
+        let (_, ray) = screen_ray_from_vp(eye, vp, [0., 0., 800., 800.], 400., 400.).unwrap();
+        assert!((ray.y - cam.recoil.lift.sin()).abs() < 1e-4);
+        cam.turn_pitch(-cam.recoil.lift);
+        cam.recoil.advance(1.0 / 60.0);
+        assert_eq!((cam.fps_pitch, cam.recoil.lift), (0., 0.));
+    }
+
+    #[test]
+    fn pilot_recoil_is_bounded_in_bursts_and_skips_psychic_and_naval_fire() {
+        let mut cam = Camera3DState::default();
+        cam.fps_unit_type_upper = "DRED".into();
+        cam.kick_for_shot(None);
+        cam.kick_for_shot(Some(crate::sim::world::GunnerShot::Psychic));
+        assert_eq!(cam.recoil.impulse, 0.);
+        cam.fps_unit_type_upper = "E1".into();
+        for _ in 0..30 {
+            cam.kick_for_shot(None);
+            cam.recoil.advance(0.032);
+            assert!(cam.recoil.lift > 0. && cam.recoil.lift <= 0.018);
+        }
+        cam.recoil.advance(1.);
+        assert_eq!(cam.recoil.lift, 0.);
+    }
+
+    #[test]
     fn pilot_mouse_preferences_apply_to_capture_and_drag_without_changing_sniper_zoom() {
         let mut cam = Camera3DState::default();
         cam.fps_yaw = 0.0;
@@ -5313,6 +5418,7 @@ mod tests {
         cam.pilot_tuning.shoulder = 1;
         assert_eq!(cam.matrices(1., 0.).0.z, 10.);
         cam.fps_ads_held = true;
+        cam.fps_vm_ads_t = 1.0;
         let zoom = cam.matrices(1., 0.).3;
         cam.pilot_tuning.fov = 62;
         assert_eq!(cam.matrices(1., 0.).3, zoom);

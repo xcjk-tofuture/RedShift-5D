@@ -128,6 +128,19 @@ pub(super) fn has_c4(entity: &GameEntity, object: &ObjectType, rules: &RuleSet) 
     }
 }
 
+/// TechnoClass::SetGunnerWeapon (0x0070DC70) selects the weapon slot,
+/// independent of which turret graphic the slot happens to reuse.
+pub(super) fn gunner_weapon<'r>(
+    entity: &GameEntity,
+    object: &'r ObjectType,
+    rules: &'r RuleSet,
+) -> Option<&'r crate::rules::weapon_type::WeaponType> {
+    let slot = entity.current_weapon_number().max(0) as usize;
+    let elite = entity.veterancy.rank_kind() == crate::sim::combat::veterancy::VeterancyRank::Elite;
+    let name = if elite { object.elite_weapon_at(slot) } else { None };
+    name.or_else(|| object.weapon_at(slot)).and_then(|n| rules.weapon(n))
+}
+
 /// The weapon the FPS fire path selects: the deployed secondary for an
 /// infantryman in a deploy action, else the primary. Mirrors
 /// `spawn_fps_bullet`'s `use_deployed_secondary`.
@@ -136,6 +149,9 @@ fn fps_click_weapon<'r>(
     object: &'r ObjectType,
     rules: &'r RuleSet,
 ) -> Option<&'r crate::rules::weapon_type::WeaponType> {
+    if object.gunner {
+        return gunner_weapon(entity, object, rules);
+    }
     let deployed = entity.category() == EntityCategory::Infantry
         && (entity.is_fully_deployed() || entity.infantry_deploy_doing());
     let name = if deployed {

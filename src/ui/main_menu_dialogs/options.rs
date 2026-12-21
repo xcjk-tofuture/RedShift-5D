@@ -965,6 +965,8 @@ pilot_settings! {
     PilotTurn => turn = 100, [50, 75, 100, 125, 150, 175, 200, 250, 300, 350, 400];
     PilotSpeed => speed = 100, [50, 75, 100, 110, 125, 150, 175, 200, 250, 300];
     PilotDamage => damage = 100, [25, 50, 75, 100, 125, 150, 175, 200, 250, 300, 400, 500];
+    PilotHeadshots => headshots = 0, [0, 1];
+    PilotHeadshotScale => headshot_scale = 200, [125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
     PilotReduction => reduction = 0, [0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90];
     PilotLook => look = 100, [25, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300];
     PilotAds => ads = 100, [25, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300];
@@ -972,6 +974,7 @@ pilot_settings! {
     PilotFov => fov = 62, [50, 55, 60, 62, 65, 70, 75, 80, 85, 90, 95];
     PilotDistance => distance = 100, [50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200];
     PilotShoulder => shoulder = 2, [0, 1, 2];
+    PilotNearbyHp => nearby_hp = 1, [0, 1];
     PilotShake => shake = 100, [0, 25, 50, 75, 100, 125, 150];
 }
 
@@ -997,6 +1000,8 @@ pub(crate) enum LauncherTrackbarId {
     PilotTurn,
     PilotSpeed,
     PilotDamage,
+    PilotHeadshots,
+    PilotHeadshotScale,
     PilotReduction,
     PilotLook,
     PilotAds,
@@ -1004,6 +1009,7 @@ pub(crate) enum LauncherTrackbarId {
     PilotFov,
     PilotDistance,
     PilotShoulder,
+    PilotNearbyHp,
     PilotShake,
     /// The in-game menu's Game Speed, the slider of gamemd's Game Controls
     /// (`0xBBB` control `0x529`). The profile pack leaves it out: the menu
@@ -1074,7 +1080,8 @@ impl LauncherTrackbarId {
 
     pub(crate) const fn solo_only(self) -> bool {
         matches!(self, Self::FpsRofScale | Self::FpsRangeScale | Self::PilotDamage
-            | Self::PilotSpeed | Self::PilotTurn | Self::PilotReduction | Self::PilotSteering)
+            | Self::PilotSpeed | Self::PilotTurn | Self::PilotReduction | Self::PilotSteering
+            | Self::PilotHeadshots | Self::PilotHeadshotScale)
     }
 
     const fn is_audio(self) -> bool {
@@ -1367,6 +1374,8 @@ pub(crate) const ROWS: &[Row] = {
         row!(Pilot, Slider(PilotTurn), "PilotTurn"),
         row!(Pilot, Slider(PilotSpeed), "PilotSpeed"),
         row!(Pilot, Slider(PilotDamage), "PilotDamage"),
+        row!(Pilot, Slider(PilotHeadshots), "PilotHeadshots"),
+        row!(Pilot, Slider(PilotHeadshotScale), "PilotHeadshotScale"),
         row!(Pilot, Slider(PilotReduction), "PilotReduction"),
         row!(Pilot, Slider(PilotLook), "PilotLook"),
         row!(Pilot, Slider(PilotAds), "PilotAds"),
@@ -1374,6 +1383,7 @@ pub(crate) const ROWS: &[Row] = {
         row!(Pilot, Slider(PilotFov), "PilotFov"),
         row!(Pilot, Slider(PilotDistance), "PilotDistance"),
         row!(Pilot, Slider(PilotShoulder), "PilotShoulder"),
+        row!(Pilot, Slider(PilotNearbyHp), "PilotNearbyHp"),
         row!(Pilot, Slider(PilotShake), "PilotShake"),
         row!(Controls, Checkbox(RightClickOrders), "RightClickOrders"),
         row!(Controls, Checkbox(MinimapBeacons), "MinimapBeacons"),
@@ -1615,6 +1625,8 @@ impl Default for LauncherOptionsValues {
                 PilotTuning::default().position(LauncherTrackbarId::PilotTurn),
                 PilotTuning::default().position(LauncherTrackbarId::PilotSpeed),
                 PilotTuning::default().position(LauncherTrackbarId::PilotDamage),
+                PilotTuning::default().position(LauncherTrackbarId::PilotHeadshots),
+                PilotTuning::default().position(LauncherTrackbarId::PilotHeadshotScale),
                 PilotTuning::default().position(LauncherTrackbarId::PilotReduction),
                 PilotTuning::default().position(LauncherTrackbarId::PilotLook),
                 PilotTuning::default().position(LauncherTrackbarId::PilotAds),
@@ -1622,6 +1634,7 @@ impl Default for LauncherOptionsValues {
                 PilotTuning::default().position(LauncherTrackbarId::PilotFov),
                 PilotTuning::default().position(LauncherTrackbarId::PilotDistance),
                 PilotTuning::default().position(LauncherTrackbarId::PilotShoulder),
+                PilotTuning::default().position(LauncherTrackbarId::PilotNearbyHp),
                 PilotTuning::default().position(LauncherTrackbarId::PilotShake),
                 0,
             ],

@@ -493,7 +493,7 @@ pub(crate) struct FormattedProfileSections {
     pub(crate) audio: [(&'static str, String); 7],
     pub(crate) network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
-    pub(crate) vera: [(&'static str, String); 59],
+    pub(crate) vera: [(&'static str, String); 62],
 }
 
 impl RetailOptionsLoad {
@@ -595,6 +595,7 @@ impl RetailOptionsProfile {
     pub(crate) fn apply_pilot_settings(&self, sim: &mut crate::sim::world::Simulation) {
         let p = self.pilot;
         sim.set_fps_combat_scales(self.fps_rof_percent, self.fps_range_percent);
+        sim.set_fps_headshots(p.headshots != 0, p.headshot_scale);
         sim.set_fps_drive_options(p.damage, p.speed, p.reduction, p.turn, p.steering as u8);
     }
 
@@ -796,6 +797,8 @@ impl RetailOptionsProfile {
                 (Slider::PilotTurn, "PilotTurn"),
                 (Slider::PilotSpeed, "PilotSpeed"),
                 (Slider::PilotDamage, "PilotDamage"),
+                (Slider::PilotHeadshots, "PilotHeadshots"),
+                (Slider::PilotHeadshotScale, "PilotHeadshotScale"),
                 (Slider::PilotReduction, "PilotReduction"),
                 (Slider::PilotLook, "PilotLook"),
                 (Slider::PilotAds, "PilotAds"),
@@ -803,6 +806,7 @@ impl RetailOptionsProfile {
                 (Slider::PilotFov, "PilotFov"),
                 (Slider::PilotDistance, "PilotDistance"),
                 (Slider::PilotShoulder, "PilotShoulder"),
+                (Slider::PilotNearbyHp, "PilotNearbyHp"),
                 (Slider::PilotShake, "PilotShake"),
             ] {
                 let current = slider.pilot_steps()[usize::from(self.pilot.position(slider))];
@@ -1046,6 +1050,8 @@ impl RetailOptionsProfile {
                 ("PilotTurn", self.pilot.turn.to_string()),
                 ("PilotSpeed", self.pilot.speed.to_string()),
                 ("PilotDamage", self.pilot.damage.to_string()),
+                ("PilotHeadshots", self.pilot.headshots.to_string()),
+                ("PilotHeadshotScale", self.pilot.headshot_scale.to_string()),
                 ("PilotReduction", self.pilot.reduction.to_string()),
                 ("PilotLook", self.pilot.look.to_string()),
                 ("PilotAds", self.pilot.ads.to_string()),
@@ -1053,6 +1059,7 @@ impl RetailOptionsProfile {
                 ("PilotFov", self.pilot.fov.to_string()),
                 ("PilotDistance", self.pilot.distance.to_string()),
                 ("PilotShoulder", self.pilot.shoulder.to_string()),
+                ("PilotNearbyHp", self.pilot.nearby_hp.to_string()),
                 ("PilotShake", self.pilot.shake.to_string()),
             ],
         }
@@ -2378,7 +2385,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
     #[test]
     fn pilot_settings_round_trip_and_bound_out_of_range_edits() {
         let startup = RetailStartupOptions::default();
-        let input = b"[VERA]\nPilotSteering=1\nPilotFov=900\nPilotLook=175\nPilotTurn=200\nPilotReduction=-5\nPilotShoulder=0\nPilotDamage=150\n";
+        let input = b"[VERA]\nPilotSteering=1\nPilotFov=900\nPilotLook=175\nPilotTurn=200\nPilotReduction=-5\nPilotShoulder=0\nPilotDamage=150\nPilotHeadshots=1\nPilotHeadshotScale=250\nPilotNearbyHp=0\n";
         let profile = load_snapshot(&startup, input).retained_profile;
         assert_eq!(profile.pilot.steering, 1);
         assert_eq!(profile.pilot.fov, 95);
@@ -2387,6 +2394,9 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         assert_eq!(profile.pilot.reduction, 0);
         assert_eq!(profile.pilot.shoulder, 0);
         assert_eq!(profile.pilot.damage, 150);
+        assert_eq!(profile.pilot.headshots, 1);
+        assert_eq!(profile.pilot.headshot_scale, 250);
+        assert_eq!(profile.pilot.nearby_hp, 0);
         let written = profile.transform_settings(input);
         assert_eq!(load_snapshot(&startup, &written).retained_profile.pilot, profile.pilot);
     }

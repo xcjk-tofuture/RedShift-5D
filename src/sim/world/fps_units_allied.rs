@@ -4318,6 +4318,7 @@ Warhead=SA
         // while shooting through the body center (rock_world_y) must connect.
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
             passenger: None,
+            gunner: None,
             launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),
@@ -4363,6 +4364,7 @@ Warhead=SA
 
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
             passenger: None,
+            gunner: None,
             launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),

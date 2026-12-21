@@ -364,7 +364,7 @@ impl Simulation {
             }
             (opts.damage_percent, opts.armor_percent)
         } else {
-            let opts = self.solo_drive_options();
+            let opts = self.pilot_drive_options();
             (opts.damage_percent, opts.reduction_percent)
         };
         if damage <= 0 || (power == 100 && reduction == 0) {
@@ -501,6 +501,33 @@ mod tests {
             assert!(sim.fps_bullets.is_empty());
         }
         assert_eq!(world.state_hash(),other.state_hash());
+    }
+
+    #[test]
+    fn network_pilots_strafe_in_the_view_frame_regardless_of_local_steering() {
+        use crate::sim::command::FpsInput;
+        let (mut host, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nSpeed=5\nROT=6\nTurret=yes\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n");
+        let owner = host.interner.intern("Americans");
+        host.houses.register(HouseState::new(owner, 0, None, true, 0, 10));
+        host.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        host.install_campaign_crew(owner, &[true], None, CoopOptions::default());
+        let tank = host.spawn_object("MTNK", owner, 15, 15, 0, &rules).unwrap();
+        assert!(host.apply_network_possession(0, owner, Some(tank)));
+        host.substrate.entities.get_mut(tank).unwrap().body_facing.snap(0, 0);
+        let xy = |s: &Simulation| crate::sim::movement::ground_pose::position_world_xy(
+            &s.entities().get(tank).unwrap().position);
+        let start = xy(&host);
+        let mut peer = host.clone();
+        peer.set_fps_drive_options(500, 300, 90, 400, 1);
+        for s in [&mut host, &mut peer] {
+            let input = FpsInput::Move { x: 1., z: 0., facing: 0 };
+            assert!(s.apply_network_input(0, tank, input, &rules, Some(&registry), &mut FrameEffects::empty()));
+            s.step_network_drivers(&rules, Some(&registry), &mut FrameEffects::empty());
+            assert!(xy(s)[0] > start[0] && xy(s)[1] == start[1]);
+        }
+        assert_eq!(xy(&host), xy(&peer));
+        assert_eq!(host.state_hash(), peer.state_hash());
     }
 
     #[test]
