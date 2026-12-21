@@ -1670,10 +1670,22 @@ impl Simulation {
         target_id: u64,
         rules: &RuleSet,
     ) -> Option<EngineerBuildingAction> {
+        let owner = self.substrate.entities.get(actor_id)?.owner();
+        if !control.can_order(owner) {
+            return None;
+        }
+        self.engineer_action_for_authorized_actor(actor_id, target_id, rules)
+    }
+
+    pub(super) fn engineer_action_for_authorized_actor(
+        &self,
+        actor_id: u64,
+        target_id: u64,
+        rules: &RuleSet,
+    ) -> Option<EngineerBuildingAction> {
         let actor = self.substrate.entities.get(actor_id)?;
         if actor.category() != EntityCategory::Infantry
             || !self.object_type(actor.type_ref(), rules)?.engineer
-            || !control.can_order(actor.owner())
         {
             return None;
         }
@@ -2197,6 +2209,26 @@ impl Simulation {
                 return Ok(BuildingEntryResult::default());
             }
         };
+        self.infantry_enter_admitted_building(
+            engineer_id,
+            building_id,
+            rules,
+            registry,
+            frame_effects,
+        )
+    }
+
+    /// After the walk-in or direct-control admission, both paths must raise
+    /// Entered *before* deciding whether to repair or capture. Map actions
+    /// can transfer the building (e.g. ALL07SMD) or the entrant immediately.
+    pub(super) fn infantry_enter_admitted_building(
+        &mut self,
+        engineer_id: u64,
+        building_id: u64,
+        rules: &RuleSet,
+        registry: Option<&crate::rules::overlay_types::OverlayTypeRegistry>,
+        frame_effects: &mut FrameEffects<'_>,
+    ) -> Result<BuildingEntryResult, super::FrameAdvanceError> {
         //519B3E..519B53 raises the BUILDING attachment with this Infantry
         //as actor, before the Engineer type gate. Synchronous actions may
         //change either object; reload the Infantry after returning.

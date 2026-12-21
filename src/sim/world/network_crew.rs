@@ -497,6 +497,34 @@ mod tests {
     }
 
     #[test]
+    fn remote_engineer_uses_pilot_grant_not_the_local_rts_house() {
+        use crate::sim::command::FpsInput;
+        let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[BuildingTypes]\n1=NACNST\n[NACNST]\nStrength=1000\nRepairable=yes\n",
+        );
+        let owner = world.interner.intern("Americans");
+        let local = world.interner.intern("Russians");
+        world.houses.register(HouseState::new(owner, 0, None, false, 0, 10));
+        world.houses.register(HouseState::new(local, 1, None, true, 0, 20));
+        world.session.set_current_house_for_test(Some(local));
+        world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+        // Both campaign seats address House 0, even on the remote peer.
+        world.session.install_shared_house_sources(vec![0, 0], Some(0));
+        world.install_campaign_crew(owner, &[false, true], None, CoopOptions::default());
+        assert_eq!(world.command_sender_owner(1), Some(owner));
+        let actor = world.spawn_object("ENGINEER", owner, 15, 15, 0, &rules).unwrap();
+        let yard = world.spawn_object("NACNST", owner, 16, 15, 0, &rules).unwrap();
+        world.substrate.entities.get_mut(yard).unwrap().health.set_for_test(250);
+        assert!(world.engineer_building_action(actor, yard, &rules).is_none());
+        assert!(world.apply_network_possession(1, owner, Some(actor)));
+        let input = FpsInput::Interact { target: Some(yard), cell: None, force: false };
+        assert!(world.apply_network_input(
+            1, actor, input, &rules, Some(&registry), &mut FrameEffects::empty()
+        ));
+        assert_eq!(world.entities().get(yard).unwrap().health.current(), 1000);
+    }
+
+    #[test]
     fn chrono_commando_pilot_plants_from_the_perimeter_without_firing_a_round() {
         use crate::sim::command::FpsInput;
         let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
