@@ -355,30 +355,37 @@ impl Simulation {
         true
     }
 
-    pub(crate) fn network_hero_damage(&self, attacker: u64, target: u64, damage: i32) -> i32 {
-        let Some(opts) = self.crew.options else {
-            return damage;
+    /// Apply damage modifiers once at the receiver, including a pilot's
+    /// spawned projectiles. Room options always win over personal preferences.
+    pub(crate) fn pilot_damage(&self, attacker: u64, target: u64, damage: i32) -> i32 {
+        let (power, reduction) = if let Some(opts) = self.crew.options {
+            if self.crew.heroes.is_empty() {
+                return damage;
+            }
+            (opts.damage_percent, opts.armor_percent)
+        } else {
+            let opts = self.solo_drive_options();
+            (opts.damage_percent, opts.reduction_percent)
         };
-        if damage <= 0 || self.crew.heroes.is_empty() {
+        if damage <= 0 || (power == 100 && reduction == 0) {
             return damage;
         }
-        let heroic_source = self.is_network_hero(attacker)
+        let controlled = |id| {
+            if self.network_crew_active() {
+                self.is_network_hero(id)
+            } else {
+                self.fps_controlled_entity == Some(id)
+            }
+        };
+        let heroic_source = controlled(attacker)
             || self
                 .substrate
                 .entities
                 .get(attacker)
                 .and_then(|e| e.seldom.spawn_owner_id.owner())
-                .is_some_and(|id| self.is_network_hero(id));
-        let offense = if heroic_source {
-            i64::from(opts.damage_percent)
-        } else {
-            100
-        };
-        let remaining = if self.is_network_hero(target) {
-            100 - i64::from(opts.armor_percent)
-        } else {
-            100
-        };
+                .is_some_and(controlled);
+        let offense = if heroic_source { i64::from(power) } else { 100 };
+        let remaining = if controlled(target) { 100 - i64::from(reduction) } else { 100 };
         ((i64::from(damage) * offense * remaining + 5000) / 10000).clamp(1, i64::from(i32::MAX))
             as i32
     }
@@ -658,9 +665,10 @@ mod tests {
         assert!(!world.network_pilot_candidate(2, a));
         assert!(world.network_pilot_candidate(1, b));
         assert!(!world.apply_network_possession(2, owner, Some(a)));
-        assert_eq!(world.network_hero_damage(a, enemy, 100), 125);
-        assert_eq!(world.network_hero_damage(enemy, a, 100), 80);
-        assert_eq!(world.network_hero_damage(enemy, b, 100), 100);
+        world.set_fps_drive_options(500, 300, 90, 400, 2);
+        assert_eq!(world.pilot_damage(a, enemy, 100), 125);
+        assert_eq!(world.pilot_damage(enemy, a, 100), 80);
+        assert_eq!(world.pilot_damage(enemy, b, 100), 100);
         assert_eq!(world.fps_rof_mult(), 1.5);
         assert_eq!(world.fps_range_mult(), 2.0);
         assert!(!world.apply_network_possession(1, owner, Some(b)));

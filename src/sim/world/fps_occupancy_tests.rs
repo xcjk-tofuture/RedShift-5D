@@ -356,6 +356,90 @@ fn drive_east(sim: &mut Simulation, speed: f32) {
 }
 
 #[test]
+fn fps_solo_hull_modes_preserve_manual_turns_and_scale_travel() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let id = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(id));
+    let step = |s: &mut Simulation, forward: f32, right: f32| {
+        s.set_fps_direct_move(Some((right, -forward, 0)));
+        s.step_fps_direct_control(Some(&rules), Some(&registry));
+        let unit = s.entities().get(id).unwrap();
+        (unit.body_facing.current(0), crate::sim::movement::ground_pose::position_world_xy(&unit.position))
+    };
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0x4000, 0);
+    let (idle, start) = step(&mut sim, 0., 0.);
+    let (normal, _) = step(&mut sim, 0., 1.);
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(idle, 0);
+    sim.set_fps_drive_options(100, 200, 0, 200, 1);
+    let (straight, moved) = step(&mut sim, 1., 0.);
+    assert_eq!(straight, idle, "traditional W follows the hull, not the north-facing camera");
+    assert_eq!(moved, [start[0] + 30, start[1]]);
+    sim.set_fps_drive_options(100, 100, 0, 200, 2);
+    let (turned, at) = step(&mut sim, 0., 1.);
+    assert_eq!(turned - idle, 2 * (normal - idle), "D wins over mouse aim");
+    assert_eq!(at, moved);
+    assert_eq!(step(&mut sim, 0., 0.), (idle, moved), "mouse steers even at rest");
+    sim.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+    assert_eq!(step(&mut sim, 0., 0.), (idle, moved), "local steering must not enter lockstep");
+}
+
+#[test]
+fn fps_solo_car_requires_throttle_and_directional_mode_accepts_strafe() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let id = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(id));
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0, 0);
+    let step = |s: &mut Simulation, mode, forward: f32| {
+        s.set_fps_drive_options(100, 100, 0, 100, mode);
+        s.set_fps_direct_move(Some((0.7, -forward, 0)));
+        s.step_fps_direct_control(Some(&rules), Some(&registry));
+        let tank = s.entities().get(id).unwrap();
+        (tank.body_facing.current(0), crate::sim::movement::ground_pose::position_world_xy(&tank.position))
+    };
+    let parked = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.entities().get(id).unwrap().position,
+    );
+    let (idle, start) = step(&mut sim, 3, 0.);
+    assert_eq!(start, parked);
+    assert_eq!(idle, 0);
+    let (right, forward) = step(&mut sim, 3, 0.7);
+    assert!(right > 0 && right < 0x4000);
+    let (reversed, before) = step(&mut sim, 3, -0.7);
+    assert_eq!(reversed, idle);
+    let (_, after) = step(&mut sim, 4, 0.);
+    assert!(after[0] > before[0] && after[1] == before[1]);
+    // The forward and reverse steps travel at different headings.
+    assert!(forward[1] < start[1] && before[1] > forward[1]);
+}
+
+#[test]
+fn fps_solo_damage_is_limited_to_the_controlled_actor_and_offline_play() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let pilot = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    let enemy = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        enemy, 1, None, false, 0, 20,
+    ));
+    let target = sim.spawn_object("MTNK", "Russians", 16, 12, 0, &rules).unwrap();
+    let warhead = sim.interner.intern("SA");
+    let hit = |s: &mut Simulation, from: u64, to: u64| {
+        let hp = s.entities().get(to).unwrap().health.current();
+        s.apply_fps_entity_damage(to, 40, from, None, warhead, &rules, Some(&registry), &mut FrameEffects::default());
+        hp - s.entities().get(to).unwrap().health.current()
+    };
+    sim.set_fps_drive_options(200, 100, 50, 100, 0);
+    sim.set_fps_controlled_entity(Some(pilot));
+    assert_eq!(hit(&mut sim, pilot, target), 80);
+    assert_eq!(hit(&mut sim, target, pilot), 20);
+    sim.set_fps_controlled_entity(None);
+    assert_eq!(hit(&mut sim, pilot, target), 40);
+    sim.set_fps_controlled_entity(Some(pilot));
+    sim.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+    assert_eq!(hit(&mut sim, pilot, target), 40);
+    assert_eq!(hit(&mut sim, target, pilot), 40);
+}
+
+#[test]
 fn fps_drive_reverses_along_the_tracks_and_pivots_without_strafing() {
     let (mut sim, rules, registry) = fps_shore_fixture();
     let tank = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();

@@ -1477,11 +1477,12 @@ fn commit_entity(
     // Scale the incoming packet once, before the normal armor / distance
     // path. Scripted kills, shared damage writebacks and healing stay intact.
     let mut scaled;
-    let event = if world.network_crew_active() && event.damage > 0
+    let event = if (world.network_crew_active() || world.fps_controlled_entity().is_some())
+        && event.damage > 0
         && !event.receiver_flags.ignore_defenses && event.damage_writeback.is_none()
     {
         scaled = *event;
-        scaled.damage = world.network_hero_damage(event.attacker_id, event.target_id, event.damage);
+        scaled.damage = world.pilot_damage(event.attacker_id, event.target_id, event.damage);
         &scaled
     } else {
         event

@@ -947,6 +947,38 @@ pub struct FpsInteractResult {
     pub target_damage: Option<(u64, i32, bool)>,
 }
 
+/// Local direct-control settings. They come from the player's profile, never
+/// from save files, replay records or a remote pilot's input.
+#[derive(Clone, Copy)]
+struct FpsDriveOptions {
+    damage_percent: u16,
+    speed_percent: u16,
+    reduction_percent: u16,
+    turn_percent: u16,
+    steering: HullSteering,
+}
+
+impl Default for FpsDriveOptions {
+    fn default() -> Self {
+        Self {
+            damage_percent: 100,
+            speed_percent: 100,
+            reduction_percent: 0,
+            turn_percent: 100,
+            steering: HullSteering::FollowOnForward,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HullSteering {
+    FollowOnForward,
+    Manual,
+    FollowMouse,
+    Car,
+    Directional,
+}
+
 /// The game simulation - owns all authoritative game state.
 /// `Clone` serves exactly one copy, through [`Simulation::presentation_copy`]:
 /// the world without its objects that drawing reads beside the presentation
@@ -1043,6 +1075,8 @@ pub struct Simulation {
     /// User-configurable FPS weapon-range multiplier in percent (`100` = `1.0x` vanilla Range; default `300` = `3.0x`).
     #[serde(skip)]
     pub(crate) fps_range_percent: u16,
+    #[serde(skip)]
+    fps_drive_options: FpsDriveOptions,
     /// Infantry entity queued to enter firing pose (`DoType::FireUp`) on next step.
     #[serde(skip)]
     pub(crate) fps_pending_infantry_fire: Option<u64>,
@@ -2021,6 +2055,39 @@ impl Simulation {
     pub fn set_fps_combat_scales(&mut self, rof_percent: u16, range_percent: u16) {
         self.fps_rof_percent = rof_percent.clamp(25, 1000);
         self.fps_range_percent = range_percent.clamp(50, 1000);
+    }
+
+    /// 0 = follow on W, 1 = tank, 2 = follow aim even at rest,
+    /// 3 = steer under throttle, 4 = move relative to the camera.
+    pub fn set_fps_drive_options(
+        &mut self,
+        damage_percent: u16,
+        speed_percent: u16,
+        reduction_percent: u16,
+        turn_percent: u16,
+        steering: u8,
+    ) {
+        self.fps_drive_options = FpsDriveOptions {
+            damage_percent: damage_percent.clamp(25, 500),
+            speed_percent: speed_percent.clamp(50, 300),
+            reduction_percent: reduction_percent.min(90),
+            turn_percent: turn_percent.clamp(50, 400),
+            steering: match steering {
+                1 => HullSteering::Manual,
+                2 => HullSteering::FollowMouse,
+                3 => HullSteering::Car,
+                4 => HullSteering::Directional,
+                _ => HullSteering::FollowOnForward,
+            },
+        };
+    }
+
+    fn solo_drive_options(&self) -> FpsDriveOptions {
+        if !self.network_crew_active() && self.session.game_mode().is_single_player() {
+            self.fps_drive_options
+        } else {
+            FpsDriveOptions::default()
+        }
     }
 
     pub fn fps_rof_mult(&self) -> f32 {
@@ -3470,27 +3537,45 @@ impl Simulation {
             && !effectively_airborne && cat==EntityCategory::Unit
             && self.substrate.entities.get(id).is_some_and(|unit|unit.barrel_facing.is_none()
                 && !rules.and_then(|r|self.object_type(unit.type_ref(),r)).is_some_and(|o|o.has_turret));
-        let steering = hull_drive && (manual_moving || fixed_attack) && !movement_locked;
+        let drive = self.solo_drive_options();
+        // An idle look has zero movement. A miner or aircraft returning to
+        // base supplies its own nonzero direction, which the mouse must not override.
+        let mouse_steer = drive.steering == HullSteering::FollowMouse
+            && (manual_moving || (vx == 0.0 && vz == 0.0));
+        let steering = hull_drive && (manual_moving || fixed_attack || mouse_steer) && !movement_locked;
         let (vx, vz) = if steering {
             // The existing Move record is a vector in world space. Recover
             // signed throttle and steering in the transmitted aim frame.
             // Reconstruct travel from the simulated hull, never the camera.
             let [ax, az] = Self::fps_hull_axis(aim_facing);
             let throttle = vx * ax + vz * az;
-            let steer = vz * ax - vx * az;
+            let steering_input = vz * ax - vx * az;
+            let steer = match drive.steering {
+                HullSteering::Car if throttle.abs() < 0.20 => 0.0,
+                HullSteering::Car => steering_input * throttle.signum(),
+                HullSteering::Directional => 0.0,
+                _ => steering_input,
+            };
             let unit = self.substrate.entities.get_mut(id).expect("live pilot");
             let heading = unit.body_facing.current(binary_frame);
-            // Forward throttle steers toward the transmitted aim. A/D take
-            // priority. A reversing pilot can still aim an independent turret.
-            let follow_aim = throttle >= 0.20 && steer.abs() <= 0.20;
-            let increment = u16::from(body_rot) * if speed_type == SpeedType::Track { 224 } else { 144 };
+            let follow_aim = matches!(drive.steering, HullSteering::FollowOnForward | HullSteering::FollowMouse)
+                && throttle >= 0.20 && steer.abs() <= 0.20;
+            let directional = drive.steering == HullSteering::Directional && manual_moving;
+            let base = u32::from(body_rot) * if speed_type == SpeedType::Track { 224 } else { 144 };
+            let scale = |v: u32| ((v * u32::from(drive.turn_percent) + 50) / 100) as u16;
+            let increment = scale(base);
             let heading = if steer > 0.20 {
                 heading.wrapping_add(increment)
             } else if steer < -0.20 {
                 heading.wrapping_sub(increment)
-            } else if follow_aim || fixed_attack {
-                let delta = i32::from(aim_facing.wrapping_sub(heading) as i16);
-                let limit = i32::from(increment).max(768);
+            } else if follow_aim || mouse_steer || fixed_attack || directional {
+                let goal = if directional && !fixed_attack {
+                    Self::world_dir_to_ra2_facing(vx, vz)
+                } else {
+                    aim_facing
+                };
+                let delta = i32::from(goal.wrapping_sub(heading) as i16);
+                let limit = i32::from(scale(base.max(768)));
                 heading.wrapping_add(delta.clamp(-limit,limit) as u16)
             } else {
                 heading
@@ -3506,12 +3591,27 @@ impl Simulation {
             } else {
                 throttle
             };
-            (hx * throttle, hz * throttle)
+            if directional { (vx, vz) } else { (hx * throttle, hz * throttle) }
         } else {
             (vx, vz)
         };
         let lep_per_tick =
             crate::util::fixed_math::ra2_speed_to_leptons_per_frame(raw_speed).max(10) as f32;
+        let lep_per_tick = if manual_moving && drive.speed_percent != 100 {
+            let scaled = lep_per_tick * f32::from(drive.speed_percent) / 100.0;
+            // Crush effects run on the destination cell. A speed boost must
+            // not let even a sprinting modded crusher skip an entire cell.
+            if drive.speed_percent > 100 && !effectively_airborne
+                && (crusher_cap.can_crush_units() || crusher_all_walls)
+            {
+                let limit = 255.0 / vx.hypot(vz).max(1.0);
+                scaled.min(limit.max(lep_per_tick))
+            } else {
+                scaled
+            }
+        } else {
+            lep_per_tick
+        };
         let dx_lep = if movement_locked {
             0
         } else {
@@ -3784,7 +3884,7 @@ impl Simulation {
             false
         };
 
-        let move_allowed = |xy: [i32; 2]| {
+        let point_allowed = |xy: [i32; 2]| {
             let rx = crate::util::lepton::lepton_to_cell(xy[0]);
             let ry = crate::util::lepton::lepton_to_cell(xy[1]);
             cell_walkable(rx, ry)
@@ -3796,6 +3896,26 @@ impl Simulation {
                     )
                     || fps_terrain::hull_clears_shore(cur_xy, xy, shore_is_blocked))
                 && !body_blocked_at(xy[0], xy[1])
+        };
+        let move_allowed = |xy: [i32; 2]| {
+            if manual_moving && drive.speed_percent > 100 && !effectively_airborne {
+                // Fast modded vehicles can travel several cells per tick at 3x.
+                // Check intermediate ground, walls and units before taking a step.
+                let dx = xy[0].saturating_sub(cur_xy[0]);
+                let dy = xy[1].saturating_sub(cur_xy[1]);
+                let steps = dx.unsigned_abs().max(dy.unsigned_abs()).div_ceil(64);
+                // Even Speed=100 at 3x with sprint is under five cells.
+                if steps > 20 {
+                    return false;
+                }
+                let steps = steps as i32;
+                for i in 1..steps {
+                    if !point_allowed([cur_xy[0] + dx * i / steps, cur_xy[1] + dy * i / steps]) {
+                        return false;
+                    }
+                }
+            }
+            point_allowed(xy)
         };
         let (mut best_x, mut best_y) = (cur_xy[0], cur_xy[1]);
         if moving {

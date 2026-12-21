@@ -210,6 +210,7 @@ impl Simulation {
             fps_parked_reloads: Default::default(),
             fps_rof_percent: 300,
             fps_range_percent: 300,
+            fps_drive_options: Default::default(),
             fps_pending_infantry_fire: None,
             fps_air_landed: false,
             fps_aircraft_rtb: None,
