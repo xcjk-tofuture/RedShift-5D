@@ -131,6 +131,49 @@ fn jumpjet_air_pose(phase: f32, piloted: bool) -> (f32, Mat4) {
     (bob, Mat4::IDENTITY)
 }
 
+fn unit_weapon_fx(unit: &str) -> WeaponVfxKind {
+    match unit {
+        "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST" | "SCHD" | "XCOMET"
+        | "UTNK" => WeaponVfxKind::TankCannon,
+        "FLAKT" | "HTK" | "HYD" => WeaponVfxKind::Flak,
+        "YTNK" => WeaponVfxKind::Gattling,
+        "SREF" | "DISK" => WeaponVfxKind::Prism,
+        "TTNK" | "SHK" => WeaponVfxKind::Tesla,
+        "MGTK" => WeaponVfxKind::Mirage,
+        "DESO" | "VIRUS" => WeaponVfxKind::Radiation,
+        "CLEG" | "CCOMAND" => WeaponVfxKind::Chrono,
+        "DLPH" => WeaponVfxKind::Sonic,
+        "CAOS" => WeaponVfxKind::Chaos,
+        "SUB" | "BSUB" => WeaponVfxKind::Torpedo,
+        "V3" | "DRED" | "VLAD" | "FV" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
+        _ => WeaponVfxKind::SmallArms,
+    }
+}
+
+/// Art.ini MuzzleFlash positions are screen pixels (BuildingClass::GetFLH
+/// 0x00453840). In 3D, trace inward from the side facing the target until
+/// we reach the drawn wall. Keep the projected altitude only inside the facade.
+fn garrison_muzzle(
+    cover: &crate::sim::world::FpsCover, id: u64, (lo, hi): (Vec3, Vec3),
+    projected: Vec3, target: Vec3,
+) -> Vec3 {
+    let mid = (lo + hi) * 0.5;
+    let half = (hi - lo) * 0.5;
+    let d = target - mid;
+    let out = Vec3::new(d.x, 0., d.z).normalize_or(Vec3::Z);
+    let depth = (half.x / out.x.abs().max(1e-5)).min(half.z / out.z.abs().max(1e-5));
+    let height = (projected.y - lo.y) / (hi.y - lo.y).max(0.01);
+    let first = if (0.22..=0.78).contains(&height) { height } else { 0.42 };
+    let reach = depth + 0.1;
+    for fraction in [first, 0.30, 0.60, 0.18] {
+        let start = Vec3::new(mid.x, lo.y + fraction * (hi.y - lo.y), mid.z) + out * reach;
+        if let Some(t) = cover.refine(id, start, -out, reach, 0.1, None) {
+            return (start - out * t).clamp(lo, hi);
+        }
+    }
+    Vec3::new(mid.x, lo.y + first * (hi.y - lo.y), mid.z) + out * depth
+}
+
 // The 1P camera can pitch independently of a tank's chassis. Traverse still
 // belongs to the turret. Elevate only an actual barrel about its breech, then
 // transform its calibrated outlet with the identical matrix used for drawing.
@@ -1305,22 +1348,7 @@ pub(super) fn render_3d_tactical_pass(
         return;
     };
     world_3d.vfx.set_live_fps_bullets(live_bullets);
-    let fps_unit_vfx_kind = match state.match_state.input.camera_3d.fps_unit_type_upper.as_str() {
-        "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST" | "SCHD" | "XCOMET"
-        | "UTNK" => WeaponVfxKind::TankCannon,
-        "FLAKT" | "HTK" | "HYD" => WeaponVfxKind::Flak,
-        "YTNK" => WeaponVfxKind::Gattling,
-        "SREF" | "DISK" => WeaponVfxKind::Prism,
-        "TTNK" | "SHK" => WeaponVfxKind::Tesla,
-        "MGTK" => WeaponVfxKind::Mirage,
-        "DESO" | "VIRUS" => WeaponVfxKind::Radiation,
-        "CLEG" | "CCOMAND" => WeaponVfxKind::Chrono,
-        "DLPH" => WeaponVfxKind::Sonic,
-        "CAOS" => WeaponVfxKind::Chaos,
-        "SUB" | "BSUB" => WeaponVfxKind::Torpedo,
-        "V3" | "DRED" | "VLAD" | "FV" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
-        _ => WeaponVfxKind::SmallArms,
-    };
+    let fps_unit_vfx_kind = unit_weapon_fx(&state.match_state.input.camera_3d.fps_unit_type_upper);
     for (from, to, color, is_beam) in state
         .match_state
         .input
@@ -1389,6 +1417,13 @@ pub(super) fn render_3d_tactical_pass(
         let from_visible = (!network && to_visible) || impact_fog_visible(&state.match_state.sim_runtime, from);
         let is_magnet_impact =
             ev.is_beam && ev.color[0] > 0.72 && ev.color[1] < 0.36 && ev.color[2] > 0.85;
+        let impact_kind = ev.passenger.and_then(|rider| {
+            state.match_state.sim_runtime.presentation().map(|rt| {
+                unit_weapon_fx(rt.simulation.interner().resolve(rider.infantry_type))
+            })
+        }).unwrap_or(fps_unit_vfx_kind);
+        let socketed = ev.launch_port.is_some()
+            && (ev.passenger.is_some() || (pilot.is_some() && ev.shooter_id == pilot));
         if ev.contact_only || ev.secondary_hit {
             // Contact animation and damage feedback only.
         } else if ev.sonic && from_visible {
@@ -1399,30 +1434,30 @@ pub(super) fn render_3d_tactical_pass(
             let beam_kind = if ev.is_electric {
                 WeaponVfxKind::Tesla
             } else if matches!(
-                fps_unit_vfx_kind,
+                impact_kind,
                 WeaponVfxKind::Prism
                     | WeaponVfxKind::Mirage
                     | WeaponVfxKind::Radiation
                     | WeaponVfxKind::Chrono
                     | WeaponVfxKind::Sonic
             ) {
-                fps_unit_vfx_kind
+                impact_kind
             } else {
                 WeaponVfxKind::Prism
             };
-            if pilot.is_some() && ev.shooter_id == pilot && ev.launch_port.is_some() {
+            if socketed {
                 pilot_impacts.push((ev, Some(beam_kind)));
             } else {
                 world_3d.vfx.spawn_weapon_shot_vfx(from, to, beam_kind, ev.color);
             }
         } else if to_visible {
-            if pilot.is_some() && ev.shooter_id == pilot && ev.launch_port.is_some()
+            if socketed
                 && from_visible && !ev.is_beam && !ev.sonic && !ev.missile
             {
                 pilot_impacts.push((ev, None));
             }
             if ev.is_explosive {
-                let imp_kind = match fps_unit_vfx_kind {
+                let imp_kind = match impact_kind {
                     WeaponVfxKind::Rocket
                     | WeaponVfxKind::Flak
                     | WeaponVfxKind::Prism
@@ -1432,7 +1467,7 @@ pub(super) fn render_3d_tactical_pass(
                     | WeaponVfxKind::Chrono
                     | WeaponVfxKind::Sonic
                     | WeaponVfxKind::Torpedo
-                    | WeaponVfxKind::Chaos => fps_unit_vfx_kind,
+                    | WeaponVfxKind::Chaos => impact_kind,
                     _ => WeaponVfxKind::TankCannon,
                 };
                 world_3d
@@ -1441,7 +1476,7 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 world_3d
                     .vfx
-                    .spawn_weapon_impact_vfx(to, fps_unit_vfx_kind, ev.color, ev.killed);
+                    .spawn_weapon_impact_vfx(to, impact_kind, ev.color, ev.killed);
             }
         }
         let own_hit = !network || (fps_unit_id.is_some() && ev.shooter_id == fps_unit_id);
@@ -1822,6 +1857,9 @@ pub(super) fn render_3d_tactical_pass(
     let mut structure_beam_tips: Vec<(Vec3, Vec3, bool)> = Vec::new();
     let mut rendered_entity_bounds: Vec<(u64, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     let mut fps_cover = crate::sim::world::FpsCover::default();
+    let mut passenger_ports = HashMap::new();
+    let mut garrison_bounds = HashMap::new();
+    let mut garrison_cover = crate::sim::world::FpsCover::default();
     let expand_aabb_xform =
         |bmin: &mut Vec3, bmax: &mut Vec3, m: Mat4, lmin: [f32; 3], lmax: [f32; 3]| {
             for &x in &[lmin[0], lmax[0]] {
@@ -4407,6 +4445,7 @@ pub(super) fn render_3d_tactical_pass(
                         for (index, passenger) in cargo.passengers().iter().enumerate() {
                             if let Some(port) = crate::sim::world::fps_specials_b::battle_fortress_port_vxl(index) {
                                 let point = body_mat.transform_point3(Vec3::from_array(port));
+                                passenger_ports.insert(*passenger, point);
                                 unit_muzzle_tips.insert(*passenger, (point, None, None));
                             }
                         }
@@ -5157,6 +5196,16 @@ pub(super) fn render_3d_tactical_pass(
                         )
                     };
                     if cat == EntityCategory::Structure {
+                        if entity.passenger_role.occupants_count() > 0 {
+                            garrison_bounds.insert(entity.stable_id(), (gmin, gmax));
+                            if first_voxel < voxel_draws.len() && first_mesh == mesh_draws.len()
+                                && let Some(parts) = voxel_draws[first_voxel..].iter()
+                                    .map(|(key, instance)| world_3d.cover_part(key, Mat4::from_cols_array_2d(&instance.model)))
+                                    .collect::<Option<Vec<_>>>()
+                            {
+                                garrison_cover.insert(entity.stable_id(), gmin, parts);
+                            }
+                        }
                         crate::render::world_3d_fx::push_occupied_marker(
                             &mut fx_solid_verts, gmin, gmax, ground_y_center, house_rgb, now_secs as f32,
                         );
@@ -5376,7 +5425,11 @@ pub(super) fn render_3d_tactical_pass(
                 .anim_coord(anim_id)
                 .unwrap_or_else(|| anim.world_coord());
             let type_name = interner.resolve(anim.type_id()).to_ascii_uppercase();
-            if matches!(type_name.as_str(), "CDGAS" | "GUNFIRE" | "RING1" | "GUNFIRE2") {
+            // The 3D shot already supplies the muzzle flash. The three stock
+            // OccupantAnim sprites use a 2D offset and belong only in the RTS pass.
+            if matches!(type_name.as_str(),
+                "CDGAS" | "GUNFIRE" | "RING1" | "GUNFIRE2" | "UCFLASH" | "UCCONS" | "UCINIT"
+            ) {
                 hidden_3d_effect_ids.insert(anim_id);
                 continue;
             }
@@ -5742,7 +5795,11 @@ pub(super) fn render_3d_tactical_pass(
             }
             let raw_origin = projectile_coord_to_world(projectile.launch_origin());
             let mut visual_origin = raw_origin;
-            if is_new && let Some(&tips) = unit_muzzle_tips.get(&projectile.source_id()) {
+            if is_new && let Some(&bounds) = garrison_bounds.get(&projectile.source_id()) {
+                visual_origin = garrison_muzzle(&garrison_cover, projectile.source_id(), bounds,
+                    raw_origin, projectile_coord_to_world(projectile.launch_target()));
+                world_3d.vfx.register_garrison_launch(proj_id, visual_origin - raw_origin);
+            } else if is_new && let Some(&tips) = unit_muzzle_tips.get(&projectile.source_id()) {
                 let muz = world_3d.vfx.next_muzzle(projectile.source_id(), tips);
                 visual_origin = muz;
                 world_3d
@@ -5978,20 +6035,6 @@ pub(super) fn render_3d_tactical_pass(
                     continue;
                 }
             }
-            let mut from = if let Some(&tips) = unit_muzzle_tips.get(&ev.attacker_id) {
-                world_3d.vfx.next_muzzle(ev.attacker_id, tips)
-            } else {
-                let mut f = projectile_coord_to_world(ev.fire_coord);
-                let min_fy = sample_terrain_world_y(live_terrain, f.x, f.z) + 0.14;
-                if f.y < min_fy {
-                    f.y = min_fy;
-                }
-                f
-            };
-            let min_fy_cal = sample_terrain_world_y(live_terrain, from.x, from.z) + 0.06;
-            if from.y < min_fy_cal {
-                from.y = min_fy_cal;
-            }
             let to = match ev.target {
                 crate::sim::combat::TargetKind::Entity(tid) => {
                     if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == tid) {
@@ -6012,12 +6055,30 @@ pub(super) fn render_3d_tactical_pass(
                     Vec3::new(tx, ty, tz)
                 }
             };
+            let mut from = if let Some(&bounds) = garrison_bounds.get(&ev.attacker_id) {
+                garrison_muzzle(&garrison_cover, ev.attacker_id, bounds,
+                    projectile_coord_to_world(ev.fire_coord), to)
+            } else if let Some(&tips) = unit_muzzle_tips.get(&ev.attacker_id) {
+                world_3d.vfx.next_muzzle(ev.attacker_id, tips)
+            } else {
+                let mut f = projectile_coord_to_world(ev.fire_coord);
+                let min_fy = sample_terrain_world_y(live_terrain, f.x, f.z) + 0.14;
+                if f.y < min_fy {
+                    f.y = min_fy;
+                }
+                f
+            };
+            let min_fy_cal = sample_terrain_world_y(live_terrain, from.x, from.z) + 0.06;
+            if from.y < min_fy_cal {
+                from.y = min_fy_cal;
+            }
             let wname = interner.resolve(ev.weapon_id);
             let wname_up = wname.to_ascii_uppercase();
             let wpn = rules.and_then(|r| r.weapon(wname));
             let is_mirage_ray = wname.eq_ignore_ascii_case("MirageGun")
                 || wpn.is_some_and(|w| w.warhead.as_deref().is_some_and(|wh| wh.eq_ignore_ascii_case("MirageWH")));
             let is_electric = wpn.is_some_and(|w| w.is_electric_bolt);
+            let sniper = matches!(shooter.as_str(), "SNIPE" | "VIRUS") || wname_up.starts_with("AWP");
             let is_flak_wpn = wname_up.contains("FLAK");
             let is_gat_wpn = wname_up.contains("GATTLING");
             let is_chaos_wpn = wname_up.contains("CHAOS");
@@ -6043,6 +6104,8 @@ pub(super) fn render_3d_tactical_pass(
                 WeaponVfxKind::Flak
             } else if is_gat_wpn {
                 WeaponVfxKind::Gattling
+            } else if sniper {
+                WeaponVfxKind::SmallArms
             } else if wpn.is_some_and(|w| w.damage >= 45)
                 || wname_up.contains("120MM")
                 || wname_up.contains("105MM")
@@ -6092,7 +6155,7 @@ pub(super) fn render_3d_tactical_pass(
                     || wname.eq_ignore_ascii_case("AAGattling2E")
                 {
                     [1.0, 0.68, 0.24]
-                } else if w.damage >= 45 {
+                } else if !sniper && w.damage >= 45 {
                     [1.0, 0.64, 0.18]
                 } else {
                     [1.0, 0.88, 0.40]
@@ -6377,14 +6440,19 @@ pub(super) fn render_3d_tactical_pass(
     let launch_tip = |shooter, offset| {
         pilot_launch_tip(shooter, pilot, offset, cam_state.fps_shot_count, pilot_ports)
     };
-    world_3d.vfx.follow_pilot_beams(pilot, pilot_ports);
+    // A rider always uses its own cargo port, never the pilot's viewmodel.
+    let rider_tip = |id: u64| passenger_ports.get(&id).copied();
+    world_3d.vfx.follow_pilot_beams(pilot, pilot_ports, rider_tip);
     for (ev, beam) in pilot_impacts {
-        let tip = launch_tip(ev.shooter_id, ev.launch_port);
+        let tip = ev.passenger.map(|p| rider_tip(p.id).unwrap_or(Vec3::from_array(ev.start_pos)))
+            .or_else(|| launch_tip(ev.shooter_id, ev.launch_port));
         let to = Vec3::from_array(ev.hit_pos);
         if let Some(kind) = beam {
             let from = tip.unwrap_or_else(|| Vec3::from_array(ev.start_pos));
             world_3d.vfx.spawn_weapon_shot_vfx(from, to, kind, ev.color);
-            if tip.is_some() && let (Some(id), Some(port)) = (pilot, ev.launch_port) {
+            if let Some(rider) = ev.passenger {
+                world_3d.vfx.attach_pilot_beam(rider.id, 0);
+            } else if tip.is_some() && let (Some(id), Some(port)) = (pilot, ev.launch_port) {
                 world_3d.vfx.attach_pilot_beam(id, cam_state.fps_shot_count.saturating_sub(1) + u32::from(port));
             }
         } else if let Some(from) = tip {
@@ -6414,15 +6482,17 @@ pub(super) fn render_3d_tactical_pass(
             // Keep authoritative world positions for collision, visibility and
             // flight after launch. The initial segment alone uses a local socket.
             let id = MissileTrailId::fps(b.shooter_id, b.start_pos, b.age_ticks, binary_frame);
-            let launch = launch_tip(Some(b.shooter_id), b.launch_port)
+            let raw = Vec3::from_array(b.start_pos);
+            let launch = b.passenger.map(|rider| {
+                if b.age_ticks <= 1 { rider_tip(rider.id).unwrap_or(raw) } else { raw }
+            }).or_else(|| launch_tip(Some(b.shooter_id), b.launch_port))
                 .filter(|_| b.age_ticks <= 8)
                 .map(|tip| world_3d.vfx.fps_launch_sample(id, tip, b.age_ticks));
-            let raw = Vec3::from_array(b.start_pos);
             let start = launch.map_or(raw, |(tip, _)| tip);
             // A slow round can still be inside the hull after the first tick.
             // Ease the visual offset out over the initial flight, never move
             // the collision path or rewrite the missile's actual destination.
-            let p_world = if b.age_ticks == 0 { start } else if network && launch.is_some() {
+            let p_world = if b.age_ticks == 0 { start } else if (network || b.passenger.is_some()) && launch.is_some() {
                 let reach = b.target_pos.map(|p| Vec3::from_array(p).distance(raw))
                     .unwrap_or(1.5).clamp(0.01, 1.5);
                 p_world + (start - raw) * (1.0 - p_world.distance(raw) / reach).clamp(0.0, 1.0)
@@ -6434,14 +6504,10 @@ pub(super) fn render_3d_tactical_pass(
                 vel.normalize_or(Vec3::Y)
             };
             let ptype = rules.and_then(|r| r.projectile(pname));
-            let shooter_upper = frame
-                .object(b.shooter_id)
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                .or_else(|| {
-                    sim.entities()
-                        .get(b.shooter_id)
-                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                });
+            let shooter_upper = b.passenger.map(|p| p.infantry_type)
+                .or_else(|| frame.object(b.shooter_id).map(|e| e.type_ref()))
+                .or_else(|| sim.entities().get(b.shooter_id).map(|e| e.type_ref()))
+                .map(|kind| interner.resolve(kind).to_ascii_uppercase());
             let vis_kind =
                 classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref());
             if let Some((tip, true)) = launch
@@ -6482,8 +6548,9 @@ pub(super) fn render_3d_tactical_pass(
                         let rear = p_world - m_dir * p_world.distance(start).min(0.07);
                         let fresh = world_3d.vfx.track_missile_trail(id, rear, binary_frame);
                         if (seeded || fresh)
-                            && b.age_ticks <= 1 && shooter_upper.as_deref() == Some("FV")
-                            && pname.eq_ignore_ascii_case("AAHeatSeeker2")
+                            && b.age_ticks <= 1
+                            && (b.passenger.is_some() || (shooter_upper.as_deref() == Some("FV")
+                                && pname.eq_ignore_ascii_case("AAHeatSeeker2")))
                         {
                             world_3d.vfx.spawn_weapon_muzzle_vfx(
                                 start, m_dir, WeaponVfxKind::Rocket, b.color, 0.75,
@@ -8045,6 +8112,33 @@ mod tests {
                 .collect();
             assert_eq!(seen.len(), 6);
         }
+    }
+
+    #[test]
+    fn occupied_building_uses_its_target_facing_wall_even_with_remote_sprite_offsets() {
+        let cover = crate::sim::world::FpsCover::default();
+        let bounds = (Vec3::new(10., 2., 20.), Vec3::new(13., 7., 22.));
+        let raw = Vec3::new(5., 0., 18.);
+        for target in [Vec3::new(19., 1., 19.), Vec3::new(11., 9., 4.)] {
+            let p = garrison_muzzle(&cover, 1, bounds, raw, target);
+            assert!(p.cmpge(bounds.0).all() && p.cmple(bounds.1).all());
+            assert!(if target.x > 13. { p.x == 13. } else { p.z == 20. });
+        }
+    }
+
+    #[test]
+    fn recessed_garrison_port_stops_at_the_first_solid_voxel() {
+        use crate::sim::world::{CoverGrid, FpsCover};
+        // The top floor overhangs the firing floor by one cell.
+        let lo = Vec3::new(10., 2., 20.);
+        let hi = lo + Vec3::new(3., 2., 1.);
+        let grid = CoverGrid::new(&[1, 1, 1, 1, 0, 1], [3, 2, 1], [1.; 3]).unwrap();
+        let mut cover = FpsCover::default();
+        cover.insert(7, lo, vec![grid.part(Mat4::from_translation(lo)).unwrap()]);
+        let target = Vec3::new(20., 2., 20.5);
+        let port = garrison_muzzle(&cover, 7, (lo, hi), Vec3::ZERO, target);
+        assert!((port.x - 12.).abs() < 1e-4);
+        assert!((2.0..3.0).contains(&port.y));
     }
 
     #[test]

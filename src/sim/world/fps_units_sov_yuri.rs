@@ -3662,6 +3662,9 @@ Inviso=yes\n\
         for bullet in &manual_bullets {
             let origin = glam::Vec3::from_array(bullet.start_pos);
             let velocity = glam::Vec3::from_array(bullet.vel);
+            let speed = rules.weapon("RedEye2").unwrap().speed;
+            let expected = if speed > 0 { (speed as f32 / 256.).clamp(0.2, 2.) } else { 1. };
+            assert!((velocity.length() - expected).abs() < 0.001);
             let time = (aim - origin).dot(velocity) / velocity.length_squared();
             assert!(time > 0.0);
             assert!((origin + velocity * time).distance(aim) < 0.001);

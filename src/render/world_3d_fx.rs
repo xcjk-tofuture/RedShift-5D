@@ -1271,11 +1271,15 @@ impl Vfx3dState {
         }
     }
 
-    pub(crate) fn follow_pilot_beams(&mut self, pilot: Option<u64>, tips: Option<MuzzleTips>) {
+    pub(crate) fn follow_pilot_beams(
+        &mut self, pilot: Option<u64>, tips: Option<MuzzleTips>, rider_tip: impl Fn(u64) -> Option<Vec3>,
+    ) {
         for effect in &mut self.fps_shots {
             if let Some((actor, shot)) = effect.beam_socket {
                 if let Some(tips) = tips.filter(|_| Some(actor) == pilot) {
                     effect.from = select_muzzle(tips, shot);
+                } else if let Some(port) = rider_tip(actor) {
+                    effect.from = port;
                 } else {
                     effect.beam_socket = None;
                 }
@@ -1607,6 +1611,14 @@ impl Vfx3dState {
     pub fn register_projectile_muzzle_shift(&mut self, proj_id: u64, shift: Vec3) {
         if shift.length() <= 3.0 {
             self.proj_muzzle_shift.insert(proj_id, (shift, 0.0));
+        }
+    }
+
+    // A 2D building port can be more than three cells from the facade.
+    // Only a known occupied building may bypass the ordinary offset guard.
+    pub(crate) fn register_garrison_launch(&mut self, id: u64, shift: Vec3) {
+        if shift.is_finite() {
+            self.proj_muzzle_shift.insert(id, (shift, 0.0));
         }
     }
 

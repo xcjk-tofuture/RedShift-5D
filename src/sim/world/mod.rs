@@ -643,12 +643,27 @@ fn fps_sonic_intersection(
     Some((along - reach).max(0.0))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PassengerMuzzle {
+    pub id: u64,
+    pub infantry_type: InternedId,
+}
+
+fn guided_speed(weapon: &crate::rules::weapon_type::WeaponType) -> f32 {
+    if weapon.speed > 0 { (weapon.speed as f32 / 256.0).clamp(0.20, 2.0) } else { 1.0 }
+}
+
+const SNIPER_SPEED: f32 = 9.5;
+const INFANTRY_ROUND_SPEED: f32 = 4.4;
+
 /// Live 3D projectile fired in standalone FPS mode (unhashed, non-serialized).
 #[derive(Debug, Clone)]
 pub struct FpsBullet {
     /// Presentation only. Offset from the trigger's active barrel. Passengers
     /// and non-gun attacks must retain their own world coordinates.
     pub launch_port: Option<u8>,
+    /// Visual source only. The hull remains the damage owner and collision exclusion.
+    pub passenger: Option<PassengerMuzzle>,
     pub shooter_id: u64,
     pub shooter_house: Option<InternedId>,
     pub shooter_owner: InternedId,
@@ -883,8 +898,10 @@ pub(crate) struct FpsAircraftRtbState {
 /// Resolved 3D impact emitted when an FPS bullet strikes a target, building, or terrain.
 #[derive(Debug, Clone, Copy)]
 pub struct FpsImpactEvent {
-    /// Only direct rounds resolved on the first step need a launch segment.
+    /// Only first-step impacts need a launch segment. Rider sockets have one outlet.
     pub launch_port: Option<u8>,
+    /// Visual source only. The hull remains the damage owner and collision exclusion.
+    pub passenger: Option<PassengerMuzzle>,
     /// Presentation only. A shared battlefield does not share pilot scores.
     pub shooter_id: Option<u64>,
     pub contact_only: bool,
@@ -4104,6 +4121,7 @@ impl Simulation {
                     );
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        passenger: None,
                         launch_port: None,
                         shooter_id: self.fps_controlled_entity,
                         contact_only: false,
@@ -4975,9 +4993,7 @@ impl Simulation {
                 || cell_spread > 0.2
                 || (!is_sniper && raw_dmg >= 65));
         // WeaponType.speed has already undergone ReadSpeed (e.g. 40 -> 102 leptons/tick).
-        let missile_speed = weapon.map_or(1.0, |w| if w.speed > 0 {
-            (w.speed as f32 / 256.0).clamp(0.20, 2.0)
-        } else { 1.0 });
+        let missile_speed = weapon.map_or(1.0, guided_speed);
         let range_mult = self.fps_range_mult();
         let vanilla_range_cells = weapon.map_or(5.0_f32, |w| {
             ((w.range_leptons.max(256) as f32) / 256.0).max(1.5)
@@ -5134,7 +5150,7 @@ impl Simulation {
             )
         } else if is_sniper {
             // Sniper / Virus: ultra-fast pinpoint rifle shot with zero drop
-            let speed = 9.5_f32;
+            let speed = SNIPER_SPEED;
             let ticks = (effective_range_cells / speed).ceil().clamp(1.0, 240.0) as u16;
             (
                 [dir[0] * speed, dir[1] * speed, dir[2] * speed],
@@ -5173,7 +5189,7 @@ impl Simulation {
             let spd = if is_gattling_unit {
                 4.6_f32 + (gat_stage as f32) * 0.75
             } else {
-                4.4_f32
+                INFANTRY_ROUND_SPEED
             };
             let ticks = (effective_range_cells / spd).ceil().clamp(1.0, 240.0) as u16;
             (
@@ -5246,6 +5262,7 @@ impl Simulation {
             origin_xyz
         };
         let mut primary = FpsBullet {
+            passenger: None,
             launch_port: (!is_melee && !is_repair && !is_kirov && !is_beag_bomb
                 && !is_ballistic_missile && !is_torpedo).then_some(0),
             shooter_id,
@@ -5370,11 +5387,9 @@ impl Simulation {
             return 0;
         };
         let shooter_owner = transport.owner();
-        let logical_shooter_owner = if self.fps_controlled_entity == Some(shooter_id) {
-            self.fps_damage_owner(shooter_owner)
-        } else {
-            shooter_owner
-        };
+        let lock = self.fps_open_topped_last_aim
+            .filter(|(hull, ..)| *hull == shooter_id && aim_world_hint.is_none())
+            .and_then(|(_, _, _, _, id)| id);
         let shots = fps_specials_b::fps_open_topped_passenger_shots(
             self,
             shooter_id,
@@ -5389,142 +5404,116 @@ impl Simulation {
             origin_xyz[1] + dir[1] * 24.0,
             origin_xyz[2] + dir[2] * 24.0,
         ]);
-        let rof_mult = self.fps_rof_mult();
-        let range_mult = self.fps_range_mult();
-        let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
-        let mut fired = 0_usize;
+        let mut fired = 0;
         for shot in shots {
-            if self
-                .fps_passenger_cooldowns
-                .get(&shot.passenger_id)
-                .copied()
-                .unwrap_or(0)
-                > 0
+            if self.fps_passenger_cooldowns.get(&shot.passenger_id).copied().unwrap_or(0) == 0
+                && self.fire_passenger_round(shooter_id, shooter_owner, shot, converge_pt, lock, force_fire, rules)
             {
-                continue;
+                fired += 1;
             }
-            let pax_vet = self
-                .substrate
-                .entities
-                .get(shot.passenger_id)
-                .map_or(crate::sim::combat::veterancy::VeterancyRank::Rookie, |p| {
-                    p.veterancy.rank_kind()
-                });
-            let base_cd = ((f32::from(shot.rof_ticks.max(1))) / rof_mult)
-                .round()
-                .clamp(1.0, 240.0);
-            let pax_cd = match pax_vet {
-                crate::sim::combat::veterancy::VeterancyRank::Elite => {
-                    (base_cd * 0.65).round().clamp(1.0, 240.0) as u16
-                }
-                crate::sim::combat::veterancy::VeterancyRank::Veteran => {
-                    (base_cd * 0.80).round().clamp(1.0, 240.0) as u16
-                }
-                crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cd as u16,
-            };
-            self.fps_passenger_cooldowns
-                .insert(shot.passenger_id, pax_cd.max(1));
-
-            let origin = shot.origin;
-            if self.is_network_hero(shooter_id)
-                && let Some(report) = rules.weapon(&shot.weapon_name).and_then(|w| w.report_item(0))
-            {
-                self.pilot_report_at(report, origin, rules);
-            }
-            let dx = converge_pt[0] - origin[0];
-            let dy = converge_pt[1] - origin[1];
-            let dz = converge_pt[2] - origin[2];
-            let c_len = (dx * dx + dy * dy + dz * dz).sqrt();
-            let shot_dir = if c_len > 0.25 {
-                [dx / c_len, dy / c_len, dz / c_len]
-            } else {
-                dir
-            };
-            let effective_range = ((shot.range_cells.max(2.0) + range_bonus) * range_mult).clamp(2.0, 160.0);
-            // Deployed GGI (`RedEye2`) and other passenger missiles curve in
-            // from a launch flare just like the hull-fired versions.
-            let pax_homing = !shot.is_beam
-                && !shot.is_electric
-                && fps_is_homing_projectile(&shot.projectile_name, &shot.weapon_name);
-            let speed = if shot.is_beam || shot.is_electric {
-                effective_range
-            } else if pax_homing {
-                3.6_f32
-            } else {
-                3.4_f32
-            };
-            let ticks = if shot.is_beam || shot.is_electric {
-                1_u16
-            } else {
-                (effective_range / speed).ceil().clamp(1.0, 240.0) as u16
-            };
-            let pax_dmg = match pax_vet {
-                crate::sim::combat::veterancy::VeterancyRank::Elite => (shot.damage * 145) / 100,
-                crate::sim::combat::veterancy::VeterancyRank::Veteran => (shot.damage * 120) / 100,
-                crate::sim::combat::veterancy::VeterancyRank::Rookie => shot.damage,
-            };
-            let is_missile_shot = shot.cell_spread > 0.2
-                || pax_dmg >= 65
-                || shot.projectile_name.contains("Seeker")
-                || shot.projectile_name.contains("Missile")
-                || pax_homing;
-            let launch_flare = if pax_homing && aim_world_hint.is_none() { 0.60 } else { 0.0 };
-            let warhead_id = self.interner.intern(&shot.warhead_name);
-            self.fps_bullets.push(FpsBullet {
-                launch_port: None,
-                shooter_id,
-                shooter_house: Some(shooter_owner),
-                shooter_owner,
-                logical_shooter_owner,
-                start_pos: origin,
-                pos: origin,
-                vel: [
-                    shot_dir[0] * speed,
-                    shot_dir[1] * speed + launch_flare,
-                    shot_dir[2] * speed,
-                ],
-                projectile_name: shot.projectile_name,
-                damage: pax_dmg,
-                warhead_name: shot.warhead_name,
-                warhead_id,
-                color: shot.color,
-                is_beam: shot.is_beam,
-                is_sonic: false,
-                is_electric: shot.is_electric,
-                is_prism: false,
-                is_dog_bite: false,
-                melee_kind: None,
-                is_repair: false,
-                is_explosive: is_missile_shot,
-                force_fire,
-                cell_spread: shot.cell_spread,
-                gravity: 0.0,
-                ticks_left: ticks,
-                max_range_sq: effective_range * effective_range,
-                target_id: if pax_homing && aim_world_hint.is_none() {
-                    self.fps_open_topped_last_aim
-                        .filter(|(hull, ..)| *hull == shooter_id)
-                        .and_then(|(_, _, _, _, id)| id)
-                } else {
-                    None
-                },
-                target_pos: Some(converge_pt),
-                homing_turn_rad: if pax_homing { 0.30 } else { 0.0 },
-                climb_ticks: if pax_homing { 3 } else { 0 },
-                cruise_speed: if pax_homing {
-                    ((shot_dir[0] * speed).powi(2)
-                        + (shot_dir[1] * speed + launch_flare).powi(2)
-                        + (shot_dir[2] * speed).powi(2))
-                    .sqrt()
-                } else {
-                    0.0
-                },
-                age_ticks: 0,
-                proximity_fuse: 0.0,
-            });
-            fired += 1;
         }
         fired
+    }
+
+    /// Both trigger and guard fire use the rider's weapon. Re-sample each port
+    /// at launch; a moving hull must never drag a round already in flight.
+    fn fire_passenger_round(
+        &mut self,
+        shooter_id: u64,
+        shooter_owner: InternedId,
+        shot: fps_specials_b::FpsOpenToppedShot,
+        aim: [f32; 3],
+        target: Option<u64>,
+        force_fire: bool,
+        rules: &RuleSet,
+    ) -> bool {
+        use crate::sim::combat::veterancy::VeterancyRank;
+        use glam::Vec3;
+        let Some(rider) = self.substrate.entities.get(shot.passenger_id) else { return false };
+        let Some(weapon) = rules.weapon(&shot.weapon_name) else { return false };
+        let passenger = PassengerMuzzle { id: shot.passenger_id, infantry_type: rider.type_ref() };
+        let pax_vet = rider.veterancy.rank_kind();
+        let sniper = matches!(self.interner.resolve(passenger.infantry_type), "SNIPE" | "VIRUS");
+        let delta = Vec3::from_array(aim) - Vec3::from_array(shot.origin);
+        let Some(direction) = delta.try_normalize() else { return false };
+        let distance = delta.length();
+        let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
+        let range = ((shot.range_cells.max(2.0) + range_bonus) * self.fps_range_mult()).clamp(2., 160.);
+        let guided = !shot.is_beam && fps_is_homing_projectile(&shot.projectile_name, &shot.weapon_name);
+        let speed = if shot.is_beam { range } else if guided {
+            guided_speed(weapon)
+        } else if sniper { SNIPER_SPEED } else { INFANTRY_ROUND_SPEED };
+        let mut vel = direction * speed;
+        // Unlocked shots must intersect the exact reticle point. Only a tracked
+        // missile gets the oblique launch of a deployed infantry launcher.
+        if guided && target.is_some() {
+            vel.y += (speed * 0.38).min(0.40) * ((distance - 2.5) / 8.).clamp(0., 1.);
+        }
+        let ticks = (range / speed).ceil() + if guided { 2. } else { 0. };
+        let damage = match pax_vet {
+            VeterancyRank::Elite => shot.damage * 145 / 100,
+            VeterancyRank::Veteran => shot.damage * 120 / 100,
+            VeterancyRank::Rookie => shot.damage,
+        };
+        let rof_mult = self.fps_rof_mult();
+        let base_cd = ((f32::from(shot.rof_ticks.max(1))) / rof_mult)
+            .round()
+            .clamp(1.0, 240.0);
+        let pax_cd = match pax_vet {
+            VeterancyRank::Elite => {
+                (base_cd * 0.65).round().clamp(1.0, 240.0) as u16
+            }
+            VeterancyRank::Veteran => {
+                (base_cd * 0.80).round().clamp(1.0, 240.0) as u16
+            }
+            VeterancyRank::Rookie => base_cd as u16,
+        };
+        self.fps_passenger_cooldowns
+            .insert(shot.passenger_id, pax_cd.max(1));
+
+        if self.is_network_hero(shooter_id) && let Some(report) = weapon.report_item(0) {
+            self.pilot_report_at(report, shot.origin, rules);
+        }
+        let warhead_id = self.interner.intern(&shot.warhead_name);
+        self.fps_bullets.push(FpsBullet {
+            passenger: Some(passenger),
+            launch_port: None,
+            shooter_id,
+            shooter_house: Some(shooter_owner),
+            shooter_owner,
+            logical_shooter_owner: if self.fps_controlled_entity == Some(shooter_id) {
+                self.fps_damage_owner(shooter_owner)
+            } else { shooter_owner },
+            start_pos: shot.origin,
+            pos: shot.origin,
+            vel: vel.to_array(),
+            projectile_name: shot.projectile_name,
+            damage,
+            warhead_name: shot.warhead_name,
+            warhead_id,
+            color: shot.color,
+            is_beam: shot.is_beam,
+            is_sonic: weapon.is_sonic,
+            is_electric: shot.is_electric,
+            is_prism: false,
+            is_dog_bite: false,
+            melee_kind: None,
+            is_repair: false,
+            is_explosive: guided || (!shot.is_beam && !sniper && (shot.cell_spread > 0.2 || damage >= 65)),
+            force_fire,
+            cell_spread: if sniper { 0.0 } else { shot.cell_spread },
+            gravity: 0.0,
+            ticks_left: ticks.clamp(1., 240.) as u16,
+            max_range_sq: range * range,
+            target_id: target,
+            target_pos: Some(aim),
+            homing_turn_rad: if !guided { 0. } else if distance > 9. { 0.36 } else { 0.52 },
+            climb_ticks: if !guided { 0 } else if distance > 9.5 { 3 } else if distance > 5.5 { 2 } else { 1 },
+            cruise_speed: if guided { vel.length().max(0.5) } else { 0. },
+            age_ticks: 0,
+            proximity_fuse: 0.0,
+        });
+        true
     }
 
     /// Autonomous guard fire for passengers embarked inside an `OpenTopped=yes`
@@ -5549,7 +5538,6 @@ impl Simulation {
             return;
         }
         let shooter_owner = transport.owner();
-        let logical_shooter_owner = self.fps_damage_owner(shooter_owner);
         let t_loc = crate::sim::movement::ground_pose::object_location(
             transport,
             self.resolved_terrain.as_ref(),
@@ -5561,16 +5549,16 @@ impl Simulation {
         let air_shots =
             fps_specials_b::fps_open_topped_passenger_shots(self, transport_id, true, rules);
         let range_mult = self.fps_range_mult();
-        let rof_mult = self.fps_rof_mult();
         let range_bonus = f32::from(rules.garrison_rules.open_topped_range_bonus.max(0) as i16);
-        let mut queued_bullets = Vec::new();
-        let mut new_cooldowns = Vec::new();
         for g_shot in ground_shots {
             let pid = g_shot.passenger_id;
             if self.fps_passenger_cooldowns.get(&pid).copied().unwrap_or(0) > 0 {
                 continue;
             }
-            let a_shot = air_shots.iter().find(|s| s.passenger_id == pid).cloned();
+            let a_shot = air_shots.iter().find(|s| s.passenger_id == pid)
+                .filter(|s| rules.projectile(&s.projectile_name).is_some_and(|p| p.aa))
+                .cloned();
+            let ground_capable = rules.projectile(&g_shot.projectile_name).is_none_or(|p| p.ag);
             let g_range = (g_shot.range_cells.max(2.0) + range_bonus) * range_mult;
             let a_range = a_shot
                 .as_ref()
@@ -5634,7 +5622,7 @@ impl Simulation {
                         continue;
                     }
                     ash
-                } else if dist <= g_range {
+                } else if ground_capable && dist <= g_range {
                     &g_shot
                 } else {
                     continue;
@@ -5657,116 +5645,10 @@ impl Simulation {
             } else {
                 g_shot
             };
-            let pax_vet = self
-                .substrate
-                .entities
-                .get(pid)
-                .map_or(crate::sim::combat::veterancy::VeterancyRank::Rookie, |p| {
-                    p.veterancy.rank_kind()
-                });
-            let base_cd = ((f32::from(shot.rof_ticks.max(1))) / rof_mult)
-                .round()
-                .clamp(1.0, 240.0);
-            let pax_cd = match pax_vet {
-                crate::sim::combat::veterancy::VeterancyRank::Elite => {
-                    (base_cd * 0.65).round().clamp(1.0, 240.0) as u16
-                }
-                crate::sim::combat::veterancy::VeterancyRank::Veteran => {
-                    (base_cd * 0.80).round().clamp(1.0, 240.0) as u16
-                }
-                crate::sim::combat::veterancy::VeterancyRank::Rookie => base_cd as u16,
-            };
-            new_cooldowns.push((pid, pax_cd.max(1)));
-            let origin = shot.origin;
-            if self.is_network_hero(transport_id)
-                && let Some(report) = rules.weapon(&shot.weapon_name).and_then(|w| w.report_item(0))
-            {
-                self.pilot_report_at(report, origin, rules);
-            }
-            let dx = target_pt[0] - origin[0];
-            let dy = target_pt[1] - origin[1];
-            let dz = target_pt[2] - origin[2];
-            let dlen = (dx * dx + dy * dy + dz * dz).sqrt().max(0.05);
-            let s_dir = [dx / dlen, dy / dlen, dz / dlen];
-            let effective_range = ((shot.range_cells.max(2.0) + range_bonus) * range_mult).clamp(2.0, 160.0);
-            let pax_homing = !shot.is_beam
-                && !shot.is_electric
-                && fps_is_homing_projectile(&shot.projectile_name, &shot.weapon_name);
-            let speed = if shot.is_beam || shot.is_electric {
-                effective_range
-            } else if pax_homing {
-                3.6_f32
-            } else {
-                3.4_f32
-            };
-            let ticks = if shot.is_beam || shot.is_electric {
-                1_u16
-            } else {
-                (effective_range / speed).ceil().clamp(1.0, 240.0) as u16
-            };
-            let pax_dmg = match pax_vet {
-                crate::sim::combat::veterancy::VeterancyRank::Elite => (shot.damage * 145) / 100,
-                crate::sim::combat::veterancy::VeterancyRank::Veteran => (shot.damage * 120) / 100,
-                crate::sim::combat::veterancy::VeterancyRank::Rookie => shot.damage,
-            };
-            let is_missile_shot = shot.cell_spread > 0.2
-                || pax_dmg >= 65
-                || shot.projectile_name.contains("Seeker")
-                || shot.projectile_name.contains("Missile")
-                || pax_homing;
-            let launch_flare = if pax_homing { 0.60 } else { 0.0 };
-            let warhead_id = self.interner.intern(&shot.warhead_name);
-            queued_bullets.push(FpsBullet {
-                launch_port: None,
-                shooter_id: transport_id,
-                shooter_house: Some(shooter_owner),
-                shooter_owner,
-                logical_shooter_owner,
-                start_pos: origin,
-                pos: origin,
-                vel: [
-                    s_dir[0] * speed,
-                    s_dir[1] * speed + launch_flare,
-                    s_dir[2] * speed,
-                ],
-                projectile_name: shot.projectile_name,
-                damage: pax_dmg,
-                warhead_name: shot.warhead_name,
-                warhead_id,
-                color: shot.color,
-                is_beam: shot.is_beam,
-                is_sonic: false,
-                is_electric: shot.is_electric,
-                is_prism: false,
-                is_dog_bite: false,
-                melee_kind: None,
-                is_repair: false,
-                is_explosive: is_missile_shot,
-                force_fire: false,
-                cell_spread: shot.cell_spread,
-                gravity: 0.0,
-                ticks_left: ticks,
-                max_range_sq: effective_range * effective_range,
-                target_id: Some(target_uid),
-                target_pos: Some(target_pt),
-                homing_turn_rad: if pax_homing { 0.30 } else { 0.0 },
-                climb_ticks: if pax_homing { 3 } else { 0 },
-                cruise_speed: if pax_homing {
-                    ((s_dir[0] * speed).powi(2)
-                        + (s_dir[1] * speed + launch_flare).powi(2)
-                        + (s_dir[2] * speed).powi(2))
-                    .sqrt()
-                } else {
-                    0.0
-                },
-                age_ticks: 0,
-                proximity_fuse: 0.0,
-            });
+            self.fire_passenger_round(
+                transport_id, shooter_owner, shot, target_pt, Some(target_uid), false, rules,
+            );
         }
-        for (pid, cd) in new_cooldowns {
-            self.fps_passenger_cooldowns.insert(pid, cd);
-        }
-        self.fps_bullets.extend(queued_bullets);
     }
 
     /// Live 3D FPS projectiles currently in flight (read-only for presentation).
@@ -5996,6 +5878,7 @@ impl Simulation {
             target_id.map_or((0, 0), |id| self.fps_target_meta(id, rules));
         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
         self.fps_impact_events.push(FpsImpactEvent {
+            passenger: None,
             launch_port: None,
             shooter_id: self.fps_controlled_entity,
             contact_only: false,
@@ -6363,6 +6246,7 @@ impl Simulation {
                 let (t_val, t_kind) = self.fps_target_meta(tid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    passenger: None,
                     launch_port: None,
                     shooter_id: self.fps_controlled_entity,
                     contact_only: false,
@@ -6743,6 +6627,7 @@ impl Simulation {
                 let (fid_val, fid_kind) = self.fps_target_meta(fid, rules);
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    passenger: None,
                     launch_port: None,
                     shooter_id: self.fps_controlled_entity,
                     contact_only: false,
@@ -6803,6 +6688,7 @@ impl Simulation {
                     let (under_val, under_kind) = self.fps_target_meta(*under_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        passenger: None,
                         launch_port: None,
                         shooter_id: self.fps_controlled_entity,
                         contact_only: false,
@@ -6854,6 +6740,7 @@ impl Simulation {
                     let (bld_val, bld_kind) = self.fps_target_meta(bld_id, rules);
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
+                        passenger: None,
                         launch_port: None,
                         shooter_id: self.fps_controlled_entity,
                         contact_only: false,
@@ -7731,6 +7618,7 @@ impl Simulation {
                     .map_or(0, |e| e.health.current().max(0));
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
+                    passenger: None,
                     launch_port: None,
                     shooter_id: Some(b.shooter_id),
                     contact_only: false,
@@ -8084,6 +7972,7 @@ impl Simulation {
                             let (s_val, s_kind) = self.fps_target_meta(eid, rules);
                             self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                             self.fps_impact_events.push(FpsImpactEvent {
+                                passenger: None,
                                 launch_port: None,
                                 shooter_id: Some(b.shooter_id),
                                 contact_only: b.melee_kind.is_some(),
@@ -8275,7 +8164,8 @@ impl Simulation {
 
                 self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                 self.fps_impact_events.push(FpsImpactEvent {
-                    launch_port: b.launch_port.filter(|_| b.age_ticks <= 1),
+                    passenger: b.passenger,
+                    launch_port: b.launch_port.or(b.passenger.map(|_| 0)).filter(|_| b.age_ticks <= 1),
                     shooter_id: Some(b.shooter_id),
                     contact_only: b.melee_kind.is_some(),
                     secondary_hit: mind_control,
@@ -8386,6 +8276,7 @@ impl Simulation {
                         ));
                         self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                         self.fps_impact_events.push(FpsImpactEvent {
+                            passenger: None,
                             launch_port: None,
                             shooter_id: Some(b.shooter_id),
                             contact_only: false,
@@ -8465,7 +8356,8 @@ impl Simulation {
                     }
                     self.fps_impact_seq = self.fps_impact_seq.wrapping_add(1);
                     self.fps_impact_events.push(FpsImpactEvent {
-                        launch_port: b.launch_port.filter(|_| b.age_ticks <= 1),
+                        passenger: b.passenger,
+                        launch_port: b.launch_port.or(b.passenger.map(|_| 0)).filter(|_| b.age_ticks <= 1),
                         shooter_id: Some(b.shooter_id),
                         contact_only: b.melee_kind.is_some(),
                         secondary_hit: mind_control,
