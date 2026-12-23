@@ -23,7 +23,7 @@
 use glam::Vec3;
 
 use crate::app::AppState;
-use crate::app::input::{camera_3d, control_modes, entity_pick};
+use crate::app::input::{camera_3d, control_modes};
 use crate::app::match_runtime::sim_tick::screen_point_to_world_cell;
 use crate::app::presentation::frame::PresentationFrame;
 use crate::app::presentation::target_lines::TacticalViewport;
@@ -120,7 +120,8 @@ pub(super) fn pending_preview(state: &AppState) -> Option<OrderMarker> {
                 .and_then(|(rx, ry, _)| terrain_cell(state, rx, ry)),
         )
     } else {
-        let entity = entity_pick::cursor_hover_object(state)
+        let entity = crate::app::input::cursor::CursorTargets::read(state)
+            .hover
             .and_then(|hover| hover.techno())
             .map(|target| target.stable_id);
         let (rx, ry) = screen_point_to_world_cell(state, cursor_x, cursor_y);

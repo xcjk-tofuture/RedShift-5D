@@ -321,8 +321,11 @@ fn may_pick(span: crate::app::presentation::display_members::ScreenSpan, x: f32,
 /// world's, so the pick asks only the objects near the cursor.
 pub(crate) fn cursor_hover_object(state: &crate::app::AppState) -> Option<HoverObject> {
     let host = &state.match_state.sim_runtime;
+    if host.is_lent() {
+        return None;
+    }
     let sim = &host.runtime()?.simulation;
-    let frame = (!host.is_lent()).then(|| host.frame()).flatten();
+    let frame = host.frame();
     let owner = crate::app::input::commands::preferred_local_owner_name(state)?;
     let (world_x, world_y) = crate::app::match_runtime::sim_tick::screen_point_to_world(
         state,

@@ -1462,7 +1462,7 @@ pub(super) fn append_3d_tactical_aids(
     let cursor_x = state.match_state.input.cursor_x;
     let cursor_y = state.match_state.input.cursor_y;
     let hover_obj = if !fps_active {
-        crate::app::input::entity_pick::cursor_hover_object(state)
+        crate::app::input::cursor::CursorTargets::read(state).hover
     } else {
         None
     };
