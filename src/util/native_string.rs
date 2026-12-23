@@ -51,6 +51,179 @@ pub fn decode_widened_utf8(text: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(bytes).expect("checked as UTF-8 above"))
 }
 
+/// VERA: decode widened map metadata text (`[Basic] Name`, `Author`,
+/// `Briefing`, and PKT `DescriptionText`).
+///
+/// Prefers valid UTF-8 (matching [`decode_widened_utf8`]), then on Windows
+/// decodes legacy CJK multibyte strings (such as GBK/CP936 saved by FinalAlert
+/// or Chinese map editors) strictly via `MB_ERR_INVALID_CHARS` while leaving
+/// isolated Western European CP1252 bytes (`Défense`, `Françaisé`, `Høyde`)
+/// untouched.
+pub fn decode_widened_map_text(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    let bytes = narrow_widened(text);
+    if let Some(decoded) = try_decode_utf8_or_truncated(&bytes) {
+        return Cow::Owned(decoded);
+    }
+    #[cfg(windows)]
+    if let Some(decoded) = try_decode_cjk_multibyte(&bytes) {
+        return Cow::Owned(decoded);
+    }
+    Cow::Borrowed(text)
+}
+
+fn try_decode_utf8_or_truncated(bytes: &[u8]) -> Option<String> {
+    let valid_len = match std::str::from_utf8(bytes) {
+        Ok(s) => return (!s.is_ascii()).then(|| s.to_owned()),
+        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+        Err(_) => return None,
+    };
+    let prefix = &bytes[..valid_len];
+    if prefix.is_ascii() {
+        return None;
+    }
+    std::str::from_utf8(prefix).ok().map(str::to_owned)
+}
+
+#[cfg(windows)]
+fn try_decode_cjk_multibyte(bytes: &[u8]) -> Option<String> {
+    if let Some(decoded) = try_decode_cjk_slice(bytes) {
+        return Some(decoded);
+    }
+    // `read_name` cuts buffers by raw byte length, which can split a 2-byte
+    // CJK character at the end and leave a single dangling lead byte.
+    let (&last, prefix) = bytes.split_last()?;
+    if (0x81..=0xFE).contains(&last) {
+        return try_decode_cjk_slice(prefix);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn try_decode_cjk_slice(bytes: &[u8]) -> Option<String> {
+    if !looks_like_cjk_multibyte(bytes) {
+        return None;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetACP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            narrow: *const u8,
+            narrow_len: i32,
+            wide: *mut u16,
+            wide_len: i32,
+        ) -> i32;
+    }
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+    let narrow_len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: GetACP takes no arguments and has no preconditions.
+    let acp = unsafe { GetACP() };
+    let mut code_pages = [0u32; 2];
+    let mut cp_count = 0usize;
+    if matches!(acp, 936 | 950 | 932 | 949) {
+        code_pages[cp_count] = acp;
+        cp_count += 1;
+    }
+    if acp != 936 {
+        code_pages[cp_count] = 936;
+        cp_count += 1;
+    }
+
+    for &cp in &code_pages[..cp_count] {
+        // SAFETY: sizing call reads `bytes`; conversion call writes an
+        // exactly-sized initialized `Vec<u16>`.
+        unsafe {
+            let wide_len = MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                narrow_len,
+                std::ptr::null_mut(),
+                0,
+            );
+            if wide_len <= 0 {
+                continue;
+            }
+            let mut wide = vec![0u16; wide_len as usize];
+            if MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                narrow_len,
+                wide.as_mut_ptr(),
+                wide_len,
+            ) <= 0
+            {
+                continue;
+            }
+            let Ok(decoded) = String::from_utf16(&wide) else {
+                continue;
+            };
+            if is_plausible_cjk_text(&decoded) {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn looks_like_cjk_multibyte(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut has_high_pair = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+            continue;
+        }
+        if !(0x81..=0xFE).contains(&b) {
+            return false;
+        }
+        let Some(&trail) = bytes.get(i + 1) else {
+            return false;
+        };
+        if !(0x40..=0xFE).contains(&trail) || trail == 0x7F {
+            return false;
+        }
+        if trail >= 0x80 {
+            has_high_pair = true;
+        }
+        i += 2;
+    }
+    has_high_pair
+}
+
+#[cfg(windows)]
+fn is_plausible_cjk_text(text: &str) -> bool {
+    let mut saw_cjk = false;
+    for c in text.chars() {
+        if c == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&c) || ('\u{0080}'..='\u{009F}').contains(&c) {
+            return false;
+        }
+        if matches!(
+            c,
+            '\u{3000}'..='\u{303F}'
+                | '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{FF00}'..='\u{FFEF}'
+                | '\u{2000}'..='\u{206F}'
+                | '\u{00B7}'
+        ) {
+            saw_cjk = true;
+        }
+    }
+    saw_cjk
+}
+
 /// `f` applied to `text` with its ASCII letters upper-cased, as
 /// `str::to_ascii_uppercase` gives: borrowed when no letters need folding,
 /// otherwise built on the stack when it fits. For keys

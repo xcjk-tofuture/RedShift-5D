@@ -189,6 +189,7 @@ struct Answers {
     gattling_value: i32,
     miner_cargo: Option<(i32, i32, i32)>,
     parasite_eater: Option<u64>,
+    attack_target_entity: Option<u64>,
     #[cfg(feature = "phobos")]
     shield: Option<crate::sim::shield::ShieldState>,
     #[cfg(feature = "phobos")]
@@ -257,6 +258,10 @@ impl Answers {
             gattling_value: entity.gattling.value(),
             miner_cargo,
             parasite_eater: entity.parasite.eater(),
+            attack_target_entity: match entity.attack_target.target() {
+                Some(crate::sim::combat::TargetKind::Entity(tid)) => Some(tid),
+                _ => None,
+            },
             #[cfg(feature = "phobos")]
             shield: entity.shield().cloned(),
             #[cfg(feature = "phobos")]
@@ -848,6 +853,10 @@ impl ObjectRecord {
         self.answers.current_weapon_number
     }
 
+    pub(crate) fn attack_target_entity(&self) -> Option<u64> {
+        self.answers.attack_target_entity
+    }
+
     pub(crate) fn is_falling_down(&self) -> bool {
         self.answers.is_falling_down
     }
@@ -1188,6 +1197,8 @@ pub(crate) struct PassengerRole {
     occupants_count: u16,
     first_occupant: Option<u64>,
     cargo_count: u16,
+    cargo_passengers: [u64; 8],
+    cargo_passenger_len: u8,
     bunker_occupied: bool,
     #[cfg(feature = "phobos")]
     cargo: Option<Cargo>,
@@ -1202,6 +1213,18 @@ impl PassengerRole {
             cargo_count: role
                 .cargo()
                 .map_or(0, |c| c.count().min(u32::from(u16::MAX)) as u16),
+            cargo_passengers: {
+                let mut arr = [0u64; 8];
+                if let Some(c) = role.cargo() {
+                    for (dst, &src) in arr.iter_mut().zip(c.passengers().iter()) {
+                        *dst = src;
+                    }
+                }
+                arr
+            },
+            cargo_passenger_len: role
+                .cargo()
+                .map_or(0, |c| c.passengers().len().min(8) as u8),
             bunker_occupied,
             #[cfg(feature = "phobos")]
             cargo: role.cargo().map(|cargo| Cargo {
@@ -1225,6 +1248,10 @@ impl PassengerRole {
 
     pub(crate) fn cargo_count(&self) -> u16 {
         self.cargo_count
+    }
+
+    pub(crate) fn cargo_passengers(&self) -> &[u64] {
+        &self.cargo_passengers[..usize::from(self.cargo_passenger_len)]
     }
 
     pub(crate) fn bunker_occupied(&self) -> bool {

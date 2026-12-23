@@ -17,7 +17,7 @@
 
 use crate::assets::csf_file::CsfFile;
 use crate::rules::ini_parser::IniFile;
-use crate::util::native_string::decode_widened_utf8;
+use crate::util::native_string::decode_widened_map_text;
 use crate::util::native_x87::NativeF64Bits;
 
 /// Owner of the active `SpecialFlags::DestroyableBridges` bit during load.
@@ -211,7 +211,7 @@ pub fn parse_basic_section(ini: &IniFile) -> BasicSection {
         return BasicSection::default();
     };
 
-    let map_text = |value: &str| decode_widened_utf8(value).into_owned();
+    let map_text = |value: &str| decode_widened_map_text(value).into_owned();
     BasicSection {
         // The scenario list's ReadString 0x40 (`0x00699858`).
         name: section.read_name("Name", 0x40).map(map_text),
@@ -334,7 +334,7 @@ pub fn briefing_text(map_bytes: &[u8]) -> Option<String> {
 pub fn briefing_text_with_csf(map_bytes: &[u8], csf: Option<&CsfFile>) -> Option<String> {
     let value = basic_briefing_value(map_bytes)?;
     let value = crate::util::native_string::widen_bytes(value);
-    let value = decode_widened_utf8(&value);
+    let value = decode_widened_map_text(&value);
     let value = if is_string_table_name(&value) {
         csf?.get(&value)?
     } else {
@@ -365,6 +365,7 @@ pub fn briefing_text_with_csf(map_bytes: &[u8], csf: Option<&CsfFile>) -> Option
 
 /// The raw value of the first `Briefing=` with one in a `[Basic]` section.
 fn basic_briefing_value(map_bytes: &[u8]) -> Option<&[u8]> {
+    let map_bytes = map_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(map_bytes);
     let mut in_basic = false;
     for line in map_bytes.split(|&byte| byte == b'\n') {
         let line = line.trim_ascii();

@@ -21,7 +21,7 @@ use crate::map::waypoints::DEFAULT_SKIRMISH_PLAYER_CAPACITY;
 use crate::rules::ini_parser::IniFile;
 use crate::util::case_insensitive_path::{native_listing, native_listing_over};
 use crate::util::config::GameConfig;
-use crate::util::native_string::decode_widened_utf8;
+use crate::util::native_string::decode_widened_map_text;
 
 /// Names the loose wildcard scans skip. Both are exclusions, not prerequisites:
 /// the archived `MISSIONSMD.PKT` is already consumed as the first source, and
@@ -495,7 +495,7 @@ fn pkt_display_name(
 ) -> Option<(String, Option<String>)> {
     let section = pkt.section(map_stem)?;
     if let Some(value) = section.read_name("DescriptionText", 0x2C) {
-        return Some((decode_widened_utf8(value).into_owned(), None));
+        return Some((decode_widened_map_text(value).into_owned(), None));
     }
     section.read_name("Description", 0x400).map(|label| {
         let text = csf.map_or_else(|| label.to_string(), |csf| csf.text(label).into_owned());
@@ -511,9 +511,10 @@ fn display_name_from_basic_or_file(ini: &IniFile, file_name: &str) -> String {
 }
 
 fn read_ini_file(path: &Path) -> Option<IniFile> {
-    crate::util::file_system::read(path)
-        .ok()
-        .and_then(|bytes| IniFile::from_bytes(&bytes).ok())
+    crate::util::file_system::read(path).ok().and_then(|bytes| {
+        let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        IniFile::from_bytes(stripped).ok()
+    })
 }
 
 pub(crate) fn read_map_menu_entry(path: &Path, file_name: &str) -> MapMenuEntry {
@@ -787,6 +788,68 @@ mod tests {
             crate::map::basic::briefing_text("[Basic]\nBriefing=守住@大桥\n".as_bytes()).as_deref(),
             Some("守住\n大桥")
         );
+    }
+
+    #[test]
+    fn map_text_handles_utf8_bom_and_keeps_cp1252_intact() {
+        let directory = TestDirectory::new("bom-and-cp1252-map-text");
+        let path = directory.path().join("Bom.yrm");
+        std::fs::write(&path, b"\xEF\xBB\xBF[Basic]\nName=Harbor\nBriefing=Hold\n").unwrap();
+        let entry = read_map_menu_entry(&path, "Bom.yrm");
+        assert_eq!(entry.display_name, "Harbor");
+        assert_eq!(
+            crate::map::basic::briefing_text(b"\xEF\xBB\xBF[Basic]\nBriefing=Hold\n").as_deref(),
+            Some("Hold")
+        );
+
+        let cp1252 = directory.path().join("Defense.yrm");
+        std::fs::write(&cp1252, b"[Basic]\nName=D\xE9fense\nAuthor=Francais\xE9\n").unwrap();
+        let entry = read_map_menu_entry(&cp1252, "Defense.yrm");
+        assert_eq!(entry.display_name, "D\u{E9}fense");
+        assert_eq!(entry.author.as_deref(), Some("Francais\u{E9}"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn map_text_saved_as_gbk_reads_as_its_characters() {
+        let directory = TestDirectory::new("gbk-map-text");
+        let path = directory.path().join("DaxianGbk.yrm");
+        // GBK bytes for 大仙防守 and 小明.
+        std::fs::write(
+            &path,
+            b"[Basic]\nName=\xB4\xF3\xCF\xC9\xB7\xC0\xCA\xD8\nAuthor=\xD0\xA1\xC3\xF7\n",
+        )
+        .unwrap();
+        let entry = read_map_menu_entry(&path, "DaxianGbk.yrm");
+        assert_eq!(entry.display_name, "大仙防守");
+        assert_eq!(entry.author.as_deref(), Some("小明"));
+
+        // 64-byte native buffer (63 payload bytes) cuts inside the 32nd GBK char,
+        // leaving 31 full chars and one dangling lead byte.
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(b"[Basic]\nName=");
+        for _ in 0..32 {
+            truncated.extend_from_slice(b"\xB4\xF3");
+        }
+        truncated.push(b'\n');
+        std::fs::write(&path, &truncated).unwrap();
+        let entry = read_map_menu_entry(&path, "DaxianGbk.yrm");
+        assert_eq!(entry.display_name, "大".repeat(31));
+
+        let mut pkt_bytes = Vec::new();
+        pkt_bytes.extend_from_slice(
+            b"[MultiMaps]\n1=Arena\n[Arena]\nDescriptionText=\xB4\xF3\xCF\xC9\xB7\xC0\xCA\xD8\n",
+        );
+        let pkt = IniFile::from_bytes(&pkt_bytes).unwrap();
+        let mut records = Vec::new();
+        append_pkt_records(
+            &mut records,
+            &pkt,
+            SkirmishScenarioSource::MissionsMdPkt,
+            None,
+            bare_map_payload,
+        );
+        assert_eq!(records[0].display_name, "大仙防守");
     }
 
     #[test]

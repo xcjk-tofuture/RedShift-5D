@@ -1976,8 +1976,7 @@ pub(super) fn render_3d_tactical_pass(
                 continue;
             }
             if !nearby_hp && player_attacker(entity)
-                && let Some(crate::sim::combat::TargetKind::Entity(target)) = sim.entities()
-                    .get(entity.stable_id()).and_then(|e| e.attack_target.target())
+                && let Some(target) = entity.attack_target_entity()
             {
                 world_3d.vfx.mark_player_target(target, now_secs);
             }
@@ -4500,11 +4499,8 @@ pub(super) fn render_3d_tactical_pass(
                         0
                     };
                     let body_mat = body_anchor * body_rot;
-                    if raw_upper_vxl == "BFRT"
-                        && let Some(cargo) = sim.entities().get(eid_cur)
-                            .and_then(|e| e.passenger_role().cargo())
-                    {
-                        for (index, passenger) in cargo.passengers().iter().enumerate() {
+                    if raw_upper_vxl == "BFRT" {
+                        for (index, passenger) in entity.passenger_role.cargo_passengers().iter().enumerate() {
                             if let Some(port) = crate::sim::world::fps_specials_b::battle_fortress_port_vxl(index) {
                                 let point = body_mat.transform_point3(Vec3::from_array(port));
                                 passenger_ports.insert(*passenger, point);
@@ -5881,12 +5877,7 @@ pub(super) fn render_3d_tactical_pass(
                 .and_then(|n| rules.and_then(|r| r.projectile(n)));
             let shooter_upper = frame
                 .object(projectile.source_id())
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                .or_else(|| {
-                    sim.entities()
-                        .get(projectile.source_id())
-                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                });
+                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase());
             let vis_kind = classify_projectile_visual(
                 proj_type.as_deref().unwrap_or_default(),
                 ptype,
@@ -6584,7 +6575,6 @@ pub(super) fn render_3d_tactical_pass(
             let ptype = rules.and_then(|r| r.projectile(pname));
             let shooter_upper = b.passenger.map(|p| p.infantry_type)
                 .or_else(|| frame.object(b.shooter_id).map(|e| e.type_ref()))
-                .or_else(|| sim.entities().get(b.shooter_id).map(|e| e.type_ref()))
                 .map(|kind| interner.resolve(kind).to_ascii_uppercase());
             let vis_kind = match b.gunner {
                 Some(crate::sim::world::GunnerShot::Flak) => ProjectileVisKind::Flak,
