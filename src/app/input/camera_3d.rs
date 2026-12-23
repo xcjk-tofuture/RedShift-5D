@@ -2670,8 +2670,13 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             .presentation()
             .and_then(|rt| {
                 let ent = state.match_state.sim_runtime.frame()?.object(unit_id)?;
-                let obj = rt.resources.rules.object(&unit_type_upper)?;
-                Some(obj.powered && !ent.building_online())
+                Some(!rt.simulation.fps_structure_has_power(
+                    ent.owner(),
+                    ent.type_ref(),
+                    ent.building_online(),
+                    ent.emp_remaining(),
+                    &rt.resources.rules,
+                ))
             })
             .unwrap_or(false);
         if powered_off {
@@ -4045,8 +4050,28 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             } else {
                 sim_body_yaw
             };
+            let structure_powered = unit_category != EntityCategory::Structure
+                || state
+                    .match_state
+                    .sim_runtime
+                    .presentation()
+                    .and_then(|rt| {
+                        let ent = state.match_state.sim_runtime.frame()?.object(fps_id)?;
+                        Some(rt.simulation.fps_structure_has_power(
+                            ent.owner(),
+                            ent.type_ref(),
+                            ent.building_online(),
+                            ent.emp_remaining(),
+                            &rt.resources.rules,
+                        ))
+                    })
+                    .unwrap_or(true);
             let target_aim_yaw = if unit_category == EntityCategory::Structure {
-                aim_yaw_rad
+                if structure_powered {
+                    aim_yaw_rad
+                } else {
+                    sim_turret_yaw
+                }
             } else if sim_has_turret && !is_aircraft && !chrono_jump {
                 // Track the sim's ROT-limited `barrel_facing` so the 3P turret
                 // matches the 2D minimap sprite instead of spinning ahead or flipping.

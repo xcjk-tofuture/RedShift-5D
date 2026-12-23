@@ -2766,6 +2766,30 @@ impl Simulation {
         }
     }
 
+    /// Whether a structure has live electrical power (online, not EMP'd, and
+    /// either non-`Powered=` / zero-drain or its house has full power).
+    pub fn fps_structure_has_power(
+        &self,
+        owner: crate::sim::intern::InternedId,
+        type_ref: crate::sim::intern::InternedId,
+        online: bool,
+        emp_remaining: i32,
+        rules: &RuleSet,
+    ) -> bool {
+        if !online || emp_remaining > 0 {
+            return false;
+        }
+        let Some(obj) = self.object_type(type_ref, rules) else {
+            return true;
+        };
+        if !obj.powered || crate::sim::power_system::native_building_power_drain(obj.power) <= 0 {
+            return true;
+        }
+        self.power_states
+            .get(&owner)
+            .is_none_or(crate::sim::power_system::PowerState::has_full_power)
+    }
+
     /// Drive units steer with their hull. Hovercraft, walkers, aircraft
     /// and swimming units retain directional movement.
     pub fn fps_hull_steering(&self, id: u64) -> bool {
@@ -3478,6 +3502,20 @@ impl Simulation {
             .get(id)
             .is_some_and(|e| !fps_specials_a::fps_direct_drive_allowed(e.category()))
         {
+            let has_power = rules.is_none_or(|r| {
+                self.substrate.entities.get(id).is_some_and(|e| {
+                    self.fps_structure_has_power(
+                        e.owner(),
+                        e.type_ref(),
+                        e.building_online(),
+                        e.emp_remaining(),
+                        r,
+                    )
+                })
+            });
+            if !has_power {
+                return;
+            }
             self.step_fps_gattling(id, rules, effects);
             if let Some((_, _, aim_facing)) = self.fps_direct_move {
                 let binary_frame = self.session.binary_frame();
@@ -4780,8 +4818,14 @@ impl Simulation {
         if cat == EntityCategory::Structure {
             let is_def =
                 obj.is_some_and(|o| fps_specials_a::fps_is_defense_structure(o, rules));
-            let powered_off = obj.is_some_and(|o| o.powered) && !ent.building_online();
-            if !is_def || powered_off || ent.in_construction_bstate() {
+            let has_power = self.fps_structure_has_power(
+                shooter_owner,
+                ent.type_ref(),
+                ent.building_online(),
+                ent.emp_remaining(),
+                rules,
+            );
+            if !is_def || !has_power || ent.in_construction_bstate() {
                 return None;
             }
         }
