@@ -805,8 +805,10 @@ pub(crate) fn render_game(
     // EBolt4C2830 moves each owned bolt to its Unit's FLH before drawing it,
     // once per composite; the owner reads take no Main draw, so they run
     // ahead of the borrow.
+    // `owner_source` reads the live entity store for FLH, so skip while a tick
+    // holds the live world (bolts keep their last valid source for that frame).
     if steps > 0
-        && let Some(runtime) = state.match_state.sim_runtime.presentation()
+        && let Some(runtime) = state.match_state.sim_runtime.home_runtime()
     {
         let sim = runtime.view().simulation();
         let rules = &runtime.resources.rules;
