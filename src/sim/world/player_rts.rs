@@ -782,6 +782,12 @@ impl Simulation {
         self.player_rts_order_owner().is_some()
     }
 
+    /// Order-issuing house without touching the entity store (safe on detached
+    /// presentation copies; validate entity targets against `PresentationFrame`).
+    pub fn player_rts_order_owner_for_preview(&self) -> Option<InternedId> {
+        self.player_rts_order_owner()
+    }
+
     /// Whether [`Self::set_player_rts_directive`] would take `directive` now.
     pub fn player_rts_directive_admits(&self, directive: RtsDirective) -> bool {
         self.player_rts_order_owner()

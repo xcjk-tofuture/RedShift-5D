@@ -107,6 +107,10 @@ pub(crate) struct HudBomb {
 }
 
 impl HudBomb {
+    pub(crate) fn seen_by_observer(&self) -> bool {
+        self.seen_by_observer
+    }
+
     /// `Simulation::bomb_clock_frame` at `binary_frame`, the captured one,
     /// over an image of `frames` frames. `ares_form` is the game's
     /// `RuleSet::ares_form`, which `Simulation::bomb_clock_frame` reads.

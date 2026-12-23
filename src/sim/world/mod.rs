@@ -2323,6 +2323,21 @@ impl Simulation {
         std::mem::take(&mut self.pending_fps_possess_notices)
     }
 
+    /// Active FPS possessions `(optional sender index, entity_id)` without
+    /// touching the entity store (safe on a detached presentation copy).
+    pub fn fps_possessed_actor_ids(&self) -> Vec<(Option<i8>, u64)> {
+        let mut out = Vec::with_capacity(self.fps_possessed_peers.len() + 1);
+        for (&source, &id) in &self.fps_possessed_peers {
+            out.push((Some(source), id));
+        }
+        if let Some(local_id) = self.fps_controlled_entity
+            && !out.iter().any(|&(_, id)| id == local_id)
+        {
+            out.push((None, local_id));
+        }
+        out
+    }
+
     /// Active FPS possessions `(optional sender index, entity_id)` for overhead markers/names.
     pub fn fps_possessed_actors(&self) -> Vec<(Option<i8>, u64)> {
         let mut out = Vec::with_capacity(self.fps_possessed_peers.len() + 1);

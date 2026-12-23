@@ -8064,8 +8064,13 @@ pub(super) fn render_3d_tactical_pass(
             false,
         );
     } else if let Some(mw) = vm_muzzle_view
-        && !fps_view_unit_id.is_some_and(|id| state.match_state.sim_runtime.presentation()
-            .is_some_and(|rt| rt.simulation.fps_gunner_psi_pulse(id, &rt.resources.rules)))
+        && !fps_view_unit_id.is_some_and(|id| {
+            state
+                .match_state
+                .sim_runtime
+                .frame()
+                .is_some_and(|f| f.object(id).is_some_and(|e| e.fps_gunner_psi_pulse()))
+        })
         && !crate::sim::world::fps_specials_a::contact_only(&state.match_state.input.camera_3d.fps_unit_type_upper)
         && !matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(), "CAOS" | "DLPH" | "ZEP" | "SPY")
     {
@@ -8082,8 +8087,12 @@ pub(super) fn render_3d_tactical_pass(
                 "SREF" | "ATESLA" | "SHK" | "TTNK" | "CLEG" | "CCOMAND" | "DISK" | "DESO"
             );
             let gunner = fps_unit_id.and_then(|id| {
-                let rt = state.match_state.sim_runtime.presentation()?;
-                rt.simulation.fps_gunner_shot(id, &rt.resources.rules)
+                state
+                    .match_state
+                    .sim_runtime
+                    .frame()?
+                    .object(id)?
+                    .fps_gunner_shot()
             });
             if is_optical_1p || gunner.is_some_and(|g| g.tracer().1) {
                 push_star_flare(

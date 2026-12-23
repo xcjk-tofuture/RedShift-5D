@@ -606,10 +606,12 @@ pub(super) fn append_3d_tactical_aids(
         crate::app::presentation::ui_overlays::pilot_labels(state, sim, frame)
     } else {
         sim
-            .fps_possessed_actors()
+            .fps_possessed_actor_ids()
             .into_iter()
             .filter_map(|(opt_source, eid)| {
-                let ent = frame.object(eid)?;
+                let ent = frame
+                    .object(eid)
+                    .filter(|e| e.is_object_alive() && !e.in_limbo())?;
                 let raw = interner.resolve(ent.type_ref());
                 let unit_name = rules
                     .object(raw)
@@ -990,9 +992,7 @@ pub(super) fn append_3d_tactical_aids(
                             sim, entity,
                         );
                     let bomb = entity.hud.bomb();
-                    let bomb_vis = bomb.is_some_and(|_| {
-                        viewer_id.is_some_and(|v| sim.bomb_seen_by(id, v))
-                    });
+                    let bomb_vis = bomb.is_some_and(|b| b.seen_by_observer());
                     if power_off && let Some(shape) = overlay.power_off() {
                         let frm = crate::app::presentation::ui_overlays::ares_status_marker_frame(
                             binary_frame_i32,
@@ -1931,8 +1931,12 @@ fn append_fps_crosshair(
     let is_melee = matches!(unit_code, "BRUT" | "DOG" | "ADOG" | "YDOG" | "YADOG" | "DRON");
     let is_kirov = unit_code == "ZEP";
     let gunner = cam_3d.fps_unit_id.and_then(|id| {
-        let rt = state.match_state.sim_runtime.presentation()?;
-        rt.simulation.fps_gunner_shot(id, &rt.resources.rules)
+        state
+            .match_state
+            .sim_runtime
+            .frame()?
+            .object(id)?
+            .fps_gunner_shot()
     });
     let is_missile = if let Some(shot) = gunner {
         shot == crate::sim::world::GunnerShot::Missile

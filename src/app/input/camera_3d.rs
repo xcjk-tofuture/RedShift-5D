@@ -1014,11 +1014,10 @@ pub(crate) fn toggle_fps_radar_hud(state: &mut AppState) {
 pub(crate) fn pip_2d_camera_top_left(state: &AppState, sw: f32, sh: f32) -> (f32, f32) {
     let cam_3d = &state.match_state.input.camera_3d;
     let (lx, ly, lz) = if let Some(uid) = cam_3d.fps_unit_id
-        && let Some(rt) = state.match_state.sim_runtime.presentation()
         && let Some(frame) = state.match_state.sim_runtime.frame()
         && let Some(raw_ent) = frame.object(uid)
         && let Some(ent) = if raw_ent.in_limbo() {
-            rt.simulation
+            frame
                 .fps_parasite_host(uid)
                 .and_then(|hid| frame.object(hid))
         } else {
@@ -1142,20 +1141,8 @@ fn is_deployed_miner_structure(state: &AppState, ent: &ObjectRecord) -> bool {
 
 /// A freed `SLAV` is possessable; an enslaved one stays bound to its
 /// manager's harvest cycle.
-fn slave_can_be_possessed(state: &AppState, ent: &ObjectRecord) -> bool {
-    let Some(rt) = state.match_state.sim_runtime.presentation() else {
-        return true;
-    };
-    let type_name = rt.simulation.interner().resolve(ent.type_ref());
-    if !type_name.eq_ignore_ascii_case("SLAV") {
-        return true;
-    }
-    rt.simulation
-        .entities()
-        .get(ent.stable_id())
-        .is_none_or(|entity| {
-            crate::sim::world::fps_specials_a::fps_slave_can_be_possessed(entity)
-        })
+fn slave_can_be_possessed(_state: &AppState, ent: &ObjectRecord) -> bool {
+    ent.fps_slave_can_be_possessed()
 }
 
 fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
@@ -1207,14 +1194,7 @@ fn is_preferred_auto_fps_entity(sim: &crate::sim::world::Simulation, ent: &Objec
     if is_harvester_type_name(type_name) {
         return false;
     }
-    if type_name.eq_ignore_ascii_case("SLAV")
-        && sim
-            .entities()
-            .get(ent.stable_id())
-            .is_some_and(|entity| {
-                !crate::sim::world::fps_specials_a::fps_slave_can_be_possessed(entity)
-            })
-    {
+    if !ent.fps_slave_can_be_possessed() {
         return false;
     }
     !matches!(
@@ -1491,8 +1471,11 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
         // A queued network command can be refused. Only the confirmed
         // fire frame for this camera's current pilot produces an impulse.
         if actor == previous && cam.fps_active && let Some(id) = actor {
-            let gunner = state.match_state.sim_runtime.presentation()
-                .and_then(|rt| rt.simulation.fps_gunner_shot(id, &rt.resources.rules));
+            let gunner = state
+                .match_state
+                .sim_runtime
+                .frame()
+                .and_then(|f| f.object(id)?.fps_gunner_shot());
             cam.kick_for_shot(gunner);
         }
     }
@@ -2549,7 +2532,8 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             let gat_st = obj
                 .filter(|o| o.is_gattling)
                 .map(|_| ent.gattling_stage());
-            let g_style = rt.simulation.fps_gunner_shot(unit_id, rules)
+            let g_style = ent
+                .fps_gunner_shot()
                 .map(crate::sim::world::GunnerShot::tracer);
             Some((upper, ent.veterancy.rank_kind(), g_style, gat_st))
         })
@@ -2958,10 +2942,15 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
 
     let third_person = state.match_state.input.camera_3d.fps_third_person;
     let bsub_torpedo = unit_type_upper == "BSUB"
-        && state.match_state.sim_runtime.presentation().is_some_and(|rt|
-            !rt.simulation.fps_boomer_uses_cruise(
-                unit_id, aim_target_id, aim_world_pt.to_array(), &rt.resources.rules,
-            ));
+        && state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
+            .is_some_and(|rt| {
+                !rt.simulation.fps_boomer_uses_cruise(
+                    unit_id, aim_target_id, aim_world_pt.to_array(), &rt.resources.rules,
+                )
+            });
     let is_ballistic_missile =
         !bsub_torpedo && matches!(unit_type_upper.as_str(), "DRED" | "DREAD" | "VLAD" | "BSUB" | "V3");
     let _right_vec = ray_dir.cross(Vec3::Y).normalize_or(Vec3::X);
@@ -3226,9 +3215,10 @@ pub(crate) fn handle_fps_deploy(state: &mut AppState) -> bool {
             let is_transport_g = state
                 .match_state
                 .sim_runtime
-                .presentation()
-                .and_then(|rt| {
-                    let e = rt.simulation.entities().get(unit_id)?;
+                .frame()
+                .zip(state.match_state.sim_runtime.presentation())
+                .and_then(|(frame, rt)| {
+                    let e = frame.object(unit_id)?;
                     let obj = rt
                         .resources
                         .rules
@@ -3293,9 +3283,10 @@ fn apply_fps_interact_result(
             let same_owner = state
                 .match_state
                 .sim_runtime
-                .presentation()
-                .and_then(|rt| {
-                    let entity = rt.simulation.entities().get(new_id)?;
+                .frame()
+                .zip(state.match_state.sim_runtime.presentation())
+                .and_then(|(frame, rt)| {
+                    let entity = frame.object(new_id)?;
                     Some(
                         rt.simulation
                             .interner()

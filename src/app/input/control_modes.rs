@@ -302,12 +302,11 @@ fn order_for_directive(directive: RtsDirective) -> AiOrder {
 }
 
 pub(crate) fn active_ai_order(state: &AppState) -> Option<AiOrder> {
-    let directive = state
+    let (directive, _, _) = state
         .match_state
         .sim_runtime
-        .presentation()?
-        .simulation
-        .active_player_rts_directive()?;
+        .frame()?
+        .player_rts_effective_target()?;
     Some(order_for_directive(directive))
 }
 
@@ -939,26 +938,50 @@ fn resolve_hud_button_click(pending: Option<AiOrder>, clicked: AiOrder) -> HudCl
 }
 
 fn selected_rally_unit(state: &AppState) -> Option<u64> {
-    let runtime = state.match_state.sim_runtime.presentation()?;
     let frame = state.match_state.sim_runtime.frame()?;
     frame
         .objects()
         .filter(|actor| actor.selection.is_selected())
         .map(|actor| actor.stable_id())
-        .filter(|&id| {
-            runtime
-                .simulation
-                .player_rts_directive_admits(RtsDirective::RallyForce(Some(id)))
-        })
+        .filter(|&id| directive_admitted(state, RtsDirective::RallyForce(Some(id))))
         .min()
 }
 
 fn directive_admitted(state: &AppState, directive: RtsDirective) -> bool {
-    state
-        .match_state
-        .sim_runtime
-        .presentation()
-        .is_some_and(|runtime| runtime.simulation.player_rts_directive_admits(directive))
+    let Some(runtime) = state.match_state.sim_runtime.presentation() else {
+        return false;
+    };
+    let sim = &runtime.simulation;
+    let Some(owner) = sim.player_rts_order_owner_for_preview() else {
+        return false;
+    };
+    let Some(frame) = state.match_state.sim_runtime.frame() else {
+        return false;
+    };
+    let live_object = |id: u64| {
+        frame
+            .object(id)
+            .filter(|obj| obj.is_object_alive() && !obj.in_limbo())
+    };
+    match directive {
+        RtsDirective::Normal | RtsDirective::ActiveDefense | RtsDirective::PlannedAttack => true,
+        RtsDirective::PrecisionStrike(RtsTarget::Entity(id)) => {
+            live_object(id).is_some_and(|actor| {
+                !sim.house_alliances()
+                    .is_allied(sim.interner(), owner, actor.owner())
+                    && sim
+                        .houses()
+                        .get(&actor.owner())
+                        .is_none_or(|house| !house.multiplay_passive())
+            })
+        }
+        RtsDirective::PrecisionStrike(RtsTarget::Cell { .. })
+        | RtsDirective::Occupy(RtsTarget::Cell { .. }) => true,
+        RtsDirective::Occupy(RtsTarget::Entity(id)) => live_object(id).is_some(),
+        RtsDirective::RallyForce(unit) => unit
+            .or_else(|| sim.fps_controlled_entity())
+            .is_some_and(|id| live_object(id).is_some()),
+    }
 }
 
 fn resolve_pointed_directive(

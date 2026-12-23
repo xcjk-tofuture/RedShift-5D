@@ -191,6 +191,9 @@ struct Answers {
     parasite_eater: Option<u64>,
     attack_target_entity: Option<u64>,
     action_line_attack_coords: Option<(Option<crate::sim::components::DriveCoord>, crate::sim::components::DriveCoord)>,
+    fps_gunner_psi_pulse: bool,
+    fps_gunner_shot: Option<crate::sim::world::GunnerShot>,
+    fps_slave_can_be_possessed: bool,
     #[cfg(feature = "phobos")]
     shield: Option<crate::sim::shield::ShieldState>,
     #[cfg(feature = "phobos")]
@@ -290,6 +293,23 @@ impl Answers {
                 })
             } else {
                 None
+            },
+            fps_gunner_psi_pulse: obj.is_some_and(|o| o.gunner)
+                && at.sim.fps_gunner_psi_pulse(id, rules),
+            fps_gunner_shot: if obj.is_some_and(|o| o.gunner) {
+                at.sim.fps_gunner_shot(id, rules)
+            } else {
+                None
+            },
+            fps_slave_can_be_possessed: if at
+                .sim
+                .interner()
+                .resolve(entity.type_ref())
+                .eq_ignore_ascii_case("SLAV")
+            {
+                crate::sim::world::fps_specials_a::fps_slave_can_be_possessed(entity)
+            } else {
+                true
             },
             #[cfg(feature = "phobos")]
             shield: entity.shield().cloned(),
@@ -893,6 +913,18 @@ impl ObjectRecord {
         self.answers.action_line_attack_coords
     }
 
+    pub(crate) fn fps_gunner_psi_pulse(&self) -> bool {
+        self.answers.fps_gunner_psi_pulse
+    }
+
+    pub(crate) fn fps_gunner_shot(&self) -> Option<crate::sim::world::GunnerShot> {
+        self.answers.fps_gunner_shot
+    }
+
+    pub(crate) fn fps_slave_can_be_possessed(&self) -> bool {
+        self.answers.fps_slave_can_be_possessed
+    }
+
     pub(crate) fn is_falling_down(&self) -> bool {
         self.answers.is_falling_down
     }
@@ -1466,6 +1498,8 @@ pub(crate) struct PresentationFrame {
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
     /// Whether the current house has psychic detection sites.
     pub(crate) psychic_detection: bool,
+    /// Snapshot of `Simulation::player_rts_effective_target` for detached renderers.
+    player_rts_effective_target: Option<(crate::sim::world::RtsDirective, Option<(u16, u16)>, Option<u64>)>,
 }
 
 /// The resources a frame was captured under; none for a default frame.
@@ -1606,7 +1640,14 @@ impl PresentationFrame {
             embarked_hosts,
             scene,
             psychic_detection,
+            player_rts_effective_target: sim.player_rts_effective_target(),
         }
+    }
+
+    pub(crate) fn player_rts_effective_target(
+        &self,
+    ) -> Option<(crate::sim::world::RtsDirective, Option<(u16, u16)>, Option<u64>)> {
+        self.player_rts_effective_target
     }
 
     pub(crate) fn pilot_input(&self, id:u64) -> Option<&PilotInput> {
