@@ -1843,6 +1843,43 @@ pub(super) fn render_3d_tactical_pass(
         (cam_state.distance * aspect.max(1.0) * 0.65).clamp(18.0, 64.0)
     };
     let shadow_focus = (focus, radius);
+    let mc_enabled_f = if mc_pack.enabled { 1.0 } else { 0.0 };
+    let weather_kind = mc_pack.weather;
+    let wetness = if mc_pack.enabled
+        && matches!(
+            weather_kind,
+            crate::render::mc_shaderpack::McWeatherKind::Rain
+                | crate::render::mc_shaderpack::McWeatherKind::Storm
+        )
+    {
+        mc_pack.weather_intensity
+    } else {
+        0.0
+    };
+    let lightning_flash = if mc_pack.enabled
+        && weather_kind == crate::render::mc_shaderpack::McWeatherKind::Storm
+        && mc_pack.weather_intensity > 0.1
+    {
+        // Periodic double-pulse thunder flash
+        let cycle = (now_secs % 6.7) as f32;
+        let p1 = ((cycle - 0.12).abs() / 0.10).clamp(0.0, 1.0);
+        let p2 = ((cycle - 0.34).abs() / 0.14).clamp(0.0, 1.0);
+        ((1.0 - p1).powi(3) + 0.75 * (1.0 - p2).powi(3)).min(1.0) * mc_pack.weather_intensity
+    } else {
+        0.0
+    };
+    let mc_env = [
+        mc_pack.cloud_density,
+        mc_pack.water_reflect_boost,
+        mc_pack.foliage_wind,
+        weather_kind.as_f32(),
+    ];
+    let mc_fx = [
+        mc_pack.weather_intensity,
+        wetness,
+        lightning_flash,
+        mc_enabled_f,
+    ];
     let mut cam_uniform = Camera3DUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -1854,6 +1891,8 @@ pub(super) fn render_3d_tactical_pass(
         sky_params: [now_secs as f32, style_id, ambient, theater],
         combat: Default::default(),
         water: Default::default(),
+        mc_env,
+        mc_fx,
     };
     cam_uniform.water.eye = _eye.extend(1.0).to_array();
 
@@ -5381,7 +5420,7 @@ pub(super) fn render_3d_tactical_pass(
                         voxel_draws.push((key, VoxelInstanceGpu {
                             model: (anchor * local).to_cols_array_2d(),
                             tint_alpha,
-                            remap_and_pal: [0, 0],
+                            remap_and_pal: [0, 0x8000], // VXL_FOLIAGE_SWAY
                             slice_params: [1.0, 0.0, 1.0, 0.0],
                         }));
                     }
@@ -5389,7 +5428,7 @@ pub(super) fn render_3d_tactical_pass(
                 TerrainModel::Glb(id) => mesh_draws.push((id.clone(), MeshInstanceGpu {
                     model: anchor.to_cols_array_2d(),
                     tint_alpha,
-                    house_rgb: [0.0; 4],
+                    house_rgb: [0.0, 0.0, 0.0, -2.0], // GLB tree wind sway
                 })),
             }
             replaced_terrain_ids.insert(obj.stable_id());

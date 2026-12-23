@@ -183,6 +183,9 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_unit_id: Option<u64>,
     /// Local HUD only. Never enters network commands or the simulation checksum.
     pub(crate) unit_help_open: bool,
+    /// Standalone Minecraft shaderpack settings page (`F8` toggles).
+    pub(crate) mc_shader_ui_open: bool,
+    pub(crate) mc_shader_drag_row: Option<usize>,
     pub(crate) fps_unit_owner: Option<String>,
     /// Host container id + kind when the piloted entity is garrisoned inside a building, bunker, or transport.
     pub(crate) fps_garrison_host_id: Option<u64>,
@@ -308,6 +311,8 @@ impl Default for Camera3DState {
             fps_hud_radar_visible: true,
             fps_unit_id: None,
             unit_help_open: false,
+            mc_shader_ui_open: false,
+            mc_shader_drag_row: None,
             fps_unit_owner: None,
             fps_garrison_host_id: None,
             fps_embarked_kind: None,
@@ -538,6 +543,8 @@ impl Camera3DState {
         self.fps_active = false;
         self.fps_unit_id = None;
         self.unit_help_open = false;
+        self.mc_shader_ui_open = false;
+        self.mc_shader_drag_row = None;
         self.fps_unit_owner = None;
         self.fps_base_world_y = None;
         self.fps_ghost_y_offset = 0.0;
@@ -606,7 +613,7 @@ impl Camera3DState {
     /// interface and the tactical viewport, so a left click then selects,
     /// operates cameos and places a ready building instead of firing.
     pub(crate) fn fps_pointer_captured(&self) -> bool {
-        self.enabled && self.fps_active && self.fps_free_cursor_look
+        self.enabled && self.fps_active && self.fps_free_cursor_look && !self.mc_shader_ui_open
     }
 
     /// Forward horizontal direction projected onto XZ plane (unit vector).
@@ -1105,7 +1112,23 @@ pub(crate) fn cycle_render_style_3d(state: &mut AppState) {
     state.platform.window.request_redraw();
 }
 
-/// Cycle active Minecraft shaderpack preset / imported `shaderpacks/` pack (`F8` key).
+/// Toggle the standalone Minecraft shaderpack settings page (`F8` key).
+pub(crate) fn toggle_mc_shader_ui(state: &mut AppState) {
+    let cam = &mut state.match_state.input.camera_3d;
+    cam.mc_shader_ui_open = !cam.mc_shader_ui_open;
+    cam.mc_shader_drag_row = None;
+    let open = cam.mc_shader_ui_open;
+    crate::app::input::cursor::reassert_cursor_confinement(state);
+    if open {
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            "已打开 MC 光影设置 (F8 关闭)",
+        );
+    }
+    state.platform.window.request_redraw();
+}
+
+/// Cycle active Minecraft shaderpack preset / imported `shaderpacks/` pack (`Shift+F8` key).
 pub(crate) fn cycle_mc_shaderpack(state: &mut AppState) {
     let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() else {
         return;

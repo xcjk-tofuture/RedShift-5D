@@ -33,6 +33,15 @@ impl McTonemapMode {
         (self as u32) as f32
     }
 
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off | Self::Bsl => Self::Aces,
+            Self::Aces => Self::Uncharted2,
+            Self::Uncharted2 => Self::Reinhard,
+            Self::Reinhard => Self::Bsl,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "None",
@@ -40,6 +49,41 @@ impl McTonemapMode {
             Self::Aces => "ACES",
             Self::Uncharted2 => "Uncharted2",
             Self::Reinhard => "Reinhard",
+        }
+    }
+}
+
+/// Weather preset driving volumetric cloud cover, rain/snow particles, ground
+/// wetness, wind sway amplification, and thunderstorm lightning flashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McWeatherKind {
+    #[default]
+    Clear = 0,
+    Rain = 1,
+    Storm = 2,
+    Snow = 3,
+}
+
+impl McWeatherKind {
+    pub fn as_f32(self) -> f32 {
+        (self as u32) as f32
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::Rain,
+            Self::Rain => Self::Storm,
+            Self::Storm => Self::Snow,
+            Self::Snow => Self::Clear,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "晴天",
+            Self::Rain => "小雨",
+            Self::Storm => "雷暴",
+            Self::Snow => "飘雪",
         }
     }
 }
@@ -75,6 +119,16 @@ pub struct McShaderpackConfig {
     pub sharpen_strength: f32,
     /// Gentle multiplier applied to 3D map ambient light.
     pub ambient_boost: f32,
+    /// Raymarched 3D volumetric cloud density (`0.0..=1.0`).
+    pub cloud_density: f32,
+    /// Enhanced water Fresnel / planar mirror reflection multiplier (`0.5..=2.0`).
+    pub water_reflect_boost: f32,
+    /// Foliage / tree leaf wind sway multiplier (`0.0..=2.0`).
+    pub foliage_wind: f32,
+    /// Weather system mode (Clear / Rain / Storm / Snow).
+    pub weather: McWeatherKind,
+    /// Weather intensity (`0.0..=1.0`).
+    pub weather_intensity: f32,
     /// Metadata extracted from the pack (e.g. shadow map resolution).
     pub shadow_map_res: Option<u32>,
     /// Number of `#define` / property directives parsed from an external pack.
@@ -115,12 +169,17 @@ impl McShaderpackConfig {
             vignette_strength: 0.0,
             sharpen_strength: 0.0,
             ambient_boost: 1.0,
+            cloud_density: 0.0,
+            water_reflect_boost: 1.0,
+            foliage_wind: 0.0,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.0,
             shadow_map_res: None,
             parsed_entries: 0,
         }
     }
 
-    /// BSL v8.x style: airy daylight, soft restrained bloom, cool shadows & warm sun.
+    /// BSL v8.x style: HD crisp daylight, volumetric clouds, glassy water, cool shadows & warm sun.
     pub fn preset_bsl() -> Self {
         Self {
             id: "bsl".into(),
@@ -128,31 +187,36 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Bsl,
-            exposure: 1.04,
-            contrast: 1.06,
-            saturation: 1.08,
-            vibrance: 0.14,
-            shadow_tint: [0.95, 0.98, 1.05],
-            highlight_tint: [1.04, 1.01, 0.95],
+            exposure: 1.12,
+            contrast: 1.12,
+            saturation: 1.14,
+            vibrance: 0.18,
+            shadow_tint: [0.94, 0.98, 1.06],
+            highlight_tint: [1.05, 1.01, 0.94],
             bloom_enabled: true,
-            bloom_strength: 0.22,
-            bloom_threshold: 0.78,
+            bloom_strength: 0.24,
+            bloom_threshold: 0.76,
             bloom_radius: 1.35,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.16,
-            fog_density: 0.08,
+            light_shaft_strength: 0.20,
+            fog_density: 0.10,
             fog_color: [0.74, 0.84, 0.96],
-            sun_glow: 0.26,
+            sun_glow: 0.28,
             sun_path_rotation_deg: -40.0,
-            vignette_strength: 0.16,
-            sharpen_strength: 0.18,
-            ambient_boost: 1.04,
+            vignette_strength: 0.14,
+            sharpen_strength: 0.34,
+            ambient_boost: 1.06,
+            cloud_density: 0.58,
+            water_reflect_boost: 1.40,
+            foliage_wind: 1.0,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.70,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
     }
 
-    /// Complementary style: crisp readability, clean ACES curve, subtle haze.
+    /// Complementary style: ultra-crisp HD readability, clean ACES curve, glassy water.
     pub fn preset_complementary() -> Self {
         Self {
             id: "complementary".into(),
@@ -160,31 +224,36 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Aces,
-            exposure: 1.08,
-            contrast: 1.10,
-            saturation: 1.10,
-            vibrance: 0.10,
-            shadow_tint: [0.96, 0.99, 1.03],
-            highlight_tint: [1.03, 1.01, 0.97],
+            exposure: 1.18,
+            contrast: 1.16,
+            saturation: 1.16,
+            vibrance: 0.14,
+            shadow_tint: [0.95, 0.99, 1.04],
+            highlight_tint: [1.04, 1.01, 0.96],
             bloom_enabled: true,
-            bloom_strength: 0.16,
-            bloom_threshold: 0.84,
+            bloom_strength: 0.18,
+            bloom_threshold: 0.82,
             bloom_radius: 1.15,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.12,
-            fog_density: 0.05,
+            light_shaft_strength: 0.16,
+            fog_density: 0.06,
             fog_color: [0.70, 0.83, 0.98],
-            sun_glow: 0.20,
+            sun_glow: 0.24,
             sun_path_rotation_deg: -30.0,
-            vignette_strength: 0.10,
-            sharpen_strength: 0.28,
-            ambient_boost: 1.06,
+            vignette_strength: 0.09,
+            sharpen_strength: 0.42,
+            ambient_boost: 1.08,
+            cloud_density: 0.50,
+            water_reflect_boost: 1.50,
+            foliage_wind: 0.9,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.70,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
     }
 
-    /// Sildur's Vibrant style: warm golden sun, rich saturation, noticeable godrays.
+    /// Sildur's Vibrant style: warm golden sun, rich saturation, strong godrays.
     pub fn preset_sildurs() -> Self {
         Self {
             id: "sildurs".into(),
@@ -192,25 +261,30 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Reinhard,
-            exposure: 1.10,
-            contrast: 1.08,
-            saturation: 1.24,
-            vibrance: 0.24,
-            shadow_tint: [0.92, 0.95, 1.06],
-            highlight_tint: [1.08, 1.00, 0.88],
+            exposure: 1.18,
+            contrast: 1.14,
+            saturation: 1.30,
+            vibrance: 0.26,
+            shadow_tint: [0.92, 0.95, 1.07],
+            highlight_tint: [1.09, 1.00, 0.87],
             bloom_enabled: true,
-            bloom_strength: 0.30,
-            bloom_threshold: 0.72,
+            bloom_strength: 0.34,
+            bloom_threshold: 0.70,
             bloom_radius: 1.60,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.26,
-            fog_density: 0.11,
-            fog_color: [0.82, 0.82, 0.90],
-            sun_glow: 0.36,
+            light_shaft_strength: 0.30,
+            fog_density: 0.13,
+            fog_color: [0.84, 0.82, 0.90],
+            sun_glow: 0.40,
             sun_path_rotation_deg: -45.0,
-            vignette_strength: 0.20,
-            sharpen_strength: 0.10,
-            ambient_boost: 1.05,
+            vignette_strength: 0.18,
+            sharpen_strength: 0.24,
+            ambient_boost: 1.07,
+            cloud_density: 0.64,
+            water_reflect_boost: 1.55,
+            foliage_wind: 1.25,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.70,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
@@ -224,25 +298,30 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Uncharted2,
-            exposure: 1.14,
-            contrast: 1.16,
-            saturation: 1.04,
-            vibrance: 0.12,
-            shadow_tint: [0.91, 0.95, 1.03],
-            highlight_tint: [1.05, 1.00, 0.92],
+            exposure: 1.24,
+            contrast: 1.22,
+            saturation: 1.08,
+            vibrance: 0.14,
+            shadow_tint: [0.90, 0.95, 1.04],
+            highlight_tint: [1.06, 1.00, 0.91],
             bloom_enabled: true,
-            bloom_strength: 0.20,
-            bloom_threshold: 0.80,
+            bloom_strength: 0.22,
+            bloom_threshold: 0.78,
             bloom_radius: 1.45,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.22,
-            fog_density: 0.09,
+            light_shaft_strength: 0.26,
+            fog_density: 0.11,
             fog_color: [0.68, 0.78, 0.92],
-            sun_glow: 0.30,
+            sun_glow: 0.34,
             sun_path_rotation_deg: -35.0,
-            vignette_strength: 0.24,
-            sharpen_strength: 0.22,
-            ambient_boost: 0.98,
+            vignette_strength: 0.22,
+            sharpen_strength: 0.32,
+            ambient_boost: 1.00,
+            cloud_density: 0.68,
+            water_reflect_boost: 1.65,
+            foliage_wind: 1.15,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.75,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
@@ -264,8 +343,12 @@ impl McShaderpackConfig {
         self.sun_glow = finite(self.sun_glow, 0.24).clamp(0.0, 0.75);
         self.sun_path_rotation_deg = finite(self.sun_path_rotation_deg, -35.0).clamp(-75.0, 75.0);
         self.vignette_strength = finite(self.vignette_strength, 0.14).clamp(0.0, 0.60);
-        self.sharpen_strength = finite(self.sharpen_strength, 0.18).clamp(0.0, 0.65);
+        self.sharpen_strength = finite(self.sharpen_strength, 0.28).clamp(0.0, 0.65);
         self.ambient_boost = finite(self.ambient_boost, 1.04).clamp(0.70, 1.35);
+        self.cloud_density = finite(self.cloud_density, 0.56).clamp(0.0, 1.0);
+        self.water_reflect_boost = finite(self.water_reflect_boost, 1.40).clamp(0.50, 2.0);
+        self.foliage_wind = finite(self.foliage_wind, 1.0).clamp(0.0, 2.0);
+        self.weather_intensity = finite(self.weather_intensity, 0.70).clamp(0.0, 1.0);
         for c in &mut self.shadow_tint {
             *c = finite(*c, 1.0).clamp(0.70, 1.30);
         }
@@ -334,6 +417,37 @@ impl McShaderpackStore {
         self.packs
             .get(self.active_index)
             .unwrap_or(&self.packs[0])
+    }
+
+    pub fn active_mut(&mut self) -> &mut McShaderpackConfig {
+        let len = self.packs.len();
+        if self.active_index >= len {
+            self.active_index = 0;
+        }
+        &mut self.packs[self.active_index]
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active_index
+    }
+
+    pub fn select_index(&mut self, index: usize) -> &McShaderpackConfig {
+        if index < self.packs.len() {
+            self.active_index = index;
+        }
+        self.active()
+    }
+
+    pub fn reset_active(&mut self) {
+        let id = self.active().id.clone();
+        match id.as_str() {
+            "off" => *self.active_mut() = McShaderpackConfig::preset_off(),
+            "bsl" => *self.active_mut() = McShaderpackConfig::preset_bsl(),
+            "complementary" => *self.active_mut() = McShaderpackConfig::preset_complementary(),
+            "sildurs" => *self.active_mut() = McShaderpackConfig::preset_sildurs(),
+            "seus" => *self.active_mut() = McShaderpackConfig::preset_seus(),
+            _ => self.reload_external(),
+        }
     }
 
     pub fn packs(&self) -> &[McShaderpackConfig] {
@@ -734,6 +848,40 @@ fn apply_kv_directive(pack: &mut McShaderpackConfig, key: &str, val: &str) -> bo
         "shadowmapresolution" | "shadow_res" | "shadow_resolution" => {
             if let Some(n) = parse_f32_val(v) {
                 pack.shadow_map_res = Some(n.clamp(256.0, 8192.0) as u32);
+                return true;
+            }
+        }
+        "clouds" | "volumetric_clouds" => {
+            if let Some(b) = parse_bool_val(v) {
+                if !b {
+                    pack.cloud_density = 0.0;
+                }
+                return true;
+            }
+        }
+        "cloud_density" | "cloud_amount" => {
+            if let Some(n) = parse_f32_val(v) {
+                pack.cloud_density = if n > 1.0 { n * 0.5 } else { n };
+                return true;
+            }
+        }
+        "water_reflection" | "water_reflect" | "reflection_strength" => {
+            if let Some(n) = parse_f32_val(v) {
+                pack.water_reflect_boost = if n < 0.5 { 1.0 + n } else { n };
+                return true;
+            }
+        }
+        "waving_leaves" | "waving_foliage" => {
+            if let Some(b) = parse_bool_val(v) {
+                if !b {
+                    pack.foliage_wind = 0.0;
+                }
+                return true;
+            }
+        }
+        "wind_strength" | "wave_strength" => {
+            if let Some(n) = parse_f32_val(v) {
+                pack.foliage_wind = n;
                 return true;
             }
         }

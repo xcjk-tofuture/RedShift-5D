@@ -82,6 +82,10 @@ pub struct Camera3DUniform {
     pub sky_params: [f32; 4], // x = time_secs
     pub(crate) combat: super::world_3d_fx::CombatLights,
     pub(crate) water: WaterView,
+    /// x = cloud_density, y = water_reflect_boost, z = foliage_wind, w = weather_kind (0..3)
+    pub mc_env: [f32; 4],
+    /// x = weather_intensity, y = wetness, z = lightning_flash, w = mc_enabled
+    pub mc_fx: [f32; 4],
 }
 
 #[repr(C)]
@@ -1822,6 +1826,8 @@ impl World3DRenderer {
             sky_params: [0.0; 4],
             combat: Default::default(),
             water: Default::default(),
+            mc_env: [0.0; 4],
+            mc_fx: [0.0; 4],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -1844,6 +1850,8 @@ impl World3DRenderer {
             sky_params: [0.0; 4],
             combat: Default::default(),
             water: Default::default(),
+            mc_env: [0.0; 4],
+            mc_fx: [0.0; 4],
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -2700,6 +2708,30 @@ impl World3DRenderer {
 
     pub fn cycle_mc_shaderpack(&mut self) -> &crate::render::mc_shaderpack::McShaderpackConfig {
         self.mc_shaderpacks.cycle_next()
+    }
+
+    pub fn mc_shaderpacks(&self) -> &[crate::render::mc_shaderpack::McShaderpackConfig] {
+        self.mc_shaderpacks.packs()
+    }
+
+    pub fn active_mc_shaderpack_index(&self) -> usize {
+        self.mc_shaderpacks.active_index()
+    }
+
+    pub fn select_mc_shaderpack(&mut self, index: usize) -> &crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.select_index(index)
+    }
+
+    pub fn active_mc_shaderpack_mut(&mut self) -> &mut crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.active_mut()
+    }
+
+    pub fn reset_active_mc_shaderpack(&mut self) {
+        self.mc_shaderpacks.reset_active();
+    }
+
+    pub fn reload_mc_shaderpacks(&mut self) {
+        self.mc_shaderpacks.reload_external();
     }
 
     pub fn unit_muzzle_calibration(
@@ -4001,7 +4033,7 @@ impl World3DRenderer {
             }
         }
 
-        // 6b. Minecraft Shaderpack Post-Processing Pass (Bloom, Godrays, Tonemap, Grading)
+        // 6b. Minecraft Shaderpack Post-Processing Pass (Bloom, Godrays, Weather, Tonemap, Grading)
         if mc_enabled {
             self.mc_post.execute(
                 queue,
@@ -4010,6 +4042,8 @@ impl World3DRenderer {
                 viewport_rect.into(),
                 Mat4::from_cols_array_2d(&camera.view_proj),
                 camera.sun_dir,
+                camera.sky_params[0],
+                camera.mc_fx[2],
                 self.mc_shaderpacks.active(),
             );
         }
@@ -7522,6 +7556,8 @@ mod tests {
                 sky_params: [0., 6., 1., 0.],
                 combat: Default::default(),
                 water: Default::default(),
+                mc_env: [0.0; 4],
+                mc_fx: [0.0; 4],
             };
             let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
             let mut medium = mesh.lod1.take();
@@ -7640,6 +7676,8 @@ mod tests {
             sky_params: [0., 6., 1., 0.],
             combat: Default::default(),
             water: Default::default(),
+            mc_env: [0.0; 4],
+            mc_fx: [0.0; 4],
         };
         let mut frames = Vec::new();
         let rigs = [

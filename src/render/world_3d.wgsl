@@ -28,6 +28,8 @@ struct Camera3DUniform {
     water_eye: vec4<f32>,
     water_params: vec4<f32>,
     waves: array<Wake,16>,
+    mc_env: vec4<f32>, // x = cloud_density, y = water_reflect_boost, z = foliage_wind, w = weather_kind
+    mc_fx: vec4<f32>,  // x = weather_intensity, y = wetness, z = lightning_flash, w = mc_enabled
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera3DUniform;
@@ -122,25 +124,78 @@ fn sky_radiance(ray: vec3<f32>) -> vec3<f32> {
     }
     let day = mix(horizon, zenith, pow(height, 0.61));
     let night = mix(vec3<f32>(0.22,0.29,0.42), vec3<f32>(0.025,0.052,0.13), sqrt(height));
+    let rain_dim = select(0.0, clamp(cam.mc_fx.x * select(0.28, 0.48, cam.mc_env.w == 2.0), 0.0, 0.55), cam.mc_fx.w > 0.5 && cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5);
+    let flash = select(0.0, cam.mc_fx.z, cam.mc_fx.w > 0.5);
     var sky = select(mix(night, day, daylight), vec3<f32>(0.015,0.019,0.042), lunar);
+    // Storm overcast darkening + subtle Rayleigh horizon warmth
+    if cam.mc_fx.w > 0.5 && !lunar {
+        let storm_grey = vec3<f32>(0.30, 0.36, 0.46) * (0.45 + 0.55 * daylight);
+        sky = mix(sky, storm_grey, rain_dim);
+        let horiz_warm = pow(1.0 - height, 4.0) * (1.0 - rain_dim);
+        sky += vec3<f32>(0.10, 0.06, 0.02) * horiz_warm * daylight;
+    }
     let sun = normalize(cam.sun_dir.xyz);
     let facing = max(dot(ray, sun), 0.0);
-    let halo = select(0.15 * pow(facing, 12.0) + 0.26 * pow(facing, 84.0), 0.0, lunar);
-    let disc = smoothstep(0.99958, 0.99992, facing);
-    sky += vec3<f32>(1.0,0.91,0.72) * (halo + disc) * select(daylight, 1.0, lunar);
+    let sun_vis = (1.0 - rain_dim * 1.45);
+    let halo = select(0.15 * pow(facing, 12.0) + 0.28 * pow(facing, 84.0), 0.0, lunar) * max(sun_vis, 0.0);
+    let disc = smoothstep(0.99958, 0.99992, facing) * max(sun_vis, 0.0);
+    sky += vec3<f32>(1.0,0.92,0.74) * (halo + disc) * select(daylight, 1.0, lunar);
     if (daylight < 0.94 || lunar) && elev > 0.0 {
         let q = ray * 155.0;
         let star = sky_hash(floor(q.xy) + floor(q.z)*vec2<f32>(61.0,17.0));
         let pin = 1.0 - smoothstep(0.04,0.24,length(fract(q)-vec3<f32>(0.5)));
         sky += vec3<f32>(0.74,0.83,1.0) * step(0.965,star) * pin
-            * smoothstep(0.02,0.28,height) * select(1.0-daylight,1.0,lunar);
+            * smoothstep(0.02,0.28,height) * select(1.0-daylight,1.0,lunar) * (1.0 - rain_dim);
     }
     if elev > 0.01 && !lunar {
-        let plane = ray.xz / (height + 0.11) + vec2<f32>(0.005,0.0018)*cam.sky_params.x;
-        let cloud = smoothstep(select(0.49,0.39,snow),0.75,sky_fbm(plane + vec2<f32>(3.7, 7.2)))
-            * smoothstep(0.01,0.20,height);
-        let silver = vec3<f32>(0.90,0.94,0.99) + vec3<f32>(0.12,0.06,0.0)*pow(facing,4.0);
-        sky = mix(sky, mix(vec3<f32>(0.24,0.30,0.41),silver,daylight),cloud*0.72);
+        if cam.mc_fx.w > 0.5 && cam.mc_env.x > 0.01 {
+            // Raymarched 3D Volumetric Clouds (MC BSL / Complementary style)
+            let weather_cover = select(0.0, cam.mc_fx.x * select(0.16, 0.28, cam.mc_env.w == 2.0), cam.mc_env.w > 0.5);
+            let coverage = clamp(0.32 + cam.mc_env.x * 0.42 + weather_cover, 0.0, 0.90);
+            let hg = (1.0 - 0.52 * 0.52) / max(pow(1.0 + 0.52 * 0.52 - 2.0 * 0.52 * facing, 1.5), 0.15);
+            let wind = vec2<f32>(0.022, 0.008) * cam.sky_params.x * (1.0 + cam.mc_fx.x * select(0.0, 0.85, cam.mc_env.w > 0.5));
+            let inv_y = 1.0 / (height + 0.13);
+            var cloud_acc = vec3<f32>(0.0);
+            var trans = 1.0;
+            let cloud_top = mix(vec3<f32>(0.98, 0.99, 1.02), vec3<f32>(0.52, 0.57, 0.66), rain_dim);
+            let cloud_bot = mix(vec3<f32>(0.56, 0.64, 0.78), vec3<f32>(0.24, 0.28, 0.36), rain_dim);
+            let night_col = vec3<f32>(0.18, 0.23, 0.34);
+            for (var s = 0; s < 10; s = s + 1) {
+                let h_frac = (f32(s) + 0.5) / 10.0;
+                let layer_alt = 0.85 + h_frac * 0.52;
+                let uv = ray.xz * (layer_alt * inv_y) * 1.15 + wind + vec2<f32>(3.7, 7.2);
+                let n_raw = sky_fbm(uv);
+                let profile = smoothstep(0.0, 0.24, h_frac) * (1.0 - smoothstep(0.58, 1.0, h_frac));
+                let thresh = 1.0 - coverage;
+                let dens = smoothstep(thresh, thresh + 0.26, n_raw) * profile;
+                if dens > 0.003 {
+                    // Quick directional light sample toward sun for fluffy self-shadowing
+                    let l_uv = uv + sun.xz * 0.12;
+                    let shadow_n = sky_fbm(l_uv);
+                    let sun_occ = smoothstep(thresh, thresh + 0.30, shadow_n);
+                    let direct_lit = exp(-sun_occ * 1.35);
+                    let shade_col = mix(cloud_bot, cloud_top, clamp(h_frac * 0.65 + direct_lit * 0.55, 0.0, 1.0));
+                    let silver = vec3<f32>(1.0, 0.90, 0.72) * clamp(hg * 0.16, 0.0, 0.65) * (1.0 - rain_dim) * direct_lit;
+                    let lit_sample = mix(night_col * (0.65 + 0.35 * h_frac), shade_col + silver, daylight)
+                        + vec3<f32>(0.68, 0.80, 1.0) * flash * (1.0 - h_frac * 0.5);
+                    let alpha = clamp(dens * 0.58, 0.0, 0.85);
+                    cloud_acc += trans * lit_sample * alpha;
+                    trans *= 1.0 - alpha;
+                    if trans < 0.04 { break; }
+                }
+            }
+            let horiz_fade = smoothstep(0.01, 0.19, height);
+            sky = mix(sky, cloud_acc + sky * trans, horiz_fade);
+        } else {
+            let plane = ray.xz / (height + 0.11) + vec2<f32>(0.005,0.0018)*cam.sky_params.x;
+            let cloud = smoothstep(select(0.49,0.39,snow),0.75,sky_fbm(plane + vec2<f32>(3.7, 7.2)))
+                * smoothstep(0.01,0.20,height);
+            let silver = vec3<f32>(0.90,0.94,0.99) + vec3<f32>(0.12,0.06,0.0)*pow(facing,4.0);
+            sky = mix(sky, mix(vec3<f32>(0.24,0.30,0.41),silver,daylight),cloud*0.72);
+        }
+    }
+    if flash > 0.01 {
+        sky += vec3<f32>(0.55, 0.68, 0.92) * flash * 0.42;
     }
     sky *= 1.0 - 0.42 * smoothstep(0.0, 0.5, -elev);
 
@@ -550,6 +605,19 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) 
         slope += vec2<f32>((silk-0.5)*detail, fine) * 0.066;
     }
     slope *= (0.60 + 0.40 * detail) * (0.8 + 0.2 * deep);
+    // Raindrop ripples expanding across the water during Rain / Storm weather
+    let mc_on = cam.mc_fx.w > 0.5;
+    let rain_wet = select(0.0, cam.mc_fx.y, mc_on && cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5);
+    if rain_wet > 0.02 && detail > 0.01 {
+        let rc = p * 1.85;
+        let ri = floor(rc);
+        let rf = fract(rc) - 0.5;
+        let seed = sky_hash(ri);
+        let rp = fract(t * 1.35 + seed);
+        let d_ring = length(rf - vec2<f32>(sky_hash(ri + vec2<f32>(3.1, 1.7)) - 0.5, seed - 0.5) * 0.45);
+        let ring = sin((d_ring - rp * 0.46) * 42.0) * exp(-abs(d_ring - rp * 0.46) * 18.0) * (1.0 - rp);
+        slope += normalize(rf + vec2<f32>(0.001, 0.001)) * ring * rain_wet * 0.14 * detail;
+    }
     var froth = 0.0;
     for (var i = 0u; i < u32(cam.water_params.z); i++) {
         let source = cam.waves[i];
@@ -603,12 +671,22 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) 
     let base = mix(shallow,ocean,deep) * (0.99 + 0.02*chop + 0.045*bed_tone);
     let facets_rgb = vec3<f32>(0.048,0.058,0.074) * facets;
     let fresnel = R0 + (1.0-R0)*pow(1.0-clamp(dot(n,view),0.0,1.0),5.0);
-    let shine = mix(0.70,0.48,overhead);
-    var rgb = mix((base + facets_rgb + grain)*tint,reflected,fresnel*shine);
+    let reflect_boost = select(1.0, cam.mc_env.y, mc_on);
+    let shine = clamp(mix(0.70,0.48,overhead) * reflect_boost, 0.0, 0.96);
+    // Subtle MC-style shallow water caustics
+    var caustics = vec3<f32>(0.0);
+    if mc_on {
+        let c1 = sky_noise(bed * 4.5 + flow * 0.9);
+        let c2 = sky_noise(bed * 6.2 - flow.yx * 1.1);
+        let web = pow(clamp(1.0 - abs(c1 - c2) * 3.8, 0.0, 1.0), 3.0);
+        caustics = vec3<f32>(0.08, 0.15, 0.18) * web * (1.0 - deep * 0.65) * light * (1.0 - rain_wet * 0.55);
+    }
+    var rgb = mix((base + facets_rgb + grain + caustics)*tint, reflected, clamp(fresnel * shine + select(0.0, 0.16 * (reflect_boost - 1.0), mc_on && reflect_boost > 1.0), 0.0, 0.94));
     rgb += vec3<f32>(0.025,0.031,0.048) * crest * tint;
     let spec = max(0.0,dot(normalize(cam.sun_dir.xyz),ray));
-    rgb += vec3<f32>(1.0,0.94,0.78)*light*(1.0-overhead*0.93)
-        *(0.09*pow(spec,45.0)+0.43*pow(spec,520.0));
+    let glitter_mul = select(1.0, 1.35 * (1.0 - rain_wet * 0.55), mc_on);
+    rgb += vec3<f32>(1.0,0.94,0.78)*light*(1.0-overhead*0.86)*glitter_mul
+        *(0.11*pow(spec,42.0)+0.55*pow(spec,420.0));
     // Shore distance is measured at grid corners, so it must not be
     // used to paint a white line around every whole water cell.
     let white = mix(vec3<f32>(0.29,0.46,0.58),vec3<f32>(0.87,0.98,1.0),light);
@@ -660,7 +738,21 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
         occlusion = (1.0 - visible*0.25) * (1.0-smoothstep(0.80,1.0,edge))
             * smoothstep(0.50,0.98,fog) * smoothstep(0.28,0.89,cam.sky_params.z);
     }
-    let ground = styled * (vec3<f32>(1.0) - vec3<f32>(0.32,0.29,0.23) * occlusion);
+    var ground = styled * (vec3<f32>(1.0) - vec3<f32>(0.32,0.29,0.23) * occlusion);
+    if cam.mc_fx.w > 0.5 && !(in.water.x > 0.5 && (in.water.x < 1.5 || native_water)) {
+        // Wet ground sheen during Rain / Storm + thunderstorm lightning illumination
+        let wet = cam.mc_fx.y;
+        if wet > 0.01 {
+            ground *= 1.0 - wet * 0.22;
+            let eye_dir = normalize(cam.water_eye.xyz - vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y));
+            let h_vec = normalize(normalize(cam.sun_dir.xyz) + eye_dir);
+            let wet_spec = pow(max(dot(n, h_vec), 0.0), 48.0) * wet * 0.16;
+            ground += vec3<f32>(0.68, 0.78, 0.92) * wet_spec;
+        }
+        if cam.mc_fx.z > 0.01 {
+            ground += vec3<f32>(0.42, 0.52, 0.72) * cam.mc_fx.z * 0.35;
+        }
+    }
     let lit_ground = combat_light(vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y), n, ground, 2u, fog);
     let encoded = clamp(mist_color(in.world_xz, lit_ground, field), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(srgb_decode(encoded), field.w);
@@ -703,7 +795,18 @@ struct VoxelVertexOut {
 @vertex
 fn vs_voxel(vert: VoxelVertexIn, inst: VoxelInstanceIn) -> VoxelVertexOut {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
-    let world_pos = model * vec4<f32>(vert.pos, 1.0);
+    var world_pos = model * vec4<f32>(vert.pos, 1.0);
+    // Top-weighted foliage wind sway for 3D VXL trees (bit 15 = VXL_FOLIAGE_SWAY)
+    if (inst.remap_and_pal.y & 0x8000u) != 0u && cam.mc_env.z > 0.001 {
+        let base_y = model[3].y;
+        let h_rel = max(world_pos.y - base_y, 0.0);
+        let sway_w = clamp(h_rel * 0.65, 0.0, 1.2);
+        let storm_mul = 1.0 + select(0.0, cam.mc_fx.x * 1.15, cam.mc_env.w > 0.5);
+        let phase = cam.sky_params.x * (1.85 + 0.55 * storm_mul) + model[3].x * 0.73 + model[3].z * 0.51;
+        let gust = sin(phase) + 0.42 * sin(phase * 2.13 + world_pos.y * 1.9);
+        world_pos.x += gust * 0.048 * sway_w * sway_w * cam.mc_env.z * storm_mul;
+        world_pos.z += cos(phase * 0.87 + 1.1) * 0.032 * sway_w * sway_w * cam.mc_env.z * storm_mul;
+    }
     let world_norm = (model * vec4<f32>(vert.normal, 0.0)).xyz;
     var out: VoxelVertexOut;
     out.clip_pos = cam.view_proj * world_pos;
@@ -1000,7 +1103,15 @@ fn vs_mesh(vert: MeshVertexIn, inst: MeshInstanceIn) -> MeshVertexOut {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
     var local_pos = vert.pos;
     var local_normal = vert.normal;
-    if inst.house_rgb.w < -0.5 {
+    if inst.house_rgb.w < -1.5 && cam.mc_env.z > 0.001 {
+        // GLB tree / foliage wind sway (top-weighted, roots anchored)
+        let h_rel = max(local_pos.y, 0.0);
+        let sway_w = clamp(h_rel * 0.60, 0.0, 1.2);
+        let storm_mul = 1.0 + select(0.0, cam.mc_fx.x * 1.15, cam.mc_env.w > 0.5);
+        let phase = cam.sky_params.x * (1.8 + 0.5 * storm_mul) + model[3].x * 0.71 + model[3].z * 0.53;
+        local_pos.x += (sin(phase) + 0.35 * sin(phase * 2.2)) * 0.045 * sway_w * sway_w * cam.mc_env.z * storm_mul;
+        local_pos.z += cos(phase * 0.83 + 1.4) * 0.03 * sway_w * sway_w * cam.mc_env.z * storm_mul;
+    } else if inst.house_rgb.w < -0.5 && inst.house_rgb.w > -1.5 {
         let u = vert.uv.x;
         let radians = cam.sky_params.x * 5.0 - u * 7.5 + model[3].x * 0.38;
         let swing = sin(radians);
@@ -1145,7 +1256,7 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
         base_rgb = mix(base_rgb, paint, paint_coverage);
     }
     var styled: vec3<f32>;
-    if in.house_rgb.w < -0.5 {
+    if in.house_rgb.w < -0.5 && in.house_rgb.w > -1.5 {
         let cloth_light = 0.81 + 0.19 * abs(dot(n, normalize(cam.sun_dir.xyz)));
         styled = base_rgb * in.tint_alpha.rgb * cloth_light;
     } else {

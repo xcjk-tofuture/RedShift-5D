@@ -22,6 +22,8 @@ struct McPostUniform {
     highlight_tint: vec4<f32>,
     // rgb = fog_color
     fog_color: vec4<f32>,
+    // x = time_secs, y = weather_kind (0 clear, 1 rain, 2 storm, 3 snow), z = weather_intensity, w = lightning_flash
+    weather: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: McPostUniform;
@@ -170,6 +172,43 @@ fn apply_tonemap(x: vec3<f32>, mode: f32) -> vec3<f32> {
     return clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(123.34, 456.21));
+    let r = q + dot(q, q + 45.32);
+    return fract(r.x * r.y);
+}
+
+fn rain_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, slant: f32, density: f32) -> f32 {
+    var p = uv * vec2<f32>(scale * 1.45, scale * 0.34);
+    p.x += p.y * slant;
+    p.y -= t * speed;
+    let id = floor(p);
+    let f = fract(p);
+    let rnd = hash21(id);
+    if rnd > density {
+        return 0.0;
+    }
+    let x_pos = 0.25 + 0.5 * fract(rnd * 17.3);
+    let dx = abs(f.x - x_pos);
+    let streak = smoothstep(0.065, 0.0, dx) * smoothstep(0.0, 0.35, f.y) * smoothstep(1.0, 0.45, f.y);
+    return streak * (0.45 + 0.55 * fract(rnd * 9.7));
+}
+
+fn snow_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, density: f32) -> f32 {
+    var p = uv * vec2<f32>(scale * 1.35, scale * 0.9);
+    p.y -= t * speed;
+    p.x += sin(p.y * 0.55 + t * 0.9) * 0.38;
+    let id = floor(p);
+    let f = fract(p) - 0.5;
+    let rnd = hash21(id);
+    if rnd > density {
+        return 0.0;
+    }
+    let off = vec2<f32>(fract(rnd * 13.7) - 0.5, fract(rnd * 29.3) - 0.5) * 0.55;
+    let d = length(f - off);
+    return smoothstep(0.16, 0.03, d) * (0.55 + 0.45 * fract(rnd * 7.1));
+}
+
 // ---------------------------------------------------------------------------
 // Pass 3: Final MC Composite
 // ---------------------------------------------------------------------------
@@ -178,7 +217,7 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
     var col = sample_scene(in.uv);
 
-    // 1. Subtle anti-ringing micro-sharpen (Complementary / BSL crispness)
+    // 1. Crisp HD anti-ringing micro-sharpen (Complementary / BSL clarity)
     let sharp = u.atmos.z;
     if sharp > 0.005 {
         let n = sample_scene(in.uv + vec2<f32>(0.0, -texel.y));
@@ -186,7 +225,7 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         let w = sample_scene(in.uv + vec2<f32>(-texel.x, 0.0));
         let e = sample_scene(in.uv + vec2<f32>(texel.x, 0.0));
         let blur = (n + s + w + e) * 0.25;
-        let detail = clamp(col - blur, vec3<f32>(-0.14), vec3<f32>(0.14));
+        let detail = clamp(col - blur, vec3<f32>(-0.22), vec3<f32>(0.22));
         col = max(col + detail * sharp, vec3<f32>(0.0));
     }
 
@@ -254,7 +293,39 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let eff_sat = max(sat + vib * (1.0 - chroma), 0.0);
     col = clamp(mix(grey, col, eff_sat), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // 9. Soft filmic vignette
+    // 9. Weather system overlay (3-layer parallax rain / storm lightning / snow)
+    let w_kind = u.weather.y;
+    let w_int = clamp(u.weather.z, 0.0, 1.0);
+    let w_flash = u.weather.w;
+    let w_time = u.weather.x;
+    if w_kind > 0.5 && w_int > 0.01 {
+        if w_kind < 2.5 {
+            // Rain or Thunderstorm
+            let is_storm = w_kind > 1.5;
+            let dense = select(0.28, 0.52, is_storm) * w_int;
+            let slant = select(0.24, 0.42, is_storm);
+            let r1 = rain_layer(in.uv, w_time, 26.0, 11.5, slant, dense);
+            let r2 = rain_layer(in.uv + vec2<f32>(0.37, 0.19), w_time, 42.0, 8.6, slant, dense * 0.85);
+            let r3 = rain_layer(in.uv + vec2<f32>(0.71, 0.53), w_time, 64.0, 6.2, slant, dense * 0.7);
+            let mist = select(0.08, 0.17, is_storm) * w_int;
+            col = mix(col, vec3<f32>(0.36, 0.44, 0.54), mist);
+            let rain_col = vec3<f32>(0.74, 0.84, 0.96) + vec3<f32>(0.4, 0.5, 0.7) * w_flash;
+            col += rain_col * (r1 * 0.30 + r2 * 0.22 + r3 * 0.14);
+            if w_flash > 0.01 {
+                col += vec3<f32>(0.35, 0.42, 0.62) * w_flash * 0.28;
+            }
+        } else {
+            // Snow
+            let dense = 0.36 * w_int;
+            let s1 = snow_layer(in.uv, w_time, 14.0, 1.35, dense);
+            let s2 = snow_layer(in.uv + vec2<f32>(0.43, 0.27), w_time, 24.0, 0.95, dense * 0.95);
+            let s3 = snow_layer(in.uv + vec2<f32>(0.19, 0.63), w_time, 36.0, 0.65, dense * 0.85);
+            col = mix(col, vec3<f32>(0.74, 0.82, 0.92), 0.10 * w_int);
+            col += vec3<f32>(0.94, 0.97, 1.0) * (s1 * 0.65 + s2 * 0.48 + s3 * 0.32);
+        }
+    }
+
+    // 10. Soft filmic vignette
     let vig_str = u.atmos.y;
     if vig_str > 0.002 {
         let d = (in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.15, 1.0);

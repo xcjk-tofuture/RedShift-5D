@@ -1444,6 +1444,7 @@ impl App {
                         &view,
                     );
                     crate::app::presentation::unit_help::draw(state, &mut encoder, &view);
+                    crate::app::presentation::mc_shader_ui::draw(state, &mut encoder, &view);
                     crate::app::presentation::window_ui::draw_battlefield(
                         state,
                         &mut encoder,
@@ -1457,6 +1458,7 @@ impl App {
                         .renderer
                         .copy_game_frame_to(&mut encoder, &output.texture);
                     crate::app::presentation::unit_help::draw(state, &mut encoder, &view);
+                    crate::app::presentation::mc_shader_ui::draw(state, &mut encoder, &view);
                     render::draw_software_cursor(
                         state,
                         &mut encoder,

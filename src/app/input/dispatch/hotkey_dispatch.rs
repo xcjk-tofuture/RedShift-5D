@@ -159,6 +159,10 @@ fn handle_hotkey_pressed_inner(
     resolution: HotkeyResolution,
     physical_code: winit::keyboard::KeyCode,
 ) {
+    if physical_code == KeyCode::Escape && state.match_state.input.camera_3d.mc_shader_ui_open {
+        crate::app::input::camera_3d::toggle_mc_shader_ui(state);
+        return;
+    }
     if matches!(physical_code, KeyCode::Escape | KeyCode::Backquote)
         && crate::app::input::control_modes::cancel_pending_order(state)
     {
@@ -199,7 +203,11 @@ fn handle_hotkey_pressed_inner(
         return;
     }
     if physical_code == KeyCode::F8 && state.match_state.input.camera_3d.enabled {
-        crate::app::input::camera_3d::cycle_mc_shaderpack(state);
+        if state.match_state.input.hotkey_modifiers.shift_key() {
+            crate::app::input::camera_3d::cycle_mc_shaderpack(state);
+        } else {
+            crate::app::input::camera_3d::toggle_mc_shader_ui(state);
+        }
         return;
     }
     let mods = state.match_state.input.hotkey_modifiers;

@@ -19,6 +19,7 @@ struct McPostUniform {
     shadow_tint: [f32; 4],
     highlight_tint: [f32; 4],
     fog_color: [f32; 4],
+    weather: [f32; 4],
 }
 
 struct PostTargets {
@@ -286,6 +287,8 @@ impl McPostProcessor {
         viewport_rect: (u32, u32, u32, u32),
         view_proj: Mat4,
         sun_dir: [f32; 4],
+        time_secs: f32,
+        lightning_flash: f32,
         pack: &McShaderpackConfig,
     ) {
         let Some(t) = self.targets.as_ref() else {
@@ -329,6 +332,12 @@ impl McPostProcessor {
             shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], 0.0],
             highlight_tint: [pack.highlight_tint[0], pack.highlight_tint[1], pack.highlight_tint[2], 0.0],
             fog_color: [pack.fog_color[0], pack.fog_color[1], pack.fog_color[2], 0.0],
+            weather: [
+                time_secs,
+                pack.weather.as_f32(),
+                pack.weather_intensity,
+                lightning_flash,
+            ],
         };
         let mut blur_h = base;
         blur_h.bloom[3] = 1.0;
