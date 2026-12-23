@@ -6810,12 +6810,16 @@ impl Simulation {
             } else {
                 if let Some(ent) = self.substrate.entities.get_mut(fid) {
                     ent.position.put_z(ground_z_lep);
+                    if let Some(loco) = ent.locomotor.as_mut() {
+                        loco.store_ground_layer(on_bridge);
+                    }
                 }
                 Self::submit_object_display(
                     &mut self.substrate,
                     fid,
                     crate::sim::world::display_layers::DisplayLayer::GROUND,
                 );
+                self.sync_fps_entity_occupancy(fid, rx, ry);
                 let drown = is_water
                     && !on_bridge
                     && !matches!(
