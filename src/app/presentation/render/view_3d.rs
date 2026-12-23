@@ -1601,6 +1601,7 @@ pub(super) fn render_3d_tactical_pass(
     }
 
     world_3d.poll_unit_calibrations(now_secs);
+    world_3d.poll_mc_shaderpacks(now_secs);
     let sim_pres = state.match_state.sim_runtime.presentation();
     let live_terrain = sim_pres.and_then(|rt| rt.view().resolved_terrain());
     // Ordinary low bridges occupy the ground layer. Only a high deck
@@ -1824,9 +1825,16 @@ pub(super) fn render_3d_tactical_pass(
         "LUNAR" => 4.0,
         _ => 0.0,
     };
+    let mc_pack = world_3d.active_mc_shaderpack();
+    let sun_dir = mc_pack.apply_sun_rotation(sun_dir);
     let ambient = sim_pres.map_or(1.0, |rt| {
         (rt.simulation.session().lighting().current_ambient() as f32 / 100.0).clamp(0.0, 1.5)
     });
+    let ambient = if mc_pack.enabled {
+        (ambient * mc_pack.ambient_boost).clamp(0.0, 1.65)
+    } else {
+        ambient
+    };
     let mut focus = Vec3::new(cam_state.target_cell[0], target_level * ELEVATION_TO_WORLD, cam_state.target_cell[1]);
     let radius = if cam_state.fps_active || cam_state.fps_unit_id.is_some() {
         focus += cam_state.flat_forward() * 9.0;

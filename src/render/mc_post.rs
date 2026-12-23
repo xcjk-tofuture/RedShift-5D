@@ -1,0 +1,433 @@
+//! GPU post-processing pipeline executing Minecraft shaderpack configs
+//! (`mc_shaderpack.rs`) over the rendered 3D tactical/FPS viewport.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3, Vec4};
+
+use crate::render::mc_shaderpack::McShaderpackConfig;
+
+const MC_POST_WGSL: &str = include_str!("mc_post.wgsl");
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct McPostUniform {
+    screen_info: [f32; 4],
+    grade: [f32; 4],
+    bloom: [f32; 4],
+    sun: [f32; 4],
+    atmos: [f32; 4],
+    shadow_tint: [f32; 4],
+    highlight_tint: [f32; 4],
+    fog_color: [f32; 4],
+}
+
+struct PostTargets {
+    width: u32,
+    height: u32,
+    bloom_w: u32,
+    bloom_h: u32,
+    _scene_tex: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    _scene_depth_tex: wgpu::Texture,
+    scene_depth_view: wgpu::TextureView,
+    _bloom_a_tex: wgpu::Texture,
+    bloom_a_view: wgpu::TextureView,
+    _bloom_b_tex: wgpu::Texture,
+    bloom_b_view: wgpu::TextureView,
+    bg_extract: wgpu::BindGroup,
+    bg_blur_h: wgpu::BindGroup,
+    bg_blur_v: wgpu::BindGroup,
+    bg_composite: wgpu::BindGroup,
+}
+
+pub struct McPostProcessor {
+    format: wgpu::TextureFormat,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    ubo_extract: wgpu::Buffer,
+    ubo_blur_h: wgpu::Buffer,
+    ubo_blur_v: wgpu::Buffer,
+    ubo_composite: wgpu::Buffer,
+    pipe_extract: wgpu::RenderPipeline,
+    pipe_blur: wgpu::RenderPipeline,
+    pipe_composite: wgpu::RenderPipeline,
+    targets: Option<PostTargets>,
+}
+
+impl McPostProcessor {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mc_post.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(MC_POST_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mc_post_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mc_post_layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let make_pipe = |label, entry| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mc_post_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let make_ubo = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<McPostUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            format,
+            bgl,
+            sampler,
+            ubo_extract: make_ubo("mc_post_ubo_extract"),
+            ubo_blur_h: make_ubo("mc_post_ubo_blur_h"),
+            ubo_blur_v: make_ubo("mc_post_ubo_blur_v"),
+            ubo_composite: make_ubo("mc_post_ubo_composite"),
+            pipe_extract: make_pipe("mc_post_extract", "fs_bloom_extract"),
+            pipe_blur: make_pipe("mc_post_blur", "fs_bloom_blur"),
+            pipe_composite: make_pipe("mc_post_composite", "fs_mc_composite"),
+            targets: None,
+        }
+    }
+
+    /// Ensure offscreen targets match the current viewport dimensions `(vw, vh)`
+    /// and return `(scene_color_view, scene_depth_view)` that the 3D scene should render into.
+    pub fn ensure_scene_targets(
+        &mut self,
+        device: &wgpu::Device,
+        vw: u32,
+        vh: u32,
+    ) -> (&wgpu::TextureView, &wgpu::TextureView) {
+        let vw = vw.max(1);
+        let vh = vh.max(1);
+        let needs_rebuild = self
+            .targets
+            .as_ref()
+            .is_none_or(|t| t.width != vw || t.height != vh);
+        if needs_rebuild {
+            let bloom_w = (vw / 2).max(1);
+            let bloom_h = (vh / 2).max(1);
+            let make_tex = |label, w, h| {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                (tex, view)
+            };
+            let (_scene_tex, scene_view) = make_tex("mc_post_scene", vw, vh);
+            let _scene_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mc_post_scene_depth"),
+                size: wgpu::Extent3d {
+                    width: vw,
+                    height: vh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let scene_depth_view = _scene_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let (_bloom_a_tex, bloom_a_view) = make_tex("mc_post_bloom_a", bloom_w, bloom_h);
+            let (_bloom_b_tex, bloom_b_view) = make_tex("mc_post_bloom_b", bloom_w, bloom_h);
+            let make_bg = |label, ubo: &wgpu::Buffer, v1: &wgpu::TextureView, v2: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: ubo.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(v1),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(v2),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                })
+            };
+            let bg_extract = make_bg("mc_post_bg_extract", &self.ubo_extract, &scene_view, &bloom_b_view);
+            let bg_blur_h = make_bg("mc_post_bg_blur_h", &self.ubo_blur_h, &scene_view, &bloom_a_view);
+            let bg_blur_v = make_bg("mc_post_bg_blur_v", &self.ubo_blur_v, &scene_view, &bloom_b_view);
+            let bg_composite = make_bg("mc_post_bg_composite", &self.ubo_composite, &scene_view, &bloom_a_view);
+            self.targets = Some(PostTargets {
+                width: vw,
+                height: vh,
+                bloom_w,
+                bloom_h,
+                _scene_tex,
+                scene_view,
+                _scene_depth_tex,
+                scene_depth_view,
+                _bloom_a_tex,
+                bloom_a_view,
+                _bloom_b_tex,
+                bloom_b_view,
+                bg_extract,
+                bg_blur_h,
+                bg_blur_v,
+                bg_composite,
+            });
+        }
+        let t = self.targets.as_ref().expect("targets initialized");
+        (&t.scene_view, &t.scene_depth_view)
+    }
+
+    /// Return the current offscreen `(scene_color_view, scene_depth_view)`.
+    pub fn scene_views(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
+        self.targets
+            .as_ref()
+            .map(|t| (&t.scene_view, &t.scene_depth_view))
+    }
+
+    /// Execute Bloom extract/blur and final MC shaderpack composite onto `dest_view`
+    /// restricted to `viewport_rect = (vx, vy, vw, vh)`.
+    pub fn execute(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dest_view: &wgpu::TextureView,
+        viewport_rect: (u32, u32, u32, u32),
+        view_proj: Mat4,
+        sun_dir: [f32; 4],
+        pack: &McShaderpackConfig,
+    ) {
+        let Some(t) = self.targets.as_ref() else {
+            return;
+        };
+        let (vx, vy, vw, vh) = viewport_rect;
+        if vw == 0 || vh == 0 {
+            return;
+        }
+        // Project sun direction onto screen UV for radial light shafts.
+        let sun_v = Vec3::new(sun_dir[0], sun_dir[1], sun_dir[2]).normalize_or(Vec3::Y);
+        let clip = view_proj * Vec4::new(sun_v.x * 1000.0, sun_v.y * 1000.0, sun_v.z * 1000.0, 1.0);
+        let (sun_uv, sun_vis) = if clip.w > 0.01 {
+            let ndc = clip.truncate() / clip.w;
+            let uv = [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5];
+            let dist_off = ((uv[0] - 0.5).abs() - 0.45).max(0.0)
+                .hypot(((uv[1] - 0.5).abs() - 0.45).max(0.0));
+            let vis = (1.0 - dist_off * 1.4).clamp(0.0, 1.0);
+            (uv, vis)
+        } else {
+            ([0.5, 0.15], 0.0)
+        };
+
+        let is_srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
+        let base = McPostUniform {
+            screen_info: [1.0 / t.width as f32, 1.0 / t.height as f32, is_srgb, pack.tonemap.as_f32()],
+            grade: [pack.exposure, pack.contrast, pack.saturation, pack.vibrance],
+            bloom: [
+                if pack.bloom_enabled { pack.bloom_strength } else { 0.0 },
+                pack.bloom_threshold,
+                pack.bloom_radius,
+                1.0,
+            ],
+            sun: [
+                sun_uv[0],
+                sun_uv[1],
+                sun_vis,
+                if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
+            ],
+            atmos: [pack.fog_density, pack.vignette_strength, pack.sharpen_strength, pack.sun_glow],
+            shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], 0.0],
+            highlight_tint: [pack.highlight_tint[0], pack.highlight_tint[1], pack.highlight_tint[2], 0.0],
+            fog_color: [pack.fog_color[0], pack.fog_color[1], pack.fog_color[2], 0.0],
+        };
+        let mut blur_h = base;
+        blur_h.bloom[3] = 1.0;
+        let mut blur_v = base;
+        blur_v.bloom[3] = 0.0;
+        queue.write_buffer(&self.ubo_extract, 0, bytemuck::bytes_of(&base));
+        queue.write_buffer(&self.ubo_blur_h, 0, bytemuck::bytes_of(&blur_h));
+        queue.write_buffer(&self.ubo_blur_v, 0, bytemuck::bytes_of(&blur_v));
+        queue.write_buffer(&self.ubo_composite, 0, bytemuck::bytes_of(&base));
+
+        let run_bloom = pack.bloom_enabled && pack.bloom_strength > 0.002
+            || (pack.light_shafts_enabled && pack.light_shaft_strength > 0.004);
+        if run_bloom {
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mc_post_bloom_extract"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.bloom_a_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_viewport(0.0, 0.0, t.bloom_w as f32, t.bloom_h as f32, 0.0, 1.0);
+            p.set_pipeline(&self.pipe_extract);
+            p.set_bind_group(0, &t.bg_extract, &[]);
+            p.draw(0..3, 0..1);
+            drop(p);
+
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mc_post_bloom_blur_h"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.bloom_b_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_viewport(0.0, 0.0, t.bloom_w as f32, t.bloom_h as f32, 0.0, 1.0);
+            p.set_pipeline(&self.pipe_blur);
+            p.set_bind_group(0, &t.bg_blur_h, &[]);
+            p.draw(0..3, 0..1);
+            drop(p);
+
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mc_post_bloom_blur_v"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.bloom_a_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_viewport(0.0, 0.0, t.bloom_w as f32, t.bloom_h as f32, 0.0, 1.0);
+            p.set_pipeline(&self.pipe_blur);
+            p.set_bind_group(0, &t.bg_blur_v, &[]);
+            p.draw(0..3, 0..1);
+        }
+
+        let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("mc_post_composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dest_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        p.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
+        p.set_scissor_rect(vx, vy, vw, vh);
+        p.set_pipeline(&self.pipe_composite);
+        p.set_bind_group(0, &t.bg_composite, &[]);
+        p.draw(0..3, 0..1);
+    }
+}

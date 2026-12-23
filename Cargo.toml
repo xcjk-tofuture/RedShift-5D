@@ -158,6 +158,8 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 smol_str = "0.2"
 # bytemuck enables safe transmutation of structs to GPU-friendly byte slices.
 bytemuck = { version = "1", features = ["derive"] }
+# Inflate DEFLATE entries from imported Minecraft `.zip` shaderpacks.
+flate2 = "1"
 
 # --- Shared with vera20k-core ([workspace.dependencies]) ---
 glam = { workspace = true }

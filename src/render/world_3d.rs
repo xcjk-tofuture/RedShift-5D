@@ -1732,12 +1732,28 @@ pub struct World3DRenderer {
     hud_add_vbuf: Option<(wgpu::Buffer, usize)>,
     custom_assets_root: Option<std::path::PathBuf>,
     unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
+    mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore,
+    mc_post: crate::render::mc_post::McPostProcessor,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
     frame_counter: u64,
 }
 
 /// Two-pass city-block distance. The playable diamond's diagonal edges
 /// reach full opacity about four world cells inland.
+fn default_shaderpack_roots(assets_root: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = assets_root {
+        roots.push(root.join("shaderpacks"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.join("shaderpacks"));
+    }
+    roots.push(std::path::PathBuf::from("shaderpacks"));
+    roots
+}
+
 fn feather_playfield(bytes: &mut [u8], width: usize) {
     let row = 4 * width;
     for i in (2..bytes.len()).step_by(4) {
@@ -2538,6 +2554,8 @@ impl World3DRenderer {
             hud_add_vbuf: None,
             custom_assets_root: None,
             unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore::load_from_root(None),
+            mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore::new(default_shaderpack_roots(None)),
+            mc_post: crate::render::mc_post::McPostProcessor::new(device, surface_format),
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
         }
@@ -2568,6 +2586,8 @@ impl World3DRenderer {
                 crate::render::unit_calibration::UnitCalibrationStore::load_from_root(
                     self.custom_assets_root.as_deref(),
                 );
+            self.mc_shaderpacks
+                .set_roots(default_shaderpack_roots(self.custom_assets_root.as_deref()));
         }
     }
 
@@ -2668,6 +2688,18 @@ impl World3DRenderer {
 
     pub fn poll_unit_calibrations(&mut self, now_secs: f64) {
         self.unit_calibrations.poll_hot_reload(now_secs);
+    }
+
+    pub fn poll_mc_shaderpacks(&mut self, now_secs: f64) {
+        self.mc_shaderpacks.poll_hot_reload(now_secs);
+    }
+
+    pub fn active_mc_shaderpack(&self) -> &crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.active()
+    }
+
+    pub fn cycle_mc_shaderpack(&mut self) -> &crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.cycle_next()
     }
 
     pub fn unit_muzzle_calibration(
@@ -3724,10 +3756,22 @@ impl World3DRenderer {
 
         }
 
+        let mc_enabled = self.mc_shaderpacks.active().enabled && vw > 0 && vh > 0;
+        if mc_enabled {
+            let _ = self.mc_post.ensure_scene_targets(device, vw, vh);
+        }
+        let (scene_color_view, scene_depth_view, svx, svy) = if mc_enabled
+            && let Some((sc, sd)) = self.mc_post.scene_views()
+        {
+            (sc, sd, 0u32, 0u32)
+        } else {
+            (color_view, depth_view, vx, vy)
+        };
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world_3d_tactical_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
+                view: scene_color_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -3741,7 +3785,7 @@ impl World3DRenderer {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
+                view: scene_depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -3753,8 +3797,8 @@ impl World3DRenderer {
             multiview_mask: None,
         });
 
-        pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
-        pass.set_scissor_rect(vx, vy, vw, vh);
+        pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(svx, svy, vw, vh);
 
         // 0. Atmospheric 3D Skybox (background dome, sun corona & clouds)
         pass.set_pipeline(&self.skybox_pipeline);
@@ -3897,7 +3941,7 @@ impl World3DRenderer {
                 let mut vm_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("world_3d_viewmodel_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view,
+                        view: scene_color_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -3906,7 +3950,7 @@ impl World3DRenderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
+                        view: scene_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -3917,8 +3961,8 @@ impl World3DRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                vm_pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
-                vm_pass.set_scissor_rect(vx, vy, vw, vh);
+                vm_pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                vm_pass.set_scissor_rect(svx, svy, vw, vh);
                 if opaque_count > 0 {
                     vm_pass.set_pipeline(&self.mesh_pipeline);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
@@ -3957,6 +4001,19 @@ impl World3DRenderer {
             }
         }
 
+        // 6b. Minecraft Shaderpack Post-Processing Pass (Bloom, Godrays, Tonemap, Grading)
+        if mc_enabled {
+            self.mc_post.execute(
+                queue,
+                encoder,
+                color_view,
+                viewport_rect.into(),
+                Mat4::from_cols_array_2d(&camera.view_proj),
+                camera.sun_dir,
+                self.mc_shaderpacks.active(),
+            );
+        }
+
         // 7. Post-Viewmodel 3D HUD & Floating Damage Popups (never occluded by world or 1P gun)
         if !hud_solid_verts.is_empty() || !hud_add_verts.is_empty() {
             let mut hud_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3973,7 +4030,11 @@ impl World3DRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: if mc_enabled {
+                            wgpu::LoadOp::Clear(1.0)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,

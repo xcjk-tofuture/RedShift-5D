@@ -198,6 +198,10 @@ fn handle_hotkey_pressed_inner(
         crate::app::input::camera_3d::cycle_render_style_3d(state);
         return;
     }
+    if physical_code == KeyCode::F8 && state.match_state.input.camera_3d.enabled {
+        crate::app::input::camera_3d::cycle_mc_shaderpack(state);
+        return;
+    }
     let mods = state.match_state.input.hotkey_modifiers;
     use crate::app::input::camera_3d::{self, ViewKey};
     match state.match_state.input.camera_3d.view_key(physical_code) {

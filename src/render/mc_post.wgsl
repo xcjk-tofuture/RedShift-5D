@@ -1,0 +1,266 @@
+// Minecraft-inspired post-processing pipeline for RedShift-5D 3D mode.
+// Passes:
+//   1. fs_bloom_extract — soft-knee bright-pass downsample
+//   2. fs_bloom_blur    — separable 9-tap Gaussian blur (H/V ping-pong)
+//   3. fs_mc_composite  — sharpening, bloom, radial sun shafts, atmospheric haze,
+//                         BSL/ACES/Uncharted2/Reinhard tonemap, color grading & vignette
+
+struct McPostUniform {
+    // x = texel_w, y = texel_h, z = is_srgb_target (1.0 hardware sRGB, 0.0 manual), w = tonemap_mode
+    screen_info: vec4<f32>,
+    // x = exposure, y = contrast, z = saturation, w = vibrance
+    grade: vec4<f32>,
+    // x = bloom_strength, y = bloom_threshold, z = bloom_radius, w = blur_dir_x (1 H, 0 V)
+    bloom: vec4<f32>,
+    // x = sun_uv.x, y = sun_uv.y, z = sun_visibility (0..1), w = light_shaft_strength
+    sun: vec4<f32>,
+    // x = fog_density, y = vignette_strength, z = sharpen_strength, w = sun_glow
+    atmos: vec4<f32>,
+    // rgb = shadow_tint, w = viewport_x (normalized unused; kept for alignment)
+    shadow_tint: vec4<f32>,
+    // rgb = highlight_tint
+    highlight_tint: vec4<f32>,
+    // rgb = fog_color
+    fog_color: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: McPostUniform;
+@group(0) @binding(1) var t_scene: texture_2d<f32>;
+@group(0) @binding(2) var t_bloom: texture_2d<f32>;
+@group(0) @binding(3) var s_lin: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> VsOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VsOut;
+    let p = pos[idx];
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn decode_lin(c: vec3<f32>) -> vec3<f32> {
+    if u.screen_info.z > 0.5 {
+        return max(c, vec3<f32>(0.0));
+    }
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn encode_out(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if u.screen_info.z > 0.5 {
+        return clamped;
+    }
+    return pow(clamped, vec3<f32>(1.0 / 2.2));
+}
+
+fn sample_scene(uv: vec2<f32>) -> vec3<f32> {
+    return decode_lin(textureSampleLevel(t_scene, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb);
+}
+
+fn sample_bloom_tex(uv: vec2<f32>) -> vec3<f32> {
+    return decode_lin(textureSampleLevel(t_bloom, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb);
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Soft-knee bright extract (downsample into half-res bloom target)
+// ---------------------------------------------------------------------------
+@fragment
+fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
+    let d = vec2<f32>(u.screen_info.x, u.screen_info.y) * 1.25;
+    let c0 = sample_scene(in.uv);
+    let c1 = sample_scene(in.uv + vec2<f32>(-d.x, -d.y));
+    let c2 = sample_scene(in.uv + vec2<f32>(d.x, -d.y));
+    let c3 = sample_scene(in.uv + vec2<f32>(-d.x, d.y));
+    let c4 = sample_scene(in.uv + vec2<f32>(d.x, d.y));
+    let avg = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
+
+    let thresh = max(u.bloom.y, 0.05);
+    let knee = thresh * 0.45;
+    let br = max(max(avg.r, avg.g), avg.b);
+    let soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
+    let contrib = max(soft * soft / max(4.0 * knee, 1e-4), br - thresh) / max(br, 1e-4);
+    let bloom = avg * clamp(contrib, 0.0, 1.5);
+    return vec4<f32>(encode_out(bloom), 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Separable 9-tap Gaussian blur (t_bloom -> other bloom target)
+// ---------------------------------------------------------------------------
+@fragment
+fn fs_bloom_blur(in: VsOut) -> @location(0) vec4<f32> {
+    let is_h = u.bloom.w > 0.5;
+    let radius = max(u.bloom.z, 0.5);
+    let step_uv = select(
+        vec2<f32>(0.0, u.screen_info.y * 2.0 * radius),
+        vec2<f32>(u.screen_info.x * 2.0 * radius, 0.0),
+        is_h,
+    );
+    var acc = sample_bloom_tex(in.uv) * 0.22702703;
+    acc += (sample_bloom_tex(in.uv + step_uv * 1.38461538)
+        + sample_bloom_tex(in.uv - step_uv * 1.38461538)) * 0.31621622;
+    acc += (sample_bloom_tex(in.uv + step_uv * 3.23076923)
+        + sample_bloom_tex(in.uv - step_uv * 3.23076923)) * 0.07027027;
+    return vec4<f32>(encode_out(acc), 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Tone-mapping operators
+// ---------------------------------------------------------------------------
+fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap_uncharted2_partial(x: vec3<f32>) -> vec3<f32> {
+    let a = 0.15;
+    let b = 0.50;
+    let c = 0.10;
+    let d = 0.20;
+    let e = 0.02;
+    let f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+
+fn tonemap_uncharted2(x: vec3<f32>) -> vec3<f32> {
+    let curr = tonemap_uncharted2_partial(x * 1.55);
+    let white_scale = vec3<f32>(1.0) / tonemap_uncharted2_partial(vec3<f32>(11.2));
+    return clamp(curr * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap_bsl(x: vec3<f32>) -> vec3<f32> {
+    // Gentle BSL-style S-curve preserving bright sky blues and tank highlights.
+    let v = max(x, vec3<f32>(0.0));
+    let mapped = v / sqrt(v * v + vec3<f32>(0.88));
+    return clamp(mapped * 1.03, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap_reinhard(x: vec3<f32>) -> vec3<f32> {
+    let v = max(x, vec3<f32>(0.0));
+    return clamp((v * (vec3<f32>(1.0) + v / vec3<f32>(4.2))) / (vec3<f32>(1.0) + v), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn apply_tonemap(x: vec3<f32>, mode: f32) -> vec3<f32> {
+    if mode > 3.5 {
+        return tonemap_reinhard(x);
+    } else if mode > 2.5 {
+        return tonemap_uncharted2(x);
+    } else if mode > 1.5 {
+        return tonemap_aces(x);
+    } else if mode > 0.5 {
+        return tonemap_bsl(x);
+    }
+    return clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Final MC Composite
+// ---------------------------------------------------------------------------
+@fragment
+fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
+    var col = sample_scene(in.uv);
+
+    // 1. Subtle anti-ringing micro-sharpen (Complementary / BSL crispness)
+    let sharp = u.atmos.z;
+    if sharp > 0.005 {
+        let n = sample_scene(in.uv + vec2<f32>(0.0, -texel.y));
+        let s = sample_scene(in.uv + vec2<f32>(0.0, texel.y));
+        let w = sample_scene(in.uv + vec2<f32>(-texel.x, 0.0));
+        let e = sample_scene(in.uv + vec2<f32>(texel.x, 0.0));
+        let blur = (n + s + w + e) * 0.25;
+        let detail = clamp(col - blur, vec3<f32>(-0.14), vec3<f32>(0.14));
+        col = max(col + detail * sharp, vec3<f32>(0.0));
+    }
+
+    // 2. Restrained soft bloom
+    let bloom_str = u.bloom.x;
+    if bloom_str > 0.002 {
+        let b = sample_bloom_tex(in.uv);
+        col += b * bloom_str;
+    }
+
+    // 3. Screen-space radial sun godrays / light shafts & warm corona glow
+    let sun_vis = u.sun.z;
+    let shaft_str = u.sun.w * sun_vis;
+    if shaft_str > 0.004 || u.atmos.w * sun_vis > 0.004 {
+        let sun_uv = u.sun.xy;
+        let delta = sun_uv - in.uv;
+        let dist = length(delta);
+        if u.atmos.w * sun_vis > 0.004 {
+            let glow = exp(-dist * 2.8) * u.atmos.w * sun_vis * 0.35;
+            col += vec3<f32>(1.0, 0.91, 0.74) * glow;
+        }
+        if shaft_str > 0.004 {
+            let step_uv = delta * (0.042 / 8.0) * min(dist * 2.2, 1.0);
+            var rays = vec3<f32>(0.0);
+            var p = in.uv;
+            var weight = 1.0;
+            for (var i = 0; i < 8; i = i + 1) {
+                p += step_uv;
+                let s = sample_bloom_tex(p);
+                rays += s * weight;
+                weight *= 0.86;
+            }
+            col += rays * (shaft_str * 0.16) * vec3<f32>(1.0, 0.94, 0.80) * smoothstep(1.35, 0.05, dist);
+        }
+    }
+
+    // 4. Delicate atmospheric horizon haze (gives MC-like airy depth)
+    let fog_dens = u.atmos.x;
+    if fog_dens > 0.002 {
+        let top_factor = pow(clamp(1.0 - in.uv.y, 0.0, 1.0), 2.1);
+        let haze = top_factor * fog_dens * 0.42;
+        col = mix(col, u.fog_color.rgb, haze);
+    }
+
+    // 5. Exposure & filmic tone mapping
+    col *= u.grade.x;
+    col = apply_tonemap(col, u.screen_info.w);
+
+    // 6. Contrast around mid-grey
+    let contrast = u.grade.y;
+    col = clamp((col - vec3<f32>(0.18)) * contrast + vec3<f32>(0.18), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // 7. Split-tone cool shadows / warm sunlit highlights
+    let l = luma(col);
+    let tint = mix(u.shadow_tint.rgb, u.highlight_tint.rgb, smoothstep(0.15, 0.82, l));
+    col *= tint;
+
+    // 8. Saturation + vibrance (protects already-saturated colors)
+    let sat = u.grade.z;
+    let vib = u.grade.w;
+    let grey = vec3<f32>(luma(col));
+    let max_c = max(max(col.r, col.g), col.b);
+    let min_c = min(min(col.r, col.g), col.b);
+    let chroma = max_c - min_c;
+    let eff_sat = max(sat + vib * (1.0 - chroma), 0.0);
+    col = clamp(mix(grey, col, eff_sat), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // 9. Soft filmic vignette
+    let vig_str = u.atmos.y;
+    if vig_str > 0.002 {
+        let d = (in.uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.15, 1.0);
+        let vig = 1.0 - smoothstep(0.42, 0.92, length(d)) * vig_str;
+        col *= vig;
+    }
+
+    return vec4<f32>(encode_out(col), 1.0);
+}

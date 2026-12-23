@@ -1105,6 +1105,21 @@ pub(crate) fn cycle_render_style_3d(state: &mut AppState) {
     state.platform.window.request_redraw();
 }
 
+/// Cycle active Minecraft shaderpack preset / imported `shaderpacks/` pack (`F8` key).
+pub(crate) fn cycle_mc_shaderpack(state: &mut AppState) {
+    let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() else {
+        return;
+    };
+    let pack = world_3d.cycle_mc_shaderpack();
+    let msg = if pack.enabled {
+        format!("MC 光影: {}", pack.display_name)
+    } else {
+        "MC 光影: 关闭".to_string()
+    };
+    crate::app::input::messages::post_selection_navigation_text(state, &msg);
+    state.platform.window.request_redraw();
+}
+
 fn is_mobile_roleplay_category(cat: EntityCategory) -> bool {
     matches!(
         cat,
