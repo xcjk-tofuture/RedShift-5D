@@ -218,11 +218,9 @@ fn marker_for(
 }
 
 fn live_entity_cell(state: &AppState, id: u64) -> Option<(u16, u16)> {
-    let runtime = state.match_state.sim_runtime.presentation()?;
-    runtime
-        .simulation
-        .entities()
-        .get(id)
+    let frame = state.match_state.sim_runtime.frame()?;
+    frame
+        .object(id)
         .map(|entity| (entity.position.rx(), entity.position.ry()))
 }
 

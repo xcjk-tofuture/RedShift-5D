@@ -1436,8 +1436,10 @@ pub(super) fn render_3d_tactical_pass(
         // rendered held beam; never suppress gunner fire by its RGB value.
         let is_magnet_impact = ev.is_beam && ev.gunner.is_none()
             && ev.shooter_id.is_some_and(|id| {
-                state.match_state.sim_runtime.presentation().is_some_and(|rt| {
-                    rt.simulation.entities().get(id).is_some_and(|entity| {
+                let frame = state.match_state.sim_runtime.frame();
+                let rt = state.match_state.sim_runtime.presentation();
+                frame.zip(rt).is_some_and(|(frame, rt)| {
+                    frame.object(id).is_some_and(|entity| {
                         rt.simulation.interner().resolve(entity.type_ref()).eq_ignore_ascii_case("TELE")
                     })
                 })

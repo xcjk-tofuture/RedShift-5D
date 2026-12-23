@@ -13,6 +13,7 @@
 
 use crate::app::AppState;
 use crate::app::input::camera_3d;
+use crate::app::presentation::frame::PresentationFrame;
 use crate::app::presentation::instances::cell_shows_objects;
 use crate::map::entities::EntityCategory;
 use crate::map::resolved_terrain::{NativeCellQuery, ResolvedTerrainGrid};
@@ -20,9 +21,8 @@ use crate::map::terrain::ELEVATION_TO_WORLD;
 use crate::render::palette_light::house_color_rgb;
 use crate::render::world_3d::sample_terrain_world_y;
 use crate::render::world_3d_fx::{FxVertex3D, push_beam_segment, push_glow_disc};
-use crate::sim::combat::TargetKind;
 use crate::sim::components::{DriveCoord, NavTargetRef};
-use crate::sim::movement::ground_pose::{query_ground_height, target_get_coords};
+use crate::sim::movement::ground_pose::query_ground_height;
 use crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -1156,105 +1156,86 @@ pub(super) fn append_3d_tactical_aids(
         // E. Unit Queued Movement Paths & Attack Target Lines
         if show_action_lines && ((anchor.selected && is_local_owner) || entity.place.psychically_detected)
         {
-            if let Some(live_ent) = sim.entities().get(id) {
-                let start_pos = Vec3::new(anchor.cx, anchor.ground_y + 0.14, anchor.cz);
-                let mut draw_move_chain = true;
+            let start_pos = Vec3::new(anchor.cx, anchor.ground_y + 0.14, anchor.cz);
+            let mut draw_move_chain = true;
 
-                // Attack line
-                if let Some(attack) = live_ent.attack_target.target() {
-                    let atk_start = crate::sim::combat::fire_coord::turret_pivot_coordinate(
-                        sim, rules, live_ent, 0,
-                    )
-                    .map_or(start_pos, |c| {
-                        drive_coord_to_world(
-                            DriveCoord { x: c.x, y: c.y, z: c.z },
-                            live_terrain,
-                            0.18,
-                        )
-                    });
-                    let end_dc = crate::sim::combat::aim_coord::led_target_coordinate(
-                        sim,
-                        rules,
-                        id,
-                        Some(attack),
-                    );
-                    let atk_end = drive_coord_to_world(
-                        DriveCoord { x: end_dc.x, y: end_dc.y, z: end_dc.z },
-                        live_terrain,
-                        0.16,
-                    );
-                    let atk_col = if entity.place.psychically_detected && !is_local_owner {
-                        [0.86, 0.34, 1.0, 0.88]
+            // Attack line
+            if let Some((atk_start_dc, end_dc)) = entity.action_line_attack_coords() {
+                let atk_start = atk_start_dc.map_or(start_pos, |c| {
+                    drive_coord_to_world(c, live_terrain, 0.18)
+                });
+                let atk_end = drive_coord_to_world(end_dc, live_terrain, 0.16);
+                let atk_col = if entity.place.psychically_detected && !is_local_owner {
+                    [0.86, 0.34, 1.0, 0.88]
+                } else {
+                    [1.0, 0.24, 0.22, 0.92]
+                };
+                push_terrain_dashed_path(
+                    fx_solid_verts,
+                    fx_add_verts,
+                    live_terrain,
+                    &[atk_start, atk_end],
+                    cam_forward,
+                    atk_col,
+                    0.04,
+                    0.40,
+                    time_f * 3.0,
+                );
+                push_target_reticle_3d(fx_add_verts, atk_end, 0.32, atk_col, time_f);
+                draw_move_chain = !entity.navigation.nav_queue().is_empty();
+            }
+
+            // Move / Waypoint queue chain
+            if draw_move_chain {
+                let mut waypoints: Vec<Vec3> = Vec::new();
+                waypoints.push(start_pos);
+                if let Some(nav_com) = entity.navigation.nav_com()
+                    && let Some(wp) = nav_target_world(nav_com, frame, live_terrain, cells_query.as_ref())
+                {
+                    waypoints.push(wp);
+                }
+                for &q in entity.navigation.nav_queue() {
+                    if let Some(wp) = nav_target_world(q, frame, live_terrain, cells_query.as_ref()) {
+                        waypoints.push(wp);
+                    }
+                }
+                if waypoints.len() >= 2 {
+                    let path_col = if entity.place.psychically_detected && !is_local_owner {
+                        [0.84, 0.36, 1.0, 0.84]
                     } else {
-                        [1.0, 0.24, 0.22, 0.92]
+                        [0.24, 0.96, 0.42, 0.88]
                     };
                     push_terrain_dashed_path(
                         fx_solid_verts,
                         fx_add_verts,
                         live_terrain,
-                        &[atk_start, atk_end],
+                        &waypoints,
                         cam_forward,
-                        atk_col,
-                        0.04,
-                        0.40,
-                        time_f * 3.0,
+                        path_col,
+                        0.036,
+                        0.42,
+                        time_f * 2.4,
                     );
-                    push_target_reticle_3d(fx_add_verts, atk_end, 0.32, atk_col, time_f);
-                    draw_move_chain = !live_ent.navigation.nav_queue().is_empty();
-                }
-
-                // Move / Waypoint queue chain
-                if draw_move_chain {
-                    let mut waypoints: Vec<Vec3> = Vec::new();
-                    waypoints.push(start_pos);
-                    if let Some(nav_com) = live_ent.navigation.nav_com()
-                        && let Some(wp) = nav_target_world(nav_com, sim, live_terrain, cells_query.as_ref())
-                    {
-                        waypoints.push(wp);
-                    }
-                    for &q in live_ent.navigation.nav_queue() {
-                        if let Some(wp) = nav_target_world(q, sim, live_terrain, cells_query.as_ref()) {
-                            waypoints.push(wp);
-                        }
-                    }
-                    if waypoints.len() >= 2 {
-                        let path_col = if entity.place.psychically_detected && !is_local_owner {
-                            [0.84, 0.36, 1.0, 0.84]
-                        } else {
-                            [0.24, 0.96, 0.42, 0.88]
-                        };
-                        push_terrain_dashed_path(
-                            fx_solid_verts,
+                    for (wi, &wp) in waypoints.iter().skip(1).enumerate() {
+                        let is_final = wi + 2 == waypoints.len();
+                        push_terrain_ring(
                             fx_add_verts,
                             live_terrain,
-                            &waypoints,
-                            cam_forward,
+                            [wp.x, wp.z],
+                            if is_final { 0.28 } else { 0.18 },
+                            16,
+                            0.03,
                             path_col,
-                            0.036,
-                            0.42,
-                            time_f * 2.4,
+                            0.08,
                         );
-                        for (wi, &wp) in waypoints.iter().skip(1).enumerate() {
-                            let is_final = wi + 2 == waypoints.len();
-                            push_terrain_ring(
-                                fx_add_verts,
-                                live_terrain,
-                                [wp.x, wp.z],
-                                if is_final { 0.28 } else { 0.18 },
-                                16,
-                                0.03,
-                                path_col,
-                                0.08,
-                            );
-                            push_diamond_billboard(
-                                fx_add_verts,
-                                wp + Vec3::Y * 0.16,
-                                if is_final { 0.12 } else { 0.085 },
-                                cam_right,
-                                cam_up,
-                                path_col,
-                            );
-                        }
+                        push_diamond_billboard(
+                            fx_add_verts,
+                            wp + Vec3::Y * 0.16,
+                            if is_final { 0.12 } else { 0.085 },
+                            cam_right,
+                            cam_up,
+                            path_col,
+                        );
                     }
                 }
             }
@@ -4000,7 +3981,7 @@ fn drive_coord_to_world(
 
 fn nav_target_world(
     target: NavTargetRef,
-    sim: &crate::sim::world::Simulation,
+    frame: &PresentationFrame,
     terrain: Option<&ResolvedTerrainGrid>,
     cells: Option<&NativeCellQuery<'_>>,
 ) -> Option<Vec3> {
@@ -4011,22 +3992,29 @@ fn nav_target_world(
             let gy = sample_terrain_world_y(terrain, wx, wz);
             Some(Vec3::new(wx, gy + 0.08, wz))
         }
-        NavTargetRef::Object { .. } => {
-            if let Some(dc) = target_get_coords(TargetKind::from(target), sim, cells) {
-                let mut z = dc.z;
-                if let Some(cells) = cells
-                    && let Ok(gz) = query_ground_height(cells, dc)
-                {
-                    z = z.max(gz);
-                }
-                Some(drive_coord_to_world(
-                    DriveCoord { x: dc.x, y: dc.y, z },
-                    terrain,
-                    0.10,
-                ))
-            } else {
-                None
+        NavTargetRef::Object { id } => {
+            let obj = frame.object(id)?;
+            let pos = obj.position;
+            let mut z = pos
+                .exact_z_leptons()
+                .unwrap_or_else(|| i32::from(pos.z() as i8) * GROUND_LEVEL_HEIGHT_LEPTONS);
+            let dc = DriveCoord {
+                x: i32::from(pos.rx()) * crate::util::lepton::LEPTONS_PER_CELL_I32
+                    + pos.sub_x().to_num::<i32>(),
+                y: i32::from(pos.ry()) * crate::util::lepton::LEPTONS_PER_CELL_I32
+                    + pos.sub_y().to_num::<i32>(),
+                z,
+            };
+            if let Some(cells) = cells
+                && let Ok(gz) = query_ground_height(cells, dc)
+            {
+                z = z.max(gz);
             }
+            Some(drive_coord_to_world(
+                DriveCoord { x: dc.x, y: dc.y, z },
+                terrain,
+                0.10,
+            ))
         }
     }
 }

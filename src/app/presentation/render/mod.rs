@@ -1577,8 +1577,8 @@ fn upload_to_gpu(
                 }
             };
             let shooter_type = |id: u64| -> String {
-                sim.entities()
-                    .get(id)
+                frame
+                    .object(id)
                     .map(|e| sim.interner().resolve(e.type_ref()).to_ascii_uppercase())
                     .unwrap_or_default()
             };
@@ -1687,7 +1687,7 @@ fn upload_to_gpu(
                 push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.28, 0.96, 0.65], 0.90);
             }
             if let Some(bay_id) = sim.fps_miner_auto_return_bay()
-                && let Some(bay) = sim.entities().get(bay_id)
+                && let Some(bay) = frame.object(bay_id)
                 && let Some(wp) = project_world_to_pip(
                     f32::from(bay.position.rx()) + 0.5,
                     0.2,

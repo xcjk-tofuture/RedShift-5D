@@ -190,6 +190,7 @@ struct Answers {
     miner_cargo: Option<(i32, i32, i32)>,
     parasite_eater: Option<u64>,
     attack_target_entity: Option<u64>,
+    action_line_attack_coords: Option<(Option<crate::sim::components::DriveCoord>, crate::sim::components::DriveCoord)>,
     #[cfg(feature = "phobos")]
     shield: Option<crate::sim::shield::ShieldState>,
     #[cfg(feature = "phobos")]
@@ -261,6 +262,34 @@ impl Answers {
             attack_target_entity: match entity.attack_target.target() {
                 Some(crate::sim::combat::TargetKind::Entity(tid)) => Some(tid),
                 _ => None,
+            },
+            action_line_attack_coords: if entity.is_object_alive() && !entity.lifecycle.in_limbo() {
+                entity.attack_target.target().and_then(|attack| {
+                    crate::sim::movement::ground_pose::target_get_coords(attack, at.sim, None)?;
+                    let start = crate::sim::combat::fire_coord::turret_pivot_coordinate(
+                        at.sim,
+                        rules,
+                        entity,
+                        0,
+                    )
+                    .map(|c| crate::sim::components::DriveCoord { x: c.x, y: c.y, z: c.z });
+                    let end_dc = crate::sim::combat::aim_coord::led_target_coordinate(
+                        at.sim,
+                        rules,
+                        id,
+                        Some(attack),
+                    );
+                    Some((
+                        start,
+                        crate::sim::components::DriveCoord {
+                            x: end_dc.x,
+                            y: end_dc.y,
+                            z: end_dc.z,
+                        },
+                    ))
+                })
+            } else {
+                None
             },
             #[cfg(feature = "phobos")]
             shield: entity.shield().cloned(),
@@ -725,6 +754,7 @@ impl ObjectRecord {
             }),
             navigation: Navigation {
                 nav_com: entity.navigation.nav_com(),
+                nav_queue: entity.navigation.nav_queue().to_vec(),
             },
             last_fire_frame: entity.last_fire_frame,
             // The frame owns what it draws: the simulation moves on before
@@ -855,6 +885,12 @@ impl ObjectRecord {
 
     pub(crate) fn attack_target_entity(&self) -> Option<u64> {
         self.answers.attack_target_entity
+    }
+
+    pub(crate) fn action_line_attack_coords(
+        &self,
+    ) -> Option<(Option<crate::sim::components::DriveCoord>, crate::sim::components::DriveCoord)> {
+        self.answers.action_line_attack_coords
     }
 
     pub(crate) fn is_falling_down(&self) -> bool {
@@ -1069,11 +1105,16 @@ impl crate::render::snapshot::SnapshotObjects for PresentationFrame {
 #[derive(Clone, Debug)]
 pub(crate) struct Navigation {
     nav_com: Option<crate::sim::components::NavTargetRef>,
+    nav_queue: Vec<crate::sim::components::NavTargetRef>,
 }
 
 impl Navigation {
     pub(crate) fn nav_com(&self) -> Option<crate::sim::components::NavTargetRef> {
         self.nav_com
+    }
+
+    pub(crate) fn nav_queue(&self) -> &[crate::sim::components::NavTargetRef] {
+        &self.nav_queue
     }
 }
 
