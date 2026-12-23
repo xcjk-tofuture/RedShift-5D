@@ -3,7 +3,7 @@
 <h1 align="center">红移 5D · RedShift-5D</h1>
 
 <p align="center"><strong>在战术地图上指挥一支部队，下一秒就能从其中一名士兵的视角参战。</strong></p>
-<p align="center">Windows x64　·　1.0.1　·　单人 / 局域网 / 互联网　·　Rust</p>
+<p align="center">Windows x64　·　1.0.3　·　单人 / 局域网 / 互联网　·　Rust</p>
 <p align="center"><strong>简体中文</strong>　·　<a href="README.en.md">English</a>　·　<a href="#start">快速开始</a>　·　<a href="#coop">联机协作</a>　·　<a href="#architecture">系统架构</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">模型库 ↗</a></p>
 
 ---
@@ -36,7 +36,7 @@
 
 ### 已有 Windows 测试包
 
-1. 将 `RedShift-5D-1.0.1-win64-player.zip` 解压到独立目录。保留程序旁的 `languages`、`config.toml` 和许可文件。
+1. 将 `RedShift-5D-1.0.3-win64-player.zip` 解压到独立目录。保留程序旁的 `languages`、`config.toml` 和许可文件。
 2. 打开 `config.toml`，将 `ra2_dir` 指向包含 `ra2.mix` 和 `ra2md.mix` 的游戏目录。已有完整三维包时，将 `assets_3d_dir` 指向包含 `assets_3d` 和 `assets_3d_parts` 的父目录。相对路径以配置文件为基准。
 3. 启动 `RedShift-5D.exe`，先进入一局遭遇战。按 **F3** 检查视角切换，再按 **V** 体验单位直控。
 

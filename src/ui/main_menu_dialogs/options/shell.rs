@@ -126,7 +126,11 @@ impl ShellGui {
     /// The slider holding the mouse since a press on it.
     fn held_slider(&self) -> Option<LauncherTrackbarId> {
         match self.gui.pressed().and_then(|node| self.control_of(node)) {
-            Some(Control::Setting(Setting::Slider(id))) => Some(id),
+            Some(Control::Setting(Setting::Slider(id)))
+                if !pilot_is_toggle(id) && !pilot_is_choice(id) =>
+            {
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -165,6 +169,48 @@ impl ShellGui {
         if let Some(dialog) = self.gui.top_dialog() {
             self.gui.set_dialog_scale(dialog, scale);
         }
+    }
+}
+
+/// Boolean Pilot options rendered as point-and-click checkboxes instead of sliders.
+fn pilot_is_toggle(id: LauncherTrackbarId) -> bool {
+    matches!(
+        id,
+        LauncherTrackbarId::PilotHeadshots
+            | LauncherTrackbarId::PilotInvert
+            | LauncherTrackbarId::PilotNearbyHp
+    )
+}
+
+/// Multi-choice Pilot options rendered as dropdown lists instead of sliders.
+fn pilot_is_choice(id: LauncherTrackbarId) -> bool {
+    matches!(
+        id,
+        LauncherTrackbarId::PilotSteering | LauncherTrackbarId::PilotShoulder
+    )
+}
+
+fn pilot_choice_items(id: LauncherTrackbarId) -> Option<Vec<String>> {
+    match id {
+        LauncherTrackbarId::PilotSteering => Some(
+            [
+                "VERA:PilotHybrid",
+                "VERA:PilotTank",
+                "VERA:PilotFollow",
+                "VERA:PilotCar",
+                "VERA:PilotOmni",
+            ]
+            .into_iter()
+            .map(tr)
+            .collect(),
+        ),
+        LauncherTrackbarId::PilotShoulder => Some(
+            ["VERA:PilotLeft", "VERA:PilotCenter", "VERA:PilotRight"]
+                .into_iter()
+                .map(tr)
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -540,21 +586,28 @@ impl LauncherOptionsLayout {
             })
             .collect();
         let end = if category == Category::Pilot {
-            // Keep both columns above the 640x480 status line with stock 181x22 tracks.
+            // Keep both columns above the 640x480 status line.
             // Coordinates are in the 800x600 shell, including its sidebar.
             for (solo, x, key) in [(true, 125, "VERA:PilotCombat"), (false, 354, "VERA:PilotCamera")] {
                 let label = |id| Control::Label(id);
                 controls.push((label(PageLabel::Localized(key)), px(RectPx::new(x, 77, 191, 18))));
-                let sliders = settings.iter().filter_map(|setting| match *setting {
+                let items = settings.iter().filter_map(|setting| match *setting {
                     Setting::Slider(id) if id.solo_only() == solo => Some(id),
                     _ => None,
                 });
-                for (i, id) in sliders.enumerate() {
+                for (i, id) in items.enumerate() {
                     let y = 96 + i as i32 * 44;
                     let setting = Setting::Slider(id);
-                    controls.push((label(PageLabel::Caption(setting)), px(RectPx::new(x, y, 116, 18))));
-                    controls.push((label(PageLabel::Step(id)), px(RectPx::new(x + 116, y, 65, 18))));
-                    controls.push((Control::Setting(setting), px(RectPx::new(x, y + 18, 181, 22))));
+                    if pilot_is_toggle(id) {
+                        controls.push((Control::Setting(setting), px(RectPx::new(x, y + 10, 180, 20))));
+                    } else if pilot_is_choice(id) {
+                        controls.push((label(PageLabel::Caption(setting)), px(RectPx::new(x, y, 180, 16))));
+                        controls.push((Control::Setting(setting), px(RectPx::new(x, y + 16, OPTIONS_COMBO_W, COMBO_FACE_H))));
+                    } else {
+                        controls.push((label(PageLabel::Caption(setting)), px(RectPx::new(x, y, 116, 18))));
+                        controls.push((label(PageLabel::Step(id)), px(RectPx::new(x + 116, y, 65, 18))));
+                        controls.push((Control::Setting(setting), px(RectPx::new(x, y + 18, 181, 22))));
+                    }
                 }
             }
             controls.push((Control::Button(LauncherButton::PilotReset), px(RectPx::new(125, 492, 125, 24))));
@@ -1131,6 +1184,8 @@ impl OptionsDialogState {
         let control_spec = |control: Control, rect: RectPx| {
             let kind = match control {
                 Control::Label(_) => NodeKind::Text,
+                Control::Setting(Setting::Slider(id)) if pilot_is_toggle(id) => NodeKind::Checkbox,
+                Control::Setting(Setting::Slider(id)) if pilot_is_choice(id) => NodeKind::Combo,
                 Control::Setting(Setting::Slider(_)) => NodeKind::Trackbar,
                 Control::Setting(Setting::Checkbox(_)) => NodeKind::Checkbox,
                 Control::Setting(Setting::List(_)) => NodeKind::Combo,
@@ -1145,6 +1200,37 @@ impl OptionsDialogState {
                     let (caption, align) = self.page_label(layout, label);
                     node.with(Prop::Text, Value::Text(caption.into_owned()))
                         .with(Prop::Align, Value::Int(i32::from(align.0)))
+                }
+                Control::Setting(Setting::Slider(id)) if pilot_is_toggle(id) => {
+                    let enabled = self.trackbar_enabled(id);
+                    let mut caption = self.text(Setting::Slider(id).text().0).into_owned();
+                    if self.network_pilot && id.solo_only() {
+                        caption = format!("{caption} ({})", tr("VERA:PilotRoom"));
+                    }
+                    node.with(Prop::Checked, Value::Bool(self.trackbar_position(id) != 0))
+                        .with(Prop::Text, Value::Text(caption))
+                        .with(Prop::Enabled, Value::Bool(enabled))
+                }
+                Control::Setting(Setting::Slider(id)) if pilot_is_choice(id) => {
+                    let enabled = self.trackbar_enabled(id);
+                    let items = pilot_choice_items(id).unwrap_or_default();
+                    let sel = usize::from(self.trackbar_position(id));
+                    let face = if self.network_pilot && id.solo_only() {
+                        tr("VERA:PilotRoom")
+                    } else {
+                        items.get(sel).cloned().unwrap_or_default()
+                    };
+                    let mut n = node
+                        .with(Prop::Selected, Value::Int(sel as i32))
+                        .with(Prop::Text, Value::Text(face))
+                        .with(Prop::Items, Value::Items(items))
+                        .with(Prop::TextInset, Value::Rect(RectPx::new(3, 0, 20, 0)))
+                        .with(Prop::OpenAnywhere, Value::Bool(true))
+                        .with(Prop::Enabled, Value::Bool(enabled));
+                    if let Some(body) = esc_menu {
+                        n = n.with(Prop::PopupBottom, Value::Int(body.y + body.h));
+                    }
+                    n
                 }
                 Control::Setting(Setting::Slider(id)) => {
                     let base = id.value_base();
@@ -1321,8 +1407,24 @@ impl OptionsDialogState {
                 (PageEvent::Toggled(_, on), Control::Setting(Setting::Checkbox(id))) => {
                     self.set_checkbox(id, on)
                 }
+                (PageEvent::Toggled(_, on), Control::Setting(Setting::Slider(id)))
+                    if pilot_is_toggle(id) =>
+                {
+                    if self.trackbar_enabled(id) {
+                        self.set_trackbar_position(id, u8::from(on));
+                    }
+                }
                 (PageEvent::Slid { value, .. }, Control::Setting(Setting::Slider(id))) => {
                     if let Ok(position) = u8::try_from(value - id.value_base()) {
+                        self.set_trackbar_position(id, position);
+                    }
+                }
+                (PageEvent::Picked(_, row), Control::Setting(Setting::Slider(id)))
+                    if pilot_is_choice(id) =>
+                {
+                    if self.trackbar_enabled(id)
+                        && let Ok(position) = u8::try_from(row)
+                    {
                         self.set_trackbar_position(id, position);
                     }
                 }

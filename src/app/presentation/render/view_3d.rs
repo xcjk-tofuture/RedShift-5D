@@ -302,7 +302,10 @@ fn anim_coord_to_world(coord: crate::sim::anim_class::AnimWorldCoord) -> Vec3 {
 }
 
 fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
-    if upper_name.eq_ignore_ascii_case("RING1") || upper_name.contains("MOVEFLSH") {
+    if upper_name.eq_ignore_ascii_case("RING")
+        || upper_name.eq_ignore_ascii_case("RING1")
+        || upper_name.contains("MOVEFLSH")
+    {
         return None;
     }
     if upper_name.contains("NUKE") || upper_name.contains("ATOMB") || upper_name.contains("DEMOB") {
@@ -5620,7 +5623,14 @@ pub(super) fn render_3d_tactical_pass(
                 }
                 continue;
             }
-            if type_name.contains("MOVEFLSH") {
+            let is_move_flash = type_name.contains("MOVEFLSH")
+                || type_name == "RING"
+                || type_name == "RING1"
+                || rules.is_some_and(|r| {
+                    !r.general.move_flash.name.is_empty()
+                        && r.general.move_flash.name.eq_ignore_ascii_case(&type_name)
+                });
+            if is_move_flash {
                 hidden_3d_effect_ids.insert(anim_id);
                 let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(
                     coord.x, coord.y, coord.z,
@@ -6609,19 +6619,36 @@ pub(super) fn render_3d_tactical_pass(
                     }
                 }
                 ProjectileVisKind::Missile => {
+                    let is_aircraft_ordnance = matches!(
+                        shooter_upper.as_deref(),
+                        Some("ORCA" | "BEAG" | "HORNET" | "BPLN" | "INTRUDER" | "HARRIER")
+                    );
+                    let dart_scale = if is_aircraft_ordnance { 1.25 } else { 1.0 };
                     push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
-                        p_world, m_dir, now_secs as f32, 1.0, [0.72, 0.76, 0.78]);
-                    if small_missile_trail(&pname.to_ascii_uppercase(),
-                        ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
+                        p_world, m_dir, now_secs as f32, dart_scale, [0.76, 0.80, 0.84]);
+                    if is_aircraft_ordnance
+                        || small_missile_trail(&pname.to_ascii_uppercase(),
+                            ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
                     {
                         let seeded = launch.is_some_and(|(_, first)| first)
                             && world_3d.vfx.track_missile_trail(id, start, binary_frame.wrapping_sub(1));
                         let rear = p_world - m_dir * p_world.distance(start).min(0.07);
                         let fresh = world_3d.vfx.track_missile_trail(id, rear, binary_frame);
+                        if is_aircraft_ordnance && emit_smoke_tick {
+                            world_3d.vfx.spawn_projectile_trail_styled(
+                                p_world,
+                                vel,
+                                [0.88, 0.88, 0.86],
+                                false,
+                                SmokeStyle::Smoke,
+                            );
+                        }
                         if (seeded || fresh)
                             && b.age_ticks <= 1
-                            && (b.passenger.is_some() || (shooter_upper.as_deref() == Some("FV")
-                                && pname.eq_ignore_ascii_case("AAHeatSeeker2")))
+                            && (is_aircraft_ordnance
+                                || b.passenger.is_some()
+                                || (shooter_upper.as_deref() == Some("FV")
+                                    && pname.eq_ignore_ascii_case("AAHeatSeeker2")))
                         {
                             world_3d.vfx.spawn_weapon_muzzle_vfx(
                                 start, m_dir, WeaponVfxKind::Rocket, b.color, 0.75,
@@ -6636,7 +6663,16 @@ pub(super) fn render_3d_tactical_pass(
                             (basis * voxel_body_facing(step)).transform_vector3(Vec3::X).normalize_or(Vec3::X)
                         }).unwrap_or(Vec3::X)
                     } else { m_dir };
-                    push_falling_bomb_3d(&mut fx_solid_verts, p_world, heading, 0.95);
+                    push_falling_bomb_3d(&mut fx_solid_verts, p_world, heading, 1.05);
+                    if emit_smoke_tick {
+                        world_3d.vfx.spawn_projectile_trail_styled(
+                            p_world,
+                            vel,
+                            [0.72, 0.72, 0.70],
+                            false,
+                            SmokeStyle::Smoke,
+                        );
+                    }
                 }
                 ProjectileVisKind::Flak => {
                     let aa = shooter_upper.as_deref() == Some("HTK")

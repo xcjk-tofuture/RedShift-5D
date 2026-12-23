@@ -1194,6 +1194,9 @@ pub fn fps_try_fire_spawner_missiles(
     if launched == 0 {
         return Some(FpsSovYuriOutcome::default());
     }
+    if upper == "BSUB" {
+        crate::sim::combat::world_fire::start_uncloaking_to_fire(sim, rules, id);
+    }
     let msg = format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）");
     // The launched `V3ROCKET`/`DMISL`/`CMISL` entities are the visible
     // projectiles; a straight line from the launcher to the target would

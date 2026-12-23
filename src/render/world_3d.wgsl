@@ -192,16 +192,16 @@ fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
     let lunar = cam.sky_params.w == 4.0;
     let time = cam.sky_params.x;
     let bank = sky_noise(p * 0.19 + vec2<f32>(0.014, -0.009) * time);
-    let dark = mix(vec3<f32>(0.020,0.034,0.061), vec3<f32>(0.065,0.090,0.138), bank);
+    let dark = mix(vec3<f32>(0.002,0.003,0.006), vec3<f32>(0.011,0.015,0.024), bank);
     let grey = dot(rgb, vec3<f32>(0.26,0.64,0.10));
-    let memory = mix(vec3<f32>(grey), rgb, 0.52) * vec3<f32>(0.41,0.47,0.56)
-        + dark * 0.63;
+    let memory = mix(vec3<f32>(grey), rgb, 0.28) * vec3<f32>(0.20,0.23,0.29)
+        + dark * 0.45;
     let local = mix(dark, mix(memory, rgb, field.x), field.y);
-    var haze = mix(vec3<f32>(0.16,0.22,0.33), vec3<f32>(0.64,0.71,0.76), day);
-    if snow { haze = mix(haze, vec3<f32>(0.79,0.86,0.92), day); }
-    if desert { haze = mix(haze, vec3<f32>(0.86,0.72,0.55), day); }
-    if lunar { haze = vec3<f32>(0.05,0.06,0.13); }
-    return mix(haze * (0.90 + bank * 0.10), local, field.z);
+    var haze = mix(vec3<f32>(0.04,0.06,0.10), vec3<f32>(0.26,0.30,0.34), day);
+    if snow { haze = mix(haze, vec3<f32>(0.42,0.48,0.54), day); }
+    if desert { haze = mix(haze, vec3<f32>(0.44,0.36,0.26), day); }
+    if lunar { haze = vec3<f32>(0.015,0.02,0.05); }
+    return mix(haze * (0.88 + bank * 0.12), local, field.z);
 }
 
 // World VFX use exact visibility. The HUD and the held weapon have their

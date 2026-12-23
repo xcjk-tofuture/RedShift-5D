@@ -3034,20 +3034,34 @@ impl Simulation {
                     let _ = self.assign_destination_represented(id, None, rules, effects);
                     Ok(false)
                 } else {
+                    if !self.can_deploy_slash_unload(id, rules) {
+                        return Err("当前位置或状态无法部署");
+                    }
                     let _ = self.infantry_mission_unload(id, rules, effects);
-                    let after_doing = self
+                    let mut after_doing = self
                         .substrate
                         .entities
                         .get(id)
                         .and_then(|e| e.mission_leaf.as_infantry().map(|s| s.doing()))
                         .unwrap_or(0);
                     if !matches!(after_doing, 27..=30) {
-                        let _ = self.infantry_do_action(id, 28, true, rules, effects);
-                        if let Some(ent) = self.substrate.entities.get_mut(id)
-                            && !object.deployed_crushable
-                        {
-                            ent.seldom.native_crush_immunity.grant();
+                        if self.infantry_do_action(id, 28, true, rules, effects).unwrap_or(false) {
+                            after_doing = self
+                                .substrate
+                                .entities
+                                .get(id)
+                                .and_then(|e| e.mission_leaf.as_infantry().map(|s| s.doing()))
+                                .unwrap_or(0);
+                            if matches!(after_doing, 27..=30)
+                                && let Some(ent) = self.substrate.entities.get_mut(id)
+                                && !object.deployed_crushable
+                            {
+                                ent.seldom.native_crush_immunity.grant();
+                            }
                         }
+                    }
+                    if !matches!(after_doing, 27..=30) && !object.deploy_fire {
+                        return Err("当前位置无法部署");
                     }
                     // For `UndeployDelay >= 0` `DeployFire=` infantry (YURI/YURIPR),
                     // fire the `AreaFire` deploy pulse (`PsiWave`/`SuperPsiWave`) on `G`.
@@ -3072,6 +3086,36 @@ impl Simulation {
                 let deploy_to_land = rules.object(&raw_type).is_some_and(|o| o.deploy_to_land);
 
                 if is_mcv {
+                    if !self.can_deploy_slash_unload(id, rules) {
+                        return Err("当前地形或状态无法展开基地车");
+                    }
+                    let can_place_here = {
+                        let Some((yard, cell)) = self.substrate.entities.get(id).and_then(|e| {
+                            Some((
+                                crate::sim::mcv_deploy::deploys_into(self, e, rules)?,
+                                (e.position.rx() as i16, e.position.ry() as i16),
+                            ))
+                        }) else {
+                            return Err("当前地形或状态无法展开基地车");
+                        };
+                        let origin = (cell.0.wrapping_sub(1), cell.1.wrapping_sub(1));
+                        self.foot_mark_remove(id, rules, overlay_registry, effects);
+                        let ok = crate::sim::build_site::can_place_building_at(
+                            self,
+                            rules,
+                            overlay_registry,
+                            yard,
+                            origin,
+                            None,
+                            None,
+                            None,
+                        );
+                        self.foot_mark_put(id, rules, overlay_registry, effects);
+                        ok
+                    };
+                    if !can_place_here {
+                        return Err("当前地形或空间不足，无法展开基地车");
+                    }
                     if !crate::sim::deploy::issue_order(self, id, rules, effects) {
                         return Err("当前地形或状态无法展开基地车");
                     }
@@ -3098,30 +3142,32 @@ impl Simulation {
                         }
                         Ok(false)
                     } else {
+                        if !self.can_deploy_slash_unload(id, rules) {
+                            return Err("当前位置或地形无法部署");
+                        }
                         if deploy_to_land
-                            && !self.can_deploy_slash_unload(id, rules)
+                            && !self.substrate.entities.get(id).is_some_and(|e| {
+                                self.can_deploy_to_land_at(
+                                    id,
+                                    (e.position.rx(), e.position.ry()),
+                                    rules,
+                                )
+                            })
                         {
                             return Err("下面地形不够平，无法部署");
                         }
+                        if self.unit_simple_mission_unload(id, rules, effects).is_err() {
+                            return Err("当前位置无法部署");
+                        }
+                        let now_active = self.substrate.entities.get(id).is_some_and(|e| {
+                            e.is_fully_deployed() || e.unit_deploying() || e.landing_for_deploy()
+                        });
+                        if !now_active {
+                            return Err("当前位置无法部署");
+                        }
                         if deploy_to_land {
                             self.fps_air_landed = true;
-                            if let Some(ent) = self.substrate.entities.get_mut(id) {
-                                ent.request_landing_for_deploy();
-                            }
                         }
-                        let _ = self.mission_queue_exact(
-                            id,
-                            crate::sim::mission::MissionId::from_known(
-                                crate::sim::mission::MissionType::Unload,
-                            ),
-                            0,
-                            self.session.binary_frame(),
-                            &crate::sim::mission::authority::LiveReadyInputProvider { rules },
-                        );
-                        let _ = self
-                            .substrate
-                            .mission_commence_exact(id, self.session.binary_frame());
-                        let _ = self.unit_simple_mission_unload(id, rules, effects);
                         Ok(true)
                     }
                 } else if is_transport {

@@ -659,14 +659,14 @@ impl Vfx3dState {
                 }
             }
             WeaponVfxKind::TankCannon => {
-                // Heavy cannon blast: bright starburst + directional flame jet + billowing gunsmoke cloud
+                // Heavy cannon blast: crisp starburst + directional flame jet + lightened gunsmoke cloud
                 let mf = MuzzleFlashBurst {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.13,
-                    radius: 0.44 * s,
-                    jet_len: 0.88 * s,
+                    duration: 0.11,
+                    radius: 0.30 * s,
+                    jet_len: 0.62 * s,
                     color: [1.0, 0.72, 0.24],
                     roll,
                     spikes: 6.0,
@@ -674,21 +674,21 @@ impl Vfx3dState {
                 };
                 self.muzzle_flashes.push(mf);
                 let side = dir.cross(Vec3::Y).normalize_or(Vec3::Z);
-                for i in 0..4 {
-                    let spread = (i as f32 - 1.5) * 0.45 + (self.next_rand() - 0.5) * 0.35;
+                for i in 0..3 {
+                    let spread = (i as f32 - 1.0) * 0.45 + (self.next_rand() - 0.5) * 0.35;
                     let fwd_spd = (1.1 + self.next_rand() * 1.4) * s;
                     let seed = self.next_rand();
                     let puff = SmokePuff {
                         pos: pos + dir * (0.14 * s) + side * (spread * 0.12),
                         vel: dir * fwd_spd + side * (spread * 1.15) + Vec3::Y * (0.30 + self.next_rand() * 0.28),
-                        radius: (0.18 + self.next_rand() * 0.10) * s,
-                        grow_rate: 0.58 * s,
+                        radius: (0.14 + self.next_rand() * 0.08) * s,
+                        grow_rate: 0.38 * s,
                         drag: 2.8,
                         gravity: -0.20,
                         color: [0.64, 0.62, 0.58],
-                        alpha: 0.56,
+                        alpha: 0.32,
                         age: 0.0,
-                        duration: 0.78 + self.next_rand() * 0.35,
+                        duration: 0.58 + self.next_rand() * 0.25,
                         seed,
                         style: SmokeStyle::Smoke,
                         is_ember: false,
@@ -927,9 +927,9 @@ impl Vfx3dState {
                         drag: 2.6,
                         gravity: -0.10,
                         color: [0.18, 0.18, 0.20],
-                        alpha: 0.84,
+                        alpha: 0.48,
                         age: 0.0,
-                        duration: 0.78 + self.next_rand() * 0.35,
+                        duration: 0.56 + self.next_rand() * 0.24,
                         seed,
                         style: SmokeStyle::Flak,
                         is_ember: false,
@@ -1929,11 +1929,11 @@ impl Vfx3dState {
             }
         }
 
-        // 2b. Directional weapon muzzle flash starbursts & optical star flares
+        // 2b. Directional weapon muzzle flash starbursts & optical star flares (softened to preserve sightlines)
         for mf in &self.muzzle_flashes {
             let t = (mf.age / mf.duration).clamp(0.0, 1.0);
-            let alpha = (1.0 - t).powf(1.6);
-            let r = mf.radius * (0.76 - 0.42 * t);
+            let alpha = (1.0 - t).powf(1.8) * 0.58;
+            let r = mf.radius * (0.58 - 0.32 * t);
             if mf.is_optical {
                 push_star_flare(
                     add_out,
@@ -1956,14 +1956,14 @@ impl Vfx3dState {
                     mf.spikes,
                 );
                 if mf.jet_len > 0.04 {
-                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.55 + 0.45 * (1.0 - t)));
+                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.48 + 0.36 * (1.0 - t)));
                     push_tapered_streak(
                         add_out,
                         jet_tip,
                         mf.pos,
                         cam_fwd,
-                        r * 0.36,
-                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.92],
+                        r * 0.30,
+                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.82],
                     );
                 }
             }
@@ -1974,14 +1974,14 @@ impl Vfx3dState {
             let t = (fb.age / fb.duration).clamp(0.0, 1.0);
             let grow = 1.0 - (1.0 - t).powi(3);
             let alpha = (1.0 - t).powf(3.0);
-            let r = fb.max_radius * (0.42 + 0.58 * grow);
+            let r = fb.max_radius * (0.36 + 0.44 * grow);
             push_glow_disc(
                 add_out,
                 fb.pos + Vec3::Y * (r * 0.24),
                 r,
                 cam_right,
                 cam_up,
-                [fb.color[0], fb.color[1], fb.color[2], alpha * 0.86],
+                [fb.color[0], fb.color[1], fb.color[2], alpha * 0.50],
             );
             if fb.ring_radius > 0.05 && t < 0.55 {
                 let rr = fb.ring_radius * (0.2 + 0.8 * grow);
@@ -1989,7 +1989,7 @@ impl Vfx3dState {
                     add_out,
                     fb.pos + Vec3::Y * 0.05,
                     rr,
-                    [fb.color[0], fb.color[1] * 0.9, fb.color[2] * 0.8 + 0.2, alpha * 0.34 * (1.0 - t / 0.55)],
+                    [fb.color[0], fb.color[1] * 0.9, fb.color[2] * 0.8 + 0.2, alpha * 0.22 * (1.0 - t / 0.55)],
                 );
             }
         }
@@ -2002,7 +2002,7 @@ impl Vfx3dState {
                     continue;
                 }
                 let radius = pulse.radius * t / 0.78;
-                let alpha = (1.0 - t.powi(4)) * (0.95 - i as f32 * 0.12);
+                let alpha = (1.0 - t.powi(4)) * (0.58 - i as f32 * 0.10);
                 push_shockwave_ring(
                     add_out,
                     pulse.pos + Vec3::Y * 0.065,
@@ -2015,16 +2015,16 @@ impl Vfx3dState {
         // 4. Typed unit weapon tracer streaks, beams, prism rays, tesla bolts & rad helixes
         for shot in &self.fps_shots {
             let t = (shot.age / shot.duration).clamp(0.0, 1.0);
-            let alpha = (1.0 - t).powf(1.25);
+            let alpha = (1.0 - t).powf(1.35);
             if shot.launch_only {
                 push_tapered_streak(add_out, shot.from.lerp(shot.to, t), shot.to,
-                    cam_fwd, 0.007, [shot.color[0], shot.color[1], shot.color[2], alpha * 0.85]);
+                    cam_fwd, 0.006, [shot.color[0], shot.color[1], shot.color[2], alpha * 0.65]);
                 continue;
             }
             match shot.kind {
                 WeaponVfxKind::Tesla => {
                     let phase = (shot.age * 38.0) as i32;
-                    let decay = ((1.0 - t) * 65536.0) as i32;
+                    let decay = ((1.0 - t) * 48000.0) as i32;
                     push_electric_bolt_3d(
                         add_out,
                         shot.from,
@@ -2037,41 +2037,41 @@ impl Vfx3dState {
                     );
                 }
                 WeaponVfxKind::Prism | WeaponVfxKind::Chrono => {
-                    // Outer chromatic cyan-blue plasma sheath + razor pure-white core
+                    // Outer chromatic cyan-blue plasma sheath + crisp white core (toned down for mass fire)
                     push_beam_segment(
                         add_out,
                         shot.from,
                         shot.to,
                         cam_fwd,
-                        0.067 * (1.0 - t * 0.35),
-                        [shot.color[0], shot.color[1], shot.color[2], alpha * 0.72],
+                        0.044 * (1.0 - t * 0.35),
+                        [shot.color[0], shot.color[1], shot.color[2], alpha * 0.44],
                     );
                     push_beam_segment(
                         add_out,
                         shot.from,
                         shot.to,
                         cam_fwd,
-                        0.022 * (1.0 - t * 0.25),
-                        [1.0, 1.0, 1.0, alpha],
+                        0.015 * (1.0 - t * 0.25),
+                        [1.0, 1.0, 1.0, alpha * 0.78],
                     );
                 }
                 WeaponVfxKind::Mirage => {
-                    // Scorching orange-amber thermal lance
+                    // Scorching orange-amber thermal lance (reduced glare)
                     push_beam_segment(
                         add_out,
                         shot.from,
                         shot.to,
                         cam_fwd,
-                        0.055 * (1.0 - t * 0.3),
-                        [1.0, 0.42, 0.10, alpha * 0.78],
+                        0.036 * (1.0 - t * 0.3),
+                        [1.0, 0.42, 0.10, alpha * 0.48],
                     );
                     push_beam_segment(
                         add_out,
                         shot.from,
                         shot.to,
                         cam_fwd,
-                        0.036,
-                        [1.0, 0.94, 0.72, alpha],
+                        0.020,
+                        [1.0, 0.94, 0.72, alpha * 0.76],
                     );
                 }
                 WeaponVfxKind::Radiation => {
@@ -2083,7 +2083,7 @@ impl Vfx3dState {
                         cam_fwd,
                         progress,
                         shot.color,
-                        alpha,
+                        alpha * 0.70,
                     );
                 }
                 WeaponVfxKind::Sonic => {
@@ -2094,14 +2094,14 @@ impl Vfx3dState {
                     let length = shot.from.distance(shot.to);
                     let (tail, head, width) = tracer_window(t, length, shot.kind);
                     let tip = shot.from.lerp(shot.to, head);
-                    let intensity = (1.0 - t * t) * 0.94;
+                    let intensity = (1.0 - t * t) * 0.62;
                     push_tapered_streak(
-                        add_out, shot.from.lerp(shot.to, tail), tip, cam_fwd, width,
+                        add_out, shot.from.lerp(shot.to, tail), tip, cam_fwd, width * 0.85,
                         [shot.color[0], shot.color[1], shot.color[2], intensity],
                     );
                     if head < 1.0 && length > 0.05 {
-                        push_glow_disc(add_out, tip, width * 2.1, cam_right, cam_up,
-                            [1.0, 0.93, 0.72, 0.60 * intensity]);
+                        push_glow_disc(add_out, tip, width * 1.5, cam_right, cam_up,
+                            [1.0, 0.93, 0.72, 0.42 * intensity]);
                     }
                 }
             }
@@ -2114,65 +2114,68 @@ impl Vfx3dState {
                 from,
                 to,
                 cam_fwd,
-                0.052,
-                [col[0], col[1], col[2], 0.98],
+                0.032,
+                [col[0], col[1], col[2], 0.76],
             );
             push_glow_disc(
                 add_out,
                 to,
-                0.10,
+                0.065,
                 cam_right,
                 cam_up,
-                [1.0, 0.96, 0.85, 0.88],
+                [1.0, 0.96, 0.85, 0.58],
             );
         }
 
-        // 6. Lightweight directional 3D move-order destination markers (contracting ring + downward chevron)
+        // 6. Lightweight directional 3D move-order destination markers (cyan-green double ring + downward chevron)
         for mk in &self.move_markers {
             let t = (mk.age / mk.duration).clamp(0.0, 1.0);
             let ease_out = 1.0 - (1.0 - t) * (1.0 - t);
-            let alpha = ((1.0 - t) * 1.15).clamp(0.0, 0.90);
-            let col_ring = [0.28_f32, 1.0, 0.52, alpha * 0.85];
-            let col_arrow = [0.55_f32, 1.0, 0.68, alpha];
+            let alpha = ((1.0 - t) * 1.10).clamp(0.0, 0.85);
+            let col_ring = [0.18_f32, 0.92, 0.68, alpha * 0.85];
+            let col_inner = [0.42_f32, 1.0, 0.78, alpha * 0.55];
+            let col_arrow = [0.45_f32, 1.0, 0.82, alpha * 0.95];
 
-            // Contracting ground ring
-            let r = 0.56 - 0.42 * ease_out;
-            let thick = 0.026;
-            let segs = 20_usize;
-            let y_ring = mk.pos.y + 0.03;
+            // Contracting outer + subtle inner cyan-green ground ring (clearly non-hostile move cue)
+            let r = 0.58 - 0.40 * ease_out;
+            let thick = 0.024;
+            let segs = 24_usize;
+            let y_ring = mk.pos.y + 0.035;
             let norm = [0.0, 1.0, 0.0];
             let uv = [0.0, 0.0];
-            for i in 0..segs {
-                let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-                let (c0, s0) = (a0.cos(), a0.sin());
-                let (c1, s1) = (a1.cos(), a1.sin());
-                let r_in = (r - thick).max(0.02);
-                let r_out = r + thick;
-                let p00 = [mk.pos.x + c0 * r_in, y_ring, mk.pos.z + s0 * r_in];
-                let p01 = [mk.pos.x + c0 * r_out, y_ring, mk.pos.z + s0 * r_out];
-                let p11 = [mk.pos.x + c1 * r_out, y_ring, mk.pos.z + s1 * r_out];
-                let p10 = [mk.pos.x + c1 * r_in, y_ring, mk.pos.z + s1 * r_in];
-                add_out.extend_from_slice(&[
-                    FxVertex3D { pos: p00, normal: norm, uv, color: col_ring },
-                    FxVertex3D { pos: p01, normal: norm, uv, color: col_ring },
-                    FxVertex3D { pos: p11, normal: norm, uv, color: col_ring },
-                    FxVertex3D { pos: p00, normal: norm, uv, color: col_ring },
-                    FxVertex3D { pos: p11, normal: norm, uv, color: col_ring },
-                    FxVertex3D { pos: p10, normal: norm, uv, color: col_ring },
-                ]);
+            for (rad, th, col) in [(r, thick, col_ring), ((r * 0.52).max(0.06), 0.016, col_inner)] {
+                for i in 0..segs {
+                    let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                    let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                    let (c0, s0) = (a0.cos(), a0.sin());
+                    let (c1, s1) = (a1.cos(), a1.sin());
+                    let r_in = (rad - th).max(0.02);
+                    let r_out = rad + th;
+                    let p00 = [mk.pos.x + c0 * r_in, y_ring, mk.pos.z + s0 * r_in];
+                    let p01 = [mk.pos.x + c0 * r_out, y_ring, mk.pos.z + s0 * r_out];
+                    let p11 = [mk.pos.x + c1 * r_out, y_ring, mk.pos.z + s1 * r_out];
+                    let p10 = [mk.pos.x + c1 * r_in, y_ring, mk.pos.z + s1 * r_in];
+                    add_out.extend_from_slice(&[
+                        FxVertex3D { pos: p00, normal: norm, uv, color: col },
+                        FxVertex3D { pos: p01, normal: norm, uv, color: col },
+                        FxVertex3D { pos: p11, normal: norm, uv, color: col },
+                        FxVertex3D { pos: p00, normal: norm, uv, color: col },
+                        FxVertex3D { pos: p11, normal: norm, uv, color: col },
+                        FxVertex3D { pos: p10, normal: norm, uv, color: col },
+                    ]);
+                }
             }
 
-            // Downward-pointing directional chevron gliding cleanly onto destination
-            let tip_y = mk.pos.y + 0.08 + (1.0 - ease_out) * 0.44;
+            // Clean downward-pointing directional chevron gliding smoothly onto destination
+            let tip_y = mk.pos.y + 0.08 + (1.0 - ease_out) * 0.42;
             let tip = Vec3::new(mk.pos.x, tip_y, mk.pos.z);
-            let stem_top = tip + Vec3::Y * 0.34;
+            let stem_top = tip + Vec3::Y * 0.30;
             let side = Vec3::new(cam_right.x, 0.0, cam_right.z).normalize_or(Vec3::X);
-            let wing_l = tip + Vec3::Y * 0.16 - side * 0.15;
-            let wing_r = tip + Vec3::Y * 0.16 + side * 0.15;
-            push_beam_segment(add_out, stem_top, tip, cam_fwd, 0.022, col_arrow);
-            push_beam_segment(add_out, wing_l, tip, cam_fwd, 0.024, col_arrow);
-            push_beam_segment(add_out, wing_r, tip, cam_fwd, 0.024, col_arrow);
+            let wing_l = tip + Vec3::Y * 0.14 - side * 0.14;
+            let wing_r = tip + Vec3::Y * 0.14 + side * 0.14;
+            push_beam_segment(add_out, stem_top, tip, cam_fwd, 0.020, col_arrow);
+            push_beam_segment(add_out, wing_l, tip, cam_fwd, 0.022, col_arrow);
+            push_beam_segment(add_out, wing_r, tip, cam_fwd, 0.022, col_arrow);
         }
     }
 }

@@ -1591,6 +1591,11 @@ impl SpawnHost for WorldSpawn<'_, '_> {
         let Some(owner) = self.sim.substrate.entities.get(self.owner_id) else {
             return;
         };
+        let owner_is_bsub = self
+            .sim
+            .interner
+            .resolve(owner.type_ref())
+            .eq_ignore_ascii_case("BSUB");
         let owner_position = owner.position;
         // The Unlimbo direction: the owner's PrimaryFacing `Current()` rounded
         // to a DirType (`0x006B74E9..0x006B74FC`).
@@ -1636,6 +1641,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             },
             context,
         );
+        if owner_is_bsub {
+            let bsub_rules = self.context.rules();
+            crate::sim::combat::world_fire::start_uncloaking_to_fire(
+                self.sim,
+                bsub_rules,
+                self.owner_id,
+            );
+        }
     }
 
     fn reset_owner_burst(&mut self) {
