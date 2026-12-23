@@ -3017,6 +3017,11 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         upper_id.as_str()
                     };
+                    let struct_turret_rot = if is_fps_self_ctrl {
+                        Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
+                    } else {
+                        voxel_body_facing(tstep)
+                    };
                     let mut slot1_xf = Mat4::IDENTITY;
                     for (slot, limb_idx, local, pivot_vxl) in split_parts {
                         let part_xf = if slot == 0 {
@@ -3028,7 +3033,7 @@ pub(super) fn render_3d_tactical_pass(
                             let src_piv = Vec3::new(-12.1, 0.0, pivot_vxl.z);
                             let dst_ring = Vec3::new(-10.0, 0.0, pivot_vxl.z);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            let motion = voxel_body_facing(tstep)
+                            let motion = struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0));
                             Mat4::from_translation(dst_ring)
                                 * motion
@@ -3052,7 +3057,7 @@ pub(super) fn render_3d_tactical_pass(
                                     } else {
                                         0.0
                                     };
-                                    voxel_body_facing(tstep)
+                                    struct_turret_rot
                                         * Mat4::from_translation(Vec3::new(rec, 0.0, rec_z))
                                 }
                                 // Radar dishes swing smoothly back and forth when online (not continuous 360 spin)
@@ -3148,7 +3153,11 @@ pub(super) fn render_3d_tactical_pass(
                         .unit_muzzle_calibration(&raw_split_upper)
                         .or_else(|| world_3d.unit_muzzle_calibration(canonical_id))
                     {
-                        let turret_xf = if cal.anchor.eq_ignore_ascii_case("body") {
+                        let rotate_for_fps_turret = is_fps_self_ctrl
+                            && matches!(canonical_id, "NALASR" | "NAFLAK" | "NASAM" | "YAGGUN");
+                        let turret_xf = if cal.anchor.eq_ignore_ascii_case("body")
+                            && !rotate_for_fps_turret
+                        {
                             Mat4::IDENTITY
                         } else {
                             slot1_xf
@@ -4544,7 +4553,11 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::IDENTITY
                         };
                         let turret_rot = if cat == EntityCategory::Structure {
-                            voxel_body_facing(turret_step)
+                            if is_fps_self_ctrl {
+                                Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
+                            } else {
+                                voxel_body_facing(turret_step)
+                            }
                         } else if spin_turret_now {
                             body_rot
                                 * Mat4::from_rotation_z(

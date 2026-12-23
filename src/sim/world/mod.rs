@@ -3470,13 +3470,32 @@ impl Simulation {
         }
         // A deployed miner building stays attached only so `G` can pack it up
         // and the player can look around; WASD drive is disabled.
+        // An armed defense structure also stays stationary, while still letting
+        // its gattling spool and its turret track the player's aim heading.
         if self
             .substrate
             .entities
             .get(id)
             .is_some_and(|e| !fps_specials_a::fps_direct_drive_allowed(e.category()))
         {
-            self.fps_direct_move = None;
+            self.step_fps_gattling(id, rules, effects);
+            if let Some((_, _, aim_facing)) = self.fps_direct_move {
+                let binary_frame = self.session.binary_frame();
+                let turret_rot = rules
+                    .and_then(|r| {
+                        self.substrate
+                            .entities
+                            .get(id)
+                            .and_then(|e| self.object_type(e.type_ref(), r))
+                    })
+                    .map(|o| fps_turret_rot_from(Some(o)));
+                if let (Some(rot), Some(ent)) = (turret_rot, self.substrate.entities.get_mut(id))
+                    && let Some(barrel) = ent.barrel_facing.as_mut()
+                {
+                    barrel.set_rot(rot);
+                    barrel.set(aim_facing, binary_frame);
+                }
+            }
             return;
         }
         let (
@@ -4571,7 +4590,12 @@ impl Simulation {
         {
             return false;
         }
-        if ent.category() == EntityCategory::Structure {
+        if ent.category() == EntityCategory::Structure
+            && (ent.in_construction_bstate()
+                || !self
+                    .object_type(ent.type_ref(), rules)
+                    .is_some_and(|o| fps_specials_a::fps_is_defense_structure(o, rules)))
+        {
             return false;
         }
         let Some(obj) = self.object_type(ent.type_ref(), rules) else {
@@ -4745,11 +4769,17 @@ impl Simulation {
         let gat_stage = ent.gattling.stage().clamp(0, 2);
         let gat_aa_aim = is_gattling_unit && dir[1] > 0.25;
         // A deployed miner building is an FPS view attachment only; it keeps
-        // responding to G but never fires. Stream-A types with no `Primary=`
+        // responding to G but never fires. Armed base defense structures may
+        // fire when finished and powered. Stream-A types with no `Primary=`
         // (CMIN/SMIN) and dog bites the retail gates refuse must not invent a
         // 28-damage SA round.
         if cat == EntityCategory::Structure {
-            return None;
+            let is_def =
+                obj.is_some_and(|o| fps_specials_a::fps_is_defense_structure(o, rules));
+            let powered_off = obj.is_some_and(|o| o.powered) && !ent.building_online();
+            if !is_def || powered_off || ent.in_construction_bstate() {
+                return None;
+            }
         }
         if is_gunner_unit && self.fps_gunner_psi_pulse(shooter_id, rules) {
             // FireAt already resolves AreaFire to the firer's cell and owns
@@ -5070,7 +5100,7 @@ impl Simulation {
             // A dog's bark rings the nearby spy detector before it bites.
             let _ = fps_specials_a::fps_dog_detect_spies_around(self, shooter_id, 3.2);
         }
-        let is_prism = raw_type_upper == "SREF";
+        let is_prism = matches!(raw_type_upper.as_str(), "SREF" | "ATESLA");
         let is_mirage = raw_type_upper == "MGTK";
         let is_sniper = matches!(raw_type_upper.as_str(), "SNIPE" | "VIRUS")
             || matches!(gunner, Some(GunnerShot::Sniper | GunnerShot::Virus));
@@ -5232,7 +5262,7 @@ impl Simulation {
                 if let Some(barrel) = ent.barrel_facing.as_mut() {
                     barrel.set_rot(fps_turret_rot_from(obj));
                     barrel.set(shot_facing, binary_frame);
-                } else if !direct_drive {
+                } else if cat != EntityCategory::Structure && !direct_drive {
                     ent.body_facing.set_rot(fps_body_rot_from(obj));
                     ent.body_facing.set(shot_facing, binary_frame);
                 }
@@ -5252,7 +5282,8 @@ impl Simulation {
         // shell with an airburst fuse; `BEAG` drops unguided gravity bombs;
         // Orca/IFV/Aegis/Destroyer and `RedEye2`-class rounds climb off the
         // rail and then home on the aimed target.
-        let is_flak = raw_type_upper == "HTK" || gunner == Some(GunnerShot::Flak);
+        let is_flak =
+            matches!(raw_type_upper.as_str(), "HTK" | "NAFLAK") || gunner == Some(GunnerShot::Flak);
         let is_beag_bomb = raw_type_upper == "BEAG"
             && (projectile_name.eq_ignore_ascii_case("Bomb")
                 || rules.projectile(&projectile_name).is_some_and(|projectile| projectile.dropping));
@@ -5262,7 +5293,7 @@ impl Simulation {
             && !is_ballistic_missile
             && !is_beag_bomb
             && (is_missile_ship
-                || matches!(raw_type_upper.as_str(),"ORCA" | "BEAG")
+                || matches!(raw_type_upper.as_str(), "ORCA" | "BEAG" | "NASAM")
                 || fps_is_homing_projectile(
                     &projectile_name,
                     weapon.map_or("", |w| w.id.as_str()),

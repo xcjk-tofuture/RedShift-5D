@@ -232,6 +232,7 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_pip_zoom: f32,
     pub(crate) fps_unit_type_upper: String,
     pub(crate) fps_unit_is_deployed: bool,
+    pub(crate) fps_unit_is_structure: bool,
     pub(crate) fps_unit_is_transport: bool,
     pub(crate) fps_unit_air_capable: bool,
     pub(crate) fps_unit_manual_vtol_capable: bool,
@@ -352,6 +353,7 @@ impl Default for Camera3DState {
             fps_pip_zoom: 1.0,
             fps_unit_type_upper: String::new(),
             fps_unit_is_deployed: false,
+            fps_unit_is_structure: false,
             fps_unit_is_transport: false,
             fps_unit_air_capable: false,
             fps_unit_manual_vtol_capable: false,
@@ -543,6 +545,7 @@ impl Camera3DState {
         self.pilot_map = false;
         self.ghost_target = None;
         self.fps_was_moving_keys = false;
+        self.fps_unit_is_structure = false;
         self.fps_c4_order_target = None;
         self.pending_network_actor = None;
         self.reset_network_inputs();
@@ -665,7 +668,12 @@ impl Camera3DState {
                         base_y + self.fps_eye_offset_y + 0.50,
                         self.target_cell[1],
                     );
-                    let dist = 2.75 - 1.30 * self.fps_vm_ads_t;
+                    let (base_dist, ads_shrink) = if self.fps_unit_is_structure {
+                        (3.85, 1.45)
+                    } else {
+                        (2.75, 1.30)
+                    };
+                    let dist = base_dist - ads_shrink * self.fps_vm_ads_t;
                     let dist = dist * (f32::from(self.pilot_tuning.distance) / 100.0);
                     let offset = match self.pilot_tuning.shoulder {
                         0 => -0.32,
@@ -675,6 +683,8 @@ impl Camera3DState {
                     let mut p = shoulder_anchor + right * offset - look_dir * dist;
                     let min_y = if look_dir.y > 0.0 {
                         base_y + self.fps_eye_offset_y + 0.25
+                    } else if self.fps_unit_is_structure {
+                        base_y + 0.85
                     } else {
                         base_y + 0.55
                     };
@@ -1139,6 +1149,26 @@ fn is_deployed_miner_structure(state: &AppState, ent: &ObjectRecord) -> bool {
     })
 }
 
+/// An armed base defense structure (`IsBaseDefense=yes` with a weapon) is
+/// attachable in third-person so the player can aim and fire its turret.
+fn is_defense_structure(state: &AppState, ent: &ObjectRecord) -> bool {
+    if ent.category() != EntityCategory::Structure
+        || !ent.is_object_alive()
+        || ent.in_limbo()
+        || ent.health.current() <= 0
+        || ent.in_construction_bstate()
+    {
+        return false;
+    }
+    let Some(rt) = state.match_state.sim_runtime.presentation() else {
+        return false;
+    };
+    let type_name = rt.simulation.interner().resolve(ent.type_ref());
+    rt.resources.rules.object(type_name).is_some_and(|object| {
+        crate::sim::world::fps_specials_a::fps_is_defense_structure(object, &rt.resources.rules)
+    })
+}
+
 /// A freed `SLAV` is possessable; an enslaved one stays bound to its
 /// manager's harvest cycle.
 fn slave_can_be_possessed(_state: &AppState, ent: &ObjectRecord) -> bool {
@@ -1149,7 +1179,10 @@ fn can_attach_to_unit(state: &AppState, ent: &ObjectRecord) -> bool {
     if super::control_modes::pilot_observing(state) {
         return false;
     }
-    if !(is_valid_fps_entity(ent) || is_deployed_miner_structure(state, ent)) {
+    if !(is_valid_fps_entity(ent)
+        || is_deployed_miner_structure(state, ent)
+        || is_defense_structure(state, ent))
+    {
         return false;
     }
     if !slave_can_be_possessed(state, ent) {
@@ -1434,6 +1467,7 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
         cam.unit_help_open = false;
         cam.fps_unit_id = None;
         cam.fps_unit_owner = None;
+        cam.fps_unit_is_structure = false;
         cam.fps_garrison_host_id = None;
         cam.fps_embarked_kind = None;
         cam.fps_base_world_y = None;
@@ -1446,6 +1480,7 @@ fn sync_network_camera(state: &mut AppState, now: f64) {
         if actor.is_none() {
             cam.fps_pitch = -0.35;
             cam.fps_unit_type_upper.clear();
+            cam.fps_unit_is_structure = false;
             cam.fps_free_cursor_look = true;
         }
         if let Some(id) = actor {
@@ -1543,6 +1578,10 @@ pub(crate) fn possess_fps_unit(
     cam.ghost_target = None;
     cam.fps_pitch = cam.fps_pitch.clamp(-0.78, 0.92);
     cam.fps_unit_owner = Some(owner.clone());
+    cam.fps_unit_is_structure = cat == EntityCategory::Structure;
+    if cat == EntityCategory::Structure {
+        cam.fps_third_person = true;
+    }
     cam.fps_eye_offset_y = fps_eye_height_for_category(cat);
     cam.fps_ghost_y_offset = 0.0;
     cam.fps_was_moving_keys = false;
@@ -1594,7 +1633,11 @@ pub(crate) fn possess_fps_unit(
     );
     if announce {
         let msg = if has_control {
-            format!("已接管 [{type_name}]")
+            if cat == EntityCategory::Structure {
+                format!("已接管防御建筑 [{type_name}]（第三人称）")
+            } else {
+                format!("已接管 [{type_name}]")
+            }
         } else {
             format!("实时观战跟随 [{type_name}]（AI 自动作战中，E 切单位 / F5 或右键切视角）")
         };
@@ -1835,7 +1878,9 @@ pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
                 .sim_runtime
                 .frame()
                 .and_then(|f| f.object(pid))
-            && (is_valid_fps_entity(ent) || is_deployed_miner_structure(state, ent))
+            && (is_valid_fps_entity(ent)
+                || is_deployed_miner_structure(state, ent)
+                || is_defense_structure(state, ent))
             && !can_attach_to_unit(state, ent)
         {
             crate::app::input::messages::post_selection_navigation_text(
@@ -1885,6 +1930,7 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
     cam.unit_help_open = false;
     cam.fps_unit_id = None;
     cam.fps_unit_owner = None;
+    cam.fps_unit_is_structure = false;
     cam.fps_garrison_host_id = None;
     cam.fps_embarked_kind = None;
     cam.fps_base_world_y = None;
@@ -1932,6 +1978,7 @@ pub(crate) fn exit_fps_roleplay(state: &mut AppState, stop_moving: bool) {
     }
     state.match_state.input.camera_3d.fps_unit_id = None;
     state.match_state.input.camera_3d.fps_unit_owner = None;
+    state.match_state.input.camera_3d.fps_unit_is_structure = false;
     state.match_state.input.camera_3d.fps_garrison_host_id = None;
     state.match_state.input.camera_3d.fps_embarked_kind = None;
     state.match_state.input.camera_3d.fps_active = false;
@@ -2070,6 +2117,7 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         cam.unit_help_open = false;
         cam.fps_unit_id = None;
         cam.fps_unit_owner = None;
+        cam.fps_unit_is_structure = false;
         cam.fps_garrison_host_id = None;
         cam.fps_embarked_kind = None;
         cam.fps_base_world_y = None;
@@ -2209,9 +2257,34 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
         0.38
     } else if inf_in_water {
         0.22
+    } else if ent.category() == EntityCategory::Structure {
+        let struct_h = state
+            .match_state
+            .input
+            .camera_3d
+            .entity_world_bounds
+            .get(&unit_id)
+            .map(|(_, wmax)| wmax[1] - raw_world_y)
+            .filter(|h| h.is_finite() && *h > 0.2)
+            .unwrap_or_else(|| {
+                let art_h = rt
+                    .resources
+                    .rules
+                    .art()
+                    .get(raw_type_name)
+                    .map_or(0.0, |a| a.height as f32 * 0.42);
+                let (fw, fh) = rt
+                    .resources
+                    .rules
+                    .object(raw_type_name)
+                    .map_or((1, 1), |o| o.foundation.dimensions());
+                crate::sim::world::fps_structure_extents(raw_type_name, fw, fh, art_h)[1]
+            });
+        (struct_h * 0.78).clamp(1.15, 2.85)
     } else {
         fps_eye_height_for_category(ent.category())
     };
+    let is_structure_ent = ent.category() == EntityCategory::Structure;
     let observer_follow_yaw = if !play_mode(state).controls_unit() {
         let obj = rt.resources.rules.object(raw_type_name);
         let has_turret = ent.category() == EntityCategory::Unit
@@ -2270,6 +2343,10 @@ pub(crate) fn sync_fps_camera_pose(state: &mut AppState) {
     cam.fps_eye_offset_y = eye_h;
     cam.fps_unit_owner = Some(owner_name);
     cam.fps_unit_type_upper = unit_type_upper;
+    cam.fps_unit_is_structure = is_structure_ent;
+    if is_structure_ent {
+        cam.fps_third_person = true;
+    }
     cam.fps_unit_is_deployed = is_deployed;
     cam.fps_unit_is_transport = is_transport_unit;
     cam.fps_unit_air_capable = air_capable;
@@ -2384,7 +2461,7 @@ fn fps_tracer_style_for_type(type_upper: &str) -> ([f32; 3], bool) {
         "CCOMAND" => ([0.25, 0.85, 1.0], false),
         "DESO" => ([0.32, 1.0, 0.35], true),
         "VIRUS" => ([0.32, 1.0, 0.35], false),
-        "YURI" | "YURIPR" | "INIT" => ([0.85, 0.35, 1.0], true),
+        "YURI" | "YURIPR" | "INIT" | "YAPSYT" => ([0.85, 0.35, 1.0], true),
         _ => ([1.0, 0.78, 0.28], false),
     }
 }
@@ -2582,9 +2659,28 @@ fn fire_aligned_shot(state: &mut AppState) -> bool {
             (e.category(), Some(e.pose.turret), e.current_turret_index())
         });
     if unit_cat == EntityCategory::Structure {
-        // A deployed miner building is attached only so `G` can pack it up:
-        // no direct drive and no ordinary fire.
-        return false;
+        if !fps_unit_has_combat_capability(state, unit_id) {
+            // A deployed miner building is attached only so `G` can pack it up:
+            // no direct drive and no ordinary fire.
+            return false;
+        }
+        let powered_off = state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .and_then(|rt| {
+                let ent = state.match_state.sim_runtime.frame()?.object(unit_id)?;
+                let obj = rt.resources.rules.object(&unit_type_upper)?;
+                Some(obj.powered && !ent.building_online())
+            })
+            .unwrap_or(false);
+        if powered_off {
+            if now_secs - state.match_state.input.camera_3d.fps_last_shot_secs >= 0.8 {
+                state.match_state.input.camera_3d.fps_last_shot_secs = now_secs;
+                crate::app::input::messages::post_selection_navigation_text(state, "电力不足");
+            }
+            return false;
+        }
     }
     let (aim_target_id, aim_world_pt) = crosshair_point(state, ray_orig, ray_dir);
     if state.match_state.session_mode().is_network() {
@@ -3949,7 +4045,9 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             } else {
                 sim_body_yaw
             };
-            let target_aim_yaw = if sim_has_turret && !is_aircraft && !chrono_jump {
+            let target_aim_yaw = if unit_category == EntityCategory::Structure {
+                aim_yaw_rad
+            } else if sim_has_turret && !is_aircraft && !chrono_jump {
                 // Track the sim's ROT-limited `barrel_facing` so the 3P turret
                 // matches the 2D minimap sprite instead of spinning ahead or flipping.
                 sim_turret_yaw
@@ -4089,7 +4187,9 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             // Do not wait for the gun to be aligned before asking it to turn.
             let free_launch = matches!(cam.fps_unit_type_upper.as_str(),
                 "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "AEGIS" | "ZEP"
-                | "CARRIER" | "CAOS" | "DISK") || cam.fps_garrison_host_id.is_some();
+                | "CARRIER" | "CAOS" | "DISK")
+                || cam.fps_garrison_host_id.is_some()
+                || unit_category == EntityCategory::Structure;
             let turn_for_shot = fire_held && unit_category==EntityCategory::Unit
                 && !sim_has_turret && !free_launch;
             sync_pilot_motion(state,Some((vx,vz,aim_facing)),turn_for_shot);
@@ -4362,6 +4462,15 @@ pub(crate) fn adjust_fps_pip_zoom(state: &mut AppState, delta: f32) {
 pub(crate) fn toggle_fps_third_person(state: &mut AppState) {
     let cam = &mut state.match_state.input.camera_3d;
     if !cam.fps_active {
+        return;
+    }
+    if cam.fps_unit_is_structure {
+        cam.fps_third_person = true;
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            "防御建筑仅支持第三人称",
+        );
+        state.platform.window.request_redraw();
         return;
     }
     cam.fps_third_person = !cam.fps_third_person;
@@ -4662,7 +4771,12 @@ pub(super) fn pick_ground_cell(state: &AppState, x: f32, y: f32) -> Option<(u16,
 fn fps_forward_clearance_t(cam: &Camera3DState, origin: Vec3, direction: Vec3) -> f32 {
     if cam.fps_active && cam.fps_third_person {
         let base_y = cam.fps_base_world_y.unwrap_or(0.0);
-        let unit_p = Vec3::new(cam.target_cell[0], base_y + 0.55, cam.target_cell[1]);
+        let h_off = if cam.fps_unit_is_structure {
+            cam.fps_eye_offset_y
+        } else {
+            0.55
+        };
+        let unit_p = Vec3::new(cam.target_cell[0], base_y + h_off, cam.target_cell[1]);
         (unit_p - origin).dot(direction).max(0.0) + 0.85
     } else {
         0.0
@@ -4673,8 +4787,13 @@ fn shot_clearance(cam: &Camera3DState, origin: Vec3, dir: Vec3, lock: bool) -> f
     if lock || !cam.fps_active || !cam.fps_third_person {
         return fps_forward_clearance_t(cam, origin, dir);
     }
+    let h_off = if cam.fps_unit_is_structure {
+        cam.fps_eye_offset_y
+    } else {
+        0.55
+    };
     // Exclude the chase camera's rear space without skipping close targets.
-    let base = Vec3::new(cam.target_cell[0], cam.fps_base_world_y.unwrap_or(0.0) + 0.55, cam.target_cell[1]);
+    let base = Vec3::new(cam.target_cell[0], cam.fps_base_world_y.unwrap_or(0.0) + h_off, cam.target_cell[1]);
     (base - origin).dot(dir).max(0.0)
 }
 

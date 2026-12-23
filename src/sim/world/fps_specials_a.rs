@@ -366,6 +366,23 @@ pub fn fps_is_deployed_miner_building(object: &ObjectType, rules: &RuleSet) -> b
         .is_some_and(|unit| unit.resource_gatherer || unit.enslaves.is_some())
 }
 
+/// Whether a building is an armed base defense structure that the player may
+/// possess with `E` (always third-person, stationary turret/emitter control).
+pub fn fps_is_defense_structure(object: &ObjectType, rules: &RuleSet) -> bool {
+    if object.category != crate::rules::object_type::ObjectCategory::Building
+        || !object.is_base_defense
+    {
+        return false;
+    }
+    (0..crate::rules::object_type::WEAPON_SLOT_COUNT).any(|slot| {
+        object
+            .weapon_at(slot)
+            .or_else(|| object.elite_weapon_at(slot))
+            .and_then(|name| rules.weapon(name))
+            .is_some_and(|weapon| weapon.damage != 0)
+    })
+}
+
 /// Freed slaves are infantry with their type's `Primary=`, so the FPS fire
 /// path works once the manager has released them. An enslaved slave stays
 /// bound to its master's harvest cycle and must not be taken over.
