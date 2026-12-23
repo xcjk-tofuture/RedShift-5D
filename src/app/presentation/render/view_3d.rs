@@ -3621,6 +3621,11 @@ pub(super) fn render_3d_tactical_pass(
                     let nuke_open_frame = entity.turret_anim_frame.frame();
                     let tstep =
                         (vxl_raster::voxel_facing_step_u16(entity.pose.turret) & 31) as u8;
+                    let struct_turret_rot = if is_fps_self_ctrl {
+                        Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
+                    } else {
+                        voxel_body_facing(tstep)
+                    };
                     let (_, rec_active) = entity.voxel_recoil();
                     let attacking = rec_active
                         || (i64::from(sim.session().binary_frame()) - entity.last_fire_frame.frame())
@@ -3726,9 +3731,9 @@ pub(super) fn render_3d_tactical_pass(
                             // Rotate only the Flak Cannon upper turret & recoil along its barrel
                             // while keeping the four concrete base legs stationary on the ground.
                             // `NAFLAK.vxl` + `NAFLAK.hva` places the resting barrel at ~+62.8 deg;
-                            // align it cleanly to +X before applying recoil and `voxel_body_facing(tstep)`.
+                            // align it cleanly to +X before applying recoil and `struct_turret_rot`.
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            voxel_body_facing(tstep)
+                            struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                                 * Mat4::from_rotation_z(-62.8_f32.to_radians())
                         } else if limb_idx == 1 && upper_id == "GTGCAN" {
@@ -3737,7 +3742,7 @@ pub(super) fn render_3d_tactical_pass(
                             let piv = Vec3::new(-5.5, -5.2, 0.0);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
                             Mat4::from_translation(piv)
-                                * voxel_body_facing(tstep)
+                                * struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                                 * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_4)
                                 * Mat4::from_translation(-piv)
@@ -3855,12 +3860,12 @@ pub(super) fn render_3d_tactical_pass(
                     {
                         let turret_xf = if cal.anchor != "body" && upper_id == "NAFLAK" {
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            voxel_body_facing(tstep) * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
+                            struct_turret_rot * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                         } else if cal.anchor != "body" && upper_id == "GTGCAN" {
                             let piv = Vec3::new(-5.5, -5.2, 0.0);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
                             Mat4::from_translation(piv)
-                                * voxel_body_facing(tstep)
+                                * struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                                 * Mat4::from_translation(-piv)
                         } else {

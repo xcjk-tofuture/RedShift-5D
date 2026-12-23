@@ -3481,19 +3481,23 @@ impl Simulation {
             self.step_fps_gattling(id, rules, effects);
             if let Some((_, _, aim_facing)) = self.fps_direct_move {
                 let binary_frame = self.session.binary_frame();
-                let turret_rot = rules
-                    .and_then(|r| {
-                        self.substrate
-                            .entities
-                            .get(id)
-                            .and_then(|e| self.object_type(e.type_ref(), r))
-                    })
-                    .map(|o| fps_turret_rot_from(Some(o)));
-                if let (Some(rot), Some(ent)) = (turret_rot, self.substrate.entities.get_mut(id))
-                    && let Some(barrel) = ent.barrel_facing.as_mut()
-                {
-                    barrel.set_rot(rot);
-                    barrel.set(aim_facing, binary_frame);
+                let def_turret = rules.and_then(|r| {
+                    let ent = self.substrate.entities.get(id)?;
+                    let obj = self.object_type(ent.type_ref(), r)?;
+                    ((obj.has_turret || obj.turret_anim_is_voxel)
+                        && fps_specials_a::fps_is_defense_structure(obj, r))
+                    .then(|| fps_turret_rot_from(Some(obj)))
+                });
+                if let (Some(rot), Some(ent)) = (def_turret, self.substrate.entities.get_mut(id)) {
+                    // Building voxel turrets (`shp.rs:emit_building_turret_vxl`)
+                    // read PrimaryFacing (`body_facing`), while the base SHP/3D
+                    // mesh stays fixed. Keep both facing owners in sync.
+                    ent.body_facing.set_rot(rot);
+                    ent.body_facing.set(aim_facing, binary_frame);
+                    if let Some(barrel) = ent.barrel_facing.as_mut() {
+                        barrel.set_rot(rot);
+                        barrel.set(aim_facing, binary_frame);
+                    }
                 }
             }
             return;
@@ -5262,6 +5266,11 @@ impl Simulation {
                 if let Some(barrel) = ent.barrel_facing.as_mut() {
                     barrel.set_rot(fps_turret_rot_from(obj));
                     barrel.set(shot_facing, binary_frame);
+                } else if cat == EntityCategory::Structure
+                    && obj.is_some_and(|o| o.has_turret || o.turret_anim_is_voxel)
+                {
+                    ent.body_facing.set_rot(fps_turret_rot_from(obj));
+                    ent.body_facing.set(shot_facing, binary_frame);
                 } else if cat != EntityCategory::Structure && !direct_drive {
                     ent.body_facing.set_rot(fps_body_rot_from(obj));
                     ent.body_facing.set(shot_facing, binary_frame);

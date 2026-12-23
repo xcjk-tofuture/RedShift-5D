@@ -369,9 +369,25 @@ pub fn fps_is_deployed_miner_building(object: &ObjectType, rules: &RuleSet) -> b
 /// Whether a building is an armed base defense structure that the player may
 /// possess with `E` (always third-person, stationary turret/emitter control).
 pub fn fps_is_defense_structure(object: &ObjectType, rules: &RuleSet) -> bool {
-    if object.category != crate::rules::object_type::ObjectCategory::Building
-        || !object.is_base_defense
-    {
+    if object.category != crate::rules::object_type::ObjectCategory::Building {
+        return false;
+    }
+    let is_defense = object.is_base_defense
+        || ((object.has_turret || object.turret_anim_is_voxel)
+            && !fps_is_deployed_miner_building(object, rules))
+        || matches!(
+            object.id.to_ascii_uppercase().as_str(),
+            "GTGCAN"
+                | "GAPILL"
+                | "NASAM"
+                | "ATESLA"
+                | "NALASR"
+                | "NAFLAK"
+                | "TESLA"
+                | "YAGGUN"
+                | "YAPSYT"
+        );
+    if !is_defense {
         return false;
     }
     (0..crate::rules::object_type::WEAPON_SLOT_COUNT).any(|slot| {
