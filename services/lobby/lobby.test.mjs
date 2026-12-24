@@ -409,3 +409,68 @@ test('mid_join supports online skirmish per-House FPS seats and map download',()
   const chunk=srv.map(late,mapDigest,0);
   assert.equal(chunk.complete,true);
 });
+
+test('solo online start emits VO2C ordered_alone and mid_join_preview reserves and releases FPS seat',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('SoloHost'), late=sign('PreviewFps'), other=sign('OtherViewer');
+  srv.execute(host,'create',{channel:{name:'solo-camp',kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name='SoloHost';
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'SoloHost',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  const c0=host.seq;
+  srv.execute(host,'start',{...proof,users:['SoloHost']});
+  const started=assertEvent(srv.batch(host,c0).events,'game_started');
+  const cert=Buffer.from(started.relay.ordering_certificate,'base64url');
+  assert.equal(cert.subarray(0,4).toString(),'VO2C');
+  assert.equal(cert[34],2); // CERTIFICATE_ORDERED_ALONE
+  const match={match_id:host.room.match.id};
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+  assert.equal(host.room.match.stage,'playing');
+
+  // 4 FPS seats initially open.
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,4);
+
+  // Preview enters the staging room and RESERVES 1 FPS seat (占位).
+  const c1=late.seq;
+  srv.execute(late,'mid_join_preview',{match_id:match.match_id});
+  const preview=assertEvent(srv.batch(late,c1).events,'mid_join_room');
+  assert.equal(preview.name,'solo-camp');
+  assert.equal(preview.campaign,true);
+  assert.equal(preview.target_house,0x80);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+
+  // Leaving staging room frees the reserved seat immediately.
+  srv.execute(late,'leave',{});
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,4);
+
+  // Preview again, then confirm mid_join using the reserved seat!
+  srv.execute(late,'mid_join_preview',{match_id:match.match_id});
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+  const c2=late.seq;
+  srv.execute(late,'mid_join',{match_id:match.match_id});
+  const mj=assertEvent(srv.batch(late,c2).events,'mid_join_started');
+  const mjCert=Buffer.from(mj.relay.mid_join_certificate,'base64url');
+  assert.equal(mjCert.subarray(0,4).toString(),'VMJ1');
+  assert.equal(mjCert[34],2); // matches VO2C ordered_alone!
+  assert.equal(mj.joined_source,1);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+});

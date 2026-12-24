@@ -107,6 +107,54 @@ pub(super) fn apply_event(
                 fail_watch(state, service, "VERA:WatchCouldNotStart");
             }
         }
+        "mid_join_room" => {
+            let room: wire::MidJoinRoom = decode(payload)?;
+            service_event(
+                state,
+                WolServiceEvent::MidJoinRoom(super::super::service::WolMidJoinRoom {
+                    match_id: room.match_id,
+                    name: room.name,
+                    campaign: room.campaign,
+                    map: room.map,
+                    mode: room.mode,
+                    elapsed_s: room.elapsed_s,
+                    target_house: room.target_house,
+                    houses: room
+                        .houses
+                        .into_iter()
+                        .map(|h| super::super::service::WolMatchHouse {
+                            house: h.house,
+                            label: h.label,
+                            open_fps: h.open_fps,
+                            max_fps: h.max_fps,
+                        })
+                        .collect(),
+                    players: room
+                        .players
+                        .into_iter()
+                        .map(|p| super::super::service::WolMidJoinPlayer {
+                            name: p.name,
+                            role: p.role,
+                            status: p.status,
+                        })
+                        .collect(),
+                    rules: super::super::service::WolMidJoinRules {
+                        starting_credits: room.rules.starting_credits,
+                        unit_count: room.rules.unit_count,
+                        tech_level: room.rules.tech_level,
+                        game_speed: room.rules.game_speed,
+                        short_game: room.rules.short_game,
+                        bases: room.rules.bases,
+                        super_weapons: room.rules.super_weapons,
+                        crates: room.rules.crates,
+                        fog_of_war: room.rules.fog_of_war,
+                        ai_count: room.rules.ai_count,
+                        campaign_difficulty: room.rules.campaign_difficulty,
+                        campaign_series: room.rules.campaign_series,
+                    },
+                }),
+            );
+        }
         "mid_join_started" => {
             let id = payload["match_id"]
                 .as_str()

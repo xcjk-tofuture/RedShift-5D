@@ -7,11 +7,33 @@ use crate::sim::{
     command::CommandEnvelope, intern::InternedId, scenario_bootstrap::NormalizedSkirmishSlot,
 };
 use crate::skirmish_launch::{CoopOptions, SkirmishLaunchSession};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 const FRAMES_PER_SECOND: u64 = 15;
 pub const MAX_FPS_SEATS_PER_HOUSE: usize = 4;
+
+/// Deterministic per-player FPS combat statistics synced across all lockstep peers.
+/// - `kills`: enemy human-piloted unit kills ONLY (AI/unpiloted kills do not increment `K`).
+/// - `deaths`: times this player's piloted unit died.
+/// - `score`: FPS combat points earned while directly piloting units (hits + kills).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FpsPlayerStats {
+    pub kills: u32,
+    pub deaths: u32,
+    pub score: i32,
+}
+
+/// One row of the FPS scoreboard (in-game Tab overlay and end-of-match settlement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpsScoreEntry {
+    pub source: i8,
+    pub owner: InternedId,
+    pub role: LocalCrewRole,
+    pub kills: u32,
+    pub deaths: u32,
+    pub score: i32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalCrewRole {
@@ -57,6 +79,12 @@ pub(super) struct NetworkCrew {
     pub(super) operators: BTreeMap<InternedId, PlayerRts>,
     pub(super) orders: Vec<CommandEnvelope>,
     pub(super) planning_for: Option<InternedId>,
+    /// Deterministic per-source FPS K/D & Score table, hashed into `crew_checksum`.
+    pub(super) fps_stats: BTreeMap<i8, FpsPlayerStats>,
+    /// Deduplication guards so a single lethal frame never double-counts K, D, or kill score.
+    fps_death_counted: BTreeSet<u64>,
+    fps_human_kill_counted: BTreeSet<u64>,
+    fps_score_kill_counted: BTreeSet<u64>,
     /// Process-local UI edge set when this client's role changes at frame `F`
     /// (mid-join completion or role swap). Never hashed into deterministic state.
     local_role_changed: bool,
@@ -534,6 +562,17 @@ impl Simulation {
         let Some(old) = self.network_pilot_actor(source) else {
             return;
         };
+        if died
+            && self
+                .substrate
+                .entities
+                .get(old)
+                .is_none_or(|e| !e.is_live_on_map() || e.death.is_dying())
+            && self.crew.fps_death_counted.insert(old)
+        {
+            let entry = self.crew.fps_stats.entry(source).or_default();
+            entry.deaths = entry.deaths.saturating_add(1);
+        }
         self.retire_network_driver(source);
         self.crew.heroes.remove(&old);
         self.record_fps_possess(source, None);
@@ -545,6 +584,205 @@ impl Simulation {
                 .tick()
                 .saturating_add(u64::from(seconds) * hz);
         }
+    }
+
+    /// Which human source currently pilots `entity_id` (network crew hero, peer
+    /// possession, or offline direct control).
+    pub(crate) fn fps_possessor_of(&self, entity_id: u64) -> Option<i8> {
+        if let Some(&source) = self.crew.heroes.get(&entity_id) {
+            return Some(source);
+        }
+        if let Some((&source, _)) = self
+            .fps_possessed_peers
+            .iter()
+            .find(|&(_, &id)| id == entity_id)
+        {
+            return Some(source);
+        }
+        if !self.session.execution_topology().is_lockstep()
+            && self.fps_controlled_entity == Some(entity_id)
+        {
+            return Some(0);
+        }
+        None
+    }
+
+    /// Deterministic FPS kill/death/score bookkeeping on terminal entity death.
+    /// - `D` increments whenever a human-piloted unit dies.
+    /// - `K` increments ONLY when a human-piloted unit kills an enemy human-piloted unit.
+    pub(crate) fn record_fps_terminal_kill(
+        &mut self,
+        victim_id: u64,
+        source: crate::sim::combat::KillSource,
+        victim_cost: i32,
+    ) {
+        let victim_source = self.fps_possessor_of(victim_id);
+        if let Some(vs) = victim_source
+            && self.crew.fps_death_counted.insert(victim_id)
+        {
+            let entry = self.crew.fps_stats.entry(vs).or_default();
+            entry.deaths = entry.deaths.saturating_add(1);
+        }
+        let killer_id = match source {
+            crate::sim::combat::KillSource::Techno(Some(id)) => id,
+            _ => return,
+        };
+        let Some(ks) = self.fps_possessor_of(killer_id) else {
+            return;
+        };
+        let killer_owner = self
+            .command_sender_owner(ks)
+            .or_else(|| self.substrate.entities.get(killer_id).map(|e| e.owner()));
+        let victim_owner = self.substrate.entities.get(victim_id).map(|e| e.owner());
+        let allied = killer_owner.zip(victim_owner).is_some_and(|(k, v)| {
+            crate::sim::combat::combat_weapon::is_ally_by_object(
+                Some(&self.house_alliances),
+                &self.interner,
+                k,
+                v,
+            )
+        });
+        if allied {
+            return;
+        }
+        if let Some(vs) = victim_source
+            && vs != ks
+            && self.crew.fps_human_kill_counted.insert(victim_id)
+        {
+            let entry = self.crew.fps_stats.entry(ks).or_default();
+            entry.kills = entry.kills.saturating_add(1);
+        }
+        if self.crew.fps_score_kill_counted.insert(victim_id) {
+            let pts = if victim_cost > 0 {
+                (victim_cost / 10).max(1)
+            } else {
+                10
+            };
+            let entry = self.crew.fps_stats.entry(ks).or_default();
+            entry.score = entry.score.saturating_add(pts);
+        }
+    }
+
+    /// Tally deterministic per-source FPS hit/kill score and human-vs-human kills
+    /// from newly emitted `FpsImpactEvent`s in the current simulation tick.
+    pub(crate) fn tally_fps_impact_stats(&mut self, start_index: usize) {
+        if start_index >= self.fps_impact_events.len() {
+            return;
+        }
+        let events: Vec<_> = self.fps_impact_events[start_index..].to_vec();
+        for ev in events {
+            if !ev.hit_enemy {
+                continue;
+            }
+            let Some(ks) = ev.shooter_id.and_then(|id| self.fps_possessor_of(id)) else {
+                continue;
+            };
+            if ev.killed {
+                let score_new = ev
+                    .target_id
+                    .is_none_or(|tid| self.crew.fps_score_kill_counted.insert(tid));
+                if score_new {
+                    let pts = if ev.target_value > 0 {
+                        (ev.target_value / 10).max(1)
+                    } else {
+                        10
+                    };
+                    let entry = self.crew.fps_stats.entry(ks).or_default();
+                    entry.score = entry.score.saturating_add(pts);
+                }
+                if let Some(tid) = ev.target_id
+                    && let Some(vs) = self.fps_possessor_of(tid)
+                    && vs != ks
+                    && self.crew.fps_human_kill_counted.insert(tid)
+                {
+                    let entry = self.crew.fps_stats.entry(ks).or_default();
+                    entry.kills = entry.kills.saturating_add(1);
+                }
+            } else if ev.damage_dealt > 0 {
+                let hit_pts = ((ev.damage_dealt + 24) / 25).clamp(1, 10);
+                let entry = self.crew.fps_stats.entry(ks).or_default();
+                entry.score = entry.score.saturating_add(hit_pts);
+            }
+        }
+    }
+
+    /// Deterministic FPS scoreboard rows sorted by FPS score DESC, human kills DESC,
+    /// deaths ASC, then source index ASC.
+    pub fn fps_scoreboard_entries(&self) -> Vec<FpsScoreEntry> {
+        let mut by_source: BTreeMap<i8, (InternedId, LocalCrewRole)> = BTreeMap::new();
+        for (&source, seat) in &self.crew.seats {
+            if self.session.is_observer_house(seat.owner) {
+                continue;
+            }
+            let role = if seat.standby {
+                LocalCrewRole::Standby
+            } else if seat.pilot {
+                LocalCrewRole::Fps
+            } else {
+                LocalCrewRole::Rts
+            };
+            by_source.insert(source, (seat.owner, role));
+        }
+        if self.session.execution_topology().is_lockstep() {
+            for (source, _) in self.session.network_sources(self.houses.order().len()) {
+                if by_source.contains_key(&source) {
+                    continue;
+                }
+                let Some(owner) = self.command_sender_owner(source) else {
+                    continue;
+                };
+                if self.session.is_observer_house(owner) {
+                    continue;
+                }
+                by_source.insert(source, (owner, LocalCrewRole::Rts));
+            }
+        } else if let Some(owner) = self.session.current_house()
+            && !self.session.is_observer_house(owner)
+        {
+            by_source.entry(0).or_insert((owner, LocalCrewRole::Rts));
+        }
+        for &source in self.crew.fps_stats.keys() {
+            if by_source.contains_key(&source) {
+                continue;
+            }
+            if let Some(owner) = self.command_sender_owner(source).or_else(|| self.session.current_house())
+                && !self.session.is_observer_house(owner)
+            {
+                by_source.insert(source, (owner, LocalCrewRole::Fps));
+            }
+        }
+        let mut out: Vec<FpsScoreEntry> = by_source
+            .into_iter()
+            .map(|(source, (owner, role))| {
+                let st = self.crew.fps_stats.get(&source).copied().unwrap_or_default();
+                FpsScoreEntry {
+                    source,
+                    owner,
+                    role,
+                    kills: st.kills,
+                    deaths: st.deaths,
+                    score: st.score,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.kills.cmp(&a.kills))
+                .then_with(|| a.deaths.cmp(&b.deaths))
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        out
+    }
+
+    /// Deterministic FPS stats for the local player (0 in offline, local command source online).
+    pub fn local_fps_stats(&self) -> FpsPlayerStats {
+        let source = if self.session.execution_topology().is_lockstep() {
+            self.local_admitted_command_source().unwrap_or(0)
+        } else {
+            0
+        };
+        self.crew.fps_stats.get(&source).copied().unwrap_or_default()
     }
 
     /// A conversion is not a kill. A yard goes back to RTS; a Slave Miner
@@ -788,6 +1026,7 @@ impl Simulation {
         self.crew.seats.hash(h);
         self.crew.heroes.hash(h);
         self.crew.paths.hash(h);
+        self.crew.fps_stats.hash(h);
         self.session.dynamic_house_sources().hash(h);
         self.session.control_authority().hash_authority(h);
         for (owner, driver) in &self.crew.operators {
@@ -1256,5 +1495,113 @@ mod tests {
         assert_ne!(peer_a.crew_checksum(), checksum_after_yield);
         assert_eq!(peer_a.crew_checksum(), peer_b.crew_checksum());
         assert_eq!(peer_a.state_hash(), peer_b.state_hash());
+    }
+
+    #[test]
+    fn f3_restricts_pilot_to_own_unit_and_fps_kd_counts_only_human_kills() {
+        use crate::sim::command::{Command, CrewRoleSwapAction, CrewRoleSwapRecord};
+        let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[InfantryTypes]\n0=E1\n[E1]\nStrength=100\nCost=200\nSpeed=4\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let ally = sim.interner.intern("Americans");
+        let enemy = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(ally, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(enemy, 1, None, true, 0, 10));
+        sim.session.set_current_house_for_test(Some(ally));
+        sim.session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        sim.session.install_network_timing(15);
+        sim.network_command_queues()
+            .install_timing(0, std::num::NonZeroU8::MIN, [0, 1]);
+        sim.crew.options = Some(CoopOptions::default());
+        sim.crew.seats.insert(
+            0,
+            Seat {
+                owner: ally,
+                pilot: true,
+                standby: false,
+                ready_at: 0,
+                retired: false,
+            },
+        );
+        sim.crew.seats.insert(
+            1,
+            Seat {
+                owner: enemy,
+                pilot: true,
+                standby: false,
+                ready_at: 0,
+                retired: false,
+            },
+        );
+        let my_unit = sim.spawn_object("E1", ally, 12, 12, 0, &rules).unwrap();
+        let rts_other_unit = sim.spawn_object("E1", ally, 13, 12, 0, &rules).unwrap();
+        let enemy_ai_unit = sim.spawn_object("E1", enemy, 18, 12, 0, &rules).unwrap();
+        let enemy_human_unit = sim.spawn_object("E1", enemy, 19, 12, 0, &rules).unwrap();
+        assert!(sim.apply_network_possession(0, ally, Some(my_unit)));
+        assert!(sim.apply_network_possession(1, enemy, Some(enemy_human_unit)));
+
+        // F3 tactical order: ONLY my_unit is allowed; rts_other_unit MUST be rejected!
+        let own_move = Command::Move {
+            entity_id: my_unit,
+            target_rx: 14,
+            target_ry: 12,
+        };
+        let other_move = Command::Move {
+            entity_id: rts_other_unit,
+            target_rx: 14,
+            target_ry: 12,
+        };
+        assert!(sim.can_issue_local_command(&own_move, &rules));
+        assert!(
+            !sim.can_issue_local_command(&other_move, &rules),
+            "FPS pilot in F3 must never command another RTS unit"
+        );
+
+        // Role-swap command MUST enqueue cleanly even while pilot has UnitsOnly override.
+        sim.session
+            .set_source_primary_scope(0, Some(crate::sim::control_authority::ControlScope::UnitsOnly));
+        let swap_rec = CrewRoleSwapRecord {
+            house_id: 0,
+            frame: sim.session.binary_frame() as i32,
+            target_house: 0,
+            action: CrewRoleSwapAction::ClaimAiRts,
+        }
+        .encode()
+        .unwrap();
+        let swap_cmd = Command::SynchronizedRecord {
+            record: swap_rec.clone(),
+        };
+        assert!(sim.can_issue_local_command(&swap_cmd, &rules));
+        assert!(sim.issue_local_command(CommandEnvelope::synchronized(swap_rec, sim.session.tick())));
+
+        // Killing an unpiloted AI enemy adds FPS score (200/10=20), NOT K (human kills stays 0).
+        sim.record_fps_terminal_kill(
+            enemy_ai_unit,
+            crate::sim::combat::KillSource::Techno(Some(my_unit)),
+            200,
+        );
+        assert_eq!(
+            sim.local_fps_stats(),
+            FpsPlayerStats {
+                kills: 0,
+                deaths: 0,
+                score: 20,
+            }
+        );
+
+        // Killing a human-piloted enemy increments killer K=1, victim D=1, and adds score!
+        sim.record_fps_terminal_kill(
+            enemy_human_unit,
+            crate::sim::combat::KillSource::Techno(Some(my_unit)),
+            200,
+        );
+        let board = sim.fps_scoreboard_entries();
+        let p0 = board.iter().find(|r| r.source == 0).unwrap();
+        let p1 = board.iter().find(|r| r.source == 1).unwrap();
+        assert_eq!((p0.kills, p0.deaths, p0.score), (1, 0, 40));
+        assert_eq!((p1.kills, p1.deaths, p1.score), (0, 1, 0));
     }
 }

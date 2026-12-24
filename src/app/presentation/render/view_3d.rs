@@ -1584,6 +1584,15 @@ pub(super) fn render_3d_tactical_pass(
                 cam.fps_last_score_secs = now_secs;
             }
         }
+        if let Some(sim_score) = state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .map(|rt| rt.simulation.local_fps_stats().score)
+            && sim_score > 0
+        {
+            state.match_state.input.camera_3d.fps_total_score = sim_score;
+        }
         if let Some(sound_name) = extra_sound
             && !sound_name.is_empty()
         {

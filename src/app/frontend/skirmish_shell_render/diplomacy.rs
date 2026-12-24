@@ -34,6 +34,16 @@ pub(crate) fn render_diplomacy_shell(
                 .map(|c| pressed(ui, c.id()));
             paint.paging(layout.paging, held, view.page_index + 1, view.page_count);
         }
+        // Dual-panel section title for the left RTS diplomacy/score table.
+        let row_step = (layout.names[1].y - layout.names[0].y).max(20);
+        let section_rgb = [1.0, 0.88, 0.32];
+        let rts_title_rect = crate::ui::shell::geom::RectPx::new(
+            layout.headers[0].x,
+            (layout.headers[0].y - row_step + 2).max(6),
+            200,
+            row_step,
+        );
+        paint.text_rgb("[RTS 阵营分数]", rts_title_rect, section_rgb, ShellAlign::NONE);
         // Title 0x694 is SS_CENTER; every other static is left-aligned.
         for header in DiplomacyHeader::ALL {
             let shown = match header {
@@ -115,5 +125,101 @@ pub(crate) fn render_diplomacy_shell(
             paint.text(mode_name, layout.mode_name, ShellAlign::NONE);
         }
         paint.text(&view.map_name, layout.map_name, ShellAlign::NONE);
+
+        // Right-side (or stacked on narrow windows) FPS scoreboard:
+        // K = enemy human-piloted kills only, D = piloted deaths, plus FPS score.
+        if !view.fps_rows.is_empty() {
+            let rts_right = [
+                layout.kills[0].x + layout.kills[0].w,
+                layout.headers[DiplomacyHeader::Kills as usize].x
+                    + layout.headers[DiplomacyHeader::Kills as usize].w,
+                if view.allies_header {
+                    layout.allies[1].x + layout.allies[1].w
+                } else {
+                    0
+                },
+                if view.chat_header {
+                    layout.chat[1].x + layout.chat[1].w
+                } else {
+                    0
+                },
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(layout.kills[0].x + 80);
+            let panel_left = (layout.title.x - 16).max(rts_right + 12);
+            let side_avail = panel_left - (rts_right + 16);
+            let (fps_x, fps_y, fps_w, max_rows) = if side_avail >= 210 {
+                (
+                    rts_right + 16,
+                    layout.headers[0].y,
+                    side_avail.min(360),
+                    8usize,
+                )
+            } else {
+                let stacked_y = (layout.map_name.y + layout.map_name.h + 12)
+                    .max(layout.names[7].y + row_step + 8);
+                let stacked_w = (panel_left - layout.headers[0].x).max(240).min(460);
+                (layout.headers[0].x, stacked_y, stacked_w, 6usize)
+            };
+            let col_name_w = (fps_w * 54) / 100;
+            let col_kd_w = (fps_w * 24) / 100;
+            let col_score_w = fps_w - col_name_w - col_kd_w;
+            let header_h = layout.headers[0].h.max(18);
+            let mk_rect = |x, y, w, h| crate::ui::shell::geom::RectPx::new(x, y, w, h);
+
+            paint.text_rgb(
+                "[FPS 战绩榜]",
+                mk_rect(fps_x, (fps_y - row_step + 2).max(6), fps_w, header_h),
+                section_rgb,
+                ShellAlign::NONE,
+            );
+            paint.text(
+                "玩家",
+                mk_rect(fps_x, fps_y, col_name_w, header_h),
+                ShellAlign::NONE,
+            );
+            paint.text(
+                "K/D(真人)",
+                mk_rect(fps_x + col_name_w, fps_y, col_kd_w, header_h),
+                ShellAlign::H_CENTER,
+            );
+            paint.text(
+                "FPS积分",
+                mk_rect(fps_x + col_name_w + col_kd_w, fps_y, col_score_w, header_h),
+                ShellAlign::H_RIGHT,
+            );
+
+            let first_row_y = if side_avail >= 210 {
+                layout.names[0].y
+            } else {
+                fps_y + row_step
+            };
+            for (idx, row) in view.fps_rows.iter().take(max_rows).enumerate() {
+                let y = first_row_y + (idx as i32) * row_step;
+                let rgb = row.rgb.map(|unit| f32::from(unit) / 255.0);
+                let name_label = format!("{} [{}]", row.name, row.role_tag);
+                let kd_label = format!("{}/{}", row.kills, row.deaths);
+                let score_label = row.score.to_string();
+                paint.text_rgb(
+                    &name_label,
+                    mk_rect(fps_x, y, col_name_w, header_h),
+                    rgb,
+                    ShellAlign::NONE,
+                );
+                paint.text_rgb(
+                    &kd_label,
+                    mk_rect(fps_x + col_name_w, y, col_kd_w, header_h),
+                    rgb,
+                    ShellAlign::H_CENTER,
+                );
+                paint.text_rgb(
+                    &score_label,
+                    mk_rect(fps_x + col_name_w + col_kd_w, y, col_score_w, header_h),
+                    rgb,
+                    ShellAlign::H_RIGHT,
+                );
+            }
+        }
     })
 }

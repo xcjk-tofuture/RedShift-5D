@@ -146,10 +146,23 @@ impl Simulation {
         if self.session.has_custom_control_grants()
             && let Command::PlanningRecord { record } | Command::SynchronizedRecord { record } =
                 &command.payload
-            && (self.local_grant_source().map(|(source, _)| source) != Some(record.house_id())
-                || super::planning::planning_dispatch_record(record))
         {
-            return false;
+            let crew_or_fps_record = matches!(
+                record.opcode(),
+                crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+                    | crate::sim::command::VERA_FPS_POSSESS_OPCODE
+                    | crate::sim::command::VERA_FPS_INPUT_OPCODE
+            );
+            let allowed_source = if crew_or_fps_record {
+                self.local_admitted_command_source()
+            } else {
+                self.local_grant_source().map(|(source, _)| source)
+            };
+            if allowed_source != Some(record.house_id())
+                || super::planning::planning_dispatch_record(record)
+            {
+                return false;
+            }
         }
         if Self::command_uses_frame_ingress(
             &command.payload,
@@ -261,7 +274,7 @@ impl Simulation {
         })
     }
 
-    pub(super) fn local_admitted_command_source(&self) -> Option<i8> {
+    pub fn local_admitted_command_source(&self) -> Option<i8> {
         if self.session.watcher() || self.session.pending_mid_join_source().is_some() {
             return None;
         }

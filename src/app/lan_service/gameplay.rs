@@ -326,10 +326,16 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
     }
     // LAN5DD2DF/5DD49F is independent of game speed. WOL794F6F uses
     // the same agreed timing owner; the manifest binds that initial cadence.
+    let live_local_house = if let Some(relay_source) = mid_join_source {
+        crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(relay_source)
+            .ok_or_else(|| anyhow::anyhow!("invalid mid-join source index"))?
+    } else {
+        local_house
+    };
     let mut live = crate::net::live_commands::LiveCommandSession::new(
         agreement,
         transport,
-        local_house,
+        live_local_house,
         seed,
         rate,
         mode,

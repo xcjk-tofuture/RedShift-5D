@@ -1417,6 +1417,7 @@ impl App {
                 score_page: None,
                 campaign_score_page: None,
                 coop_score_page: None,
+                last_match_fps_scores: Vec::new(),
                 score_art: None,
                 campaign_score_art: None,
                 finished_game_count: 0,

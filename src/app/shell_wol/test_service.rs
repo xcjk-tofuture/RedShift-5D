@@ -563,7 +563,9 @@ fn answer(state: &mut AppState, request: WolServiceRequest) {
         }
         // Nobody plays, so no match can be watched.
         WolServiceRequest::ListMatches => WolServiceEvent::Matches(Vec::new()),
-        WolServiceRequest::Watch { .. } | WolServiceRequest::MidJoin { .. } => {
+        WolServiceRequest::Watch { .. }
+        | WolServiceRequest::MidJoinPreview { .. }
+        | WolServiceRequest::MidJoin { .. } => {
             WolServiceEvent::WatchRefused(super::lobby::WATCH_UNKNOWN_MATCH)
         }
         // Nothing to cancel or deliver: nobody is online.

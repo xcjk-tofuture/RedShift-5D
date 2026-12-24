@@ -54,7 +54,9 @@ pub(crate) fn requested_state(
     rule_policy: RulePolicy,
 ) -> RequestedState {
     match request {
-        DiplomacyRequest::Hotkey if rule_policy.uses_campaign_diplomacy() => {
+        DiplomacyRequest::Hotkey
+            if rule_policy.uses_campaign_diplomacy() && !topology.is_lockstep() =>
+        {
             RequestedState::Nothing
         }
         DiplomacyRequest::Hotkey => RequestedState::Diplomacy,
@@ -173,8 +175,12 @@ pub(crate) fn resolve_rows(
             let house = *order.get(house_for_row(row))?;
             let state = sim.houses().get(&house)?;
             // Init hides rows 1..=7 whose House type lacks Multiplay; 0x00658330
-            // blanks row 0's texts for such a type.
-            if !multiplay(house) {
+            // blanks row 0's texts for such a type. In online campaign, still
+            // keep the local Player House row visible on the RTS side of Tab.
+            let campaign_local = house == local
+                && sim.session().execution_topology().is_lockstep()
+                && rule_policy.uses_campaign_diplomacy();
+            if !multiplay(house) && !campaign_local {
                 return None;
             }
             let human = state.is_controlled_by_human(rule_policy);
@@ -339,7 +345,89 @@ pub(crate) fn view(state: &AppState) -> DiplomacyView {
     }
     .unwrap_or_default()
     .to_string();
+    view.fps_rows = resolve_fps_score_rows(state);
     view
+}
+
+/// Resolve per-player FPS combat stats (human kills / deaths + FPS score) for
+/// the Tab dual scoreboard and end-of-match settlement screens.
+pub(crate) fn resolve_fps_score_rows(
+    state: &AppState,
+) -> Vec<crate::ui::score_shell::FpsScoreRow> {
+    use crate::sim::command::MID_JOIN_SOURCE_BASE;
+    use crate::sim::world::LocalCrewRole;
+    let Some(sim) = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .map(|rt| &rt.simulation)
+    else {
+        return Vec::new();
+    };
+    let computer = state.csf_text("TXT_COMPUTER");
+    let sources = HouseUiSources::from_state(state, &computer);
+    let local_source = if sim.session().execution_topology().is_lockstep() {
+        sim.local_admitted_command_source()
+    } else {
+        Some(0)
+    };
+    let launch_humans = state
+        .match_state
+        .session
+        .network_setup()
+        .map(|launch| launch.humans.as_slice());
+    let local_online_name = state
+        .persistence
+        .options_profile
+        .online_name
+        .trim()
+        .to_owned();
+    let entries = sim.fps_scoreboard_entries();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let role_tag = match entry.role {
+                LocalCrewRole::Rts => "RTS",
+                LocalCrewRole::Fps => "FPS",
+                LocalCrewRole::Standby => "候补",
+            }
+            .to_owned();
+            let name = if sim.session().execution_topology().is_lockstep() {
+                if let Some(humans) = launch_humans
+                    && entry.source >= 0
+                    && let Some(h) = humans.get(usize::try_from(entry.source).unwrap_or(usize::MAX))
+                {
+                    h.name.clone()
+                } else if local_source == Some(entry.source) && !local_online_name.is_empty() {
+                    local_online_name.clone()
+                } else if entry.source >= MID_JOIN_SOURCE_BASE {
+                    format!("中途FPS #{}", entry.source - MID_JOIN_SOURCE_BASE + 1)
+                } else {
+                    sources.ui_name(sim, entry.owner, sim.houses().get(&entry.owner).and_then(|h| h.country()), &|country| {
+                        crate::app::presentation::house_ui::country_display_name(state, sim, country)
+                    })
+                }
+            } else {
+                sources.ui_name(
+                    sim,
+                    entry.owner,
+                    sim.houses().get(&entry.owner).and_then(|h| h.country()),
+                    &|country| {
+                        crate::app::presentation::house_ui::country_display_name(state, sim, country)
+                    },
+                )
+            };
+            let rgb = sources.text_rgb(sim, entry.owner);
+            crate::ui::score_shell::FpsScoreRow {
+                name,
+                role_tag,
+                rgb,
+                kills: entry.kills,
+                deaths: entry.deaths,
+                score: entry.score,
+            }
+        })
+        .collect()
 }
 
 /// 0x73: title 0x694 and Return as the lower right-panel button.

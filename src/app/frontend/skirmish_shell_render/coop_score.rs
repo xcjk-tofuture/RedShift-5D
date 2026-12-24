@@ -167,6 +167,62 @@ pub(crate) fn render_coop_score(
             }
         }
     }
+    // Dedicated FPS player breakdown right below the co-op RTS rows.
+    if !state.frontend.last_match_fps_scores.is_empty()
+        && let (Some(first_cell), Some(last_cell)) = (
+            layout.control_rect(ROW_CELLS[1][0]),
+            layout.control_rect(ROW_CELLS[1][4]),
+        )
+    {
+        let x0 = first_cell.x;
+        let total_w = (last_cell.x + last_cell.w - x0).max(220);
+        let row_h = (16.0 * scale.factor()).round() as i32;
+        let start_y = first_cell.y + first_cell.h + 4;
+        let col_name = (total_w * 54) / 100;
+        let col_kd = (total_w * 24) / 100;
+        let col_score = total_w - col_name - col_kd;
+        let hdr_rgb = [1.0, 0.88, 0.32];
+        texts.push(text(
+            "[FPS] 玩家",
+            RectPx::new(x0, start_y, col_name, row_h),
+            ShellAlign::NONE,
+            hdr_rgb,
+        ));
+        texts.push(text(
+            "K/D(真人)",
+            RectPx::new(x0 + col_name, start_y, col_kd, row_h),
+            ShellAlign::H_CENTER,
+            hdr_rgb,
+        ));
+        texts.push(text(
+            "FPS积分",
+            RectPx::new(x0 + col_name + col_kd, start_y, col_score, row_h),
+            ShellAlign::H_RIGHT,
+            hdr_rgb,
+        ));
+        for (idx, row) in state.frontend.last_match_fps_scores.iter().take(4).enumerate() {
+            let y = start_y + (idx as i32 + 1) * row_h;
+            let row_rgb = rgb(row.rgb);
+            texts.push(text(
+                &format!("{} [{}]", row.name, row.role_tag),
+                RectPx::new(x0, y, col_name, row_h),
+                ShellAlign::NONE,
+                row_rgb,
+            ));
+            texts.push(text(
+                &format!("{}/{}", row.kills, row.deaths),
+                RectPx::new(x0 + col_name, y, col_kd, row_h),
+                ShellAlign::H_CENTER,
+                row_rgb,
+            ));
+            texts.push(text(
+                &row.score.to_string(),
+                RectPx::new(x0 + col_name + col_kd, y, col_score, row_h),
+                ShellAlign::H_RIGHT,
+                row_rgb,
+            ));
+        }
+    }
     let chrome = atlas.control_chrome();
     for (row, slot) in view.slots.iter().enumerate() {
         let Some(slot) = slot else {

@@ -54,7 +54,7 @@ function checked(fn,...args) {
 }
 
 // Match identity, actor generation and source order never come from ticket requests.
-// Layout shared with services/relay-protocol (Ticket v2, VO1C and VMJ1).
+// Layout shared with services/relay-protocol (Ticket v2, VO1C/VO2C and VMJ1).
 function grant(key,address,m,s,ttl) {
   const sign=(domain,data)=>createHmac('sha256',key).update(domain+'\0').update(data).digest();
   const bytes=id=>Buffer.from(id.replaceAll('-',''),'hex');
@@ -66,11 +66,21 @@ function grant(key,address,m,s,ttl) {
   randomBytes(16).copy(t,26); bytes(s.id).copy(t,42);
   t.writeBigUInt64LE(BigInt(s.generation),58);
   sign('VERA20k relay ticket v2',t.subarray(0,66)).copy(t,66);
-  const c=Buffer.alloc(66);
-  c.write('VO1C'); bytes(m.id).copy(c,4);
-  c.writeUInt32LE(2**m.users.length-1,20); c.writeUInt16LE(m.rate,24);
-  c.writeBigUInt64LE(BigInt(m.created+86400),26);
-  sign('VERA20k relay ordering certificate v1',c.subarray(0,34)).copy(c,34);
+  let c;
+  if(m.ordered_alone){
+    c=Buffer.alloc(67);
+    c.write('VO2C'); bytes(m.id).copy(c,4);
+    c.writeUInt32LE(2**m.users.length-1,20); c.writeUInt16LE(m.rate,24);
+    c.writeBigUInt64LE(BigInt(m.created+86400),26);
+    c[34]=2; // CERTIFICATE_ORDERED_ALONE (pacing = On)
+    sign('VERA20k relay ordering certificate v2',c.subarray(0,35)).copy(c,35);
+  } else {
+    c=Buffer.alloc(66);
+    c.write('VO1C'); bytes(m.id).copy(c,4);
+    c.writeUInt32LE(2**m.users.length-1,20); c.writeUInt16LE(m.rate,24);
+    c.writeBigUInt64LE(BigInt(m.created+86400),26);
+    sign('VERA20k relay ordering certificate v1',c.subarray(0,34)).copy(c,34);
+  }
   return {address,source_index:index,ticket:t.toString('base64url'),payload_key:m.payload,
     packet_key:sign('VERA20k relay packet key v2',t).toString('base64url'),
     ordering_certificate:c.toString('base64url')};
@@ -85,7 +95,7 @@ function midJoinGrant(key,address,m,s,house,ttl) {
   mj.write('VMJ1'); bytes(m.id).copy(mj,4);
   mj.writeUInt32LE(2**m.users.length-1,20); mj.writeUInt16LE(m.rate,24);
   mj.writeBigUInt64LE(BigInt(m.created+86400),26);
-  mj[34]=8; // CERTIFICATE_PACING_LEGACY (matches VO1C)
+  mj[34]=m.ordered_alone?2:8; // VO2C ordered_alone (2) or VO1C legacy (8)
   mj[35]=base.source_index;
   mj[36]=house;
   mj[37]=1; // MID_JOIN_ROLE_UNITS_ONLY (FPS only; RTS never exposed externally)
@@ -95,12 +105,26 @@ function midJoinGrant(key,address,m,s,house,ttl) {
 
 // Compute joinable Houses and open FPS slots for an active match.
 // RTS seats are NEVER exposed externally; only open FPS (UnitsOnly) seats are listed.
-function openFpsHouses(m) {
+// Reserved staging seats (`reserved_mid_joins`) hold slots so previewing players occupy a seat.
+function openFpsHouses(m,excludeSession=null) {
   const maxTotal=m.options?.campaign?5:30;
   const activeUsers=m.users.filter(u=>!m.ended.has(u)).length;
-  const peerHeadroom=Math.min(30-m.users.length,maxTotal-activeUsers);
+  let otherReserved=0;
+  if(m.reserved_mid_joins){
+    for(const u of m.reserved_mid_joins.keys())if(u!==excludeSession)otherReserved++;
+  }
+  const peerHeadroom=Math.min(30-m.users.length-otherReserved,maxTotal-activeUsers-otherReserved);
   if(peerHeadroom<=0)return [];
   const joinedForHouse=house=>m.mid_joins.filter(j=>j.house===house&&!m.ended.has(j.user)).length;
+  const reservedForHouse=house=>{
+    let n=0;
+    if(m.reserved_mid_joins){
+      for(const [u,entry] of m.reserved_mid_joins.entries()){
+        if(u!==excludeSession&&entry.house===house)n++;
+      }
+    }
+    return n;
+  };
   if(m.options?.campaign){
     const ps=m.options.campaign.playing_sources??[];
     let initialActiveFps=0;
@@ -110,7 +134,8 @@ function openFpsHouses(m) {
       if(u&&!m.ended.has(u))initialActiveFps++;
     }
     const house=0x80; // resolves to network_source_house(0) (campaign Player House)
-    const openFps=Math.max(0,Math.min(4-(initialActiveFps+joinedForHouse(house)),peerHeadroom));
+    const taken=initialActiveFps+joinedForHouse(house)+reservedForHouse(house);
+    const openFps=Math.max(0,Math.min(4-taken,peerHeadroom));
     return openFps>0?[{house,label:m.options.campaign.stage,open_fps:openFps,max_fps:4}]:[];
   }
   const crews=groups(m.options.launch);
@@ -126,12 +151,68 @@ function openFpsHouses(m) {
       const u=m.initial_users.find(x=>x.name===h.name);
       if(u&&!m.ended.has(u))initialActiveFps++;
     }
-    const openFps=Math.max(0,Math.min(4-(initialActiveFps+joinedForHouse(house)),peerHeadroom));
+    const taken=initialActiveFps+joinedForHouse(house)+reservedForHouse(house);
+    const openFps=Math.max(0,Math.min(4-taken,peerHeadroom));
     if(openFps>0){
       out.push({house,label:g.leader.name,open_fps:openFps,max_fps:4});
     }
   }
   return out;
+}
+
+function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
+  const opts=m.options;
+  const rules=opts?.launch?.options??{};
+  const campaign=opts?.campaign??null;
+  const players=[];
+  for(const u of m.initial_users){
+    if(m.ended.has(u))continue;
+    let role='RTS';
+    if(campaign){
+      const ps=(campaign.playing_sources??[]).find(x=>x.player===u.name);
+      if(ps)role=ps.role;
+    } else {
+      const h=(opts?.launch?.humans??[]).find(x=>x.name===u.name);
+      if(h?.role==='Observer')role='观战';
+      else if(h&&h.slot?.crew_leader!=null&&h.slot.crew_leader!==h.raw_slot_index)role='FPS';
+    }
+    players.push({name:u.name,role,status:'对局中'});
+  }
+  for(const j of m.mid_joins){
+    if(m.ended.has(j.user))continue;
+    players.push({name:j.user.name,role:'FPS',status:'中途已入局'});
+  }
+  if(m.reserved_mid_joins){
+    for(const u of m.reserved_mid_joins.keys()){
+      players.push({name:u.name,role:'FPS',status:u===s?'你 (已占位)':'准备入局 (占位)'});
+    }
+  }
+  const houses=openFpsHouses(m,s);
+  return {
+    match_id:m.id,
+    name:dest.info.name,
+    campaign:!!campaign,
+    map:campaign?campaign.stage:(opts?.map_metadata?.display_name??''),
+    mode:campaign?'战役模式':(opts?.launch?.mode?.class??'Battle'),
+    elapsed_s:Math.max(0,now()-m.created),
+    target_house:chosenHouse,
+    houses,
+    players,
+    rules:{
+      starting_credits:rules.starting_credits??10000,
+      unit_count:rules.unit_count??0,
+      tech_level:rules.tech_level??10,
+      game_speed:rules.game_speed??8,
+      short_game:!!rules.short_game,
+      bases:!!rules.bases,
+      super_weapons:!!rules.super_weapons,
+      crates:!!rules.crates,
+      fog_of_war:!!rules.fog_of_war,
+      ai_count:opts?.launch?.opponents?.length??0,
+      campaign_difficulty:campaign?campaign.difficulty:null,
+      campaign_series:campaign?campaign.series:null,
+    },
+  };
 }
 
 export class Lobby {
@@ -174,6 +255,11 @@ export class Lobby {
   leave(s) {
     const r=s.room;
     if(!r)return;
+    if(r.match?.reserved_mid_joins?.has(s)){
+      r.match.reserved_mid_joins.delete(s);
+      r.players.delete(s);s.room=null;emit(s,'channel_left');
+      return;
+    }
     if(r.match?.stage==='playing'){
       this.endPlayer(r,s,false);
       return;
@@ -199,7 +285,13 @@ export class Lobby {
       if(s===r.host)for(const u of r.players)if(m.ended.has(u))drop(u);
     }
     if(!r.players.size)this.close(r);
-    else if(done)this.reopen(r);
+    else if(done){
+      if(m.reserved_mid_joins){
+        for(const u of m.reserved_mid_joins.keys()){r.players.delete(u);u.room=null;emit(u,'channel_left');}
+        m.reserved_mid_joins.clear();
+      }
+      this.reopen(r);
+    }
     else if(s===r.host&&!r.players.has(s)){
       // Keep expiry, ticket renewal and resource accounting for survivors,
       // but allow the host to reuse their default room name immediately.
@@ -291,26 +383,55 @@ export class Lobby {
     if(op==='ladder')return emit(s,'ladder',{season:null,records:[],high_scores:[]});
     if(op==='buddies')return emit(s,'buddies',{names:[]});
     if(op==='locales')return emit(s,'locales',{locales:[...(r?.players??[])].map(v=>({name:v.name,locale:v.locale}))});
+    if(op==='mid_join_preview'){
+      const dest=[...this.rooms.values()].find(v=>v.match?.id===p.match_id);
+      check(typeof p.match_id==='string'&&p.match_id.length>0);
+      check(dest && dest.match?.stage==='playing','unknown_match',409);
+      const alreadyReserved=r===dest && dest.match.reserved_mid_joins?.has(s);
+      check(!r || r===this.public || alreadyReserved,'match_active',409);
+      check(dest.host.build===s.build,'upgrade_required',426);
+      check(alreadyReserved || !dest.password || (typeof p.key==='string'&&sha(p.key)===dest.password),'room_password',403);
+      const m=dest.match;
+      check(!m.users.includes(s),'match_active',409);
+      const houses=openFpsHouses(m,s);
+      check(houses.length>0,'room_full',409);
+      const chosen=p.house===undefined?houses[0]:houses.find(h=>h.house===p.house);
+      check(chosen,'room_full',409);
+      if(!alreadyReserved){
+        if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
+        s.room=dest;
+        dest.players.add(s);
+      }
+      m.reserved_mid_joins.set(s,{house:chosen.house,reserved_at:now()});
+      emit(s,'mid_join_room',buildMidJoinRoomPayload(dest,m,s,chosen.house));
+      return;
+    }
     if(op==='mid_join'){
-      check(!r || r===this.public,'match_active',409);
       check(typeof p.match_id==='string'&&p.match_id.length>0);
       check(p.role===undefined||p.role==='fps','mid_join_fps_only',400);
       const dest=[...this.rooms.values()].find(v=>v.match?.id===p.match_id);
       check(dest && dest.match?.stage==='playing','unknown_match',409);
+      const reserved=r===dest ? dest.match.reserved_mid_joins?.get(s) : null;
+      check(!r || r===this.public || !!reserved,'match_active',409);
       check(dest.host.build===s.build,'upgrade_required',426);
-      check(!dest.password||typeof p.key==='string'&&sha(p.key)===dest.password,'room_password',403);
+      check(!!reserved || !dest.password || (typeof p.key==='string'&&sha(p.key)===dest.password),'room_password',403);
       const m=dest.match;
       check(!m.users.includes(s),'match_active',409);
       check(m.users.length<30,'room_full',409);
-      const houses=openFpsHouses(m);
+      const houses=openFpsHouses(m,s);
       check(houses.length>0,'room_full',409);
-      const chosen=p.house===undefined?houses[0]:houses.find(h=>h.house===p.house);
+      const desiredHouse=p.house!==undefined?p.house:reserved?.house;
+      const chosen=desiredHouse===undefined?houses[0]:houses.find(h=>h.house===desiredHouse);
       check(chosen,'room_full',409);
-      if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
+      if(reserved){
+        m.reserved_mid_joins.delete(s);
+      } else {
+        if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
+        s.room=dest;
+        dest.players.add(s);
+      }
       const generation=s.registered?this.accounts.reserve([s])[0]:s.generation+1;
       s.generation=generation;
-      s.room=dest;
-      dest.players.add(s);
       m.users.push(s);
       const source_index=m.users.length-1;
       m.mid_joins.push({user:s,source_index,house:chosen.house});
@@ -466,7 +587,7 @@ export class Lobby {
       host();check(r.map?.done || r.options?.campaign,'map_pending',409);
       checked(validateOptions,r.options,names,s.name);
       checked(validateStart,r.options,p.users);
-      check(p.users.length===names.length && names.length>=2,'not_ready',409);
+      check(p.users.length===names.length && names.length>=1,'not_ready',409);
       const users=p.users.map(name=>[...r.players].find(u=>u.name===name));
       for(const u of users){
         const v=r.votes.get(u);
@@ -478,8 +599,9 @@ export class Lobby {
       const roster=users.map((u,source_index)=>({...member(u),source_index}));
       const seed=randomInt(1,2147483647);
       const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users:[...users],
-        initial_users:[...users],initial_roster:roster,options:structuredClone(r.options),
-        version:p.version,rules_digest:p.rules_digest,seed,pings:null,mid_joins:[],
+        initial_users:[...users],initial_roster:roster,ordered_alone:users.length===1,
+        options:structuredClone(r.options),version:p.version,rules_digest:p.rules_digest,
+        seed,pings:null,mid_joins:[],reserved_mid_joins:new Map(),
         payload:token(),stage:'relay',deadline:now()+35,ready:new Set(),latencies:new Map(),ended:new Set()};
       for(const [i,u] of users.entries()){
         u.generation=generations[i];

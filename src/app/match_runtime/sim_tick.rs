@@ -331,6 +331,9 @@ pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64
     start_verdict_theme(state, outcome, wall_ms);
     let title = crate::app::match_runtime::scenario_exit::outcome_title(outcome);
     let detail = crate::app::match_runtime::scenario_exit::outcome_detail(outcome);
+    // Capture per-player deterministic FPS scoreboard before simulation teardown.
+    state.frontend.last_match_fps_scores =
+        crate::app::input::diplomacy::resolve_fps_score_rows(state);
     // A stock mission is a single lockstep match. It has no campaign.ini
     // routes to vote on; use the ordinary multiplayer result and room return.
     let destination = if state.match_state.session.network_authored_start()

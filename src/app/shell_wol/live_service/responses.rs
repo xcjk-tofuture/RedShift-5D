@@ -258,8 +258,8 @@ pub(super) fn apply_response(
             "visit_lobby" => {
                 super::lobby::online_request_failed(state, id, failure.wol_code());
             }
-            // A watch or mid_join refusal returns the player to the lobby list cleanly.
-            "watch" | "mid_join" => {
+            // A watch, mid_join_preview, or mid_join refusal returns the player to the lobby list cleanly.
+            "watch" | "mid_join_preview" | "mid_join" => {
                 super::lobby::online_request_failed(state, id, failure.wol_code());
             }
             "leave" => service.leave_failed(id, Instant::now()),

@@ -62,7 +62,7 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
     if(post&&path==='/v1/commands'){
       const b=await body(req);
       if(/^[a-z_]{1,25}$/.test(b.operation))op=b.operation;
-      const limit={start:6,renew_relay:8,chat:30,create:10,mid_join:10}[op];
+      const limit={start:6,renew_relay:8,chat:30,create:10,mid_join:10,mid_join_preview:20}[op];
       if(Number.isInteger(limit)){
         s.rate??=new Map();
         const recent=(s.rate.get(op)??[]).filter(t=>t>s.seen-60);
@@ -70,7 +70,7 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
         s.rate.set(op,[...recent,s.seen]);
       }
       const batch=lobby.command(s,b);
-      if(['create','join','mid_join','start','relay_ready','latency_ready','finish','renew_relay','leave'].includes(op))
+      if(['create','join','mid_join_preview','mid_join','start','relay_ready','latency_ready','finish','renew_relay','leave'].includes(op))
         console.info(op,s.room?.match?.stage??'idle',s.room?.players.size??0);
       return send(200,batch);
     }

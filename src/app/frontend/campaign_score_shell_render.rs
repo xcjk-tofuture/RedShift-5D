@@ -138,6 +138,76 @@ pub(crate) fn render_campaign_score_page(
                 path_a_reveal: None,
             });
         }
+        // Dedicated FPS player settlement section on campaign victory / end pages.
+        let fps_rows = &state.frontend.last_match_fps_scores;
+        if !fps_rows.is_empty() {
+            let row_h = (18.0 * layout.page.scale.factor()).round() as i32;
+            let shown = fps_rows.len().min(5);
+            let bg = layout.background;
+            let x0 = bg.x + 20;
+            let total_w = (bg.w - 40).max(240);
+            let start_y = (bg.y + bg.h - ((shown as i32 + 1) * row_h) - 12).max(bg.y + 20);
+            let col_name = (total_w * 54) / 100;
+            let col_kd = (total_w * 24) / 100;
+            let col_score = total_w - col_name - col_kd;
+            let hdr_rgb = [1.0, 0.88, 0.32];
+            labels.push(PaintLabel {
+                text: "[FPS 战绩结算] 玩家".into(),
+                rect: crate::ui::shell::geom::RectPx::new(x0, start_y, col_name, row_h),
+                align: crate::ui::shell::geom::ShellAlign::NONE,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            labels.push(PaintLabel {
+                text: "K/D(真人)".into(),
+                rect: crate::ui::shell::geom::RectPx::new(x0 + col_name, start_y, col_kd, row_h),
+                align: crate::ui::shell::geom::ShellAlign::H_CENTER,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            labels.push(PaintLabel {
+                text: "FPS积分".into(),
+                rect: crate::ui::shell::geom::RectPx::new(
+                    x0 + col_name + col_kd,
+                    start_y,
+                    col_score,
+                    row_h,
+                ),
+                align: crate::ui::shell::geom::ShellAlign::H_RIGHT,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            for (idx, row) in fps_rows.iter().take(shown).enumerate() {
+                let y = start_y + (idx as i32 + 1) * row_h;
+                let rgb = row.rgb.map(|c| f32::from(c) / 255.0);
+                labels.push(PaintLabel {
+                    text: format!("{} [{}]", row.name, row.role_tag).into(),
+                    rect: crate::ui::shell::geom::RectPx::new(x0, y, col_name, row_h),
+                    align: crate::ui::shell::geom::ShellAlign::NONE,
+                    rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: format!("{}/{}", row.kills, row.deaths).into(),
+                    rect: crate::ui::shell::geom::RectPx::new(x0 + col_name, y, col_kd, row_h),
+                    align: crate::ui::shell::geom::ShellAlign::H_CENTER,
+                    rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: row.score.to_string().into(),
+                    rect: crate::ui::shell::geom::RectPx::new(
+                        x0 + col_name + col_kd,
+                        y,
+                        col_score,
+                        row_h,
+                    ),
+                    align: crate::ui::shell::geom::ShellAlign::H_RIGHT,
+                    rgb,
+                    path_a_reveal: None,
+                });
+            }
+        }
     }
 
     // The family compositor paints the right panel, the monitor, the column

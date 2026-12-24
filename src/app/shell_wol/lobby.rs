@@ -357,6 +357,12 @@ enum BoxThen {
     CreateFailed,
     /// VERA: a refused watch's box: the lobby's commands back.
     WatchFailed,
+    /// VERA: mid-join staging room preview (FPS seat reserved while open).
+    /// Answer 0 confirms joining as FPS; answer 1 leaves & frees the reserved seat.
+    MidJoinConfirm {
+        match_id: String,
+        house: u8,
+    },
     /// `0x00789960`'s `WOL:ResolutionLimited*` Yes/No.
     Resolution { channel: WolChannel },
     /// The runner gives up and returns 0: the welcome.
@@ -1550,7 +1556,7 @@ fn refill_games(state: &mut AppState) {
             {
                 row.text = heading;
             }
-            row.text.insert_str(0, "[精简模式] ");
+            row.text.insert_str(0, "[经典模式] ");
         }
         if cooperative_campaign(state, channel).is_some() {
             row.tag = tag.clone();
@@ -2200,8 +2206,122 @@ fn selected_match_target(lobby: &WolLobby) -> Option<(String, Option<u8>)> {
     Some((watch.match_id.clone(), None))
 }
 
-/// VERA: Join on a mid-join FPS row sends `mid_join` (strictly UnitsOnly FPS seat).
+/// VERA: Join on a mid-join FPS row first enters the staging room preview
+/// (`mid_join_preview`), reserving 1 FPS seat while showing game status & rules.
 fn begin_mid_join(state: &mut AppState, match_id: String, house: Option<u8>) {
+    let Some(lobby) = lobby_mut(state) else {
+        return;
+    };
+    lobby.ui.set_commands(false, false, false);
+    lobby.step = Step::Watching {
+        match_id: match_id.clone(),
+        request: None,
+    };
+    show_wait(state, "VERA:ContactingOnline");
+    request(
+        state,
+        WolServiceRequest::MidJoinPreview {
+            match_id,
+            house,
+            key: String::new(),
+        },
+    );
+}
+
+/// VERA: display the mid-join staging room preview (FPS seat already reserved on server).
+pub(super) fn mid_join_room_entered(state: &mut AppState, room: service::WolMidJoinRoom) {
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.wait = None;
+        lobby.step = Step::Ready;
+    }
+    let mins = room.elapsed_s / 60;
+    let secs = room.elapsed_s % 60;
+    let mode_label = match room.mode.as_str() {
+        "Battle" => "经典对战",
+        "FreeForAll" => "自由混战",
+        "Cooperative" => "合作模式",
+        "Siege" => "攻城模式",
+        "ManBattle" => "陆战模式",
+        "Unholy" => "邪恶联盟",
+        other => other,
+    };
+    let rules_line = if room.campaign {
+        let diff = match room.rules.campaign_difficulty {
+            Some(0) => "简单",
+            Some(1) => "中等",
+            Some(2) => "困难",
+            _ => "标准",
+        };
+        format!(
+            "战役关卡: {}  |  难度: {}  |  速度: {}",
+            room.map, diff, room.rules.game_speed
+        )
+    } else {
+        let mut flags = Vec::new();
+        if room.rules.short_game {
+            flags.push("快速游戏");
+        }
+        if room.rules.super_weapons {
+            flags.push("超级武器");
+        }
+        if room.rules.bases {
+            flags.push("基地");
+        }
+        if room.rules.crates {
+            flags.push("宝箱");
+        }
+        if room.rules.fog_of_war {
+            flags.push("战争迷雾");
+        }
+        let flag_text = if flags.is_empty() {
+            "默认".to_owned()
+        } else {
+            flags.join("/")
+        };
+        format!(
+            "地图: {}  |  模式: {}\n资金: {}  部队: {}  科技: {}  速度: {}  AI: {}\n选项: {}",
+            room.map,
+            mode_label,
+            room.rules.starting_credits,
+            room.rules.unit_count,
+            room.rules.tech_level,
+            room.rules.game_speed,
+            room.rules.ai_count,
+            flag_text,
+        )
+    };
+    let house_info = room
+        .houses
+        .iter()
+        .find(|h| h.house == room.target_house)
+        .map(|h| format!("{} (空余 FPS {}/{})", h.label, h.open_fps, h.max_fps))
+        .unwrap_or_else(|| "FPS 直控位".to_owned());
+    let members = room
+        .players
+        .iter()
+        .map(|p| format!("{}[{}·{}]", p.name, p.role, p.status))
+        .collect::<Vec<_>>()
+        .join("  ");
+    let body = format!(
+        "【中途加入房间预览 · 已为你占位 1 个 FPS 席位】\n房间: {}  |  状态: 对局进行中 ({:02}:{:02})\n加入阵营: {}\n{}\n当前成员: {}\n\n确认无误后点击「确认加入」追平进入 FPS 直控位，点击「离开房间」将释放占位。",
+        room.name, mins, secs, house_info, rules_line, members,
+    );
+    let message = crate::ui::wol_shell::yes_no_box(
+        body,
+        "确认加入".to_owned(),
+        "离开房间".to_owned(),
+    );
+    put_box(
+        state,
+        message,
+        BoxThen::MidJoinConfirm {
+            match_id: room.match_id,
+            house: room.target_house,
+        },
+    );
+}
+
+fn confirm_mid_join(state: &mut AppState, match_id: String, house: u8) {
     let Some(lobby) = lobby_mut(state) else {
         return;
     };
@@ -2215,10 +2335,21 @@ fn begin_mid_join(state: &mut AppState, match_id: String, house: Option<u8>) {
         state,
         WolServiceRequest::MidJoin {
             match_id,
-            house,
+            house: Some(house),
             key: String::new(),
         },
     );
+}
+
+fn cancel_mid_join_preview(state: &mut AppState) {
+    request(state, WolServiceRequest::LeaveChannel);
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.step = Step::Ready;
+        lobby
+            .ui
+            .set_commands(true, lobby.ui.selected_game().is_some(), false);
+    }
+    request_games(state);
 }
 
 /// VERA: Join on a watch row sends the lobby's `watch` for its match
@@ -2763,6 +2894,13 @@ pub(super) fn box_command(state: &mut AppState, answer: usize) {
                     lobby
                         .ui
                         .set_commands(true, lobby.ui.selected_game().is_some(), false);
+                }
+            }
+            BoxThen::MidJoinConfirm { match_id, house } => {
+                if answer == 0 {
+                    confirm_mid_join(state, match_id, house);
+                } else {
+                    cancel_mid_join_preview(state);
                 }
             }
             BoxThen::Resolution { channel } => answer_resolution(state, channel, answer == 0),

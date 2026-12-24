@@ -424,6 +424,67 @@ pub(super) struct MidJoinGrant {
     pub federation: Option<String>,
 }
 
+/// `mid_join_room`: room status and configuration shown after reserving a mid-join FPS seat.
+#[derive(Deserialize)]
+pub(super) struct MidJoinRoomPlayer {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct MidJoinRoomRules {
+    #[serde(default)]
+    pub starting_credits: i32,
+    #[serde(default)]
+    pub unit_count: i32,
+    #[serde(default)]
+    pub tech_level: i32,
+    #[serde(default)]
+    pub game_speed: i32,
+    #[serde(default)]
+    pub short_game: bool,
+    #[serde(default)]
+    pub bases: bool,
+    #[serde(default)]
+    pub super_weapons: bool,
+    #[serde(default)]
+    pub crates: bool,
+    #[serde(default)]
+    pub fog_of_war: bool,
+    #[serde(default)]
+    pub ai_count: usize,
+    #[serde(default)]
+    pub campaign_difficulty: Option<i32>,
+    #[serde(default)]
+    pub campaign_series: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct MidJoinRoom {
+    pub match_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub campaign: bool,
+    #[serde(default)]
+    pub map: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub elapsed_s: u64,
+    #[serde(default)]
+    pub target_house: u8,
+    #[serde(default)]
+    pub houses: Vec<MatchHouse>,
+    #[serde(default)]
+    pub players: Vec<MidJoinRoomPlayer>,
+    #[serde(default)]
+    pub rules: MidJoinRoomRules,
+}
+
 /// `mid_join_started`: initial match startup state for deterministic replay from
 /// seq 1, plus the lobby-signed mid-join grant admitting an FPS (`UnitsOnly`) seat.
 #[derive(Deserialize)]

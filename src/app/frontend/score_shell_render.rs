@@ -130,6 +130,80 @@ pub(crate) fn render_score_page(
         let rect_of = |id| layout.table.get(id);
         score_static_labels(&mut page.statics, Instant::now(), rect_of, &mut labels);
     }
+    // Append dedicated per-player FPS settlement breakdown (human K/D + FPS score)
+    // right below the RTS score table when FPS participants played in the match.
+    if !leaving && !state.frontend.last_match_fps_scores.is_empty() {
+        let fps_rows = &state.frontend.last_match_fps_scores;
+        let visible_rts_rows = state
+            .frontend
+            .score_page
+            .as_ref()
+            .map_or(0, |p| p.visible_range().len());
+        let row_h = (20.0 * scale.factor()).round() as i32;
+        let base_rect = layout.shaded_rect(visible_rts_rows.max(1));
+        let (x0, total_w, start_y) = match base_rect {
+            Some(r) => (r.x + 8, (r.w - 16).max(260), r.y + r.h + 10),
+            None => (
+                24,
+                (layout.page.title.x - 48).max(260),
+                layout.page.status_help.y - ((fps_rows.len().min(6) as i32 + 2) * row_h) - 16,
+            ),
+        };
+        let max_bottom = layout.page.status_help.y - 6;
+        let avail_rows = ((max_bottom - start_y - row_h) / row_h.max(1)).clamp(0, 6) as usize;
+        if avail_rows > 0 {
+            let col_name = (total_w * 54) / 100;
+            let col_kd = (total_w * 24) / 100;
+            let col_score = total_w - col_name - col_kd;
+            let hdr_rgb = [1.0, 0.88, 0.32];
+            labels.push(PaintLabel {
+                text: "[FPS 战绩结算] 玩家".into(),
+                rect: RectPx::new(x0, start_y, col_name, row_h),
+                align: ShellAlign::NONE,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            labels.push(PaintLabel {
+                text: "K/D(真人)".into(),
+                rect: RectPx::new(x0 + col_name, start_y, col_kd, row_h),
+                align: ShellAlign::H_CENTER,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            labels.push(PaintLabel {
+                text: "FPS积分".into(),
+                rect: RectPx::new(x0 + col_name + col_kd, start_y, col_score, row_h),
+                align: ShellAlign::H_RIGHT,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            for (idx, row) in fps_rows.iter().take(avail_rows).enumerate() {
+                let y = start_y + (idx as i32 + 1) * row_h;
+                let rgb = row.rgb.map(|c| f32::from(c) / 255.0);
+                labels.push(PaintLabel {
+                    text: format!("{} [{}]", row.name, row.role_tag).into(),
+                    rect: RectPx::new(x0, y, col_name, row_h),
+                    align: ShellAlign::NONE,
+                    rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: format!("{}/{}", row.kills, row.deaths).into(),
+                    rect: RectPx::new(x0 + col_name, y, col_kd, row_h),
+                    align: ShellAlign::H_CENTER,
+                    rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: row.score.to_string().into(),
+                    rect: RectPx::new(x0 + col_name + col_kd, y, col_score, row_h),
+                    align: ShellAlign::H_RIGHT,
+                    rgb,
+                    path_a_reveal: None,
+                });
+            }
+        }
+    }
     let page = state
         .frontend
         .score_page

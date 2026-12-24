@@ -50,7 +50,9 @@ mod frame_effects;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod fps_occupancy_tests;
 mod network_crew;
-pub use network_crew::{CrewHouseSummary, LocalCrewRole, MAX_FPS_SEATS_PER_HOUSE};
+pub use network_crew::{
+    CrewHouseSummary, FpsPlayerStats, FpsScoreEntry, LocalCrewRole, MAX_FPS_SEATS_PER_HOUSE,
+};
 pub(crate) mod fps_network_input;
 pub mod fps_specials_a;
 pub mod fps_specials_b;

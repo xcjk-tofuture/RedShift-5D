@@ -853,21 +853,30 @@ pub(crate) fn is_campaign_scenario(state: &AppState) -> bool {
 /// In Campaign Cooperative mode, the player can still issue RTS commands directly
 /// without losing AI assistance.
 pub(crate) fn rts_blocks_player_commands(state: &AppState) -> bool {
-    pilot_observing(state) || pilot_source(state).is_some()
+    pilot_observing(state) || pilot_source(state).is_some() || standby_source(state).is_some()
         || (rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit()))
 }
 
 fn observer_command(payload: &Command) -> bool {
-    matches!(payload, Command::ExitMatch | Command::OpenOptions | Command::Select { .. })
+    match payload {
+        Command::ExitMatch | Command::OpenOptions | Command::Select { .. } => true,
+        Command::SynchronizedRecord { record } => {
+            record.opcode() == crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+        }
+        _ => false,
+    }
 }
 
 fn pilot_command(payload: &Command) -> bool {
-    use crate::sim::command::{VERA_FPS_INPUT_OPCODE, VERA_FPS_POSSESS_OPCODE};
+    use crate::sim::command::{
+        VERA_CREW_ROLE_SWAP_OPCODE, VERA_FPS_INPUT_OPCODE, VERA_FPS_POSSESS_OPCODE,
+    };
     match payload {
         Command::ExitMatch | Command::OpenOptions => true,
-        Command::SynchronizedRecord { record } => {
-            matches!(record.opcode(), VERA_FPS_POSSESS_OPCODE | VERA_FPS_INPUT_OPCODE)
-        }
+        Command::SynchronizedRecord { record } => matches!(
+            record.opcode(),
+            VERA_FPS_POSSESS_OPCODE | VERA_FPS_INPUT_OPCODE | VERA_CREW_ROLE_SWAP_OPCODE
+        ),
         _ => false,
     }
 }
@@ -875,16 +884,31 @@ fn pilot_command(payload: &Command) -> bool {
 /// Keep player RTS commands on the existing issue path. Local selection and
 /// match controls stay usable while the AI is managing the house.
 pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
+    if matches!(
+        payload,
+        Command::SynchronizedRecord { record }
+            if record.opcode() == crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+    ) {
+        return true;
+    }
     if pilot_observing(state) {
         return observer_command(payload);
     }
-    if pilot_source(state).is_some() {
-        // Camera state is local. The receiver separately validates the
-        // synchronized source and actor for each tactical move.
+    if let Some(source) = pilot_source(state) {
+        // In F3 tactical map, a network FPS player may ONLY issue tactical orders
+        // to the single unit they currently possess — never other RTS units.
+        let own_actor_order = payload.pilot_tactical_actor().is_some_and(|actor| {
+            state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| rt.simulation.network_pilot_actor(source))
+                == Some(actor)
+        });
         return pilot_command(payload)
             || (state.match_state.input.camera_3d.pilot_map
                 && (matches!(payload, Command::Select { .. } | Command::MoveFlash { .. })
-                    || payload.pilot_tactical_actor().is_some()));
+                    || own_actor_order));
     }
     if !rts_blocks_player_commands(state) {
         return true;

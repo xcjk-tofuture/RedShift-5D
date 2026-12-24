@@ -214,6 +214,8 @@ pub(crate) struct FrontendState {
     /// The LAN co-op result dialog `0xBC6` between missions. Its `SCRBK`
     /// background is held in `campaign_score_art`.
     pub(crate) coop_score_page: Option<crate::ui::coop_score_shell::CoopScorePage>,
+    /// Terminal FPS player scoreboard captured at match end for all settlement pages.
+    pub(crate) last_match_fps_scores: Vec<crate::ui::score_shell::FpsScoreRow>,
     /// `0x108`'s side art, loaded for the open page (`0x0072D730`) and
     /// released with it (`0x0072D780`).
     pub(crate) score_art: Option<crate::render::main_menu_shell_chrome::ScoreArt>,

@@ -770,6 +770,9 @@ impl App {
         if !eligible {
             return None;
         }
+        // Capture per-player deterministic FPS scoreboard before simulation teardown.
+        state.frontend.last_match_fps_scores =
+            crate::app::input::diplomacy::resolve_fps_score_rows(state);
         // The page numbers itself from this counter, and the natural exit
         // increments before it builds the model.
         state.frontend.finished_game_count = state.frontend.finished_game_count.saturating_add(1);

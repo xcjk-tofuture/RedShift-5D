@@ -268,6 +268,9 @@ pub struct DiplomacyView {
     pub taunts: Option<bool>,
     /// 0x71B: the selected scenario's description (Session+0xEA).
     pub map_name: String,
+    /// VERA: per-player FPS scoreboard (human kills / deaths + FPS score) shown
+    /// alongside the RTS diplomacy/kills table in Tab.
+    pub fps_rows: Vec<crate::ui::score_shell::FpsScoreRow>,
 }
 
 /// Every child: Return and the paging buttons, the boxes (taking their

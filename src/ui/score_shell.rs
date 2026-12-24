@@ -108,6 +108,18 @@ const NUMBER_KIND1: Kind1Params = Kind1Params {
     range: 64,
 };
 
+/// One player's FPS combat score line (Tab scoreboard and end-of-match settlement).
+/// `kills` counts ONLY enemy human-piloted unit kills; `deaths` counts piloted deaths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FpsScoreRow {
+    pub name: String,
+    pub role_tag: String,
+    pub rgb: [u8; 3],
+    pub kills: u32,
+    pub deaths: u32,
+    pub score: i32,
+}
+
 /// One player's line on the score screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoreRow {
