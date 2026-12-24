@@ -22,10 +22,13 @@ use winit::event::MouseButton;
 /// Sentinel drag row IDs stored inside `mc_shader_drag_row`.
 const DRAG_TIME_SLIDER: usize = 10_001;
 const DRAG_WEATHER_SLIDER: usize = 10_002;
+const DRAG_WAVE_FREQ: usize = 10_003;
+const DRAG_WAVE_AMP: usize = 10_004;
+const DRAG_WATER_REFL: usize = 10_005;
 const DRAG_OPTION_BASE: usize = 20_000;
 
 const GRID_COLS: usize = 2;
-const GRID_ROWS: usize = 6;
+const GRID_ROWS: usize = 5;
 const GRID_PAGE_SIZE: usize = GRID_COLS * GRID_ROWS;
 
 #[derive(Clone, Copy)]
@@ -68,6 +71,9 @@ struct Layout {
     time_slider: Rect,
     weather_btns: Vec<(McWeatherKind, Rect)>,
     weather_slider: Rect,
+    water_freq_slider: Rect,
+    water_amp_slider: Rect,
+    water_refl_slider: Rect,
     // Subheader (breadcrumb + directly clickable profile pills)
     btn_back: Rect,
     profile_btns: Vec<(String, Rect)>,
@@ -178,12 +184,13 @@ fn compute_layout(
     let main_x = sidebar.x + sidebar.w + (14.0 * unit).round();
     let main_w = px + pw - pad - main_x;
 
-    // Environment card (Time + Weather always accessible)
-    let env_h = (78.0 * unit).round();
+    // Environment card (Time + Weather + Water always accessible)
+    let env_h = (110.0 * unit).round();
     let env_y = body_top;
-    let row_h = (28.0 * unit).round();
+    let row_h = (26.0 * unit).round();
     let t_y = env_y + (8.0 * unit).round();
     let w_y = t_y + row_h + (8.0 * unit).round();
+    let aq_y = w_y + row_h + (8.0 * unit).round();
 
     let lbl_w = (44.0 * unit).round();
     let auto_w = (62.0 * unit).round();
@@ -244,8 +251,34 @@ fn compute_layout(
     }
     let weather_slider = Rect {
         x: wx_cur + (8.0 * unit).round(),
-        y: w_y + (8.0 * unit).round(),
+        y: w_y + (7.0 * unit).round(),
         w: (main_x + main_w - (wx_cur + (16.0 * unit).round()) - (46.0 * unit).round()).max(80.0),
+        h: (12.0 * unit).round(),
+    };
+
+    // Row 3: Water wave count / height / reflection sliders
+    let aq_start = main_x + lbl_w + (8.0 * unit).round();
+    let aq_avail = (main_x + main_w - aq_start - (12.0 * unit).round()).max(180.0);
+    let aq_slot = (aq_avail / 3.0).floor();
+    let aq_lbl_w = (40.0 * unit).round();
+    let aq_val_w = (42.0 * unit).round();
+    let aq_sl_w = (aq_slot - aq_lbl_w - aq_val_w - (12.0 * unit).round()).max(46.0);
+    let water_freq_slider = Rect {
+        x: aq_start + aq_lbl_w,
+        y: aq_y + (7.0 * unit).round(),
+        w: aq_sl_w,
+        h: (12.0 * unit).round(),
+    };
+    let water_amp_slider = Rect {
+        x: aq_start + aq_slot + aq_lbl_w,
+        y: aq_y + (7.0 * unit).round(),
+        w: aq_sl_w,
+        h: (12.0 * unit).round(),
+    };
+    let water_refl_slider = Rect {
+        x: aq_start + aq_slot * 2.0 + aq_lbl_w,
+        y: aq_y + (7.0 * unit).round(),
+        w: aq_sl_w,
         h: (12.0 * unit).round(),
     };
 
@@ -336,6 +369,9 @@ fn compute_layout(
         time_slider,
         weather_btns,
         weather_slider,
+        water_freq_slider,
+        water_amp_slider,
+        water_refl_slider,
         btn_back,
         profile_btns,
         grid_area,
@@ -532,6 +568,28 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
         state.platform.window.request_redraw();
         return true;
     }
+    for (drag_id, sl_r, lo, hi, apply) in [
+        (DRAG_WAVE_FREQ, layout.water_freq_slider, 0.35f32, 2.8f32, 0u8),
+        (DRAG_WAVE_AMP, layout.water_amp_slider, 0.2, 2.4, 1),
+        (DRAG_WATER_REFL, layout.water_refl_slider, 0.5, 2.0, 2),
+    ] {
+        if sl_r.inset(-6.0).contains(mx, my) {
+            let norm = ((mx - sl_r.x) / sl_r.w.max(1.0)).clamp(0.0, 1.0);
+            let val = lo + (hi - lo) * norm;
+            if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                let p = world_3d.active_mc_shaderpack_mut();
+                match apply {
+                    0 => p.water_wave_freq = val,
+                    1 => p.water_wave_amp = val,
+                    _ => p.water_reflect_boost = val,
+                }
+                p.sanitize();
+            }
+            state.match_state.input.camera_3d.mc_shader_drag_row = Some(drag_id);
+            state.platform.window.request_redraw();
+            return true;
+        }
+    }
 
     // Subscreen back button
     if state.match_state.input.camera_3d.mc_shader_iris_screen.is_some()
@@ -550,6 +608,7 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
                 if let Some(ip) = world_3d.active_iris_pack_mut() {
                     ip.apply_profile(name);
                 }
+                world_3d.sync_active_iris();
                 world_3d.bump_iris_revision();
             }
             state.platform.window.request_redraw();
@@ -592,6 +651,7 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
                         {
                             opt.set_by_norm(norm);
                         }
+                        world_3d.sync_active_iris();
                         world_3d.bump_iris_revision();
                     }
                     state.match_state.input.camera_3d.mc_shader_drag_row =
@@ -607,6 +667,7 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
                             opt.cycle_next();
                         }
                     }
+                    world_3d.sync_active_iris();
                     world_3d.bump_iris_revision();
                 }
             }
@@ -654,6 +715,30 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
             world_3d.active_mc_shaderpack_mut().weather_intensity = norm;
             world_3d.mc_env_mut().sanitize();
         }
+    } else if drag_id == DRAG_WAVE_FREQ {
+        let norm =
+            ((mx - layout.water_freq_slider.x) / layout.water_freq_slider.w.max(1.0)).clamp(0.0, 1.0);
+        if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+            let p = world_3d.active_mc_shaderpack_mut();
+            p.water_wave_freq = 0.35 + (2.8 - 0.35) * norm;
+            p.sanitize();
+        }
+    } else if drag_id == DRAG_WAVE_AMP {
+        let norm =
+            ((mx - layout.water_amp_slider.x) / layout.water_amp_slider.w.max(1.0)).clamp(0.0, 1.0);
+        if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+            let p = world_3d.active_mc_shaderpack_mut();
+            p.water_wave_amp = 0.2 + (2.4 - 0.2) * norm;
+            p.sanitize();
+        }
+    } else if drag_id == DRAG_WATER_REFL {
+        let norm =
+            ((mx - layout.water_refl_slider.x) / layout.water_refl_slider.w.max(1.0)).clamp(0.0, 1.0);
+        if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+            let p = world_3d.active_mc_shaderpack_mut();
+            p.water_reflect_boost = 0.5 + (2.0 - 0.5) * norm;
+            p.sanitize();
+        }
     } else if drag_id >= DRAG_OPTION_BASE {
         let slot = drag_id - DRAG_OPTION_BASE;
         if let Some((_, _, ctrl_r)) = layout.cards.get(slot) {
@@ -670,6 +755,7 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
                     {
                         opt.set_by_norm(norm);
                     }
+                    world_3d.sync_active_iris();
                     world_3d.bump_iris_revision();
                 }
             }
@@ -694,6 +780,7 @@ pub(crate) fn draw(
     let packs = world_3d.mc_shaderpacks().to_vec();
     let active_idx = world_3d.active_mc_shaderpack_index();
     let env = world_3d.mc_env().clone();
+    let active_pack = world_3d.active_mc_shaderpack().clone();
     let iris_active = world_3d.active_iris_pack().cloned();
     let pack_zh_flags: Vec<bool> = packs
         .iter()
@@ -897,12 +984,12 @@ pub(crate) fn draw(
         accent,
     );
 
-    // Environment card (Time + Weather)
+    // Environment card (Time + Weather + Water)
     let env_rect = Rect {
         x: layout.grid_area.x,
         y: layout.sidebar.y,
         w: layout.panel.x + layout.panel.w - layout.pad - layout.grid_area.x,
-        h: (78.0 * unit).round(),
+        h: (110.0 * unit).round(),
     };
     push_outlined(&mut shapes, env_rect, [0.055, 0.080, 0.118], 0.94, border_dim);
 
@@ -1039,6 +1126,47 @@ pub(crate) fn draw(
         0.42,
         plain,
     );
+
+    // Row 3: Water wave count / height / reflection sliders
+    let aq_mid = layout.water_freq_slider.y + layout.water_freq_slider.h * 0.5;
+    text("水体", env_rect.x + 10.0 * unit, aq_mid, 36.0 * unit, 0.45, muted);
+    for (lbl, sl_r, val, lo, hi) in [
+        ("波纹", layout.water_freq_slider, active_pack.water_wave_freq, 0.35f32, 2.8f32),
+        ("浪高", layout.water_amp_slider, active_pack.water_wave_amp, 0.2, 2.4),
+        ("水反", layout.water_refl_slider, active_pack.water_reflect_boost, 0.5, 2.0),
+    ] {
+        let norm = ((val - lo) / (hi - lo)).clamp(0.0, 1.0);
+        text(lbl, sl_r.x - 36.0 * unit, aq_mid, 34.0 * unit, 0.42, muted);
+        push_rect(&mut shapes, sl_r, [0.14, 0.20, 0.27], 1.0);
+        push_rect(
+            &mut shapes,
+            Rect {
+                w: sl_r.w * norm,
+                ..sl_r
+            },
+            [0.24, 0.78, 0.92],
+            1.0,
+        );
+        push_rect(
+            &mut shapes,
+            Rect {
+                x: sl_r.x + sl_r.w * norm - 3.0,
+                y: sl_r.y - 3.0,
+                w: 6.0,
+                h: sl_r.h + 6.0,
+            },
+            plain,
+            1.0,
+        );
+        text(
+            &format!("{val:.1}x"),
+            sl_r.x + sl_r.w + 6.0 * unit,
+            aq_mid,
+            40.0 * unit,
+            0.40,
+            plain,
+        );
+    }
 
     // Subheader + 2-column grid for active real Iris shaderpack
     let mut hover_comment: Option<String> = None;

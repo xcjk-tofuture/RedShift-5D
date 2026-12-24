@@ -461,6 +461,8 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     out.push_str("} _iris_u;\n");
     out.push_str("layout(set = 0, binding = 1) uniform sampler _iris_sampler;\n");
     out.push_str("const float MC_HAND_DEPTH = 0.125;\n");
+    out.push_str("const float MC_RENDER_QUALITY = 1.0;\n");
+    out.push_str("const float MC_SHADOW_QUALITY = 1.0;\n");
     out.push_str("float modf(float x, out float i) { i = trunc(x); return x - i; }\n");
 
     for decl in &sampler_decls {
@@ -856,10 +858,10 @@ void main() {
             return;
         }
         let targets = [
-            ("photon_v1.4.zip", &["final", "composite14"][..]),
-            ("Solas_Shader_V3.10.zip", &["final", "composite5"][..]),
+            ("photon_v1.4.zip", &["final", "composite19"][..]),
+            ("Solas_Shader_V3.10.zip", &["final", "composite15"][..]),
             ("Bliss_v2.1.2.zip", &["final", "composite5"][..]),
-            ("MakeUp-UltraFast-9.6b.zip", &["final", "composite5"][..]),
+            ("MakeUp-UltraFast-9.6b.zip", &["final", "composite2"][..]),
             ("superDuperVanilla.zip", &["final", "composite5"][..]),
             ("BSL_v8.2.09.zip", &["final", "composite5"][..]),
             ("ComplementaryUnbound_r5.3.zip", &["final", "composite5"][..]),

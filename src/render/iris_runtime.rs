@@ -150,7 +150,16 @@ impl IrisRuntime {
         self.statuses.clear();
 
         // 1. Primary tonemapping / grading composite pass (outputs to HDR Rgba16Float colortex0/1).
-        let audit_pass = ["composite14", "composite5", "composite7", "composite"]
+        let audit_pass = [
+            "composite19",
+            "composite15",
+            "composite14",
+            "composite5",
+            "composite7",
+            "composite2",
+            "composite1",
+            "composite",
+        ]
             .into_iter()
             .find(|name| pack.passes.iter().any(|p| p.name.eq_ignore_ascii_case(name)));
         if let Some(name) = audit_pass {

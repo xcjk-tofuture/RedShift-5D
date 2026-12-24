@@ -1930,6 +1930,12 @@ pub(super) fn render_3d_tactical_pass(
         },
         mc_env_state.terrain_relief,
     ];
+    let mc_water = [
+        mc_pack.water_wave_freq,
+        mc_pack.water_wave_amp,
+        mc_pack.water_wave_speed,
+        mc_pack.water_caustics,
+    ];
     let mut cam_uniform = Camera3DUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -1948,6 +1954,7 @@ pub(super) fn render_3d_tactical_pass(
         mc_light_col,
         mc_fog,
         mc_wonders,
+        mc_water,
     };
     cam_uniform.water.eye = _eye.extend(1.0).to_array();
 

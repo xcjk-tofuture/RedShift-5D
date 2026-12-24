@@ -35,6 +35,7 @@ struct Camera3DUniform {
     mc_light_col: vec4<f32>, // rgb = active key light color (sun/moon), w = key light strength
     mc_fog: vec4<f32>, // x = fog_density, y = water_clarity, z = puddle_strength, w = wetness_ripple
     mc_wonders: vec4<f32>, // x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
+    mc_water: vec4<f32>,   // x = wave_freq, y = wave_amp, z = wave_speed, w = caustics
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera3DUniform;
@@ -596,9 +597,9 @@ fn field_at(p: vec2<f32>) -> vec4<f32> {
     let step_uv = 1.0 / cam.fog_info.xy;
     let uv = p * step_uv;
     let mid = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0);
-    // Wider, smoother border rolloff so the map edge dissolves gracefully into the infinite horizon.
-    let edge = smoothstep(0.02, 1.0, mid.b);
-    let opacity = smoothstep(0.01, 0.44, mid.b);
+    // Keep terrain crisp near the edge; only apply a whisper-soft fade on the outermost cells.
+    let edge = smoothstep(0.0, 0.42, mid.b);
+    let opacity = smoothstep(0.0, 0.28, mid.b);
     if cam.fog_info.z < 0.0 { return vec4<f32>(1.0, 1.0, edge, opacity); }
     if cell.g < 0.5 { return vec4<f32>(0.0, 0.0, edge, opacity); }
 
@@ -629,15 +630,14 @@ fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
         + dark * 0.45;
     let local = mix(dark, mix(memory, rgb, field.x), field.y);
 
-    // Infinite-horizon atmospheric dissolve at the playable map border:
-    // blends smoothly into the live time-of-day/weather horizon sky radiance along the
-    // actual view azimuth instead of a harsh boxy grey/black fog wall.
+    // Subtle, light atmospheric border fade matching the live horizon sky color
+    // (much gentler than the old thick edge fog so the map border no longer looks jarring).
     let to_p = p - cam.water_eye.xz;
     let dist_xz = max(length(to_p), 0.001);
     let horiz_dir = normalize(vec3<f32>(to_p.x, dist_xz * 0.055, to_p.y));
     var horizon_col: vec3<f32>;
     if cam.mc_fx.w > 0.5 {
-        horizon_col = clamp(mc_sky_radiance_ex(horiz_dir, 0), vec3<f32>(0.0), vec3<f32>(1.15));
+        horizon_col = clamp(mc_sky_radiance_ex(horiz_dir, 0), vec3<f32>(0.0), vec3<f32>(1.1));
     } else {
         var h_day = vec3<f32>(0.76, 0.84, 0.90);
         if snow { h_day = vec3<f32>(0.84, 0.90, 0.96); }
@@ -645,11 +645,9 @@ fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
         horizon_col = mix(vec3<f32>(0.06, 0.09, 0.16), h_day, day);
         if lunar { horizon_col = vec3<f32>(0.015, 0.020, 0.048); }
     }
-    let border_fade = smoothstep(0.0, 1.0, pow(clamp(field.z, 0.0, 1.0), 0.68));
-    // Subtle mid-distance aerial perspective veil before reaching the edge so terrain
-    // glides naturally into the horizon instead of stopping abruptly.
-    let aerial_veil = (1.0 - border_fade) * 0.25;
-    return mix(horizon_col, mix(local, horizon_col, aerial_veil), border_fade);
+    let border_fade = smoothstep(0.0, 1.0, clamp(field.z * 2.1, 0.0, 1.0));
+    let soft_edge_amt = (1.0 - border_fade) * 0.48;
+    return mix(local, horizon_col, soft_edge_amt);
 }
 
 // World VFX use exact visibility. The HUD and the held weapon have their
@@ -755,9 +753,31 @@ fn shade_surface_style(
     let lum = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
 
     if is_terrain {
-        // Always keep ground textures faithful to original retail RA2 terrain (never brighten ground)
-        let t_shade = base_amb + base_diff * ndotl;
-        return clamp(base_rgb * t_shade, vec3<f32>(0.0), vec3<f32>(1.0));
+        // Gentle mood shift per RenderStyle3D so switching style gives clear, immediate feedback
+        // while keeping original retail RA2 terrain textures sharp and clean.
+        var t_shade = base_amb + base_diff * ndotl;
+        var t_tint = vec3<f32>(1.0);
+        var t_sat = 1.0;
+        if style == 1 {
+            t_shade *= 0.94;
+            t_sat = 0.92;
+        } else if style == 2 {
+            t_tint = vec3<f32>(0.97, 1.0, 1.05);
+            t_shade *= 1.04;
+        } else if style == 5 {
+            t_tint = vec3<f32>(1.06, 1.01, 0.93);
+            t_sat = 1.12;
+        } else if style == 7 {
+            t_shade *= 1.09;
+            t_sat = 1.10;
+        } else if style == 8 {
+            t_shade = floor(t_shade * 12.0 + 0.5) / 12.0;
+        } else if style == 9 {
+            t_shade = pow(max(t_shade, 0.0), 1.32);
+            t_sat = 1.14;
+        }
+        let t_col = mix(vec3<f32>(dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114))), base_rgb, t_sat);
+        return clamp(t_col * t_tint * t_shade, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     if style == 1 {
@@ -1000,27 +1020,34 @@ fn mc_water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample 
     let flash = cam.mc_fx.z;
     let reflect_boost = max(cam.mc_env.y, 0.5);
 
-    // Rich multi-octave Gerstner-style wave normals
-    let flow = vec2<f32>(0.52, -0.36) * t;
+    let wave_freq = max(cam.mc_water.x, 0.35);
+    let wave_amp = max(cam.mc_water.y, 0.15);
+    let wave_speed = max(cam.mc_water.z, 0.15);
+    let caustic_mult = max(cam.mc_water.w, 0.0);
+
+    // Rich multi-octave Gerstner-style wave normals driven by active shaderpack water settings
+    let wt = t * wave_speed;
+    let fp = p * wave_freq;
+    let flow = vec2<f32>(0.52, -0.36) * wt;
     let drift = vec2<f32>(
-        sky_noise(p * 0.85 + flow * 0.45),
-        sky_noise(p * 1.45 - flow.yx * 0.65),
+        sky_noise(fp * 0.85 + flow * 0.45),
+        sky_noise(fp * 1.45 - flow.yx * 0.65),
     ) - 0.5;
-    let qw = p + drift * 0.24;
+    let qw = fp + drift * 0.24;
     let w1 = sky_noise(qw * vec2<f32>(4.2, 6.4) + flow);
     let w2 = sky_noise(qw * vec2<f32>(7.6, 9.8) - flow.yx * 1.45);
-    let swell = dot(qw, vec2<f32>(4.8, 9.2)) - 2.1 * t + w1 * 3.4;
-    let ripple = dot(qw, vec2<f32>(-13.4, 20.8)) + 3.1 * t + w2 * 3.8;
+    let swell = dot(qw, vec2<f32>(4.8, 9.2)) - 2.1 * wt + w1 * 3.4;
+    let ripple = dot(qw, vec2<f32>(-13.4, 20.8)) + 3.1 * wt + w2 * 3.8;
     let short_wave = 1.0 - smoothstep(18.0, 62.0, distance_eye);
     var slope = vec2<f32>(0.028, 0.044) * cos(swell)
         + vec2<f32>(-0.032, 0.044) * cos(ripple) * short_wave
         + (vec2<f32>(w1, w2) - 0.5) * 0.16;
     if detail > 0.001 {
-        let silk = sky_noise(p * vec2<f32>(16.0, 26.0) + flow * 2.8);
-        let fine = sin(ripple * 1.85 + 4.8 * silk - t * 2.0) * detail;
+        let silk = sky_noise(fp * vec2<f32>(16.0, 26.0) + flow * 2.8);
+        let fine = sin(ripple * 1.85 + 4.8 * silk - wt * 2.0) * detail;
         slope += vec2<f32>((silk - 0.5) * detail, fine) * 0.072;
     }
-    slope *= (0.58 + 0.42 * detail) * (0.72 + 0.28 * deep);
+    slope *= wave_amp * (0.58 + 0.42 * detail) * (0.72 + 0.28 * deep);
     slope += mc_raindrop_ripple(p, t, rain_wet, detail) * 0.22;
 
     var froth = 0.0;
@@ -1075,7 +1102,7 @@ fn mc_water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample 
     let c1 = sky_noise(bed * 4.2 + flow * 0.85);
     let c2 = sky_noise(bed * 6.5 - flow.yx * 1.15);
     let caustic_web = pow(clamp(1.0 - abs(c1 - c2) * 3.8, 0.0, 1.0), 2.8);
-    let caustics = vec3<f32>(0.18, 0.34, 0.38) * caustic_web * (1.0 - deep * 0.72)
+    let caustics = vec3<f32>(0.18, 0.34, 0.38) * caustic_web * caustic_mult * (1.0 - deep * 0.72)
         * (0.20 + 0.80 * daylight) * (1.0 - rain_wet * 0.50);
 
     // Schlick Fresnel reflection + boost slider

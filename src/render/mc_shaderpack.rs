@@ -399,6 +399,14 @@ pub struct McShaderpackConfig {
     pub cloud_density: f32,
     /// Enhanced water Fresnel / planar mirror reflection multiplier (`0.5..=2.0`).
     pub water_reflect_boost: f32,
+    /// Water wave / ripple frequency multiplier (`0.35..=2.8`).
+    pub water_wave_freq: f32,
+    /// Water wave height / normal slope multiplier (`0.2..=2.4`).
+    pub water_wave_amp: f32,
+    /// Water wave drift speed multiplier (`0.2..=2.6`).
+    pub water_wave_speed: f32,
+    /// Shallow water caustic shimmer intensity (`0.0..=2.5`).
+    pub water_caustics: f32,
     /// Foliage / tree leaf wind sway multiplier (`0.0..=2.0`).
     pub foliage_wind: f32,
     /// Weather system mode (Clear / Rain / Storm / Snow).
@@ -453,6 +461,10 @@ impl McShaderpackConfig {
             ambient_boost: 1.0,
             cloud_density: 0.0,
             water_reflect_boost: 1.0,
+            water_wave_freq: 1.0,
+            water_wave_amp: 1.0,
+            water_wave_speed: 1.0,
+            water_caustics: 0.0,
             foliage_wind: 0.0,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.0,
@@ -494,6 +506,10 @@ impl McShaderpackConfig {
             ambient_boost: 1.06,
             cloud_density: 0.56,
             water_reflect_boost: 1.38,
+            water_wave_freq: 0.85,
+            water_wave_amp: 0.82,
+            water_wave_speed: 0.90,
+            water_caustics: 0.85,
             foliage_wind: 1.0,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
@@ -535,6 +551,10 @@ impl McShaderpackConfig {
             ambient_boost: 1.08,
             cloud_density: 0.50,
             water_reflect_boost: 1.50,
+            water_wave_freq: 1.15,
+            water_wave_amp: 1.05,
+            water_wave_speed: 1.05,
+            water_caustics: 1.25,
             foliage_wind: 0.9,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
@@ -576,6 +596,10 @@ impl McShaderpackConfig {
             ambient_boost: 1.04,
             cloud_density: 0.62,
             water_reflect_boost: 1.58,
+            water_wave_freq: 1.35,
+            water_wave_amp: 1.18,
+            water_wave_speed: 1.10,
+            water_caustics: 1.35,
             foliage_wind: 1.05,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
@@ -617,6 +641,10 @@ impl McShaderpackConfig {
             ambient_boost: 1.07,
             cloud_density: 0.62,
             water_reflect_boost: 1.52,
+            water_wave_freq: 1.55,
+            water_wave_amp: 1.35,
+            water_wave_speed: 1.25,
+            water_caustics: 1.15,
             foliage_wind: 1.25,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
@@ -658,6 +686,10 @@ impl McShaderpackConfig {
             ambient_boost: 1.00,
             cloud_density: 0.66,
             water_reflect_boost: 1.62,
+            water_wave_freq: 1.05,
+            water_wave_amp: 0.90,
+            water_wave_speed: 0.95,
+            water_caustics: 1.45,
             foliage_wind: 1.15,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
@@ -690,6 +722,10 @@ impl McShaderpackConfig {
         self.ambient_boost = finite(self.ambient_boost, 1.04).clamp(0.70, 1.35);
         self.cloud_density = finite(self.cloud_density, 0.56).clamp(0.0, 1.0);
         self.water_reflect_boost = finite(self.water_reflect_boost, 1.40).clamp(0.50, 2.0);
+        self.water_wave_freq = finite(self.water_wave_freq, 1.0).clamp(0.35, 2.8);
+        self.water_wave_amp = finite(self.water_wave_amp, 1.0).clamp(0.2, 2.4);
+        self.water_wave_speed = finite(self.water_wave_speed, 1.0).clamp(0.2, 2.6);
+        self.water_caustics = finite(self.water_caustics, 1.0).clamp(0.0, 2.5);
         self.foliage_wind = finite(self.foliage_wind, 1.0).clamp(0.0, 2.0);
         self.weather_intensity = finite(self.weather_intensity, 0.70).clamp(0.0, 1.0);
         for c in &mut self.shadow_tint {
@@ -721,6 +757,133 @@ impl McShaderpackConfig {
                 _ => 1.0,
             },
         }
+    }
+
+    /// Sync real Iris shaderpack options (`profile.*` + user toggles/sliders) into the
+    /// live engine config so every change inside `F8` immediately drives 3D clouds, water
+    /// wave count/height/reflections/caustics, bloom, fog, light shafts, wind, and grading.
+    pub fn sync_from_iris(&mut self, ip: &crate::render::iris_pack::IrisPack) {
+        let parse_bool = |keys: &[&str]| -> Option<bool> {
+            for k in keys {
+                if let Some(opt) = ip.options.get(*k) {
+                    if opt.is_toggle {
+                        return Some(opt.current_value == "true" || opt.current_value == "1");
+                    }
+                    if let Ok(n) = opt.current_value.parse::<f32>() {
+                        return Some(n > 0.0);
+                    }
+                }
+            }
+            None
+        };
+        let parse_f32 = |keys: &[&str]| -> Option<f32> {
+            for k in keys {
+                if let Some(opt) = ip.options.get(*k)
+                    && let Ok(n) = opt.current_value.parse::<f32>()
+                {
+                    return Some(n);
+                }
+            }
+            None
+        };
+
+        // Clouds
+        if let Some(on) = parse_bool(&["CLOUDS", "VOLUMETRIC_CLOUDS", "CLOUD_SHADOWS", "REALISTIC_CLOUDS"]) {
+            self.cloud_density = if on { self.cloud_density.max(0.55) } else { 0.0 };
+        }
+        if let Some(v) = parse_f32(&["CLOUD_AMOUNT", "CLOUD_DENSITY", "CLOUD_COVERAGE"]) {
+            self.cloud_density = if v > 1.5 { (v / 100.0).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
+        }
+        if let Some(q) = parse_f32(&["CLOUD_QUALITY", "CLOUD_STYLE"]) {
+            if q <= 0.0 && ip.options.contains_key("CLOUD_QUALITY") {
+                self.cloud_density = 0.0;
+            } else if q > 0.0 {
+                self.cloud_density = (0.35 + q * 0.18).clamp(0.35, 0.95);
+            }
+        }
+
+        // Bloom & Light Shafts / VL
+        if let Some(on) = parse_bool(&["BLOOM"]) {
+            self.bloom_enabled = on;
+        }
+        if let Some(v) = parse_f32(&["BLOOM_STRENGTH", "BLOOM_INTENSITY", "BLOOM_AMOUNT"]) {
+            self.bloom_strength = (v * 0.35).clamp(0.0, 0.65);
+        }
+        if let Some(on) = parse_bool(&["VL", "LIGHT_SHAFT", "LIGHT_SHAFTS", "VOLUMETRIC_LIGHT", "CREPUSCULAR_RAYS"]) {
+            self.light_shafts_enabled = on;
+        }
+        if let Some(v) = parse_f32(&["LIGHT_SHAFT_STRENGTH", "VL_INTENSITY", "LIGHTSHAFT_QUALI_DEFINE"]) {
+            self.light_shaft_strength = if v > 1.5 { (0.14 + v * 0.06).clamp(0.0, 0.55) } else { v.clamp(0.0, 0.55) };
+        }
+
+        // Atmosphere / Fog
+        if let Some(on) = parse_bool(&["FOG", "BORDER_FOG", "ATMOSPHERIC_FOG"]) {
+            self.fog_density = if on { self.fog_density.max(0.08) } else { 0.0 };
+        }
+        if let Some(v) = parse_f32(&["OVERWORLD_FOG_INTENSITY", "FOG_DENSITY", "FOG_MULT"]) {
+            self.fog_density = (v * 0.12).clamp(0.0, 0.35);
+        }
+
+        // Water reflection, waves, ripple frequency & caustics
+        if let Some(on) = parse_bool(&["REFLECTION", "ENVIRONMENT_REFLECTIONS", "WATER_REFLECTIONS", "SSR"]) {
+            self.water_reflect_boost = if on { self.water_reflect_boost.max(1.38) } else { 0.62 };
+        }
+        if let Some(v) = parse_f32(&["WATER_REFLECT_QUALITY", "REFLECTION_QUALITY"]) {
+            self.water_reflect_boost = (0.72 + v * 0.28).clamp(0.5, 2.0);
+        }
+        if let Some(on) = parse_bool(&["WATER_WAVES", "WATER_WAVE", "WAVING_WATER", "WATER_PARALLAX"]) {
+            self.water_wave_amp = if on { self.water_wave_amp.max(1.0) } else { 0.22 };
+        }
+        if let Some(v) = parse_f32(&["WATER_WAVE_HEIGHT", "WATER_WAVE_STRENGTH", "WATER_BUMP", "WATER_BUMP_BIG", "WAVE_HEIGHT", "WATER_NORMAL_BUMP"]) {
+            self.water_wave_amp = v.clamp(0.2, 2.4);
+        }
+        if let Some(v) = parse_f32(&["WATER_WAVE_FREQUENCY", "WATER_WAVE_SCALE", "WATER_WAVE_SIZE", "WATER_WAVE_DENSITY", "WAVE_SIZE"]) {
+            self.water_wave_freq = v.clamp(0.35, 2.8);
+        }
+        if let Some(v) = parse_f32(&["WATER_WAVE_SPEED", "WATER_SPEED", "WAVE_SPEED"]) {
+            self.water_wave_speed = v.clamp(0.2, 2.6);
+        }
+        if let Some(on) = parse_bool(&["WATER_CAUSTICS", "CAUSTICS"]) {
+            self.water_caustics = if on { self.water_caustics.max(1.1) } else { 0.0 };
+        }
+        if let Some(v) = parse_f32(&["WATER_CAUSTICS_INTENSITY", "CAUSTICS_STRENGTH"]) {
+            self.water_caustics = v.clamp(0.0, 2.5);
+        }
+
+        // Foliage wind
+        if let Some(on) = parse_bool(&["WAVING_LEAVES", "WAVING_PLANTS", "WAVING_GRASS", "WIND"]) {
+            self.foliage_wind = if on { self.foliage_wind.max(0.95) } else { 0.0 };
+        }
+        if let Some(v) = parse_f32(&["WAVING_SPEED", "WIND_STRENGTH"]) {
+            self.foliage_wind = v.clamp(0.0, 2.0);
+        }
+
+        // Grading & sharpen
+        if let Some(v) = parse_f32(&["EXPOSURE", "T_EXPOSURE", "AUTO_EXPOSURE_BIAS"]) {
+            self.exposure = v.clamp(0.45, 2.2);
+        }
+        if let Some(v) = parse_f32(&["SATURATION", "T_SATURATION"]) {
+            self.saturation = v.clamp(0.4, 1.8);
+        }
+        if let Some(v) = parse_f32(&["CONTRAST", "T_CONTRAST"]) {
+            self.contrast = v.clamp(0.65, 1.65);
+        }
+        if let Some(v) = parse_f32(&["VIBRANCE", "T_VIBRANCE"]) {
+            self.vibrance = (v - 1.0).clamp(-0.5, 0.65);
+        }
+        if let Some(v) = parse_f32(&["SHARPENING", "IMAGE_SHARPENING", "CAS_INTENSITY", "SHARPEN_STRENGTH"]) {
+            self.sharpen_strength = if v > 1.5 { (v * 0.05).clamp(0.0, 0.65) } else { v.clamp(0.0, 0.65) };
+        }
+
+        // Authentic sky wonder gating: ONLY enable what the real pack actually defines!
+        if let Some(on) = parse_bool(&["AURORA", "AURORAS", "NORTHERN_LIGHTS"]) {
+            self.has_aurora = on;
+        }
+        if let Some(on) = parse_bool(&["GALAXY", "MILKY_WAY", "MILKYWAY"]) {
+            self.has_milkyway = on;
+        }
+
+        self.sanitize();
     }
 
     /// Apply a `Low` / `Medium` / `High` / `Ultra` quality profile like real OptiFine/Iris packs.
@@ -881,8 +1044,19 @@ impl McShaderpackStore {
     pub fn select_index(&mut self, index: usize) -> &McShaderpackConfig {
         if index < self.packs.len() {
             self.active_index = index;
+            self.sync_active_iris();
         }
         self.active()
+    }
+
+    /// Pull the currently selected real Iris pack's options into the live `McShaderpackConfig`.
+    pub fn sync_active_iris(&mut self) {
+        let Some(p) = self.packs.get_mut(self.active_index) else {
+            return;
+        };
+        if let Some(ip) = self.iris_packs.get(&p.id) {
+            p.sync_from_iris(ip);
+        }
     }
 
     pub fn reset_active(&mut self) {
@@ -956,14 +1130,15 @@ impl McShaderpackStore {
                 if let Some(mut pack) = parsed {
                     pack.sanitize();
                     if !seen_ids.contains_key(&pack.id) {
-                        if let Some(ip) = iris {
-                            log::info!(
-                                "Loaded real Iris pack '{}' ({})",
-                                ip.name,
-                                ip.summary_line()
-                            );
-                            iris_packs.insert(pack.id.clone(), ip);
-                        }
+        if let Some(ip) = iris {
+            log::info!(
+                "Loaded real Iris pack '{}' ({})",
+                ip.name,
+                ip.summary_line()
+            );
+            pack.sync_from_iris(&ip);
+            iris_packs.insert(pack.id.clone(), ip);
+        }
                         seen_ids.insert(pack.id.clone(), true);
                         packs.push(pack);
                     }

@@ -96,6 +96,8 @@ pub struct Camera3DUniform {
     pub mc_fog: [f32; 4],
     /// x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
     pub mc_wonders: [f32; 4],
+    /// x = water_wave_freq (ripple count), y = water_wave_amp, z = water_wave_speed, w = caustics
+    pub mc_water: [f32; 4],
 }
 
 #[repr(C)]
@@ -1845,6 +1847,7 @@ impl World3DRenderer {
             mc_light_col: [1.0, 0.96, 0.90, 1.0],
             mc_fog: [0.08, 1.0, 0.85, 0.0],
             mc_wonders: [0.85, 0.90, 1.0, 0.95],
+            mc_water: [1.0, 1.0, 1.0, 1.0],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -1874,6 +1877,7 @@ impl World3DRenderer {
             mc_light_col: [1.0, 1.0, 1.0, 1.0],
             mc_fog: [0.0; 4],
             mc_wonders: [0.0; 4],
+            mc_water: [1.0, 1.0, 1.0, 0.0],
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -2796,6 +2800,10 @@ impl World3DRenderer {
 
     pub fn bump_iris_revision(&mut self) {
         self.iris_revision = self.iris_revision.wrapping_add(1);
+    }
+
+    pub fn sync_active_iris(&mut self) {
+        self.mc_shaderpacks.sync_active_iris();
     }
 
     pub fn unit_muzzle_calibration(
@@ -7769,6 +7777,12 @@ mod tests {
                     if pack.has_meteors && env.meteor_enabled { 1.0 } else { 0.0 },
                     env.terrain_relief,
                 ],
+                mc_water: [
+                    pack.water_wave_freq,
+                    pack.water_wave_amp,
+                    pack.water_wave_speed,
+                    pack.water_caustics,
+                ],
             };
             cam.water.eye = eye.extend(1.0).to_array();
             let mut enc = device.create_command_encoder(&Default::default());
@@ -7920,6 +7934,7 @@ mod tests {
                 mc_light_col: [1.0, 0.96, 0.90, 1.0],
                 mc_fog: [0.0; 4],
                 mc_wonders: [0.0; 4],
+            mc_water: [1.0, 1.0, 1.0, 0.0],
             };
             let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
             let mut medium = mesh.lod1.take();
@@ -8045,6 +8060,7 @@ mod tests {
             mc_light_col: [1.0, 0.96, 0.90, 1.0],
             mc_fog: [0.0; 4],
             mc_wonders: [0.0; 4],
+            mc_water: [1.0, 1.0, 1.0, 0.0],
         };
         let mut frames = Vec::new();
         let rigs = [
