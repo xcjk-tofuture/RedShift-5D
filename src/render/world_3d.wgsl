@@ -36,6 +36,7 @@ struct Camera3DUniform {
     mc_fog: vec4<f32>, // x = fog_density, y = water_clarity, z = puddle_strength, w = wetness_ripple
     mc_wonders: vec4<f32>, // x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
     mc_water: vec4<f32>,   // x = wave_freq, y = wave_amp, z = wave_speed, w = caustics
+    mc_atmos: vec4<f32>,   // x = cloud_height, y = cloud_speed, z = star_brightness, w = night_brightness
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera3DUniform;
@@ -146,7 +147,10 @@ fn fs_skybox(in: SkyVertexOut) -> @location(0) vec4<f32> {
             col = mix(ext_col, horiz_sky, dist_haze);
         }
     }
-    return vec4<f32>(srgb_decode(col), 1.0);
+    // Screen-space Interleaved Gradient Noise dither breaks 8-bit dark sky banding with zero moire
+    let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let dither = (ign - 0.5) * (1.0 / 255.0);
+    return vec4<f32>(max(srgb_decode(col) + vec3<f32>(dither), vec3<f32>(0.0)), 1.0);
 }
 
 fn mc_hash31(p: vec3<f32>) -> f32 {
@@ -207,7 +211,7 @@ fn mc_starfield_and_milkyway(ray: vec3<f32>, night_vis: f32, time_secs: f32) -> 
         out_col += vec3<f32>(0.78, 0.86, 1.0) * smoothstep(0.28, 0.04, d2) * 0.62;
     }
 
-    return out_col * horizon_fade * night_vis;
+    return out_col * horizon_fade * night_vis * max(cam.mc_atmos.z, 0.0);
 }
 
 fn mc_aurora(ray: vec3<f32>, night_vis: f32, rain_dim: f32, time_secs: f32) -> vec3<f32> {
@@ -283,7 +287,9 @@ fn mc_moon_disc(ray: vec3<f32>, moon_dir: vec3<f32>, night_vis: f32, rain_dim: f
         return vec3<f32>(0.0);
     }
     let m_dot = max(dot(ray, moon_dir), 0.0);
-    let halo = (0.14 * pow(m_dot, 16.0) + 0.28 * pow(m_dot, 110.0)) * vis;
+    // Smooth angular Gaussian glow eliminates hard quantized ring halos around the moon
+    let ang = acos(clamp(m_dot, -1.0, 1.0));
+    let halo = (0.095 * exp(-ang * 5.2) + 0.16 * exp(-ang * 16.5)) * vis;
     let disc_mask = smoothstep(0.9987, 0.9993, m_dot) * vis;
     var disc_col = vec3<f32>(0.0);
     if disc_mask > 0.001 {
@@ -292,10 +298,10 @@ fn mc_moon_disc(ray: vec3<f32>, moon_dir: vec3<f32>, night_vis: f32, rain_dim: f
         let up = cross(moon_dir, right);
         let local_uv = vec2<f32>(dot(ray - moon_dir, right), dot(ray - moon_dir, up)) * 34.0;
         let mare = sky_fbm(local_uv + vec2<f32>(2.4, 5.1));
-        let lunar_tex = mix(vec3<f32>(0.68, 0.74, 0.86), vec3<f32>(0.98, 0.99, 1.0), smoothstep(0.28, 0.74, mare));
-        disc_col = lunar_tex * disc_mask * 1.35;
+        let lunar_tex = mix(vec3<f32>(0.74, 0.78, 0.86), vec3<f32>(0.98, 0.99, 1.0), smoothstep(0.28, 0.74, mare));
+        disc_col = lunar_tex * disc_mask * 1.25;
     }
-    return disc_col + vec3<f32>(0.48, 0.64, 0.96) * halo;
+    return disc_col + vec3<f32>(0.62, 0.74, 0.92) * halo;
 }
 
 fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
@@ -324,8 +330,9 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     var dusk_zen = vec3<f32>(0.16, 0.22, 0.48);
     var dusk_hor = vec3<f32>(1.00, 0.56, 0.28);
     var dusk_anti = vec3<f32>(0.48, 0.36, 0.62);
-    var night_zen = vec3<f32>(0.015, 0.028, 0.082);
-    var night_hor = vec3<f32>(0.075, 0.125, 0.245);
+    let night_lift = max(cam.mc_atmos.w, 0.35);
+    var night_zen = vec3<f32>(0.036, 0.056, 0.118) * night_lift;
+    var night_hor = vec3<f32>(0.095, 0.145, 0.255) * night_lift;
     if pack_id > 1.5 && pack_id < 2.5 {
         // Complementary: crisp electric sapphire sky & crystal turquoise horizon
         day_zen = vec3<f32>(0.06, 0.34, 0.92);
@@ -333,8 +340,8 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         dusk_zen = vec3<f32>(0.09, 0.18, 0.52);
         dusk_hor = vec3<f32>(1.00, 0.64, 0.34);
         dusk_anti = vec3<f32>(0.26, 0.42, 0.68);
-        night_zen = vec3<f32>(0.010, 0.032, 0.095);
-        night_hor = vec3<f32>(0.065, 0.16, 0.30);
+        night_zen = vec3<f32>(0.028, 0.054, 0.125) * night_lift;
+        night_hor = vec3<f32>(0.088, 0.165, 0.295) * night_lift;
     } else if pack_id > 2.5 && pack_id < 3.5 {
         // Sildur's Vibrant: intense tropical blue + blazing crimson-magenta golden hour
         day_zen = vec3<f32>(0.10, 0.46, 0.90);
@@ -342,8 +349,8 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         dusk_zen = vec3<f32>(0.28, 0.12, 0.44);
         dusk_hor = vec3<f32>(1.00, 0.38, 0.16);
         dusk_anti = vec3<f32>(0.72, 0.24, 0.46);
-        night_zen = vec3<f32>(0.025, 0.018, 0.090);
-        night_hor = vec3<f32>(0.14, 0.09, 0.26);
+        night_zen = vec3<f32>(0.042, 0.036, 0.118) * night_lift;
+        night_hor = vec3<f32>(0.14, 0.11, 0.26) * night_lift;
     } else if pack_id > 3.5 && pack_id < 4.5 {
         // SEUS Renewed v1.0.1: moody cinematic desaturated steel-blue
         day_zen = vec3<f32>(0.12, 0.28, 0.58);
@@ -351,8 +358,8 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         dusk_zen = vec3<f32>(0.10, 0.13, 0.26);
         dusk_hor = vec3<f32>(0.88, 0.46, 0.28);
         dusk_anti = vec3<f32>(0.24, 0.26, 0.38);
-        night_zen = vec3<f32>(0.010, 0.018, 0.048);
-        night_hor = vec3<f32>(0.045, 0.072, 0.135);
+        night_zen = vec3<f32>(0.026, 0.040, 0.082) * night_lift;
+        night_hor = vec3<f32>(0.068, 0.098, 0.165) * night_lift;
     } else if pack_id > 4.5 {
         // Photon v1.2 (sixthsurge): semi-realistic crisp cerulean atmosphere & soft golden sunset
         day_zen = vec3<f32>(0.11, 0.39, 0.84);
@@ -360,8 +367,8 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         dusk_zen = vec3<f32>(0.12, 0.19, 0.46);
         dusk_hor = vec3<f32>(1.00, 0.62, 0.32);
         dusk_anti = vec3<f32>(0.34, 0.38, 0.62);
-        night_zen = vec3<f32>(0.012, 0.026, 0.078);
-        night_hor = vec3<f32>(0.068, 0.128, 0.248);
+        night_zen = vec3<f32>(0.030, 0.050, 0.115) * night_lift;
+        night_hor = vec3<f32>(0.086, 0.145, 0.260) * night_lift;
     }
 
     let day_sky = mix(day_hor, day_zen, pow(height, 0.54));
@@ -418,7 +425,9 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         let active_light = normalize(select(moon_dir, true_sun, cam.mc_sun_pos.w >= -0.02));
         let l_dot = max(dot(ray, active_light), 0.0);
         let hg = (1.0 - 0.56 * 0.56) / max(pow(1.0 + 0.56 * 0.56 - 2.0 * 0.56 * l_dot, 1.5), 0.14);
-        let wind = vec2<f32>(0.024, 0.009) * t_secs * (1.0 + cam.mc_fx.x * select(0.0, 0.95, cam.mc_env.w > 0.5));
+        let cloud_spd = max(cam.mc_atmos.y, 0.0);
+        let cloud_h = clamp(cam.mc_atmos.x, 0.5, 2.0);
+        let wind = vec2<f32>(0.024, 0.009) * t_secs * cloud_spd * (1.0 + cam.mc_fx.x * select(0.0, 0.95, cam.mc_env.w > 0.5));
         let inv_y = 1.0 / (height + 0.125);
 
         let top_day = vec3<f32>(1.00, 0.99, 0.97);
@@ -460,7 +469,7 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         let alpha_gain = select(0.72, 0.52, eff_steps >= 12);
         for (var s = 0; s < eff_steps; s = s + 1) {
             let h_frac = (f32(s) + jitter) / steps_f;
-            let alt = 0.82 + h_frac * 0.52;
+            let alt = (0.82 + h_frac * 0.52) * cloud_h;
             let uv = ray.xz * (alt * inv_y) * 1.15 + wind + vec2<f32>(3.7, 7.2);
             let n_base = sky_fbm(uv);
             let n_detail = sky_noise(uv * 3.1 - wind * 1.4);
@@ -540,9 +549,10 @@ fn mc_relight(
     let flash = cam.mc_fx.z;
 
     // Sky/ground hemisphere ambient so shadows stay luminous & readable (never pitch black at dusk/night)
-    var sky_amb = mix(vec3<f32>(0.24, 0.34, 0.58), vec3<f32>(0.48, 0.60, 0.82), daylight);
+    let night_lift = max(cam.mc_atmos.w, 0.35);
+    var sky_amb = mix(vec3<f32>(0.30, 0.38, 0.54) * night_lift, vec3<f32>(0.48, 0.60, 0.82), daylight);
     sky_amb = mix(sky_amb, vec3<f32>(0.68, 0.44, 0.52), twilight * 0.72);
-    let gnd_amb = mix(vec3<f32>(0.12, 0.16, 0.26), vec3<f32>(0.28, 0.26, 0.22), daylight);
+    let gnd_amb = mix(vec3<f32>(0.16, 0.19, 0.25) * night_lift, vec3<f32>(0.28, 0.26, 0.22), daylight);
     let hemi = mix(gnd_amb, sky_amb, n.y * 0.5 + 0.5);
 
     let ndotl = max(dot(n, key_dir), 0.0);

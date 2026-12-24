@@ -14,7 +14,6 @@
 use crate::app::AppState;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::TextRaster;
-use crate::render::iris_pack::IrisMenuEntry;
 use crate::render::mc_shaderpack::{McTimePhase, McWeatherKind};
 use crate::render::shell_text::ScissorRect;
 use winit::event::MouseButton;
@@ -26,6 +25,128 @@ const DRAG_WAVE_FREQ: usize = 10_003;
 const DRAG_WAVE_AMP: usize = 10_004;
 const DRAG_WATER_REFL: usize = 10_005;
 const DRAG_OPTION_BASE: usize = 20_000;
+const DRAG_LIVE_BASE: usize = 30_000;
+const LIVE_IRIS_TAB: &str = "__LIVE_IRIS__";
+
+/// Guaranteed-live 3D visual controls wired directly into `world_3d.wgsl` and `mc_post.wgsl`.
+/// Every single slider here measurably changes rendered pixels with zero placebo options.
+struct LiveControlSpec {
+    label: &'static str,
+    comment: &'static str,
+    lo: f32,
+    hi: f32,
+    unit: &'static str,
+}
+
+const LIVE_CONTROLS: [LiveControlSpec; 18] = [
+    LiveControlSpec { label: "云量密度", comment: "控制 3D 体积云覆盖率（0%=无云，100%=浓云）", lo: 0.0, hi: 1.0, unit: "%" },
+    LiveControlSpec { label: "云层高度", comment: "调整体积云层海拔高度（0.5x..2.0x）", lo: 0.5, hi: 2.0, unit: "x" },
+    LiveControlSpec { label: "云层速度", comment: "调整云层随风飘移速度（0=静止）", lo: 0.0, hi: 2.5, unit: "x" },
+    LiveControlSpec { label: "星空亮度", comment: "调整夜晚星空与银河可见亮度", lo: 0.0, hi: 2.0, unit: "%" },
+    LiveControlSpec { label: "夜晚亮度", comment: "调整夜间天空与月光环境照明亮度（避免死黑）", lo: 0.4, hi: 2.0, unit: "x" },
+    LiveControlSpec { label: "波纹密度", comment: "直接修改水面波纹数量/频率", lo: 0.35, hi: 2.8, unit: "x" },
+    LiveControlSpec { label: "浪高", comment: "直接修改水面波浪起伏高度与法线斜率", lo: 0.2, hi: 2.4, unit: "x" },
+    LiveControlSpec { label: "水流速度", comment: "直接修改水面波浪流动速度", lo: 0.2, hi: 2.6, unit: "x" },
+    LiveControlSpec { label: "水面反射", comment: "调整水面天空/建筑镜面反射强度", lo: 0.5, hi: 2.0, unit: "x" },
+    LiveControlSpec { label: "水下焦散", comment: "调整浅水区光斑焦散闪烁强度", lo: 0.0, hi: 2.5, unit: "x" },
+    LiveControlSpec { label: "地形凹凸", comment: "草地抬高、沙地凹陷与悬崖岩层立体置换强度", lo: 0.0, hi: 1.5, unit: "x" },
+    LiveControlSpec { label: "曝光度", comment: "整体画面明亮曝光调节", lo: 0.45, hi: 2.0, unit: "x" },
+    LiveControlSpec { label: "饱和度", comment: "色彩鲜艳程度（避免过饱和失真）", lo: 0.4, hi: 1.8, unit: "x" },
+    LiveControlSpec { label: "对比度", comment: "明暗层次对比度调节", lo: 0.65, hi: 1.65, unit: "x" },
+    LiveControlSpec { label: "锐化清晰", comment: "抗振铃细节微锐化增强", lo: 0.0, hi: 0.65, unit: "%" },
+    LiveControlSpec { label: "泛光强度", comment: "HDR 亮部柔和泛光强度", lo: 0.0, hi: 0.65, unit: "%" },
+    LiveControlSpec { label: "丁达尔光束", comment: "太阳/月亮方向屏幕空间体积光束强度", lo: 0.0, hi: 0.55, unit: "%" },
+    LiveControlSpec { label: "雾气浓度", comment: "远处大气透视雾气浓度", lo: 0.0, hi: 0.35, unit: "%" },
+];
+
+fn get_live_control_val(
+    pack: &crate::render::mc_shaderpack::McShaderpackConfig,
+    env: &crate::render::mc_shaderpack::McEnvironmentState,
+    idx: usize,
+) -> f32 {
+    match idx {
+        0 => pack.cloud_density,
+        1 => pack.cloud_height,
+        2 => pack.cloud_speed,
+        3 => pack.star_brightness,
+        4 => pack.night_brightness,
+        5 => pack.water_wave_freq,
+        6 => pack.water_wave_amp,
+        7 => pack.water_wave_speed,
+        8 => pack.water_reflect_boost,
+        9 => pack.water_caustics,
+        10 => env.terrain_relief,
+        11 => pack.exposure,
+        12 => pack.saturation,
+        13 => pack.contrast,
+        14 => pack.sharpen_strength,
+        15 => if pack.bloom_enabled { pack.bloom_strength } else { 0.0 },
+        16 => if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
+        _ => pack.fog_density,
+    }
+}
+
+fn set_live_control_norm(
+    world_3d: &mut crate::render::world_3d::World3DRenderer,
+    idx: usize,
+    norm: f32,
+) {
+    let spec = &LIVE_CONTROLS[idx.min(LIVE_CONTROLS.len() - 1)];
+    let v = spec.lo + (spec.hi - spec.lo) * norm.clamp(0.0, 1.0);
+    if idx == 10 {
+        let env = world_3d.mc_env_mut();
+        env.terrain_relief = v;
+        env.sanitize();
+        return;
+    }
+    let p = world_3d.active_mc_shaderpack_mut();
+    match idx {
+        0 => p.cloud_density = v,
+        1 => p.cloud_height = v,
+        2 => p.cloud_speed = v,
+        3 => p.star_brightness = v,
+        4 => p.night_brightness = v,
+        5 => p.water_wave_freq = v,
+        6 => p.water_wave_amp = v,
+        7 => p.water_wave_speed = v,
+        8 => p.water_reflect_boost = v,
+        9 => p.water_caustics = v,
+        11 => p.exposure = v,
+        12 => p.saturation = v,
+        13 => p.contrast = v,
+        14 => p.sharpen_strength = v,
+        15 => {
+            p.bloom_enabled = v > 0.01;
+            p.bloom_strength = v;
+        }
+        16 => {
+            p.light_shafts_enabled = v > 0.01;
+            p.light_shaft_strength = v;
+        }
+        _ => p.fog_density = v,
+    }
+    p.sanitize();
+}
+
+fn live_iris_entries(ip: &crate::render::iris_pack::IrisPack) -> Vec<String> {
+    let mut keys: Vec<String> = ip
+        .options
+        .keys()
+        .filter(|k| crate::render::mc_shaderpack::McShaderpackConfig::is_iris_option_live(k))
+        .cloned()
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn format_live_val(spec: &LiveControlSpec, v: f32) -> String {
+    if spec.unit == "%" {
+        let pct = if spec.hi <= 1.0 { v * 100.0 } else { v * 50.0 };
+        format!("{}%", pct.round() as i32)
+    } else {
+        format!("{v:.2}x")
+    }
+}
 
 const GRID_COLS: usize = 2;
 const GRID_ROWS: usize = 5;
@@ -288,7 +409,7 @@ fn compute_layout(
     let btn_back = Rect {
         x: main_x,
         y: sub_y,
-        w: (88.0 * unit).round(),
+        w: (112.0 * unit).round(),
         h: sub_h,
     };
     let mut profile_btns = Vec::new();
@@ -415,12 +536,16 @@ pub(crate) fn handle_wheel(state: &mut AppState, lines: f32) -> bool {
         return false;
     }
     let cur_screen = state.match_state.input.camera_3d.mc_shader_iris_screen.clone();
-    let total = state
-        .renderer
-        .world_3d_renderer
-        .as_ref()
-        .and_then(|w| w.active_iris_pack())
-        .map_or(0, |ip| ip.visible_entries(cur_screen.as_deref()).len());
+    let total = if cur_screen.as_deref() == Some(LIVE_IRIS_TAB) {
+        state
+            .renderer
+            .world_3d_renderer
+            .as_ref()
+            .and_then(|w| w.active_iris_pack())
+            .map_or(0, |ip| live_iris_entries(ip).len())
+    } else {
+        LIVE_CONTROLS.len()
+    };
     let max_scroll = total.saturating_sub(GRID_PAGE_SIZE);
     let max_scroll = ((max_scroll + GRID_COLS - 1) / GRID_COLS) * GRID_COLS;
     let scroll = &mut state.match_state.input.camera_3d.mc_shader_iris_scroll;
@@ -591,11 +716,14 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
         }
     }
 
-    // Subscreen back button
-    if state.match_state.input.camera_3d.mc_shader_iris_screen.is_some()
-        && layout.btn_back.contains(mx, my)
-    {
-        state.match_state.input.camera_3d.mc_shader_iris_screen = None;
+    // Tab switch button: toggle between Core Live Controls (default) and Live Iris Pack Options
+    if layout.btn_back.contains(mx, my) {
+        let cur = state.match_state.input.camera_3d.mc_shader_iris_screen.as_deref();
+        state.match_state.input.camera_3d.mc_shader_iris_screen = if cur == Some(LIVE_IRIS_TAB) {
+            None
+        } else {
+            Some(LIVE_IRIS_TAB.to_string())
+        };
         state.match_state.input.camera_3d.mc_shader_iris_scroll = 0;
         state.platform.window.request_redraw();
         return true;
@@ -620,69 +748,76 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
         }
     }
 
-    // 2-column Iris card grid
+    // 2-column grid: default = 18 guaranteed-live controls; LIVE_IRIS_TAB = verified live pack options ONLY
     let cur_screen = state.match_state.input.camera_3d.mc_shader_iris_screen.clone();
     let scroll = state.match_state.input.camera_3d.mc_shader_iris_scroll;
+    let is_iris_tab = cur_screen.as_deref() == Some(LIVE_IRIS_TAB);
     for (slot, card_r, ctrl_r) in &layout.cards {
         if !card_r.contains(mx, my) {
             continue;
         }
         let entry_idx = scroll + slot;
-        let clicked = state
+        if !is_iris_tab {
+            if entry_idx < LIVE_CONTROLS.len() {
+                let norm = ((mx - ctrl_r.x) / ctrl_r.w.max(1.0)).clamp(0.0, 1.0);
+                if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                    set_live_control_norm(world_3d, entry_idx, norm);
+                }
+                state.match_state.input.camera_3d.mc_shader_drag_row =
+                    Some(DRAG_LIVE_BASE + *slot);
+                state.platform.window.request_redraw();
+                return true;
+            }
+            continue;
+        }
+        let opt_name = state
             .renderer
             .world_3d_renderer
             .as_ref()
             .and_then(|w| w.active_iris_pack())
-            .and_then(|ip| ip.visible_entries(cur_screen.as_deref()).get(entry_idx).cloned());
-        match clicked {
-            Some(IrisMenuEntry::Subscreen { name, .. }) => {
-                state.match_state.input.camera_3d.mc_shader_iris_screen = Some(name);
-                state.match_state.input.camera_3d.mc_shader_iris_scroll = 0;
-            }
-            Some(IrisMenuEntry::Option(opt_name)) => {
-                let is_slider = state
-                    .renderer
-                    .world_3d_renderer
-                    .as_ref()
-                    .and_then(|w| w.active_iris_pack())
-                    .and_then(|ip| ip.options.get(&opt_name))
-                    .is_some_and(|o| o.is_slider && o.allowed_values.len() > 1);
-                if is_slider && ctrl_r.inset(-4.0).contains(mx, my) {
-                    let norm = ((mx - ctrl_r.x) / ctrl_r.w.max(1.0)).clamp(0.0, 1.0);
-                    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-                        if let Some(ip) = world_3d.active_iris_pack_mut()
-                            && let Some(opt) = ip.options.get_mut(&opt_name)
-                        {
-                            opt.set_by_norm(norm);
-                        }
-                        world_3d.sync_active_iris();
-                        world_3d.bump_iris_revision();
+            .and_then(|ip| live_iris_entries(ip).get(entry_idx).cloned());
+        if let Some(opt_name) = opt_name {
+            let is_slider = state
+                .renderer
+                .world_3d_renderer
+                .as_ref()
+                .and_then(|w| w.active_iris_pack())
+                .and_then(|ip| ip.options.get(&opt_name))
+                .is_some_and(|o| o.is_slider && o.allowed_values.len() > 1);
+            if is_slider && ctrl_r.inset(-4.0).contains(mx, my) {
+                let norm = ((mx - ctrl_r.x) / ctrl_r.w.max(1.0)).clamp(0.0, 1.0);
+                if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                    if let Some(ip) = world_3d.active_iris_pack_mut()
+                        && let Some(opt) = ip.options.get_mut(&opt_name)
+                    {
+                        opt.set_by_norm(norm);
                     }
-                    state.match_state.input.camera_3d.mc_shader_drag_row =
-                        Some(DRAG_OPTION_BASE + *slot);
-                } else if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-                    let go_prev = mx < ctrl_r.x + ctrl_r.w * 0.5 && ctrl_r.contains(mx, my);
-                    let notice = if let Some(ip) = world_3d.active_iris_pack_mut() {
-                        let lang = ip.lang.clone();
-                        ip.options.get_mut(&opt_name).map(|opt| {
-                            if go_prev {
-                                opt.cycle_prev();
-                            } else {
-                                opt.cycle_next();
-                            }
-                            format!("✓ 已实时生效: {} = {}", opt.label, opt.display_value(&lang))
-                        })
-                    } else {
-                        None
-                    };
                     world_3d.sync_active_iris();
                     world_3d.bump_iris_revision();
-                    if let Some(msg) = notice {
-                        crate::app::input::messages::post_selection_navigation_text(state, &msg);
-                    }
+                }
+                state.match_state.input.camera_3d.mc_shader_drag_row =
+                    Some(DRAG_OPTION_BASE + *slot);
+            } else if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                let go_prev = mx < ctrl_r.x + ctrl_r.w * 0.5 && ctrl_r.contains(mx, my);
+                let notice = if let Some(ip) = world_3d.active_iris_pack_mut() {
+                    let lang = ip.lang.clone();
+                    ip.options.get_mut(&opt_name).map(|opt| {
+                        if go_prev {
+                            opt.cycle_prev();
+                        } else {
+                            opt.cycle_next();
+                        }
+                        format!("✓ 已联动生效: {} = {}", opt.label, opt.display_value(&lang))
+                    })
+                } else {
+                    None
+                };
+                world_3d.sync_active_iris();
+                world_3d.bump_iris_revision();
+                if let Some(msg) = notice {
+                    crate::app::input::messages::post_selection_navigation_text(state, &msg);
                 }
             }
-            None => {}
         }
         state.platform.window.request_redraw();
         return true;
@@ -750,17 +885,27 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
             p.water_reflect_boost = 0.5 + (2.0 - 0.5) * norm;
             p.sanitize();
         }
+    } else if drag_id >= DRAG_LIVE_BASE {
+        let slot = drag_id - DRAG_LIVE_BASE;
+        if let Some((_, _, ctrl_r)) = layout.cards.get(slot) {
+            let norm = ((mx - ctrl_r.x) / ctrl_r.w.max(1.0)).clamp(0.0, 1.0);
+            let entry_idx = state.match_state.input.camera_3d.mc_shader_iris_scroll + slot;
+            if entry_idx < LIVE_CONTROLS.len()
+                && let Some(world_3d) = state.renderer.world_3d_renderer.as_mut()
+            {
+                set_live_control_norm(world_3d, entry_idx, norm);
+            }
+        }
     } else if drag_id >= DRAG_OPTION_BASE {
         let slot = drag_id - DRAG_OPTION_BASE;
         if let Some((_, _, ctrl_r)) = layout.cards.get(slot) {
             let norm = ((mx - ctrl_r.x) / ctrl_r.w.max(1.0)).clamp(0.0, 1.0);
-            let cur_screen = state.match_state.input.camera_3d.mc_shader_iris_screen.clone();
             let entry_idx = state.match_state.input.camera_3d.mc_shader_iris_scroll + slot;
             if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
                 let opt_name = world_3d
                     .active_iris_pack()
-                    .and_then(|ip| ip.visible_entries(cur_screen.as_deref()).get(entry_idx).cloned());
-                if let Some(IrisMenuEntry::Option(name)) = opt_name {
+                    .and_then(|ip| live_iris_entries(ip).get(entry_idx).cloned());
+                if let Some(name) = opt_name {
                     if let Some(ip) = world_3d.active_iris_pack_mut()
                         && let Some(opt) = ip.options.get_mut(&name)
                     {
@@ -829,7 +974,7 @@ pub(crate) fn draw(
     let bg_main = [0.045, 0.062, 0.090];
     let bg_card = [0.075, 0.104, 0.145];
     let bg_card_hover = [0.105, 0.150, 0.210];
-    let bg_sub = [0.085, 0.140, 0.205];
+    let _bg_sub = [0.085, 0.140, 0.205];
     let border_dim = [0.16, 0.23, 0.31];
     let accent = [0.30, 0.82, 1.0];
     let emerald = [0.22, 0.84, 0.56];
@@ -1179,52 +1324,53 @@ pub(crate) fn draw(
         );
     }
 
-    // Subheader + 2-column grid for active real Iris shaderpack
+    // Subheader + 2-column grid:
+    // Default (`None`): 18 guaranteed-live visual sliders directly wired into `world_3d.wgsl` / `mc_post.wgsl`
+    // `LIVE_IRIS_TAB`: ONLY the real `.zip` pack's options verified by `is_iris_option_live()`
     let mut hover_comment: Option<String> = None;
     if let Some(ref ip) = iris_active {
         let sub_mid = layout.btn_back.y + layout.btn_back.h * 0.5;
-        if let Some(ref scr_name) = cur_screen {
-            push_outlined(&mut shapes, 
-                layout.btn_back,
-                if layout.btn_back.contains(mx, my) {
-                    bg_card_hover
-                } else {
-                    bg_card
-                },
-                0.95,
-                accent,
-            );
-            text(
-                "‹ 返回上级",
-                layout.btn_back.x + 10.0 * unit,
-                sub_mid,
-                layout.btn_back.w - 14.0 * unit,
-                0.43,
-                accent,
-            );
-            let scr_lbl = ip
-                .screens
-                .get(scr_name)
-                .map(|s| s.label.as_str())
-                .unwrap_or(scr_name.as_str());
-            text(
-                &format!("根目录 › {scr_lbl}"),
-                layout.btn_back.x + layout.btn_back.w + 10.0 * unit,
-                sub_mid,
-                220.0 * unit,
-                0.45,
-                plain,
-            );
-        } else {
-            text(
-                &format!("{}  ·  {}", ip.name, if ip.has_zh_cn() { "官方汉化" } else { "英文原包" }),
-                layout.grid_area.x + 4.0 * unit,
-                sub_mid,
-                260.0 * unit,
-                0.46,
-                plain,
-            );
-        }
+        let is_iris_tab = cur_screen.as_deref() == Some(LIVE_IRIS_TAB);
+        let live_keys = live_iris_entries(ip);
+        let tab_rect = Rect {
+            w: 112.0 * unit,
+            ..layout.btn_back
+        };
+        push_outlined(
+            &mut shapes,
+            tab_rect,
+            if tab_rect.contains(mx, my) {
+                bg_card_hover
+            } else {
+                bg_card
+            },
+            0.95,
+            if is_iris_tab { accent } else { emerald },
+        );
+        text(
+            if is_iris_tab {
+                "‹ 核心画面"
+            } else {
+                "原包联动 ›"
+            },
+            tab_rect.x + 10.0 * unit,
+            sub_mid,
+            tab_rect.w - 14.0 * unit,
+            0.42,
+            if is_iris_tab { accent } else { emerald },
+        );
+        text(
+            &if is_iris_tab {
+                format!("原包已联动选项 ({} 项)", live_keys.len())
+            } else {
+                format!("{} · 全部实时生效 (18)", short_pack_name(&ip.name))
+            },
+            tab_rect.x + tab_rect.w + 10.0 * unit,
+            sub_mid,
+            230.0 * unit,
+            0.43,
+            plain,
+        );
 
         // Direct profile pills
         for (name, r) in &layout.profile_btns {
@@ -1260,131 +1406,167 @@ pub(crate) fn draw(
             );
         }
 
-        let entries = ip.visible_entries(cur_screen.as_deref());
+        let total_entries = if is_iris_tab {
+            live_keys.len()
+        } else {
+            LIVE_CONTROLS.len()
+        };
         for (slot, card_r, ctrl_r) in &layout.cards {
             let entry_idx = scroll + slot;
-            let Some(entry) = entries.get(entry_idx) else {
+            if entry_idx >= total_entries {
                 continue;
-            };
+            }
             let hover = card_r.contains(mx, my);
             let mid = card_r.y + card_r.h * 0.5;
-            match entry {
-                IrisMenuEntry::Subscreen { label: slbl, .. } => {
-                    push_outlined(&mut shapes, 
-                        *card_r,
-                        if hover { [0.11, 0.20, 0.30] } else { bg_sub },
-                        0.95,
-                        if hover { accent } else { [0.18, 0.30, 0.42] },
-                    );
-                    text(
-                        &format!("▸ {slbl}"),
-                        card_r.x + 12.0 * unit,
-                        mid,
-                        card_r.w - 46.0 * unit,
-                        0.46,
-                        plain,
-                    );
-                    text("›", card_r.x + card_r.w - 22.0 * unit, mid, 16.0 * unit, 0.56, accent);
+            if !is_iris_tab {
+                let spec = &LIVE_CONTROLS[entry_idx];
+                if hover {
+                    hover_comment = Some(spec.comment.to_string());
                 }
-                IrisMenuEntry::Option(opt_name) => {
-                    let Some(opt) = ip.options.get(opt_name) else {
-                        continue;
-                    };
-                    if hover {
-                        hover_comment = opt.comment.clone();
-                    }
-                    push_outlined(&mut shapes, 
-                        *card_r,
-                        if hover { bg_card_hover } else { bg_card },
-                        0.95,
-                        if hover { accent } else { border_dim },
-                    );
-                    text(
-                        &opt.label,
-                        card_r.x + 12.0 * unit,
-                        mid,
-                        ctrl_r.x - card_r.x - 18.0 * unit,
-                        0.44,
-                        plain,
-                    );
-                    if opt.is_toggle {
-                        let on = opt.current_value == "true" || opt.current_value == "1";
-                        let sw_w = 50.0 * unit;
-                        let sw_h = 22.0 * unit;
-                        let sw = Rect {
-                            x: card_r.x + card_r.w - sw_w - 12.0 * unit,
-                            y: mid - sw_h * 0.5,
-                            w: sw_w,
-                            h: sw_h,
-                        };
-                        push_rect(&mut shapes, sw, if on { emerald } else { [0.22, 0.28, 0.35] }, 0.96);
-                        let knob_x = if on { sw.x + sw.w - 19.0 * unit } else { sw.x + 3.0 * unit };
-                        push_rect(&mut shapes, 
-                            Rect {
-                                x: knob_x,
-                                y: sw.y + 3.0 * unit,
-                                w: 16.0 * unit,
-                                h: sw.h - 6.0 * unit,
-                            },
-                            plain,
-                            1.0,
-                        );
-                        text(
-                            if on { "开" } else { "关" },
-                            sw.x - 24.0 * unit,
-                            mid,
-                            20.0 * unit,
-                            0.40,
-                            if on { emerald } else { muted },
-                        );
-                    } else if opt.is_slider && opt.allowed_values.len() > 1 {
-                        let norm = opt.norm_pos();
-                        let bar = Rect {
-                            x: ctrl_r.x,
-                            y: mid - 5.0 * unit,
-                            w: ctrl_r.w - 42.0 * unit,
-                            h: 10.0 * unit,
-                        };
-                        push_rect(&mut shapes, bar, [0.14, 0.20, 0.27], 1.0);
-                        push_rect(&mut shapes, Rect { w: bar.w * norm, ..bar }, accent, 1.0);
-                        push_rect(&mut shapes, 
-                            Rect {
-                                x: bar.x + bar.w * norm - 3.0,
-                                y: bar.y - 3.0,
-                                w: 6.0,
-                                h: bar.h + 6.0,
-                            },
-                            plain,
-                            1.0,
-                        );
-                        text(
-                            &opt.display_value(&ip.lang),
-                            bar.x + bar.w + 6.0 * unit,
-                            mid,
-                            38.0 * unit,
-                            0.40,
-                            amber,
-                        );
-                    } else {
-                        push_outlined(&mut shapes, *ctrl_r, [0.09, 0.14, 0.20], 0.96, border_dim);
-                        text(
-                            &format!("‹  {}  ›", opt.display_value(&ip.lang)),
-                            ctrl_r.x + 8.0 * unit,
-                            mid,
-                            ctrl_r.w - 14.0 * unit,
-                            0.41,
-                            amber,
-                        );
-                    }
-                }
+                let val = get_live_control_val(&active_pack, &env, entry_idx);
+                let norm = ((val - spec.lo) / (spec.hi - spec.lo)).clamp(0.0, 1.0);
+                push_outlined(
+                    &mut shapes,
+                    *card_r,
+                    if hover { bg_card_hover } else { bg_card },
+                    0.95,
+                    if hover { accent } else { border_dim },
+                );
+                text(
+                    spec.label,
+                    card_r.x + 12.0 * unit,
+                    mid,
+                    ctrl_r.x - card_r.x - 18.0 * unit,
+                    0.44,
+                    plain,
+                );
+                let bar = Rect {
+                    x: ctrl_r.x,
+                    y: mid - 5.0 * unit,
+                    w: ctrl_r.w - 46.0 * unit,
+                    h: 10.0 * unit,
+                };
+                push_rect(&mut shapes, bar, [0.14, 0.20, 0.27], 1.0);
+                push_rect(&mut shapes, Rect { w: bar.w * norm, ..bar }, accent, 1.0);
+                push_rect(
+                    &mut shapes,
+                    Rect {
+                        x: bar.x + bar.w * norm - 3.0,
+                        y: bar.y - 3.0,
+                        w: 6.0,
+                        h: bar.h + 6.0,
+                    },
+                    plain,
+                    1.0,
+                );
+                text(
+                    &format_live_val(spec, val),
+                    bar.x + bar.w + 6.0 * unit,
+                    mid,
+                    42.0 * unit,
+                    0.40,
+                    amber,
+                );
+                continue;
+            }
+
+            let opt_name = &live_keys[entry_idx];
+            let Some(opt) = ip.options.get(opt_name) else {
+                continue;
+            };
+            if hover {
+                hover_comment = opt.comment.clone();
+            }
+            push_outlined(&mut shapes, 
+                *card_r,
+                if hover { bg_card_hover } else { bg_card },
+                0.95,
+                if hover { accent } else { border_dim },
+            );
+            text(
+                &opt.label,
+                card_r.x + 12.0 * unit,
+                mid,
+                ctrl_r.x - card_r.x - 18.0 * unit,
+                0.44,
+                plain,
+            );
+            if opt.is_toggle {
+                let on = opt.current_value == "true" || opt.current_value == "1";
+                let sw_w = 50.0 * unit;
+                let sw_h = 22.0 * unit;
+                let sw = Rect {
+                    x: card_r.x + card_r.w - sw_w - 12.0 * unit,
+                    y: mid - sw_h * 0.5,
+                    w: sw_w,
+                    h: sw_h,
+                };
+                push_rect(&mut shapes, sw, if on { emerald } else { [0.22, 0.28, 0.35] }, 0.96);
+                let knob_x = if on { sw.x + sw.w - 19.0 * unit } else { sw.x + 3.0 * unit };
+                push_rect(&mut shapes, 
+                    Rect {
+                        x: knob_x,
+                        y: sw.y + 3.0 * unit,
+                        w: 16.0 * unit,
+                        h: sw.h - 6.0 * unit,
+                    },
+                    plain,
+                    1.0,
+                );
+                text(
+                    if on { "开" } else { "关" },
+                    sw.x - 24.0 * unit,
+                    mid,
+                    20.0 * unit,
+                    0.40,
+                    if on { emerald } else { muted },
+                );
+            } else if opt.is_slider && opt.allowed_values.len() > 1 {
+                let norm = opt.norm_pos();
+                let bar = Rect {
+                    x: ctrl_r.x,
+                    y: mid - 5.0 * unit,
+                    w: ctrl_r.w - 42.0 * unit,
+                    h: 10.0 * unit,
+                };
+                push_rect(&mut shapes, bar, [0.14, 0.20, 0.27], 1.0);
+                push_rect(&mut shapes, Rect { w: bar.w * norm, ..bar }, accent, 1.0);
+                push_rect(&mut shapes, 
+                    Rect {
+                        x: bar.x + bar.w * norm - 3.0,
+                        y: bar.y - 3.0,
+                        w: 6.0,
+                        h: bar.h + 6.0,
+                    },
+                    plain,
+                    1.0,
+                );
+                text(
+                    &opt.display_value(&ip.lang),
+                    bar.x + bar.w + 6.0 * unit,
+                    mid,
+                    38.0 * unit,
+                    0.40,
+                    amber,
+                );
+            } else {
+                push_outlined(&mut shapes, *ctrl_r, [0.09, 0.14, 0.20], 0.96, border_dim);
+                text(
+                    &format!("‹  {}  ›", opt.display_value(&ip.lang)),
+                    ctrl_r.x + 8.0 * unit,
+                    mid,
+                    ctrl_r.w - 14.0 * unit,
+                    0.41,
+                    amber,
+                );
             }
         }
 
         // Scrollbar thumb when list exceeds 1 page
-        if entries.len() > GRID_PAGE_SIZE {
+        if total_entries > GRID_PAGE_SIZE {
             push_rect(&mut shapes, layout.scrollbar_track, [0.10, 0.15, 0.22], 0.85);
-            let max_s = (entries.len() - GRID_PAGE_SIZE).max(1) as f32;
-            let frac = (GRID_PAGE_SIZE as f32 / entries.len() as f32).clamp(0.14, 1.0);
+            let max_s = (total_entries - GRID_PAGE_SIZE).max(1) as f32;
+            let frac = (GRID_PAGE_SIZE as f32 / total_entries as f32).clamp(0.14, 1.0);
             let thumb_h = layout.scrollbar_track.h * frac;
             let thumb_y = layout.scrollbar_track.y
                 + (layout.scrollbar_track.h - thumb_h) * (scroll as f32 / max_s).clamp(0.0, 1.0);

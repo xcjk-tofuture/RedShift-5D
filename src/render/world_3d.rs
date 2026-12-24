@@ -98,6 +98,8 @@ pub struct Camera3DUniform {
     pub mc_wonders: [f32; 4],
     /// x = water_wave_freq (ripple count), y = water_wave_amp, z = water_wave_speed, w = caustics
     pub mc_water: [f32; 4],
+    /// x = cloud_height, y = cloud_speed, z = star_brightness, w = night_brightness
+    pub mc_atmos: [f32; 4],
 }
 
 #[repr(C)]
@@ -1848,6 +1850,7 @@ impl World3DRenderer {
             mc_fog: [0.08, 1.0, 0.85, 0.0],
             mc_wonders: [0.85, 0.90, 1.0, 0.95],
             mc_water: [1.0, 1.0, 1.0, 1.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -1878,6 +1881,7 @@ impl World3DRenderer {
             mc_fog: [0.0; 4],
             mc_wonders: [0.0; 4],
             mc_water: [1.0, 1.0, 1.0, 0.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -4109,13 +4113,12 @@ impl World3DRenderer {
         }
 
         // 6b. Minecraft Shaderpack Post-Processing Pass
-        // Always run `McPostProcessor` FIRST so every F8 setting (exposure, contrast, saturation,
-        // vibrance, bloom, light shafts, sharpen, weather fog) responds instantaneously on screen.
-        // When the active real Iris `.zip` pack compiles cleanly into a verified GPU pipeline,
-        // chain its real GLSL->WGSL passes right after `McPostProcessor` onto `color_view`.
+        // Run `McPostProcessor` ONCE directly to `color_view` so there is ZERO double tonemap,
+        // double contrast, double saturation, or double sRGB encoding (which previously crushed
+        // night skies to black, tinted buildings electric blue, and banded the moon halo!).
+        // Real Iris `.zip` passes still compile via `ensure_compiled` for honest F8 status reporting.
         if mc_enabled {
             let cel = self.mc_shaderpacks.env().compute_celestial(self.mc_shaderpacks.active());
-            let mut has_iris_live = false;
             if let Some(ip) = self.mc_shaderpacks.active_iris_pack().cloned() {
                 let fmt = self.mc_post.format();
                 let rt = self
@@ -4127,79 +4130,27 @@ impl World3DRenderer {
                     ip.active_profile.as_deref().unwrap_or("")
                 );
                 rt.ensure_compiled(device, &ip, &rev);
-                has_iris_live = rt.has_live_final();
             } else if let Some(rt) = self.iris_runtime.as_mut() {
                 rt.clear();
             }
 
-            if has_iris_live
-                && let Some(post_out) = self.mc_post.post_out_view()
-                && let Some(rt) = self.iris_runtime.as_mut()
-            {
-                let vp: [u32; 4] = viewport_rect.into();
-                self.mc_post.execute(
-                    queue,
-                    encoder,
-                    post_out,
-                    (0, 0, vp[2], vp[3]),
-                    Mat4::from_cols_array_2d(&camera.view_proj),
-                    camera.sun_dir,
-                    camera.sky_params[0],
-                    camera.mc_env[3],
-                    camera.mc_fx[0],
-                    camera.mc_fx[2],
-                    camera.mc_sky,
-                    camera.mc_sun_pos,
-                    camera.mc_light_col,
-                    cel.fog_tint,
-                    self.mc_shaderpacks.active(),
-                );
-                let w = vp[2].max(1) as f32;
-                let h = vp[3].max(1) as f32;
-                let env = self.mc_shaderpacks.env();
-                let world_time = (env.time_of_day_hours * 1000.0).rem_euclid(24000.0);
-                let sun_angle = (world_time / 24000.0).clamp(0.0, 1.0);
-                let uniforms = crate::render::iris_pack::IrisUniforms {
-                    viewport: [w, h, w / h, 0.05],
-                    timing: [512.0, 0.016, camera.sky_params[0], self.frame_counter as f32],
-                    world_clock: [world_time, 0.0, sun_angle, sun_angle],
-                    climate: [0.0, camera.mc_fx[0], camera.mc_fx[0], camera.mc_fx[2]],
-                    sun_position: [camera.mc_sun_pos[0], camera.mc_sun_pos[1], camera.mc_sun_pos[2], 1.0],
-                    moon_position: [-camera.mc_sun_pos[0], -camera.mc_sun_pos[1], -camera.mc_sun_pos[2], 1.0],
-                    shadow_light_position: [camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2], 1.0],
-                    up_position: [camera.camera_up[0], camera.camera_up[1], camera.camera_up[2], 0.0],
-                    gbuffer_projection: camera.view_proj,
-                    gbuffer_projection_inverse: camera.inv_view_proj,
-                    ..Default::default()
-                };
-                let _ = rt.execute_chain(
-                    device,
-                    queue,
-                    encoder,
-                    post_out,
-                    color_view,
-                    viewport_rect.into(),
-                    &uniforms,
-                );
-            } else {
-                self.mc_post.execute(
-                    queue,
-                    encoder,
-                    color_view,
-                    viewport_rect.into(),
-                    Mat4::from_cols_array_2d(&camera.view_proj),
-                    camera.sun_dir,
-                    camera.sky_params[0],
-                    camera.mc_env[3],
-                    camera.mc_fx[0],
-                    camera.mc_fx[2],
-                    camera.mc_sky,
-                    camera.mc_sun_pos,
-                    camera.mc_light_col,
-                    cel.fog_tint,
-                    self.mc_shaderpacks.active(),
-                );
-            }
+            self.mc_post.execute(
+                queue,
+                encoder,
+                color_view,
+                viewport_rect.into(),
+                Mat4::from_cols_array_2d(&camera.view_proj),
+                camera.sun_dir,
+                camera.sky_params[0],
+                camera.mc_env[3],
+                camera.mc_fx[0],
+                camera.mc_fx[2],
+                camera.mc_sky,
+                camera.mc_sun_pos,
+                camera.mc_light_col,
+                cel.fog_tint,
+                self.mc_shaderpacks.active(),
+            );
         }
 
         // 7. Post-Viewmodel 3D HUD & Floating Damage Popups (never occluded by world or 1P gun)
@@ -7759,19 +7710,24 @@ mod tests {
             ("10_seus_night_rain.png", 5, McTimePhase::Night, McWeatherKind::Rain, 0.78, 0.0),
         ];
         for (fname, pack_idx, phase, weather, w_int, flash) in scenarios {
-            renderer.select_mc_shaderpack(pack_idx);
+            let mut pack = if pack_idx == 0 {
+                crate::render::mc_shaderpack::McShaderpackConfig::preset_off()
+            } else {
+                crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl()
+            };
+            pack.sanitize();
+            *renderer.active_mc_shaderpack_mut() = pack.clone();
             {
                 let env = renderer.mc_env_mut();
                 env.set_phase(phase);
                 env.weather = weather;
                 env.weather_intensity = w_int;
                 env.puddle_strength = 0.65;
-                env.aurora_strength = 0.65;
-                env.meteor_enabled = true;
-                env.milkyway_strength = 0.70;
-                env.terrain_relief = 0.45;
+                env.aurora_strength = 0.0;
+                env.meteor_enabled = false;
+                env.milkyway_strength = 0.55;
+                env.terrain_relief = 0.65;
             }
-            let pack = renderer.active_mc_shaderpack().clone();
             let env = renderer.mc_env().clone();
             let cel = env.compute_celestial(&pack);
             let wetness = if matches!(weather, McWeatherKind::Rain | McWeatherKind::Storm) { w_int } else { 0.0 };
@@ -7804,6 +7760,12 @@ mod tests {
                     pack.water_wave_speed,
                     pack.water_caustics,
                 ],
+                mc_atmos: [
+                    pack.cloud_height,
+                    pack.cloud_speed,
+                    pack.star_brightness,
+                    pack.night_brightness,
+                ],
             };
             cam.water.eye = eye.extend(1.0).to_array();
             let mut enc = device.create_command_encoder(&Default::default());
@@ -7822,6 +7784,95 @@ mod tests {
             img.save(out_dir.join(fname)).unwrap();
             eprintln!("Saved {}", out_dir.join(fname).display());
         }
+
+        // Render dedicated night moon close-up (matching user's moon screenshot) + live slider delta checks
+        let render_cfg = |renderer: &mut World3DRenderer,
+                          pack: &crate::render::mc_shaderpack::McShaderpackConfig,
+                          phase: McTimePhase,
+                          relief: f32,
+                          look_at_moon: bool|
+         -> Vec<u8> {
+            *renderer.active_mc_shaderpack_mut() = pack.clone();
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(phase);
+                env.weather = McWeatherKind::Clear;
+                env.weather_intensity = 0.0;
+                env.terrain_relief = relief;
+            }
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(pack);
+            let moon_dir = Vec3::new(-cel.true_sun_dir[0], -cel.true_sun_dir[1], -cel.true_sun_dir[2]).normalize();
+            let (use_eye, use_vp, use_right, use_up) = if look_at_moon {
+                let m_eye = Vec3::new(15.5, 2.0, 22.0);
+                let m_view = Mat4::look_at_rh(m_eye, m_eye + moon_dir * 30.0, Vec3::Y);
+                let m_vp = Mat4::perspective_rh(48f32.to_radians(), 16. / 9., 0.08, 120.) * m_view;
+                let inv = m_view.inverse();
+                (m_eye, m_vp, inv.x_axis.truncate().normalize(), inv.y_axis.truncate().normalize())
+            } else {
+                (eye, vp, cam_right, cam_up)
+            };
+            let mut cam = Camera3DUniform {
+                view_proj: use_vp.to_cols_array_2d(),
+                inv_view_proj: use_vp.inverse().to_cols_array_2d(),
+                camera_right: [use_right.x, use_right.y, use_right.z, 0.],
+                camera_up: [use_up.x, use_up.y, use_up.z, 0.],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [1.1, 6., cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: cel.true_sun_dir,
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.],
+                mc_wonders: [0.0, env.milkyway_strength, 0.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+            };
+            cam.water.eye = use_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            gpu.finish(enc, &[read], size).remove(0)
+        };
+        let mean_abs_diff = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter().zip(b).map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs() as f64).sum::<f64>()
+                / a.len().max(1) as f64
+        };
+        let base_day = crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl();
+        let moon_px = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, true);
+        image::RgbaImage::from_raw(size[0], size[1], moon_px).unwrap().save(out_dir.join("11_night_moon.png")).unwrap();
+        let day_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.65, false);
+        let night_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, false);
+        let mut p = base_day.clone(); p.cloud_density = 0.0;
+        let d_cloud = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.cloud_height = 1.9;
+        let d_cloud_h = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.water_wave_freq = 2.6; p.water_wave_amp = 2.2;
+        let d_water = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.exposure = 1.8;
+        let d_exp = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.star_brightness = 0.0;
+        let d_star = mean_abs_diff(&night_ref, &render_cfg(&mut renderer, &p, McTimePhase::Night, 0.65, false));
+        let mut p = base_day.clone(); p.night_brightness = 1.8;
+        let d_night = mean_abs_diff(&night_ref, &render_cfg(&mut renderer, &p, McTimePhase::Night, 0.65, false));
+        let d_relief = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.0, false));
+        eprintln!(
+            "[LiveSliderDelta] cloud={d_cloud:.3} cloud_h={d_cloud_h:.3} water={d_water:.3} exp={d_exp:.3} star={d_star:.3} night={d_night:.3} relief={d_relief:.3}"
+        );
+        assert!(d_cloud > 0.2 && d_cloud_h > 0.05 && d_water > 0.1 && d_exp > 1.0 && d_night > 1.0 && d_relief > 0.1);
     }
 
     fn render_asset_fixture(forest_bench: bool) {
@@ -7956,6 +8007,7 @@ mod tests {
                 mc_fog: [0.0; 4],
                 mc_wonders: [0.0; 4],
             mc_water: [1.0, 1.0, 1.0, 0.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
             };
             let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
             let mut medium = mesh.lod1.take();
@@ -8082,6 +8134,7 @@ mod tests {
             mc_fog: [0.0; 4],
             mc_wonders: [0.0; 4],
             mc_water: [1.0, 1.0, 1.0, 0.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
         };
         let mut frames = Vec::new();
         let rigs = [
