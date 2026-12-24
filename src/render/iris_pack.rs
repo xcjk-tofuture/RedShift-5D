@@ -153,6 +153,8 @@ pub struct IrisScreen {
 /// Stage kind for a discovered shader program pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrisPassKind {
+    Setup,
+    Prepare,
     Shadow,
     GBuffers,
     Deferred,
@@ -190,6 +192,10 @@ pub struct IrisPack {
     pub options: BTreeMap<String, IrisOptionDef>,
     pub passes: Vec<IrisProgramPass>,
     pub colortex_formats: BTreeMap<u8, String>,
+    /// `texture.*` entries declared in `shaders.properties` (e.g. `texture.noise -> tex/noise.png`).
+    pub custom_textures: BTreeMap<String, String>,
+    /// `variable.*` custom uniform declarations declared in `shaders.properties`.
+    pub custom_variables: Vec<(String, String)>,
 }
 
 impl IrisPack {
@@ -259,6 +265,8 @@ impl IrisPack {
         let mut screens = BTreeMap::new();
         let mut root_screen_entries = Vec::new();
         let mut sliders = HashSet::new();
+        let mut custom_textures = BTreeMap::new();
+        let mut custom_variables = Vec::new();
         if let Some(props) = find_file_ci(&files, "shaders.properties") {
             parse_shaders_properties(
                 props,
@@ -267,6 +275,8 @@ impl IrisPack {
                 &mut screens,
                 &mut root_screen_entries,
                 &mut sliders,
+                &mut custom_textures,
+                &mut custom_variables,
             );
         }
         for (k, opt) in &mut options {
@@ -289,6 +299,8 @@ impl IrisPack {
             options,
             passes: Vec::new(),
             colortex_formats,
+            custom_textures,
+            custom_variables,
         };
 
         // Pick default profile (`HIGH` if present, else first defined).
@@ -507,19 +519,25 @@ impl IrisPack {
         Some(())
     }
 
-    /// Discover all real passes (`shadow`, `gbuffers_*`, `deferred*`, `composite*`, `final`)
+    /// Discover all real Overworld passes (`shaders/` root and `shaders/world0/`)
     /// and honestly record any legacy/OpenGL-only constructs needing translation.
     pub fn discover_and_audit_passes(&mut self) {
         let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
         for rel in self.files.keys() {
-            // Only root-level program files under `shaders/` (not `lib/` or `world-1/`).
-            if rel.contains('/') {
-                continue;
-            }
             let lower = rel.to_ascii_lowercase();
-            let (stem, is_vsh) = if let Some(s) = lower.strip_suffix(".vsh") {
+            // Accept both root-level `shaders/<pass>.{vsh,fsh}` and Overworld `shaders/world0/<pass>.{vsh,fsh}`.
+            let file_name = if !lower.contains('/') {
+                lower.as_str()
+            } else if let Some(rest) = lower.strip_prefix("world0/")
+                && !rest.contains('/')
+            {
+                rest
+            } else {
+                continue;
+            };
+            let (stem, is_vsh) = if let Some(s) = file_name.strip_suffix(".vsh") {
                 (s, true)
-            } else if let Some(s) = lower.strip_suffix(".fsh") {
+            } else if let Some(s) = file_name.strip_suffix(".fsh") {
                 (s, false)
             } else {
                 continue;
@@ -528,9 +546,12 @@ impl IrisPack {
                 continue;
             }
             let entry = by_name.entry(stem.to_string()).or_insert((None, None));
+            let is_world0 = lower.starts_with("world0/");
             if is_vsh {
-                entry.0 = Some(rel.clone());
-            } else {
+                if entry.0.is_none() || is_world0 {
+                    entry.0 = Some(rel.clone());
+                }
+            } else if entry.1.is_none() || is_world0 {
                 entry.1 = Some(rel.clone());
             }
         }
@@ -609,9 +630,13 @@ impl IrisPack {
 }
 
 fn classify_pass(stem: &str) -> Option<IrisPassKind> {
-    if stem == "shadow" {
+    if stem.starts_with("setup") {
+        Some(IrisPassKind::Setup)
+    } else if stem.starts_with("prepare") {
+        Some(IrisPassKind::Prepare)
+    } else if stem == "shadow" || stem.starts_with("shadow_") || stem.starts_with("shadowcomp") {
         Some(IrisPassKind::Shadow)
-    } else if stem.starts_with("gbuffers_") {
+    } else if stem.starts_with("gbuffers_") || stem.starts_with("dh_") {
         Some(IrisPassKind::GBuffers)
     } else if stem.starts_with("deferred") {
         Some(IrisPassKind::Deferred)
@@ -651,6 +676,7 @@ fn find_file_ci<'a>(files: &'a BTreeMap<String, String>, target: &str) -> Option
 }
 
 fn parse_lang_file(text: &str, out: &mut HashMap<String, String>) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -669,7 +695,12 @@ fn parse_shaders_properties(
     screens: &mut BTreeMap<String, IrisScreen>,
     root_entries: &mut Vec<String>,
     sliders: &mut HashSet<String>,
+    custom_textures: &mut BTreeMap<String, String>,
+    custom_variables: &mut Vec<(String, String)>,
 ) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Store raw profile token lists first so `profile.LOW=profile.MINIMUM ...` inheritance resolves in order.
+    let mut raw_profiles: Vec<(String, Vec<String>)> = Vec::new();
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         let Some((key, val)) = line.split_once('=') else {
@@ -678,25 +709,10 @@ fn parse_shaders_properties(
         let k = key.trim();
         let v = val.trim();
         if let Some(prof_name) = k.strip_prefix("profile.") {
-            let mut overrides = BTreeMap::new();
-            for tok in v.split_whitespace() {
-                if let Some((ok, ov)) = tok.split_once('=') {
-                    overrides.insert(ok.trim().to_string(), ov.trim().to_string());
-                } else if let Some(disabled) = tok.strip_prefix('!') {
-                    overrides.insert(disabled.trim().to_string(), "false".to_string());
-                } else {
-                    overrides.insert(tok.trim().to_string(), "true".to_string());
-                }
-            }
-            let label = lang
-                .get(&format!("profile.{prof_name}"))
-                .cloned()
-                .unwrap_or_else(|| prof_name.to_string());
-            profiles.push(IrisProfile {
-                name: prof_name.to_string(),
-                label,
-                overrides,
-            });
+            raw_profiles.push((
+                prof_name.to_string(),
+                v.split_whitespace().map(String::from).collect(),
+            ));
         } else if k == "screen" {
             *root_entries = v.split_whitespace().map(String::from).collect();
         } else if let Some(scr_name) = k.strip_prefix("screen.") {
@@ -719,8 +735,59 @@ fn parse_shaders_properties(
             for tok in v.split_whitespace() {
                 sliders.insert(tok.to_string());
             }
+        } else if let Some(tex_key) = k.strip_prefix("texture.") {
+            if !v.is_empty() {
+                custom_textures.insert(tex_key.to_string(), v.to_string());
+            }
+        } else if k.starts_with("variable.") {
+            custom_variables.push((k.to_string(), v.to_string()));
         }
     }
+
+    let raw_map: HashMap<String, Vec<String>> = raw_profiles
+        .iter()
+        .map(|(n, toks)| (n.to_ascii_lowercase(), toks.clone()))
+        .collect();
+    for (prof_name, _) in raw_profiles {
+        let mut overrides = BTreeMap::new();
+        let mut visiting = HashSet::new();
+        resolve_profile_tokens(&prof_name, &raw_map, &mut visiting, &mut overrides);
+        let label = lang
+            .get(&format!("profile.{prof_name}"))
+            .cloned()
+            .unwrap_or_else(|| prof_name.clone());
+        profiles.push(IrisProfile {
+            name: prof_name,
+            label,
+            overrides,
+        });
+    }
+}
+
+fn resolve_profile_tokens(
+    prof_name: &str,
+    raw_map: &HashMap<String, Vec<String>>,
+    visiting: &mut HashSet<String>,
+    overrides: &mut BTreeMap<String, String>,
+) {
+    let key = prof_name.to_ascii_lowercase();
+    if !visiting.insert(key.clone()) {
+        return;
+    }
+    if let Some(tokens) = raw_map.get(&key) {
+        for tok in tokens {
+            if let Some(parent) = tok.strip_prefix("profile.") {
+                resolve_profile_tokens(parent, raw_map, visiting, overrides);
+            } else if let Some((ok, ov)) = tok.split_once('=') {
+                overrides.insert(ok.trim().to_string(), ov.trim().to_string());
+            } else if let Some(disabled) = tok.strip_prefix('!') {
+                overrides.insert(disabled.trim().to_string(), "false".to_string());
+            } else {
+                overrides.insert(tok.trim().to_string(), "true".to_string());
+            }
+        }
+    }
+    visiting.remove(&key);
 }
 
 fn extract_glsl_options(
@@ -799,55 +866,215 @@ fn parse_bracket_values(comment: &str) -> Option<Vec<String>> {
 
 fn eval_pp_expr(expr: &str, defs: &HashMap<String, String>) -> bool {
     let e = expr.split("//").next().unwrap_or("").trim();
-    if e.contains("||") {
-        return e.split("||").any(|sub| eval_pp_expr(sub, defs));
-    }
-    if e.contains("&&") {
-        return e.split("&&").all(|sub| eval_pp_expr(sub, defs));
-    }
-    if let Some(rest) = e.strip_prefix('!') {
-        return !eval_pp_expr(rest, defs);
-    }
-    if let Some(rest) = e.strip_prefix("defined(") {
-        let sym = rest.trim_end_matches(')').trim();
-        return defs.contains_key(sym);
-    }
-    if let Some(rest) = e.strip_prefix("defined ") {
-        let sym = rest.split_whitespace().next().unwrap_or("");
-        return defs.contains_key(sym);
-    }
-    if let Some((lhs, rhs)) = e.split_once("==") {
-        let lv = resolve_pp_token(lhs.trim(), defs);
-        let rv = resolve_pp_token(rhs.trim(), defs);
-        return lv == rv;
-    }
-    if let Some((lhs, rhs)) = e.split_once("!=") {
-        let lv = resolve_pp_token(lhs.trim(), defs);
-        let rv = resolve_pp_token(rhs.trim(), defs);
-        return lv != rv;
-    }
-    if let Some((lhs, rhs)) = e.split_once(">=") {
-        let lv = resolve_pp_token(lhs.trim(), defs).parse::<f64>().unwrap_or(0.0);
-        let rv = resolve_pp_token(rhs.trim(), defs).parse::<f64>().unwrap_or(0.0);
-        return lv >= rv;
-    }
-    if let Some((lhs, rhs)) = e.split_once("<=") {
-        let lv = resolve_pp_token(lhs.trim(), defs).parse::<f64>().unwrap_or(0.0);
-        let rv = resolve_pp_token(rhs.trim(), defs).parse::<f64>().unwrap_or(0.0);
-        return lv <= rv;
-    }
-    let v = resolve_pp_token(e, defs);
-    if v.eq_ignore_ascii_case("true") {
-        return true;
-    }
-    if v.eq_ignore_ascii_case("false") || v.is_empty() {
-        return false;
-    }
-    v.parse::<f64>().map_or(defs.contains_key(e), |n| n != 0.0)
+    let mut parser = PpExprParser {
+        src: e.as_bytes(),
+        pos: 0,
+        defs,
+    };
+    parser.parse_or() != 0
 }
 
-fn resolve_pp_token(tok: &str, defs: &HashMap<String, String>) -> String {
-    defs.get(tok).cloned().unwrap_or_else(|| tok.to_string())
+struct PpExprParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    defs: &'a HashMap<String, String>,
+}
+
+impl<'a> PpExprParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn consume(&mut self, s: &str) -> bool {
+        self.skip_ws();
+        if self.src[self.pos..].starts_with(s.as_bytes()) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_ident(&mut self) -> String {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.src.len()
+            && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+        String::from_utf8_lossy(&self.src[start..self.pos]).into_owned()
+    }
+
+    fn parse_or(&mut self) -> i64 {
+        let mut lhs = self.parse_and();
+        while self.consume("||") {
+            let rhs = self.parse_and();
+            lhs = i64::from(lhs != 0 || rhs != 0);
+        }
+        lhs
+    }
+
+    fn parse_and(&mut self) -> i64 {
+        let mut lhs = self.parse_eq();
+        while self.consume("&&") {
+            let rhs = self.parse_eq();
+            lhs = i64::from(lhs != 0 && rhs != 0);
+        }
+        lhs
+    }
+
+    fn parse_eq(&mut self) -> i64 {
+        let mut lhs = self.parse_cmp();
+        loop {
+            if self.consume("==") {
+                let rhs = self.parse_cmp();
+                lhs = i64::from(lhs == rhs);
+            } else if self.consume("!=") {
+                let rhs = self.parse_cmp();
+                lhs = i64::from(lhs != rhs);
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_cmp(&mut self) -> i64 {
+        let mut lhs = self.parse_add();
+        loop {
+            if self.consume(">=") {
+                let rhs = self.parse_add();
+                lhs = i64::from(lhs >= rhs);
+            } else if self.consume("<=") {
+                let rhs = self.parse_add();
+                lhs = i64::from(lhs <= rhs);
+            } else if self.consume(">") {
+                let rhs = self.parse_add();
+                lhs = i64::from(lhs > rhs);
+            } else if self.consume("<") {
+                let rhs = self.parse_add();
+                lhs = i64::from(lhs < rhs);
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_add(&mut self) -> i64 {
+        let mut lhs = self.parse_mul();
+        loop {
+            if self.consume("+") {
+                lhs = lhs.saturating_add(self.parse_mul());
+            } else if self.consume("-") {
+                lhs = lhs.saturating_sub(self.parse_mul());
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_mul(&mut self) -> i64 {
+        let mut lhs = self.parse_unary();
+        loop {
+            if self.consume("*") {
+                lhs = lhs.saturating_mul(self.parse_unary());
+            } else if self.consume("/") {
+                let rhs = self.parse_unary();
+                lhs = if rhs != 0 { lhs / rhs } else { 0 };
+            } else {
+                break;
+            }
+        }
+        lhs
+    }
+
+    fn parse_unary(&mut self) -> i64 {
+        self.skip_ws();
+        if self.src.get(self.pos) == Some(&b'!')
+            && self.src.get(self.pos + 1) != Some(&b'=')
+        {
+            self.pos += 1;
+            return i64::from(self.parse_unary() == 0);
+        }
+        if self.consume("-") {
+            return -self.parse_unary();
+        }
+        if self.consume("+") {
+            return self.parse_unary();
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> i64 {
+        self.skip_ws();
+        if self.consume("(") {
+            let v = self.parse_or();
+            let _ = self.consume(")");
+            return v;
+        }
+        let ident = self.parse_ident();
+        if ident.is_empty() {
+            // Skip unexpected character to guarantee progress.
+            if self.pos < self.src.len() {
+                self.pos += 1;
+            }
+            return 0;
+        }
+        if ident == "defined" {
+            self.skip_ws();
+            if self.consume("(") {
+                let sym = self.parse_ident();
+                let _ = self.consume(")");
+                return i64::from(self.defs.contains_key(&sym));
+            }
+            let sym = self.parse_ident();
+            return i64::from(self.defs.contains_key(&sym));
+        }
+        if ident.eq_ignore_ascii_case("true") {
+            return 1;
+        }
+        if ident.eq_ignore_ascii_case("false") {
+            return 0;
+        }
+        if let Ok(n) = ident.parse::<i64>() {
+            return n;
+        }
+        if let Some(val) = self.defs.get(&ident) {
+            return parse_pp_value(val);
+        }
+        // Handle decimal literals like `1.0` where `parse_ident` stopped at `.`.
+        if self.src.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac = self.parse_ident();
+            let full = format!("{ident}.{frac}");
+            if let Ok(f) = full.parse::<f64>() {
+                return if f != 0.0 { 1 } else { 0 };
+            }
+        }
+        0
+    }
+}
+
+fn parse_pp_value(val: &str) -> i64 {
+    let t = val.trim();
+    if t.eq_ignore_ascii_case("true") {
+        return 1;
+    }
+    if t.eq_ignore_ascii_case("false") || t.is_empty() {
+        return 0;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return n;
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        return if f != 0.0 { (f * 1000.0) as i64 } else { 0 };
+    }
+    1
 }
 
 fn parse_draw_buffers(src: &str) -> Vec<u8> {
@@ -892,6 +1119,15 @@ fn audit_glsl_compat(src: &str, notes: &mut BTreeSet<String>) {
     if src.contains("gl_FragData") {
         notes.insert("gl_FragData[] (需转 MRT out)".into());
     }
+    if src.contains("gl_FragColor") {
+        notes.insert("gl_FragColor (需转 out vec4)".into());
+    }
+    if src.contains("texture2D(") || src.contains("texture2DLod(") {
+        notes.insert("texture2D/Lod (需转 texture/textureLod)".into());
+    }
+    if src.contains("varying ") || src.contains("attribute ") {
+        notes.insert("varying/attribute (需转 in/out)".into());
+    }
     if src.contains("sampler2DShadow") {
         notes.insert("sampler2DShadow (需转 texture_depth_2d)".into());
     }
@@ -909,7 +1145,7 @@ fn collect_shader_dir(
     out: &mut BTreeMap<String, String>,
     depth: usize,
 ) {
-    if depth > 6 || out.len() >= 512 {
+    if depth > 6 || out.len() >= 2048 {
         return;
     }
     let Ok(entries) = fs::read_dir(cur) else {
@@ -1099,5 +1335,84 @@ mod tests {
         assert_eq!(pack.options["CLOUD_QUALITY"].current_value, "0");
         let comp_low = pack.preprocess_shader("composite.fsh").unwrap();
         assert!(comp_low.contains("float bloomOn = 0.0;"));
+    }
+
+    #[test]
+    fn resolves_profile_inheritance_and_parenthesized_pp_exprs() {
+        let mut defs = HashMap::new();
+        defs.insert("A".into(), "1".into());
+        defs.insert("VER".into(), "2".into());
+        assert!(eval_pp_expr("(defined(A) || defined(B)) && !defined(C)", &defs));
+        assert!(!eval_pp_expr("(defined(B) || defined(C)) && defined(A)", &defs));
+        assert!(eval_pp_expr("VER >= 2 && VER < 4", &defs));
+        assert!(eval_pp_expr("!(VER == 1)", &defs));
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "shaders.properties".into(),
+            "profile.MIN=!AO !BLOOM\n\
+             profile.HIGH=profile.MIN BLOOM\n\
+             texture.noise=tex/noise.png\n"
+                .into(),
+        );
+        files.insert(
+            "lib/s.glsl".into(),
+            "#define AO // [false true]\n#define BLOOM // [false true]\n".into(),
+        );
+        let pack = IrisPack::from_virtual_files("InheritTest", "mem://t.zip", files);
+        let high = pack.profiles.iter().find(|p| p.name == "HIGH").unwrap();
+        assert_eq!(high.overrides.get("AO").map(String::as_str), Some("false"));
+        assert_eq!(high.overrides.get("BLOOM").map(String::as_str), Some("true"));
+        assert_eq!(
+            pack.custom_textures.get("noise").map(String::as_str),
+            Some("tex/noise.png")
+        );
+    }
+
+    #[test]
+    fn loads_real_downloaded_shaderpacks_if_present() {
+        let dir = Path::new("target/debug/shaderpacks");
+        if !dir.is_dir() {
+            return;
+        }
+        let mut found = 0usize;
+        for name in [
+            "BSL_v8.2.09.zip",
+            "ComplementaryUnbound_r5.3.zip",
+            "photon_v1.2a.zip",
+        ] {
+            let p = dir.join(name);
+            if !p.is_file() {
+                continue;
+            }
+            found += 1;
+            let pack = IrisPack::load_zip(&p).unwrap_or_else(|| panic!("failed to load {name}"));
+            assert!(!pack.profiles.is_empty(), "{name} should have real profiles");
+            assert!(!pack.passes.is_empty(), "{name} should discover real world0 passes");
+            assert!(
+                pack.passes.iter().any(|x| x.name == "final"),
+                "{name} should discover final pass"
+            );
+            assert!(
+                !pack.options.is_empty(),
+                "{name} should extract real options"
+            );
+            eprintln!(
+                "[IrisReal] {name}: {} | profiles={} | screens={} | textures={} | vars={} | final={:?}",
+                pack.summary_line(),
+                pack.profiles
+                    .iter()
+                    .map(|pr| pr.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                pack.screens.len(),
+                pack.custom_textures.len(),
+                pack.custom_variables.len(),
+                pack.passes.iter().find(|x| x.name == "final"),
+            );
+        }
+        if found > 0 {
+            assert_eq!(found, 3, "expected all 3 downloaded shaderpacks when folder exists");
+        }
     }
 }
