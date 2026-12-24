@@ -596,8 +596,9 @@ fn field_at(p: vec2<f32>) -> vec4<f32> {
     let step_uv = 1.0 / cam.fog_info.xy;
     let uv = p * step_uv;
     let mid = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0);
-    let edge = smoothstep(0.12, 1.0, mid.b);
-    let opacity = smoothstep(0.10, 0.52, mid.b);
+    // Wider, smoother border rolloff so the map edge dissolves gracefully into the infinite horizon.
+    let edge = smoothstep(0.02, 1.0, mid.b);
+    let opacity = smoothstep(0.01, 0.44, mid.b);
     if cam.fog_info.z < 0.0 { return vec4<f32>(1.0, 1.0, edge, opacity); }
     if cell.g < 0.5 { return vec4<f32>(0.0, 0.0, edge, opacity); }
 
@@ -627,11 +628,28 @@ fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
     let memory = mix(vec3<f32>(grey), rgb, 0.28) * vec3<f32>(0.20,0.23,0.29)
         + dark * 0.45;
     let local = mix(dark, mix(memory, rgb, field.x), field.y);
-    var haze = mix(vec3<f32>(0.04,0.06,0.10), vec3<f32>(0.26,0.30,0.34), day);
-    if snow { haze = mix(haze, vec3<f32>(0.42,0.48,0.54), day); }
-    if desert { haze = mix(haze, vec3<f32>(0.44,0.36,0.26), day); }
-    if lunar { haze = vec3<f32>(0.015,0.02,0.05); }
-    return mix(haze * (0.88 + bank * 0.12), local, field.z);
+
+    // Infinite-horizon atmospheric dissolve at the playable map border:
+    // blends smoothly into the live time-of-day/weather horizon sky radiance along the
+    // actual view azimuth instead of a harsh boxy grey/black fog wall.
+    let to_p = p - cam.water_eye.xz;
+    let dist_xz = max(length(to_p), 0.001);
+    let horiz_dir = normalize(vec3<f32>(to_p.x, dist_xz * 0.055, to_p.y));
+    var horizon_col: vec3<f32>;
+    if cam.mc_fx.w > 0.5 {
+        horizon_col = clamp(mc_sky_radiance_ex(horiz_dir, 0), vec3<f32>(0.0), vec3<f32>(1.15));
+    } else {
+        var h_day = vec3<f32>(0.76, 0.84, 0.90);
+        if snow { h_day = vec3<f32>(0.84, 0.90, 0.96); }
+        if desert { h_day = vec3<f32>(0.92, 0.80, 0.64); }
+        horizon_col = mix(vec3<f32>(0.06, 0.09, 0.16), h_day, day);
+        if lunar { horizon_col = vec3<f32>(0.015, 0.020, 0.048); }
+    }
+    let border_fade = smoothstep(0.0, 1.0, pow(clamp(field.z, 0.0, 1.0), 0.68));
+    // Subtle mid-distance aerial perspective veil before reaching the edge so terrain
+    // glides naturally into the horizon instead of stopping abruptly.
+    let aerial_veil = (1.0 - border_fade) * 0.25;
+    return mix(horizon_col, mix(local, horizon_col, aerial_veil), border_fade);
 }
 
 // World VFX use exact visibility. The HUD and the held weapon have their

@@ -205,6 +205,19 @@ fn standard_iris_uniform_expr(name: &str) -> Option<&'static str> {
         "gbufferPreviousProjection" => Some("_iris_u.gbuffer_previous_projection"),
         "shadowModelView" => Some("_iris_u.shadow_model_view"),
         "shadowProjection" => Some("_iris_u.shadow_projection"),
+        // Widely used OptiFine/Iris aliases mapped cleanly onto our ABI.
+        "timeAngle" => Some("_iris_u.world_clock.z"),
+        "timeBrightness" => Some("clamp(sin(_iris_u.world_clock.z * 6.2831853), 0.0, 1.0)"),
+        "rainFactor" => Some("_iris_u.climate.y"),
+        "eyeAltitude" => Some("_iris_u.camera_position.y"),
+        "blindness" => Some("0.0"),
+        "blindFactor" => Some("0.0"),
+        "darknessFactor" => Some("0.0"),
+        "darknessLightFactor" => Some("0.0"),
+        "screenBrightness" => Some("1.0"),
+        "isEyeInWater" => Some("0"),
+        "eyeBrightness" => Some("ivec2(240, 240)"),
+        "eyeBrightnessSmooth" => Some("ivec2(240, 240)"),
         _ => None,
     }
 }
@@ -265,7 +278,8 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     let mut next_out_loc: u32 = 0;
     let mut uniform_aliases: Vec<(String, String)> = Vec::new();
     let mut sampler_decls: Vec<String> = Vec::new();
-    let mut sampler_ctors: Vec<(String, String)> = Vec::new();
+    let mut sampler_tex_renames: Vec<(String, String)> = Vec::new();
+    let mut mapped_names_set: BTreeSet<String> = BTreeSet::new();
 
     // Detect legacy built-in fragment outputs before transforming.
     let uses_frag_color = raw.contains("gl_FragColor");
@@ -309,14 +323,13 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
                     .filter(|n| !n.is_empty())
                     .collect();
                 if is_sampler_type(ty) {
-                    let (tex_ty, ctor_ty) = match ty {
-                        "sampler2DShadow" => ("texture2D", "sampler2DShadow"),
-                        "sampler3D" => ("texture3D", "sampler3D"),
-                        "samplerCube" => ("textureCube", "samplerCube"),
-                        "isampler2D" => ("itexture2D", "isampler2D"),
-                        "usampler2D" => ("utexture2D", "usampler2D"),
-                        "sampler2DArray" => ("texture2DArray", "sampler2DArray"),
-                        _ => ("texture2D", "sampler2D"),
+                    let tex_ty = match ty {
+                        "sampler3D" => "texture3D",
+                        "samplerCube" => "textureCube",
+                        "isampler2D" => "itexture2D",
+                        "usampler2D" => "utexture2D",
+                        "sampler2DArray" => "texture2DArray",
+                        _ => "texture2D",
                     };
                     for name in names {
                         let b = *texture_by_name.entry(name.to_string()).or_insert_with(|| {
@@ -329,14 +342,12 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
                         sampler_decls.push(format!(
                             "layout(set = 0, binding = {b}) uniform {tex_ty} {tex_ident};"
                         ));
-                        sampler_ctors.push((
-                            name.to_string(),
-                            format!("{ctor_ty}({tex_ident}, _iris_sampler)"),
-                        ));
+                        sampler_tex_renames.push((name.to_string(), tex_ident));
                     }
                     continue;
                 }
                 for name in names {
+                    mapped_names_set.insert(name.to_string());
                     if let Some(expr) = standard_iris_uniform_expr(name) {
                         mapped_uniforms.insert(name.to_string());
                         uniform_aliases.push((name.to_string(), expr.to_string()));
@@ -450,6 +461,7 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     out.push_str("} _iris_u;\n");
     out.push_str("layout(set = 0, binding = 1) uniform sampler _iris_sampler;\n");
     out.push_str("const float MC_HAND_DEPTH = 0.125;\n");
+    out.push_str("float modf(float x, out float i) { i = trunc(x); return x - i; }\n");
 
     for decl in &sampler_decls {
         out.push_str(decl);
@@ -473,16 +485,86 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         ));
     }
 
-    // Track sampler-name replacement safely: never rewrite a function parameter declaration
-    // like `vec3 bicubic(sampler2D colortex0, vec2 uv)` or `#define` lines.
-    // Also always run so Photon-style `sampler` parameter names are renamed cleanly.
+    // Hoist non-const global initializers that reference mapped uniforms (e.g. `float pw = 1.0 / viewWidth;`)
+    // into the start of `void main()` so `naga::front::glsl` never emits top-level `LocalVariable`s.
+    let mut hoisted_inits: Vec<String> = Vec::new();
+    let mut final_body: Vec<String> = Vec::with_capacity(body_lines.len());
+    let mut brace_depth: i32 = 0;
+    let mut in_main_open = false;
+    let mut pending_global_decl = false;
+    let mut pending_stmt = String::new();
     for line in body_lines {
-        let rewritten = if line.trim_start().starts_with('#') {
-            line
+        let code_part = line.split("//").next().unwrap_or("");
+        let t = code_part.trim();
+        let line_processed = if t.starts_with('#') {
+            line.clone()
         } else {
-            replace_sampler_uses(&line, &sampler_ctors)
+            let mut l = replace_sampler_params_and_uses(&line, &sampler_tex_renames);
+            l = wrap_texture_builtin_args(&l);
+            l
         };
-        out.push_str(&rewritten);
+
+        // Track brace depth before deciding whether this is a top-level initializer.
+        let prev_depth = brace_depth;
+        if prev_depth == 0
+            && !t.starts_with('#')
+            && !t.starts_with("const ")
+            && !t.starts_with("layout")
+            && !t.starts_with("in ")
+            && !t.starts_with("out ")
+            && !t.starts_with("uniform ")
+            && !t.starts_with("struct ")
+            && (pending_global_decl || is_global_var_init_candidate(t))
+        {
+            pending_stmt.push_str(&line_processed);
+            pending_stmt.push('\n');
+            if t.ends_with(';') {
+                let stmt = std::mem::take(&mut pending_stmt);
+                pending_global_decl = false;
+                if stmt_refs_any_ident(&stmt, &mapped_names_set)
+                    && let Some((lhs_decl, rhs_expr, var_name)) = split_var_init(&stmt)
+                {
+                    warnings.insert(format!("hoisted global init `{var_name}` into `main()`"));
+                    mapped_names_set.insert(var_name.clone());
+                    final_body.push(format!("{lhs_decl};"));
+                    hoisted_inits.push(format!("{var_name} = {rhs_expr};"));
+                    continue;
+                }
+                final_body.push(stmt.trim_end().to_string());
+                continue;
+            }
+            pending_global_decl = true;
+            continue;
+        }
+
+        final_body.push(line_processed);
+        if prev_depth == 0 && t.contains("void main") && t.contains('{') {
+            in_main_open = true;
+        } else if prev_depth == 0 && t == "{" && final_body.len() >= 2 {
+            let prev = final_body[final_body.len() - 2].trim();
+            if prev.starts_with("void main") {
+                in_main_open = true;
+            }
+        }
+        if in_main_open && !hoisted_inits.is_empty() {
+            for init in hoisted_inits.drain(..) {
+                final_body.push(format!("    {init}"));
+            }
+            in_main_open = false;
+        }
+        for ch in code_part.bytes() {
+            if ch == b'{' {
+                brace_depth += 1;
+            } else if ch == b'}' {
+                brace_depth = (brace_depth - 1).max(0);
+            }
+        }
+    }
+    if !pending_stmt.is_empty() {
+        final_body.push(pending_stmt.trim_end().to_string());
+    }
+    for line in final_body {
+        out.push_str(&line);
         out.push('\n');
     }
 
@@ -497,17 +579,15 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     }
 }
 
-/// Replace standalone sampler uniform references with Vulkan `sampler2D(tex, sampler)`
-/// constructors while leaving parameter declarations (`sampler2D tex`) and struct fields
-/// (`.colortex0`) untouched. Also renames Photon-style parameter name `sampler` (which is a
-/// reserved type keyword in Vulkan GLSL 450) to `_iris_fn_samp`.
-fn replace_sampler_uses(line: &str, ctors: &[(String, String)]) -> String {
+/// Rewrite `sampler2D` parameter/type tokens to Vulkan `texture2D`, rename Photon-style
+/// parameter name `sampler` -> `_iris_fn_samp`, and rename global sampler uniform uses
+/// (e.g. `colortex0` -> `_iris_tex_colortex0`).
+fn replace_sampler_params_and_uses(line: &str, renames: &[(String, String)]) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 32);
     let mut i = 0;
     let mut prev_ident = String::new();
     while i < bytes.len() {
-        // Skip line comments verbatim.
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             out.push_str(&line[i..]);
             break;
@@ -520,14 +600,26 @@ fn replace_sampler_uses(line: &str, ctors: &[(String, String)]) -> String {
             }
             let ident = &line[start..i];
             let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
-            let is_decl_after_type = is_sampler_type(&prev_ident);
-            if !preceded_by_dot && ident == "sampler" && prev_ident != "uniform" {
+            if !preceded_by_dot && ident == "sampler2D" {
+                out.push_str("texture2D");
+            } else if !preceded_by_dot && ident == "sampler2DShadow" {
+                out.push_str("texture2D");
+            } else if !preceded_by_dot && ident == "sampler3D" {
+                out.push_str("texture3D");
+            } else if !preceded_by_dot && ident == "samplerCube" {
+                out.push_str("textureCube");
+            } else if !preceded_by_dot && ident == "isampler2D" {
+                out.push_str("itexture2D");
+            } else if !preceded_by_dot && ident == "usampler2D" {
+                out.push_str("utexture2D");
+            } else if !preceded_by_dot && ident == "sampler" && prev_ident != "uniform" {
                 out.push_str("_iris_fn_samp");
             } else if !preceded_by_dot
-                && !is_decl_after_type
-                && let Some((_, ctor)) = ctors.iter().find(|(n, _)| n == ident)
+                && !is_sampler_type(&prev_ident)
+                && !matches!(prev_ident.as_str(), "texture2D" | "texture3D" | "textureCube")
+                && let Some((_, renamed)) = renames.iter().find(|(n, _)| n == ident)
             {
-                out.push_str(ctor);
+                out.push_str(renamed);
             } else {
                 out.push_str(ident);
             }
@@ -542,6 +634,117 @@ fn replace_sampler_uses(line: &str, ctors: &[(String, String)]) -> String {
         }
     }
     out
+}
+
+/// Wrap the first argument of GLSL texture built-ins (`texture`, `textureLod`,
+/// `textureGrad`, `texelFetch`, `textureSize`) with `sampler2D(arg, _iris_sampler)`
+/// (except `textureSize` which expects the texture object itself in Vulkan GLSL).
+fn wrap_texture_builtin_args(line: &str) -> String {
+    const BUILTINS: &[&str] = &["texture(", "textureLod(", "textureGrad(", "texelFetch("];
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut rest = line;
+    while !rest.is_empty() {
+        let mut best: Option<(usize, &str)> = None;
+        for &bi in BUILTINS {
+            if let Some(pos) = rest.find(bi) {
+                // Ensure whole identifier match (not `mytexture(` or `sub_texture(`).
+                let ok_prev = pos == 0
+                    || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && rest.as_bytes()[pos - 1] != b'_';
+                if ok_prev && best.is_none_or(|(bp, _)| pos < bp) {
+                    best = Some((pos, bi));
+                }
+            }
+        }
+        let Some((pos, bi)) = best else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos + bi.len()]);
+        let after = &rest[pos + bi.len()..];
+        let trimmed = after.trim_start();
+        if trimmed.starts_with("sampler2D(")
+            || trimmed.starts_with("sampler3D(")
+            || trimmed.starts_with("samplerCube(")
+            || trimmed.starts_with("isampler2D(")
+            || trimmed.starts_with("usampler2D(")
+        {
+            rest = after;
+            continue;
+        }
+        // Find the comma ending the first argument at nesting depth 0.
+        let mut depth = 0usize;
+        let mut comma_idx = None;
+        for (idx, ch) in after.bytes().enumerate() {
+            match ch {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => {
+                    comma_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ci) = comma_idx {
+            let arg = after[..ci].trim();
+            if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                out.push_str(&format!("sampler2D({arg}, _iris_sampler)"));
+                rest = &after[ci..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
+fn is_global_var_init_candidate(t: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "float ", "int ", "uint ", "bool ", "vec2 ", "vec3 ", "vec4 ", "ivec2 ", "ivec3 ",
+        "ivec4 ", "mat2 ", "mat3 ", "mat4 ",
+    ];
+    TYPES.iter().any(|p| t.starts_with(p)) && t.contains('=') && !t.contains('{')
+}
+
+fn stmt_refs_any_ident(stmt: &str, idents: &BTreeSet<String>) -> bool {
+    let bytes = stmt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if idents.contains(&stmt[start..i]) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn split_var_init(stmt: &str) -> Option<(String, String, String)> {
+    let clean = stmt.trim().strip_suffix(';')?;
+    let (lhs, rhs) = clean.split_once('=')?;
+    let lhs_t = lhs.trim();
+    let rhs_t = rhs.trim();
+    if lhs_t.contains(',') {
+        return None;
+    }
+    let var_name = if let Some(br) = lhs_t.find('[') {
+        lhs_t[..br].split_whitespace().last()?
+    } else {
+        lhs_t.split_whitespace().last()?
+    };
+    Some((lhs_t.to_string(), rhs_t.to_string(), var_name.to_string()))
 }
 
 fn strip_in_decl(tline: &str) -> Option<&str> {
@@ -653,9 +856,13 @@ void main() {
             return;
         }
         let targets = [
+            ("photon_v1.4.zip", &["final", "composite14"][..]),
+            ("Solas_Shader_V3.10.zip", &["final", "composite5"][..]),
+            ("Bliss_v2.1.2.zip", &["final", "composite5"][..]),
+            ("MakeUp-UltraFast-9.6b.zip", &["final", "composite5"][..]),
+            ("superDuperVanilla.zip", &["final", "composite5"][..]),
             ("BSL_v8.2.09.zip", &["final", "composite5"][..]),
             ("ComplementaryUnbound_r5.3.zip", &["final", "composite5"][..]),
-            ("photon_v1.2a.zip", &["final", "composite14"][..]),
         ];
         for (zip_name, passes) in targets {
             let p = dir.join(zip_name);

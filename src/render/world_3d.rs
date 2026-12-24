@@ -2778,6 +2778,10 @@ impl World3DRenderer {
         self.mc_shaderpacks.active_iris_pack()
     }
 
+    pub fn iris_pack_for(&self, id: &str) -> Option<&crate::render::iris_pack::IrisPack> {
+        self.mc_shaderpacks.iris_pack_for(id)
+    }
+
     pub fn active_iris_pack_mut(&mut self) -> Option<&mut crate::render::iris_pack::IrisPack> {
         self.mc_shaderpacks.active_iris_pack_mut()
     }
@@ -4135,7 +4139,7 @@ impl World3DRenderer {
                         gbuffer_projection_inverse: camera.inv_view_proj,
                         ..Default::default()
                     };
-                    ran_real_iris = rt.execute_final(
+                    ran_real_iris = rt.execute_chain(
                         device,
                         queue,
                         encoder,

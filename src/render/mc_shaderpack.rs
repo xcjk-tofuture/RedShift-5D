@@ -823,6 +823,10 @@ impl McShaderpackStore {
         self.iris_packs.get(id)
     }
 
+    pub fn iris_pack_for(&self, id: &str) -> Option<&crate::render::iris_pack::IrisPack> {
+        self.iris_packs.get(id)
+    }
+
     pub fn active_iris_pack_mut(&mut self) -> Option<&mut crate::render::iris_pack::IrisPack> {
         let id = self.active().id.clone();
         self.iris_packs.get_mut(&id)
@@ -883,14 +887,10 @@ impl McShaderpackStore {
 
     pub fn reset_active(&mut self) {
         let id = self.active().id.clone();
-        match id.as_str() {
-            "off" => *self.active_mut() = McShaderpackConfig::preset_off(),
-            "bsl" => *self.active_mut() = McShaderpackConfig::preset_bsl(),
-            "complementary" => *self.active_mut() = McShaderpackConfig::preset_complementary(),
-            "photon" => *self.active_mut() = McShaderpackConfig::preset_photon(),
-            "sildurs" => *self.active_mut() = McShaderpackConfig::preset_sildurs(),
-            "seus" => *self.active_mut() = McShaderpackConfig::preset_seus(),
-            _ => self.reload_external(),
+        if id == "off" {
+            *self.active_mut() = McShaderpackConfig::preset_off();
+        } else {
+            self.reload_external();
         }
     }
 
@@ -976,20 +976,25 @@ impl McShaderpackStore {
             .packs
             .iter()
             .position(|p| p.id == active_id)
-            .unwrap_or(1.min(self.packs.len().saturating_sub(1)));
+            .unwrap_or_else(|| {
+                // Prefer the first real localized (`zh_CN.lang`) pack if present, else first loaded pack.
+                self.packs
+                    .iter()
+                    .position(|p| {
+                        self.iris_packs
+                            .get(&p.id)
+                            .is_some_and(|ip| ip.has_zh_cn())
+                    })
+                    .unwrap_or(1.min(self.packs.len().saturating_sub(1)))
+            });
         self.last_dir_sig = compute_roots_signature(&self.roots);
     }
 }
 
 fn builtin_presets() -> Vec<McShaderpackConfig> {
-    vec![
-        McShaderpackConfig::preset_off(),
-        McShaderpackConfig::preset_bsl(),
-        McShaderpackConfig::preset_complementary(),
-        McShaderpackConfig::preset_photon(),
-        McShaderpackConfig::preset_sildurs(),
-        McShaderpackConfig::preset_seus(),
-    ]
+    // Only keep "Off (Vanilla)" as built-in; all shaderpacks must be real `.zip` / folder
+    // packs loaded from `shaderpacks/` (with no fabricated fake presets).
+    vec![McShaderpackConfig::preset_off()]
 }
 
 fn compute_roots_signature(roots: &[PathBuf]) -> u64 {

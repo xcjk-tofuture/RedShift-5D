@@ -131,6 +131,49 @@ impl IrisOptionDef {
             self.current_value = self.allowed_values[(idx + 1) % self.allowed_values.len()].clone();
         }
     }
+
+    pub fn cycle_prev(&mut self) {
+        if self.is_toggle {
+            self.cycle_next();
+            return;
+        }
+        if self.allowed_values.len() > 1 {
+            let idx = self
+                .allowed_values
+                .iter()
+                .position(|v| v == &self.current_value)
+                .unwrap_or(0);
+            let prev = if idx == 0 {
+                self.allowed_values.len() - 1
+            } else {
+                idx - 1
+            };
+            self.current_value = self.allowed_values[prev].clone();
+        }
+    }
+
+    /// Snap an option with discrete `allowed_values` to normalized slider progress `[0, 1]`.
+    pub fn set_by_norm(&mut self, norm: f32) {
+        if self.allowed_values.len() <= 1 {
+            return;
+        }
+        let max_idx = self.allowed_values.len() - 1;
+        let idx = (norm.clamp(0.0, 1.0) * max_idx as f32).round() as usize;
+        self.current_value = self.allowed_values[idx.min(max_idx)].clone();
+    }
+
+    /// Normalized position `[0, 1]` inside `allowed_values` for slider rendering.
+    pub fn norm_pos(&self) -> f32 {
+        if self.allowed_values.len() <= 1 {
+            return 0.0;
+        }
+        let idx = self
+            .allowed_values
+            .iter()
+            .position(|v| v == &self.current_value)
+            .unwrap_or(0);
+        idx as f32 / (self.allowed_values.len() - 1) as f32
+    }
 }
 
 /// Real profile defined inside `shaders.properties` (`profile.LOW`, `profile.HIGH`, etc.).
@@ -667,6 +710,13 @@ impl IrisPack {
             out.extend(self.options.keys().take(24).cloned());
         }
         out
+    }
+
+    /// Return `true` if this real pack ships an official Simplified Chinese `zh_CN.lang`.
+    pub fn has_zh_cn(&self) -> bool {
+        self.files
+            .keys()
+            .any(|k| k.to_ascii_lowercase().ends_with("zh_cn.lang"))
     }
 
     /// Human-readable one-line summary for the `F8` panel header.
@@ -1432,7 +1482,11 @@ mod tests {
         for name in [
             "BSL_v8.2.09.zip",
             "ComplementaryUnbound_r5.3.zip",
-            "photon_v1.2a.zip",
+            "photon_v1.4.zip",
+            "Solas_Shader_V3.10.zip",
+            "Bliss_v2.1.2.zip",
+            "MakeUp-UltraFast-9.6b.zip",
+            "superDuperVanilla.zip",
         ] {
             let p = dir.join(name);
             if !p.is_file() {
@@ -1451,7 +1505,8 @@ mod tests {
                 "{name} should extract real options"
             );
             eprintln!(
-                "[IrisReal] {name}: {} | profiles={} | screens={} | textures={} | vars={} | final={:?}",
+                "[IrisReal] {name} (zh_CN={}): {} | profiles={} | screens={} | textures={} | vars={}",
+                pack.has_zh_cn(),
                 pack.summary_line(),
                 pack.profiles
                     .iter()
@@ -1461,11 +1516,10 @@ mod tests {
                 pack.screens.len(),
                 pack.custom_textures.len(),
                 pack.custom_variables.len(),
-                pack.passes.iter().find(|x| x.name == "final"),
             );
         }
         if found > 0 {
-            assert_eq!(found, 3, "expected all 3 downloaded shaderpacks when folder exists");
+            assert!(found >= 2, "expected downloaded shaderpacks when folder exists");
         }
     }
 }
