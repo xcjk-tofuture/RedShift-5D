@@ -277,6 +277,11 @@ impl McPostProcessor {
         (&t.scene_view, &t.scene_depth_view)
     }
 
+    /// Return the render target surface format configured on this post-processor.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
     /// Return the current offscreen `(scene_color_view, scene_depth_view)`.
     pub fn scene_views(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
         self.targets

@@ -403,6 +403,38 @@ fn cursor_native_px(state: &AppState) -> [f32; 2] {
     ])
 }
 
+/// Handle mouse wheel scrolling while the `F8` shader settings page is open.
+pub(crate) fn handle_wheel(state: &mut AppState, lines: f32) -> bool {
+    if !is_open(state) {
+        return false;
+    }
+    let has_iris = state
+        .renderer
+        .world_3d_renderer
+        .as_ref()
+        .is_some_and(|w| w.active_iris_pack().is_some());
+    if !has_iris {
+        return true;
+    }
+    let cur_screen = state.match_state.input.camera_3d.mc_shader_iris_screen.clone();
+    let total = state
+        .renderer
+        .world_3d_renderer
+        .as_ref()
+        .and_then(|w| w.active_iris_pack())
+        .map_or(0, |ip| ip.visible_entries(cur_screen.as_deref()).len());
+    let max_visible = 12usize;
+    let max_scroll = total.saturating_sub(max_visible);
+    let scroll = &mut state.match_state.input.camera_3d.mc_shader_iris_scroll;
+    if lines > 0.0 {
+        *scroll = scroll.saturating_sub(2);
+    } else if lines < 0.0 {
+        *scroll = (*scroll + 2).min(max_scroll);
+    }
+    state.platform.window.request_redraw();
+    true
+}
+
 /// Handle pointer button events while the shader settings page is open.
 pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
     if !is_open(state) {
@@ -452,11 +484,14 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
     }
     for (idx, r) in &layout.pack_rects {
         if r.contains(mx, my) {
+            state.match_state.input.camera_3d.mc_shader_iris_screen = None;
+            state.match_state.input.camera_3d.mc_shader_iris_scroll = 0;
             let msg = state
                 .renderer
                 .world_3d_renderer
                 .as_mut()
                 .map(|w| {
+                    w.bump_iris_revision();
                     let p = w.select_mc_shaderpack(*idx);
                     if p.enabled {
                         format!("MC 光影: {}", p.display_name)
@@ -497,22 +532,46 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
         .as_ref()
         .is_some_and(|w| w.active_iris_pack().is_some());
     if has_iris {
+        let cur_screen = state.match_state.input.camera_3d.mc_shader_iris_screen.clone();
+        let scroll = state.match_state.input.camera_3d.mc_shader_iris_scroll;
         for (row_idx, (_, row_r, _)) in layout.controls.iter().enumerate() {
             if !row_r.contains(mx, my) {
                 continue;
             }
-            if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut()
-                && let Some(ip) = world_3d.active_iris_pack_mut()
-            {
-                if row_idx == 0 {
-                    ip.cycle_profile();
-                } else {
-                    let vis = ip.visible_options(None);
-                    if let Some(opt_name) = vis.get(row_idx - 1).cloned()
-                        && let Some(opt) = ip.options.get_mut(&opt_name)
-                    {
-                        opt.cycle_next();
+            if row_idx == 0 {
+                if cur_screen.is_some() {
+                    state.match_state.input.camera_3d.mc_shader_iris_screen = None;
+                    state.match_state.input.camera_3d.mc_shader_iris_scroll = 0;
+                } else if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                    if let Some(ip) = world_3d.active_iris_pack_mut() {
+                        ip.cycle_profile();
                     }
+                    world_3d.bump_iris_revision();
+                }
+            } else if row_idx < layout.controls.len().saturating_sub(2) {
+                let entry_idx = scroll + (row_idx - 1);
+                let clicked_entry = state
+                    .renderer
+                    .world_3d_renderer
+                    .as_ref()
+                    .and_then(|w| w.active_iris_pack())
+                    .and_then(|ip| ip.visible_entries(cur_screen.as_deref()).get(entry_idx).cloned());
+                match clicked_entry {
+                    Some(crate::render::iris_pack::IrisMenuEntry::Subscreen { name, .. }) => {
+                        state.match_state.input.camera_3d.mc_shader_iris_screen = Some(name);
+                        state.match_state.input.camera_3d.mc_shader_iris_scroll = 0;
+                    }
+                    Some(crate::render::iris_pack::IrisMenuEntry::Option(opt_name)) => {
+                        if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                            if let Some(ip) = world_3d.active_iris_pack_mut()
+                                && let Some(opt) = ip.options.get_mut(&opt_name)
+                            {
+                                opt.cycle_next();
+                            }
+                            world_3d.bump_iris_revision();
+                        }
+                    }
+                    None => {}
                 }
             }
             state.platform.window.request_redraw();
@@ -858,46 +917,61 @@ pub(crate) fn draw(
     let iris_active = world_3d.active_iris_pack().cloned();
     if let Some(ref ip) = iris_active {
         // Real unmodified Iris/OptiFine `.zip` dynamic menu (verbatim from shaders.properties + lang/*.lang)
-        let vis = ip.visible_options(None);
+        let cur_screen = state.match_state.input.camera_3d.mc_shader_iris_screen.clone();
+        let scroll = state.match_state.input.camera_3d.mc_shader_iris_scroll;
+        let entries = ip.visible_entries(cur_screen.as_deref());
+        let status_line = world_3d
+            .iris_runtime()
+            .map(|rt| {
+                let first = rt
+                    .statuses()
+                    .iter()
+                    .map(|s| format!("{}: {}", s.pass_name, if s.ok { "OK" } else { "ERR" }))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if first.is_empty() {
+                    rt.status_summary()
+                } else {
+                    format!("{} | {first}", rt.status_summary())
+                }
+            })
+            .unwrap_or_else(|| "真实 GLSL 运行时待首帧编译".to_string());
+        let status_detail = world_3d
+            .iris_runtime()
+            .and_then(|rt| rt.statuses().first())
+            .map(|s| s.detail.clone())
+            .unwrap_or_else(|| ip.summary_line());
+        let last_row = layout.controls.len().saturating_sub(1);
+        let second_last_row = layout.controls.len().saturating_sub(2);
         for (row_idx, (_, row_r, track_r)) in layout.controls.iter().enumerate() {
             let mid = row_r.y + row_r.h * 0.5;
             let hover = row_r.contains(mx, my);
-            if hover {
+            if hover && row_idx < second_last_row {
                 rect(*row_r, [0.10, 0.17, 0.24], 0.55);
             }
             if row_idx == 0 {
-                let prof = ip.active_profile.as_deref().unwrap_or("默认");
-                label(
-                    "原包档位 (Profile)",
-                    row_r.x + 4.0 * unit,
-                    mid,
-                    track_r.x - row_r.x - 8.0 * unit,
-                    0.49,
-                    plain,
-                );
-                let pill = Rect {
-                    x: track_r.x,
-                    y: track_r.y - 1.0,
-                    w: track_r.w + 86.0 * unit,
-                    h: track_r.h + 2.0,
-                };
-                rect(pill, [0.14, 0.34, 0.44], 0.95);
-                label(
-                    &format!("◄  {}  ►", prof),
-                    pill.x + 12.0 * unit,
-                    mid,
-                    pill.w - 20.0 * unit,
-                    0.49,
-                    accent,
-                );
-            } else if row_idx - 1 < vis.len() {
-                if let Some(opt) = ip.options.get(&vis[row_idx - 1]) {
+                if let Some(ref scr_name) = cur_screen {
+                    let scr_label = ip
+                        .screens
+                        .get(scr_name)
+                        .map(|s| s.label.as_str())
+                        .unwrap_or(scr_name.as_str());
                     label(
-                        &opt.label,
+                        &format!("◄ 返回上级   [{scr_label}]  (滚轮翻页)"),
+                        row_r.x + 4.0 * unit,
+                        mid,
+                        row_r.w - 8.0 * unit,
+                        0.49,
+                        accent,
+                    );
+                } else {
+                    let prof = ip.active_profile.as_deref().unwrap_or("默认");
+                    label(
+                        "原包档位 (Profile)",
                         row_r.x + 4.0 * unit,
                         mid,
                         track_r.x - row_r.x - 8.0 * unit,
-                        0.48,
+                        0.49,
                         plain,
                     );
                     let pill = Rect {
@@ -906,23 +980,94 @@ pub(crate) fn draw(
                         w: track_r.w + 86.0 * unit,
                         h: track_r.h + 2.0,
                     };
-                    rect(pill, [0.11, 0.22, 0.30], 0.95);
+                    rect(pill, [0.14, 0.34, 0.44], 0.95);
                     label(
-                        &opt.display_value(&ip.lang),
+                        &format!("◄  {}  ►", prof),
                         pill.x + 12.0 * unit,
                         mid,
                         pill.w - 20.0 * unit,
-                        0.48,
-                        amber,
+                        0.49,
+                        accent,
                     );
                 }
-            } else if row_idx == layout.controls.len() - 1 {
+            } else if row_idx < second_last_row {
+                let entry_idx = scroll + (row_idx - 1);
+                if let Some(entry) = entries.get(entry_idx) {
+                    let pill = Rect {
+                        x: track_r.x,
+                        y: track_r.y - 1.0,
+                        w: track_r.w + 86.0 * unit,
+                        h: track_r.h + 2.0,
+                    };
+                    match entry {
+                        crate::render::iris_pack::IrisMenuEntry::Subscreen { label: slbl, .. } => {
+                            label(
+                                &format!("▸ {slbl}"),
+                                row_r.x + 4.0 * unit,
+                                mid,
+                                track_r.x - row_r.x - 8.0 * unit,
+                                0.48,
+                                accent,
+                            );
+                            rect(pill, [0.10, 0.24, 0.36], 0.95);
+                            label(
+                                "进入子菜单 ›",
+                                pill.x + 12.0 * unit,
+                                mid,
+                                pill.w - 20.0 * unit,
+                                0.47,
+                                accent,
+                            );
+                        }
+                        crate::render::iris_pack::IrisMenuEntry::Option(opt_name) => {
+                            if let Some(opt) = ip.options.get(opt_name) {
+                                label(
+                                    &opt.label,
+                                    row_r.x + 4.0 * unit,
+                                    mid,
+                                    track_r.x - row_r.x - 8.0 * unit,
+                                    0.48,
+                                    plain,
+                                );
+                                rect(pill, [0.11, 0.22, 0.30], 0.95);
+                                label(
+                                    &opt.display_value(&ip.lang),
+                                    pill.x + 12.0 * unit,
+                                    mid,
+                                    pill.w - 20.0 * unit,
+                                    0.48,
+                                    amber,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if row_idx == second_last_row {
+                let page_note = if entries.len() > second_last_row.saturating_sub(1) {
+                    format!(
+                        "{status_line}  [{}-{} / {}]",
+                        scroll + 1,
+                        (scroll + second_last_row.saturating_sub(1)).min(entries.len()),
+                        entries.len()
+                    )
+                } else {
+                    status_line.clone()
+                };
                 label(
-                    &ip.summary_line(),
+                    &page_note,
                     row_r.x + 4.0 * unit,
                     mid,
                     row_r.w - 8.0 * unit,
-                    0.44,
+                    0.43,
+                    accent,
+                );
+            } else if row_idx == last_row {
+                label(
+                    &status_detail,
+                    row_r.x + 4.0 * unit,
+                    mid,
+                    row_r.w - 8.0 * unit,
+                    0.41,
                     muted,
                 );
             }

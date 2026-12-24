@@ -2006,6 +2006,9 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y as f32 / 30.0).clamp(-3.0, 3.0),
                 };
+                if crate::app::presentation::mc_shader_ui::handle_wheel(state, lines) {
+                    return;
+                }
                 Self::route_input(state, Input::Wheel(lines));
             }
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]

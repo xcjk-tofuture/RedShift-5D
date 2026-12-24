@@ -198,6 +198,15 @@ pub struct IrisPack {
     pub custom_variables: Vec<(String, String)>,
 }
 
+/// Entry displayed inside a real `shaders.properties` screen / subscreen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IrisMenuEntry {
+    /// Subscreen button (`[SKY]` -> `screen_name = "SKY"`, `label = lang["screen.SKY"]`).
+    Subscreen { name: String, label: String },
+    /// Real option defined in the pack's GLSL files (`#define NAME ...`).
+    Option(String),
+}
+
 impl IrisPack {
     /// Load a real unmodified `.zip` shaderpack file.
     pub fn load_zip(path: &Path) -> Option<Self> {
@@ -429,27 +438,34 @@ impl IrisPack {
 
         for line in text.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("#ifdef ") {
+            // Strip inline `//` comments when checking preprocessor control keywords
+            // so `#else // foo` and `#endif // bar` are matched cleanly.
+            let pp_head = trimmed.split("//").next().unwrap_or("").trim();
+            if let Some(rest) = pp_head.strip_prefix("#ifdef").filter(|r| r.starts_with(char::is_whitespace)) {
                 let sym = rest.split_whitespace().next().unwrap_or("");
                 let parent = is_active(&cond_stack);
                 let taken = parent && defs.contains_key(sym);
                 cond_stack.push((parent, taken, taken));
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("#ifndef ") {
+            if let Some(rest) = pp_head.strip_prefix("#ifndef").filter(|r| r.starts_with(char::is_whitespace)) {
                 let sym = rest.split_whitespace().next().unwrap_or("");
                 let parent = is_active(&cond_stack);
                 let taken = parent && !defs.contains_key(sym);
                 cond_stack.push((parent, taken, taken));
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("#if ") {
+            if let Some(rest) = pp_head.strip_prefix("#if").filter(|r| {
+                r.starts_with(char::is_whitespace) || r.starts_with('(')
+            }) {
                 let parent = is_active(&cond_stack);
                 let taken = parent && eval_pp_expr(rest, defs);
                 cond_stack.push((parent, taken, taken));
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("#elif ") {
+            if let Some(rest) = pp_head.strip_prefix("#elif").filter(|r| {
+                r.starts_with(char::is_whitespace) || r.starts_with('(')
+            }) {
                 if let Some(top) = cond_stack.last_mut() {
                     if top.0 && !top.2 {
                         let taken = eval_pp_expr(rest, defs);
@@ -461,7 +477,7 @@ impl IrisPack {
                 }
                 continue;
             }
-            if trimmed == "#else" {
+            if pp_head == "#else" {
                 if let Some(top) = cond_stack.last_mut() {
                     if top.0 && !top.2 {
                         top.1 = true;
@@ -472,7 +488,7 @@ impl IrisPack {
                 }
                 continue;
             }
-            if trimmed == "#endif" {
+            if pp_head == "#endif" {
                 cond_stack.pop();
                 continue;
             }
@@ -589,6 +605,43 @@ impl IrisPack {
             });
         }
         self.passes = passes;
+    }
+
+    /// Return ordered interactive entries (subscreens + real options) for a screen.
+    pub fn visible_entries(&self, screen_name: Option<&str>) -> Vec<IrisMenuEntry> {
+        let entries = match screen_name {
+            None => &self.root_screen_entries,
+            Some(s) => match self.screens.get(s) {
+                Some(scr) => &scr.entries,
+                None => &self.root_screen_entries,
+            },
+        };
+        let mut out = Vec::new();
+        for e in entries {
+            if e == "<empty>" || e == "<profile>" {
+                continue;
+            }
+            if let Some(sub) = e.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let label = self
+                    .screens
+                    .get(sub)
+                    .map(|s| s.label.clone())
+                    .or_else(|| self.lang.get(&format!("screen.{sub}")).cloned())
+                    .unwrap_or_else(|| sub.to_string());
+                out.push(IrisMenuEntry::Subscreen {
+                    name: sub.to_string(),
+                    label,
+                });
+                continue;
+            }
+            if self.options.contains_key(e) {
+                out.push(IrisMenuEntry::Option(e.clone()));
+            }
+        }
+        if out.is_empty() && screen_name.is_none() {
+            out.extend(self.options.keys().take(48).cloned().map(IrisMenuEntry::Option));
+        }
+        out
     }
 
     /// Return ordered visible option names for the root screen (or a named subscreen).

@@ -186,6 +186,10 @@ pub(crate) struct Camera3DState {
     /// Standalone Minecraft shaderpack settings page (`F8` toggles).
     pub(crate) mc_shader_ui_open: bool,
     pub(crate) mc_shader_drag_row: Option<usize>,
+    /// Current `shaders.properties` subscreen (`None` = root screen).
+    pub(crate) mc_shader_iris_screen: Option<String>,
+    /// Scroll offset inside a real Iris shaderpack screen.
+    pub(crate) mc_shader_iris_scroll: usize,
     pub(crate) fps_unit_owner: Option<String>,
     /// Host container id + kind when the piloted entity is garrisoned inside a building, bunker, or transport.
     pub(crate) fps_garrison_host_id: Option<u64>,
@@ -313,6 +317,8 @@ impl Default for Camera3DState {
             unit_help_open: false,
             mc_shader_ui_open: false,
             mc_shader_drag_row: None,
+            mc_shader_iris_screen: None,
+            mc_shader_iris_scroll: 0,
             fps_unit_owner: None,
             fps_garrison_host_id: None,
             fps_embarked_kind: None,

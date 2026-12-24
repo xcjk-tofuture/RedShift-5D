@@ -1,0 +1,691 @@
+//! Real Iris / OptiFine GLSL → Vulkan-GLSL 450 → Naga IR → Validated WGSL compiler.
+//!
+//! Takes the preprocessed GLSL source produced by [`crate::render::iris_pack::IrisPack`],
+//! normalizes legacy OpenGL 120/130/compatibility constructs, maps standard Iris uniforms
+//! onto the exact 16-byte-aligned [`crate::render::iris_pack::IrisUniforms`] ABI, assigns
+//! explicit Vulkan `set`/`binding`/`location` qualifiers, parses via `naga::front::glsl`,
+//! validates via `naga::valid::Validator`, and emits WGSL via `naga::back::wgsl`.
+//!
+//! Every failure, unsupported extension, or unmapped uniform is reported honestly — no
+//! silent stubs or fabricated shader outputs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use naga::ShaderStage;
+use naga::back::wgsl::{WriterFlags, write_string as write_wgsl};
+use naga::front::glsl::{Frontend as GlslFrontend, Options as GlslOptions};
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+use crate::render::iris_pack::IrisPack;
+
+/// Successfully normalized, parsed, validated, and translated Iris fragment pass.
+#[derive(Debug, Clone)]
+pub struct IrisCompiledPass {
+    pub pass_name: String,
+    pub source_file: String,
+    pub wgsl: String,
+    /// Exact `(binding_index, glsl_texture_name)` slots assigned starting at binding 1.
+    /// Note: Naga splits GLSL combined `sampler2D` at binding `b` into texture/sampler.
+    pub texture_bindings: Vec<(u32, String)>,
+    /// Input varyings declared by the fragment shader in location order.
+    pub input_locations: Vec<(u32, String, String)>,
+    /// Output targets declared by the fragment shader in location order.
+    pub output_locations: Vec<(u32, String, String)>,
+    /// Standard Iris uniforms referenced and mapped to `IrisUniforms`.
+    pub mapped_uniforms: Vec<String>,
+    /// Custom/pack-specific uniforms not yet bridged from the engine (honestly reported).
+    pub unmapped_uniforms: Vec<String>,
+    /// Non-fatal compatibility rewrites or stripped directives.
+    pub compat_warnings: Vec<String>,
+}
+
+/// Structured error emitted when a real shaderpack pass cannot yet be compiled.
+#[derive(Debug, Clone)]
+pub struct IrisCompileError {
+    pub pass_name: String,
+    pub source_file: String,
+    pub stage: &'static str,
+    pub message: String,
+    pub unmapped_uniforms: Vec<String>,
+    pub compat_warnings: Vec<String>,
+}
+
+impl std::fmt::Display for IrisCompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{} @ {} ({})] {}",
+            self.pass_name, self.source_file, self.stage, self.message
+        )
+    }
+}
+
+/// Compile a named fragment pass (e.g. `"final"`, `"composite14"`, `"composite5"`) from a
+/// loaded real [`IrisPack`] into validated WGSL.
+pub fn compile_pack_fragment_pass(
+    pack: &IrisPack,
+    pass_name: &str,
+) -> Result<IrisCompiledPass, IrisCompileError> {
+    let pass = pack
+        .passes
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(pass_name))
+        .ok_or_else(|| IrisCompileError {
+            pass_name: pass_name.to_string(),
+            source_file: String::new(),
+            stage: "lookup",
+            message: format!("pass `{pass_name}` not found in pack `{}`", pack.name),
+            unmapped_uniforms: Vec::new(),
+            compat_warnings: Vec::new(),
+        })?;
+    let fsh_path = pass.fsh_path.clone().ok_or_else(|| IrisCompileError {
+        pass_name: pass_name.to_string(),
+        source_file: String::new(),
+        stage: "lookup",
+        message: format!("pass `{pass_name}` has no fragment shader (.fsh)"),
+        unmapped_uniforms: Vec::new(),
+        compat_warnings: Vec::new(),
+    })?;
+    let preprocessed = pack.preprocess_shader(&fsh_path).ok_or_else(|| IrisCompileError {
+        pass_name: pass_name.to_string(),
+        source_file: fsh_path.clone(),
+        stage: "preprocess",
+        message: format!("failed to preprocess `{fsh_path}`"),
+        unmapped_uniforms: Vec::new(),
+        compat_warnings: Vec::new(),
+    })?;
+    compile_iris_fragment(pass_name, &fsh_path, &preprocessed)
+}
+
+/// Normalize preprocessed Iris GLSL fragment source, parse with `naga::front::glsl`,
+/// validate IR, and emit WGSL.
+pub fn compile_iris_fragment(
+    pass_name: &str,
+    source_file: &str,
+    preprocessed_glsl: &str,
+) -> Result<IrisCompiledPass, IrisCompileError> {
+    let norm = normalize_iris_fragment_glsl(preprocessed_glsl);
+
+    let mut frontend = GlslFrontend::default();
+    let opts = GlslOptions::from(ShaderStage::Fragment);
+    let module = frontend.parse(&opts, &norm.source).map_err(|errs| {
+        let mut msg = String::new();
+        for (idx, err) in errs.errors.iter().take(4).enumerate() {
+            if idx > 0 {
+                msg.push_str(" | ");
+            }
+            msg.push_str(&format!("{err}"));
+        }
+        if errs.errors.len() > 4 {
+            msg.push_str(&format!(" (+{} more)", errs.errors.len() - 4));
+        }
+        IrisCompileError {
+            pass_name: pass_name.to_string(),
+            source_file: source_file.to_string(),
+            stage: "naga-glsl-parse",
+            message: msg,
+            unmapped_uniforms: norm.unmapped_uniforms.clone(),
+            compat_warnings: norm.compat_warnings.clone(),
+        }
+    })?;
+
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|err| IrisCompileError {
+            pass_name: pass_name.to_string(),
+            source_file: source_file.to_string(),
+            stage: "naga-validate",
+            message: err.emit_to_string(&norm.source).lines().take(6).collect::<Vec<_>>().join(" | "),
+            unmapped_uniforms: norm.unmapped_uniforms.clone(),
+            compat_warnings: norm.compat_warnings.clone(),
+        })?;
+
+    let wgsl = write_wgsl(&module, &info, WriterFlags::empty()).map_err(|err| IrisCompileError {
+        pass_name: pass_name.to_string(),
+        source_file: source_file.to_string(),
+        stage: "naga-wgsl-emit",
+        message: format!("{err}"),
+        unmapped_uniforms: norm.unmapped_uniforms.clone(),
+        compat_warnings: norm.compat_warnings.clone(),
+    })?;
+
+    Ok(IrisCompiledPass {
+        pass_name: pass_name.to_string(),
+        source_file: source_file.to_string(),
+        wgsl,
+        texture_bindings: norm.texture_bindings,
+        input_locations: norm.input_locations,
+        output_locations: norm.output_locations,
+        mapped_uniforms: norm.mapped_uniforms,
+        unmapped_uniforms: norm.unmapped_uniforms,
+        compat_warnings: norm.compat_warnings,
+    })
+}
+
+struct NormalizedGlsl {
+    source: String,
+    texture_bindings: Vec<(u32, String)>,
+    input_locations: Vec<(u32, String, String)>,
+    output_locations: Vec<(u32, String, String)>,
+    mapped_uniforms: Vec<String>,
+    unmapped_uniforms: Vec<String>,
+    compat_warnings: Vec<String>,
+}
+
+/// Exact mapping from standard Iris uniform names to our `IrisUniforms` UBO block expressions.
+fn standard_iris_uniform_expr(name: &str) -> Option<&'static str> {
+    match name {
+        "viewWidth" => Some("_iris_u.viewport.x"),
+        "viewHeight" => Some("_iris_u.viewport.y"),
+        "aspectRatio" => Some("_iris_u.viewport.z"),
+        "near" => Some("_iris_u.viewport.w"),
+        "far" => Some("_iris_u.timing.x"),
+        "frameTime" => Some("_iris_u.timing.y"),
+        "frameTimeCounter" => Some("_iris_u.timing.z"),
+        "frameCounter" => Some("int(_iris_u.timing.w)"),
+        "worldTime" => Some("int(_iris_u.world_clock.x)"),
+        "worldDay" => Some("int(_iris_u.world_clock.y)"),
+        "sunAngle" => Some("_iris_u.world_clock.z"),
+        "shadowAngle" => Some("_iris_u.world_clock.w"),
+        "moonPhase" => Some("int(_iris_u.climate.x)"),
+        "rainStrength" => Some("_iris_u.climate.y"),
+        "wetness" => Some("_iris_u.climate.z"),
+        "thunderStrength" => Some("_iris_u.climate.w"),
+        "sunPosition" => Some("_iris_u.sun_position.xyz"),
+        "moonPosition" => Some("_iris_u.moon_position.xyz"),
+        "shadowLightPosition" => Some("_iris_u.shadow_light_position.xyz"),
+        "upPosition" => Some("_iris_u.up_position.xyz"),
+        "cameraPosition" => Some("_iris_u.camera_position.xyz"),
+        "previousCameraPosition" => Some("_iris_u.previous_camera_position.xyz"),
+        "gbufferModelView" => Some("_iris_u.gbuffer_model_view"),
+        "gbufferModelViewInverse" => Some("_iris_u.gbuffer_model_view_inverse"),
+        "gbufferProjection" => Some("_iris_u.gbuffer_projection"),
+        "gbufferProjectionInverse" => Some("_iris_u.gbuffer_projection_inverse"),
+        "gbufferPreviousModelView" => Some("_iris_u.gbuffer_previous_model_view"),
+        "gbufferPreviousProjection" => Some("_iris_u.gbuffer_previous_projection"),
+        "shadowModelView" => Some("_iris_u.shadow_model_view"),
+        "shadowProjection" => Some("_iris_u.shadow_projection"),
+        _ => None,
+    }
+}
+
+/// Safe zero/identity fallback for pack-specific uniforms not yet computed on CPU.
+fn default_glsl_expr(glsl_type: &str, name: &str) -> String {
+    if name == "view_pixel_size" {
+        return "vec2(1.0 / max(_iris_u.viewport.x, 1.0), 1.0 / max(_iris_u.viewport.y, 1.0))".into();
+    }
+    if name == "view_res" {
+        return "vec2(_iris_u.viewport.x, _iris_u.viewport.y)".into();
+    }
+    if name == "eye_skylight" {
+        return "1.0".into();
+    }
+    if name == "time_noon" {
+        return "clamp(sin(_iris_u.world_clock.z * 6.2831853), 0.0, 1.0)".into();
+    }
+    match glsl_type {
+        "float" => "0.0".into(),
+        "int" | "uint" => "0".into(),
+        "bool" => "false".into(),
+        "vec2" => "vec2(0.0)".into(),
+        "vec3" => "vec3(0.0)".into(),
+        "vec4" => "vec4(0.0)".into(),
+        "ivec2" => "ivec2(0)".into(),
+        "ivec3" => "ivec3(0)".into(),
+        "ivec4" => "ivec4(0)".into(),
+        "mat3" => "mat3(1.0)".into(),
+        "mat4" => "mat4(1.0)".into(),
+        _ => format!("{glsl_type}(0)"),
+    }
+}
+
+fn is_sampler_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "sampler2D"
+            | "sampler2DShadow"
+            | "sampler3D"
+            | "samplerCube"
+            | "isampler2D"
+            | "usampler2D"
+            | "sampler2DArray"
+    )
+}
+
+fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
+    let mut warnings = BTreeSet::new();
+    let mut mapped_uniforms = BTreeSet::new();
+    let mut unmapped_uniforms = BTreeSet::new();
+    let mut texture_bindings: Vec<(u32, String)> = Vec::new();
+    let mut texture_by_name: BTreeMap<String, u32> = BTreeMap::new();
+    let mut input_locations: Vec<(u32, String, String)> = Vec::new();
+    let mut output_locations: Vec<(u32, String, String)> = Vec::new();
+    let mut next_binding: u32 = 2; // 0 = IrisUniforms UBO, 1 = shared linear sampler
+    let mut next_in_loc: u32 = 0;
+    let mut next_out_loc: u32 = 0;
+    let mut uniform_aliases: Vec<(String, String)> = Vec::new();
+    let mut sampler_decls: Vec<String> = Vec::new();
+    let mut sampler_ctors: Vec<(String, String)> = Vec::new();
+
+    // Detect legacy built-in fragment outputs before transforming.
+    let uses_frag_color = raw.contains("gl_FragColor");
+    let mut frag_data_indices = BTreeSet::new();
+    let mut scan = raw;
+    while let Some(idx) = scan.find("gl_FragData[") {
+        let after = &scan[idx + 12..];
+        if let Some(end) = after.find(']')
+            && let Ok(n) = after[..end].trim().parse::<u32>()
+        {
+            frag_data_indices.insert(n);
+        }
+        scan = after;
+    }
+
+    // Track lines after rewriting comments/qualifiers.
+    let mut body_lines = Vec::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("#version ") {
+            if trimmed.contains("compatibility") {
+                warnings.insert("stripped `compatibility` profile -> `#version 450 core`".into());
+            }
+            continue;
+        }
+        if trimmed.starts_with("#extension ") {
+            warnings.insert(format!("stripped `{trimmed}`"));
+            continue;
+        }
+        // Rewrite bare `uniform <type> <name1>, <name2>;` lines.
+        if let Some(rest) = trimmed.strip_prefix("uniform ")
+            && let Some(stmt) = rest.split("//").next().unwrap_or("").trim().strip_suffix(';')
+        {
+            let mut parts = stmt.splitn(2, char::is_whitespace);
+            let ty = parts.next().unwrap_or("").trim();
+            let names_part = parts.next().unwrap_or("").trim();
+            if !ty.is_empty() && !names_part.is_empty() && !stmt.contains('{') {
+                let names: Vec<&str> = names_part
+                    .split(',')
+                    .map(|n| n.split('=').next().unwrap_or("").trim())
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                if is_sampler_type(ty) {
+                    let (tex_ty, ctor_ty) = match ty {
+                        "sampler2DShadow" => ("texture2D", "sampler2DShadow"),
+                        "sampler3D" => ("texture3D", "sampler3D"),
+                        "samplerCube" => ("textureCube", "samplerCube"),
+                        "isampler2D" => ("itexture2D", "isampler2D"),
+                        "usampler2D" => ("utexture2D", "usampler2D"),
+                        "sampler2DArray" => ("texture2DArray", "sampler2DArray"),
+                        _ => ("texture2D", "sampler2D"),
+                    };
+                    for name in names {
+                        let b = *texture_by_name.entry(name.to_string()).or_insert_with(|| {
+                            let cur = next_binding;
+                            next_binding += 1;
+                            texture_bindings.push((cur, name.to_string()));
+                            cur
+                        });
+                        let tex_ident = format!("_iris_tex_{name}");
+                        sampler_decls.push(format!(
+                            "layout(set = 0, binding = {b}) uniform {tex_ty} {tex_ident};"
+                        ));
+                        sampler_ctors.push((
+                            name.to_string(),
+                            format!("{ctor_ty}({tex_ident}, _iris_sampler)"),
+                        ));
+                    }
+                    continue;
+                }
+                for name in names {
+                    if let Some(expr) = standard_iris_uniform_expr(name) {
+                        mapped_uniforms.insert(name.to_string());
+                        uniform_aliases.push((name.to_string(), expr.to_string()));
+                    } else {
+                        unmapped_uniforms.insert(format!("{ty} {name}"));
+                        uniform_aliases.push((name.to_string(), default_glsl_expr(ty, name)));
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Rewrite legacy `varying` -> `in`.
+        let mut line = raw_line.to_string();
+        if let Some(rest) = trimmed.strip_prefix("varying ") {
+            warnings.insert("rewrote legacy `varying` -> `in`".into());
+            line = format!("in {rest}");
+        } else if let Some(rest) = trimmed.strip_prefix("attribute ") {
+            warnings.insert("rewrote legacy `attribute` -> `in`".into());
+            line = format!("in {rest}");
+        }
+
+        let tline = line.trim();
+        // Assign explicit layout(location = N) to bare `in <type> <name1>, <name2>;` declarations.
+        if let Some(rest) = strip_in_decl(tline)
+            && !tline.contains("layout")
+            && let Some((ty, names)) = parse_multi_decl(rest)
+        {
+            let mut expanded = Vec::with_capacity(names.len());
+            for name in names {
+                let loc = next_in_loc;
+                next_in_loc += 1;
+                input_locations.push((loc, ty.to_string(), name.to_string()));
+                expanded.push(format!("layout(location = {loc}) in {ty} {name};"));
+            }
+            line = expanded.join("\n");
+        } else if let Some(rest) = tline.strip_prefix("out ")
+            && !tline.contains("layout")
+            && let Some((ty, names)) = parse_multi_decl(rest)
+        {
+            let mut expanded = Vec::with_capacity(names.len());
+            for name in names {
+                let loc = next_out_loc;
+                next_out_loc += 1;
+                output_locations.push((loc, ty.to_string(), name.to_string()));
+                expanded.push(format!("layout(location = {loc}) out {ty} {name};"));
+            }
+            line = expanded.join("\n");
+        } else if let Some(loc) = parse_explicit_out_loc(tline) {
+            next_out_loc = next_out_loc.max(loc + 1);
+            if let Some(after_out) = tline.split_once(" out ").map(|(_, r)| r)
+                && let Some((ty, names)) = parse_multi_decl(after_out)
+                && let Some(name) = names.first()
+            {
+                output_locations.push((loc, ty.to_string(), (*name).to_string()));
+            }
+        }
+
+        // Legacy GLSL 120 texture sampling built-ins.
+        if line.contains("texture2D(") {
+            line = line.replace("texture2D(", "texture(");
+            warnings.insert("rewrote `texture2D(` -> `texture(`".into());
+        }
+        if line.contains("texture2DLod(") {
+            line = line.replace("texture2DLod(", "textureLod(");
+            warnings.insert("rewrote `texture2DLod(` -> `textureLod(`".into());
+        }
+        if line.contains("texture2DGradARB(") {
+            line = line.replace("texture2DGradARB(", "textureGrad(");
+            warnings.insert("rewrote `texture2DGradARB(` -> `textureGrad(`".into());
+        }
+        if line.contains("shadow2D(") {
+            line = line.replace("shadow2D(", "texture(");
+            warnings.insert("rewrote `shadow2D(` -> `texture(`".into());
+        }
+        if uses_frag_color && line.contains("gl_FragColor") {
+            line = line.replace("gl_FragColor", "_iris_frag_color");
+        }
+        for &k in &frag_data_indices {
+            let pat = format!("gl_FragData[{k}]");
+            if line.contains(&pat) {
+                line = line.replace(&pat, &format!("_iris_frag_data_{k}"));
+            }
+        }
+
+        body_lines.push(line);
+    }
+
+    // Build Vulkan-GLSL 450 preamble matching `crate::render::iris_pack::IrisUniforms` byte-for-byte.
+    let mut out = String::with_capacity(raw.len() + 2048);
+    out.push_str("#version 450 core\n");
+    out.push_str("layout(set = 0, binding = 0) uniform IrisUniforms {\n");
+    out.push_str("    vec4 viewport;\n");
+    out.push_str("    vec4 timing;\n");
+    out.push_str("    vec4 world_clock;\n");
+    out.push_str("    vec4 climate;\n");
+    out.push_str("    vec4 sun_position;\n");
+    out.push_str("    vec4 moon_position;\n");
+    out.push_str("    vec4 shadow_light_position;\n");
+    out.push_str("    vec4 up_position;\n");
+    out.push_str("    vec4 camera_position;\n");
+    out.push_str("    vec4 previous_camera_position;\n");
+    out.push_str("    mat4 gbuffer_model_view;\n");
+    out.push_str("    mat4 gbuffer_model_view_inverse;\n");
+    out.push_str("    mat4 gbuffer_projection;\n");
+    out.push_str("    mat4 gbuffer_projection_inverse;\n");
+    out.push_str("    mat4 gbuffer_previous_model_view;\n");
+    out.push_str("    mat4 gbuffer_previous_projection;\n");
+    out.push_str("    mat4 shadow_model_view;\n");
+    out.push_str("    mat4 shadow_projection;\n");
+    out.push_str("} _iris_u;\n");
+    out.push_str("layout(set = 0, binding = 1) uniform sampler _iris_sampler;\n");
+    out.push_str("const float MC_HAND_DEPTH = 0.125;\n");
+
+    for decl in &sampler_decls {
+        out.push_str(decl);
+        out.push('\n');
+    }
+    // Emit uniform aliases with `#undef` protection so shader-local macros never trigger DefineRedefined.
+    for (name, expr) in &uniform_aliases {
+        out.push_str(&format!("#undef {name}\n#define {name} ({expr})\n"));
+    }
+
+    if uses_frag_color {
+        warnings.insert("rewrote `gl_FragColor` -> `layout(location = 0) out vec4 _iris_frag_color`".into());
+        output_locations.push((0, "vec4".into(), "_iris_frag_color".into()));
+        out.push_str("layout(location = 0) out vec4 _iris_frag_color;\n");
+    }
+    for &k in &frag_data_indices {
+        warnings.insert(format!("rewrote `gl_FragData[{k}]` -> `out vec4 _iris_frag_data_{k}`"));
+        output_locations.push((k, "vec4".into(), format!("_iris_frag_data_{k}")));
+        out.push_str(&format!(
+            "layout(location = {k}) out vec4 _iris_frag_data_{k};\n"
+        ));
+    }
+
+    // Track sampler-name replacement safely: never rewrite a function parameter declaration
+    // like `vec3 bicubic(sampler2D colortex0, vec2 uv)` or `#define` lines.
+    // Also always run so Photon-style `sampler` parameter names are renamed cleanly.
+    for line in body_lines {
+        let rewritten = if line.trim_start().starts_with('#') {
+            line
+        } else {
+            replace_sampler_uses(&line, &sampler_ctors)
+        };
+        out.push_str(&rewritten);
+        out.push('\n');
+    }
+
+    NormalizedGlsl {
+        source: out,
+        texture_bindings,
+        input_locations,
+        output_locations,
+        mapped_uniforms: mapped_uniforms.into_iter().collect(),
+        unmapped_uniforms: unmapped_uniforms.into_iter().collect(),
+        compat_warnings: warnings.into_iter().collect(),
+    }
+}
+
+/// Replace standalone sampler uniform references with Vulkan `sampler2D(tex, sampler)`
+/// constructors while leaving parameter declarations (`sampler2D tex`) and struct fields
+/// (`.colortex0`) untouched. Also renames Photon-style parameter name `sampler` (which is a
+/// reserved type keyword in Vulkan GLSL 450) to `_iris_fn_samp`.
+fn replace_sampler_uses(line: &str, ctors: &[(String, String)]) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut i = 0;
+    let mut prev_ident = String::new();
+    while i < bytes.len() {
+        // Skip line comments verbatim.
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            out.push_str(&line[i..]);
+            break;
+        }
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &line[start..i];
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            let is_decl_after_type = is_sampler_type(&prev_ident);
+            if !preceded_by_dot && ident == "sampler" && prev_ident != "uniform" {
+                out.push_str("_iris_fn_samp");
+            } else if !preceded_by_dot
+                && !is_decl_after_type
+                && let Some((_, ctor)) = ctors.iter().find(|(n, _)| n == ident)
+            {
+                out.push_str(ctor);
+            } else {
+                out.push_str(ident);
+            }
+            prev_ident.clear();
+            prev_ident.push_str(ident);
+        } else {
+            if !b.is_ascii_whitespace() {
+                prev_ident.clear();
+            }
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn strip_in_decl(tline: &str) -> Option<&str> {
+    if let Some(r) = tline.strip_prefix("noperspective in ") {
+        return Some(r);
+    }
+    if let Some(r) = tline.strip_prefix("flat in ") {
+        return Some(r);
+    }
+    if let Some(r) = tline.strip_prefix("smooth in ") {
+        return Some(r);
+    }
+    tline.strip_prefix("in ")
+}
+
+fn parse_multi_decl(rest: &str) -> Option<(&str, Vec<&str>)> {
+    let clean = rest.split("//").next().unwrap_or("").trim().strip_suffix(';')?;
+    let mut parts = clean.splitn(2, char::is_whitespace);
+    let ty = parts.next()?.trim();
+    let names_raw = parts.next()?.trim();
+    if ty.is_empty() || names_raw.is_empty() || names_raw.contains('(') || names_raw.contains('=') {
+        return None;
+    }
+    let names: Vec<&str> = names_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .collect();
+    (!names.is_empty()).then_some((ty, names))
+}
+
+fn parse_explicit_out_loc(tline: &str) -> Option<u32> {
+    if !tline.starts_with("layout") || !tline.contains(" out ") {
+        return None;
+    }
+    let idx = tline.find("location")?;
+    let after = &tline[idx + 8..];
+    let eq = after.find('=')?;
+    let num_part = after[eq + 1..].trim_start();
+    let digits: String = num_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+/// Fullscreen triangle vertex shader matching `@location(0) vec2<f32>` UV expected
+/// by compiled Iris fragment passes.
+pub const IRIS_FULLSCREEN_VS_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn compiles_minimal_iris_glsl_120_and_400_to_valid_wgsl() {
+        let glsl_120 = r#"
+#version 120
+varying vec2 texCoord;
+uniform sampler2D colortex0;
+uniform float viewWidth, viewHeight;
+void main() {
+    vec3 col = texture2D(colortex0, texCoord).rgb;
+    col = col * (viewWidth / max(viewHeight, 1.0)) * 0.5;
+    gl_FragColor = vec4(col, 1.0);
+}
+"#;
+        let compiled = compile_iris_fragment("test120", "test.fsh", glsl_120)
+            .expect("GLSL 120 pass should compile to WGSL");
+        assert!(compiled.wgsl.contains("@fragment"));
+        assert_eq!(compiled.texture_bindings, vec![(2, "colortex0".to_string())]);
+        assert!(compiled.mapped_uniforms.contains(&"viewWidth".to_string()));
+        assert!(compiled.mapped_uniforms.contains(&"viewHeight".to_string()));
+
+        let glsl_400 = r#"
+#version 400 compatibility
+layout(location = 0) out vec3 fragment_color;
+in vec2 uv;
+uniform sampler2D colortex0;
+uniform float frameTimeCounter;
+void main() {
+    vec3 c = texture(colortex0, uv).rgb;
+    fragment_color = c * (0.9 + 0.1 * sin(frameTimeCounter));
+}
+"#;
+        let c400 = compile_iris_fragment("test400", "final.fsh", glsl_400)
+            .expect("GLSL 400 pass should compile to WGSL");
+        assert!(c400.wgsl.contains("@fragment"));
+        assert!(c400.unmapped_uniforms.is_empty());
+    }
+
+    #[test]
+    fn audits_compilation_of_real_downloaded_shaderpacks() {
+        let dir = Path::new("target/debug/shaderpacks");
+        if !dir.is_dir() {
+            return;
+        }
+        let targets = [
+            ("BSL_v8.2.09.zip", &["final", "composite5"][..]),
+            ("ComplementaryUnbound_r5.3.zip", &["final", "composite5"][..]),
+            ("photon_v1.2a.zip", &["final", "composite14"][..]),
+        ];
+        for (zip_name, passes) in targets {
+            let p = dir.join(zip_name);
+            if !p.is_file() {
+                continue;
+            }
+            let pack = IrisPack::load_zip(&p).expect("load real pack");
+            for pass_name in passes {
+                match compile_pack_fragment_pass(&pack, pass_name) {
+                    Ok(ok) => {
+                        eprintln!(
+                            "[IrisCompile OK] {zip_name}::{pass_name} -> {} bytes WGSL | tex={:?} | mapped={} | unmapped={:?} | warn={:?}",
+                            ok.wgsl.len(),
+                            ok.texture_bindings,
+                            ok.mapped_uniforms.len(),
+                            ok.unmapped_uniforms,
+                            ok.compat_warnings,
+                        );
+                        if zip_name == "BSL_v8.2.09.zip" && *pass_name == "final" {
+                            eprintln!("--- BSL::final WGSL ---\n{}\n--- END ---", ok.wgsl);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[IrisCompile ERR] {err} | unmapped={:?} | warn={:?}",
+                            err.unmapped_uniforms, err.compat_warnings
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
