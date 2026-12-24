@@ -111,7 +111,7 @@ impl McPostProcessor {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let make_pipe = |label, entry| {
+        let make_pipe = |label, entry, target_format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -126,7 +126,7 @@ impl McPostProcessor {
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: target_format,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -162,9 +162,9 @@ impl McPostProcessor {
             ubo_blur_h: make_ubo("mc_post_ubo_blur_h"),
             ubo_blur_v: make_ubo("mc_post_ubo_blur_v"),
             ubo_composite: make_ubo("mc_post_ubo_composite"),
-            pipe_extract: make_pipe("mc_post_extract", "fs_bloom_extract"),
-            pipe_blur: make_pipe("mc_post_blur", "fs_bloom_blur"),
-            pipe_composite: make_pipe("mc_post_composite", "fs_mc_composite"),
+            pipe_extract: make_pipe("mc_post_extract", "fs_bloom_extract", wgpu::TextureFormat::Rgba16Float),
+            pipe_blur: make_pipe("mc_post_blur", "fs_bloom_blur", wgpu::TextureFormat::Rgba16Float),
+            pipe_composite: make_pipe("mc_post_composite", "fs_mc_composite", format),
             targets: None,
         }
     }
@@ -186,7 +186,7 @@ impl McPostProcessor {
         if needs_rebuild {
             let bloom_w = (vw / 2).max(1);
             let bloom_h = (vh / 2).max(1);
-            let make_tex = |label, w, h| {
+            let make_tex = |label, w, h, fmt| {
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d {
@@ -197,7 +197,7 @@ impl McPostProcessor {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: self.format,
+                    format: fmt,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
@@ -205,7 +205,7 @@ impl McPostProcessor {
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 (tex, view)
             };
-            let (_scene_tex, scene_view) = make_tex("mc_post_scene", vw, vh);
+            let (_scene_tex, scene_view) = make_tex("mc_post_scene", vw, vh, self.format);
             let _scene_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("mc_post_scene_depth"),
                 size: wgpu::Extent3d {
@@ -221,8 +221,11 @@ impl McPostProcessor {
                 view_formats: &[],
             });
             let scene_depth_view = _scene_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let (_bloom_a_tex, bloom_a_view) = make_tex("mc_post_bloom_a", bloom_w, bloom_h);
-            let (_bloom_b_tex, bloom_b_view) = make_tex("mc_post_bloom_b", bloom_w, bloom_h);
+            // True 16-bit HDR linear bloom targets (prevents 8-bit highlight clipping)
+            let (_bloom_a_tex, bloom_a_view) =
+                make_tex("mc_post_bloom_a_hdr", bloom_w, bloom_h, wgpu::TextureFormat::Rgba16Float);
+            let (_bloom_b_tex, bloom_b_view) =
+                make_tex("mc_post_bloom_b_hdr", bloom_w, bloom_h, wgpu::TextureFormat::Rgba16Float);
             let make_bg = |label, ubo: &wgpu::Buffer, v1: &wgpu::TextureView, v2: &wgpu::TextureView| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(label),

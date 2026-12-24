@@ -789,6 +789,7 @@ impl McShaderpackConfig {
 /// with lightweight directory hot-reload polling.
 pub struct McShaderpackStore {
     packs: Vec<McShaderpackConfig>,
+    iris_packs: HashMap<String, crate::render::iris_pack::IrisPack>,
     active_index: usize,
     env: McEnvironmentState,
     roots: Vec<PathBuf>,
@@ -806,7 +807,8 @@ impl McShaderpackStore {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         let mut store = Self {
             packs: builtin_presets(),
-            active_index: 1, // Default: BSL v8.x
+            iris_packs: HashMap::new(),
+            active_index: 1, // Default: BSL v8.2.09
             env: McEnvironmentState::default(),
             roots,
             last_poll_secs: -10.0,
@@ -814,6 +816,20 @@ impl McShaderpackStore {
         };
         store.reload_external();
         store
+    }
+
+    pub fn active_iris_pack(&self) -> Option<&crate::render::iris_pack::IrisPack> {
+        let id = &self.active().id;
+        self.iris_packs.get(id)
+    }
+
+    pub fn active_iris_pack_mut(&mut self) -> Option<&mut crate::render::iris_pack::IrisPack> {
+        let id = self.active().id.clone();
+        self.iris_packs.get_mut(&id)
+    }
+
+    pub fn iris_pack_count(&self) -> usize {
+        self.iris_packs.len()
     }
 
     pub fn env(&self) -> &McEnvironmentState {
@@ -904,6 +920,7 @@ impl McShaderpackStore {
     pub fn reload_external(&mut self) {
         let active_id = self.active().id.clone();
         let mut packs = builtin_presets();
+        let mut iris_packs = HashMap::new();
         let mut seen_ids = HashMap::new();
         for p in &packs {
             seen_ids.insert(p.id.clone(), true);
@@ -920,26 +937,33 @@ impl McShaderpackStore {
                 .collect();
             paths.sort();
             for path in paths {
-                let parsed = if path.is_dir() && path.join("shaders").is_dir() {
-                    parse_shaderpack_dir(&path)
+                let (parsed, iris) = if path.is_dir() && path.join("shaders").is_dir() {
+                    (
+                        parse_shaderpack_dir(&path),
+                        crate::render::iris_pack::IrisPack::load_dir(&path),
+                    )
                 } else if path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
                 {
-                    parse_shaderpack_zip(&path)
+                    (
+                        parse_shaderpack_zip(&path),
+                        crate::render::iris_pack::IrisPack::load_zip(&path),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
                 if let Some(mut pack) = parsed {
                     pack.sanitize();
                     if !seen_ids.contains_key(&pack.id) {
-                        log::info!(
-                            "Imported MC shaderpack '{}' from {} ({} directives, tonemap={})",
-                            pack.display_name,
-                            pack.source,
-                            pack.parsed_entries,
-                            pack.tonemap.label()
-                        );
+                        if let Some(ip) = iris {
+                            log::info!(
+                                "Loaded real Iris pack '{}' ({})",
+                                ip.name,
+                                ip.summary_line()
+                            );
+                            iris_packs.insert(pack.id.clone(), ip);
+                        }
                         seen_ids.insert(pack.id.clone(), true);
                         packs.push(pack);
                     }
@@ -947,6 +971,7 @@ impl McShaderpackStore {
             }
         }
         self.packs = packs;
+        self.iris_packs = iris_packs;
         self.active_index = self
             .packs
             .iter()

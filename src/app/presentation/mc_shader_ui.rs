@@ -490,6 +490,36 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             return true;
         }
     }
+    // If a real unmodified Iris `.zip` / folder pack is active, clicks drive its real `shaders.properties` menu!
+    let has_iris = state
+        .renderer
+        .world_3d_renderer
+        .as_ref()
+        .is_some_and(|w| w.active_iris_pack().is_some());
+    if has_iris {
+        for (row_idx, (_, row_r, _)) in layout.controls.iter().enumerate() {
+            if !row_r.contains(mx, my) {
+                continue;
+            }
+            if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut()
+                && let Some(ip) = world_3d.active_iris_pack_mut()
+            {
+                if row_idx == 0 {
+                    ip.cycle_profile();
+                } else {
+                    let vis = ip.visible_options(None);
+                    if let Some(opt_name) = vis.get(row_idx - 1).cloned()
+                        && let Some(opt) = ip.options.get_mut(&opt_name)
+                    {
+                        opt.cycle_next();
+                    }
+                }
+            }
+            state.platform.window.request_redraw();
+            return true;
+        }
+        return layout.panel.contains(mx, my);
+    }
     for (row_idx, (id, row_r, track_r)) in layout.controls.iter().enumerate() {
         if id.slider_range().is_some() && (track_r.contains(mx, my) || row_r.contains(mx, my)) {
             let norm = ((mx - track_r.x) / track_r.w.max(1.0)).clamp(0.0, 1.0);
@@ -825,113 +855,192 @@ pub(crate) fn draw(
         );
     }
 
-    for (id, row_r, track_r) in &layout.controls {
-        let supported = id.is_supported(&active);
-        let hover = supported && row_r.contains(mx, my);
-        if hover {
-            rect(*row_r, [0.10, 0.17, 0.24], 0.55);
-        }
-        let mid = row_r.y + row_r.h * 0.5;
-        label(
-            id.label(),
-            row_r.x + 4.0 * unit,
-            mid,
-            track_r.x - row_r.x - 8.0 * unit,
-            0.49,
-            if supported { plain } else { [0.45, 0.52, 0.60] },
-        );
-        let val_text = id.display_value(&active, &env, &style_label);
-        if !supported {
-            label(
-                &val_text,
-                track_r.x + 8.0 * unit,
-                mid,
-                track_r.w,
-                0.46,
-                [0.48, 0.54, 0.62],
-            );
-            continue;
-        }
-        if let Some((lo, hi)) = id.slider_range() {
-            let norm = ((id.value_f32(&active, &env) - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
-            let bar_col = match id {
-                ControlId::TimeOfDay => match env.phase() {
-                    McTimePhase::Dawn | McTimePhase::Dusk => [0.96, 0.56, 0.26],
-                    McTimePhase::Night => [0.38, 0.52, 0.92],
-                    McTimePhase::Day => [0.28, 0.72, 0.94],
-                },
-                ControlId::Aurora => [0.16, 0.92, 0.62],
-                ControlId::MilkyWay => [0.64, 0.48, 0.96],
-                ControlId::TerrainRelief => [0.46, 0.84, 0.36],
-                _ => [0.24, 0.68, 0.88],
-            };
-            rect(*track_r, [0.14, 0.20, 0.26], 0.95);
-            rect(
-                Rect {
+    let iris_active = world_3d.active_iris_pack().cloned();
+    if let Some(ref ip) = iris_active {
+        // Real unmodified Iris/OptiFine `.zip` dynamic menu (verbatim from shaders.properties + lang/*.lang)
+        let vis = ip.visible_options(None);
+        for (row_idx, (_, row_r, track_r)) in layout.controls.iter().enumerate() {
+            let mid = row_r.y + row_r.h * 0.5;
+            let hover = row_r.contains(mx, my);
+            if hover {
+                rect(*row_r, [0.10, 0.17, 0.24], 0.55);
+            }
+            if row_idx == 0 {
+                let prof = ip.active_profile.as_deref().unwrap_or("默认");
+                label(
+                    "原包档位 (Profile)",
+                    row_r.x + 4.0 * unit,
+                    mid,
+                    track_r.x - row_r.x - 8.0 * unit,
+                    0.49,
+                    plain,
+                );
+                let pill = Rect {
                     x: track_r.x,
-                    y: track_r.y,
-                    w: track_r.w * norm,
-                    h: track_r.h,
-                },
-                bar_col,
-                0.95,
-            );
-            let knob_x = track_r.x + track_r.w * norm - 3.0;
-            rect(
-                Rect {
-                    x: knob_x,
-                    y: track_r.y - 2.0,
-                    w: 6.0,
-                    h: track_r.h + 4.0,
-                },
-                plain,
-                1.0,
-            );
+                    y: track_r.y - 1.0,
+                    w: track_r.w + 86.0 * unit,
+                    h: track_r.h + 2.0,
+                };
+                rect(pill, [0.14, 0.34, 0.44], 0.95);
+                label(
+                    &format!("◄  {}  ►", prof),
+                    pill.x + 12.0 * unit,
+                    mid,
+                    pill.w - 20.0 * unit,
+                    0.49,
+                    accent,
+                );
+            } else if row_idx - 1 < vis.len() {
+                if let Some(opt) = ip.options.get(&vis[row_idx - 1]) {
+                    label(
+                        &opt.label,
+                        row_r.x + 4.0 * unit,
+                        mid,
+                        track_r.x - row_r.x - 8.0 * unit,
+                        0.48,
+                        plain,
+                    );
+                    let pill = Rect {
+                        x: track_r.x,
+                        y: track_r.y - 1.0,
+                        w: track_r.w + 86.0 * unit,
+                        h: track_r.h + 2.0,
+                    };
+                    rect(pill, [0.11, 0.22, 0.30], 0.95);
+                    label(
+                        &opt.display_value(&ip.lang),
+                        pill.x + 12.0 * unit,
+                        mid,
+                        pill.w - 20.0 * unit,
+                        0.48,
+                        amber,
+                    );
+                }
+            } else if row_idx == layout.controls.len() - 1 {
+                label(
+                    &ip.summary_line(),
+                    row_r.x + 4.0 * unit,
+                    mid,
+                    row_r.w - 8.0 * unit,
+                    0.44,
+                    muted,
+                );
+            }
+        }
+    } else {
+        for (id, row_r, track_r) in &layout.controls {
+            let supported = id.is_supported(&active);
+            let hover = supported && row_r.contains(mx, my);
+            if hover {
+                rect(*row_r, [0.10, 0.17, 0.24], 0.55);
+            }
+            let mid = row_r.y + row_r.h * 0.5;
             label(
-                &val_text,
-                track_r.x + track_r.w + 8.0 * unit,
+                id.label(),
+                row_r.x + 4.0 * unit,
                 mid,
-                86.0 * unit,
-                0.47,
-                amber,
-            );
-        } else {
-            let pill = Rect {
-                x: track_r.x,
-                y: track_r.y - 1.0,
-                w: track_r.w + 86.0 * unit,
-                h: track_r.h + 2.0,
-            };
-            let is_on = (*id == ControlId::TimeAuto && env.auto_time_cycle)
-                || (*id == ControlId::Meteors && env.meteor_enabled);
-            rect(
-                pill,
-                if is_on {
-                    [0.14, 0.38, 0.30]
-                } else if hover {
-                    [0.18, 0.36, 0.46]
-                } else {
-                    [0.12, 0.24, 0.32]
-                },
-                0.95,
-            );
-            label(
-                &format!("◄  {}  ►", val_text),
-                pill.x + 12.0 * unit,
-                mid,
-                pill.w - 20.0 * unit,
+                track_r.x - row_r.x - 8.0 * unit,
                 0.49,
-                if is_on { [0.46, 0.98, 0.72] } else { accent },
+                if supported { plain } else { [0.45, 0.52, 0.60] },
             );
+            let val_text = id.display_value(&active, &env, &style_label);
+            if !supported {
+                label(
+                    &val_text,
+                    track_r.x + 8.0 * unit,
+                    mid,
+                    track_r.w,
+                    0.46,
+                    [0.48, 0.54, 0.62],
+                );
+                continue;
+            }
+            if let Some((lo, hi)) = id.slider_range() {
+                let norm = ((id.value_f32(&active, &env) - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
+                let bar_col = match id {
+                    ControlId::TimeOfDay => match env.phase() {
+                        McTimePhase::Dawn | McTimePhase::Dusk => [0.96, 0.56, 0.26],
+                        McTimePhase::Night => [0.38, 0.52, 0.92],
+                        McTimePhase::Day => [0.28, 0.72, 0.94],
+                    },
+                    ControlId::Aurora => [0.16, 0.92, 0.62],
+                    ControlId::MilkyWay => [0.64, 0.48, 0.96],
+                    ControlId::TerrainRelief => [0.46, 0.84, 0.36],
+                    _ => [0.24, 0.68, 0.88],
+                };
+                rect(*track_r, [0.14, 0.20, 0.26], 0.95);
+                rect(
+                    Rect {
+                        x: track_r.x,
+                        y: track_r.y,
+                        w: track_r.w * norm,
+                        h: track_r.h,
+                    },
+                    bar_col,
+                    0.95,
+                );
+                let knob_x = track_r.x + track_r.w * norm - 3.0;
+                rect(
+                    Rect {
+                        x: knob_x,
+                        y: track_r.y - 2.0,
+                        w: 6.0,
+                        h: track_r.h + 4.0,
+                    },
+                    plain,
+                    1.0,
+                );
+                label(
+                    &val_text,
+                    track_r.x + track_r.w + 8.0 * unit,
+                    mid,
+                    86.0 * unit,
+                    0.47,
+                    amber,
+                );
+            } else {
+                let pill = Rect {
+                    x: track_r.x,
+                    y: track_r.y - 1.0,
+                    w: track_r.w + 86.0 * unit,
+                    h: track_r.h + 2.0,
+                };
+                let is_on = (*id == ControlId::TimeAuto && env.auto_time_cycle)
+                    || (*id == ControlId::Meteors && env.meteor_enabled);
+                rect(
+                    pill,
+                    if is_on {
+                        [0.14, 0.38, 0.30]
+                    } else if hover {
+                        [0.18, 0.36, 0.46]
+                    } else {
+                        [0.12, 0.24, 0.32]
+                    },
+                    0.95,
+                );
+                label(
+                    &format!("◄  {}  ►", val_text),
+                    pill.x + 12.0 * unit,
+                    mid,
+                    pill.w - 20.0 * unit,
+                    0.49,
+                    if is_on { [0.46, 0.98, 0.72] } else { accent },
+                );
+            }
         }
     }
 
+    let footer = if let Some(ref ip) = iris_active {
+        format!("已加载真实 Iris 原包: {}  ({})", ip.name, ip.summary_line())
+    } else {
+        "当前为内置近似预设 · 将真实 MC 光影 .zip (如 photon / BSL) 放入 shaderpacks/ 点“重载”即可加载原包菜单".to_string()
+    };
     label(
-        "按各光影包真实能力开关银河/极光/流星 · 左栏显示包名与版本，右上画质档位支持低/中/高/极致",
+        &footer,
         layout.panel.x + pad,
         layout.panel.y + layout.panel.h - line * 0.36,
         layout.panel.w - pad * 2.0,
-        0.42,
+        0.41,
         muted,
     );
 

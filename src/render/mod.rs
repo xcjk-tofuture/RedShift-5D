@@ -52,6 +52,7 @@ pub(crate) mod laser;
 pub(crate) mod line_trail;
 pub mod loading_screen_chrome;
 pub mod locomotor_visual;
+pub mod iris_pack;
 pub mod mc_post;
 pub mod mc_shaderpack;
 pub mod main_menu_shell_chrome;

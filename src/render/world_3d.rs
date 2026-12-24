@@ -2770,6 +2770,18 @@ impl World3DRenderer {
         self.mc_shaderpacks.reset_env();
     }
 
+    pub fn active_iris_pack(&self) -> Option<&crate::render::iris_pack::IrisPack> {
+        self.mc_shaderpacks.active_iris_pack()
+    }
+
+    pub fn active_iris_pack_mut(&mut self) -> Option<&mut crate::render::iris_pack::IrisPack> {
+        self.mc_shaderpacks.active_iris_pack_mut()
+    }
+
+    pub fn iris_pack_count(&self) -> usize {
+        self.mc_shaderpacks.iris_pack_count()
+    }
+
     pub fn unit_muzzle_calibration(
         &self,
         key: &str,

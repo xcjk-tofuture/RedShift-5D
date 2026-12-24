@@ -76,11 +76,12 @@ fn sample_scene(uv: vec2<f32>) -> vec3<f32> {
 }
 
 fn sample_bloom_tex(uv: vec2<f32>) -> vec3<f32> {
-    return decode_lin(textureSampleLevel(t_bloom, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb);
+    // Bloom ping-pong buffers are true linear Rgba16Float HDR textures (never gamma-decode!)
+    return max(textureSampleLevel(t_bloom, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb, vec3<f32>(0.0));
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1: Soft-knee bright extract (downsample into half-res bloom target)
+// Pass 1: Soft-knee HDR bright extract (downsample into half-res Rgba16Float)
 // ---------------------------------------------------------------------------
 @fragment
 fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
@@ -97,12 +98,12 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
     let br = max(max(avg.r, avg.g), avg.b);
     let soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     let contrib = max(soft * soft / max(4.0 * knee, 1e-4), br - thresh) / max(br, 1e-4);
-    let bloom = avg * clamp(contrib, 0.0, 1.5);
-    return vec4<f32>(encode_out(bloom), 1.0);
+    let bloom = avg * clamp(contrib, 0.0, 2.5);
+    return vec4<f32>(bloom, 1.0);
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2: Separable 9-tap Gaussian blur (t_bloom -> other bloom target)
+// Pass 2: Separable 9-tap HDR Gaussian blur (t_bloom -> other Rgba16Float target)
 // ---------------------------------------------------------------------------
 @fragment
 fn fs_bloom_blur(in: VsOut) -> @location(0) vec4<f32> {
@@ -118,7 +119,7 @@ fn fs_bloom_blur(in: VsOut) -> @location(0) vec4<f32> {
         + sample_bloom_tex(in.uv - step_uv * 1.38461538)) * 0.31621622;
     acc += (sample_bloom_tex(in.uv + step_uv * 3.23076923)
         + sample_bloom_tex(in.uv - step_uv * 3.23076923)) * 0.07027027;
-    return vec4<f32>(encode_out(acc), 1.0);
+    return vec4<f32>(acc, 1.0);
 }
 
 // ---------------------------------------------------------------------------
