@@ -551,17 +551,17 @@ impl LiveService {
         let start = prepare().inspect_err(|_| {
             self.command("unwatch", json!({"match_id": match_id}));
         })?;
+        let mid_join = start.mid_join.is_some();
         self.watching = Some(Watching {
             match_id: match_id.to_owned(),
+            mid_join,
             start: Some(start),
         });
         maps::watch(self, match_id.to_owned());
         Ok(())
     }
 
-    /// This game stops watching: `unwatch` frees its place at once, which
-    /// the lobby frees anyway once its grant runs out. False when it
-    /// watches nothing.
+    /// This game stops watching (or aborts a pending mid-join before gameplay).
     pub(super) fn stop_watching(&mut self) -> bool {
         let Some(watching) = self.watching.take() else {
             return false;
@@ -569,7 +569,11 @@ impl LiveService {
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
         self.relay_lapses_at = None;
-        self.command("unwatch", json!({"match_id":watching.match_id}));
+        if watching.mid_join {
+            self.command("finish", json!({"match_id": watching.match_id}));
+        } else {
+            self.command("unwatch", json!({"match_id": watching.match_id}));
+        }
         true
     }
 

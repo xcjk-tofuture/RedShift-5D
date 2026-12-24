@@ -62,6 +62,13 @@ const ENTRY_OVERHEAD: usize = 128;
 const READY_REQUEST: u8 = 0;
 const PULL_REQUEST: u8 = 2;
 const PAUSE_REQUEST: u8 = 5;
+const MID_JOIN_REQUEST: u8 = 6;
+/// Canonical role byte for mid-match join: strictly FPS `UnitsOnly`.
+pub const MID_JOIN_ROLE_UNITS_ONLY: u8 = 1;
+const MID_JOIN_CERTIFICATE_LEN: usize = 70;
+const MID_JOIN_CERTIFICATE_MAGIC: &[u8; 4] = b"VMJ1";
+const MID_JOIN_CERTIFICATE_DOMAIN: &[u8] = b"VERA20k relay mid-join certificate v1\0";
+const CERTIFICATE_PACING_LEGACY: u8 = 8;
 /// Every this many frames each client reports its post-Logic checksum; the
 /// relay takes no other frame's.
 pub const CHECKSUM_INTERVAL: u32 = 15;
@@ -84,11 +91,16 @@ pub(super) const DESYNC_TAIL: usize = DESYNC_ENTRY_BYTES - CANONICAL_HEAD;
 // Consecutive history entries in one datagram, PACK (compaction spec
 // §5.2, `pack.rs`).
 pub(super) const PACK_EVENT: u8 = 12;
+// Canonical mid-match FPS admission record: `[13][seq u64][frame u32][source u8][house u8][role u8]`.
+pub(super) const JOIN_EVENT: u8 = 13;
+pub(super) const JOIN_ENTRY_BYTES: usize = 16;
+pub(super) const JOIN_TAIL: usize = JOIN_ENTRY_BYTES - CANONICAL_HEAD;
 // A federated control record travels between relays as an entry of this
 // source: a rate change under `RATE_BATCH`, a desync under `DESYNC_BATCH`.
 pub(super) const CONTROL_SOURCE: u8 = u8::MAX;
 pub(super) const RATE_BATCH: u64 = u64::MAX;
 pub(super) const DESYNC_BATCH: u64 = u64::MAX - 1;
+pub(super) const JOIN_BATCH: u64 = u64::MAX - 2;
 /// Game Speed's frame rates, fastest first: the only rates an ordering
 /// certificate may name. The game's test in `net::lockstep` pins each
 /// selectable speed to one of them.
@@ -273,6 +285,15 @@ impl OrderingCertificate {
         } == *other
     }
 
+    /// Match identity independent of monotonic `sources_mask` expansion from
+    /// mid-match joins and certificate expiry renewals.
+    fn same_match_ignoring_mask(&self, other: &Self) -> bool {
+        self.room == other.room
+            && self.tick_hz == other.tick_hz
+            && self.pacing == other.pacing
+            && self.ordered_alone == other.ordered_alone
+    }
+
     /// The HTTPS lobby signs this public manifest separately from hop tickets.
     /// Layout: VO1C, room16, LE mask32, LE Hz16, LE expiry64, domain HMAC32;
     /// VO2C adds a flags byte (bit 0: pacing off, bit 1: ordered alone, bit 2:
@@ -319,6 +340,121 @@ impl OrderingCertificate {
             return Err(RelayError::Expired);
         }
         Ok(certificate)
+    }
+}
+
+/// Lobby-signed authorization for a mid-match FPS join (`VMJ1`, 70 bytes).
+/// Binds the expanded `sources_mask`, the new `source` index, the target
+/// existing `house`, and the role (strictly `MID_JOIN_ROLE_UNITS_ONLY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidJoinCertificate {
+    pub room: [u8; 16],
+    pub sources_mask: u32,
+    pub tick_hz: u16,
+    pub expires: u64,
+    pub pacing: CertificatePacing,
+    pub ordered_alone: bool,
+    pub source: u8,
+    pub house: u8,
+    pub role: u8,
+}
+
+impl MidJoinCertificate {
+    pub fn parse(bytes: &[u8]) -> Result<Self, RelayError> {
+        if bytes.len() != MID_JOIN_CERTIFICATE_LEN || &bytes[..4] != MID_JOIN_CERTIFICATE_MAGIC {
+            return Err(RelayError::Malformed);
+        }
+        let flags = bytes[34];
+        let pacing_flags =
+            CERTIFICATE_PACING_OFF | CERTIFICATE_PACING_CONTINUOUS | CERTIFICATE_PACING_LEGACY;
+        if flags & !(pacing_flags | CERTIFICATE_ORDERED_ALONE) != 0 {
+            return Err(RelayError::Malformed);
+        }
+        let pacing = match flags & pacing_flags {
+            0 => CertificatePacing::On,
+            CERTIFICATE_PACING_OFF => CertificatePacing::Off,
+            CERTIFICATE_PACING_CONTINUOUS => CertificatePacing::Continuous,
+            CERTIFICATE_PACING_LEGACY => CertificatePacing::Legacy,
+            _ => return Err(RelayError::Malformed),
+        };
+        let cert = Self {
+            room: field(bytes, 4)?,
+            sources_mask: read_u32(bytes, 20)?,
+            tick_hz: u16::from_le_bytes(field(bytes, 24)?),
+            expires: read_u64(bytes, 26)?,
+            pacing,
+            ordered_alone: flags & CERTIFICATE_ORDERED_ALONE != 0,
+            source: bytes[35],
+            house: bytes[36],
+            role: bytes[37],
+        };
+        cert.validate()?;
+        Ok(cert)
+    }
+
+    fn validate(&self) -> Result<(), RelayError> {
+        self.to_ordering_certificate().validate()?;
+        if self.source >= MAX_PEERS
+            || self.sources_mask & (1 << self.source) == 0
+            || self.role != MID_JOIN_ROLE_UNITS_ONLY
+        {
+            return Err(RelayError::Malformed);
+        }
+        Ok(())
+    }
+
+    pub fn to_ordering_certificate(self) -> OrderingCertificate {
+        OrderingCertificate {
+            room: self.room,
+            sources_mask: self.sources_mask,
+            tick_hz: self.tick_hz,
+            expires: self.expires,
+            pacing: self.pacing,
+            ordered_alone: self.ordered_alone,
+        }
+    }
+
+    pub fn sign(self, key: &SecretKey) -> Result<Vec<u8>, RelayError> {
+        self.validate()?;
+        let mut flags = if self.ordered_alone {
+            CERTIFICATE_ORDERED_ALONE
+        } else {
+            0
+        };
+        flags |= match self.pacing {
+            CertificatePacing::Legacy => CERTIFICATE_PACING_LEGACY,
+            CertificatePacing::On => 0,
+            CertificatePacing::Off => CERTIFICATE_PACING_OFF,
+            CertificatePacing::Continuous => CERTIFICATE_PACING_CONTINUOUS,
+        };
+        let mut bytes = Vec::with_capacity(MID_JOIN_CERTIFICATE_LEN);
+        bytes.extend_from_slice(MID_JOIN_CERTIFICATE_MAGIC);
+        bytes.extend_from_slice(&self.room);
+        bytes.extend_from_slice(&self.sources_mask.to_le_bytes());
+        bytes.extend_from_slice(&self.tick_hz.to_le_bytes());
+        bytes.extend_from_slice(&self.expires.to_le_bytes());
+        bytes.push(flags);
+        bytes.push(self.source);
+        bytes.push(self.house);
+        bytes.push(self.role);
+        let tag = key
+            .mac(MID_JOIN_CERTIFICATE_DOMAIN, &bytes)
+            .finalize()
+            .into_bytes();
+        bytes.extend_from_slice(&tag);
+        Ok(bytes)
+    }
+
+    fn verify(bytes: &[u8], key: &SecretKey, now: u64) -> Result<Self, RelayError> {
+        let cert = Self::parse(bytes)?;
+        let signed = bytes.len() - 32;
+        key.mac(MID_JOIN_CERTIFICATE_DOMAIN, &bytes[..signed])
+            .verify_slice(&bytes[signed..])
+            .map_err(|_| RelayError::Authentication)?;
+        if cert.expires <= now || cert.expires > now.saturating_add(MAX_MATCH_SECONDS) {
+            return Err(RelayError::Expired);
+        }
+        Ok(cert)
     }
 }
 
@@ -539,6 +675,15 @@ pub enum OrderEntry {
         other: u8,
         other_checksum: u32,
     },
+    /// Canonical mid-match admission sealed into `frame` before any batches
+    /// of `frame`: `source` joins existing `house` with `role` (`UnitsOnly`).
+    Join {
+        sequence: u64,
+        frame: u32,
+        source: u8,
+        house: u8,
+        role: u8,
+    },
 }
 
 #[derive(Debug)]
@@ -690,7 +835,8 @@ impl ClientSession {
         let parsed = self.admit_certificate(certificate)?;
         match &self.ordering {
             Some(current)
-                if current.certificate.same_match(&parsed) && current.agreement == agreement =>
+                if current.certificate.same_match_ignoring_mask(&parsed)
+                    && current.agreement == agreement =>
             {
                 Ok(())
             }
@@ -704,6 +850,45 @@ impl ClientSession {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn mid_join_ordering(
+        &mut self,
+        mid_join_certificate: &[u8],
+        agreement: [u8; 32],
+        out: &mut Vec<u8>,
+    ) -> Result<(), RelayError> {
+        if !self.ready {
+            return Err(RelayError::Unregistered);
+        }
+        if self.is_watching() {
+            return Err(RelayError::Authentication);
+        }
+        let parsed = MidJoinCertificate::parse(mid_join_certificate)?;
+        if parsed.room != self.ticket.room || parsed.source != self.ticket.source {
+            return Err(RelayError::Authentication);
+        }
+        let ordering_cert = parsed.to_ordering_certificate();
+        match &self.ordering {
+            Some(current)
+                if current.certificate.same_match_ignoring_mask(&ordering_cert)
+                    && current.agreement == agreement => {}
+            Some(_) => return Err(RelayError::Authentication),
+            None => {
+                let mut ordering = ClientOrdering::new(ordering_cert, agreement);
+                // Mid-joiners replay from seq 1 before sending any uplink batch.
+                ordering.restoring = true;
+                self.ordering = Some(ordering);
+                #[cfg(any(test, feature = "test-support"))]
+                if self.measured_good {
+                    self.preset_uplink_measured_good();
+                }
+            }
+        }
+        let mut payload = vec![MID_JOIN_REQUEST];
+        payload.extend_from_slice(mid_join_certificate);
+        payload.extend_from_slice(&agreement);
+        self.encode(CONTROL, &payload, out)
     }
 
     pub(super) fn configure_ordering(
@@ -996,6 +1181,17 @@ impl ClientSession {
                     frame: read_u32(payload, 9)?,
                     source: payload[13],
                     lost: length == 15,
+                })
+            }
+            (JOIN_EVENT, JOIN_ENTRY_BYTES)
+                if payload[13] < MAX_PEERS && payload[15] == MID_JOIN_ROLE_UNITS_ONLY =>
+            {
+                OrderEvent::Entry(OrderEntry::Join {
+                    sequence: read_u64(payload, 1)?,
+                    frame: read_u32(payload, 9)?,
+                    source: payload[13],
+                    house: payload[14],
+                    role: payload[15],
                 })
             }
             // `[3][seq u64][frame u32][source u8][batch_id u64][P]`, `P`
@@ -1431,6 +1627,8 @@ pub(super) struct OrderingRoom {
     sources: [Source; MAX_PEERS as usize],
     ready: u32,
     active: u32,
+    /// Sources admitted via `MID_JOIN_REQUEST` after match start (idempotency bitmask).
+    admitted_joins: u32,
     starts_at: Option<u64>,
     paused_at: Option<u64>,
     resumed_at: Option<u64>,
@@ -1491,6 +1689,7 @@ impl OrderingRoom {
             }),
             ready: 0,
             active: certificate.sources_mask,
+            admitted_joins: 0,
             starts_at: None,
             paused_at: None,
             resumed_at: None,
@@ -2505,6 +2704,23 @@ impl OrderingRoom {
             let mut records = Vec::new();
             let mut controls = Vec::new();
             if let Some(entries) = self.pending.get_mut(&frame) {
+                // Emit canonical mid-match JOIN records FIRST in frame F so all
+                // clients admit the new source before processing frame F batches.
+                let mut joins: Vec<&Pending> = entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.source == CONTROL_SOURCE && entry.batch_id == JOIN_BATCH
+                    })
+                    .collect();
+                joins.sort_by_key(|entry| entry.opaque.first().copied().unwrap_or(u8::MAX));
+                for entry in joins {
+                    records.push(Self::encoded_entry(
+                        self.next_seq + records.len() as u64,
+                        frame,
+                        JOIN_EVENT,
+                        &entry.opaque,
+                    ));
+                }
                 // Accepted batches remain executable before their source's
                 // removal at the same boundary; neither is ever rewritten.
                 entries.sort_by_key(|entry| {
@@ -2519,6 +2735,9 @@ impl OrderingRoom {
                 });
                 for entry in entries.iter() {
                     if entry.source == CONTROL_SOURCE {
+                        if entry.batch_id == JOIN_BATCH {
+                            continue;
+                        }
                         let kind = if entry.batch_id == DESYNC_BATCH {
                             DESYNC_EVENT
                         } else {
@@ -3207,12 +3426,17 @@ impl RelayServer {
                 }
                 ordering
             });
+            let cert_matches = if ordering.starts_at.is_some() {
+                ordering.certificate.same_match_ignoring_mask(&certificate)
+            } else {
+                ordering.certificate.same_match(&certificate)
+            };
             if let Some(reply) = ordering.federation_failure_reply(now_ms) {
                 reply
             } else if ordering.storage_failed {
                 error(OrderError::StorageUnavailable, ordering.next_seq)
             } else if ordering.agreement_mismatch
-                || !ordering.certificate.same_match(&certificate)
+                || !cert_matches
                 || ordering.agreement != agreement
             {
                 // VERA: a loading player's Ready disagrees on the signed match
@@ -3246,6 +3470,101 @@ impl RelayServer {
                 ready.extend_from_slice(&ready_mask.to_le_bytes());
                 ready.extend_from_slice(&ordering.certificate.sources_mask.to_le_bytes());
                 vec![ready, ordering.status(now_ms)]
+            }
+        } else if payload.first() == Some(&MID_JOIN_REQUEST) {
+            if payload.len() != 1 + MID_JOIN_CERTIFICATE_LEN + 32 {
+                return Err(RelayError::Malformed);
+            }
+            let cert = MidJoinCertificate::verify(
+                &payload[1..1 + MID_JOIN_CERTIFICATE_LEN],
+                &self.key,
+                now,
+            )?;
+            if cert.room != message.ticket.room || cert.source != message.ticket.source {
+                return Err(RelayError::Authentication);
+            }
+            let agreement: [u8; 32] = field(payload, 1 + MID_JOIN_CERTIFICATE_LEN)?;
+            let room = self
+                .rooms
+                .get_mut(&message.ticket.room)
+                .ok_or(RelayError::Unregistered)?;
+            let Some(ordering) = room.ordering.as_mut() else {
+                return self.ordering_reply(
+                    message.ticket,
+                    error(OrderError::NotConfigured, 0),
+                    now,
+                    now_ms,
+                    crate::link::SEND_OTHER,
+                );
+            };
+            if room.federation.is_some() {
+                return self.ordering_reply(
+                    message.ticket,
+                    error(OrderError::AgreementMismatch, 0),
+                    now,
+                    now_ms,
+                    crate::link::SEND_OTHER,
+                );
+            }
+            let bit = 1u32 << cert.source;
+            let principal = (message.ticket.player, message.ticket.generation);
+            let cert_compat = ordering
+                .certificate
+                .same_match_ignoring_mask(&cert.to_ordering_certificate())
+                && (cert.sources_mask & ordering.certificate.sources_mask)
+                    == ordering.certificate.sources_mask;
+            if ordering.storage_failed {
+                error(OrderError::StorageUnavailable, ordering.next_seq)
+            } else if ordering.starts_at.is_none()
+                || ordering.finished_at.is_some()
+                || ordering.active == 0
+            {
+                error(OrderError::Inactive, ordering.next_seq)
+            } else if ordering.agreement_mismatch
+                || !cert_compat
+                || ordering.agreement != agreement
+            {
+                error(OrderError::AgreementMismatch, 0)
+            } else if ordering.admitted_joins & bit != 0 {
+                // Idempotent retry for an already-admitted mid-joiner.
+                ordering.sources[usize::from(cert.source)].bind(principal)?;
+                let mut ready = vec![READY_EVENT];
+                ready.extend_from_slice(&ordering.ready.to_le_bytes());
+                ready.extend_from_slice(&ordering.certificate.sources_mask.to_le_bytes());
+                vec![ready, ordering.status(now_ms)]
+            } else if (ordering.active | ordering.ready) & bit != 0 {
+                error(OrderError::Inactive, ordering.next_seq)
+            } else {
+                // Expand journal quota for the newly joined source before committing.
+                let expanded = if let Some(journal) = ordering.journal.as_mut() {
+                    self.journal_directory
+                        .as_mut()
+                        .is_none_or(|dir| dir.add_source(journal))
+                        && journal.reserve_entries(&[JOIN_ENTRY_BYTES])
+                } else {
+                    true
+                };
+                if !expanded {
+                    error(OrderError::StorageUnavailable, ordering.next_seq)
+                } else {
+                    ordering.sources[usize::from(cert.source)].bind(principal)?;
+                    ordering.sources[usize::from(cert.source)].heard_ms = now_ms;
+                    ordering.certificate.sources_mask |= bit;
+                    ordering.active |= bit;
+                    ordering.ready |= bit;
+                    ordering.local |= bit;
+                    ordering.admitted_joins |= bit;
+                    let join_frame = ordering.sealed.max(ordering.head).saturating_add(1);
+                    ordering.pending.entry(join_frame).or_default().push(Pending {
+                        source: CONTROL_SOURCE,
+                        batch_id: JOIN_BATCH,
+                        opaque: vec![cert.source, cert.house, cert.role],
+                    });
+                    let mut ready = vec![READY_EVENT];
+                    ready.extend_from_slice(&ordering.ready.to_le_bytes());
+                    ready.extend_from_slice(&ordering.certificate.sources_mask.to_le_bytes());
+                    vec![ready, ordering.status(now_ms)]
+                }
             }
         } else {
             let room = self

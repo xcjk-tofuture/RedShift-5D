@@ -280,6 +280,11 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
         if self.network_crew_active() {
+            // A standby seat (RTS yielded while all 4 FPS seats were occupied)
+            // cannot issue gameplay orders until it claims RTS or an open FPS slot.
+            if sender.is_some_and(|s| self.network_standby_source(s)) {
+                return false;
+            }
             // Decode ordinary orders only. Planning and auxiliary orders
             // must not mutate state before the actor/target checks below.
             if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd)

@@ -225,6 +225,13 @@ pub(crate) enum WolServiceRequest {
     /// VERA online: the lobby's `watch` of a listed match. Its grant is the
     /// live service's; a refusal is [`WolServiceEvent::WatchRefused`].
     Watch { match_id: String },
+    /// VERA online: mid-match FPS join into an active match (Skirmish or Campaign).
+    /// Only open FPS (`UnitsOnly`) seats are ever admitted externally.
+    MidJoin {
+        match_id: String,
+        house: Option<u8>,
+        key: String,
+    },
 }
 
 impl std::fmt::Debug for WolServiceRequest {
@@ -277,12 +284,21 @@ pub(crate) struct WolHighScoreRecord {
     pub(crate) coop: u32,
 }
 
-/// VERA online: one running match the player can watch
+/// One joinable House with open FPS (`UnitsOnly`) seats in an active match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WolMatchHouse {
+    pub(crate) house: u8,
+    pub(crate) label: String,
+    pub(crate) open_fps: u32,
+    pub(crate) max_fps: u32,
+}
+
+/// VERA online: one running match the player can watch or mid-join as FPS
 /// (docs/lobby-protocol.md "Watching"), with what the game list shows and
 /// who plays it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WolMatch {
-    /// What `watch` names.
+    /// What `watch` or `mid_join` names.
     pub(crate) match_id: String,
     /// The room's name; empty when it has none.
     pub(crate) name: String,
@@ -292,6 +308,11 @@ pub(crate) struct WolMatch {
     /// The playing humans.
     pub(crate) names: Vec<String>,
     pub(crate) summary: Option<WolRoomSummary>,
+    /// Open FPS (`UnitsOnly`) slots across all joinable Houses.
+    pub(crate) open_fps_slots: u32,
+    pub(crate) campaign: bool,
+    pub(crate) password: bool,
+    pub(crate) houses: Vec<WolMatchHouse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

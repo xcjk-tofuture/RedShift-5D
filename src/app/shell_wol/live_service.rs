@@ -47,7 +47,7 @@ pub(super) use http::browser_stats;
 pub(crate) use match_start::discard_spawned_visit;
 use match_start::{
     StartDataMismatch, begin_start, cancel_watch_start, enter_timed_start, fail_watch, poll_relay,
-    poll_spawned_exit, poll_watch, prepare_watch, spawned_visit_mut,
+    poll_spawned_exit, poll_watch, prepare_mid_join, prepare_watch, spawned_visit_mut,
 };
 pub(crate) use match_start::{begin_spawned_match, end_spawned_match};
 pub(crate) use requests::local_choices_agreed;
@@ -398,7 +398,9 @@ pub(super) struct LiveService {
 /// `finish`, and leaves with `unwatch`.
 struct Watching {
     match_id: String,
-    /// The start `watch_started` described, until the match's map is here
+    /// True when this entry represents an external mid-match FPS join rather than read-only watching.
+    mid_join: bool,
+    /// The start `watch_started` or `mid_join_started` described, until the match's map is here
     /// and the relay is asked to let this game in.
     start: Option<WatchStart>,
 }
@@ -411,6 +413,8 @@ struct WatchStart {
     seed: u32,
     address: SocketAddrV4,
     grant: DecodedRelayGrant,
+    /// Present for a mid-match FPS join: `(joined_source, signed_vmj1_cert_bytes)`.
+    mid_join: Option<(u8, Vec<u8>)>,
     /// The timing every player's game agreed (`timing_confirmed`).
     pings: Vec<i32>,
     terms: crate::app::match_runtime::session::WolStartTerms,

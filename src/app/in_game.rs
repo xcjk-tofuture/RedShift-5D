@@ -658,6 +658,7 @@ impl App {
         crate::app::match_runtime::network_match::post_connection_changes(state);
         crate::app::match_runtime::network_match::post_caught_up(state);
         crate::app::match_runtime::network_match::post_fps_possess_changes(state);
+        crate::app::match_runtime::network_match::sync_local_crew_role_change(state);
         let local_owner = crate::app::input::commands::preferred_local_owner(state);
         let local_owner_id = local_owner.as_deref().and_then(|owner| {
             state

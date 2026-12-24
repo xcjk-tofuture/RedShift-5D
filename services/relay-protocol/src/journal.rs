@@ -212,6 +212,22 @@ impl JournalDirectory {
         self.sync(journal);
     }
 
+    /// Expands a running room's journal quota for one mid-match joined source.
+    pub(super) fn add_source(&mut self, journal: &mut Journal) -> bool {
+        self.sync(journal);
+        if self.total + SOURCE_COMMAND_QUOTA + self.growth > GLOBAL_QUOTA {
+            return false;
+        }
+        if let Some(reserved) = self.reserved.get_mut(&journal.room) {
+            *reserved += SOURCE_COMMAND_QUOTA;
+            self.total += SOURCE_COMMAND_QUOTA;
+            journal.quota += SOURCE_COMMAND_QUOTA;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Counts the hours a live room drew since the last sync, and its next
     /// hour as it now stands.
     fn sync(&mut self, journal: &mut Journal) {

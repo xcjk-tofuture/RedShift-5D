@@ -95,6 +95,12 @@ impl NetworkCommandTiming {
         self.processing_millis.keys().copied()
     }
 
+    /// Admit a mid-match joiner's sender at frame `F` so its future commands
+    /// and timing updates pass source checks on every peer identically.
+    pub(crate) fn admit_source(&mut self, house: i8) {
+        self.processing_millis.entry(house).or_insert(None);
+    }
+
     /// NodeNameTag removal5DAA8A..5DAB38 retires its timing sample too.
     /// EXIT/REMOVEPLAYER call this only at their synchronized command tail.
     pub(crate) fn retire_source(&mut self, house: i8) {

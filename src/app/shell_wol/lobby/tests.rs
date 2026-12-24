@@ -325,6 +325,7 @@ fn watch_rows_name_each_match_with_its_watchers() {
         max_watchers: 10,
         names: Vec::new(),
         summary: None,
+        ..Default::default()
     };
     let mut matches = [watch("m1", "Ann's game", 9), watch("m2", "", 10)];
     matches[0].summary = Some(WolRoomSummary {

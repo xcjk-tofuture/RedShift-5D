@@ -1096,6 +1096,21 @@ pub(crate) fn schedule_fps_possess(
     try_schedule_command(state, owner, Command::SynchronizedRecord { record })
 }
 
+/// Queue a synchronized in-match crew role swap (`YieldRtsToAi` / `ClaimAiRts` / `ClaimFps`).
+/// Never mutates local authority immediately; takes effect deterministically at frame `F`.
+pub(crate) fn schedule_crew_role_swap(
+    state: &mut AppState,
+    action: crate::sim::command::CrewRoleSwapAction,
+) -> Option<u64> {
+    let (owner, record) = {
+        let sim = &state.match_state.sim_runtime.runtime()?.simulation;
+        let summary = sim.local_crew_role_summary()?;
+        let record = sim.encode_crew_role_swap_record(action)?;
+        (sim.interner().resolve(summary.owner).to_owned(), record)
+    };
+    try_schedule_command(state, &owner, Command::SynchronizedRecord { record })
+}
+
 /// Queue one ordinary deterministic command and return its actual execute tick.
 ///
 /// Tactical certification records this raw issue ordinal. Offline input does

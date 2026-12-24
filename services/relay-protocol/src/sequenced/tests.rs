@@ -3595,4 +3595,174 @@ fn failed_archive_creation_and_removal_release_their_slot() {
     assert!(!room.exists());
 }
 
+#[test]
+fn mid_join_expands_running_room_seals_join_event_and_replays_journal() {
+    let directory = TestDirectory::new();
+    let key = SecretKey::new([88; 32]);
+    let mut server = RelayServer::with_journal(key.clone(), 4, &directory.0).unwrap();
+    let mut p0 = client(&key, 0);
+    let mut p1 = client(&key, 1);
+    connect(&mut server, &mut p0, 0);
+    connect(&mut server, &mut p1, 0);
+    let cert = certificate(&key, 0b11, 2000);
+    configure(&mut server, &mut p0, &cert, 0);
+    configure(&mut server, &mut p1, &cert, 0);
+    // Advance clock past START_DELAY_MS and seal several frames before mid-join.
+    server.advance_clock(500, unix(500));
+    server.advance_clock(1000, unix(1000));
+
+    // Mid-joiner arrives as source 2 targeting House 0x80 (UnitsOnly).
+    let mut p2 = client(&key, 2);
+    connect(&mut server, &mut p2, 1000);
+    let mj_cert = MidJoinCertificate {
+        room: [5; 16],
+        sources_mask: 0b111,
+        tick_hz: 45,
+        expires: 2000,
+        pacing: CertificatePacing::Legacy,
+        ordered_alone: false,
+        source: 2,
+        house: 0x80,
+        role: MID_JOIN_ROLE_UNITS_ONLY,
+    }
+    .sign(&key)
+    .unwrap();
+
+    let mut req = Vec::new();
+    p2.mid_join_ordering_at(&mj_cert, [7; 32], 1000, &mut req)
+        .unwrap();
+    let reply: Vec<OrderEvent> = server
+        .process_at(endpoint(&p2), &req, unix(1000), 1000)
+        .unwrap()
+        .into_iter()
+        .flat_map(|packet| match p2.receive_at(&packet.bytes, 1000).unwrap() {
+            ServerEvent::Ordering(ev) => vec![ev],
+            ServerEvent::OrderingPack(evs) => evs,
+            _ => panic!("ordering"),
+        })
+        .collect();
+    assert!(reply.iter().any(|e| matches!(
+        e,
+        OrderEvent::Ready {
+            sources_mask: 0b111,
+            ..
+        }
+    )));
+    // Idempotent retry must not error or emit a second JOIN_EVENT.
+    req.clear();
+    p2.mid_join_ordering_at(&mj_cert, [7; 32], 1010, &mut req)
+        .unwrap();
+    let retry = events(&mut server, &mut p2, &req, 1010);
+    assert!(retry.iter().any(|e| matches!(e, OrderEvent::Ready { .. })));
+
+    // Seal the next turn so JOIN_EVENT enters the journal & stream.
+    server.advance_clock(1500, unix(1500));
+
+    // Late joiner pulls journal from seq 1 and observes exactly one JOIN_EVENT.
+    let mut pulled_p2 = Vec::new();
+    let mut cursor = 1u64;
+    for step in 0..8 {
+        let mut pull = Vec::new();
+        p2.pull_ordering_at(cursor, 1500 + step * 10, &mut pull)
+            .unwrap();
+        let batch = events(&mut server, &mut p2, &pull, 1500 + step * 10);
+        let mut advanced = false;
+        for ev in batch {
+            if let OrderEvent::Entry(entry) = ev {
+                let seq = match &entry {
+                    OrderEntry::Batch { sequence, .. }
+                    | OrderEntry::FrameEnd { sequence, .. }
+                    | OrderEntry::Departure { sequence, .. }
+                    | OrderEntry::Pause { sequence, .. }
+                    | OrderEntry::Rate { sequence, .. }
+                    | OrderEntry::Desync { sequence, .. }
+                    | OrderEntry::Join { sequence, .. } => *sequence,
+                };
+                if seq >= cursor {
+                    cursor = seq + 1;
+                    advanced = true;
+                }
+                pulled_p2.push(entry);
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    let joins_p2: Vec<_> = pulled_p2
+        .iter()
+        .filter_map(|e| match *e {
+            OrderEntry::Join {
+                frame,
+                source,
+                house,
+                role,
+                ..
+            } => Some((frame, source, house, role)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joins_p2.len(), 1);
+    assert_eq!(joins_p2[0].1, 2);
+    assert_eq!(joins_p2[0].2, 0x80);
+    assert_eq!(joins_p2[0].3, MID_JOIN_ROLE_UNITS_ONLY);
+
+    // Existing peer p0 pulls from seq 1 and observes the exact same JOIN_EVENT at the same frame.
+    let mut pulled_p0 = Vec::new();
+    let mut cursor0 = 1u64;
+    for step in 0..8 {
+        let mut pull = Vec::new();
+        p0.pull_ordering_at(cursor0, 1600 + step * 10, &mut pull)
+            .unwrap();
+        let batch = events(&mut server, &mut p0, &pull, 1600 + step * 10);
+        let mut advanced = false;
+        for ev in batch {
+            if let OrderEvent::Entry(entry) = ev {
+                let seq = match &entry {
+                    OrderEntry::Batch { sequence, .. }
+                    | OrderEntry::FrameEnd { sequence, .. }
+                    | OrderEntry::Departure { sequence, .. }
+                    | OrderEntry::Pause { sequence, .. }
+                    | OrderEntry::Rate { sequence, .. }
+                    | OrderEntry::Desync { sequence, .. }
+                    | OrderEntry::Join { sequence, .. } => *sequence,
+                };
+                if seq >= cursor0 {
+                    cursor0 = seq + 1;
+                    advanced = true;
+                }
+                pulled_p0.push(entry);
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    let joins_p0: Vec<_> = pulled_p0
+        .iter()
+        .filter_map(|e| match *e {
+            OrderEntry::Join {
+                frame,
+                source,
+                house,
+                role,
+                ..
+            } => Some((frame, source, house, role)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joins_p0, joins_p2);
+
+    // After catching up, p2 exits restoring mode and submits a command batch that seals cleanly.
+    p2.set_ordering_restore(false);
+    let batch_id = p2.seal_batch(&[0xAA, 0xBB]).unwrap();
+    assert_eq!(batch_id, 1);
+    let mut uplink = Vec::new();
+    assert!(p2.poll_uplink(1700, &mut uplink));
+    let acks = events(&mut server, &mut p2, &uplink, 1700);
+    assert!(acks
+        .iter()
+        .any(|e| matches!(e, OrderEvent::Ack { batch_id: 1, .. })));
+}
+
 mod pace_replay;

@@ -1944,7 +1944,7 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
 }
 
 /// Return to the tactical camera without changing the shared simulation.
-pub(super) fn reset_pilot_for_observation(state: &mut AppState) {
+pub(crate) fn reset_pilot_for_observation(state: &mut AppState) {
     let cam = &mut state.match_state.input.camera_3d;
     let was_3d = cam.enabled;
     cam.reset_for_world_start();

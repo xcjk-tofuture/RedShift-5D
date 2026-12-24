@@ -46,11 +46,15 @@ pub(crate) fn install_online_transport(
         transport.relay_ready(),
         "relay has not completed its UDP probe"
     );
-    // A watcher has no source of its own: it stands in the seat of the
-    // player it follows (relay README "Watchers").
+    // A watcher has no source of its own; a mid-joiner holds a newly expanded
+    // source index beyond the initial startup roster.
     let watching = transport.relay_watch_delay().is_some();
+    let mid_join = transport.mid_join_certificate().is_some();
+    let mid_join_source = mid_join.then(|| transport.relay_source()).flatten();
     anyhow::ensure!(
-        watching || transport.relay_source().map(usize::from) == Some(launch.local_player_index),
+        watching
+            || mid_join
+            || transport.relay_source().map(usize::from) == Some(launch.local_player_index),
         "relay identity differs from the admitted local participant"
     );
     for source in 0..launch.humans.len() {
@@ -77,6 +81,10 @@ pub(crate) fn install_online_transport(
             .admit_local_network_watcher(transport.primary_addr()?)?;
     }
     let mut service = LanService::with_transport(transport);
+    if let Some(source) = mid_join_source {
+        service.online_restore = true;
+        service.online_mid_join_source = Some(source);
+    }
     // The setup dialog is discarded before loading. Retain the same admitted
     // host binding as LAN so timing authority survives that handoff.
     service.admitted_host = Some((host_name.to_owned(), host_endpoint));

@@ -11,11 +11,36 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 const FRAMES_PER_SECOND: u64 = 15;
+pub const MAX_FPS_SEATS_PER_HOUSE: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCrewRole {
+    Rts,
+    Fps,
+    Standby,
+}
+
+/// Read-only snapshot of the local player's House crew for in-match UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrewHouseSummary {
+    pub house_index: u8,
+    pub owner: InternedId,
+    pub local_source: i8,
+    pub local_role: LocalCrewRole,
+    pub rts_is_ai: bool,
+    pub rts_source: Option<i8>,
+    pub fps_count: usize,
+    pub max_fps: usize,
+    pub can_yield_rts: bool,
+    pub can_claim_rts: bool,
+    pub can_claim_fps: bool,
+}
 
 #[derive(Clone, Hash)]
 struct Seat {
     owner: InternedId,
     pilot: bool,
+    standby: bool,
     ready_at: u64,
     retired: bool,
 }
@@ -32,6 +57,9 @@ pub(super) struct NetworkCrew {
     pub(super) operators: BTreeMap<InternedId, PlayerRts>,
     pub(super) orders: Vec<CommandEnvelope>,
     pub(super) planning_for: Option<InternedId>,
+    /// Process-local UI edge set when this client's role changes at frame `F`
+    /// (mid-join completion or role swap). Never hashed into deterministic state.
+    local_role_changed: bool,
 }
 
 impl Simulation {
@@ -51,7 +79,7 @@ impl Simulation {
         for (source, &pilot) in pilots.iter().enumerate() {
             crew.seats.insert(
                 source as i8,
-                Seat { owner, pilot, ready_at: 0, retired: false },
+                Seat { owner, pilot, standby: false, ready_at: 0, retired: false },
             );
         }
         if let Some(level) = ai {
@@ -87,6 +115,7 @@ impl Simulation {
                     Seat {
                         owner,
                         pilot,
+                        standby: false,
                         ready_at: 0,
                         retired: false,
                     },
@@ -117,12 +146,324 @@ impl Simulation {
         self.crew
             .seats
             .get(&source)
-            .is_some_and(|s| s.pilot && !s.retired)
+            .is_some_and(|s| s.pilot && !s.standby && !s.retired)
+    }
+
+    pub fn network_standby_source(&self, source: i8) -> bool {
+        self.crew
+            .seats
+            .get(&source)
+            .is_some_and(|s| s.standby && !s.retired)
     }
 
     pub fn network_local_fps_source(&self) -> Option<i8> {
         self.local_admitted_command_source()
             .filter(|&src| self.network_fps_source(src))
+    }
+
+    pub fn network_local_standby_source(&self) -> Option<i8> {
+        self.local_admitted_command_source()
+            .filter(|&src| self.network_standby_source(src))
+    }
+
+    /// Consume the local UI refresh flag set when a mid-join or role swap
+    /// commits for this client at frame `F`.
+    pub fn take_local_crew_role_changed(&mut self) -> bool {
+        std::mem::take(&mut self.crew.local_role_changed)
+    }
+
+    /// Arm this client's local mid-join sender ID before headless journal catchup.
+    /// Until its own `JOIN` frame `F` commits, local input stays disabled.
+    pub fn set_pending_mid_join_source(&mut self, source: Option<i8>) {
+        self.session.set_pending_mid_join_source(source);
+    }
+
+    /// Ensure `NetworkCrew` has options and baseline RTS seats for all active
+    /// human sources so mid-join and RTS<->AI<->FPS swaps work even in matches
+    /// that started with pure RTS seats (both Skirmish and Campaign).
+    fn ensure_network_crew_initialized(&mut self) {
+        if self.crew.options.is_none() {
+            self.crew.options = Some(CoopOptions::default());
+        }
+        let sources: Vec<(i8, usize)> = self
+            .session
+            .network_sources(self.houses.order().len())
+            .collect();
+        for (source, house_index) in sources {
+            if self.crew.seats.contains_key(&source) {
+                continue;
+            }
+            let Some(&owner) = self.houses.order().get(house_index) else {
+                continue;
+            };
+            let Some(house) = self.houses.get(&owner) else {
+                continue;
+            };
+            if !house.is_human() || self.session.is_observer_house(owner) {
+                continue;
+            }
+            let retired = house.left_game() || house.is_defeated() || house.has_lost();
+            self.crew.seats.insert(
+                source,
+                Seat {
+                    owner,
+                    pilot: false,
+                    standby: false,
+                    ready_at: 0,
+                    retired,
+                },
+            );
+        }
+    }
+
+    fn active_fps_seat_count(&self, owner: InternedId) -> usize {
+        self.crew
+            .seats
+            .values()
+            .filter(|s| s.owner == owner && s.pilot && !s.standby && !s.retired)
+            .count()
+    }
+
+    fn active_human_rts_source(&self, owner: InternedId) -> Option<i8> {
+        self.crew.seats.iter().find_map(|(&src, s)| {
+            (s.owner == owner && !s.pilot && !s.standby && !s.retired).then_some(src)
+        })
+    }
+
+    /// Deterministic frame-`F` mid-match admission (`JOIN(source, house, UnitsOnly)`).
+    /// Binds `source` to an existing House with `UnitsOnly` authority; never creates
+    /// a House, never spawns starting units, and never grants `FullControl`.
+    pub(crate) fn apply_mid_join(&mut self, source: i8, target_house: u8, role: u8) -> bool {
+        use crate::sim::command::{MID_JOIN_HOUSE_BY_SOURCE_FLAG, MID_JOIN_ROLE_UNITS_ONLY};
+        if !self.session.execution_topology().is_lockstep()
+            || role != MID_JOIN_ROLE_UNITS_ONLY
+            || source < 0
+        {
+            return false;
+        }
+        let resolved_house = if target_house & MID_JOIN_HOUSE_BY_SOURCE_FLAG != 0 {
+            let leader_source = (target_house & !MID_JOIN_HOUSE_BY_SOURCE_FLAG) as i8;
+            let Some(house_idx) = self.session.network_source_house(leader_source) else {
+                return false;
+            };
+            let Ok(house_u8) = u8::try_from(house_idx) else {
+                return false;
+            };
+            house_u8
+        } else {
+            target_house
+        };
+        let Some(&owner) = self.houses.order().get(usize::from(resolved_house)) else {
+            return false;
+        };
+        if self.session.is_observer_house(owner) || !self.crew_alive(owner) {
+            return false;
+        }
+        // Reject duplicate admission of an already-bound source.
+        if self.session.dynamic_house_sources().contains_key(&source)
+            || self.crew.seats.contains_key(&source)
+            || self
+                .session
+                .network_source_house(source)
+                .is_some_and(|idx| idx < self.houses.order().len())
+        {
+            return false;
+        }
+        self.ensure_network_crew_initialized();
+        if self.active_fps_seat_count(owner) >= MAX_FPS_SEATS_PER_HOUSE {
+            return false;
+        }
+        if self
+            .session
+            .admit_mid_join_source(&self.houses, source, resolved_house)
+            .is_err()
+        {
+            return false;
+        }
+        self.crew.seats.insert(
+            source,
+            Seat {
+                owner,
+                pilot: true,
+                standby: false,
+                ready_at: 0,
+                retired: false,
+            },
+        );
+        if self.session.complete_local_mid_join(source, owner) {
+            self.crew.local_role_changed = true;
+        }
+        true
+    }
+
+    /// Deterministic frame-`F` in-match role swap (`YieldRtsToAi`, `ClaimAiRts`, `ClaimFps`).
+    /// Runs before all other commands of frame `F`. Simultaneous requests are resolved
+    /// strictly by ordered-stream arrival order: first wins, second fails the same gate.
+    pub(crate) fn apply_crew_role_swap(
+        &mut self,
+        source: i8,
+        target_house: u8,
+        action: crate::sim::command::CrewRoleSwapAction,
+    ) -> bool {
+        use crate::sim::command::CrewRoleSwapAction;
+        use crate::sim::control_authority::ControlScope;
+        if !self.session.execution_topology().is_lockstep() || source < 0 {
+            return false;
+        }
+        let Some(&owner) = self.houses.order().get(usize::from(target_house)) else {
+            return false;
+        };
+        if self.session.is_observer_house(owner) || !self.crew_alive(owner) {
+            return false;
+        }
+        if self.command_sender_owner(source) != Some(owner) {
+            return false;
+        }
+        self.ensure_network_crew_initialized();
+        let Some(seat) = self.crew.seats.get(&source).cloned() else {
+            return false;
+        };
+        if seat.retired || seat.owner != owner {
+            return false;
+        }
+        let applied = match action {
+            CrewRoleSwapAction::YieldRtsToAi => {
+                if seat.pilot || seat.standby {
+                    return false;
+                }
+                let fps_open = self.active_fps_seat_count(owner) < MAX_FPS_SEATS_PER_HOUSE;
+                self.crew.operators.entry(owner).or_insert_with(|| {
+                    PlayerRts::network_operator(owner, crate::skirmish_launch::AiDifficulty::Hard)
+                });
+                let seat_mut = self.crew.seats.get_mut(&source).expect("checked seat");
+                if fps_open {
+                    seat_mut.pilot = true;
+                    seat_mut.standby = false;
+                    self.session
+                        .set_source_primary_scope(source, Some(ControlScope::UnitsOnly));
+                } else {
+                    seat_mut.pilot = false;
+                    seat_mut.standby = true;
+                    self.session
+                        .set_source_primary_scope(source, Some(ControlScope::None));
+                }
+                true
+            }
+            CrewRoleSwapAction::ClaimAiRts => {
+                if !seat.pilot && !seat.standby {
+                    return false;
+                }
+                if !self.crew.operators.contains_key(&owner)
+                    || self.active_human_rts_source(owner).is_some()
+                {
+                    return false;
+                }
+                // Release any FPS hero cleanly without death cooldown.
+                self.release_pilot(source, false);
+                // AI stops issuing AND executing orders from frame F onward.
+                self.crew.operators.remove(&owner);
+                self.crew.orders.retain(|c| c.owner != owner);
+                let seat_mut = self.crew.seats.get_mut(&source).expect("checked seat");
+                seat_mut.pilot = false;
+                seat_mut.standby = false;
+                self.session.set_source_primary_scope(source, None);
+                true
+            }
+            CrewRoleSwapAction::ClaimFps => {
+                if !seat.standby || self.active_fps_seat_count(owner) >= MAX_FPS_SEATS_PER_HOUSE {
+                    return false;
+                }
+                let seat_mut = self.crew.seats.get_mut(&source).expect("checked seat");
+                seat_mut.pilot = true;
+                seat_mut.standby = false;
+                self.session
+                    .set_source_primary_scope(source, Some(ControlScope::UnitsOnly));
+                true
+            }
+        };
+        if applied && self.local_admitted_command_source() == Some(source) {
+            self.crew.local_role_changed = true;
+        }
+        applied
+    }
+
+    /// Read-only crew state for the local player's House (for in-match swap UI).
+    pub fn local_crew_role_summary(&self) -> Option<CrewHouseSummary> {
+        if !self.session.execution_topology().is_lockstep()
+            || self.session.watcher()
+            || self.session.pending_mid_join_source().is_some()
+        {
+            return None;
+        }
+        let local_source = self.local_admitted_command_source()?;
+        let house_index = self.session.network_source_house(local_source)?;
+        let owner = *self.houses.order().get(house_index)?;
+        if self.session.is_observer_house(owner) || !self.crew_alive(owner) {
+            return None;
+        }
+        let (local_role, rts_is_ai, rts_source, fps_count) =
+            if let Some(seat) = self.crew.seats.get(&local_source) {
+                if seat.retired {
+                    return None;
+                }
+                let role = if seat.standby {
+                    LocalCrewRole::Standby
+                } else if seat.pilot {
+                    LocalCrewRole::Fps
+                } else {
+                    LocalCrewRole::Rts
+                };
+                (
+                    role,
+                    self.crew.operators.contains_key(&owner),
+                    self.active_human_rts_source(owner),
+                    self.active_fps_seat_count(owner),
+                )
+            } else {
+                // Pure RTS match before any swap/mid-join: local player is RTS.
+                (LocalCrewRole::Rts, false, Some(local_source), 0)
+            };
+        let can_yield_rts = local_role == LocalCrewRole::Rts;
+        let can_claim_rts = local_role != LocalCrewRole::Rts && rts_is_ai && rts_source.is_none();
+        let can_claim_fps =
+            local_role == LocalCrewRole::Standby && fps_count < MAX_FPS_SEATS_PER_HOUSE;
+        Some(CrewHouseSummary {
+            house_index: u8::try_from(house_index).ok()?,
+            owner,
+            local_source,
+            local_role,
+            rts_is_ai,
+            rts_source,
+            fps_count,
+            max_fps: MAX_FPS_SEATS_PER_HOUSE,
+            can_yield_rts,
+            can_claim_rts,
+            can_claim_fps,
+        })
+    }
+
+    /// Encode a synchronized in-match role swap record for the local player.
+    pub fn encode_crew_role_swap_record(
+        &self,
+        action: crate::sim::command::CrewRoleSwapAction,
+    ) -> Option<crate::sim::command::CommandRecord> {
+        let summary = self.local_crew_role_summary()?;
+        let allowed = match action {
+            crate::sim::command::CrewRoleSwapAction::YieldRtsToAi => summary.can_yield_rts,
+            crate::sim::command::CrewRoleSwapAction::ClaimAiRts => summary.can_claim_rts,
+            crate::sim::command::CrewRoleSwapAction::ClaimFps => summary.can_claim_fps,
+        };
+        if !allowed {
+            return None;
+        }
+        crate::sim::command::CrewRoleSwapRecord {
+            house_id: summary.local_source,
+            frame: self.session.binary_frame() as i32,
+            target_house: summary.house_index,
+            action,
+        }
+        .encode()
+        .ok()
     }
 
     pub fn network_pilot_actor(&self, source: i8) -> Option<u64> {
@@ -254,7 +595,7 @@ impl Simulation {
             .crew
             .seats
             .values()
-            .any(|s| s.owner == owner && !s.pilot && !s.retired)
+            .any(|s| s.owner == owner && !s.pilot && !s.standby && !s.retired)
         {
             self.crew
                 .operators
@@ -419,7 +760,11 @@ impl Simulation {
     }
 
     pub(crate) fn crew_checksum(&self) -> Option<u64> {
-        if self.crew.seats.values().all(|s| !s.pilot) {
+        let active = self.crew.seats.values().any(|s| s.pilot || s.standby)
+            || !self.crew.operators.is_empty()
+            || self.session.has_dynamic_house_sources()
+            || self.session.control_authority().has_primary_scope_overrides();
+        if !active {
             return None;
         }
         let mut h = crate::util::state_hasher::StateHasher::new();
@@ -431,7 +776,8 @@ impl Simulation {
         let Some(opts) = self.crew.options else {
             return;
         };
-        // Hash resolved ownership rather than local-first lobby vector indices.
+        // Hash resolved ownership, dynamic seat table and control authority
+        // rather than local-first lobby vector indices.
         opts.damage_percent.hash(h);
         opts.armor_percent.hash(h);
         opts.rof_percent.hash(h);
@@ -442,6 +788,8 @@ impl Simulation {
         self.crew.seats.hash(h);
         self.crew.heroes.hash(h);
         self.crew.paths.hash(h);
+        self.session.dynamic_house_sources().hash(h);
+        self.session.control_authority().hash_authority(h);
         for (owner, driver) in &self.crew.operators {
             owner.hash(h);
             driver.hash_network_operator(h);
@@ -469,7 +817,7 @@ mod tests {
         world.houses.register(HouseState::new(owner,0,None,true,0,10));
         world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
         world.crew.options=Some(CoopOptions::default());
-        world.crew.seats.insert(0,Seat{owner,pilot:true,ready_at:0,retired:false});
+        world.crew.seats.insert(0,Seat{owner,pilot:true,standby:false,ready_at:0,retired:false});
         let actor=world.spawn_object("TNKD",owner,15,15,0,&rules).unwrap();
         assert!(world.apply_network_possession(0,owner,Some(actor)));
         world.substrate.entities.get_mut(actor).unwrap().body_facing.snap(0,0);
@@ -575,7 +923,7 @@ mod tests {
         world.session.game_options_mut_for_test().shroud = false;
         world.session.game_options_mut_for_test().fog_of_war = false;
         world.crew.options = Some(CoopOptions::default());
-        world.crew.seats.insert(0, Seat { owner, pilot: true, ready_at: 0, retired: false });
+        world.crew.seats.insert(0, Seat { owner, pilot: true, standby: false, ready_at: 0, retired: false });
         let actor = world.spawn_object("CCOMAND", owner, 15, 15, 0, &rules).unwrap();
         let lab = world.spawn_object("LAB", other, 16, 15, 0, &rules).unwrap();
         assert!(world.apply_network_possession(0, owner, Some(actor)));
@@ -617,7 +965,7 @@ mod tests {
         // Otherwise the first House update defeats its crew during the turn.
         world.session.game_options_mut_for_test().short_game = true;
         world.crew.options = Some(CoopOptions { switch_seconds: 0, ..CoopOptions::default() });
-        world.crew.seats.insert(0, Seat { owner, pilot: true, ready_at: 0, retired: false });
+        world.crew.seats.insert(0, Seat { owner, pilot: true, standby: false, ready_at: 0, retired: false });
         for (name, destination, x, heading) in [("AMCV", "GACNST", 15, 0), ("SMIN", "YAREFN", 20, 128)] {
             let actor = world.spawn_object(name, owner, x, 15, heading, &rules).unwrap();
             assert!(world.apply_network_possession(0, owner, Some(actor)));
@@ -669,6 +1017,7 @@ mod tests {
                 Seat {
                     owner,
                     pilot: source != 0,
+                    standby: false,
                     ready_at: 0,
                     retired: false,
                 },
@@ -724,5 +1073,188 @@ mod tests {
         assert!(!world.apply_network_possession(1, owner, Some(a)));
         world.retire_crew_source(2);
         assert!(!world.network_ai_operator(owner));
+    }
+
+    #[test]
+    fn mid_join_and_in_match_role_swap_are_deterministic_and_checksummed() {
+        use crate::sim::command::{
+            CommandEnvelope, CrewRoleSwapAction, CrewRoleSwapRecord, MID_JOIN_ROLE_UNITS_ONLY,
+            MidJoinRecord,
+        };
+        use crate::sim::control_authority::{ControlGrantError, ControlScope};
+
+        let (mut peer_a, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[InfantryTypes]\n0=SOLDIER\n[SOLDIER]\nStrength=100\nSpeed=5\n",
+        );
+        let owner = peer_a.interner.intern("Americans");
+        let enemy = peer_a.interner.intern("Russians");
+        peer_a
+            .houses
+            .register(HouseState::new(owner, 0, None, true, 0, 10));
+        peer_a
+            .houses
+            .register(HouseState::new(enemy, 1, None, true, 0, 20));
+        peer_a
+            .session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        peer_a.session.game_options_mut_for_test().short_game = false;
+        peer_a.session.set_current_house_for_test(Some(owner));
+        peer_a.session.install_network_timing(15);
+        peer_a.session.install_network_command_timing(
+            0,
+            std::num::NonZeroU8::new(1).unwrap(),
+            [0, 1],
+        );
+        peer_a.session.set_tick_for_test(1);
+        let soldier = peer_a
+            .spawn_object("SOLDIER", owner, 15, 15, 0, &rules)
+            .unwrap();
+        let _enemy_soldier = peer_a
+            .spawn_object("SOLDIER", enemy, 25, 25, 0, &rules)
+            .unwrap();
+
+        // Direct install_control_grants still refuses after start.
+        assert_eq!(
+            peer_a.install_control_grants(vec![crate::sim::control_authority::ControlGrant {
+                source: 0,
+                house: 0,
+                level: crate::sim::control_authority::ControlGrantLevel::UnitsOnly,
+            }]),
+            Err(ControlGrantError::ScenarioAlreadyStarted)
+        );
+
+        let mut peer_b = peer_a.clone();
+        let mid_source = MidJoinRecord::sim_sender_for_relay_source(1).unwrap();
+        let mid_source_2 = MidJoinRecord::sim_sender_for_relay_source(2).unwrap();
+        peer_b.session.set_pending_mid_join_source(Some(mid_source));
+
+        // 1) Mid-join with non-UnitsOnly role is refused; UnitsOnly succeeds on both peers.
+        let bad_join = MidJoinRecord {
+            source: mid_source,
+            frame: 0,
+            target_house: 0,
+            role: 0,
+        }
+        .encode()
+        .unwrap();
+        let join_1 = MidJoinRecord {
+            source: mid_source,
+            frame: 0,
+            target_house: 0,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .encode()
+        .unwrap();
+        let join_2 = MidJoinRecord {
+            source: mid_source_2,
+            frame: 0,
+            target_house: 0,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .encode()
+        .unwrap();
+
+        for sim in [&mut peer_a, &mut peer_b] {
+            sim.admit_native_command_record(bad_join.clone());
+            sim.admit_native_command_record(join_1.clone());
+            sim.admit_native_command_record(join_2.clone());
+            sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+
+        // Neither join created a new House; both mid-joiners got UnitsOnly on House 0.
+        assert_eq!(peer_a.houses.len(), 2);
+        assert_eq!(
+            peer_a.control_scope_for_source(mid_source, owner),
+            ControlScope::UnitsOnly
+        );
+        assert_eq!(
+            peer_a.control_scope_for_source(mid_source_2, owner),
+            ControlScope::UnitsOnly
+        );
+        assert!(peer_a.network_fps_source(mid_source));
+        assert!(peer_b.take_local_crew_role_changed());
+        assert_eq!(peer_b.network_local_fps_source(), Some(mid_source));
+        assert_eq!(peer_a.crew_checksum(), peer_b.crew_checksum());
+        assert!(peer_a.crew_checksum().is_some());
+
+        // 2) RTS (source 0) yields to AI, then mid_source and mid_source_2 race to claim RTS
+        // in the exact same frame: first in ordered stream (mid_source) wins, second fails.
+        let frame = peer_a.session.binary_frame() as i32;
+        let possess = crate::sim::command::FpsPossessRecord {
+            house_id: mid_source,
+            frame,
+            entity_id: soldier,
+        }
+        .encode()
+        .unwrap();
+        let yield_rts = CrewRoleSwapRecord {
+            house_id: 0,
+            frame,
+            target_house: 0,
+            action: CrewRoleSwapAction::YieldRtsToAi,
+        }
+        .encode()
+        .unwrap();
+        for sim in [&mut peer_a, &mut peer_b] {
+            sim.admit_native_command_record(possess.clone());
+            sim.admit_native_command_record(yield_rts.clone());
+            sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+        assert!(peer_a.network_ai_operator(owner));
+        assert!(peer_a.network_fps_source(0));
+        assert_eq!(
+            peer_a.control_scope_for_source(0, owner),
+            ControlScope::UnitsOnly
+        );
+        assert_eq!(peer_a.network_pilot_actor(mid_source), Some(soldier));
+        let checksum_after_yield = peer_a.crew_checksum();
+        assert_eq!(checksum_after_yield, peer_b.crew_checksum());
+
+        // Simultaneous ClaimAiRts race in the same frame F:
+        let frame2 = peer_a.session.binary_frame() as i32;
+        let claim_first = CrewRoleSwapRecord {
+            house_id: mid_source,
+            frame: frame2,
+            target_house: 0,
+            action: CrewRoleSwapAction::ClaimAiRts,
+        }
+        .encode()
+        .unwrap();
+        let claim_second = CrewRoleSwapRecord {
+            house_id: mid_source_2,
+            frame: frame2,
+            target_house: 0,
+            action: CrewRoleSwapAction::ClaimAiRts,
+        }
+        .encode()
+        .unwrap();
+        for sim in [&mut peer_a, &mut peer_b] {
+            // Seed a dummy AI order to verify AI orders are purged immediately at frame F.
+            sim.crew.orders.push(CommandEnvelope::new(
+                owner,
+                sim.session.tick() + 1,
+                crate::sim::command::Command::Stop { entity_id: soldier },
+            ));
+            sim.admit_native_command_record(claim_first.clone());
+            sim.admit_native_command_record(claim_second.clone());
+            sim.advance_tick(&[], Some(&rules), None, None, 15);
+        }
+        // mid_source won RTS; mid_source_2 stayed FPS; AI stopped immediately & orders purged!
+        assert!(!peer_a.network_ai_operator(owner));
+        assert!(peer_a.crew.orders.is_empty());
+        assert!(!peer_a.network_fps_source(mid_source));
+        assert!(peer_a.network_fps_source(mid_source_2));
+        assert_eq!(peer_a.network_pilot_actor(mid_source), None);
+        assert_eq!(
+            peer_a.control_scope_for_source(mid_source, owner),
+            ControlScope::OwnFull
+        );
+        assert_eq!(
+            peer_a.control_scope_for_source(mid_source_2, owner),
+            ControlScope::UnitsOnly
+        );
+        assert_ne!(peer_a.crew_checksum(), checksum_after_yield);
+        assert_eq!(peer_a.crew_checksum(), peer_b.crew_checksum());
+        assert_eq!(peer_a.state_hash(), peer_b.state_hash());
     }
 }

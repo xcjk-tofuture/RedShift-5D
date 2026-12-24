@@ -17,8 +17,8 @@ const lobby=new Lobby(Buffer.from(hex,'hex'),env.RELAY_ADDRESS,env.VERA_BUILD,en
 // Keep the previously distributed same-version client available in isolated rooms.
 if(env.VERA_PREVIOUS_PATCH) lobby.builds.add(env.VERA_PREVIOUS_PATCH);
 // Explicit rollout pins keep older releases in their own room pools.
-for (const pin of [env.VERA_COMPAT_091,env.VERA_COMPAT_092]) {
-  if (!pin) continue;
+for (const [k, pin] of Object.entries(env)) {
+  if (!k.startsWith('VERA_COMPAT_') || !pin) continue;
   if (!/^\d+\.\d+\.\d+:[0-9a-f]{64}$/.test(pin)) throw new Error("Invalid client build pin");
   lobby.builds.add(pin);
 }
@@ -62,7 +62,7 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
     if(post&&path==='/v1/commands'){
       const b=await body(req);
       if(/^[a-z_]{1,25}$/.test(b.operation))op=b.operation;
-      const limit={start:6,renew_relay:8,chat:30,create:10}[op];
+      const limit={start:6,renew_relay:8,chat:30,create:10,mid_join:10}[op];
       if(Number.isInteger(limit)){
         s.rate??=new Map();
         const recent=(s.rate.get(op)??[]).filter(t=>t>s.seen-60);
@@ -70,14 +70,14 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
         s.rate.set(op,[...recent,s.seen]);
       }
       const batch=lobby.command(s,b);
-      if(['create','join','start','relay_ready','latency_ready','finish','renew_relay','leave'].includes(op))
+      if(['create','join','mid_join','start','relay_ready','latency_ready','finish','renew_relay','leave'].includes(op))
         console.info(op,s.room?.match?.stage??'idle',s.room?.players.size??0);
       return send(200,batch);
     }
     if(!post){
       if(path==='/v1/channels')return send(200,lobby.list(Number(q.get('kind')),s));
       if(path==='/v1/events')return send(200,lobby.batch(s,Number(q.get('after'))));
-      if(path==='/v1/matches')return send(200,{matches:[]});
+      if(path==='/v1/matches')return send(200,lobby.matches(s));
       const m=/^\/v1\/maps\/([a-f0-9]{64})$/.exec(path);
       if(m)return send(200,lobby.map(s,m[1],Number(q.get('offset'))));
     }

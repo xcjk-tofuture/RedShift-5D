@@ -258,9 +258,8 @@ pub(super) fn apply_response(
             "visit_lobby" => {
                 super::lobby::online_request_failed(state, id, failure.wol_code());
             }
-            // A watch joins no room, so nothing needs leaving; a place it
-            // took anyway frees itself once its grant runs out.
-            "watch" => {
+            // A watch or mid_join refusal returns the player to the lobby list cleanly.
+            "watch" | "mid_join" => {
                 super::lobby::online_request_failed(state, id, failure.wol_code());
             }
             "leave" => service.leave_failed(id, Instant::now()),

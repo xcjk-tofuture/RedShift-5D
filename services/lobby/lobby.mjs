@@ -1,7 +1,7 @@
 // v4 private playtest lobby. A room owns one ordered roster, map and vote revision.
 import { randomUUID, randomBytes, randomInt, createHash, createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { validateOptions, validateStart, validateChoices, tickRate } from './options.mjs';
+import { validateOptions, validateStart, validateChoices, tickRate, groups } from './options.mjs';
 
 export function requireOk(ok, code='invalid_request', status=400) {
   if (!ok) throw Object.assign(new Error(code), {code, status});
@@ -54,7 +54,7 @@ function checked(fn,...args) {
 }
 
 // Match identity, actor generation and source order never come from ticket requests.
-// Layout shared with services/relay-protocol (Ticket v2 and VO1C).
+// Layout shared with services/relay-protocol (Ticket v2, VO1C and VMJ1).
 function grant(key,address,m,s,ttl) {
   const sign=(domain,data)=>createHmac('sha256',key).update(domain+'\0').update(data).digest();
   const bytes=id=>Buffer.from(id.replaceAll('-',''),'hex');
@@ -76,6 +76,64 @@ function grant(key,address,m,s,ttl) {
     ordering_certificate:c.toString('base64url')};
 }
 
+// Signed mid-match join grant: expands sources_mask and binds (source, house, UnitsOnly).
+function midJoinGrant(key,address,m,s,house,ttl) {
+  const base=grant(key,address,m,s,ttl);
+  const sign=(domain,data)=>createHmac('sha256',key).update(domain+'\0').update(data).digest();
+  const bytes=id=>Buffer.from(id.replaceAll('-',''),'hex');
+  const mj=Buffer.alloc(70);
+  mj.write('VMJ1'); bytes(m.id).copy(mj,4);
+  mj.writeUInt32LE(2**m.users.length-1,20); mj.writeUInt16LE(m.rate,24);
+  mj.writeBigUInt64LE(BigInt(m.created+86400),26);
+  mj[34]=8; // CERTIFICATE_PACING_LEGACY (matches VO1C)
+  mj[35]=base.source_index;
+  mj[36]=house;
+  mj[37]=1; // MID_JOIN_ROLE_UNITS_ONLY (FPS only; RTS never exposed externally)
+  sign('VERA20k relay mid-join certificate v1',mj.subarray(0,38)).copy(mj,38);
+  return {...base,mid_join_certificate:mj.toString('base64url')};
+}
+
+// Compute joinable Houses and open FPS slots for an active match.
+// RTS seats are NEVER exposed externally; only open FPS (UnitsOnly) seats are listed.
+function openFpsHouses(m) {
+  const maxTotal=m.options?.campaign?5:30;
+  const activeUsers=m.users.filter(u=>!m.ended.has(u)).length;
+  const peerHeadroom=Math.min(30-m.users.length,maxTotal-activeUsers);
+  if(peerHeadroom<=0)return [];
+  const joinedForHouse=house=>m.mid_joins.filter(j=>j.house===house&&!m.ended.has(j.user)).length;
+  if(m.options?.campaign){
+    const ps=m.options.campaign.playing_sources??[];
+    let initialActiveFps=0;
+    for(const entry of ps){
+      if(entry.role==='RTS')continue;
+      const u=m.initial_users.find(x=>x.name===entry.player);
+      if(u&&!m.ended.has(u))initialActiveFps++;
+    }
+    const house=0x80; // resolves to network_source_house(0) (campaign Player House)
+    const openFps=Math.max(0,Math.min(4-(initialActiveFps+joinedForHouse(house)),peerHeadroom));
+    return openFps>0?[{house,label:m.options.campaign.stage,open_fps:openFps,max_fps:4}]:[];
+  }
+  const crews=groups(m.options.launch);
+  const out=[];
+  for(const g of crews){
+    const leaderSource=m.initial_users.findIndex(u=>u.name===g.leader.name);
+    if(leaderSource<0||leaderSource>=30)continue;
+    const house=0x80|leaderSource;
+    let initialActiveFps=0;
+    for(const h of g.members){
+      const isRts=!g.ai&&h===g.leader;
+      if(isRts)continue;
+      const u=m.initial_users.find(x=>x.name===h.name);
+      if(u&&!m.ended.has(u))initialActiveFps++;
+    }
+    const openFps=Math.max(0,Math.min(4-(initialActiveFps+joinedForHouse(house)),peerHeadroom));
+    if(openFps>0){
+      out.push({house,label:g.leader.name,open_fps:openFps,max_fps:4});
+    }
+  }
+  return out;
+}
+
 export class Lobby {
   sessions=new Map();
   rooms=new Map();
@@ -95,7 +153,7 @@ export class Lobby {
     const s={name,build,id:accountId??randomUUID(),registered:!!accountId,bearer:token(),generation:0,seen:now(),seq:0,events:[],bytes:0,
       floor:0,requests:new Map(),room:null,locale:0};
     this.sessions.set(s.bearer,s);
-    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:['stock_campaign_rooms']};
+    return {player_id:s.id,nickname:name,token:s.bearer,expires_at:now()+120,features:['stock_campaign_rooms','mid_join']};
   }
   batch(s,after) {
     check(Number.isSafeInteger(after)&&after>=0&&after<=s.seq,'invalid_cursor',409);
@@ -176,6 +234,30 @@ export class Lobby {
       !r.match && (!viewer || r.host.build===viewer.build));
     return {kind,channels:rooms.map(channel)};
   }
+  matches(viewer) {
+    const matches=[];
+    for(const r of this.rooms.values()){
+      const m=r.match;
+      if(!m||m.stage!=='playing')continue;
+      if(viewer&&r.host.build!==viewer.build)continue;
+      const houses=openFpsHouses(m);
+      const open_fps_slots=houses.reduce((sum,h)=>sum+h.open_fps,0);
+      const map=m.options?.campaign?m.options.campaign.stage:(m.options?.map_metadata?.display_name??'');
+      matches.push({
+        match_id:m.id,
+        name:r.info.name,
+        map,
+        watchers:0,
+        max_watchers:0,
+        names:m.users.filter(u=>!m.ended.has(u)).map(u=>u.name),
+        campaign:!!m.options?.campaign,
+        password:!!r.password,
+        open_fps_slots,
+        houses,
+      });
+    }
+    return {matches};
+  }
   map(s,digest,offset) {
     const m=s.room?.map;
     check(m && m.digest===digest,'map_changed',409);
@@ -209,6 +291,48 @@ export class Lobby {
     if(op==='ladder')return emit(s,'ladder',{season:null,records:[],high_scores:[]});
     if(op==='buddies')return emit(s,'buddies',{names:[]});
     if(op==='locales')return emit(s,'locales',{locales:[...(r?.players??[])].map(v=>({name:v.name,locale:v.locale}))});
+    if(op==='mid_join'){
+      check(!r || r===this.public,'match_active',409);
+      check(typeof p.match_id==='string'&&p.match_id.length>0);
+      check(p.role===undefined||p.role==='fps','mid_join_fps_only',400);
+      const dest=[...this.rooms.values()].find(v=>v.match?.id===p.match_id);
+      check(dest && dest.match?.stage==='playing','unknown_match',409);
+      check(dest.host.build===s.build,'upgrade_required',426);
+      check(!dest.password||typeof p.key==='string'&&sha(p.key)===dest.password,'room_password',403);
+      const m=dest.match;
+      check(!m.users.includes(s),'match_active',409);
+      check(m.users.length<30,'room_full',409);
+      const houses=openFpsHouses(m);
+      check(houses.length>0,'room_full',409);
+      const chosen=p.house===undefined?houses[0]:houses.find(h=>h.house===p.house);
+      check(chosen,'room_full',409);
+      if(r){r.players.delete(s);each(r,'member_left',{name:s.name});}
+      const generation=s.registered?this.accounts.reserve([s])[0]:s.generation+1;
+      s.generation=generation;
+      s.room=dest;
+      dest.players.add(s);
+      m.users.push(s);
+      const source_index=m.users.length-1;
+      m.mid_joins.push({user:s,source_index,house:chosen.house});
+      emit(s,'mid_join_started',{
+        match_id:m.id,
+        version:m.version,
+        rules_digest:m.rules_digest,
+        seed:m.seed,
+        tournament:0,
+        quick_coop:false,
+        users:m.initial_roster,
+        options:m.options,
+        pings:m.pings,
+        joined_source:source_index,
+        target_house:chosen.house,
+        relay:midJoinGrant(this.key,this.address,m,s,chosen.house,300),
+      });
+      if(dest.map?.done){
+        emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
+      }
+      return;
+    }
     if(op==='create'||op==='join') {
       check(!r || r===this.public,'match_active',409);
       const create=op==='create';
@@ -351,10 +475,12 @@ export class Lobby {
       }
       check([...this.rooms.values()].filter(v=>v.match).length<4,'service_full',503);
       const generations=users.some(u=>u.registered) ? this.accounts.reserve(users) : users.map(u=>u.generation+1);
-      const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users,payload:token(),
-        stage:'relay',deadline:now()+35,ready:new Set(),latencies:new Map(),ended:new Set()};
       const roster=users.map((u,source_index)=>({...member(u),source_index}));
       const seed=randomInt(1,2147483647);
+      const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users:[...users],
+        initial_users:[...users],initial_roster:roster,options:structuredClone(r.options),
+        version:p.version,rules_digest:p.rules_digest,seed,pings:null,mid_joins:[],
+        payload:token(),stage:'relay',deadline:now()+35,ready:new Set(),latencies:new Map(),ended:new Set()};
       for(const [i,u] of users.entries()){
         u.generation=generations[i];
         emit(u,'game_started',{match_id:m.id,revision:r.revision,version:p.version,rules_digest:p.rules_digest,
@@ -383,6 +509,7 @@ export class Lobby {
       if(m.latencies.size===m.users.length){
         const pings=m.users.map(()=>0);
         for(const messages of m.latencies.values())for(const v of messages)pings[v.source_index]=Math.max(pings[v.source_index],v.round_trip_ms);
+        m.pings=pings;
         m.stage='playing';m.deadline=m.created+86400;
         for(const u of m.users)emit(u,'timing_confirmed',{match_id,pings,relay:grant(this.key,this.address,m,u,300)});
       }

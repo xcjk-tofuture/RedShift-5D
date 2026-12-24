@@ -250,6 +250,17 @@ pub(super) struct MatchList {
 }
 
 #[derive(Deserialize)]
+pub(super) struct MatchHouse {
+    pub house: u8,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub open_fps: u32,
+    #[serde(default)]
+    pub max_fps: u32,
+}
+
+#[derive(Deserialize)]
 pub(super) struct Match {
     pub match_id: String,
     #[serde(default)]
@@ -266,6 +277,14 @@ pub(super) struct Match {
     pub names: Vec<String>,
     #[serde(default, rename = "room_summary", deserialize_with = "room_summary")]
     pub summary: Option<WolRoomSummary>,
+    #[serde(default)]
+    pub open_fps_slots: u32,
+    #[serde(default)]
+    pub campaign: bool,
+    #[serde(default)]
+    pub password: bool,
+    #[serde(default)]
+    pub houses: Vec<MatchHouse>,
 }
 
 fn listed_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
@@ -294,6 +313,19 @@ impl From<Match> for crate::app::shell_wol::WolMatch {
             max_watchers: value.max_watchers,
             names: value.names,
             summary,
+            open_fps_slots: value.open_fps_slots,
+            campaign: value.campaign,
+            password: value.password,
+            houses: value
+                .houses
+                .into_iter()
+                .map(|h| crate::app::shell_wol::WolMatchHouse {
+                    house: h.house,
+                    label: h.label,
+                    open_fps: h.open_fps,
+                    max_fps: h.max_fps,
+                })
+                .collect(),
         }
     }
 }
@@ -376,6 +408,40 @@ pub(super) struct WatchGrant {
     pub packet_key: String,
     pub payload_key: String,
     pub ordering_certificate: String,
+}
+
+// Deliberately no Debug: a mid-join grant is a credential.
+#[derive(Deserialize)]
+pub(super) struct MidJoinGrant {
+    pub address: std::net::SocketAddrV4,
+    pub ticket: String,
+    pub packet_key: String,
+    pub payload_key: String,
+    pub source_index: u8,
+    pub ordering_certificate: String,
+    pub mid_join_certificate: String,
+    #[serde(default)]
+    pub federation: Option<String>,
+}
+
+/// `mid_join_started`: initial match startup state for deterministic replay from
+/// seq 1, plus the lobby-signed mid-join grant admitting an FPS (`UnitsOnly`) seat.
+#[derive(Deserialize)]
+pub(super) struct MidJoinStarted {
+    pub match_id: String,
+    pub version: String,
+    pub rules_digest: String,
+    pub seed: u32,
+    #[serde(default)]
+    pub tournament: i32,
+    #[serde(default)]
+    pub quick_coop: bool,
+    pub users: Vec<WatchedUser>,
+    pub options: Options,
+    pub pings: Vec<i32>,
+    pub joined_source: u8,
+    pub target_house: u8,
+    pub relay: MidJoinGrant,
 }
 
 /// The `ladder` event for the names a `ladder` command asked for, or the

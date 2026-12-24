@@ -6,7 +6,8 @@ use super::{
     Chat, LiveService, RoomAgreement, StartDataMismatch, WolServiceEvent, begin_start,
     cancel_pending, canonical_options, decode, decode_relay_grant, decode_watch_grant, end_room,
     enter_timed_start, fail_start, fail_watch, lobby_names, lobby_says_outdated, local_agreement,
-    local_map_status, maps, notice, prepare_watch, relay_uuid, service_event, wire,
+    local_map_status, maps, notice, prepare_mid_join, prepare_watch, relay_uuid, service_event,
+    wire,
 };
 use crate::app::AppState;
 use crate::app::shell_wol::DecodedRelayGrant;
@@ -103,6 +104,30 @@ pub(super) fn apply_event(
                 Ok(start)
             }) {
                 log::warn!("Could not watch the match: {error:#}");
+                fail_watch(state, service, "VERA:WatchCouldNotStart");
+            }
+        }
+        "mid_join_started" => {
+            let id = payload["match_id"]
+                .as_str()
+                .context("missing mid_join match")?
+                .to_owned();
+            relay_uuid(&id)?;
+            let awaited = super::lobby::awaits_watch(state, &id);
+            let player_id = service.player_id.clone();
+            if let Err(error) = service.receive_watch_start(&id, awaited, || {
+                let start = prepare_mid_join(state, decode(payload)?, &player_id)?;
+                if let Some(lobby) = state
+                    .frontend
+                    .wol
+                    .as_mut()
+                    .and_then(|visit| visit.lobby_mut())
+                {
+                    lobby.watch_granted(&id);
+                }
+                Ok(start)
+            }) {
+                log::warn!("Could not mid-join the match: {error:#}");
                 fail_watch(state, service, "VERA:WatchCouldNotStart");
             }
         }

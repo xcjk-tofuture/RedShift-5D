@@ -39,9 +39,9 @@ pub use sequenced::watch::{
 };
 pub use sequenced::{
     ABSENT_MS, CHECKSUM_INTERVAL, CONTINUOUS_FLOOR, CertificatePacing, FRAME_RATES,
-    MAX_FRAME_BATCHES, ORDERING_BATCH_CAPACITY, OrderEntry, OrderError, OrderEvent, OrderPace,
-    OrderStatus, OrderingCertificate, PaceLag, SUSTAIN_PERCENT, admits_rate, paced_rates,
-    turn_frames, turn_ms,
+    MAX_FRAME_BATCHES, MID_JOIN_ROLE_UNITS_ONLY, MidJoinCertificate, ORDERING_BATCH_CAPACITY,
+    OrderEntry, OrderError, OrderEvent, OrderPace, OrderStatus, OrderingCertificate, PaceLag,
+    SUSTAIN_PERCENT, admits_rate, paced_rates, turn_frames, turn_ms,
 };
 
 type HmacSha256 = Hmac<Sha256>;

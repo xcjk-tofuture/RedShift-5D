@@ -77,7 +77,7 @@ function checkCrew(coop, active) {
 
 // Mirror SkirmishLaunchSession::humans_with_house_leaders. Explicit assignments
 // use 1-based links; legacy rooms can also share a start, even with Teams off.
-function groups(launch) {
+export function groups(launch) {
   const coop = launch.options.host_rules?.coop ?? {};
   const { ai_rows: ai = 0, operator_rows: op = 0 } = coop;
   const rooms = new Map();

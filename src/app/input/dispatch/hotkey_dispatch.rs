@@ -198,6 +198,12 @@ fn handle_hotkey_pressed_inner(
         crate::app::input::camera_3d::cycle_render_style_3d(state);
         return;
     }
+    if physical_code == KeyCode::F11
+        && state.match_state.session_mode().is_network()
+        && crate::app::input::control_modes::request_crew_role_swap(state)
+    {
+        return;
+    }
     let mods = state.match_state.input.hotkey_modifiers;
     use crate::app::input::camera_3d::{self, ViewKey};
     match state.match_state.input.camera_3d.view_key(physical_code) {

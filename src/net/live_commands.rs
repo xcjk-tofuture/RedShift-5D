@@ -123,7 +123,13 @@ pub fn relay_clock(
     };
     let certificate =
         OrderingCertificate::parse(&bytes).map_err(|_| StartupError::InvalidAdmission)?;
-    if certificate.sources_mask.count_ones() as usize != houses {
+    let mid_join = transport.mid_join_certificate().is_some();
+    let count = certificate.sources_mask.count_ones() as usize;
+    if if mid_join {
+        count < houses + 1
+    } else {
+        count != houses
+    } {
         return Err(StartupError::ClockRoster);
     }
     Ok(Some(certificate).filter(OrderingCertificate::relay_orders))

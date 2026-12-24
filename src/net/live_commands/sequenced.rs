@@ -17,8 +17,8 @@ use crate::net::event_packet::{EVENT_PACKET_HEADER_LEN, EventPacketCodec};
 use crate::net::udp::LanUdpTransport;
 use crate::sim::command::{
     ADD_PLAYER_OPCODE, CommandRecord, EMPTY_OPCODE, ExitRecord, FRAME_SYNC_OPCODE,
-    GAME_SPEED_OPCODE, LATENCY_FUDGE_OPCODE, MESSAGE_OPCODE, PROCESS_TIME_OPCODE,
-    REMOVE_PLAYER_OPCODE, RESPONSE_TIME_OPCODE, TIMING_OPCODE,
+    GAME_SPEED_OPCODE, LATENCY_FUDGE_OPCODE, MESSAGE_OPCODE, MidJoinRecord, PROCESS_TIME_OPCODE,
+    REMOVE_PLAYER_OPCODE, RESPONSE_TIME_OPCODE, TIMING_OPCODE, VERA_MID_JOIN_OPCODE,
 };
 use crate::sim::command_queue::{FRAMEINFO_EVENT_OPCODE, FrameInfo, OUT_LIST_CAPACITY};
 use crate::sim::world::{
@@ -535,6 +535,7 @@ impl SequencedSession {
         cert: &OrderingCertificate,
     ) -> Result<Self, LiveCommandError> {
         let watch_delay = transport.relay_watch_delay();
+        let mid_join = transport.mid_join_certificate().is_some();
         let player_source = match watch_delay {
             Some(_) => None,
             None => Some(
@@ -544,7 +545,9 @@ impl SequencedSession {
             ),
         };
         let mut houses = [None; MAX_PEERS as usize];
-        if let Some(source) = player_source {
+        if let Some(source) = player_source
+            && !mid_join
+        {
             houses[usize::from(source)] = Some(local_house);
         }
         for (house, endpoint) in transport.connections().peers() {
@@ -567,11 +570,24 @@ impl SequencedSession {
         };
         let mask = roster_mask(&houses);
         let (identity, fps, count) = agreement.sequencing_identity()?;
-        if mask != cert.sources_mask || fps != cert.tick_hz || count != mask.count_ones() as usize {
+        let mask_ok = if mid_join {
+            // Mid-joiner bootstraps the initial startup roster while its own source
+            // bit is in the expanded certificate and will arrive via OrderEntry::Join.
+            cert.sources_mask & (1 << local_source) != 0
+                && mask & (1 << local_source) == 0
+                && (mask & cert.sources_mask) == mask
+                && count == mask.count_ones() as usize
+        } else {
+            mask == cert.sources_mask && count == mask.count_ones() as usize
+        };
+        if !mask_ok || fps != cert.tick_hz {
             return Err(StartupError::InvalidAdmission.into());
         }
         let mut session = Self::with_roster(houses, local_source, identity, cert.tick_hz);
         session.pacing = cert.pacing;
+        if mid_join {
+            session.restoring = true;
+        }
         session.watch = watch_delay.map(|delay_seconds| Watch {
             delay_seconds,
             samples: VecDeque::new(),
@@ -704,6 +720,7 @@ impl SequencedSession {
     /// which the restoring relay session took as its counter.
     fn settle_restore(&mut self, frame: u32) {
         if self.statuses > 0
+            && self.houses[usize::from(self.local_source)].is_some()
             && self.next_sequence >= self.remote_next_sequence
             && self.head_frame.saturating_sub(frame) <= u32::from(self.pace_fps) / 2
         {
@@ -1263,7 +1280,8 @@ impl SequencedSession {
                     | OrderEntry::Departure { sequence, .. }
                     | OrderEntry::Pause { sequence, .. }
                     | OrderEntry::Rate { sequence, .. }
-                    | OrderEntry::Desync { sequence, .. } => *sequence,
+                    | OrderEntry::Desync { sequence, .. }
+                    | OrderEntry::Join { sequence, .. } => *sequence,
                 };
                 if sequence >= self.next_sequence
                     && sequence - self.next_sequence < self.reorder_window()
@@ -1646,6 +1664,33 @@ impl SequencedSession {
                         other: (other, other_checksum),
                     });
                 }
+                OrderEntry::Join {
+                    frame,
+                    source,
+                    house,
+                    role,
+                    ..
+                } => {
+                    if frame != self.assembling.frame
+                        || usize::from(source) >= self.houses.len()
+                        || self.houses[usize::from(source)].is_some()
+                    {
+                        return Err(SequencedError::InvalidTimeline);
+                    }
+                    let sim_sender = MidJoinRecord::sim_sender_for_relay_source(source)
+                        .ok_or(SequencedError::InvalidTimeline)?;
+                    self.houses[usize::from(source)] = Some(sim_sender);
+                    self.pause_active_sources |= 1 << source;
+                    let record = MidJoinRecord {
+                        source: sim_sender,
+                        frame: i32::try_from(frame).map_err(|_| SequencedError::InvalidTimeline)?,
+                        target_house: house,
+                        role,
+                    }
+                    .encode()
+                    .map_err(|_| SequencedError::InvalidTimeline)?;
+                    self.assembling.records.push(record);
+                }
             }
         }
         Ok(())
@@ -1975,6 +2020,7 @@ fn gameplay_opcode(opcode: u8) -> bool {
             | MESSAGE_OPCODE
             | RESPONSE_TIME_OPCODE
             | ADD_PLAYER_OPCODE
+            | VERA_MID_JOIN_OPCODE
     )
 }
 

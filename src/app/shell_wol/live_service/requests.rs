@@ -80,6 +80,22 @@ pub(super) fn request_service(
                 service.command("watch", json!({"match_id":match_id}));
             }
         }
+        WolServiceRequest::MidJoin {
+            match_id,
+            house,
+            key,
+        } => {
+            if super::lobby::bind_online_request(state, service.next_request) {
+                let mut payload = json!({"match_id": match_id, "role": "fps"});
+                if let Some(h) = house {
+                    payload["house"] = json!(h);
+                }
+                if !key.is_empty() {
+                    payload["key"] = json!(key);
+                }
+                service.command("mid_join", payload);
+            }
+        }
         WolServiceRequest::JoinChannel { channel, key } => {
             if super::lobby::bind_online_request(state, service.next_request) {
                 let payload = json!({"channel":channel.name,"key":key});

@@ -473,6 +473,70 @@ pub(crate) fn post_network_match_welcome(state: &mut AppState) {
     crate::app::input::camera_3d::start_network_camera(state);
 }
 
+/// Synchronize local UI/camera/fog/sidebar when an ordered mid-join or in-match
+/// crew role swap commits for the local player at frame `F`.
+pub(crate) fn sync_local_crew_role_change(state: &mut AppState) {
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.sim_runtime.is_lent()
+    {
+        return;
+    }
+    let changed = state
+        .match_state
+        .sim_runtime
+        .write_sim(SimWrite::Command)
+        .is_some_and(|rt| rt.simulation.take_local_crew_role_changed());
+    if !changed {
+        return;
+    }
+    let summary = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .and_then(|rt| rt.simulation.local_crew_role_summary());
+    state
+        .match_state
+        .match_presentation
+        .sidebar_projection
+        .reset_cameo_seed();
+    state.match_state.refresh_relation_colors();
+    if let Some(shroud) = state.match_state.match_presentation.shroud_buffer.as_mut() {
+        shroud.mark_stale();
+    }
+    if let Some(minimap) = state.match_state.match_presentation.minimap.as_mut() {
+        minimap.mark_stale();
+    }
+    let radar_available = crate::app::presentation::building_anim::local_has_radar(state);
+    crate::app::presentation::building_anim::set_local_tactical_radar(state, radar_available);
+    state.match_state.input.cancel_building_placement();
+    if let Some(summary) = summary {
+        use crate::sim::world::LocalCrewRole;
+        match summary.local_role {
+            LocalCrewRole::Rts => {
+                crate::app::input::camera_3d::reset_pilot_for_observation(state);
+                crate::app::input::messages::post_relay_notice(
+                    state,
+                    "已接管 RTS 指挥权（AI 代理已停止）",
+                );
+            }
+            LocalCrewRole::Fps => {
+                crate::app::input::messages::post_relay_notice(
+                    state,
+                    "当前为 FPS 直控位（按 E 附身单位；按 F11 可在 RTS 空闲时接管）",
+                );
+            }
+            LocalCrewRole::Standby => {
+                crate::app::input::camera_3d::reset_pilot_for_observation(state);
+                crate::app::input::messages::post_relay_notice(
+                    state,
+                    "已让出 RTS（AI 代理接管），当前 FPS 席位已满（4/4）",
+                );
+            }
+        }
+    }
+    state.platform.window.request_redraw();
+}
+
 /// Drain synchronized FPS possession events and announce them in multiplayer chat notices.
 pub(crate) fn post_fps_possess_changes(state: &mut AppState) {
     if !state.match_state.session_mode().is_network() {

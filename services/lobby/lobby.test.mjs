@@ -319,3 +319,93 @@ test('cancelling the mission return releases the name and keeps the remaining re
   assert.equal(srv.rooms.size,1);
   assert.equal(srv.rooms.get('story'),host.room);
 });
+
+test('mid_join supports online campaign FPS seats, blocks RTS, and enforces 5-player cap',()=>{
+  const {srv,match}=playMission();
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const viewer=sign('Charlie');
+  const listed=srv.matches(viewer).matches;
+  assert.equal(listed.length,1);
+  assert.equal(listed[0].match_id,match.match_id);
+  assert.equal(listed[0].campaign,true);
+  assert.equal(listed[0].open_fps_slots,3);
+  assert.equal(listed[0].houses[0].house,0x80);
+
+  // External mid-join can NEVER request RTS.
+  assert.throws(()=>srv.execute(viewer,'mid_join',{match_id:match.match_id,role:'rts'}),/mid_join_fps_only/);
+
+  // Join as FPS (source_index 2) into the shared campaign player House.
+  const c0=viewer.seq;
+  srv.execute(viewer,'mid_join',{match_id:match.match_id});
+  const ev=assertEvent(srv.batch(viewer,c0).events,'mid_join_started');
+  assert.equal(ev.joined_source,2);
+  assert.equal(ev.target_house,0x80);
+  assert.equal(ev.users.length,2); // exact initial startup roster!
+  assert.equal(ev.relay.source_index,2);
+  const mj=Buffer.from(ev.relay.mid_join_certificate,'base64url');
+  assert.equal(mj.length,70);
+  assert.equal(mj.subarray(0,4).toString(),'VMJ1');
+  assert.equal(mj.readUInt32LE(20),0b111);
+  assert.equal(mj[35],2);
+  assert.equal(mj[36],0x80);
+  assert.equal(mj[37],1);
+
+  // Fill remaining 2 FPS slots (total 5 players: 1 RTS + 4 FPS), then 6th is rejected.
+  const p4=sign('Dave'), p5=sign('Eve'), p6=sign('Frank');
+  srv.execute(p4,'mid_join',{match_id:match.match_id});
+  srv.execute(p5,'mid_join',{match_id:match.match_id});
+  assert.equal(srv.matches(p6).matches[0].open_fps_slots,0);
+  assert.throws(()=>srv.execute(p6,'mid_join',{match_id:match.match_id}),/room_full/);
+
+  // Mid-joiner leaving frees its FPS slot again.
+  srv.execute(p5,'leave',{});
+  assert.equal(srv.matches(p6).matches[0].open_fps_slots,1);
+  srv.execute(p6,'mid_join',{match_id:match.match_id});
+});
+
+test('mid_join supports online skirmish per-House FPS seats and map download',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('Host'), guest=sign('Guest'), late=sign('LateFps');
+  srv.execute(host,'create',{channel:{name:'skirmish',kind:41,max_users:8,ex_info:''}});
+  srv.execute(guest,'join',{channel:'skirmish'});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  o.launch.humans[0].name='Host';
+  o.launch.humans[1].name='Guest';
+  const map=Buffer.from('[Basic]\nName=MidJoinTest\n');
+  const mapDigest=digest(map);
+  o.map_metadata.byte_length=map.length;
+  o.map_metadata.source_sha256=mapDigest;
+  o.map_metadata.effective_digest=mapDigest;
+  srv.execute(host,'options',{options:o});
+  srv.execute(host,'map_upload',{digest:mapDigest,byte_length:map.length,offset:0,data:map.toString('base64url')});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:mapDigest,effective_map_digest:mapDigest,staging_digest:''};
+  for(const u of [host,guest]){
+    srv.execute(u,'map_status',{...proof,status:1});
+    srv.execute(u,'ready',{...proof,ready:true});
+  }
+  srv.execute(host,'start',{...proof,users:['Host','Guest']});
+  const match={match_id:host.room.match.id};
+  for(const u of [host,guest])srv.execute(u,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[{source_index:1,round_trip_ms:30}]});
+  srv.execute(guest,'latency_ready',{...match,pings:[{source_index:0,round_trip_ms:40}]});
+
+  const listed=srv.matches(late).matches;
+  assert.equal(listed.length,1);
+  assert.equal(listed[0].campaign,false);
+  assert.equal(listed[0].houses.length,2);
+  assert.deepEqual(listed[0].houses.map(h=>h.house),[0x80,0x81]);
+  assert.equal(listed[0].open_fps_slots,8);
+
+  // Late player chooses Guest's House (0x81) specifically.
+  const c0=late.seq;
+  srv.execute(late,'mid_join',{match_id:match.match_id,house:0x81});
+  const ev=assertEvent(srv.batch(late,c0).events,'mid_join_started');
+  assert.equal(ev.joined_source,2);
+  assert.equal(ev.target_house,0x81);
+  assert.equal(ev.pings.length,2);
+  // Late joiner can download the room's map directly!
+  const chunk=srv.map(late,mapDigest,0);
+  assert.equal(chunk.complete,true);
+});

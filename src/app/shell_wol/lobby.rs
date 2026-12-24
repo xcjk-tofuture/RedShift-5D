@@ -1604,19 +1604,55 @@ fn room_heading(
     )
 }
 
-/// Matches follow open rooms. The match ID keys selection across refreshes.
-/// Older listings without a descriptive header retain their viewer counts.
+/// Matches follow open rooms. Active matches with open FPS (`UnitsOnly`) seats
+/// expose one joinable entry per open House (both Online Skirmish and Online Campaign);
+/// RTS seats are never exposed externally.
 fn watch_rows(matches: &[service::WolMatch], tag: &str) -> Vec<WolGameRow> {
-    matches
-        .iter()
-        .enumerate()
-        .map(|(record, watch)| {
-            let name = if watch.name.is_empty() {
-                &watch.map
-            } else {
-                &watch.name
-            };
-            WolGameRow {
+    let mut rows = Vec::new();
+    for (record, watch) in matches.iter().enumerate() {
+        let name = if watch.name.is_empty() {
+            &watch.map
+        } else {
+            &watch.name
+        };
+        let heading = room_heading(&watch.name, watch.summary.as_ref(), &watch.map)
+            .unwrap_or_else(|| name.to_owned());
+        if watch.open_fps_slots > 0 && !watch.houses.is_empty() {
+            for house in &watch.houses {
+                if house.open_fps == 0 {
+                    continue;
+                }
+                let house_tag = if watch.campaign {
+                    format!("中途FPS·战役 +{}", house.open_fps)
+                } else {
+                    format!("中途FPS +{}", house.open_fps)
+                };
+                let text = if watch.houses.len() > 1 {
+                    format!(
+                        "{heading} [阵营:{} FPS空位{}/{}]",
+                        house.label, house.open_fps, house.max_fps
+                    )
+                } else {
+                    format!(
+                        "{heading} [FPS空位{}/{}]",
+                        house.open_fps, house.max_fps
+                    )
+                };
+                rows.push(WolGameRow {
+                    record,
+                    name: format!("{}#{}", watch.match_id, house.house),
+                    text,
+                    greyed: false,
+                    kind: GameTypeIcon::Plain,
+                    keyed: watch.password,
+                    limit_icon: None,
+                    ping: -1,
+                    tag: Some(house_tag),
+                    watch: true,
+                });
+            }
+        } else {
+            rows.push(WolGameRow {
                 record,
                 name: watch.match_id.clone(),
                 text: room_heading(&watch.name, watch.summary.as_ref(), &watch.map)
@@ -1628,9 +1664,10 @@ fn watch_rows(matches: &[service::WolMatch], tag: &str) -> Vec<WolGameRow> {
                 ping: -1,
                 tag: Some(tag.to_owned()),
                 watch: true,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    rows
 }
 
 /// The co-op campaign whose map a game's exInfo names.
@@ -2109,8 +2146,12 @@ fn begin_join(state: &mut AppState, row: usize, show: bool) {
     if !admitted {
         return;
     }
-    if let Some(match_id) = selected_match(lobby) {
-        begin_watch(state, match_id);
+    if let Some((match_id, mid_join_house)) = selected_match_target(lobby) {
+        if let Some(house) = mid_join_house {
+            begin_mid_join(state, match_id, Some(house));
+        } else {
+            begin_watch(state, match_id);
+        }
         return;
     }
     let Some(channel) = selected_channel(lobby) else {
@@ -2147,14 +2188,37 @@ fn join_any(state: &mut AppState) {
     begin_join(state, row, false);
 }
 
-/// VERA: the match of the selected watch row.
-fn selected_match(lobby: &WolLobby) -> Option<String> {
-    lobby
-        .ui
-        .selected_game()
-        .filter(|row| row.watch)
-        .and_then(|row| lobby.matches.get(row.record))
-        .map(|watch| watch.match_id.clone())
+/// VERA: the match (and optional mid-join FPS House byte) of the selected row.
+fn selected_match_target(lobby: &WolLobby) -> Option<(String, Option<u8>)> {
+    let row = lobby.ui.selected_game().filter(|row| row.watch)?;
+    let watch = lobby.matches.get(row.record)?;
+    if let Some((_, house_str)) = row.name.split_once('#')
+        && let Ok(house) = house_str.parse::<u8>()
+    {
+        return Some((watch.match_id.clone(), Some(house)));
+    }
+    Some((watch.match_id.clone(), None))
+}
+
+/// VERA: Join on a mid-join FPS row sends `mid_join` (strictly UnitsOnly FPS seat).
+fn begin_mid_join(state: &mut AppState, match_id: String, house: Option<u8>) {
+    let Some(lobby) = lobby_mut(state) else {
+        return;
+    };
+    lobby.ui.set_commands(false, false, false);
+    lobby.step = Step::Watching {
+        match_id: match_id.clone(),
+        request: None,
+    };
+    show_wait(state, "VERA:ContactingOnline");
+    request(
+        state,
+        WolServiceRequest::MidJoin {
+            match_id,
+            house,
+            key: String::new(),
+        },
+    );
 }
 
 /// VERA: Join on a watch row sends the lobby's `watch` for its match
