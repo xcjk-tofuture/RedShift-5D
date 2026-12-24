@@ -317,10 +317,10 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
             let r3 = rain_layer(in.uv + vec2<f32>(0.71, 0.53), w_time, 76.0, 6.4, slant, dense * 0.72);
             let cool_mul = mix(1.0, 0.90, w_int * select(0.5, 0.9, is_storm));
             col *= vec3<f32>(cool_mul * 0.95, cool_mul * 0.98, 1.0);
-            let rain_col = vec3<f32>(0.68, 0.80, 0.96) + vec3<f32>(0.35, 0.48, 0.72) * w_flash;
-            col += rain_col * (r1 * 0.18 + r2 * 0.12 + r3 * 0.08);
+            let rain_col = vec3<f32>(0.72, 0.82, 0.96) + vec3<f32>(0.24, 0.34, 0.56) * w_flash;
+            col += rain_col * (r1 * 0.12 + r2 * 0.08 + r3 * 0.05);
             if w_flash > 0.01 {
-                col += vec3<f32>(0.26, 0.36, 0.56) * w_flash * 0.09;
+                col += vec3<f32>(0.20, 0.28, 0.46) * w_flash * 0.06;
             }
         } else {
             // Snow

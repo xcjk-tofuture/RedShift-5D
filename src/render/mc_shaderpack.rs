@@ -53,6 +53,51 @@ impl McTonemapMode {
     }
 }
 
+/// Named quality profile matching real OptiFine/Iris shaderpack `profile.*` tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McQualityProfile {
+    Low = 0,
+    Medium = 1,
+    #[default]
+    High = 2,
+    Ultra = 3,
+}
+
+impl McQualityProfile {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "低配",
+            Self::Medium => "中配",
+            Self::High => "高配",
+            Self::Ultra => "极致",
+        }
+    }
+
+    pub fn label_for_pack(self, pack_id: &str) -> &'static str {
+        if pack_id == "sildurs" {
+            match self {
+                Self::Low => "Lite",
+                Self::Medium => "Medium",
+                Self::High => "High",
+                Self::Ultra => "Extreme",
+            }
+        } else {
+            self.label()
+        }
+    }
+
+    pub fn cloud_step_scale(self) -> f32 {
+        match self {
+            Self::Low => 0.35,
+            Self::Medium => 0.60,
+            Self::High => 1.0,
+            Self::Ultra => 1.25,
+        }
+    }
+}
+
 /// Weather preset driving volumetric cloud cover, rain/snow particles, ground
 /// wetness, wind sway amplification, and thunderstorm lightning flashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -181,12 +226,13 @@ impl Default for McEnvironmentState {
             auto_time_cycle: false,
             time_cycle_speed: 0.35,
             weather: McWeatherKind::Clear,
-            weather_intensity: 0.72,
-            puddle_strength: 0.88,
-            aurora_strength: 0.85,
-            milkyway_strength: 0.90,
-            meteor_enabled: true,
-            terrain_relief: 0.95,
+            weather_intensity: 0.65,
+            puddle_strength: 0.65,
+            // Match real shaderpacks: aurora/meteors default OFF (only Complementary/user enables them).
+            aurora_strength: 0.0,
+            milkyway_strength: 0.35,
+            meteor_enabled: false,
+            terrain_relief: 0.45,
             last_advance_secs: None,
         }
     }
@@ -359,6 +405,12 @@ pub struct McShaderpackConfig {
     pub weather: McWeatherKind,
     /// Weather intensity (`0.0..=1.0`).
     pub weather_intensity: f32,
+    /// Authentic feature flags declared by the real shaderpack (never fabricate absent features).
+    pub has_milkyway: bool,
+    pub has_aurora: bool,
+    pub has_meteors: bool,
+    /// Quality profile (`Low` / `Medium` / `High` / `Ultra`).
+    pub profile: McQualityProfile,
     /// Metadata extracted from the pack (e.g. shadow map resolution).
     pub shadow_map_res: Option<u32>,
     /// Number of `#define` / property directives parsed from an external pack.
@@ -404,59 +456,67 @@ impl McShaderpackConfig {
             foliage_wind: 0.0,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.0,
+            has_milkyway: false,
+            has_aurora: false,
+            has_meteors: false,
+            profile: McQualityProfile::High,
             shadow_map_res: None,
             parsed_entries: 0,
         }
     }
 
-    /// BSL v8.x style: HD crisp daylight, volumetric clouds, glassy water, cool shadows & warm sun.
+    /// BSL Shaders v8.2.09 (Capt Tatsu): soft warm daylight, glassy water, clean sky (no default milkyway/aurora/meteors).
     pub fn preset_bsl() -> Self {
         Self {
             id: "bsl".into(),
-            display_name: "BSL v8.x (柔光通透)".into(),
+            display_name: "BSL v8.2.09".into(),
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Bsl,
             exposure: 1.12,
-            contrast: 1.12,
-            saturation: 1.14,
-            vibrance: 0.18,
+            contrast: 1.10,
+            saturation: 1.12,
+            vibrance: 0.16,
             shadow_tint: [0.94, 0.98, 1.06],
             highlight_tint: [1.05, 1.01, 0.94],
             bloom_enabled: true,
-            bloom_strength: 0.24,
-            bloom_threshold: 0.76,
+            bloom_strength: 0.22,
+            bloom_threshold: 0.78,
             bloom_radius: 1.35,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.20,
-            fog_density: 0.10,
+            light_shaft_strength: 0.18,
+            fog_density: 0.09,
             fog_color: [0.74, 0.84, 0.96],
-            sun_glow: 0.28,
+            sun_glow: 0.26,
             sun_path_rotation_deg: -40.0,
-            vignette_strength: 0.14,
-            sharpen_strength: 0.34,
+            vignette_strength: 0.12,
+            sharpen_strength: 0.30,
             ambient_boost: 1.06,
-            cloud_density: 0.58,
-            water_reflect_boost: 1.40,
+            cloud_density: 0.56,
+            water_reflect_boost: 1.38,
             foliage_wind: 1.0,
             weather: McWeatherKind::Clear,
-            weather_intensity: 0.70,
+            weather_intensity: 0.65,
+            has_milkyway: false,
+            has_aurora: false,
+            has_meteors: false,
+            profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
     }
 
-    /// Complementary style: ultra-crisp HD readability, clean ACES curve, glassy water.
+    /// Complementary Unbound r5.3 (EminGT): crisp sky, glassy water, includes Milky Way, Aurora & Shooting Stars.
     pub fn preset_complementary() -> Self {
         Self {
             id: "complementary".into(),
-            display_name: "Complementary (高清锐利)".into(),
+            display_name: "Complementary Unbound r5.3".into(),
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Aces,
-            exposure: 1.18,
-            contrast: 1.16,
-            saturation: 1.16,
+            exposure: 1.16,
+            contrast: 1.14,
+            saturation: 1.15,
             vibrance: 0.14,
             shadow_tint: [0.95, 0.99, 1.04],
             highlight_tint: [1.04, 1.01, 0.96],
@@ -470,88 +530,141 @@ impl McShaderpackConfig {
             fog_color: [0.70, 0.83, 0.98],
             sun_glow: 0.24,
             sun_path_rotation_deg: -30.0,
-            vignette_strength: 0.09,
-            sharpen_strength: 0.42,
+            vignette_strength: 0.08,
+            sharpen_strength: 0.38,
             ambient_boost: 1.08,
             cloud_density: 0.50,
             water_reflect_boost: 1.50,
             foliage_wind: 0.9,
             weather: McWeatherKind::Clear,
-            weather_intensity: 0.70,
+            weather_intensity: 0.65,
+            has_milkyway: true,
+            has_aurora: true,
+            has_meteors: true,
+            profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
     }
 
-    /// Sildur's Vibrant style: warm golden sun, rich saturation, strong godrays.
+    /// Photon Shader v1.2 (sixthsurge): semi-realistic atmospheric scattering, layered clouds, galaxy & aurora.
+    pub fn preset_photon() -> Self {
+        Self {
+            id: "photon".into(),
+            display_name: "Photon v1.2".into(),
+            source: "builtin".into(),
+            enabled: true,
+            tonemap: McTonemapMode::Aces,
+            exposure: 1.14,
+            contrast: 1.16,
+            saturation: 1.08,
+            vibrance: 0.12,
+            shadow_tint: [0.92, 0.97, 1.05],
+            highlight_tint: [1.04, 1.01, 0.95],
+            bloom_enabled: true,
+            bloom_strength: 0.20,
+            bloom_threshold: 0.80,
+            bloom_radius: 1.25,
+            light_shafts_enabled: true,
+            light_shaft_strength: 0.22,
+            fog_density: 0.10,
+            fog_color: [0.68, 0.80, 0.96],
+            sun_glow: 0.30,
+            sun_path_rotation_deg: -38.0,
+            vignette_strength: 0.10,
+            sharpen_strength: 0.34,
+            ambient_boost: 1.04,
+            cloud_density: 0.62,
+            water_reflect_boost: 1.58,
+            foliage_wind: 1.05,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.65,
+            has_milkyway: true,
+            has_aurora: true,
+            has_meteors: false,
+            profile: McQualityProfile::High,
+            shadow_map_res: Some(2048),
+            parsed_entries: 0,
+        }
+    }
+
+    /// Sildur's Vibrant v1.52 (Sildur): vivid warm sun, strong godrays, magenta-amber dusk (no aurora/milkyway/meteors).
     pub fn preset_sildurs() -> Self {
         Self {
             id: "sildurs".into(),
-            display_name: "Sildur's Vibrant (浓郁鲜艳)".into(),
+            display_name: "Sildur's Vibrant v1.52".into(),
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Reinhard,
             exposure: 1.18,
             contrast: 1.14,
-            saturation: 1.30,
-            vibrance: 0.26,
+            saturation: 1.28,
+            vibrance: 0.24,
             shadow_tint: [0.92, 0.95, 1.07],
             highlight_tint: [1.09, 1.00, 0.87],
             bloom_enabled: true,
-            bloom_strength: 0.34,
-            bloom_threshold: 0.70,
-            bloom_radius: 1.60,
+            bloom_strength: 0.30,
+            bloom_threshold: 0.72,
+            bloom_radius: 1.55,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.30,
-            fog_density: 0.13,
+            light_shaft_strength: 0.28,
+            fog_density: 0.12,
             fog_color: [0.84, 0.82, 0.90],
-            sun_glow: 0.40,
+            sun_glow: 0.38,
             sun_path_rotation_deg: -45.0,
-            vignette_strength: 0.18,
+            vignette_strength: 0.16,
             sharpen_strength: 0.24,
             ambient_boost: 1.07,
-            cloud_density: 0.64,
-            water_reflect_boost: 1.55,
+            cloud_density: 0.62,
+            water_reflect_boost: 1.52,
             foliage_wind: 1.25,
             weather: McWeatherKind::Clear,
-            weather_intensity: 0.70,
+            weather_intensity: 0.65,
+            has_milkyway: false,
+            has_aurora: false,
+            has_meteors: false,
+            profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
     }
 
-    /// SEUS Renewed style: cinematic contrast, deep shadows, Uncharted2 tone map.
+    /// SEUS Renewed v1.0.1 (Sonic Ether): cinematic cool contrast, deep shadows, Uncharted2 tone map.
     pub fn preset_seus() -> Self {
         Self {
             id: "seus".into(),
-            display_name: "SEUS Renewed (电影写实)".into(),
+            display_name: "SEUS Renewed v1.0.1".into(),
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Uncharted2,
-            exposure: 1.24,
-            contrast: 1.22,
-            saturation: 1.08,
-            vibrance: 0.14,
+            exposure: 1.22,
+            contrast: 1.20,
+            saturation: 1.06,
+            vibrance: 0.12,
             shadow_tint: [0.90, 0.95, 1.04],
             highlight_tint: [1.06, 1.00, 0.91],
             bloom_enabled: true,
-            bloom_strength: 0.22,
-            bloom_threshold: 0.78,
-            bloom_radius: 1.45,
+            bloom_strength: 0.20,
+            bloom_threshold: 0.80,
+            bloom_radius: 1.40,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.26,
+            light_shaft_strength: 0.24,
             fog_density: 0.11,
             fog_color: [0.68, 0.78, 0.92],
-            sun_glow: 0.34,
+            sun_glow: 0.32,
             sun_path_rotation_deg: -35.0,
-            vignette_strength: 0.22,
-            sharpen_strength: 0.32,
+            vignette_strength: 0.20,
+            sharpen_strength: 0.30,
             ambient_boost: 1.00,
-            cloud_density: 0.68,
-            water_reflect_boost: 1.65,
+            cloud_density: 0.66,
+            water_reflect_boost: 1.62,
             foliage_wind: 1.15,
             weather: McWeatherKind::Clear,
-            weather_intensity: 0.75,
+            weather_intensity: 0.65,
+            has_milkyway: false,
+            has_aurora: false,
+            has_meteors: false,
+            profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
         }
@@ -590,7 +703,7 @@ impl McShaderpackConfig {
         }
     }
 
-    /// Pack identity hint passed to WGSL shaders (`0=off, 1=bsl, 2=complementary, 3=sildurs, 4=seus`).
+    /// Pack identity hint passed to WGSL shaders (`0=off, 1=bsl, 2=complementary, 3=sildurs, 4=seus, 5=photon`).
     pub fn style_id(&self) -> f32 {
         if !self.enabled {
             return 0.0;
@@ -600,6 +713,7 @@ impl McShaderpackConfig {
             "complementary" => 2.0,
             "sildurs" => 3.0,
             "seus" => 4.0,
+            "photon" => 5.0,
             _ => match self.tonemap {
                 McTonemapMode::Aces => 2.0,
                 McTonemapMode::Uncharted2 => 4.0,
@@ -607,6 +721,52 @@ impl McShaderpackConfig {
                 _ => 1.0,
             },
         }
+    }
+
+    /// Apply a `Low` / `Medium` / `High` / `Ultra` quality profile like real OptiFine/Iris packs.
+    pub fn apply_profile(&mut self, profile: McQualityProfile) {
+        if !self.enabled {
+            return;
+        }
+        self.profile = profile;
+        match profile {
+            McQualityProfile::Low => {
+                self.bloom_enabled = false;
+                self.light_shafts_enabled = false;
+                self.shadow_map_res = Some(1024);
+                self.water_reflect_boost = 0.85;
+                self.sharpen_strength = 0.14;
+                self.cloud_density = self.cloud_density.min(0.35);
+            }
+            McQualityProfile::Medium => {
+                self.bloom_enabled = true;
+                self.bloom_strength = 0.14;
+                self.light_shafts_enabled = true;
+                self.light_shaft_strength = 0.10;
+                self.shadow_map_res = Some(1024);
+                self.water_reflect_boost = 1.15;
+                self.sharpen_strength = 0.24;
+            }
+            McQualityProfile::High => {
+                self.bloom_enabled = true;
+                self.bloom_strength = 0.22;
+                self.light_shafts_enabled = true;
+                self.light_shaft_strength = 0.18;
+                self.shadow_map_res = Some(2048);
+                self.water_reflect_boost = 1.45;
+                self.sharpen_strength = 0.34;
+            }
+            McQualityProfile::Ultra => {
+                self.bloom_enabled = true;
+                self.bloom_strength = 0.30;
+                self.light_shafts_enabled = true;
+                self.light_shaft_strength = 0.26;
+                self.shadow_map_res = Some(4096);
+                self.water_reflect_boost = 1.75;
+                self.sharpen_strength = 0.42;
+            }
+        }
+        self.sanitize();
     }
 
     /// Compute a sun direction rotated by `sun_path_rotation_deg` relative to a
@@ -711,6 +871,7 @@ impl McShaderpackStore {
             "off" => *self.active_mut() = McShaderpackConfig::preset_off(),
             "bsl" => *self.active_mut() = McShaderpackConfig::preset_bsl(),
             "complementary" => *self.active_mut() = McShaderpackConfig::preset_complementary(),
+            "photon" => *self.active_mut() = McShaderpackConfig::preset_photon(),
             "sildurs" => *self.active_mut() = McShaderpackConfig::preset_sildurs(),
             "seus" => *self.active_mut() = McShaderpackConfig::preset_seus(),
             _ => self.reload_external(),
@@ -800,6 +961,7 @@ fn builtin_presets() -> Vec<McShaderpackConfig> {
         McShaderpackConfig::preset_off(),
         McShaderpackConfig::preset_bsl(),
         McShaderpackConfig::preset_complementary(),
+        McShaderpackConfig::preset_photon(),
         McShaderpackConfig::preset_sildurs(),
         McShaderpackConfig::preset_seus(),
     ]
@@ -839,7 +1001,9 @@ fn compute_roots_signature(roots: &[PathBuf]) -> u64 {
 
 fn infer_base_preset(name_hint: &str) -> McShaderpackConfig {
     let lower = name_hint.to_ascii_lowercase();
-    if lower.contains("complementary") || lower.contains("reimagined") || lower.contains("unbound") {
+    if lower.contains("photon") {
+        McShaderpackConfig::preset_photon()
+    } else if lower.contains("complementary") || lower.contains("reimagined") || lower.contains("unbound") {
         McShaderpackConfig::preset_complementary()
     } else if lower.contains("sildur") || lower.contains("vibrant") {
         McShaderpackConfig::preset_sildurs()

@@ -7517,9 +7517,19 @@ mod tests {
         let mut sand = Vec::with_capacity(1800 * 4);
         let mut water = Vec::with_capacity(1800 * 4);
         for i in 0..1800 {
-            let v = ((i * 37) % 13) as u8;
-            grass.extend_from_slice(&[72 + v / 2, 132 + v, 56 + v / 2, 255]);
-            sand.extend_from_slice(&[194 + v / 3, 168 + v / 3, 114 + v / 3, 255]);
+            let x = i % 60;
+            let y = i / 60;
+            let n = ((x * 73 + y * 151 + (x ^ y) * 29) % 100) as i32;
+            // Realistic speckled RA2-style grass/sand edge pixels (catches any dpdx/albedo noise bug!)
+            if n < 58 {
+                let d = (n % 24) as u8;
+                grass.extend_from_slice(&[76 + d, 118 + d, 46 + d / 2, 255]);
+            } else {
+                let d = (n % 18) as u8;
+                grass.extend_from_slice(&[154 + d, 134 + d, 88 + d / 2, 255]);
+            }
+            let sv = ((i * 37) % 19) as u8;
+            sand.extend_from_slice(&[182 + sv, 156 + sv, 102 + sv / 2, 255]);
             water.extend_from_slice(&[52, 68, 96, 255]);
         }
         let mk_tile = |rgba: Vec<u8>| crate::map::theater::TileImage {
@@ -7626,15 +7636,17 @@ mod tests {
         let cam_right = inv_v.x_axis.truncate().normalize();
         let cam_up = inv_v.y_axis.truncate().normalize();
 
-        let scenarios: [(&str, usize, McTimePhase, McWeatherKind, f32, f32); 8] = [
+        let scenarios: [(&str, usize, McTimePhase, McWeatherKind, f32, f32); 10] = [
             ("01_off_day.png", 0, McTimePhase::Day, McWeatherKind::Clear, 0.0, 0.0),
-            ("02_bsl_day.png", 1, McTimePhase::Day, McWeatherKind::Clear, 0.72, 0.0),
-            ("03_bsl_dusk.png", 1, McTimePhase::Dusk, McWeatherKind::Clear, 0.72, 0.0),
-            ("04_bsl_night.png", 1, McTimePhase::Night, McWeatherKind::Clear, 0.72, 0.0),
-            ("05_bsl_storm_puddles.png", 1, McTimePhase::Dusk, McWeatherKind::Storm, 0.92, 0.85),
-            ("06_complementary_day.png", 2, McTimePhase::Day, McWeatherKind::Clear, 0.72, 0.0),
-            ("07_sildurs_dusk.png", 3, McTimePhase::Dusk, McWeatherKind::Clear, 0.72, 0.0),
-            ("08_seus_night_rain.png", 4, McTimePhase::Night, McWeatherKind::Rain, 0.88, 0.0),
+            ("02_bsl_day.png", 1, McTimePhase::Day, McWeatherKind::Clear, 0.65, 0.0),
+            ("03_bsl_dusk.png", 1, McTimePhase::Dusk, McWeatherKind::Clear, 0.65, 0.0),
+            ("04_bsl_night.png", 1, McTimePhase::Night, McWeatherKind::Clear, 0.65, 0.0),
+            ("05_bsl_storm_puddles.png", 1, McTimePhase::Dusk, McWeatherKind::Storm, 0.85, 0.65),
+            ("06_complementary_day.png", 2, McTimePhase::Day, McWeatherKind::Clear, 0.65, 0.0),
+            ("07_photon_day.png", 3, McTimePhase::Day, McWeatherKind::Clear, 0.65, 0.0),
+            ("08_photon_night.png", 3, McTimePhase::Night, McWeatherKind::Clear, 0.65, 0.0),
+            ("09_sildurs_dusk.png", 4, McTimePhase::Dusk, McWeatherKind::Clear, 0.65, 0.0),
+            ("10_seus_night_rain.png", 5, McTimePhase::Night, McWeatherKind::Rain, 0.78, 0.0),
         ];
         for (fname, pack_idx, phase, weather, w_int, flash) in scenarios {
             renderer.select_mc_shaderpack(pack_idx);
@@ -7643,7 +7655,11 @@ mod tests {
                 env.set_phase(phase);
                 env.weather = weather;
                 env.weather_intensity = w_int;
-                env.puddle_strength = 0.95;
+                env.puddle_strength = 0.65;
+                env.aurora_strength = 0.65;
+                env.meteor_enabled = true;
+                env.milkyway_strength = 0.70;
+                env.terrain_relief = 0.45;
             }
             let pack = renderer.active_mc_shaderpack().clone();
             let env = renderer.mc_env().clone();
@@ -7667,9 +7683,9 @@ mod tests {
                 mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
                 mc_fog: [pack.fog_density, 1.0, env.puddle_strength, wetness],
                 mc_wonders: [
-                    env.aurora_strength,
-                    env.milkyway_strength,
-                    if env.meteor_enabled { 1.0 } else { 0.0 },
+                    if pack.has_aurora { env.aurora_strength } else { 0.0 },
+                    if pack.has_milkyway { env.milkyway_strength } else { 0.0 },
+                    if pack.has_meteors && env.meteor_enabled { 1.0 } else { 0.0 },
                     env.terrain_relief,
                 ],
             };

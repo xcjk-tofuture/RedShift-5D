@@ -11,7 +11,7 @@ use crate::app::AppState;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::TextRaster;
 use crate::render::mc_shaderpack::{
-    McEnvironmentState, McShaderpackConfig, McTimePhase, McWeatherKind,
+    McEnvironmentState, McQualityProfile, McShaderpackConfig, McTimePhase, McWeatherKind,
 };
 use crate::render::shell_text::ScissorRect;
 use winit::event::MouseButton;
@@ -32,6 +32,7 @@ impl Rect {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlId {
+    Profile,
     TimeAuto,
     TimeOfDay,
     WeatherIntensity,
@@ -45,12 +46,12 @@ enum ControlId {
     Meteors,
     BloomAndShafts,
     Sharpen,
-    Exposure,
     RenderStyle3D,
 }
 
 impl ControlId {
     const ALL: [Self; 15] = [
+        Self::Profile,
         Self::TimeAuto,
         Self::TimeOfDay,
         Self::WeatherIntensity,
@@ -64,12 +65,12 @@ impl ControlId {
         Self::Meteors,
         Self::BloomAndShafts,
         Self::Sharpen,
-        Self::Exposure,
         Self::RenderStyle3D,
     ];
 
     fn label(self) -> &'static str {
         match self {
+            Self::Profile => "画质档位",
             Self::TimeAuto => "时间模式",
             Self::TimeOfDay => "昼夜时间",
             Self::WeatherIntensity => "天气强度",
@@ -83,8 +84,16 @@ impl ControlId {
             Self::Meteors => "夜空流星",
             Self::BloomAndShafts => "泛光光柱",
             Self::Sharpen => "高清锐化",
-            Self::Exposure => "曝光亮度",
             Self::RenderStyle3D => "3D画质风格",
+        }
+    }
+
+    fn is_supported(self, p: &McShaderpackConfig) -> bool {
+        match self {
+            Self::MilkyWay => p.has_milkyway,
+            Self::Aurora => p.has_aurora,
+            Self::Meteors => p.has_meteors,
+            _ => true,
         }
     }
 
@@ -101,8 +110,7 @@ impl ControlId {
             Self::Aurora => Some((0.0, 1.0)),
             Self::BloomAndShafts => Some((0.0, 0.65)),
             Self::Sharpen => Some((0.0, 0.65)),
-            Self::Exposure => Some((0.60, 1.80)),
-            Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => None,
+            Self::Profile | Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => None,
         }
     }
 
@@ -125,12 +133,14 @@ impl ControlId {
                 }
             }
             Self::Sharpen => p.sharpen_strength,
-            Self::Exposure => p.exposure,
-            Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => 0.0,
+            Self::Profile | Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => 0.0,
         }
     }
 
     fn apply_norm(self, p: &mut McShaderpackConfig, env: &mut McEnvironmentState, norm: f32) {
+        if !self.is_supported(p) {
+            return;
+        }
         let Some((lo, hi)) = self.slider_range() else {
             return;
         };
@@ -173,8 +183,7 @@ impl ControlId {
                 p.light_shaft_strength = (v * 0.85).clamp(0.0, 0.55);
             }
             Self::Sharpen => p.sharpen_strength = v,
-            Self::Exposure => p.exposure = v,
-            Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => {}
+            Self::Profile | Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => {}
         }
         p.sanitize();
     }
@@ -185,7 +194,11 @@ impl ControlId {
         env: &McEnvironmentState,
         style_label: &str,
     ) -> String {
+        if !self.is_supported(p) {
+            return "本包无".to_string();
+        }
         match self {
+            Self::Profile => p.profile.label_for_pack(&p.id).to_string(),
             Self::TimeAuto => {
                 if env.auto_time_cycle {
                     "自动流逝".to_string()
@@ -202,7 +215,6 @@ impl ControlId {
             }
             Self::RenderStyle3D => style_label.to_string(),
             Self::TimeOfDay => env.formatted_time(),
-            Self::Exposure => format!("{:.2}", self.value_f32(p, env)),
             _ => format!("{}%", (self.value_f32(p, env) * 100.0).round() as i32),
         }
     }
@@ -492,6 +504,18 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
         }
         if row_r.contains(mx, my) {
             match id {
+                ControlId::Profile => {
+                    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                        let p = world_3d.active_mc_shaderpack_mut();
+                        let next = match p.profile {
+                            McQualityProfile::Low => McQualityProfile::Medium,
+                            McQualityProfile::Medium => McQualityProfile::High,
+                            McQualityProfile::High => McQualityProfile::Ultra,
+                            McQualityProfile::Ultra => McQualityProfile::Low,
+                        };
+                        p.apply_profile(next);
+                    }
+                }
                 ControlId::TimeAuto => {
                     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
                         let e = world_3d.mc_env_mut();
@@ -499,7 +523,9 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
                     }
                 }
                 ControlId::Meteors => {
-                    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut()
+                        && world_3d.active_mc_shaderpack().has_meteors
+                    {
                         let e = world_3d.mc_env_mut();
                         e.meteor_enabled = !e.meteor_enabled;
                     }
@@ -800,7 +826,8 @@ pub(crate) fn draw(
     }
 
     for (id, row_r, track_r) in &layout.controls {
-        let hover = row_r.contains(mx, my);
+        let supported = id.is_supported(&active);
+        let hover = supported && row_r.contains(mx, my);
         if hover {
             rect(*row_r, [0.10, 0.17, 0.24], 0.55);
         }
@@ -811,9 +838,20 @@ pub(crate) fn draw(
             mid,
             track_r.x - row_r.x - 8.0 * unit,
             0.49,
-            plain,
+            if supported { plain } else { [0.45, 0.52, 0.60] },
         );
         let val_text = id.display_value(&active, &env, &style_label);
+        if !supported {
+            label(
+                &val_text,
+                track_r.x + 8.0 * unit,
+                mid,
+                track_r.w,
+                0.46,
+                [0.48, 0.54, 0.62],
+            );
+            continue;
+        }
         if let Some((lo, hi)) = id.slider_range() {
             let norm = ((id.value_f32(&active, &env) - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
             let bar_col = match id {
@@ -889,11 +927,11 @@ pub(crate) fn draw(
     }
 
     label(
-        "已融合原 F7 画质风格 · 含草地/悬崖凹凸置换与夜空银河/极光/流星控制",
+        "按各光影包真实能力开关银河/极光/流星 · 左栏显示包名与版本，右上画质档位支持低/中/高/极致",
         layout.panel.x + pad,
         layout.panel.y + layout.panel.h - line * 0.36,
         layout.panel.w - pad * 2.0,
-        0.43,
+        0.42,
         muted,
     );
 

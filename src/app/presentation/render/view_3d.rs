@@ -1913,9 +1913,21 @@ pub(super) fn render_3d_tactical_pass(
         wetness,
     ];
     let mc_wonders = [
-        mc_env_state.aurora_strength,
-        mc_env_state.milkyway_strength,
-        if mc_env_state.meteor_enabled { 1.0 } else { 0.0 },
+        if mc_pack.has_aurora {
+            mc_env_state.aurora_strength
+        } else {
+            0.0
+        },
+        if mc_pack.has_milkyway {
+            mc_env_state.milkyway_strength
+        } else {
+            0.0
+        },
+        if mc_pack.has_meteors && mc_env_state.meteor_enabled {
+            1.0
+        } else {
+            0.0
+        },
         mc_env_state.terrain_relief,
     ];
     let mut cam_uniform = Camera3DUniform {

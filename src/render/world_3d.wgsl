@@ -121,21 +121,21 @@ fn mc_starfield_and_milkyway(ray: vec3<f32>, night_vis: f32, time_secs: f32) -> 
     if night_vis <= 0.005 || ray.y <= -0.02 {
         return vec3<f32>(0.0);
     }
-    let horizon_fade = smoothstep(0.0, 0.22, max(ray.y, 0.0));
+    let horizon_fade = smoothstep(0.02, 0.26, max(ray.y, 0.0));
     var out_col = vec3<f32>(0.0);
 
-    // Rich tilted Milky Way nebula band (controllable via Milky Way slider)
+    // Subtle Milky Way dust band (real Complementary / BSL style, only when enabled & truly night)
     let mw_str = cam.mc_wonders.y;
     if mw_str > 0.01 {
         let mw_axis = normalize(vec3<f32>(0.36, 0.58, -0.73));
         let plane_d = abs(dot(ray, mw_axis));
-        let band = exp(-plane_d * plane_d * 14.0);
-        let mw_uv = vec2<f32>(atan2(ray.z, ray.x) * 2.4, ray.y * 3.8 + dot(ray, mw_axis) * 2.6);
+        let band = exp(-plane_d * plane_d * 20.0);
+        let mw_uv = vec2<f32>(atan2(ray.z, ray.x) * 2.2, ray.y * 3.4 + dot(ray, mw_axis) * 2.4);
         let dust = sky_fbm(mw_uv * 2.0 + vec2<f32>(4.2, 8.7));
-        let rift = sky_fbm(mw_uv * 4.2 + vec2<f32>(-2.1, 3.9));
-        let core = smoothstep(0.24, 0.78, dust) * (0.48 + 0.52 * smoothstep(0.28, 0.74, rift)) * band;
-        let mw_col = mix(vec3<f32>(0.18, 0.28, 0.62), vec3<f32>(0.68, 0.46, 0.82), dust);
-        out_col += mw_col * core * (0.72 * mw_str);
+        let rift = sky_fbm(mw_uv * 4.0 + vec2<f32>(-2.1, 3.9));
+        let core = smoothstep(0.32, 0.80, dust) * (0.45 + 0.55 * smoothstep(0.30, 0.76, rift)) * band;
+        let mw_col = mix(vec3<f32>(0.14, 0.20, 0.42), vec3<f32>(0.36, 0.30, 0.52), dust);
+        out_col += mw_col * core * (0.38 * mw_str);
     }
 
     // Primary crisp colored stars (blue-white / pure white / warm gold)
@@ -300,8 +300,8 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         dusk_anti = vec3<f32>(0.72, 0.24, 0.46);
         night_zen = vec3<f32>(0.025, 0.018, 0.090);
         night_hor = vec3<f32>(0.14, 0.09, 0.26);
-    } else if pack_id > 3.5 {
-        // SEUS Renewed: moody cinematic desaturated steel-blue
+    } else if pack_id > 3.5 && pack_id < 4.5 {
+        // SEUS Renewed v1.0.1: moody cinematic desaturated steel-blue
         day_zen = vec3<f32>(0.12, 0.28, 0.58);
         day_hor = vec3<f32>(0.62, 0.72, 0.84);
         dusk_zen = vec3<f32>(0.10, 0.13, 0.26);
@@ -309,6 +309,15 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         dusk_anti = vec3<f32>(0.24, 0.26, 0.38);
         night_zen = vec3<f32>(0.010, 0.018, 0.048);
         night_hor = vec3<f32>(0.045, 0.072, 0.135);
+    } else if pack_id > 4.5 {
+        // Photon v1.2 (sixthsurge): semi-realistic crisp cerulean atmosphere & soft golden sunset
+        day_zen = vec3<f32>(0.11, 0.39, 0.84);
+        day_hor = vec3<f32>(0.76, 0.88, 0.99);
+        dusk_zen = vec3<f32>(0.12, 0.19, 0.46);
+        dusk_hor = vec3<f32>(1.00, 0.62, 0.32);
+        dusk_anti = vec3<f32>(0.34, 0.38, 0.62);
+        night_zen = vec3<f32>(0.012, 0.026, 0.078);
+        night_hor = vec3<f32>(0.068, 0.128, 0.248);
     }
 
     let day_sky = mix(day_hor, day_zen, pow(height, 0.54));
@@ -337,16 +346,22 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         sky += sun_tint * (halo + disc);
     }
 
-    // Shaderpack Moon + Milky Way + Aurora Borealis + Shooting Stars + colored twinkling stars
+    // Strictly gate night-sky wonders to true darkness (never bleed into dusk or sunrise!)
+    let true_night = smoothstep(0.22, 0.02, daylight) * smoothstep(0.28, 0.02, twilight);
+    let night_wonders_vis = true_night * max(1.0 - rain_dim * 1.4, 0.0);
     if cloud_steps > 0 {
         if !lunar {
-            sky += mc_starfield_and_milkyway(ray, night_vis * (1.0 - rain_dim * 1.3), t_secs);
-            sky += mc_aurora(ray, night_vis, rain_dim, t_secs);
-            sky += mc_meteors(ray, night_vis, rain_dim, t_secs);
-            sky += mc_moon_disc(ray, moon_dir, clamp(night_vis + (1.0 - daylight) * 0.35, 0.0, 1.0), rain_dim);
+            sky += mc_starfield_and_milkyway(ray, night_wonders_vis, t_secs);
+            // Aurora & Shooting Stars are Complementary-exclusive by default unless explicitly enabled
+            if cam.mc_wonders.x > 0.01 {
+                sky += mc_aurora(ray, true_night, rain_dim, t_secs);
+            }
+            if cam.mc_wonders.z > 0.5 {
+                sky += mc_meteors(ray, true_night, rain_dim, t_secs);
+            }
+            sky += mc_moon_disc(ray, moon_dir, clamp(night_vis + (1.0 - daylight) * 0.25, 0.0, 1.0), rain_dim);
         } else {
             sky += mc_starfield_and_milkyway(ray, 1.0, t_secs);
-            sky += mc_meteors(ray, 1.0, 0.0, t_secs);
         }
     }
 
@@ -1198,26 +1213,25 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) 
     return WaterSample(mix(rgb, white, clamp(froth,0.0,0.89)),n);
 }
 
-// Procedural Terrain Micro-Relief & Height Bias (grass raised over sand, sculpted cliff strata)
+// Clean, noise-free procedural Terrain Relief (LabPBR/BSL philosophy: NEVER run dpdx on pixel-art albedo
+// and NEVER shift UVs across tile-atlas gutters!). All micro-bumps are computed in smooth world space.
 fn mc_grass_mask(c: vec3<f32>) -> f32 {
-    let g_dom = c.g - max(c.r * 1.01, c.b * 1.12);
-    return smoothstep(-0.02, 0.09, g_dom) * smoothstep(0.12, 0.28, c.g);
+    let g_dom = c.g - max(c.r * 1.02, c.b * 1.12);
+    return smoothstep(0.01, 0.10, g_dom) * smoothstep(0.14, 0.30, c.g);
 }
 
 fn mc_terrain_height(p: vec2<f32>, world_y: f32, grass: f32, cliff: f32) -> f32 {
-    let clump = sky_fbm(p * 3.2 + vec2<f32>(1.7, 4.3));
-    let blade = sky_noise(p * 14.5 + vec2<f32>(-3.1, 6.2));
-    // Grass stands proud above recessed sand/dirt with lush tufted micro-bumps
-    let grass_h = 0.62 + (clump - 0.5) * 0.34 + (blade - 0.5) * 0.16;
-    // Sand / bare soil stays lower with subtle wind ripples
-    let sand_ripple = sin(p.x * 8.5 + p.y * 2.4 + clump * 3.8) * 0.045;
-    let sand_h = 0.12 + sand_ripple + (blade - 0.5) * 0.05;
+    let broad = sky_fbm(p * 1.35 + vec2<f32>(1.7, 4.3));
+    let medium = sky_noise(p * 3.1 + vec2<f32>(-2.4, 5.1));
+    // Smooth rolling turf mounds (no high-frequency pixel stippling)
+    let grass_h = 0.56 + (broad - 0.5) * 0.24 + (medium - 0.5) * 0.09;
+    // Flat smooth sand (near-zero wave to avoid visible diagonal striping)
+    let sand_h = 0.22 + sin(p.x * 2.1 + p.y * 0.7 + broad * 2.2) * 0.006;
     var h = mix(sand_h, grass_h, grass);
-    // Steep cliffs receive horizontal layered rock strata + vertical fracture grooves
     if cliff > 0.02 {
-        let strata = sin(world_y * 19.0 + sky_noise(p * 2.2) * 3.4) * 0.26;
-        let cracks = sky_fbm(vec2<f32>(p.x * 4.5 + p.y * 4.5, world_y * 6.5)) - 0.5;
-        h = mix(h, 0.45 + strata + cracks * 0.65, cliff);
+        let strata = sin(world_y * 14.0 + sky_noise(p * 1.4) * 2.2) * 0.18;
+        let cracks = sky_fbm(vec2<f32>(p.x * 2.2 + p.y * 2.2, world_y * 3.6)) - 0.5;
+        h = mix(h, 0.45 + strata + cracks * 0.36, cliff);
     }
     return h;
 }
@@ -1225,19 +1239,8 @@ fn mc_terrain_height(p: vec2<f32>, world_y: f32, grass: f32, cliff: f32) -> f32 
 @fragment
 fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let relief_str = select(0.0, cam.mc_wonders.w, cam.mc_fx.w > 0.5);
-    var sample_uv = in.uv;
-    let pre_tex = textureSample(t_terrain, s_terrain, in.uv);
-    let base_n = normalize(in.normal);
-    let cliff_mask = smoothstep(0.86, 0.58, base_n.y);
-    let pre_grass = mc_grass_mask(pre_tex.rgb);
-    let world_pos = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
-    // Subtle parallax UV offset so raised grass edges & rocky cliffs gain true viewing-angle depth
-    if relief_str > 0.02 && !(in.water.x > 0.5) {
-        let eye_v = normalize(cam.water_eye.xyz - world_pos);
-        let h_off = (mc_terrain_height(in.world_xz, in.world_y, pre_grass, cliff_mask) - 0.30) * 0.0042 * relief_str;
-        sample_uv = clamp(in.uv - eye_v.xz * h_off, vec2<f32>(0.0), vec2<f32>(1.0));
-    }
-    let tex = textureSample(t_terrain, s_terrain, sample_uv);
+    // Keep exact original UV — never shift across tile-atlas boundaries (eliminates black tile grid lines!)
+    let tex = textureSample(t_terrain, s_terrain, in.uv);
     let is_key_blue = tex.r < 0.14 && tex.g < 0.16 && tex.b > 0.25 && tex.b > (tex.g * 2.1 + 0.12);
     var rgb = tex.rgb;
     if tex.a < 0.96 || is_key_blue {
@@ -1249,32 +1252,27 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             rgb = vec3<f32>(0.52, 0.56, 0.60);
         }
     }
+    let base_n = normalize(in.normal);
+    let cliff_mask = smoothstep(0.86, 0.58, base_n.y);
+    let world_pos = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
     var n = base_n;
     let is_water = in.water.x > 0.5 && (in.water.x < 1.5 || shore_water(tex));
-    let g_raw = mc_grass_mask(rgb);
-    let g_dx = dpdx(g_raw);
-    let g_dy = dpdy(g_raw);
     var relief_ao = 1.0;
     if relief_str > 0.02 && !is_water {
-        let grass = g_raw;
-        let eps = 0.055;
+        let grass = mc_grass_mask(rgb);
+        let eps = 0.16;
         let hc = mc_terrain_height(in.world_xz, in.world_y, grass, cliff_mask);
         let hx = mc_terrain_height(in.world_xz + vec2<f32>(eps, 0.0), in.world_y, grass, cliff_mask);
         let hz = mc_terrain_height(in.world_xz + vec2<f32>(0.0, eps), in.world_y, grass, cliff_mask);
-        // Stronger bump on cliffs and raised grass tufts
-        let bump_gain = mix(0.75 + grass * 1.45, 2.05, cliff_mask) * relief_str;
-        let dx = (hx - hc) * bump_gain;
-        let dz = (hz - hc) * bump_gain;
-        // Exact grass-vs-sand screen-space ledge normal so grass visibly steps UP above recessed sand!
-        let ledge_n = cam.camera_right.xyz * (-g_dx * 2.4 * relief_str) + cam.camera_up.xyz * (g_dy * 2.4 * relief_str);
-        n = normalize(n + vec3<f32>(-dx, 0.0, -dz) + ledge_n);
-        // Crevice / grass-sand edge AO so raised grass & rock strata visibly pop out
-        let seam_ao = 1.0 - clamp(length(vec2<f32>(g_dx, g_dy)) * 0.85, 0.0, 0.28);
-        let micro_ao = clamp(0.78 + 0.36 * hc, 0.66, 1.12) * seam_ao;
-        relief_ao = mix(1.0, micro_ao, clamp(relief_str * (0.55 + 0.35 * max(grass, cliff_mask)), 0.0, 0.95));
-        // Grass rim highlight / cliff warm-cool mineral tint contrast
-        let rim_lift = mix(0.92, 1.10, grass * clamp(hc, 0.0, 1.0));
-        rgb *= mix(1.0, rim_lift, clamp(relief_str * 0.78, 0.0, 1.0));
+        // Smooth, clean slope shading — NO black pepper noise from pixel-art albedo derivatives!
+        let bump_gain = mix(0.28 + grass * 0.42, 0.92, cliff_mask) * relief_str;
+        let dx = (hx - hc) * bump_gain / eps;
+        let dz = (hz - hc) * bump_gain / eps;
+        n = normalize(n + clamp(vec3<f32>(-dx, 0.0, -dz), vec3<f32>(-0.45), vec3<f32>(0.45)));
+        // Gentle, clean brightness separation: lush raised grass slightly lifted vs flat recessed sand
+        let turf_lift = mix(0.98, 1.06, grass);
+        let macro_ao = mix(1.0, clamp(0.93 + 0.14 * hc, 0.90, 1.07), clamp(relief_str * 0.65, 0.0, 0.85));
+        relief_ao = turf_lift * macro_ao;
     }
     var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
     let native_water = shore_water(tex);
@@ -1322,29 +1320,28 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             let p_n1 = sky_fbm(in.world_xz * 0.38 + vec2<f32>(2.1, 7.3));
             let p_n2 = sky_noise(in.world_xz * 1.25 - vec2<f32>(5.4, 1.9));
             let puddle_field = p_n1 * 0.72 + p_n2 * 0.28;
-            // Sharper organic puddle boundary so pools look like glossy water, not fuzzy white patches
-            let puddle = smoothstep(0.49, 0.57, puddle_field) * flat_mask * wet * puddle_str;
-            let damp_rim = smoothstep(0.42, 0.52, puddle_field) * flat_mask * wet;
-            // Darken wet ground & extra dampness hugging puddle rims
-            ground *= 1.0 - wet * 0.20 - damp_rim * 0.14;
+            // Clean BSL/Complementary puddle sheen: subtle glassy pools, never blotchy grey smudges
+            let puddle = smoothstep(0.56, 0.64, puddle_field) * flat_mask * wet * puddle_str;
+            let damp_rim = smoothstep(0.46, 0.57, puddle_field) * flat_mask * wet;
+            ground *= 1.0 - wet * 0.14 - damp_rim * 0.10;
             let wet_h = normalize(normalize(cam.sun_dir.xyz) + eye_dir);
-            let wet_sheen = pow(max(dot(n, wet_h), 0.0), 48.0) * wet * 0.14;
+            let wet_sheen = pow(max(dot(n, wet_h), 0.0), 56.0) * wet * 0.12;
             ground += cam.mc_light_col.rgb * wet_sheen;
 
             if puddle > 0.01 {
                 let d_eye = length(cam.water_eye.xyz - world_pos);
                 let det = 1.0 - smoothstep(10.0, 44.0, d_eye);
-                let rip = mc_raindrop_ripple(in.world_xz, cam.sky_params.x, wet, det) * 0.20;
+                let rip = mc_raindrop_ripple(in.world_xz, cam.sky_params.x, wet, det) * 0.16;
                 let pn = normalize(vec3<f32>(-rip.x, 1.0, -rip.y));
                 let refl_ray = reflect(-eye_dir, pn);
                 let sky_refl = mc_sky_radiance_ex(vec3<f32>(refl_ray.x, max(refl_ray.y, 0.03), refl_ray.z), 6);
-                let fresnel = 0.24 + 0.76 * pow(1.0 - clamp(dot(pn, eye_dir), 0.0, 1.0), 3.4);
-                let puddle_bed = ground * 0.38;
-                var puddle_col = mix(puddle_bed, sky_refl, clamp(fresnel * (0.76 + 0.24 * puddle_str), 0.24, 0.94));
+                let fresnel = 0.14 + 0.86 * pow(1.0 - clamp(dot(pn, eye_dir), 0.0, 1.0), 4.0);
+                let puddle_bed = ground * 0.62;
+                var puddle_col = mix(puddle_bed, sky_refl, clamp(fresnel * (0.58 + 0.30 * puddle_str), 0.14, 0.84));
                 let s_dot = max(dot(normalize(cam.mc_sun_pos.xyz + vec3<f32>(0.0, 0.0001, 0.0)), refl_ray), 0.0);
-                puddle_col += cam.mc_light_col.rgb * pow(s_dot, 130.0) * 0.95 * smoothstep(-0.04, 0.06, cam.mc_sun_pos.w);
-                puddle_col += vec3<f32>(0.46, 0.64, 1.0) * cam.mc_fx.z * 0.36;
-                ground = mix(ground, puddle_col, clamp(puddle, 0.0, 0.94));
+                puddle_col += cam.mc_light_col.rgb * pow(s_dot, 140.0) * 0.80 * smoothstep(-0.04, 0.06, cam.mc_sun_pos.w);
+                puddle_col += vec3<f32>(0.42, 0.58, 0.92) * cam.mc_fx.z * 0.24;
+                ground = mix(ground, puddle_col, clamp(puddle * 0.82, 0.0, 0.82));
             }
         }
     } else {
