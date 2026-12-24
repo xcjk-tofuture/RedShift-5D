@@ -404,15 +404,21 @@ impl IrisRuntime {
                 }
                 let has_colortex0 = comp.active_textures.iter().any(|(_, n)| n == "colortex0");
                 for (binding, tex_name) in &comp.active_textures {
-                    let view = if tex_name.starts_with("depth") {
+                    let view = if tex_name.starts_with("depth") || tex_name == "colortex7" {
+                        // `colortex7` is commonly used for auto-exposure (`inversesqrt(1.0) = 1.0`).
                         &self.fallback_depth_view
                     } else if tex_name.contains("noise") {
                         &self.fallback_noise_view
-                    } else if tex_name == "colortex1"
-                        && has_colortex0
-                        && comp.draw_buffers.first() == Some(&1)
+                    } else if has_colortex0
+                        && let Some(cidx) = tex_name
+                            .strip_prefix("colortex")
+                            .and_then(|s| s.parse::<u8>().ok())
+                        && cidx != 0
+                        && comp.draw_buffers.first() == Some(&cidx)
                     {
-                        // e.g. BSL `composite5` reads `colortex0` as scene and `colortex1` as additive bloom!
+                        // e.g. BSL `composite5` (`DRAWBUFFERS:12` -> colortex1) and Complementary
+                        // `composite5` (`DRAWBUFFERS:3` -> colortex3) read `colortex0` as scene
+                        // and their own target buffer as additive bloom (must be 0.0, NOT 0.5 gray!).
                         &self.fallback_zero_view
                     } else if matches!(
                         tex_name.as_str(),
@@ -601,6 +607,14 @@ impl IrisRuntime {
                 },
                 count: None,
             });
+        }
+
+        let max_tex = device.limits().max_sampled_textures_per_shader_stage as usize;
+        if active_textures.len() > max_tex {
+            return Err(format!(
+                "采样纹理槽位 {} 超出 GPU 上限 {max_tex}",
+                active_textures.len()
+            ));
         }
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -830,6 +844,11 @@ mod tests {
                 mean[2],
                 rt.statuses().iter().map(|s| format!("{}:{}:{}", s.pass_name, if s.ok {"OK"} else {"ERR"}, s.detail)).collect::<Vec<_>>()
             );
+            for s in rt.statuses() {
+                if !s.ok && let Err(e) = compile_pack_fragment_pass(&pack, &s.pass_name) {
+                    eprintln!("  [FULL_ERR] {name}::{} -> {}", s.pass_name, e.message);
+                }
+            }
         }
     }
 }

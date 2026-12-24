@@ -1313,18 +1313,38 @@ fn mc_grass_mask(c: vec3<f32>) -> f32 {
     return smoothstep(0.01, 0.10, g_dom) * smoothstep(0.14, 0.30, c.g);
 }
 
+// Safe inner-tile surface height matching the user's reference video (ref_06.jpg):
+// Raises green grass patches smoothly above flat beige sand with beveled sunlit edges
+// and soft warm-brown undercut AO — NEVER sampling transparent/key-blue tile gutters
+// (zero black grid lines) and NEVER using raw 1px albedo derivatives (zero pepper noise).
+fn mc_safe_terrain_sample(uv: vec2<f32>, fallback_rgb: vec3<f32>) -> vec3<f32> {
+    let s = textureSampleLevel(t_terrain, s_terrain, uv, 0.0);
+    let is_blue = s.r < 0.14 && s.g < 0.16 && s.b > 0.25 && s.b > (s.g * 2.1 + 0.12);
+    if s.a < 0.96 || is_blue {
+        return fallback_rgb;
+    }
+    return s.rgb;
+}
+
+fn mc_surface_relief_h(c: vec3<f32>) -> f32 {
+    let g = mc_grass_mask(c);
+    let lum = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    // Grass plateau (0.70..1.0) rises cleanly above sand/dirt (0.0..0.18) with soft tuft mounds.
+    return mix(lum * 0.18, 0.72 + lum * 0.34, g);
+}
+
 fn mc_terrain_height(p: vec2<f32>, world_y: f32, grass: f32, cliff: f32) -> f32 {
-    let broad = sky_fbm(p * 1.35 + vec2<f32>(1.7, 4.3));
-    let medium = sky_noise(p * 3.1 + vec2<f32>(-2.4, 5.1));
-    // Smooth rolling turf mounds (no high-frequency pixel stippling)
-    let grass_h = 0.56 + (broad - 0.5) * 0.24 + (medium - 0.5) * 0.09;
-    // Flat smooth sand (near-zero wave to avoid visible diagonal striping)
-    let sand_h = 0.22 + sin(p.x * 2.1 + p.y * 0.7 + broad * 2.2) * 0.006;
+    let broad = sky_fbm(p * 1.45 + vec2<f32>(1.7, 4.3));
+    let medium = sky_noise(p * 3.4 + vec2<f32>(-2.4, 5.1));
+    // Gentle rolling turf cushion inside grass zones (zero high-freq speckling)
+    let grass_h = 0.62 + (broad - 0.5) * 0.26 + (medium - 0.5) * 0.10;
+    let sand_h = 0.18 + (medium - 0.5) * 0.03;
     var h = mix(sand_h, grass_h, grass);
     if cliff > 0.02 {
-        let strata = sin(world_y * 14.0 + sky_noise(p * 1.4) * 2.2) * 0.18;
-        let cracks = sky_fbm(vec2<f32>(p.x * 2.2 + p.y * 2.2, world_y * 3.6)) - 0.5;
-        h = mix(h, 0.45 + strata + cracks * 0.36, cliff);
+        // Carved sedimentary rock ledges + vertical crevices on cliff faces
+        let strata = sin(world_y * 15.5 + sky_noise(p * 1.4) * 2.4) * 0.22;
+        let cracks = sky_fbm(vec2<f32>(p.x * 2.4 + p.y * 2.4, world_y * 3.8)) - 0.5;
+        h = mix(h, 0.48 + strata + cracks * 0.40, cliff);
     }
     return h;
 }
@@ -1349,23 +1369,47 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let cliff_mask = smoothstep(0.86, 0.58, base_n.y);
     let world_pos = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
     var n = base_n;
+    // Evaluate screen-space UV derivatives uniformly BEFORE branching (required by WGSL).
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
     let is_water = in.water.x > 0.5 && (in.water.x < 1.5 || shore_water(tex));
     var relief_ao = 1.0;
     if relief_str > 0.02 && !is_water {
         let grass = mc_grass_mask(rgb);
+        // Smooth 2-radius bilinear taps strictly guarded against tile gutters (matches ref_06.jpg!)
+        let step_u = clamp(uv_dx * 1.65, vec2<f32>(-0.0035), vec2<f32>(0.0035));
+        let step_v = clamp(uv_dy * 1.65, vec2<f32>(-0.0035), vec2<f32>(0.0035));
+        let c_r = mc_safe_terrain_sample(in.uv + step_u, rgb);
+        let c_l = mc_safe_terrain_sample(in.uv - step_u, rgb);
+        let c_d = mc_safe_terrain_sample(in.uv + step_v, rgb);
+        let c_u = mc_safe_terrain_sample(in.uv - step_v, rgb);
+        let hr = mc_surface_relief_h(c_r);
+        let hl = mc_surface_relief_h(c_l);
+        let hd = mc_surface_relief_h(c_d);
+        let hu = mc_surface_relief_h(c_u);
+        let hc_img = mc_surface_relief_h(rgb);
+        // Soft beveled grass-over-sand edge normal projected cleanly into world XZ
+        let grad_img = vec2<f32>(hr - hl, hd - hu);
+        let edge_mag = clamp(length(grad_img), 0.0, 1.0);
+        // World-space smooth rolling cushion + carved horizontal cliff strata
         let eps = 0.16;
         let hc = mc_terrain_height(in.world_xz, in.world_y, grass, cliff_mask);
         let hx = mc_terrain_height(in.world_xz + vec2<f32>(eps, 0.0), in.world_y, grass, cliff_mask);
         let hz = mc_terrain_height(in.world_xz + vec2<f32>(0.0, eps), in.world_y, grass, cliff_mask);
-        // Smooth, clean slope shading — NO black pepper noise from pixel-art albedo derivatives!
-        let bump_gain = mix(0.28 + grass * 0.42, 0.92, cliff_mask) * relief_str;
+        let bump_gain = mix(0.24 + grass * 0.44, 1.15, cliff_mask) * relief_str;
         let dx = (hx - hc) * bump_gain / eps;
         let dz = (hz - hc) * bump_gain / eps;
-        n = normalize(n + clamp(vec3<f32>(-dx, 0.0, -dz), vec3<f32>(-0.45), vec3<f32>(0.45)));
-        // Gentle, clean brightness separation: lush raised grass slightly lifted vs flat recessed sand
-        let turf_lift = mix(0.98, 1.06, grass);
-        let macro_ao = mix(1.0, clamp(0.93 + 0.14 * hc, 0.90, 1.07), clamp(relief_str * 0.65, 0.0, 0.85));
-        relief_ao = turf_lift * macro_ao;
+        // Combine smooth macro world relief + soft grass/sand lip bevel normal
+        let right_xz = normalize(vec2<f32>(cam.camera_right.x, cam.camera_right.z) + vec2<f32>(0.0001, 0.0));
+        let fwd_xz = vec2<f32>(-right_xz.y, right_xz.x);
+        let lip_xz = (right_xz * grad_img.x + fwd_xz * grad_img.y) * (1.25 * relief_str * (1.0 - cliff_mask * 0.6));
+        n = normalize(n + clamp(vec3<f32>(-dx - lip_xz.x, 0.0, -dz - lip_xz.y), vec3<f32>(-0.58), vec3<f32>(0.58)));
+        // Crisp warm-shadowed undercut right on grass-to-sand bevels + subtle lifted turf brightness
+        let avg_nb = (hr + hl + hd + hu) * 0.25;
+        let undercut = smoothstep(0.06, 0.42, avg_nb - hc_img) * edge_mag;
+        let turf_lift = mix(0.96, 1.07, grass);
+        let macro_ao = mix(1.0, clamp(0.92 + 0.16 * hc, 0.88, 1.08), clamp(relief_str * 0.65, 0.0, 0.85));
+        relief_ao = turf_lift * macro_ao * (1.0 - undercut * 0.22 * clamp(relief_str, 0.0, 1.4));
     }
     var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
     let native_water = shore_water(tex);

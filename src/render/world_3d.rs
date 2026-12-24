@@ -7636,8 +7636,10 @@ mod tests {
                 let d = (n % 18) as u8;
                 grass.extend_from_slice(&[154 + d, 134 + d, 88 + d / 2, 255]);
             }
-            let sv = ((i * 37) % 19) as u8;
-            sand.extend_from_slice(&[182 + sv, 156 + sv, 102 + sv / 2, 255]);
+            // Smooth natural RA2-style desert sand (no artificial diagonal modulo striping).
+            let sn = ((x * 31 + y * 57) ^ ((x + 13) * (y + 7))) % 11;
+            let sv = sn as u8;
+            sand.extend_from_slice(&[184 + sv / 2, 158 + sv / 2, 104 + sv / 3, 255]);
             water.extend_from_slice(&[52, 68, 96, 255]);
         }
         let mk_tile = |rgba: Vec<u8>| crate::map::theater::TileImage {

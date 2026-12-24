@@ -611,6 +611,10 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
                 world_3d.sync_active_iris();
                 world_3d.bump_iris_revision();
             }
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                &format!("已实时切换预设: {name}"),
+            );
             state.platform.window.request_redraw();
             return true;
         }
@@ -658,17 +662,24 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
                         Some(DRAG_OPTION_BASE + *slot);
                 } else if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
                     let go_prev = mx < ctrl_r.x + ctrl_r.w * 0.5 && ctrl_r.contains(mx, my);
-                    if let Some(ip) = world_3d.active_iris_pack_mut()
-                        && let Some(opt) = ip.options.get_mut(&opt_name)
-                    {
-                        if go_prev {
-                            opt.cycle_prev();
-                        } else {
-                            opt.cycle_next();
-                        }
-                    }
+                    let notice = if let Some(ip) = world_3d.active_iris_pack_mut() {
+                        let lang = ip.lang.clone();
+                        ip.options.get_mut(&opt_name).map(|opt| {
+                            if go_prev {
+                                opt.cycle_prev();
+                            } else {
+                                opt.cycle_next();
+                            }
+                            format!("✓ 已实时生效: {} = {}", opt.label, opt.display_value(&lang))
+                        })
+                    } else {
+                        None
+                    };
                     world_3d.sync_active_iris();
                     world_3d.bump_iris_revision();
+                    if let Some(msg) = notice {
+                        crate::app::input::messages::post_selection_navigation_text(state, &msg);
+                    }
                 }
             }
             None => {}
@@ -883,7 +894,7 @@ pub(crate) fn draw(
         plain,
     );
     text(
-        "F8 开关 · Shift+F8 切包 · 滚轮翻页",
+        "F8 开关 · Shift+F8 切包 · 修改实时生效（无需确认）",
         layout.panel.x + layout.pad + 148.0 * unit,
         header_mid,
         layout.btn_reload.x - layout.panel.x - 170.0 * unit,

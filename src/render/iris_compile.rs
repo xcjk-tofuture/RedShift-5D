@@ -114,7 +114,14 @@ pub fn compile_iris_fragment(
             if idx > 0 {
                 msg.push_str(" | ");
             }
-            msg.push_str(&format!("{err}"));
+            if let Some(span) = err.meta.to_range() {
+                let before = &norm.source[..span.start.min(norm.source.len())];
+                let line_no = before.bytes().filter(|&b| b == b'\n').count() + 1;
+                let line_txt = norm.source.lines().nth(line_no.saturating_sub(1)).unwrap_or("").trim();
+                msg.push_str(&format!("L{line_no} `{line_txt}`: {err}"));
+            } else {
+                msg.push_str(&format!("{err}"));
+            }
         }
         if errs.errors.len() > 4 {
             msg.push_str(&format!(" (+{} more)", errs.errors.len() - 4));
@@ -135,7 +142,12 @@ pub fn compile_iris_fragment(
             pass_name: pass_name.to_string(),
             source_file: source_file.to_string(),
             stage: "naga-validate",
-            message: err.emit_to_string(&norm.source).lines().take(6).collect::<Vec<_>>().join(" | "),
+            message: err
+                .emit_to_string(&norm.source)
+                .lines()
+                .take(18)
+                .collect::<Vec<_>>()
+                .join(" | "),
             unmapped_uniforms: norm.unmapped_uniforms.clone(),
             compat_warnings: norm.compat_warnings.clone(),
         })?;
@@ -233,6 +245,10 @@ fn default_glsl_expr(glsl_type: &str, name: &str) -> String {
     if name == "eye_skylight" {
         return "1.0".into();
     }
+    if name == "currentPlayerHealth" || name == "maxPlayerHealth" {
+        // Keep players alive in packs like Bliss that tint the whole frame red when health * max <= 0.
+        return "20.0".into();
+    }
     if name == "time_noon" {
         return "clamp(sin(_iris_u.world_clock.z * 6.2831853), 0.0, 1.0)".into();
     }
@@ -271,6 +287,7 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     let mut unmapped_uniforms = BTreeSet::new();
     let mut texture_bindings: Vec<(u32, String)> = Vec::new();
     let mut texture_by_name: BTreeMap<String, u32> = BTreeMap::new();
+    let mut macro_sampler_aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut input_locations: Vec<(u32, String, String)> = Vec::new();
     let mut output_locations: Vec<(u32, String, String)> = Vec::new();
     let mut next_binding: u32 = 2; // 0 = IrisUniforms UBO, 1 = shared linear sampler
@@ -323,6 +340,38 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
             warnings.insert(format!("stripped `{trimmed}`"));
             continue;
         }
+        if trimmed.starts_with("#define _MACRO_CONCAT(")
+            || trimmed.starts_with("#define MACRO_CONCAT(")
+            || trimmed.starts_with("#define W_SYM(")
+        {
+            warnings.insert("expanded SDV `##` token-pasting macro".into());
+            continue;
+        }
+        // Track `#define ALIAS MACRO_CONCAT(colortex, BUFFER_VIEW)` or `#define ALIAS colortexN`
+        // BEFORE parsing `uniform sampler2D ALIAS;` so real buffer routing sees `colortex3`!
+        if let Some(rest) = trimmed.strip_prefix("#define ") {
+            let clean = rest.split("//").next().unwrap_or("").trim();
+            if let Some((alias, rhs)) = clean.split_once(char::is_whitespace) {
+                let alias = alias.trim();
+                let rhs = rhs.trim();
+                if rhs.starts_with("MACRO_CONCAT(") && let Some(e) = rhs.find(')') {
+                    let args = &rhs[13..e];
+                    if let Some((a, b)) = args.split_once(',') {
+                        let lhs = a.trim();
+                        let b_val = if b.trim() == "BUFFER_VIEW" { "3" } else { b.trim() };
+                        let full = format!("{lhs}{b_val}");
+                        if full.starts_with("colortex") || full.starts_with("depth") {
+                            macro_sampler_aliases.insert(alias.to_string(), full.clone());
+                            warnings.insert(format!("resolved sampler macro `{alias}` -> `{full}`"));
+                        }
+                    }
+                } else if (rhs.starts_with("colortex") || rhs.starts_with("depth"))
+                    && rhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    macro_sampler_aliases.insert(alias.to_string(), rhs.to_string());
+                }
+            }
+        }
         // Rewrite bare `uniform <type> <name1>, <name2>;` lines.
         if let Some(rest) = trimmed.strip_prefix("uniform ")
             && let Some(stmt) = rest.split("//").next().unwrap_or("").trim().strip_suffix(';')
@@ -346,13 +395,17 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
                         _ => "texture2D",
                     };
                     for name in names {
-                        let b = *texture_by_name.entry(name.to_string()).or_insert_with(|| {
+                        let resolved = macro_sampler_aliases
+                            .get(name)
+                            .map(String::as_str)
+                            .unwrap_or(name);
+                        let b = *texture_by_name.entry(resolved.to_string()).or_insert_with(|| {
                             let cur = next_binding;
                             next_binding += 1;
-                            texture_bindings.push((cur, name.to_string()));
+                            texture_bindings.push((cur, resolved.to_string()));
                             cur
                         });
-                        let tex_ident = format!("_iris_tex_{name}");
+                        let tex_ident = format!("_iris_tex_{resolved}");
                         sampler_decls.push(format!(
                             "layout(set = 0, binding = {b}) uniform {tex_ty} {tex_ident};"
                         ));
@@ -436,6 +489,87 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         if line.contains("shadow2D(") {
             line = line.replace("shadow2D(", "texture(");
             warnings.insert("rewrote `shadow2D(` -> `texture(`".into());
+        }
+        if line.contains("texelFetch2D(") {
+            line = line.replace("texelFetch2D(", "texelFetch(");
+            warnings.insert("rewrote `texelFetch2D(` -> `texelFetch(`".into());
+        }
+        // Bliss & SDV runtime const relaxation: `naga::front::glsl` rejects `const float PI = acos(-1.0);`
+        // and `const vec3 SHADOWS_TARGET = length(...) < 0.001 ? ...;` — evaluate well-known math constants
+        // directly and safely drop `const` on runtime vector/color initializers.
+        if trimmed.contains("acos(-1.0)") {
+            line = line.replace("acos(-1.0)", "3.14159265359");
+        }
+        if trimmed.contains("sqrt(5.0)") && trimmed.starts_with("const ") {
+            line = line.replace("sqrt(5.0)", "2.2360679775");
+        }
+        if trimmed.contains("log(2.0)") && trimmed.starts_with("const ") {
+            line = line.replace("log(2.0)", "0.69314718056");
+        }
+        if let Some(after_const) = line.trim_start().strip_prefix("const ")
+            && (after_const.starts_with("vec")
+                || after_const.starts_with("ivec")
+                || after_const.starts_with("mat")
+                || after_const.starts_with("SegmentedSplineParams"))
+            && after_const.contains('=')
+            && (after_const.starts_with("SegmentedSplineParams")
+                || after_const.contains("length(")
+                || after_const.contains("normalize(")
+                || after_const.contains("mix(")
+                || after_const.contains("pow(")
+                || after_const.contains('*'))
+        {
+            let lead = &line[..line.len() - line.trim_start().len()];
+            line = format!("{lead}{after_const}");
+            warnings.insert("relaxed runtime `const vec/mat` declaration for Naga".into());
+        }
+        // Photon `tonescales.glsl`: keep spline knot index consistently signed (`int`) for Naga.
+        if trimmed == "uint i = uint(knot_coord);" {
+            line = line.replace("uint i = uint(knot_coord);", "int i = int(knot_coord);");
+            warnings.insert("normalized spline knot index `uint` -> `int`".into());
+        }
+        // SDV `##` token-pasting macros (`_MACRO_CONCAT` / `W_SYM`) are not supported by `pp-rs`.
+        if trimmed.starts_with("#define _MACRO_CONCAT(")
+            || trimmed.starts_with("#define MACRO_CONCAT(")
+            || trimmed.starts_with("#define W_SYM(")
+        {
+            warnings.insert("expanded SDV `##` token-pasting macro".into());
+            continue;
+        }
+        if line.contains("W_SYM(") {
+            // Overworld prefix is `WORLD0` (`world0/world.glsl`).
+            let mut replaced = line.clone();
+            while let Some(s) = replaced.find("W_SYM(") {
+                let after = &replaced[s + 6..];
+                if let Some(e) = after.find(')') {
+                    let suffix = after[..e].trim();
+                    let full = format!("WORLD0{suffix}");
+                    replaced = format!("{}{full}{}", &replaced[..s], &after[e + 1..]);
+                } else {
+                    break;
+                }
+            }
+            line = replaced;
+        }
+        if line.contains("MACRO_CONCAT(") {
+            let mut replaced = line.clone();
+            while let Some(s) = replaced.find("MACRO_CONCAT(") {
+                let after = &replaced[s + 13..];
+                if let Some(e) = after.find(')') {
+                    let args = &after[..e];
+                    if let Some((a, b)) = args.split_once(',') {
+                        let lhs = a.trim();
+                        let rhs_raw = b.trim();
+                        let rhs = if rhs_raw == "BUFFER_VIEW" { "3" } else { rhs_raw };
+                        let full = format!("{lhs}{rhs}");
+                        replaced = format!("{}{full}{}", &replaced[..s], &after[e + 1..]);
+                        warnings.insert(format!("expanded `MACRO_CONCAT` -> `{full}`"));
+                        continue;
+                    }
+                }
+                break;
+            }
+            line = replaced;
         }
         if uses_frag_color && line.contains("gl_FragColor") {
             line = line.replace("gl_FragColor", "_iris_frag_color");
@@ -537,21 +671,94 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         let _ = v3_name;
     }
 
+    // Rename local variables that shadow the mapped `view_pixel_size` uniform macro
+    // (e.g. Photon `include/utility/bicubic.glsl`: `vec2 view_pixel_size = 1.0 / res;`).
+    {
+        let mut local_depth: i32 = 0;
+        let mut rename_at_depth: Option<i32> = None;
+        for line in &mut body_lines {
+            let code_part = line.split("//").next().unwrap_or("");
+            if local_depth > 0 && code_part.contains("vec2 view_pixel_size =") {
+                rename_at_depth = Some(local_depth);
+                warnings.insert("renamed shadowing local `view_pixel_size` -> `_iris_vps_loc`".into());
+            }
+            if rename_at_depth.is_some() && line.contains("view_pixel_size") {
+                *line = replace_ident_whole(line, "view_pixel_size", "_iris_vps_loc");
+            }
+            for ch in line.split("//").next().unwrap_or("").bytes() {
+                if ch == b'{' {
+                    local_depth += 1;
+                } else if ch == b'}' {
+                    if rename_at_depth == Some(local_depth) {
+                        rename_at_depth = None;
+                    }
+                    local_depth = (local_depth - 1).max(0);
+                }
+            }
+        }
+    }
+
+    // Track `#define ALIAS texture` (e.g. Photon `BLOOM_UPSAMPLING_FILTER`) so `wrap_texture_builtin_args`
+    // wraps its first arg in `sampler2D(arg, _iris_sampler)` cleanly before Naga parses it.
+    let mut texture_fn_aliases: Vec<String> = Vec::new();
+    for line in &body_lines {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("#define ") {
+            let clean = rest.split("//").next().unwrap_or("").trim();
+            let mut parts = clean.split_whitespace();
+            if let (Some(alias), Some("texture"), None) = (parts.next(), parts.next(), parts.next())
+                && !alias.contains('(')
+            {
+                texture_fn_aliases.push(alias.to_string());
+                warnings.insert(format!("wrapped texture macro alias `{alias}`"));
+            }
+        }
+    }
+
     // Hoist non-const global initializers that reference mapped uniforms (e.g. `float pw = 1.0 / viewWidth;`)
     // into the start of `void main()` so `naga::front::glsl` never emits top-level `LocalVariable`s.
     let mut hoisted_inits: Vec<String> = Vec::new();
     let mut final_body: Vec<String> = Vec::with_capacity(body_lines.len());
     let mut brace_depth: i32 = 0;
     let mut in_main_open = false;
+    let mut in_block_comment = false;
     let mut pending_global_decl = false;
     let mut pending_stmt = String::new();
     for line in body_lines {
-        let code_part = line.split("//").next().unwrap_or("");
+        let mut stripped_buf = String::with_capacity(line.len());
+        let lb = line.as_bytes();
+        let mut ci = 0usize;
+        while ci < lb.len() {
+            if in_block_comment {
+                if ci + 1 < lb.len() && lb[ci] == b'*' && lb[ci + 1] == b'/' {
+                    in_block_comment = false;
+                    ci += 2;
+                } else {
+                    ci += 1;
+                }
+            } else if ci + 1 < lb.len() && lb[ci] == b'/' && lb[ci + 1] == b'/' {
+                break;
+            } else if ci + 1 < lb.len() && lb[ci] == b'/' && lb[ci + 1] == b'*' {
+                in_block_comment = true;
+                ci += 2;
+            } else {
+                let ch = line[ci..].chars().next().unwrap();
+                stripped_buf.push(ch);
+                ci += ch.len_utf8();
+            }
+        }
+        let code_part = stripped_buf.as_str();
         let t = code_part.trim();
-        let line_processed = if t.starts_with('#') {
+        let line_processed = if t.starts_with('#') || t.is_empty() {
             line.clone()
         } else {
             let mut l = replace_sampler_params_and_uses(&line, &sampler_tex_renames);
+            for alias in &texture_fn_aliases {
+                let pat = format!("{alias}(");
+                if l.contains(&pat) {
+                    l = replace_ident_whole(&l, alias, "texture");
+                }
+            }
             l = wrap_texture_builtin_args(&l);
             l
         };
@@ -573,14 +780,28 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
             if t.ends_with(';') {
                 let stmt = std::mem::take(&mut pending_stmt);
                 pending_global_decl = false;
-                if stmt_refs_any_ident(&stmt, &mapped_names_set)
-                    && let Some((lhs_decl, rhs_expr, var_name)) = split_var_init(&stmt)
-                {
-                    warnings.insert(format!("hoisted global init `{var_name}` into `main()`"));
-                    mapped_names_set.insert(var_name.clone());
-                    final_body.push(format!("{lhs_decl};"));
-                    hoisted_inits.push(format!("{var_name} = {rhs_expr};"));
-                    continue;
+                let needs_hoist = stmt_refs_any_ident(&stmt, &mapped_names_set)
+                    || stmt.contains('?')
+                    || stmt.contains('*')
+                    || stmt.contains('/')
+                    || stmt.contains("mix(")
+                    || stmt.contains("pow(")
+                    || stmt.contains("length(")
+                    || stmt.contains("normalize(")
+                    || stmt.contains("sqrt(")
+                    || stmt.contains("log(")
+                    || stmt.contains("exp(");
+                if needs_hoist {
+                    let parts = split_var_inits_multi(&stmt);
+                    if !parts.is_empty() {
+                        for (lhs_decl, rhs_expr, var_name) in parts {
+                            warnings.insert(format!("hoisted global init `{var_name}` into `main()`"));
+                            mapped_names_set.insert(var_name.clone());
+                            final_body.push(format!("{lhs_decl};"));
+                            hoisted_inits.push(format!("{var_name} = {rhs_expr};"));
+                        }
+                        continue;
+                    }
                 }
                 final_body.push(stmt.trim_end().to_string());
                 continue;
@@ -625,8 +846,92 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         ));
     }
 
+    // Rewrite Complementary's unsized global array `vec3[] specialTintColor = vec3[](...);`
+    // to an explicit fixed size so `naga::valid::Validator` accepts it.
+    let mut fixed_source = out;
+    if fixed_source.contains("vec3[] specialTintColor = vec3[](") {
+        if let Some(start) = fixed_source.find("vec3[] specialTintColor = vec3[](") {
+            let after = &fixed_source[start + 33..];
+            if let Some(end) = after.find(");") {
+                let items_text = &after[..end];
+                let count = items_text.matches("vec3(").count().max(1);
+                fixed_source = format!(
+                    "{}vec3 specialTintColor[{count}] = vec3[{count}]({items_text});{}",
+                    &fixed_source[..start],
+                    &after[end + 2..]
+                );
+                warnings.insert(format!("sized global array `specialTintColor[{count}]`"));
+            }
+        }
+    }
+
+    // Photon `tonescales.glsl`: Naga 30 rejects inline `float[N](...)` array constructors
+    // inside `SegmentedSplineParamsC5/C9(...)` struct `Compose`. Expand to field-by-field init.
+    for (struct_ty, arr_len) in [
+        ("SegmentedSplineParamsC5", 6usize),
+        ("SegmentedSplineParamsC9", 10usize),
+    ] {
+        let needle = format!("{struct_ty} params = {struct_ty}(");
+        if let Some(start) = fixed_source.find(&needle) {
+            let args_start = start + needle.len();
+            let mut depth = 1usize;
+            let mut end_rel = None;
+            for (idx, b) in fixed_source[args_start..].bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_rel = Some(idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(er) = end_rel {
+                let semi_pos = args_start + er + 1;
+                let end_pos = if fixed_source[semi_pos..].trim_start().starts_with(';') {
+                    semi_pos + fixed_source[semi_pos..].find(';').unwrap() + 1
+                } else {
+                    semi_pos
+                };
+                let args_str = &fixed_source[args_start..args_start + er];
+                let args = split_top_level_args(args_str);
+                if args.len() == 7 {
+                    let mut rep = format!("{struct_ty} params;\n");
+                    rep.push_str(&format!("    params.slope_low = {};\n", args[0].trim()));
+                    rep.push_str(&format!("    params.slope_high = {};\n", args[1].trim()));
+                    rep.push_str(&format!("    params.log_min_point = {};\n", args[2].trim()));
+                    rep.push_str(&format!("    params.log_mid_point = {};\n", args[3].trim()));
+                    rep.push_str(&format!("    params.log_max_point = {};\n", args[4].trim()));
+                    for (field, arg_idx) in [("coeff_low", 5usize), ("coeff_high", 6usize)] {
+                        let a = args[arg_idx].trim();
+                        if let Some(inner_s) = a.find('(')
+                            && let Some(inner_e) = a.rfind(')')
+                        {
+                            let elems = split_top_level_args(&a[inner_s + 1..inner_e]);
+                            for (k, el) in elems.iter().take(arr_len).enumerate() {
+                                rep.push_str(&format!(
+                                    "    params.{field}[{k}] = {};\n",
+                                    el.trim()
+                                ));
+                            }
+                        }
+                    }
+                    fixed_source = format!(
+                        "{}{rep}{}",
+                        &fixed_source[..start],
+                        &fixed_source[end_pos..]
+                    );
+                    warnings.insert(format!("expanded `{struct_ty}` inline array ctor for Naga"));
+                }
+            }
+        }
+    }
+
     NormalizedGlsl {
-        source: out,
+        source: fixed_source,
         texture_bindings,
         input_locations,
         output_locations,
@@ -689,6 +994,30 @@ fn replace_sampler_params_and_uses(line: &str, renames: &[(String, String)]) -> 
             out.push(b as char);
             i += 1;
         }
+    }
+    out
+}
+
+fn replace_ident_whole(src: &str, ident: &str, replacement: &str) -> String {
+    let bytes = src.as_bytes();
+    let ident_b = ident.as_bytes();
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(ident_b) {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after = i + ident_b.len();
+            let next_ok =
+                after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+            if prev_ok && next_ok {
+                out.push_str(replacement);
+                i = after;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -788,20 +1117,115 @@ fn stmt_refs_any_ident(stmt: &str, idents: &BTreeSet<String>) -> bool {
     false
 }
 
-fn split_var_init(stmt: &str) -> Option<(String, String, String)> {
-    let clean = stmt.trim().strip_suffix(';')?;
-    let (lhs, rhs) = clean.split_once('=')?;
-    let lhs_t = lhs.trim();
-    let rhs_t = rhs.trim();
-    if lhs_t.contains(',') {
-        return None;
+fn split_top_level_args(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut in_line_comment = false;
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+        i += ch.len_utf8();
     }
-    let var_name = if let Some(br) = lhs_t.find('[') {
-        lhs_t[..br].split_whitespace().last()?
-    } else {
-        lhs_t.split_whitespace().last()?
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_var_inits_multi(stmt: &str) -> Vec<(String, String, String)> {
+    let Some(clean) = stmt.trim().strip_suffix(';') else {
+        return Vec::new();
     };
-    Some((lhs_t.to_string(), rhs_t.to_string(), var_name.to_string()))
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in clean.chars() {
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    let Some(first) = parts.first() else {
+        return Vec::new();
+    };
+    let Some((first_lhs, first_rhs)) = first.split_once('=') else {
+        return Vec::new();
+    };
+    let first_lhs_t = first_lhs.trim();
+    let Some(ty) = first_lhs_t.split_whitespace().next() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    if let Some(var_name) = first_lhs_t
+        .find('[')
+        .map(|br| &first_lhs_t[..br])
+        .unwrap_or(first_lhs_t)
+        .split_whitespace()
+        .last()
+    {
+        out.push((
+            first_lhs_t.to_string(),
+            first_rhs.trim().to_string(),
+            var_name.to_string(),
+        ));
+    } else {
+        return Vec::new();
+    }
+    for extra in &parts[1..] {
+        if let Some((lhs, rhs)) = extra.split_once('=') {
+            let var_name = lhs.trim();
+            if !var_name.is_empty() {
+                let clean_name = var_name.split('[').next().unwrap_or(var_name).trim();
+                out.push((
+                    format!("{ty} {var_name}"),
+                    rhs.trim().to_string(),
+                    clean_name.to_string(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn strip_in_decl(tline: &str) -> Option<&str> {
