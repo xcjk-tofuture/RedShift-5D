@@ -18,8 +18,12 @@ struct McPostUniform {
     atmos: [f32; 4],
     shadow_tint: [f32; 4],
     highlight_tint: [f32; 4],
+    // rgb = fog_color
     fog_color: [f32; 4],
+    // x = time_secs, y = weather_kind, z = weather_intensity, w = lightning_flash
     weather: [f32; 4],
+    // x = daylight, y = twilight, z = sun_elevation, w = rain_dim
+    celestial: [f32; 4],
 }
 
 struct PostTargets {
@@ -279,6 +283,7 @@ impl McPostProcessor {
 
     /// Execute Bloom extract/blur and final MC shaderpack composite onto `dest_view`
     /// restricted to `viewport_rect = (vx, vy, vw, vh)`.
+    #[allow(clippy::too_many_arguments, reason = "Explicit per-frame uniform snapshot passed straight from World3DRenderer")]
     pub fn execute(
         &self,
         queue: &wgpu::Queue,
@@ -288,7 +293,13 @@ impl McPostProcessor {
         view_proj: Mat4,
         sun_dir: [f32; 4],
         time_secs: f32,
+        weather_kind: f32,
+        weather_intensity: f32,
         lightning_flash: f32,
+        mc_sky: [f32; 4],
+        mc_sun_pos: [f32; 4],
+        mc_light_col: [f32; 4],
+        fog_tint: [f32; 3],
         pack: &McShaderpackConfig,
     ) {
         let Some(t) = self.targets.as_ref() else {
@@ -298,8 +309,17 @@ impl McPostProcessor {
         if vw == 0 || vh == 0 {
             return;
         }
-        // Project sun direction onto screen UV for radial light shafts.
-        let sun_v = Vec3::new(sun_dir[0], sun_dir[1], sun_dir[2]).normalize_or(Vec3::Y);
+        // Project active celestial body (Sun by day, Moon by night) onto screen UV for light shafts.
+        let celestial_dir = if mc_sun_pos[3] >= -0.04 {
+            Vec3::new(mc_sun_pos[0], mc_sun_pos[1], mc_sun_pos[2])
+        } else {
+            Vec3::new(-mc_sun_pos[0], -mc_sun_pos[1], -mc_sun_pos[2])
+        };
+        let sun_v = if celestial_dir.length_squared() > 1e-4 {
+            celestial_dir.normalize()
+        } else {
+            Vec3::new(sun_dir[0], sun_dir[1], sun_dir[2]).normalize_or(Vec3::Y)
+        };
         let clip = view_proj * Vec4::new(sun_v.x * 1000.0, sun_v.y * 1000.0, sun_v.z * 1000.0, 1.0);
         let (sun_uv, sun_vis) = if clip.w > 0.01 {
             let ndc = clip.truncate() / clip.w;
@@ -312,6 +332,11 @@ impl McPostProcessor {
             ([0.5, 0.15], 0.0)
         };
 
+        let rain_dim = if (0.5..2.5).contains(&weather_kind) {
+            weather_intensity * if weather_kind > 1.5 { 0.58 } else { 0.34 }
+        } else {
+            0.0
+        };
         let is_srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
         let base = McPostUniform {
             screen_info: [1.0 / t.width as f32, 1.0 / t.height as f32, is_srgb, pack.tonemap.as_f32()],
@@ -325,19 +350,20 @@ impl McPostProcessor {
             sun: [
                 sun_uv[0],
                 sun_uv[1],
-                sun_vis,
+                sun_vis * (1.0 - rain_dim * 0.85),
                 if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
             ],
             atmos: [pack.fog_density, pack.vignette_strength, pack.sharpen_strength, pack.sun_glow],
             shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], 0.0],
-            highlight_tint: [pack.highlight_tint[0], pack.highlight_tint[1], pack.highlight_tint[2], 0.0],
-            fog_color: [pack.fog_color[0], pack.fog_color[1], pack.fog_color[2], 0.0],
+            highlight_tint: [mc_light_col[0], mc_light_col[1], mc_light_col[2], mc_light_col[3]],
+            fog_color: [fog_tint[0], fog_tint[1], fog_tint[2], 0.0],
             weather: [
                 time_secs,
-                pack.weather.as_f32(),
-                pack.weather_intensity,
+                weather_kind,
+                weather_intensity,
                 lightning_flash,
             ],
+            celestial: [mc_sky[1], mc_sky[2], mc_sun_pos[3], rain_dim],
         };
         let mut blur_h = base;
         blur_h.bloom[3] = 1.0;

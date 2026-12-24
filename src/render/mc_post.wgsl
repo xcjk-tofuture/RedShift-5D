@@ -24,6 +24,8 @@ struct McPostUniform {
     fog_color: vec4<f32>,
     // x = time_secs, y = weather_kind (0 clear, 1 rain, 2 storm, 3 snow), z = weather_intensity, w = lightning_flash
     weather: vec4<f32>,
+    // x = daylight, y = twilight, z = sun_elevation, w = rain_dim
+    celestial: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: McPostUniform;
@@ -236,19 +238,24 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         col += b * bloom_str;
     }
 
-    // 3. Screen-space radial sun godrays / light shafts & warm corona glow
+    // 3. Screen-space radial celestial godrays / light shafts & corona glow (Sun by day, Moon by night)
+    let daylight = u.celestial.x;
+    let twilight = u.celestial.y;
+    let shaft_tint = mix(vec3<f32>(0.58, 0.72, 1.0), vec3<f32>(1.0, 0.94, 0.80), daylight);
+    let glow_tint = mix(shaft_tint, vec3<f32>(1.0, 0.56, 0.24), twilight * 0.82);
     let sun_vis = u.sun.z;
-    let shaft_str = u.sun.w * sun_vis;
+    let shaft_mul = mix(0.45, 1.0, daylight) + twilight * 0.55;
+    let shaft_str = u.sun.w * sun_vis * shaft_mul;
     if shaft_str > 0.004 || u.atmos.w * sun_vis > 0.004 {
         let sun_uv = u.sun.xy;
         let delta = sun_uv - in.uv;
         let dist = length(delta);
         if u.atmos.w * sun_vis > 0.004 {
-            let glow = exp(-dist * 2.8) * u.atmos.w * sun_vis * 0.35;
-            col += vec3<f32>(1.0, 0.91, 0.74) * glow;
+            let glow = exp(-dist * 2.55) * u.atmos.w * sun_vis * (0.28 + twilight * 0.26) * mix(0.45, 1.0, daylight);
+            col += glow_tint * glow;
         }
         if shaft_str > 0.004 {
-            let step_uv = delta * (0.042 / 8.0) * min(dist * 2.2, 1.0);
+            let step_uv = delta * (0.048 / 8.0) * min(dist * 2.2, 1.0);
             var rays = vec3<f32>(0.0);
             var p = in.uv;
             var weight = 1.0;
@@ -258,16 +265,16 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
                 rays += s * weight;
                 weight *= 0.86;
             }
-            col += rays * (shaft_str * 0.16) * vec3<f32>(1.0, 0.94, 0.80) * smoothstep(1.35, 0.05, dist);
+            col += rays * (shaft_str * 0.19) * glow_tint * smoothstep(1.38, 0.05, dist);
         }
     }
 
-    // 4. Delicate atmospheric horizon haze (gives MC-like airy depth)
+    // 4. Delicate atmospheric horizon haze (shifts dynamically with dawn/noon/dusk/night/weather)
     let fog_dens = u.atmos.x;
     if fog_dens > 0.002 {
         let top_factor = pow(clamp(1.0 - in.uv.y, 0.0, 1.0), 2.1);
-        let haze = top_factor * fog_dens * 0.42;
-        col = mix(col, u.fog_color.rgb, haze);
+        let haze = top_factor * fog_dens * (0.34 + twilight * 0.22 + u.celestial.w * 0.18);
+        col = mix(col, u.fog_color.rgb, clamp(haze, 0.0, 0.55));
     }
 
     // 5. Exposure & filmic tone mapping

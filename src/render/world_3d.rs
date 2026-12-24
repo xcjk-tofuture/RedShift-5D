@@ -86,6 +86,14 @@ pub struct Camera3DUniform {
     pub mc_env: [f32; 4],
     /// x = weather_intensity, y = wetness, z = lightning_flash, w = mc_enabled
     pub mc_fx: [f32; 4],
+    /// x = time_of_day_hours, y = daylight, z = twilight, w = pack_style_id
+    pub mc_sky: [f32; 4],
+    /// xyz = true solar direction (may go below horizon at night), w = sun_elevation
+    pub mc_sun_pos: [f32; 4],
+    /// rgb = active key light color (sun or moon), w = key light intensity
+    pub mc_light_col: [f32; 4],
+    /// x = fog_density, y = water_clarity, z = puddle_strength, w = unused
+    pub mc_fog: [f32; 4],
 }
 
 #[repr(C)]
@@ -1828,6 +1836,10 @@ impl World3DRenderer {
             water: Default::default(),
             mc_env: [0.0; 4],
             mc_fx: [0.0; 4],
+            mc_sky: [10.6, 1.0, 0.0, 0.0],
+            mc_sun_pos: [0.45, 0.80, -0.38, 0.80],
+            mc_light_col: [1.0, 0.96, 0.90, 1.0],
+            mc_fog: [0.08, 1.0, 0.85, 0.0],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -1852,6 +1864,10 @@ impl World3DRenderer {
             water: Default::default(),
             mc_env: [0.0; 4],
             mc_fx: [0.0; 4],
+            mc_sky: [10.6, 1.0, 0.0, 0.0],
+            mc_sun_pos: [0.0, 1.0, 0.0, 1.0],
+            mc_light_col: [1.0, 1.0, 1.0, 1.0],
+            mc_fog: [0.0; 4],
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -2732,6 +2748,22 @@ impl World3DRenderer {
 
     pub fn reload_mc_shaderpacks(&mut self) {
         self.mc_shaderpacks.reload_external();
+    }
+
+    pub fn mc_env(&self) -> &crate::render::mc_shaderpack::McEnvironmentState {
+        self.mc_shaderpacks.env()
+    }
+
+    pub fn mc_env_mut(&mut self) -> &mut crate::render::mc_shaderpack::McEnvironmentState {
+        self.mc_shaderpacks.env_mut()
+    }
+
+    pub fn advance_mc_env(&mut self, now_secs: f64) {
+        self.mc_shaderpacks.advance_env(now_secs);
+    }
+
+    pub fn reset_mc_env(&mut self) {
+        self.mc_shaderpacks.reset_env();
     }
 
     pub fn unit_muzzle_calibration(
@@ -3652,7 +3684,10 @@ impl World3DRenderer {
         let sun_frustum = Frustum3D::from_view_proj(matrix);
         let light = Camera3DUniform { view_proj: matrix.to_cols_array_2d(), ..*camera };
         queue.write_buffer(&self.shadows.camera, 0, bytemuck::bytes_of(&light));
-        if tile_atlas.is_some() && self.terrain_cache.is_some() && camera.sky_params[2] > 0.28 {
+        if tile_atlas.is_some()
+            && self.terrain_cache.is_some()
+            && (camera.sky_params[2] > 0.28 || camera.mc_fx[3] > 0.5)
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tactical sun shadows"),
                 color_attachments: &[],
@@ -4035,6 +4070,7 @@ impl World3DRenderer {
 
         // 6b. Minecraft Shaderpack Post-Processing Pass (Bloom, Godrays, Weather, Tonemap, Grading)
         if mc_enabled {
+            let cel = self.mc_shaderpacks.env().compute_celestial(self.mc_shaderpacks.active());
             self.mc_post.execute(
                 queue,
                 encoder,
@@ -4043,7 +4079,13 @@ impl World3DRenderer {
                 Mat4::from_cols_array_2d(&camera.view_proj),
                 camera.sun_dir,
                 camera.sky_params[0],
+                camera.mc_env[3],
+                camera.mc_fx[0],
                 camera.mc_fx[2],
+                camera.mc_sky,
+                camera.mc_sun_pos,
+                camera.mc_light_col,
+                cel.fog_tint,
                 self.mc_shaderpacks.active(),
             );
         }
@@ -7558,6 +7600,10 @@ mod tests {
                 water: Default::default(),
                 mc_env: [0.0; 4],
                 mc_fx: [0.0; 4],
+                mc_sky: [10.6, 1.0, 0.0, 0.0],
+                mc_sun_pos: [-0.54, 0.78, 0.24, 0.78],
+                mc_light_col: [1.0, 0.96, 0.90, 1.0],
+                mc_fog: [0.0; 4],
             };
             let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
             let mut medium = mesh.lod1.take();
@@ -7678,6 +7724,10 @@ mod tests {
             water: Default::default(),
             mc_env: [0.0; 4],
             mc_fx: [0.0; 4],
+            mc_sky: [10.6, 1.0, 0.0, 0.0],
+            mc_sun_pos: [-0.54, 0.78, 0.24, 0.78],
+            mc_light_col: [1.0, 0.96, 0.90, 1.0],
+            mc_fog: [0.0; 4],
         };
         let mut frames = Vec::new();
         let rigs = [

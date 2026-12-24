@@ -1825,13 +1825,20 @@ pub(super) fn render_3d_tactical_pass(
         "LUNAR" => 4.0,
         _ => 0.0,
     };
+    world_3d.advance_mc_env(now_secs);
     let mc_pack = world_3d.active_mc_shaderpack();
-    let sun_dir = mc_pack.apply_sun_rotation(sun_dir);
+    let mc_env_state = world_3d.mc_env();
+    let cel = mc_env_state.compute_celestial(mc_pack);
+    let sun_dir = if mc_pack.enabled {
+        cel.light_dir
+    } else {
+        mc_pack.apply_sun_rotation(sun_dir)
+    };
     let ambient = sim_pres.map_or(1.0, |rt| {
         (rt.simulation.session().lighting().current_ambient() as f32 / 100.0).clamp(0.0, 1.5)
     });
     let ambient = if mc_pack.enabled {
-        (ambient * mc_pack.ambient_boost).clamp(0.0, 1.65)
+        cel.sky_ambient
     } else {
         ambient
     };
@@ -1844,7 +1851,8 @@ pub(super) fn render_3d_tactical_pass(
     };
     let shadow_focus = (focus, radius);
     let mc_enabled_f = if mc_pack.enabled { 1.0 } else { 0.0 };
-    let weather_kind = mc_pack.weather;
+    let weather_kind = mc_env_state.weather;
+    let weather_intensity = mc_env_state.weather_intensity;
     let wetness = if mc_pack.enabled
         && matches!(
             weather_kind,
@@ -1852,19 +1860,19 @@ pub(super) fn render_3d_tactical_pass(
                 | crate::render::mc_shaderpack::McWeatherKind::Storm
         )
     {
-        mc_pack.weather_intensity
+        weather_intensity
     } else {
         0.0
     };
     let lightning_flash = if mc_pack.enabled
         && weather_kind == crate::render::mc_shaderpack::McWeatherKind::Storm
-        && mc_pack.weather_intensity > 0.1
+        && weather_intensity > 0.1
     {
         // Periodic double-pulse thunder flash
         let cycle = (now_secs % 6.7) as f32;
         let p1 = ((cycle - 0.12).abs() / 0.10).clamp(0.0, 1.0);
         let p2 = ((cycle - 0.34).abs() / 0.14).clamp(0.0, 1.0);
-        ((1.0 - p1).powi(3) + 0.75 * (1.0 - p2).powi(3)).min(1.0) * mc_pack.weather_intensity
+        ((1.0 - p1).powi(3) + 0.75 * (1.0 - p2).powi(3)).min(1.0) * weather_intensity
     } else {
         0.0
     };
@@ -1875,10 +1883,34 @@ pub(super) fn render_3d_tactical_pass(
         weather_kind.as_f32(),
     ];
     let mc_fx = [
-        mc_pack.weather_intensity,
+        weather_intensity,
         wetness,
         lightning_flash,
         mc_enabled_f,
+    ];
+    let mc_sky = [
+        mc_env_state.time_of_day_hours,
+        cel.daylight,
+        cel.twilight,
+        mc_pack.style_id(),
+    ];
+    let mc_sun_pos = [
+        cel.true_sun_dir[0],
+        cel.true_sun_dir[1],
+        cel.true_sun_dir[2],
+        cel.sun_elevation,
+    ];
+    let mc_light_col = [
+        cel.key_light_rgb[0],
+        cel.key_light_rgb[1],
+        cel.key_light_rgb[2],
+        cel.key_light_strength,
+    ];
+    let mc_fog = [
+        mc_pack.fog_density,
+        1.0,
+        mc_env_state.puddle_strength,
+        wetness,
     ];
     let mut cam_uniform = Camera3DUniform {
         view_proj: view_proj.to_cols_array_2d(),
@@ -1893,6 +1925,10 @@ pub(super) fn render_3d_tactical_pass(
         water: Default::default(),
         mc_env,
         mc_fx,
+        mc_sky,
+        mc_sun_pos,
+        mc_light_col,
+        mc_fog,
     };
     cam_uniform.water.eye = _eye.extend(1.0).to_array();
 

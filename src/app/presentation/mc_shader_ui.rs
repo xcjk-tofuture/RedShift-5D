@@ -1,17 +1,20 @@
 //! Standalone in-game Minecraft shaderpack settings page (`F8` to toggle,
 //! `Shift+F8` to quick-cycle packs, `Esc` to close).
 //!
-//! Styled after the Iris / OptiFine Shaders screen: left column lists all
-//! built-in presets and imported `shaderpacks/` packs; right column offers
-//! live sliders and toggles for volumetric clouds, water reflections, foliage
-//! wind sway, weather system (Clear / Rain / Storm / Snow), bloom, light
-//! shafts, atmospheric fog, sharpening, exposure, contrast, saturation, and
-//! tone-mapping curve.
+//! Styled after the Iris / OptiFine Shaders screen and Blender world lighting
+//! rig: left column lists all built-in presets, imported `shaderpacks/` packs,
+//! and one-click time-of-day & weather buttons; right column offers live
+//! sliders and toggles for the full 24h day-night cycle, auto time flow,
+//! weather intensity, ground rain puddles, volumetric clouds, water
+//! reflections, foliage wind sway, bloom, light shafts, atmospheric fog,
+//! sharpening, exposure, contrast, saturation, and tone-mapping curve.
 
 use crate::app::AppState;
 use crate::render::batch::SpriteInstance;
 use crate::render::bit_font::TextRaster;
-use crate::render::mc_shaderpack::McShaderpackConfig;
+use crate::render::mc_shaderpack::{
+    McEnvironmentState, McShaderpackConfig, McTimePhase, McWeatherKind,
+};
 use crate::render::shell_text::ScissorRect;
 use winit::event::MouseButton;
 
@@ -31,8 +34,11 @@ impl Rect {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlId {
-    WeatherKind,
+    TimeAuto,
+    TimeOfDay,
+    TimeSpeed,
     WeatherIntensity,
+    PuddleStrength,
     CloudDensity,
     WaterReflect,
     FoliageWind,
@@ -47,9 +53,12 @@ enum ControlId {
 }
 
 impl ControlId {
-    const ALL: [Self; 13] = [
-        Self::WeatherKind,
+    const ALL: [Self; 16] = [
+        Self::TimeAuto,
+        Self::TimeOfDay,
+        Self::TimeSpeed,
         Self::WeatherIntensity,
+        Self::PuddleStrength,
         Self::CloudDensity,
         Self::WaterReflect,
         Self::FoliageWind,
@@ -65,8 +74,11 @@ impl ControlId {
 
     fn label(self) -> &'static str {
         match self {
-            Self::WeatherKind => "天气系统",
+            Self::TimeAuto => "时间模式",
+            Self::TimeOfDay => "昼夜时间",
+            Self::TimeSpeed => "流逝速度",
             Self::WeatherIntensity => "天气强度",
+            Self::PuddleStrength => "地面水洼",
             Self::CloudDensity => "体积云密度",
             Self::WaterReflect => "水面反射",
             Self::FoliageWind => "树叶晃动",
@@ -83,7 +95,10 @@ impl ControlId {
 
     fn slider_range(self) -> Option<(f32, f32)> {
         match self {
+            Self::TimeOfDay => Some((0.0, 24.0)),
+            Self::TimeSpeed => Some((0.05, 2.5)),
             Self::WeatherIntensity => Some((0.0, 1.0)),
+            Self::PuddleStrength => Some((0.0, 1.0)),
             Self::CloudDensity => Some((0.0, 1.0)),
             Self::WaterReflect => Some((0.5, 2.0)),
             Self::FoliageWind => Some((0.0, 2.0)),
@@ -94,13 +109,16 @@ impl ControlId {
             Self::Exposure => Some((0.60, 1.80)),
             Self::Contrast => Some((0.80, 1.45)),
             Self::Saturation => Some((0.60, 1.60)),
-            Self::WeatherKind | Self::Tonemap => None,
+            Self::TimeAuto | Self::Tonemap => None,
         }
     }
 
-    fn value_f32(self, p: &McShaderpackConfig) -> f32 {
+    fn value_f32(self, p: &McShaderpackConfig, env: &McEnvironmentState) -> f32 {
         match self {
-            Self::WeatherIntensity => p.weather_intensity,
+            Self::TimeOfDay => env.time_of_day_hours,
+            Self::TimeSpeed => env.time_cycle_speed,
+            Self::WeatherIntensity => env.weather_intensity,
+            Self::PuddleStrength => env.puddle_strength,
             Self::CloudDensity => p.cloud_density,
             Self::WaterReflect => p.water_reflect_boost,
             Self::FoliageWind => p.foliage_wind,
@@ -123,17 +141,34 @@ impl ControlId {
             Self::Exposure => p.exposure,
             Self::Contrast => p.contrast,
             Self::Saturation => p.saturation,
-            Self::WeatherKind | Self::Tonemap => 0.0,
+            Self::TimeAuto | Self::Tonemap => 0.0,
         }
     }
 
-    fn apply_norm(self, p: &mut McShaderpackConfig, norm: f32) {
+    fn apply_norm(self, p: &mut McShaderpackConfig, env: &mut McEnvironmentState, norm: f32) {
         let Some((lo, hi)) = self.slider_range() else {
             return;
         };
         let v = lo + (hi - lo) * norm.clamp(0.0, 1.0);
         match self {
-            Self::WeatherIntensity => p.weather_intensity = v,
+            Self::TimeOfDay => {
+                env.time_of_day_hours = v.rem_euclid(24.0);
+                env.auto_time_cycle = false;
+                env.sanitize();
+            }
+            Self::TimeSpeed => {
+                env.time_cycle_speed = v;
+                env.sanitize();
+            }
+            Self::WeatherIntensity => {
+                env.weather_intensity = v;
+                p.weather_intensity = v;
+                env.sanitize();
+            }
+            Self::PuddleStrength => {
+                env.puddle_strength = v;
+                env.sanitize();
+            }
             Self::CloudDensity => p.cloud_density = v,
             Self::WaterReflect => p.water_reflect_boost = v,
             Self::FoliageWind => p.foliage_wind = v,
@@ -150,19 +185,27 @@ impl ControlId {
             Self::Exposure => p.exposure = v,
             Self::Contrast => p.contrast = v,
             Self::Saturation => p.saturation = v,
-            Self::WeatherKind | Self::Tonemap => {}
+            Self::TimeAuto | Self::Tonemap => {}
         }
         p.sanitize();
     }
 
-    fn display_value(self, p: &McShaderpackConfig) -> String {
+    fn display_value(self, p: &McShaderpackConfig, env: &McEnvironmentState) -> String {
         match self {
-            Self::WeatherKind => p.weather.label().to_string(),
+            Self::TimeAuto => {
+                if env.auto_time_cycle {
+                    "自动流逝".to_string()
+                } else {
+                    "固定时间".to_string()
+                }
+            }
+            Self::TimeOfDay => env.formatted_time(),
+            Self::TimeSpeed => format!("{:.2}h/s", env.time_cycle_speed),
             Self::Tonemap => p.tonemap.label().to_string(),
             Self::Exposure | Self::Contrast | Self::Saturation => {
-                format!("{:.2}", self.value_f32(p))
+                format!("{:.2}", self.value_f32(p, env))
             }
-            _ => format!("{}%", (self.value_f32(p) * 100.0).round() as i32),
+            _ => format!("{}%", (self.value_f32(p, env) * 100.0).round() as i32),
         }
     }
 }
@@ -173,12 +216,23 @@ struct Layout {
     btn_reset: Rect,
     btn_close: Rect,
     pack_rects: Vec<(usize, Rect)>,
-    controls: Vec<(ControlId, Rect, Rect)>, // (id, row_rect, track_rect)
+    phase_header_y: f32,
+    phase_btns: [(McTimePhase, Rect); 4],
+    weather_header_y: f32,
+    weather_btns: [(McWeatherKind, Rect); 4],
+    controls: Vec<(ControlId, Rect, Rect)>,
     unit: f32,
     line: f32,
     pad: f32,
     left_w: f32,
 }
+
+const WEATHERS: [McWeatherKind; 4] = [
+    McWeatherKind::Clear,
+    McWeatherKind::Rain,
+    McWeatherKind::Storm,
+    McWeatherKind::Snow,
+];
 
 fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
     let gpu = &state.renderer.gpu;
@@ -187,15 +241,15 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
     let [left, top] = raster.point([vx as f32, vy as f32]);
     let w = (vw as f32 * raster.scale).min(gpu.config.width as f32 - left);
     let h = (vh as f32 * raster.scale).min(gpu.config.height as f32 - top);
-    if w < 320.0 || h < 260.0 {
+    if w < 320.0 || h < 280.0 {
         return None;
     }
-    let panel_w = (w * 0.72).clamp(480.0, 820.0).min(w - 20.0).round();
+    let panel_w = (w * 0.78).clamp(520.0, 900.0).min(w - 18.0).round();
     let rows = ControlId::ALL.len() as f32;
-    let line = ((h * 0.78) / (rows + 3.2)).clamp(22.0, 34.0).round();
-    let unit = (line / 28.0).max(0.75);
-    let pad = (14.0 * unit).round();
-    let panel_h = (line * (rows + 2.8) + pad).min(h - 24.0).round();
+    let line = ((h * 0.84) / (rows + 2.8)).clamp(20.0, 31.0).round();
+    let unit = (line / 26.0).max(0.72);
+    let pad = (13.0 * unit).round();
+    let panel_h = (line * (rows + 2.55) + pad).min(h - 18.0).round();
     let px = (left + (w - panel_w) * 0.5).round();
     let py = (top + (h - panel_h) * 0.5).round();
     let panel = Rect {
@@ -205,9 +259,9 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
         h: panel_h,
     };
 
-    let btn_w = (62.0 * unit).round();
-    let btn_h = (line * 0.80).round();
-    let btn_y = (py + pad * 0.55).round();
+    let btn_w = (60.0 * unit).round();
+    let btn_h = (line * 0.84).round();
+    let btn_y = (py + pad * 0.5).round();
     let btn_close = Rect {
         x: px + panel_w - pad - btn_w,
         y: btn_y,
@@ -215,21 +269,24 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
         h: btn_h,
     };
     let btn_reset = Rect {
-        x: btn_close.x - btn_w - 8.0 * unit,
+        x: btn_close.x - btn_w - 7.0 * unit,
         y: btn_y,
         w: btn_w,
         h: btn_h,
     };
     let btn_reload = Rect {
-        x: btn_reset.x - btn_w - 8.0 * unit,
+        x: btn_reset.x - btn_w - 7.0 * unit,
         y: btn_y,
         w: btn_w,
         h: btn_h,
     };
 
-    let body_y = py + line * 1.45;
-    let left_w = (panel_w * 0.34).clamp(175.0, 265.0).round();
-    let max_packs = ((panel_h - line * 2.2) / (line * 1.12)).floor().max(1.0) as usize;
+    let body_y = py + line * 1.42;
+    let left_w = (panel_w * 0.34).clamp(180.0, 285.0).round();
+    let inner_lw = left_w - pad * 1.4;
+    let bottom_zone_h = line * 5.7;
+    let pack_area_h = (panel_h - line * 2.4 - bottom_zone_h).max(line * 2.0);
+    let max_packs = (pack_area_h / (line * 1.08)).floor().max(1.0) as usize;
     let visible_packs = pack_count.min(max_packs);
     let mut pack_rects = Vec::with_capacity(visible_packs);
     for i in 0..visible_packs {
@@ -237,17 +294,48 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
             i,
             Rect {
                 x: px + pad,
-                y: body_y + (i as f32) * line * 1.12,
-                w: left_w - pad * 1.2,
-                h: line * 0.96,
+                y: body_y + (i as f32) * line * 1.08,
+                w: inner_lw,
+                h: line * 0.94,
             },
         ));
     }
 
+    // Bottom-left quick grids: Time phases + Weather presets
+    let weather_y = py + panel_h - line * 2.75;
+    let weather_header_y = weather_y - line * 0.52;
+    let phase_y = weather_header_y - line * 1.72;
+    let phase_header_y = phase_y - line * 0.52;
+    let gap = 6.0 * unit;
+    let chip_w = ((inner_lw - gap) * 0.5).floor();
+    let chip_h = (line * 0.88).round();
+    let grid_btn = |idx: usize, base_y: f32| {
+        let col = (idx % 2) as f32;
+        let row = (idx / 2) as f32;
+        Rect {
+            x: px + pad + col * (chip_w + gap),
+            y: base_y + row * (chip_h + gap * 0.65),
+            w: chip_w,
+            h: chip_h,
+        }
+    };
+    let phase_btns = [
+        (McTimePhase::ALL[0], grid_btn(0, phase_y)),
+        (McTimePhase::ALL[1], grid_btn(1, phase_y)),
+        (McTimePhase::ALL[2], grid_btn(2, phase_y)),
+        (McTimePhase::ALL[3], grid_btn(3, phase_y)),
+    ];
+    let weather_btns = [
+        (WEATHERS[0], grid_btn(0, weather_y)),
+        (WEATHERS[1], grid_btn(1, weather_y)),
+        (WEATHERS[2], grid_btn(2, weather_y)),
+        (WEATHERS[3], grid_btn(3, weather_y)),
+    ];
+
     let rx = px + left_w + pad;
     let rw = panel_w - left_w - pad * 2.0;
-    let label_w = (96.0 * unit).round();
-    let val_w = (62.0 * unit).round();
+    let label_w = (94.0 * unit).round();
+    let val_w = (96.0 * unit).round();
     let track_x = rx + label_w;
     let track_w = (rw - label_w - val_w).max(60.0);
     let mut controls = Vec::with_capacity(ControlId::ALL.len());
@@ -276,6 +364,10 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
         btn_reset,
         btn_close,
         pack_rects,
+        phase_header_y,
+        phase_btns,
+        weather_header_y,
+        weather_btns,
         controls,
         unit,
         line,
@@ -344,8 +436,9 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
     if layout.btn_reset.contains(mx, my) {
         if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
             world_3d.reset_active_mc_shaderpack();
+            world_3d.reset_mc_env();
         }
-        crate::app::input::messages::post_selection_navigation_text(state, "已重置当前光影参数");
+        crate::app::input::messages::post_selection_navigation_text(state, "已重置光影、时间与天气");
         state.platform.window.request_redraw();
         return true;
     }
@@ -370,11 +463,32 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             return true;
         }
     }
+    for (phase, r) in layout.phase_btns {
+        if r.contains(mx, my) {
+            if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                world_3d.mc_env_mut().set_phase(phase);
+            }
+            state.platform.window.request_redraw();
+            return true;
+        }
+    }
+    for (weather, r) in layout.weather_btns {
+        if r.contains(mx, my) {
+            if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                world_3d.mc_env_mut().weather = weather;
+                world_3d.active_mc_shaderpack_mut().weather = weather;
+            }
+            state.platform.window.request_redraw();
+            return true;
+        }
+    }
     for (row_idx, (id, row_r, track_r)) in layout.controls.iter().enumerate() {
         if id.slider_range().is_some() && (track_r.contains(mx, my) || row_r.contains(mx, my)) {
             let norm = ((mx - track_r.x) / track_r.w.max(1.0)).clamp(0.0, 1.0);
             if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-                id.apply_norm(world_3d.active_mc_shaderpack_mut(), norm);
+                let mut env = world_3d.mc_env().clone();
+                id.apply_norm(world_3d.active_mc_shaderpack_mut(), &mut env, norm);
+                *world_3d.mc_env_mut() = env;
             }
             state.match_state.input.camera_3d.mc_shader_drag_row = Some(row_idx);
             state.platform.window.request_redraw();
@@ -382,10 +496,15 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
         }
         if row_r.contains(mx, my) {
             if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-                let p = world_3d.active_mc_shaderpack_mut();
                 match id {
-                    ControlId::WeatherKind => p.weather = p.weather.next(),
-                    ControlId::Tonemap => p.tonemap = p.tonemap.next(),
+                    ControlId::TimeAuto => {
+                        let e = world_3d.mc_env_mut();
+                        e.auto_time_cycle = !e.auto_time_cycle;
+                    }
+                    ControlId::Tonemap => {
+                        let p = world_3d.active_mc_shaderpack_mut();
+                        p.tonemap = p.tonemap.next();
+                    }
                     _ => {}
                 }
             }
@@ -393,7 +512,6 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             return true;
         }
     }
-    // Consume clicks anywhere on the panel so they never fire/order units behind it.
     layout.panel.contains(mx, my)
 }
 
@@ -419,13 +537,15 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     let [mx, _] = cursor_native_px(state);
     let norm = ((mx - track_r.x) / track_r.w.max(1.0)).clamp(0.0, 1.0);
     if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-        id.apply_norm(world_3d.active_mc_shaderpack_mut(), norm);
+        let mut env = world_3d.mc_env().clone();
+        id.apply_norm(world_3d.active_mc_shaderpack_mut(), &mut env, norm);
+        *world_3d.mc_env_mut() = env;
     }
     state.platform.window.request_redraw();
     true
 }
 
-/// Draw the Iris/OptiFine-style MC Shaderpack settings overlay.
+/// Draw the Iris/OptiFine-style MC Shaderpack + Time/Weather settings overlay.
 pub(crate) fn draw(
     state: &mut AppState,
     encoder: &mut wgpu::CommandEncoder,
@@ -440,6 +560,7 @@ pub(crate) fn draw(
     let packs = world_3d.mc_shaderpacks().to_vec();
     let active_idx = world_3d.active_mc_shaderpack_index();
     let active = world_3d.active_mc_shaderpack().clone();
+    let env = world_3d.mc_env().clone();
     let Some(layout) = compute_layout(state, packs.len()) else {
         return;
     };
@@ -464,8 +585,8 @@ pub(crate) fn draw(
     let pad = layout.pad;
     let unit = layout.unit;
 
-    let mut shapes = Vec::with_capacity(96);
-    let mut letters = Vec::with_capacity(512);
+    let mut shapes = Vec::with_capacity(140);
+    let mut letters = Vec::with_capacity(768);
     let mut rect = |r: Rect, tint: [f32; 3], alpha: f32| {
         shapes.push(SpriteInstance {
             position: [r.x.round(), r.y.round()],
@@ -491,7 +612,7 @@ pub(crate) fn draw(
     };
 
     // Panel backdrop + glowing top border
-    rect(layout.panel, [0.03, 0.055, 0.085], 0.92);
+    rect(layout.panel, [0.025, 0.050, 0.080], 0.92);
     rect(
         Rect {
             x: layout.panel.x,
@@ -502,17 +623,15 @@ pub(crate) fn draw(
         accent,
         1.0,
     );
-    // Title
     let title_mid = layout.panel.y + line * 0.68;
     label(
-        "MC 光影配置  (F8 关闭 · Shift+F8 快切)",
+        "MC 光影与天气系统  (F8 关闭 · Shift+F8 快切)",
         layout.panel.x + pad,
         title_mid,
         layout.btn_reload.x - layout.panel.x - pad * 1.5,
-        0.60,
+        0.58,
         plain,
     );
-    // Header buttons
     for (r, text, tint) in [
         (layout.btn_reload, "重载", accent),
         (layout.btn_reset, "重置", amber),
@@ -533,7 +652,6 @@ pub(crate) fn draw(
             tint,
         );
     }
-    // Header divider + vertical split
     rect(
         Rect {
             x: layout.panel.x + pad,
@@ -549,7 +667,7 @@ pub(crate) fn draw(
             x: layout.panel.x + layout.left_w,
             y: layout.panel.y + line * 1.40,
             w: 1.0,
-            h: layout.panel.h - line * 2.25,
+            h: layout.panel.h - line * 2.15,
         },
         [0.22, 0.32, 0.40],
         1.0,
@@ -584,7 +702,98 @@ pub(crate) fn draw(
         }
         label(
             &pack.display_name,
-            r.x + 10.0 * unit,
+            r.x + 9.0 * unit,
+            r.y + r.h * 0.5,
+            r.w - 14.0 * unit,
+            0.49,
+            if selected { accent } else { plain },
+        );
+    }
+
+    // Bottom-left: quick Time-of-Day buttons
+    label(
+        "昼夜快捷切换",
+        layout.panel.x + pad,
+        layout.phase_header_y,
+        layout.left_w - pad * 1.4,
+        0.46,
+        muted,
+    );
+    let cur_phase = env.phase();
+    for (phase, r) in layout.phase_btns {
+        let selected = phase == cur_phase;
+        let hover = r.contains(mx, my);
+        rect(
+            r,
+            if selected {
+                [0.24, 0.22, 0.10]
+            } else if hover {
+                [0.13, 0.21, 0.28]
+            } else {
+                [0.07, 0.11, 0.16]
+            },
+            0.96,
+        );
+        if selected {
+            rect(
+                Rect {
+                    x: r.x,
+                    y: r.y + r.h - 2.0,
+                    w: r.w,
+                    h: 2.0,
+                },
+                amber,
+                1.0,
+            );
+        }
+        label(
+            phase.label(),
+            r.x + 12.0 * unit,
+            r.y + r.h * 0.5,
+            r.w - 16.0 * unit,
+            0.49,
+            if selected { amber } else { plain },
+        );
+    }
+
+    // Bottom-left: quick Weather buttons
+    label(
+        "天气系统",
+        layout.panel.x + pad,
+        layout.weather_header_y,
+        layout.left_w - pad * 1.4,
+        0.46,
+        muted,
+    );
+    for (weather, r) in layout.weather_btns {
+        let selected = weather == env.weather;
+        let hover = r.contains(mx, my);
+        rect(
+            r,
+            if selected {
+                [0.11, 0.30, 0.42]
+            } else if hover {
+                [0.13, 0.21, 0.28]
+            } else {
+                [0.07, 0.11, 0.16]
+            },
+            0.96,
+        );
+        if selected {
+            rect(
+                Rect {
+                    x: r.x,
+                    y: r.y + r.h - 2.0,
+                    w: r.w,
+                    h: 2.0,
+                },
+                accent,
+                1.0,
+            );
+        }
+        label(
+            weather.label(),
+            r.x + 12.0 * unit,
             r.y + r.h * 0.5,
             r.w - 16.0 * unit,
             0.49,
@@ -607,9 +816,18 @@ pub(crate) fn draw(
             0.49,
             plain,
         );
-        let val_text = id.display_value(&active);
+        let val_text = id.display_value(&active, &env);
         if let Some((lo, hi)) = id.slider_range() {
-            let norm = ((id.value_f32(&active) - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
+            let norm = ((id.value_f32(&active, &env) - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
+            let bar_col = if *id == ControlId::TimeOfDay {
+                match env.phase() {
+                    McTimePhase::Dawn | McTimePhase::Dusk => [0.96, 0.56, 0.26],
+                    McTimePhase::Night => [0.38, 0.52, 0.92],
+                    McTimePhase::Day => [0.28, 0.72, 0.94],
+                }
+            } else {
+                [0.24, 0.68, 0.88]
+            };
             rect(*track_r, [0.14, 0.20, 0.26], 0.95);
             rect(
                 Rect {
@@ -618,7 +836,7 @@ pub(crate) fn draw(
                     w: track_r.w * norm,
                     h: track_r.h,
                 },
-                [0.24, 0.68, 0.88],
+                bar_col,
                 0.95,
             );
             let knob_x = track_r.x + track_r.w * norm - 3.0;
@@ -636,7 +854,7 @@ pub(crate) fn draw(
                 &val_text,
                 track_r.x + track_r.w + 8.0 * unit,
                 mid,
-                54.0 * unit,
+                86.0 * unit,
                 0.47,
                 amber,
             );
@@ -644,12 +862,19 @@ pub(crate) fn draw(
             let pill = Rect {
                 x: track_r.x,
                 y: track_r.y - 1.0,
-                w: track_r.w + 52.0 * unit,
+                w: track_r.w + 86.0 * unit,
                 h: track_r.h + 2.0,
             };
+            let is_auto_on = *id == ControlId::TimeAuto && env.auto_time_cycle;
             rect(
                 pill,
-                if hover { [0.18, 0.36, 0.46] } else { [0.12, 0.24, 0.32] },
+                if is_auto_on {
+                    [0.14, 0.38, 0.30]
+                } else if hover {
+                    [0.18, 0.36, 0.46]
+                } else {
+                    [0.12, 0.24, 0.32]
+                },
                 0.95,
             );
             label(
@@ -658,18 +883,18 @@ pub(crate) fn draw(
                 mid,
                 pill.w - 20.0 * unit,
                 0.49,
-                accent,
+                if is_auto_on { [0.46, 0.98, 0.72] } else { accent },
             );
         }
     }
 
     // Footer hint
     label(
-        "将 MC 光影包 (.zip 或解压目录) 放入 shaderpacks/ 后点“重载”即可导入",
+        "放入 MC 光影包 (.zip 或解压目录) 至 shaderpacks/ 后点“重载” · 雨天自动启用脚底水洼倒影",
         layout.panel.x + pad,
-        layout.panel.y + layout.panel.h - line * 0.45,
+        layout.panel.y + layout.panel.h - line * 0.36,
         layout.panel.w - pad * 2.0,
-        0.44,
+        0.43,
         muted,
     );
 

@@ -88,6 +88,221 @@ impl McWeatherKind {
     }
 }
 
+/// Named phase of the 24-hour day-night cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McTimePhase {
+    Dawn,
+    #[default]
+    Day,
+    Dusk,
+    Night,
+}
+
+impl McTimePhase {
+    pub const ALL: [Self; 4] = [Self::Dawn, Self::Day, Self::Dusk, Self::Night];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dawn => "黎明",
+            Self::Day => "白天",
+            Self::Dusk => "黄昏",
+            Self::Night => "夜晚",
+        }
+    }
+
+    pub fn preset_hour(self) -> f32 {
+        match self {
+            Self::Dawn => 6.15,
+            Self::Day => 12.2,
+            Self::Dusk => 18.15,
+            Self::Night => 23.2,
+        }
+    }
+
+    pub fn from_hours(hours: f32) -> Self {
+        let h = hours.rem_euclid(24.0);
+        if (5.0..7.5).contains(&h) {
+            Self::Dawn
+        } else if (7.5..16.5).contains(&h) {
+            Self::Day
+        } else if (16.5..19.5).contains(&h) {
+            Self::Dusk
+        } else {
+            Self::Night
+        }
+    }
+}
+
+/// Derived astronomical lighting parameters for the current time of day.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McCelestialState {
+    /// True geometric solar direction (may dip below horizon `y < 0` at night).
+    pub true_sun_dir: [f32; 4],
+    /// Safe shadow-casting / shading key light direction (Sun by day, Moon by night).
+    pub light_dir: [f32; 4],
+    pub sun_elevation: f32,
+    pub daylight: f32,
+    pub twilight: f32,
+    pub key_light_rgb: [f32; 3],
+    pub key_light_strength: f32,
+    pub sky_ambient: f32,
+    pub fog_tint: [f32; 3],
+}
+
+/// Shared world environment state (persists across shaderpack switches, just like
+/// Minecraft Iris/OptiFine & Blender world lighting rigs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct McEnvironmentState {
+    /// Time of day in hours (`0.0..24.0`).
+    pub time_of_day_hours: f32,
+    /// When true, time smoothly advances each rendered frame.
+    pub auto_time_cycle: bool,
+    /// Cycle speed in in-game hours per real-time second.
+    pub time_cycle_speed: f32,
+    pub weather: McWeatherKind,
+    pub weather_intensity: f32,
+    /// Rain puddle ground mirror strength (`0.0..=1.0`).
+    pub puddle_strength: f32,
+    last_advance_secs: Option<f64>,
+}
+
+impl Default for McEnvironmentState {
+    fn default() -> Self {
+        Self {
+            time_of_day_hours: 10.6,
+            auto_time_cycle: false,
+            time_cycle_speed: 0.35,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.72,
+            puddle_strength: 0.88,
+            last_advance_secs: None,
+        }
+    }
+}
+
+impl McEnvironmentState {
+    pub fn sanitize(&mut self) {
+        let finite = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.time_of_day_hours = finite(self.time_of_day_hours, 10.6).rem_euclid(24.0);
+        self.time_cycle_speed = finite(self.time_cycle_speed, 0.35).clamp(0.05, 2.5);
+        self.weather_intensity = finite(self.weather_intensity, 0.72).clamp(0.0, 1.0);
+        self.puddle_strength = finite(self.puddle_strength, 0.88).clamp(0.0, 1.0);
+    }
+
+    pub fn phase(&self) -> McTimePhase {
+        McTimePhase::from_hours(self.time_of_day_hours)
+    }
+
+    pub fn formatted_time(&self) -> String {
+        let h_wrapped = self.time_of_day_hours.rem_euclid(24.0);
+        let hh = h_wrapped.floor() as u32;
+        let mm = ((h_wrapped - hh as f32) * 60.0).floor().clamp(0.0, 59.0) as u32;
+        format!("{hh:02}:{mm:02} · {}", self.phase().label())
+    }
+
+    pub fn set_phase(&mut self, phase: McTimePhase) {
+        self.time_of_day_hours = phase.preset_hour();
+        self.auto_time_cycle = false;
+    }
+
+    /// Advance the day-night clock when `auto_time_cycle` is enabled.
+    pub fn advance(&mut self, now_secs: f64) {
+        let prev = self.last_advance_secs.replace(now_secs);
+        if !self.auto_time_cycle {
+            return;
+        }
+        if let Some(last) = prev {
+            let dt = (now_secs - last).clamp(0.0, 0.25) as f32;
+            self.time_of_day_hours =
+                (self.time_of_day_hours + dt * self.time_cycle_speed).rem_euclid(24.0);
+        }
+    }
+
+    /// Compute physical solar/lunar arc, color temperature, and atmospheric fog tint.
+    pub fn compute_celestial(&self, pack: &McShaderpackConfig) -> McCelestialState {
+        let h = self.time_of_day_hours.rem_euclid(24.0);
+        // 6:00 sunrise (angle 0), 12:00 zenith (pi/2), 18:00 sunset (pi), 24:00 nadir (-pi/2)
+        let sun_angle = ((h - 6.0) / 24.0) * std::f32::consts::TAU;
+        let tilt = (pack.sun_path_rotation_deg * 0.55).to_radians();
+        let (ts, tc) = tilt.sin_cos();
+
+        let sx = sun_angle.cos();
+        let sy = sun_angle.sin() * tc;
+        let sz = sun_angle.sin() * ts - 0.34;
+        let slen = (sx * sx + sy * sy + sz * sz).sqrt().max(1e-4);
+        let true_sun = [sx / slen, sy / slen, sz / slen];
+        let sun_el = true_sun[1];
+
+        let smoothstep = |e0: f32, e1: f32, x: f32| {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+        };
+
+        let daylight = smoothstep(-0.08, 0.28, sun_el);
+        let twilight = (1.0 - ((sun_el - 0.04).abs() / 0.28).clamp(0.0, 1.0)).powi(2);
+
+        // Key light uses Sun during day, opposite Moon arc at night (kept elevated for clean shadows).
+        let raw_light = if sun_el >= -0.02 {
+            true_sun
+        } else {
+            [-true_sun[0], -true_sun[1], -true_sun[2]]
+        };
+        let lx = raw_light[0];
+        let ly = raw_light[1].max(0.24);
+        let lz = raw_light[2];
+        let llen = (lx * lx + ly * ly + lz * lz).sqrt().max(1e-4);
+        let light_dir = [lx / llen, ly / llen, lz / llen, 0.0];
+
+        // Color temperature progression
+        let day_col = [1.0, 0.96, 0.90];
+        let dusk_col = [1.0, 0.56, 0.28];
+        let night_col = [0.56, 0.70, 1.0];
+        let mut key_rgb = lerp3(night_col, day_col, daylight);
+        key_rgb = lerp3(key_rgb, dusk_col, twilight * 0.85);
+
+        let rain_dim = if matches!(self.weather, McWeatherKind::Rain | McWeatherKind::Storm) {
+            self.weather_intensity
+                * if self.weather == McWeatherKind::Storm {
+                    0.56
+                } else {
+                    0.34
+                }
+        } else {
+            0.0
+        };
+        let overcast_col = lerp3([0.36, 0.44, 0.58], [0.68, 0.75, 0.86], daylight);
+        key_rgb = lerp3(key_rgb, overcast_col, rain_dim * 0.72);
+
+        let key_strength = lerp(0.55, 1.18, daylight) * (1.0 - rain_dim * 0.42);
+        let sky_ambient = lerp(0.32, 0.98, daylight) * pack.ambient_boost;
+
+        // Atmospheric fog tint shifts vividly with time of day and weather
+        let day_fog = pack.fog_color;
+        let dusk_fog = [0.92, 0.58, 0.42];
+        let night_fog = [0.09, 0.14, 0.26];
+        let mut fog_tint = lerp3(night_fog, day_fog, daylight);
+        fog_tint = lerp3(fog_tint, dusk_fog, twilight * 0.78);
+        let storm_fog = lerp3([0.11, 0.14, 0.20], [0.42, 0.48, 0.58], daylight);
+        fog_tint = lerp3(fog_tint, storm_fog, rain_dim * 0.85);
+
+        McCelestialState {
+            true_sun_dir: [true_sun[0], true_sun[1], true_sun[2], 0.0],
+            light_dir,
+            sun_elevation: sun_el,
+            daylight,
+            twilight,
+            key_light_rgb: key_rgb,
+            key_light_strength: key_strength,
+            sky_ambient: sky_ambient.clamp(0.28, 1.65),
+            fog_tint,
+        }
+    }
+}
+
 /// Unified lighting, atmosphere, bloom, and color-grading configuration driven
 /// either by a built-in preset or an imported OptiFine/Iris shaderpack.
 #[derive(Debug, Clone, PartialEq)]
@@ -360,6 +575,25 @@ impl McShaderpackConfig {
         }
     }
 
+    /// Pack identity hint passed to WGSL shaders (`0=off, 1=bsl, 2=complementary, 3=sildurs, 4=seus`).
+    pub fn style_id(&self) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        match self.id.as_str() {
+            "bsl" => 1.0,
+            "complementary" => 2.0,
+            "sildurs" => 3.0,
+            "seus" => 4.0,
+            _ => match self.tonemap {
+                McTonemapMode::Aces => 2.0,
+                McTonemapMode::Uncharted2 => 4.0,
+                McTonemapMode::Reinhard => 3.0,
+                _ => 1.0,
+            },
+        }
+    }
+
     /// Compute a sun direction rotated by `sun_path_rotation_deg` relative to a
     /// base tactical sunlight vector.
     pub fn apply_sun_rotation(&self, base_sun: [f32; 4]) -> [f32; 4] {
@@ -381,6 +615,7 @@ impl McShaderpackConfig {
 pub struct McShaderpackStore {
     packs: Vec<McShaderpackConfig>,
     active_index: usize,
+    env: McEnvironmentState,
     roots: Vec<PathBuf>,
     last_poll_secs: f64,
     last_dir_sig: u64,
@@ -397,12 +632,29 @@ impl McShaderpackStore {
         let mut store = Self {
             packs: builtin_presets(),
             active_index: 1, // Default: BSL v8.x
+            env: McEnvironmentState::default(),
             roots,
             last_poll_secs: -10.0,
             last_dir_sig: 0,
         };
         store.reload_external();
         store
+    }
+
+    pub fn env(&self) -> &McEnvironmentState {
+        &self.env
+    }
+
+    pub fn env_mut(&mut self) -> &mut McEnvironmentState {
+        &mut self.env
+    }
+
+    pub fn advance_env(&mut self, now_secs: f64) {
+        self.env.advance(now_secs);
+    }
+
+    pub fn reset_env(&mut self) {
+        self.env = McEnvironmentState::default();
     }
 
     pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
@@ -1078,5 +1330,35 @@ mod tests {
         assert_eq!(p.exposure, 2.20);
         assert!(p.bloom_strength.is_finite());
         assert_eq!(p.saturation, 0.0);
+    }
+
+    #[test]
+    fn celestial_cycle_covers_day_dusk_and_night() {
+        let pack = McShaderpackConfig::preset_bsl();
+        let mut env = McEnvironmentState::default();
+
+        env.set_phase(McTimePhase::Day);
+        let day = env.compute_celestial(&pack);
+        assert!(day.sun_elevation > 0.5);
+        assert!(day.daylight > 0.95);
+
+        env.set_phase(McTimePhase::Dusk);
+        let dusk = env.compute_celestial(&pack);
+        assert!(dusk.twilight > 0.45);
+        assert!(dusk.key_light_rgb[0] > dusk.key_light_rgb[2]);
+
+        env.set_phase(McTimePhase::Night);
+        let night = env.compute_celestial(&pack);
+        assert!(night.sun_elevation < -0.3);
+        assert!(night.daylight < 0.05);
+        assert!(night.light_dir[1] >= 0.24);
+        assert!(night.key_light_rgb[2] > night.key_light_rgb[0]);
+
+        env.auto_time_cycle = true;
+        env.time_of_day_hours = 23.95;
+        env.time_cycle_speed = 1.0;
+        env.advance(10.0);
+        env.advance(10.2);
+        assert!(env.time_of_day_hours < 1.0);
     }
 }
