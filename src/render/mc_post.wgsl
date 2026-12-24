@@ -181,7 +181,7 @@ fn hash21(p: vec2<f32>) -> f32 {
 }
 
 fn rain_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, slant: f32, density: f32) -> f32 {
-    var p = uv * vec2<f32>(scale * 1.45, scale * 0.34);
+    var p = uv * vec2<f32>(scale * 1.95, scale * 0.28);
     p.x += p.y * slant;
     p.y -= t * speed;
     let id = floor(p);
@@ -190,10 +190,11 @@ fn rain_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, slant: f32, density
     if rnd > density {
         return 0.0;
     }
-    let x_pos = 0.25 + 0.5 * fract(rnd * 17.3);
+    let x_pos = 0.20 + 0.60 * fract(rnd * 17.3);
     let dx = abs(f.x - x_pos);
-    let streak = smoothstep(0.065, 0.0, dx) * smoothstep(0.0, 0.35, f.y) * smoothstep(1.0, 0.45, f.y);
-    return streak * (0.45 + 0.55 * fract(rnd * 9.7));
+    // Razor-thin translucent raindrops with soft vertical taper (no thick white sticks)
+    let streak = smoothstep(0.022, 0.0, dx) * smoothstep(0.0, 0.28, f.y) * smoothstep(1.0, 0.42, f.y);
+    return streak * (0.35 + 0.65 * fract(rnd * 9.7));
 }
 
 fn snow_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, density: f32) -> f32 {
@@ -307,19 +308,19 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let w_time = u.weather.x;
     if w_kind > 0.5 && w_int > 0.01 {
         if w_kind < 2.5 {
-            // Rain or Thunderstorm
+            // Rain or Thunderstorm — preserve deep contrast; never slap a milky grey wash post-tonemap
             let is_storm = w_kind > 1.5;
-            let dense = select(0.28, 0.52, is_storm) * w_int;
-            let slant = select(0.24, 0.42, is_storm);
-            let r1 = rain_layer(in.uv, w_time, 26.0, 11.5, slant, dense);
-            let r2 = rain_layer(in.uv + vec2<f32>(0.37, 0.19), w_time, 42.0, 8.6, slant, dense * 0.85);
-            let r3 = rain_layer(in.uv + vec2<f32>(0.71, 0.53), w_time, 64.0, 6.2, slant, dense * 0.7);
-            let mist = select(0.08, 0.17, is_storm) * w_int;
-            col = mix(col, vec3<f32>(0.36, 0.44, 0.54), mist);
-            let rain_col = vec3<f32>(0.74, 0.84, 0.96) + vec3<f32>(0.4, 0.5, 0.7) * w_flash;
-            col += rain_col * (r1 * 0.30 + r2 * 0.22 + r3 * 0.14);
+            let dense = select(0.24, 0.42, is_storm) * w_int;
+            let slant = select(0.18, 0.32, is_storm);
+            let r1 = rain_layer(in.uv, w_time, 28.0, 12.0, slant, dense);
+            let r2 = rain_layer(in.uv + vec2<f32>(0.37, 0.19), w_time, 48.0, 9.0, slant, dense * 0.85);
+            let r3 = rain_layer(in.uv + vec2<f32>(0.71, 0.53), w_time, 76.0, 6.4, slant, dense * 0.72);
+            let cool_mul = mix(1.0, 0.90, w_int * select(0.5, 0.9, is_storm));
+            col *= vec3<f32>(cool_mul * 0.95, cool_mul * 0.98, 1.0);
+            let rain_col = vec3<f32>(0.68, 0.80, 0.96) + vec3<f32>(0.35, 0.48, 0.72) * w_flash;
+            col += rain_col * (r1 * 0.18 + r2 * 0.12 + r3 * 0.08);
             if w_flash > 0.01 {
-                col += vec3<f32>(0.35, 0.42, 0.62) * w_flash * 0.28;
+                col += vec3<f32>(0.26, 0.36, 0.56) * w_flash * 0.09;
             }
         } else {
             // Snow

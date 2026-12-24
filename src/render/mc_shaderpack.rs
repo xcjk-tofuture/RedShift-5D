@@ -163,6 +163,14 @@ pub struct McEnvironmentState {
     pub weather_intensity: f32,
     /// Rain puddle ground mirror strength (`0.0..=1.0`).
     pub puddle_strength: f32,
+    /// Night sky aurora borealis ribbon intensity (`0.0..=1.0`).
+    pub aurora_strength: f32,
+    /// Night sky Milky Way nebula band intensity (`0.0..=1.0`).
+    pub milkyway_strength: f32,
+    /// Shooting stars / meteors toggle in the night sky.
+    pub meteor_enabled: bool,
+    /// Procedural terrain micro-relief & grass/cliff bump strength (`0.0..=1.5`).
+    pub terrain_relief: f32,
     last_advance_secs: Option<f64>,
 }
 
@@ -175,6 +183,10 @@ impl Default for McEnvironmentState {
             weather: McWeatherKind::Clear,
             weather_intensity: 0.72,
             puddle_strength: 0.88,
+            aurora_strength: 0.85,
+            milkyway_strength: 0.90,
+            meteor_enabled: true,
+            terrain_relief: 0.95,
             last_advance_secs: None,
         }
     }
@@ -187,6 +199,9 @@ impl McEnvironmentState {
         self.time_cycle_speed = finite(self.time_cycle_speed, 0.35).clamp(0.05, 2.5);
         self.weather_intensity = finite(self.weather_intensity, 0.72).clamp(0.0, 1.0);
         self.puddle_strength = finite(self.puddle_strength, 0.88).clamp(0.0, 1.0);
+        self.aurora_strength = finite(self.aurora_strength, 0.85).clamp(0.0, 1.0);
+        self.milkyway_strength = finite(self.milkyway_strength, 0.90).clamp(0.0, 1.0);
+        self.terrain_relief = finite(self.terrain_relief, 0.95).clamp(0.0, 1.5);
     }
 
     pub fn phase(&self) -> McTimePhase {

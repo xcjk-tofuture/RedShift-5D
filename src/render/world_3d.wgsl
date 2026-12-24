@@ -34,6 +34,7 @@ struct Camera3DUniform {
     mc_sun_pos: vec4<f32>, // xyz = true solar dir (negative y at night), w = sun_elevation
     mc_light_col: vec4<f32>, // rgb = active key light color (sun/moon), w = key light strength
     mc_fog: vec4<f32>, // x = fog_density, y = water_clarity, z = puddle_strength, w = wetness_ripple
+    mc_wonders: vec4<f32>, // x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera3DUniform;
@@ -110,36 +111,46 @@ fn mc_hash31(p: vec3<f32>) -> f32 {
     return fract((q.x + q.y) * q.z);
 }
 
+fn mc_ign(ray: vec3<f32>) -> f32 {
+    // Stable pseudo-blue-noise jitter in direction space (eliminates volumetric cloud slice banding)
+    let p = vec2<f32>(atan2(ray.z, ray.x) * 430.0, ray.y * 520.0);
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
 fn mc_starfield_and_milkyway(ray: vec3<f32>, night_vis: f32, time_secs: f32) -> vec3<f32> {
     if night_vis <= 0.005 || ray.y <= -0.02 {
         return vec3<f32>(0.0);
     }
-    let horizon_fade = smoothstep(0.0, 0.24, max(ray.y, 0.0));
+    let horizon_fade = smoothstep(0.0, 0.22, max(ray.y, 0.0));
     var out_col = vec3<f32>(0.0);
 
-    // Tilted Milky Way nebula band across the night sky
-    let mw_axis = normalize(vec3<f32>(0.42, 0.62, -0.66));
-    let plane_d = abs(dot(ray, mw_axis));
-    let band = exp(-plane_d * plane_d * 18.0);
-    let mw_uv = vec2<f32>(atan2(ray.z, ray.x) * 2.2, ray.y * 3.6 + dot(ray, mw_axis) * 2.5);
-    let dust = sky_fbm(mw_uv * 2.1 + vec2<f32>(4.2, 8.7));
-    let core = smoothstep(0.28, 0.78, dust) * band;
-    let mw_col = mix(vec3<f32>(0.14, 0.19, 0.36), vec3<f32>(0.42, 0.36, 0.56), dust);
-    out_col += mw_col * core * 0.42;
+    // Rich tilted Milky Way nebula band (controllable via Milky Way slider)
+    let mw_str = cam.mc_wonders.y;
+    if mw_str > 0.01 {
+        let mw_axis = normalize(vec3<f32>(0.36, 0.58, -0.73));
+        let plane_d = abs(dot(ray, mw_axis));
+        let band = exp(-plane_d * plane_d * 14.0);
+        let mw_uv = vec2<f32>(atan2(ray.z, ray.x) * 2.4, ray.y * 3.8 + dot(ray, mw_axis) * 2.6);
+        let dust = sky_fbm(mw_uv * 2.0 + vec2<f32>(4.2, 8.7));
+        let rift = sky_fbm(mw_uv * 4.2 + vec2<f32>(-2.1, 3.9));
+        let core = smoothstep(0.24, 0.78, dust) * (0.48 + 0.52 * smoothstep(0.28, 0.74, rift)) * band;
+        let mw_col = mix(vec3<f32>(0.18, 0.28, 0.62), vec3<f32>(0.68, 0.46, 0.82), dust);
+        out_col += mw_col * core * (0.72 * mw_str);
+    }
 
-    // Primary crisp colored stars (blue-white / pure white / warm amber)
+    // Primary crisp colored stars (blue-white / pure white / warm gold)
     let p1 = ray * 165.0;
     let id1 = floor(p1);
     let f1 = fract(p1) - 0.5;
     let r1 = mc_hash31(id1);
-    if r1 > 0.962 {
+    if r1 > 0.958 {
         let off = (vec3<f32>(fract(r1 * 19.3), fract(r1 * 37.7), fract(r1 * 71.1)) - 0.5) * 0.52;
         let d = length(f1 - off);
-        let tw = 0.68 + 0.32 * sin(time_secs * (1.8 + fract(r1 * 11.3) * 2.8) + r1 * 41.0);
-        let star_mask = smoothstep(0.24, 0.03, d);
+        let tw = 0.65 + 0.35 * sin(time_secs * (1.8 + fract(r1 * 11.3) * 2.8) + r1 * 41.0);
+        let star_mask = smoothstep(0.25, 0.03, d);
         let temp = fract(r1 * 13.9);
-        let s_col = mix(vec3<f32>(0.68, 0.82, 1.0), vec3<f32>(1.0, 0.86, 0.66), smoothstep(0.3, 0.85, temp));
-        out_col += s_col * star_mask * tw * (0.9 + 1.4 * smoothstep(0.962, 0.998, r1));
+        let s_col = mix(vec3<f32>(0.68, 0.84, 1.0), vec3<f32>(1.0, 0.86, 0.64), smoothstep(0.3, 0.85, temp));
+        out_col += s_col * star_mask * tw * (1.0 + 1.5 * smoothstep(0.958, 0.998, r1));
     }
 
     // Secondary fine dense background starfield
@@ -147,12 +158,79 @@ fn mc_starfield_and_milkyway(ray: vec3<f32>, night_vis: f32, time_secs: f32) -> 
     let id2 = floor(p2);
     let f2 = fract(p2) - 0.5;
     let r2 = mc_hash31(id2 + vec3<f32>(19.1, 7.3, 3.7));
-    if r2 > 0.955 {
+    if r2 > 0.950 {
         let d2 = length(f2);
-        out_col += vec3<f32>(0.76, 0.84, 1.0) * smoothstep(0.28, 0.04, d2) * 0.52;
+        out_col += vec3<f32>(0.78, 0.86, 1.0) * smoothstep(0.28, 0.04, d2) * 0.62;
     }
 
     return out_col * horizon_fade * night_vis;
+}
+
+fn mc_aurora(ray: vec3<f32>, night_vis: f32, rain_dim: f32, time_secs: f32) -> vec3<f32> {
+    let str = cam.mc_wonders.x;
+    let vis = night_vis * str * max(1.0 - rain_dim * 1.45, 0.0);
+    if vis <= 0.01 || ray.y <= 0.03 {
+        return vec3<f32>(0.0);
+    }
+    let h = max(ray.y, 0.03);
+    var acc = vec3<f32>(0.0);
+    let az_base = vec2<f32>(ray.x, ray.z) / (h + 0.22);
+    for (var i = 0; i < 4; i = i + 1) {
+        let fi = f32(i);
+        let alt_band = 0.22 + fi * 0.14;
+        let flow = vec2<f32>(time_secs * (0.045 + fi * 0.012), -time_secs * 0.02);
+        let wave = sin(az_base.x * (1.8 + fi * 0.5) + time_secs * 0.35 + fi * 2.1) * 0.38
+            + cos(az_base.y * 1.4 - time_secs * 0.28) * 0.24;
+        let curtain_coord = vec2<f32>(az_base.x * 1.45 + wave, az_base.y * 1.2) + flow;
+        let ridge = abs(fract(curtain_coord.x * 0.28 + fi * 0.31) - 0.5);
+        let curtain = exp(-ridge * ridge * 22.0);
+        let rays = 0.55 + 0.45 * sky_noise(vec2<f32>(curtain_coord.x * 6.0, h * 1.4 + fi * 3.0));
+        let vert = smoothstep(0.08, alt_band + 0.04, h) * (1.0 - smoothstep(alt_band + 0.08, 0.90, h));
+        let grad = smoothstep(0.10, 0.56, h);
+        // Bottom bright emerald-green -> mid cyan -> upper magenta-violet
+        let a_col = mix(
+            mix(vec3<f32>(0.10, 0.96, 0.54), vec3<f32>(0.14, 0.72, 1.0), grad),
+            vec3<f32>(0.62, 0.24, 0.94),
+            smoothstep(0.46, 0.84, h),
+        );
+        acc += a_col * curtain * rays * vert * (0.28 - fi * 0.03);
+    }
+    return acc * vis;
+}
+
+fn mc_meteors(ray: vec3<f32>, night_vis: f32, rain_dim: f32, time_secs: f32) -> vec3<f32> {
+    if cam.mc_wonders.z < 0.5 || night_vis <= 0.05 || rain_dim > 0.5 || ray.y <= 0.08 {
+        return vec3<f32>(0.0);
+    }
+    var glow = vec3<f32>(0.0);
+    // Two staggered repeating shooting star tracks so a crisp meteor streaks across regularly
+    for (var m = 0; m < 2; m = m + 1) {
+        let fm = f32(m);
+        let period = 5.4 + fm * 2.1;
+        let slot = floor(time_secs / period + fm * 0.53);
+        let phase = fract(time_secs / period + fm * 0.53);
+        if phase > 0.34 { continue; }
+        let t = phase / 0.34;
+        let seed = mc_hash31(vec3<f32>(slot, fm * 13.7, 7.3));
+        let start = normalize(vec3<f32>((seed - 0.5) * 1.4, 0.52 + fract(seed * 7.1) * 0.30, -0.82 - fract(seed * 3.7) * 0.25));
+        let end = normalize(start + vec3<f32>(0.42 - fract(seed * 19.3) * 0.84, -0.34, 0.08));
+        let head = normalize(mix(start, end, t));
+        let tail_start = normalize(mix(start, end, max(t - 0.26, 0.0)));
+        let seg = head - tail_start;
+        let seg_len = max(length(seg), 0.0001);
+        let s_dir = seg / seg_len;
+        let proj = clamp(dot(ray - tail_start, s_dir), 0.0, seg_len);
+        let closest = tail_start + s_dir * proj;
+        let dist = length(ray - closest);
+        let along = proj / seg_len;
+        let width = mix(0.0012, 0.0052, along);
+        let streak = exp(-dist * dist / (width * width)) * along * along;
+        let head_flare = exp(-length(ray - head) * 145.0) * 1.8;
+        let fade = smoothstep(0.0, 0.14, t) * (1.0 - smoothstep(0.75, 1.0, t));
+        let m_col = mix(vec3<f32>(0.46, 0.84, 1.0), vec3<f32>(1.0, 0.96, 0.86), along);
+        glow += m_col * (streak * 1.15 + head_flare) * fade;
+    }
+    return glow * night_vis * (1.0 - rain_dim);
 }
 
 fn mc_moon_disc(ray: vec3<f32>, moon_dir: vec3<f32>, night_vis: f32, rain_dim: f32) -> vec3<f32> {
@@ -196,25 +274,42 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     let flash = cam.mc_fx.z;
     let night_vis = clamp(1.0 - daylight * 1.05 - twilight * 0.35, 0.0, 1.0);
 
-    // Pack-specific sky palettes (BSL airy / Complementary crisp / Sildur's warm vivid / SEUS cinematic)
-    var day_zen = vec3<f32>(0.12, 0.38, 0.82);
-    var day_hor = vec3<f32>(0.68, 0.84, 0.98);
+    // Pack-specific sky palettes (dramatically distinct across BSL / Complementary / Sildur's / SEUS)
+    var day_zen = vec3<f32>(0.16, 0.44, 0.86);
+    var day_hor = vec3<f32>(0.74, 0.87, 0.97);
+    var dusk_zen = vec3<f32>(0.16, 0.22, 0.48);
+    var dusk_hor = vec3<f32>(1.00, 0.56, 0.28);
+    var dusk_anti = vec3<f32>(0.48, 0.36, 0.62);
+    var night_zen = vec3<f32>(0.015, 0.028, 0.082);
+    var night_hor = vec3<f32>(0.075, 0.125, 0.245);
     if pack_id > 1.5 && pack_id < 2.5 {
-        day_zen = vec3<f32>(0.09, 0.36, 0.88);
-        day_hor = vec3<f32>(0.62, 0.86, 1.00);
+        // Complementary: crisp electric sapphire sky & crystal turquoise horizon
+        day_zen = vec3<f32>(0.06, 0.34, 0.92);
+        day_hor = vec3<f32>(0.54, 0.88, 1.00);
+        dusk_zen = vec3<f32>(0.09, 0.18, 0.52);
+        dusk_hor = vec3<f32>(1.00, 0.64, 0.34);
+        dusk_anti = vec3<f32>(0.26, 0.42, 0.68);
+        night_zen = vec3<f32>(0.010, 0.032, 0.095);
+        night_hor = vec3<f32>(0.065, 0.16, 0.30);
     } else if pack_id > 2.5 && pack_id < 3.5 {
-        day_zen = vec3<f32>(0.14, 0.42, 0.86);
-        day_hor = vec3<f32>(0.88, 0.84, 0.78);
+        // Sildur's Vibrant: intense tropical blue + blazing crimson-magenta golden hour
+        day_zen = vec3<f32>(0.10, 0.46, 0.90);
+        day_hor = vec3<f32>(0.96, 0.88, 0.72);
+        dusk_zen = vec3<f32>(0.28, 0.12, 0.44);
+        dusk_hor = vec3<f32>(1.00, 0.38, 0.16);
+        dusk_anti = vec3<f32>(0.72, 0.24, 0.46);
+        night_zen = vec3<f32>(0.025, 0.018, 0.090);
+        night_hor = vec3<f32>(0.14, 0.09, 0.26);
     } else if pack_id > 3.5 {
-        day_zen = vec3<f32>(0.10, 0.28, 0.68);
-        day_hor = vec3<f32>(0.64, 0.76, 0.90);
+        // SEUS Renewed: moody cinematic desaturated steel-blue
+        day_zen = vec3<f32>(0.12, 0.28, 0.58);
+        day_hor = vec3<f32>(0.62, 0.72, 0.84);
+        dusk_zen = vec3<f32>(0.10, 0.13, 0.26);
+        dusk_hor = vec3<f32>(0.88, 0.46, 0.28);
+        dusk_anti = vec3<f32>(0.24, 0.26, 0.38);
+        night_zen = vec3<f32>(0.010, 0.018, 0.048);
+        night_hor = vec3<f32>(0.045, 0.072, 0.135);
     }
-
-    let dusk_zen = vec3<f32>(0.13, 0.17, 0.42);
-    let dusk_hor = vec3<f32>(1.00, 0.48, 0.22);
-    let dusk_anti = vec3<f32>(0.42, 0.30, 0.56);
-    let night_zen = vec3<f32>(0.012, 0.022, 0.068);
-    let night_hor = vec3<f32>(0.065, 0.105, 0.215);
 
     let day_sky = mix(day_hor, day_zen, pow(height, 0.54));
     let sun_az_factor = pow(max(dot(normalize(vec3<f32>(ray.x, 0.0, ray.z) + vec3<f32>(0.0001, 0.0, 0.0)), normalize(vec3<f32>(true_sun.x, 0.0, true_sun.z) + vec3<f32>(0.0001, 0.0, 0.0))), 0.0), 2.2);
@@ -242,69 +337,86 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         sky += sun_tint * (halo + disc);
     }
 
-    // Shaderpack Moon + Milky Way + colored twinkling stars
+    // Shaderpack Moon + Milky Way + Aurora Borealis + Shooting Stars + colored twinkling stars
     if cloud_steps > 0 {
         if !lunar {
             sky += mc_starfield_and_milkyway(ray, night_vis * (1.0 - rain_dim * 1.3), t_secs);
+            sky += mc_aurora(ray, night_vis, rain_dim, t_secs);
+            sky += mc_meteors(ray, night_vis, rain_dim, t_secs);
             sky += mc_moon_disc(ray, moon_dir, clamp(night_vis + (1.0 - daylight) * 0.35, 0.0, 1.0), rain_dim);
         } else {
             sky += mc_starfield_and_milkyway(ray, 1.0, t_secs);
+            sky += mc_meteors(ray, 1.0, 0.0, t_secs);
         }
     }
 
-    // Layered 3D Volumetric Cumulus + High Cirrus clouds (12 steps sky, 6 steps reflections, 0 fog)
+    // Jittered 3D Volumetric Cumulus + High Cirrus clouds (IGN dither kills horizontal slice banding!)
     if cloud_steps > 0 && elev > 0.012 && !lunar && cam.mc_env.x > 0.01 {
         let weather_cov = select(0.0, cam.mc_fx.x * select(0.18, 0.34, is_storm), is_rain || cam.mc_env.w > 2.5);
-        let coverage = clamp(0.30 + cam.mc_env.x * 0.42 + weather_cov, 0.0, 0.92);
+        // Clear nights open the sky wider so Milky Way, Aurora, and Meteors shine through!
+        let night_clear = select(0.0, -0.18 * night_vis, !is_rain && cam.mc_env.w < 2.5);
+        let coverage = clamp(0.28 + cam.mc_env.x * 0.40 + weather_cov + night_clear, 0.08, 0.92);
         let active_light = normalize(select(moon_dir, true_sun, cam.mc_sun_pos.w >= -0.02));
         let l_dot = max(dot(ray, active_light), 0.0);
-        let hg = (1.0 - 0.55 * 0.55) / max(pow(1.0 + 0.55 * 0.55 - 2.0 * 0.55 * l_dot, 1.5), 0.14);
+        let hg = (1.0 - 0.56 * 0.56) / max(pow(1.0 + 0.56 * 0.56 - 2.0 * 0.56 * l_dot, 1.5), 0.14);
         let wind = vec2<f32>(0.024, 0.009) * t_secs * (1.0 + cam.mc_fx.x * select(0.0, 0.95, cam.mc_env.w > 0.5));
         let inv_y = 1.0 / (height + 0.125);
 
         let top_day = vec3<f32>(1.00, 0.99, 0.97);
-        let bot_day = vec3<f32>(0.54, 0.64, 0.78);
-        let top_dusk = vec3<f32>(1.00, 0.72, 0.44);
-        let bot_dusk = vec3<f32>(0.42, 0.25, 0.34);
-        let top_night = vec3<f32>(0.24, 0.31, 0.46);
-        let bot_night = vec3<f32>(0.06, 0.08, 0.15);
+        let bot_day = vec3<f32>(0.54, 0.66, 0.82);
+        var top_dusk = vec3<f32>(1.00, 0.72, 0.42);
+        var bot_dusk = vec3<f32>(0.48, 0.28, 0.36);
+        if pack_id > 2.5 && pack_id < 3.5 {
+            top_dusk = vec3<f32>(1.00, 0.58, 0.28);
+            bot_dusk = vec3<f32>(0.56, 0.18, 0.34);
+        } else if pack_id > 3.5 {
+            top_dusk = vec3<f32>(0.90, 0.66, 0.48);
+            bot_dusk = vec3<f32>(0.24, 0.22, 0.32);
+        }
+        let top_night = vec3<f32>(0.24, 0.34, 0.54);
+        let bot_night = vec3<f32>(0.06, 0.09, 0.18);
 
         var c_top = mix(top_night, top_day, daylight);
         var c_bot = mix(bot_night, bot_day, daylight);
-        c_top = mix(c_top, top_dusk, twilight * 0.88);
-        c_bot = mix(c_bot, bot_dusk, twilight * 0.86);
+        c_top = mix(c_top, top_dusk, twilight * 0.90);
+        c_bot = mix(c_bot, bot_dusk, twilight * 0.88);
 
-        let storm_top = mix(vec3<f32>(0.16, 0.19, 0.26), vec3<f32>(0.42, 0.47, 0.56), daylight);
-        let storm_bot = mix(vec3<f32>(0.05, 0.06, 0.10), vec3<f32>(0.17, 0.20, 0.28), daylight);
+        let storm_top = mix(vec3<f32>(0.14, 0.19, 0.30), vec3<f32>(0.26, 0.32, 0.42), daylight);
+        let storm_bot = mix(vec3<f32>(0.06, 0.09, 0.15), vec3<f32>(0.10, 0.13, 0.20), daylight);
         c_top = mix(c_top, storm_top, rain_dim * 0.90);
-        c_bot = mix(c_bot, storm_bot, rain_dim * 0.92);
+        c_bot = mix(c_bot, storm_bot, rain_dim * 0.90);
 
         let silver_tint = mix(
-            mix(vec3<f32>(0.54, 0.68, 1.0), vec3<f32>(1.0, 0.93, 0.78), daylight),
-            vec3<f32>(1.0, 0.54, 0.22),
-            twilight * 0.85,
+            mix(vec3<f32>(0.54, 0.72, 1.0), vec3<f32>(1.0, 0.93, 0.78), daylight),
+            vec3<f32>(1.0, 0.52, 0.18),
+            twilight * 0.88,
         );
 
         var cloud_acc = vec3<f32>(0.0);
         var trans = 1.0;
         let thresh = 1.0 - coverage;
-        let steps_f = f32(cloud_steps);
-        let alpha_gain = select(0.76, 0.60, cloud_steps >= 10);
-        for (var s = 0; s < cloud_steps; s = s + 1) {
-            let h_frac = (f32(s) + 0.5) / steps_f;
-            let alt = 0.80 + h_frac * 0.58;
-            let uv = ray.xz * (alt * inv_y) * 1.12 + wind + vec2<f32>(3.7, 7.2);
-            let n_raw = sky_fbm(uv);
-            let shape = smoothstep(0.0, 0.22, h_frac) * (1.0 - smoothstep(0.55, 1.0, h_frac));
-            let dens = smoothstep(thresh, thresh + 0.26, n_raw) * shape;
-            if dens > 0.003 {
-                let l_uv = uv + active_light.xz * 0.14;
-                let occ = smoothstep(thresh, thresh + 0.28, sky_fbm(l_uv));
-                let direct_lit = exp(-occ * 1.45);
-                var lit_c = mix(c_bot, c_top, clamp(h_frac * 0.62 + direct_lit * 0.58, 0.0, 1.0));
-                let silver = silver_tint * clamp(hg * 0.18, 0.0, 0.72) * direct_lit * (1.0 - rain_dim * 0.78);
-                // Dramatic thunderstorm internal lightning glow illuminating cloud bellies
-                let bolt = vec3<f32>(0.72, 0.84, 1.0) * flash * (1.15 - h_frac * 0.65);
+        let eff_steps = select(cloud_steps, 16, cloud_steps >= 10);
+        let steps_f = f32(eff_steps);
+        let jitter = mc_ign(ray);
+        let alpha_gain = select(0.72, 0.52, eff_steps >= 12);
+        for (var s = 0; s < eff_steps; s = s + 1) {
+            let h_frac = (f32(s) + jitter) / steps_f;
+            let alt = 0.82 + h_frac * 0.52;
+            let uv = ray.xz * (alt * inv_y) * 1.15 + wind + vec2<f32>(3.7, 7.2);
+            let n_base = sky_fbm(uv);
+            let n_detail = sky_noise(uv * 3.1 - wind * 1.4);
+            let n_raw = n_base * 0.84 + n_detail * 0.16;
+            let shape = smoothstep(0.0, 0.16, h_frac) * (1.0 - smoothstep(0.46, 1.0, h_frac));
+            // Crisp sculpted cumulus edges (no blurry cotton blobs)
+            let dens = smoothstep(thresh, thresh + 0.18, n_raw) * shape;
+            if dens > 0.004 {
+                let l_uv = uv + active_light.xz * 0.16;
+                let occ = smoothstep(thresh, thresh + 0.22, sky_fbm(l_uv));
+                let direct_lit = exp(-occ * 1.65);
+                var lit_c = mix(c_bot, c_top, clamp(h_frac * 0.58 + direct_lit * 0.64, 0.0, 1.0));
+                let silver = silver_tint * clamp(hg * 0.22, 0.0, 0.82) * direct_lit * (1.0 - rain_dim * 0.78);
+                // Thunderstorm internal lightning illuminating cloud bellies (dramatic contrast, not full-screen wash)
+                let bolt = vec3<f32>(0.72, 0.86, 1.0) * flash * (0.72 - h_frac * 0.45) * rain_dim;
                 lit_c += silver + bolt;
                 let alpha = clamp(dens * alpha_gain, 0.0, 0.88);
                 cloud_acc += trans * lit_c * alpha;
@@ -314,17 +426,17 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         }
         // Subtle high-altitude wispy cirrus layer
         let cirrus_uv = ray.xz * (1.95 * inv_y) + wind * 0.45 + vec2<f32>(11.2, -4.6);
-        let cirrus = smoothstep(0.58, 0.88, sky_fbm(cirrus_uv)) * 0.20 * (1.0 - rain_dim) * trans;
+        let cirrus = smoothstep(0.60, 0.90, sky_fbm(cirrus_uv)) * 0.16 * (1.0 - rain_dim) * trans;
         let cirrus_col = mix(c_top, silver_tint, 0.35);
         cloud_acc += cirrus_col * cirrus;
         trans *= 1.0 - cirrus;
 
-        let horiz_fade = smoothstep(0.012, 0.20, height);
+        let horiz_fade = smoothstep(0.012, 0.18, height);
         sky = mix(sky, cloud_acc + sky * trans, horiz_fade);
     }
 
     if flash > 0.01 {
-        sky += vec3<f32>(0.52, 0.66, 0.94) * flash * 0.48;
+        sky += vec3<f32>(0.38, 0.52, 0.78) * flash * 0.16;
     }
     sky *= 1.0 - 0.38 * smoothstep(0.0, 0.48, -elev);
     return clamp(sky, vec3<f32>(0.0), vec3<f32>(1.6));
@@ -368,19 +480,19 @@ fn mc_relight(
     let wet = select(0.0, cam.mc_fx.y, is_rain);
     let flash = cam.mc_fx.z;
 
-    // Sky/ground hemisphere ambient so shadows take cool sky color instead of flat grey
-    var sky_amb = mix(vec3<f32>(0.16, 0.24, 0.44), vec3<f32>(0.44, 0.58, 0.80), daylight);
-    sky_amb = mix(sky_amb, vec3<f32>(0.54, 0.34, 0.46), twilight * 0.65);
-    let gnd_amb = mix(vec3<f32>(0.08, 0.10, 0.16), vec3<f32>(0.24, 0.22, 0.19), daylight);
+    // Sky/ground hemisphere ambient so shadows stay luminous & readable (never pitch black at dusk/night)
+    var sky_amb = mix(vec3<f32>(0.24, 0.34, 0.58), vec3<f32>(0.48, 0.60, 0.82), daylight);
+    sky_amb = mix(sky_amb, vec3<f32>(0.68, 0.44, 0.52), twilight * 0.72);
+    let gnd_amb = mix(vec3<f32>(0.12, 0.16, 0.26), vec3<f32>(0.28, 0.26, 0.22), daylight);
     let hemi = mix(gnd_amb, sky_amb, n.y * 0.5 + 0.5);
 
     let ndotl = max(dot(n, key_dir), 0.0);
-    let direct_vis = 1.0 - shadow_occ * select(0.76, 0.84, is_terrain);
-    let direct = key_col * (ndotl * direct_vis) * select(0.95, 0.88, is_terrain);
-    let flash_fill = vec3<f32>(0.58, 0.72, 1.0) * flash * 0.52 * (0.45 + 0.55 * max(n.y, 0.0));
+    let direct_vis = 1.0 - shadow_occ * select(0.72, 0.78, is_terrain);
+    let direct = key_col * (ndotl * direct_vis) * select(0.96, 0.92, is_terrain);
+    let flash_fill = vec3<f32>(0.54, 0.70, 1.0) * flash * 0.32 * (0.45 + 0.55 * max(n.y, 0.0));
 
-    // Subtle lift keeps units crisp and readable even at midnight (BSL / Complementary moonlight balance)
-    let amb_mul = select(1.06, 0.90, is_terrain) * (1.0 - wet * 0.14);
+    // Balanced lift keeps units & grass richly legible at sunset and midnight
+    let amb_mul = select(1.12, 1.04, is_terrain) * (1.0 - wet * 0.10);
     var col = base_rgb * (hemi * amb_mul + direct + flash_fill);
 
     // Specular sheen + rain clearcoat + golden/moonlight grazing rim light
@@ -1086,9 +1198,46 @@ fn water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>, grain: vec3<f32>) 
     return WaterSample(mix(rgb, white, clamp(froth,0.0,0.89)),n);
 }
 
+// Procedural Terrain Micro-Relief & Height Bias (grass raised over sand, sculpted cliff strata)
+fn mc_grass_mask(c: vec3<f32>) -> f32 {
+    let g_dom = c.g - max(c.r * 1.01, c.b * 1.12);
+    return smoothstep(-0.02, 0.09, g_dom) * smoothstep(0.12, 0.28, c.g);
+}
+
+fn mc_terrain_height(p: vec2<f32>, world_y: f32, grass: f32, cliff: f32) -> f32 {
+    let clump = sky_fbm(p * 3.2 + vec2<f32>(1.7, 4.3));
+    let blade = sky_noise(p * 14.5 + vec2<f32>(-3.1, 6.2));
+    // Grass stands proud above recessed sand/dirt with lush tufted micro-bumps
+    let grass_h = 0.62 + (clump - 0.5) * 0.34 + (blade - 0.5) * 0.16;
+    // Sand / bare soil stays lower with subtle wind ripples
+    let sand_ripple = sin(p.x * 8.5 + p.y * 2.4 + clump * 3.8) * 0.045;
+    let sand_h = 0.12 + sand_ripple + (blade - 0.5) * 0.05;
+    var h = mix(sand_h, grass_h, grass);
+    // Steep cliffs receive horizontal layered rock strata + vertical fracture grooves
+    if cliff > 0.02 {
+        let strata = sin(world_y * 19.0 + sky_noise(p * 2.2) * 3.4) * 0.26;
+        let cracks = sky_fbm(vec2<f32>(p.x * 4.5 + p.y * 4.5, world_y * 6.5)) - 0.5;
+        h = mix(h, 0.45 + strata + cracks * 0.65, cliff);
+    }
+    return h;
+}
+
 @fragment
 fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(t_terrain, s_terrain, in.uv);
+    let relief_str = select(0.0, cam.mc_wonders.w, cam.mc_fx.w > 0.5);
+    var sample_uv = in.uv;
+    let pre_tex = textureSample(t_terrain, s_terrain, in.uv);
+    let base_n = normalize(in.normal);
+    let cliff_mask = smoothstep(0.86, 0.58, base_n.y);
+    let pre_grass = mc_grass_mask(pre_tex.rgb);
+    let world_pos = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
+    // Subtle parallax UV offset so raised grass edges & rocky cliffs gain true viewing-angle depth
+    if relief_str > 0.02 && !(in.water.x > 0.5) {
+        let eye_v = normalize(cam.water_eye.xyz - world_pos);
+        let h_off = (mc_terrain_height(in.world_xz, in.world_y, pre_grass, cliff_mask) - 0.30) * 0.0042 * relief_str;
+        sample_uv = clamp(in.uv - eye_v.xz * h_off, vec2<f32>(0.0), vec2<f32>(1.0));
+    }
+    let tex = textureSample(t_terrain, s_terrain, sample_uv);
     let is_key_blue = tex.r < 0.14 && tex.g < 0.16 && tex.b > 0.25 && tex.b > (tex.g * 2.1 + 0.12);
     var rgb = tex.rgb;
     if tex.a < 0.96 || is_key_blue {
@@ -1100,10 +1249,36 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             rgb = vec3<f32>(0.52, 0.56, 0.60);
         }
     }
-    var n = normalize(in.normal);
+    var n = base_n;
+    let is_water = in.water.x > 0.5 && (in.water.x < 1.5 || shore_water(tex));
+    let g_raw = mc_grass_mask(rgb);
+    let g_dx = dpdx(g_raw);
+    let g_dy = dpdy(g_raw);
+    var relief_ao = 1.0;
+    if relief_str > 0.02 && !is_water {
+        let grass = g_raw;
+        let eps = 0.055;
+        let hc = mc_terrain_height(in.world_xz, in.world_y, grass, cliff_mask);
+        let hx = mc_terrain_height(in.world_xz + vec2<f32>(eps, 0.0), in.world_y, grass, cliff_mask);
+        let hz = mc_terrain_height(in.world_xz + vec2<f32>(0.0, eps), in.world_y, grass, cliff_mask);
+        // Stronger bump on cliffs and raised grass tufts
+        let bump_gain = mix(0.75 + grass * 1.45, 2.05, cliff_mask) * relief_str;
+        let dx = (hx - hc) * bump_gain;
+        let dz = (hz - hc) * bump_gain;
+        // Exact grass-vs-sand screen-space ledge normal so grass visibly steps UP above recessed sand!
+        let ledge_n = cam.camera_right.xyz * (-g_dx * 2.4 * relief_str) + cam.camera_up.xyz * (g_dy * 2.4 * relief_str);
+        n = normalize(n + vec3<f32>(-dx, 0.0, -dz) + ledge_n);
+        // Crevice / grass-sand edge AO so raised grass & rock strata visibly pop out
+        let seam_ao = 1.0 - clamp(length(vec2<f32>(g_dx, g_dy)) * 0.85, 0.0, 0.28);
+        let micro_ao = clamp(0.78 + 0.36 * hc, 0.66, 1.12) * seam_ao;
+        relief_ao = mix(1.0, micro_ao, clamp(relief_str * (0.55 + 0.35 * max(grass, cliff_mask)), 0.0, 0.95));
+        // Grass rim highlight / cliff warm-cool mineral tint contrast
+        let rim_lift = mix(0.92, 1.10, grass * clamp(hc, 0.0, 1.0));
+        rgb *= mix(1.0, rim_lift, clamp(relief_str * 0.78, 0.0, 1.0));
+    }
     var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
     let native_water = shore_water(tex);
-    if in.water.x > 0.5 && (in.water.x < 1.5 || native_water) {
+    if is_water {
         // Use the source only for fine palette variation. A bridge or dry
         // fallback tile must never tint the water beneath its deck.
         let mean = select(vec3<f32>(66.,68.,89.),vec3<f32>(57.,59.,83.),cam.sky_params.w == 3.0);
@@ -1113,8 +1288,6 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
         styled = water.color;
         n = water.normal;
     }
-    let world_pos = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
-    let is_water = in.water.x > 0.5 && (in.water.x < 1.5 || native_water);
     let field = field_at(in.world_xz);
     if field.w == 0.0 { discard; }
     let fog = field.x * field.y;
@@ -1137,40 +1310,41 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     var ground: vec3<f32>;
     if cam.mc_fx.w > 0.5 && !is_water {
         // True Shaderpack terrain relighting (sun/moon color temp, cool sky shadows, hemisphere ambient)
-        let base_ground = rgb * in.tint;
-        ground = mc_relight(base_ground, world_pos, n, occlusion, 0.04, 24.0, true);
+        let base_ground = rgb * in.tint * relief_ao;
+        ground = mc_relight(base_ground, world_pos, n, occlusion, 0.05, 24.0, true);
 
-        // Rain puddles / wet ground mirror reflection ("雨天脚底下的水反")
+        // Crisp rain puddles / wet ground mirror reflection ("雨天脚底下的水反")
         let wet = cam.mc_fx.y;
         let puddle_str = cam.mc_fog.z;
         if wet > 0.02 && puddle_str > 0.01 {
             let eye_dir = normalize(cam.water_eye.xyz - world_pos);
-            let flat_mask = smoothstep(0.84, 0.96, n.y);
-            let p_n1 = sky_fbm(in.world_xz * 0.42 + vec2<f32>(2.1, 7.3));
-            let p_n2 = sky_noise(in.world_xz * 1.15 - vec2<f32>(5.4, 1.9));
-            let puddle = smoothstep(0.46, 0.66, p_n1 * 0.72 + p_n2 * 0.28)
-                * flat_mask * wet * puddle_str;
-            // Dampen & darken surrounding wet soil/asphalt
-            ground *= 1.0 - wet * 0.24;
+            let flat_mask = smoothstep(0.86, 0.96, base_n.y);
+            let p_n1 = sky_fbm(in.world_xz * 0.38 + vec2<f32>(2.1, 7.3));
+            let p_n2 = sky_noise(in.world_xz * 1.25 - vec2<f32>(5.4, 1.9));
+            let puddle_field = p_n1 * 0.72 + p_n2 * 0.28;
+            // Sharper organic puddle boundary so pools look like glossy water, not fuzzy white patches
+            let puddle = smoothstep(0.49, 0.57, puddle_field) * flat_mask * wet * puddle_str;
+            let damp_rim = smoothstep(0.42, 0.52, puddle_field) * flat_mask * wet;
+            // Darken wet ground & extra dampness hugging puddle rims
+            ground *= 1.0 - wet * 0.20 - damp_rim * 0.14;
             let wet_h = normalize(normalize(cam.sun_dir.xyz) + eye_dir);
-            let wet_sheen = pow(max(dot(n, wet_h), 0.0), 42.0) * wet * 0.16;
+            let wet_sheen = pow(max(dot(n, wet_h), 0.0), 48.0) * wet * 0.14;
             ground += cam.mc_light_col.rgb * wet_sheen;
 
             if puddle > 0.01 {
                 let d_eye = length(cam.water_eye.xyz - world_pos);
-                let det = 1.0 - smoothstep(10.0, 42.0, d_eye);
-                let rip = mc_raindrop_ripple(in.world_xz, cam.sky_params.x, wet, det) * 0.18;
+                let det = 1.0 - smoothstep(10.0, 44.0, d_eye);
+                let rip = mc_raindrop_ripple(in.world_xz, cam.sky_params.x, wet, det) * 0.20;
                 let pn = normalize(vec3<f32>(-rip.x, 1.0, -rip.y));
                 let refl_ray = reflect(-eye_dir, pn);
                 let sky_refl = mc_sky_radiance_ex(vec3<f32>(refl_ray.x, max(refl_ray.y, 0.03), refl_ray.z), 6);
-                let fresnel = 0.22 + 0.78 * pow(1.0 - clamp(dot(pn, eye_dir), 0.0, 1.0), 3.6);
-                let puddle_base = ground * 0.56;
-                var puddle_col = mix(puddle_base, sky_refl, clamp(fresnel * (0.68 + 0.30 * puddle_str), 0.18, 0.92));
-                // Sparkle from sun, moon, or lightning reflected directly in the puddle
+                let fresnel = 0.24 + 0.76 * pow(1.0 - clamp(dot(pn, eye_dir), 0.0, 1.0), 3.4);
+                let puddle_bed = ground * 0.38;
+                var puddle_col = mix(puddle_bed, sky_refl, clamp(fresnel * (0.76 + 0.24 * puddle_str), 0.24, 0.94));
                 let s_dot = max(dot(normalize(cam.mc_sun_pos.xyz + vec3<f32>(0.0, 0.0001, 0.0)), refl_ray), 0.0);
-                puddle_col += cam.mc_light_col.rgb * pow(s_dot, 120.0) * 0.85 * smoothstep(-0.04, 0.06, cam.mc_sun_pos.w);
-                puddle_col += vec3<f32>(0.55, 0.72, 1.0) * cam.mc_fx.z * 0.45;
-                ground = mix(ground, puddle_col, clamp(puddle * 0.92, 0.0, 0.90));
+                puddle_col += cam.mc_light_col.rgb * pow(s_dot, 130.0) * 0.95 * smoothstep(-0.04, 0.06, cam.mc_sun_pos.w);
+                puddle_col += vec3<f32>(0.46, 0.64, 1.0) * cam.mc_fx.z * 0.36;
+                ground = mix(ground, puddle_col, clamp(puddle, 0.0, 0.94));
             }
         }
     } else {

@@ -1,13 +1,11 @@
-//! Standalone in-game Minecraft shaderpack settings page (`F8` to toggle,
-//! `Shift+F8` to quick-cycle packs, `Esc` to close).
+//! Standalone in-game Minecraft shaderpack, environment, and 3D render style
+//! settings page (`F8` to toggle, `Shift+F8` to quick-cycle packs, `Esc` to close).
 //!
-//! Styled after the Iris / OptiFine Shaders screen and Blender world lighting
-//! rig: left column lists all built-in presets, imported `shaderpacks/` packs,
-//! and one-click time-of-day & weather buttons; right column offers live
-//! sliders and toggles for the full 24h day-night cycle, auto time flow,
-//! weather intensity, ground rain puddles, volumetric clouds, water
-//! reflections, foliage wind sway, bloom, light shafts, atmospheric fog,
-//! sharpening, exposure, contrast, saturation, and tone-mapping curve.
+//! Fuses the legacy `F7` `RenderStyle3D` selector together with shaderpack
+//! switching, 24h day-night cycle, weather presets, procedural terrain relief
+//! (raised grass over sand + sculpted cliffs), rain puddle mirror reflections,
+//! volumetric clouds, water reflections, foliage wind sway, and night sky
+//! wonders (Milky Way, Aurora Borealis, Shooting Stars).
 
 use crate::app::AppState;
 use crate::render::batch::SpriteInstance;
@@ -36,112 +34,99 @@ impl Rect {
 enum ControlId {
     TimeAuto,
     TimeOfDay,
-    TimeSpeed,
     WeatherIntensity,
+    TerrainRelief,
     PuddleStrength,
     CloudDensity,
     WaterReflect,
     FoliageWind,
-    BloomStrength,
-    LightShafts,
-    FogDensity,
+    MilkyWay,
+    Aurora,
+    Meteors,
+    BloomAndShafts,
     Sharpen,
     Exposure,
-    Contrast,
-    Saturation,
-    Tonemap,
+    RenderStyle3D,
 }
 
 impl ControlId {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 15] = [
         Self::TimeAuto,
         Self::TimeOfDay,
-        Self::TimeSpeed,
         Self::WeatherIntensity,
+        Self::TerrainRelief,
         Self::PuddleStrength,
         Self::CloudDensity,
         Self::WaterReflect,
         Self::FoliageWind,
-        Self::BloomStrength,
-        Self::LightShafts,
-        Self::FogDensity,
+        Self::MilkyWay,
+        Self::Aurora,
+        Self::Meteors,
+        Self::BloomAndShafts,
         Self::Sharpen,
         Self::Exposure,
-        Self::Contrast,
-        Self::Saturation,
-        Self::Tonemap,
+        Self::RenderStyle3D,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Self::TimeAuto => "时间模式",
             Self::TimeOfDay => "昼夜时间",
-            Self::TimeSpeed => "流逝速度",
             Self::WeatherIntensity => "天气强度",
+            Self::TerrainRelief => "地形凹凸",
             Self::PuddleStrength => "地面水洼",
-            Self::CloudDensity => "体积云密度",
+            Self::CloudDensity => "体积云量",
             Self::WaterReflect => "水面反射",
             Self::FoliageWind => "树叶晃动",
-            Self::BloomStrength => "Bloom 泛光",
-            Self::LightShafts => "体积光柱",
-            Self::FogDensity => "大气雾效",
+            Self::MilkyWay => "夜空银河",
+            Self::Aurora => "舞动极光",
+            Self::Meteors => "夜空流星",
+            Self::BloomAndShafts => "泛光光柱",
             Self::Sharpen => "高清锐化",
             Self::Exposure => "曝光亮度",
-            Self::Contrast => "画面对比",
-            Self::Saturation => "色彩饱和",
-            Self::Tonemap => "色调映射",
+            Self::RenderStyle3D => "3D画质风格",
         }
     }
 
     fn slider_range(self) -> Option<(f32, f32)> {
         match self {
             Self::TimeOfDay => Some((0.0, 24.0)),
-            Self::TimeSpeed => Some((0.05, 2.5)),
             Self::WeatherIntensity => Some((0.0, 1.0)),
+            Self::TerrainRelief => Some((0.0, 1.5)),
             Self::PuddleStrength => Some((0.0, 1.0)),
             Self::CloudDensity => Some((0.0, 1.0)),
             Self::WaterReflect => Some((0.5, 2.0)),
             Self::FoliageWind => Some((0.0, 2.0)),
-            Self::BloomStrength => Some((0.0, 0.65)),
-            Self::LightShafts => Some((0.0, 0.55)),
-            Self::FogDensity => Some((0.0, 0.35)),
+            Self::MilkyWay => Some((0.0, 1.0)),
+            Self::Aurora => Some((0.0, 1.0)),
+            Self::BloomAndShafts => Some((0.0, 0.65)),
             Self::Sharpen => Some((0.0, 0.65)),
             Self::Exposure => Some((0.60, 1.80)),
-            Self::Contrast => Some((0.80, 1.45)),
-            Self::Saturation => Some((0.60, 1.60)),
-            Self::TimeAuto | Self::Tonemap => None,
+            Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => None,
         }
     }
 
     fn value_f32(self, p: &McShaderpackConfig, env: &McEnvironmentState) -> f32 {
         match self {
             Self::TimeOfDay => env.time_of_day_hours,
-            Self::TimeSpeed => env.time_cycle_speed,
             Self::WeatherIntensity => env.weather_intensity,
+            Self::TerrainRelief => env.terrain_relief,
             Self::PuddleStrength => env.puddle_strength,
             Self::CloudDensity => p.cloud_density,
             Self::WaterReflect => p.water_reflect_boost,
             Self::FoliageWind => p.foliage_wind,
-            Self::BloomStrength => {
-                if p.bloom_enabled {
+            Self::MilkyWay => env.milkyway_strength,
+            Self::Aurora => env.aurora_strength,
+            Self::BloomAndShafts => {
+                if p.bloom_enabled || p.light_shafts_enabled {
                     p.bloom_strength
                 } else {
                     0.0
                 }
             }
-            Self::LightShafts => {
-                if p.light_shafts_enabled {
-                    p.light_shaft_strength
-                } else {
-                    0.0
-                }
-            }
-            Self::FogDensity => p.fog_density,
             Self::Sharpen => p.sharpen_strength,
             Self::Exposure => p.exposure,
-            Self::Contrast => p.contrast,
-            Self::Saturation => p.saturation,
-            Self::TimeAuto | Self::Tonemap => 0.0,
+            Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => 0.0,
         }
     }
 
@@ -156,13 +141,13 @@ impl ControlId {
                 env.auto_time_cycle = false;
                 env.sanitize();
             }
-            Self::TimeSpeed => {
-                env.time_cycle_speed = v;
-                env.sanitize();
-            }
             Self::WeatherIntensity => {
                 env.weather_intensity = v;
                 p.weather_intensity = v;
+                env.sanitize();
+            }
+            Self::TerrainRelief => {
+                env.terrain_relief = v;
                 env.sanitize();
             }
             Self::PuddleStrength => {
@@ -172,25 +157,34 @@ impl ControlId {
             Self::CloudDensity => p.cloud_density = v,
             Self::WaterReflect => p.water_reflect_boost = v,
             Self::FoliageWind => p.foliage_wind = v,
-            Self::BloomStrength => {
-                p.bloom_enabled = v > 0.005;
+            Self::MilkyWay => {
+                env.milkyway_strength = v;
+                env.sanitize();
+            }
+            Self::Aurora => {
+                env.aurora_strength = v;
+                env.sanitize();
+            }
+            Self::BloomAndShafts => {
+                let on = v > 0.005;
+                p.bloom_enabled = on;
+                p.light_shafts_enabled = on;
                 p.bloom_strength = v;
+                p.light_shaft_strength = (v * 0.85).clamp(0.0, 0.55);
             }
-            Self::LightShafts => {
-                p.light_shafts_enabled = v > 0.005;
-                p.light_shaft_strength = v;
-            }
-            Self::FogDensity => p.fog_density = v,
             Self::Sharpen => p.sharpen_strength = v,
             Self::Exposure => p.exposure = v,
-            Self::Contrast => p.contrast = v,
-            Self::Saturation => p.saturation = v,
-            Self::TimeAuto | Self::Tonemap => {}
+            Self::TimeAuto | Self::Meteors | Self::RenderStyle3D => {}
         }
         p.sanitize();
     }
 
-    fn display_value(self, p: &McShaderpackConfig, env: &McEnvironmentState) -> String {
+    fn display_value(
+        self,
+        p: &McShaderpackConfig,
+        env: &McEnvironmentState,
+        style_label: &str,
+    ) -> String {
         match self {
             Self::TimeAuto => {
                 if env.auto_time_cycle {
@@ -199,12 +193,16 @@ impl ControlId {
                     "固定时间".to_string()
                 }
             }
-            Self::TimeOfDay => env.formatted_time(),
-            Self::TimeSpeed => format!("{:.2}h/s", env.time_cycle_speed),
-            Self::Tonemap => p.tonemap.label().to_string(),
-            Self::Exposure | Self::Contrast | Self::Saturation => {
-                format!("{:.2}", self.value_f32(p, env))
+            Self::Meteors => {
+                if env.meteor_enabled {
+                    "开启".to_string()
+                } else {
+                    "关闭".to_string()
+                }
             }
+            Self::RenderStyle3D => style_label.to_string(),
+            Self::TimeOfDay => env.formatted_time(),
+            Self::Exposure => format!("{:.2}", self.value_f32(p, env)),
             _ => format!("{}%", (self.value_f32(p, env) * 100.0).round() as i32),
         }
     }
@@ -246,8 +244,8 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
     }
     let panel_w = (w * 0.78).clamp(520.0, 900.0).min(w - 18.0).round();
     let rows = ControlId::ALL.len() as f32;
-    let line = ((h * 0.84) / (rows + 2.8)).clamp(20.0, 31.0).round();
-    let unit = (line / 26.0).max(0.72);
+    let line = ((h * 0.84) / (rows + 2.8)).clamp(21.0, 32.0).round();
+    let unit = (line / 26.0).max(0.74);
     let pad = (13.0 * unit).round();
     let panel_h = (line * (rows + 2.55) + pad).min(h - 18.0).round();
     let px = (left + (w - panel_w) * 0.5).round();
@@ -301,7 +299,6 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
         ));
     }
 
-    // Bottom-left quick grids: Time phases + Weather presets
     let weather_y = py + panel_h - line * 2.75;
     let weather_header_y = weather_y - line * 0.52;
     let phase_y = weather_header_y - line * 1.72;
@@ -334,7 +331,7 @@ fn compute_layout(state: &AppState, pack_count: usize) -> Option<Layout> {
 
     let rx = px + left_w + pad;
     let rw = panel_w - left_w - pad * 2.0;
-    let label_w = (94.0 * unit).round();
+    let label_w = (96.0 * unit).round();
     let val_w = (96.0 * unit).round();
     let track_x = rx + label_w;
     let track_w = (rw - label_w - val_w).max(60.0);
@@ -395,7 +392,6 @@ fn cursor_native_px(state: &AppState) -> [f32; 2] {
 }
 
 /// Handle pointer button events while the shader settings page is open.
-/// Returns `true` if the event was consumed.
 pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: bool) -> bool {
     if !is_open(state) {
         state.match_state.input.camera_3d.mc_shader_drag_row = None;
@@ -438,7 +434,7 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             world_3d.reset_active_mc_shaderpack();
             world_3d.reset_mc_env();
         }
-        crate::app::input::messages::post_selection_navigation_text(state, "已重置光影、时间与天气");
+        crate::app::input::messages::post_selection_navigation_text(state, "已重置光影、天气与地形凹凸");
         state.platform.window.request_redraw();
         return true;
     }
@@ -495,18 +491,23 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             return true;
         }
         if row_r.contains(mx, my) {
-            if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
-                match id {
-                    ControlId::TimeAuto => {
+            match id {
+                ControlId::TimeAuto => {
+                    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
                         let e = world_3d.mc_env_mut();
                         e.auto_time_cycle = !e.auto_time_cycle;
                     }
-                    ControlId::Tonemap => {
-                        let p = world_3d.active_mc_shaderpack_mut();
-                        p.tonemap = p.tonemap.next();
-                    }
-                    _ => {}
                 }
+                ControlId::Meteors => {
+                    if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
+                        let e = world_3d.mc_env_mut();
+                        e.meteor_enabled = !e.meteor_enabled;
+                    }
+                }
+                ControlId::RenderStyle3D => {
+                    crate::app::input::camera_3d::cycle_render_style_3d(state);
+                }
+                _ => {}
             }
             state.platform.window.request_redraw();
             return true;
@@ -515,7 +516,7 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
     layout.panel.contains(mx, my)
 }
 
-/// Update active slider while dragging. Returns `true` if consumed.
+/// Update active slider while dragging.
 pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     if !is_open(state) {
         return false;
@@ -545,7 +546,7 @@ pub(crate) fn handle_cursor_moved(state: &mut AppState) -> bool {
     true
 }
 
-/// Draw the Iris/OptiFine-style MC Shaderpack + Time/Weather settings overlay.
+/// Draw the fused MC Shaderpack + Time/Weather + Terrain Relief + RenderStyle3D overlay.
 pub(crate) fn draw(
     state: &mut AppState,
     encoder: &mut wgpu::CommandEncoder,
@@ -561,6 +562,7 @@ pub(crate) fn draw(
     let active_idx = world_3d.active_mc_shaderpack_index();
     let active = world_3d.active_mc_shaderpack().clone();
     let env = world_3d.mc_env().clone();
+    let style_label = state.persistence.options_profile.render_style_3d.label();
     let Some(layout) = compute_layout(state, packs.len()) else {
         return;
     };
@@ -611,7 +613,6 @@ pub(crate) fn draw(
         ));
     };
 
-    // Panel backdrop + glowing top border
     rect(layout.panel, [0.025, 0.050, 0.080], 0.92);
     rect(
         Rect {
@@ -625,7 +626,7 @@ pub(crate) fn draw(
     );
     let title_mid = layout.panel.y + line * 0.68;
     label(
-        "MC 光影与天气系统  (F8 关闭 · Shift+F8 快切)",
+        "光影与画质中心  (F8 关闭 · Shift+F8 切光影)",
         layout.panel.x + pad,
         title_mid,
         layout.btn_reload.x - layout.panel.x - pad * 1.5,
@@ -673,7 +674,6 @@ pub(crate) fn draw(
         1.0,
     );
 
-    // Left column: shaderpack selector list
     for (idx, r) in &layout.pack_rects {
         let Some(pack) = packs.get(*idx) else {
             continue;
@@ -710,7 +710,6 @@ pub(crate) fn draw(
         );
     }
 
-    // Bottom-left: quick Time-of-Day buttons
     label(
         "昼夜快捷切换",
         layout.panel.x + pad,
@@ -756,7 +755,6 @@ pub(crate) fn draw(
         );
     }
 
-    // Bottom-left: quick Weather buttons
     label(
         "天气系统",
         layout.panel.x + pad,
@@ -801,7 +799,6 @@ pub(crate) fn draw(
         );
     }
 
-    // Right column: live parameter sliders & toggles
     for (id, row_r, track_r) in &layout.controls {
         let hover = row_r.contains(mx, my);
         if hover {
@@ -816,17 +813,19 @@ pub(crate) fn draw(
             0.49,
             plain,
         );
-        let val_text = id.display_value(&active, &env);
+        let val_text = id.display_value(&active, &env, &style_label);
         if let Some((lo, hi)) = id.slider_range() {
             let norm = ((id.value_f32(&active, &env) - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0);
-            let bar_col = if *id == ControlId::TimeOfDay {
-                match env.phase() {
+            let bar_col = match id {
+                ControlId::TimeOfDay => match env.phase() {
                     McTimePhase::Dawn | McTimePhase::Dusk => [0.96, 0.56, 0.26],
                     McTimePhase::Night => [0.38, 0.52, 0.92],
                     McTimePhase::Day => [0.28, 0.72, 0.94],
-                }
-            } else {
-                [0.24, 0.68, 0.88]
+                },
+                ControlId::Aurora => [0.16, 0.92, 0.62],
+                ControlId::MilkyWay => [0.64, 0.48, 0.96],
+                ControlId::TerrainRelief => [0.46, 0.84, 0.36],
+                _ => [0.24, 0.68, 0.88],
             };
             rect(*track_r, [0.14, 0.20, 0.26], 0.95);
             rect(
@@ -865,10 +864,11 @@ pub(crate) fn draw(
                 w: track_r.w + 86.0 * unit,
                 h: track_r.h + 2.0,
             };
-            let is_auto_on = *id == ControlId::TimeAuto && env.auto_time_cycle;
+            let is_on = (*id == ControlId::TimeAuto && env.auto_time_cycle)
+                || (*id == ControlId::Meteors && env.meteor_enabled);
             rect(
                 pill,
-                if is_auto_on {
+                if is_on {
                     [0.14, 0.38, 0.30]
                 } else if hover {
                     [0.18, 0.36, 0.46]
@@ -883,14 +883,13 @@ pub(crate) fn draw(
                 mid,
                 pill.w - 20.0 * unit,
                 0.49,
-                if is_auto_on { [0.46, 0.98, 0.72] } else { accent },
+                if is_on { [0.46, 0.98, 0.72] } else { accent },
             );
         }
     }
 
-    // Footer hint
     label(
-        "放入 MC 光影包 (.zip 或解压目录) 至 shaderpacks/ 后点“重载” · 雨天自动启用脚底水洼倒影",
+        "已融合原 F7 画质风格 · 含草地/悬崖凹凸置换与夜空银河/极光/流星控制",
         layout.panel.x + pad,
         layout.panel.y + layout.panel.h - line * 0.36,
         layout.panel.w - pad * 2.0,

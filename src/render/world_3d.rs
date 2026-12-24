@@ -94,6 +94,8 @@ pub struct Camera3DUniform {
     pub mc_light_col: [f32; 4],
     /// x = fog_density, y = water_clarity, z = puddle_strength, w = unused
     pub mc_fog: [f32; 4],
+    /// x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
+    pub mc_wonders: [f32; 4],
 }
 
 #[repr(C)]
@@ -1840,6 +1842,7 @@ impl World3DRenderer {
             mc_sun_pos: [0.45, 0.80, -0.38, 0.80],
             mc_light_col: [1.0, 0.96, 0.90, 1.0],
             mc_fog: [0.08, 1.0, 0.85, 0.0],
+            mc_wonders: [0.85, 0.90, 1.0, 0.95],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -1868,6 +1871,7 @@ impl World3DRenderer {
             mc_sun_pos: [0.0, 1.0, 0.0, 1.0],
             mc_light_col: [1.0, 1.0, 1.0, 1.0],
             mc_fog: [0.0; 4],
+            mc_wonders: [0.0; 4],
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -7474,6 +7478,220 @@ mod tests {
         render_asset_fixture(true);
     }
 
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn mc_shaderpack_visual_probe() {
+        use crate::render::mc_shaderpack::{McTimePhase, McWeatherKind};
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        use crate::rules::terrain_rules::LandType;
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VERA_3D_ASSETS").unwrap_or_else(|| "F:\\Vera20k3DAssets".into()),
+        );
+        let out_dir = std::path::PathBuf::from(
+            std::env::var_os("VERA_MC_PROBE_DIR")
+                .unwrap_or_else(|| "target/mc_probe".into()),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        renderer.set_custom_assets_root(Some(root.clone()));
+
+        let bytes = std::fs::read(root.join("assets_3d/TREE06.vxl")).unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
+            ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device, queue, &pal, &pal, &ramps, &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+
+        let mut grass = Vec::with_capacity(1800 * 4);
+        let mut sand = Vec::with_capacity(1800 * 4);
+        let mut water = Vec::with_capacity(1800 * 4);
+        for i in 0..1800 {
+            let v = ((i * 37) % 13) as u8;
+            grass.extend_from_slice(&[72 + v / 2, 132 + v, 56 + v / 2, 255]);
+            sand.extend_from_slice(&[194 + v / 3, 168 + v / 3, 114 + v / 3, 255]);
+            water.extend_from_slice(&[52, 68, 96, 255]);
+        }
+        let mk_tile = |rgba: Vec<u8>| crate::map::theater::TileImage {
+            width: 60, height: 30, offset_x: 0, offset_y: 0, rgba, depth: vec![0; 1800],
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device, queue, &batch,
+            &HashMap::from([
+                (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile(grass)),
+                (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile(water)),
+                (TileKey { tile_id: 2, sub_tile: 0, variant: 0 }, mk_tile(sand)),
+            ]),
+        );
+        let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+            let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+            if z < 16 {
+                c.final_tile_index = 1;
+                c.land_type = LandType::Water as u8;
+            } else if x >= 11 && x <= 19 && z >= 18 {
+                c.final_tile_index = 2;
+                c.land_type = LandType::Rough as u8;
+            } else {
+                c.final_tile_index = 0;
+                c.land_type = LandType::Clear as u8;
+            }
+            c
+        });
+        let terrain_grid = TerrainGrid {
+            cells: (0..32).flat_map(|x| (0..32).map(move |z| {
+                let is_water = z < 16;
+                let is_sand = !is_water && x >= 11 && x <= 19 && z >= 18;
+                // Add a small cliff ridge on the far left to inspect sculpted rock strata relief
+                let elev_z = if !is_water && x <= 7 && z >= 19 { 2 } else { 0 };
+                crate::map::terrain::TerrainCell {
+                    screen_x: 0., screen_y: 0.,
+                    tile_id: if is_water { 1 } else if is_sand { 2 } else { 0 },
+                    sub_tile: 0, z: elev_z, rx: x, ry: z, variant: 0,
+                    tint: [1.; 3], radar_left: [0; 3], radar_right: [0; 3],
+                }
+            })).collect(),
+            world_width: 1920.,
+            world_height: 960.,
+            origin_x: 0.,
+            origin_y: 0.,
+            bridge_middle_tiles: None,
+            deformation_tiles: vec![],
+        };
+        renderer.begin_3d_frame();
+        renderer.ensure_terrain_mesh(device, &terrain_grid, Some(&terrain), None, &atlas);
+
+        let mut draws = Vec::new();
+        for (id, x, z, row, flags) in [
+            ("GAPOWR", 12.2, 18.2, 1u32, 0x2000u32),
+            ("GACNST", 17.5, 19.2, 0u32, 0x2000u32),
+            ("TREE01", 9.6, 17.6, 0u32, 0x8000u32),
+            ("TREE06", 21.8, 17.4, 0u32, 0x8000u32),
+            ("TREE01", 23.0, 20.5, 0u32, 0x8000u32),
+        ] {
+            if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                let basis = if id.starts_with("TREE") { tree_basis(id) } else { vxl_to_world_basis() };
+                let model = Mat4::from_translation(Vec3::new(x, 0., z)) * basis;
+                for (idx, local) in limbs.into_iter().enumerate() {
+                    draws.push((
+                        VoxelMeshKey::new(id, 0, 0, idx),
+                        VoxelInstanceGpu {
+                            model: (model * local).to_cols_array_2d(),
+                            tint_alpha: [1.; 4],
+                            remap_and_pal: [row, flags],
+                            slice_params: [1., 0., 1., 0.],
+                        },
+                    ));
+                }
+            }
+        }
+        let tank_pos = Vec3::new(14.8, 0., 19.8);
+        for id in ["MTNK", "MTNKTUR", "MTNKBARL"] {
+            if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                for (idx, local) in limbs.into_iter().enumerate() {
+                    let model = Mat4::from_translation(tank_pos)
+                        * vxl_to_world_basis()
+                        * Mat4::from_rotation_z(-0.6)
+                        * local;
+                    draws.push((
+                        VoxelMeshKey::new(id, 0, 0, idx),
+                        VoxelInstanceGpu {
+                            model: model.to_cols_array_2d(),
+                            tint_alpha: [1.; 4],
+                            remap_and_pal: [1, 0x4000],
+                            slice_params: [1., 0., 1., 0.],
+                        },
+                    ));
+                }
+            }
+        }
+
+        let size = [960u32, 540u32];
+        let color = gpu.target(size, fmt);
+        let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+        let eye = Vec3::new(15.5, 2.25, 24.5);
+        let target = Vec3::new(15.5, 0.85, 8.0);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 120.) * view;
+        let inv_v = view.inverse();
+        let cam_right = inv_v.x_axis.truncate().normalize();
+        let cam_up = inv_v.y_axis.truncate().normalize();
+
+        let scenarios: [(&str, usize, McTimePhase, McWeatherKind, f32, f32); 8] = [
+            ("01_off_day.png", 0, McTimePhase::Day, McWeatherKind::Clear, 0.0, 0.0),
+            ("02_bsl_day.png", 1, McTimePhase::Day, McWeatherKind::Clear, 0.72, 0.0),
+            ("03_bsl_dusk.png", 1, McTimePhase::Dusk, McWeatherKind::Clear, 0.72, 0.0),
+            ("04_bsl_night.png", 1, McTimePhase::Night, McWeatherKind::Clear, 0.72, 0.0),
+            ("05_bsl_storm_puddles.png", 1, McTimePhase::Dusk, McWeatherKind::Storm, 0.92, 0.85),
+            ("06_complementary_day.png", 2, McTimePhase::Day, McWeatherKind::Clear, 0.72, 0.0),
+            ("07_sildurs_dusk.png", 3, McTimePhase::Dusk, McWeatherKind::Clear, 0.72, 0.0),
+            ("08_seus_night_rain.png", 4, McTimePhase::Night, McWeatherKind::Rain, 0.88, 0.0),
+        ];
+        for (fname, pack_idx, phase, weather, w_int, flash) in scenarios {
+            renderer.select_mc_shaderpack(pack_idx);
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(phase);
+                env.weather = weather;
+                env.weather_intensity = w_int;
+                env.puddle_strength = 0.95;
+            }
+            let pack = renderer.active_mc_shaderpack().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let wetness = if matches!(weather, McWeatherKind::Rain | McWeatherKind::Storm) { w_int } else { 0.0 };
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [cam_right.x, cam_right.y, cam_right.z, 0.],
+                camera_up: [cam_up.x, cam_up.y, cam_up.z, 0.],
+                sun_dir: if pack.enabled { cel.light_dir } else { [-0.54, 0.78, 0.24, 0.] },
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [1.1, 6., if pack.enabled { cel.sky_ambient } else { 1.0 }, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, weather.as_f32()],
+                mc_fx: [w_int, wetness, flash, if pack.enabled { 1.0 } else { 0.0 }],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, wetness],
+                mc_wonders: [
+                    env.aurora_strength,
+                    env.milkyway_strength,
+                    if env.meteor_enabled { 1.0 } else { 0.0 },
+                    env.terrain_relief,
+                ],
+            };
+            cam.water.eye = eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let data = gpu.finish(enc, &[read], size).remove(0);
+            let img = image::RgbaImage::from_raw(size[0], size[1], data).unwrap();
+            img.save(out_dir.join(fname)).unwrap();
+            eprintln!("Saved {}", out_dir.join(fname).display());
+        }
+    }
+
     fn render_asset_fixture(forest_bench: bool) {
         use crate::render::terrain_draw_gpu_tests::Gpu;
         use crate::rules::color_scheme::ColorSchemeEntry;
@@ -7604,6 +7822,7 @@ mod tests {
                 mc_sun_pos: [-0.54, 0.78, 0.24, 0.78],
                 mc_light_col: [1.0, 0.96, 0.90, 1.0],
                 mc_fog: [0.0; 4],
+                mc_wonders: [0.0; 4],
             };
             let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
             let mut medium = mesh.lod1.take();
@@ -7728,6 +7947,7 @@ mod tests {
             mc_sun_pos: [-0.54, 0.78, 0.24, 0.78],
             mc_light_col: [1.0, 0.96, 0.90, 1.0],
             mc_fog: [0.0; 4],
+            mc_wonders: [0.0; 4],
         };
         let mut frames = Vec::new();
         let rigs = [
