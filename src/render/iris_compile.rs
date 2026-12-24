@@ -295,10 +295,24 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         scan = after;
     }
 
+    // Rewrite bare `uniform <type> <name1>, <name2>;` lines.
     // Track lines after rewriting comments/qualifiers.
     let mut body_lines = Vec::new();
+    let mut skip_macro_cont = false;
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
+        if skip_macro_cont {
+            skip_macro_cont = trimmed.ends_with('\\');
+            continue;
+        }
+        // Strip Photon's debug `print(...)` macro whose GLSL `uint[] characters = uint[] string;`
+        // syntax is rejected by `naga::front::glsl`.
+        if trimmed.starts_with("#define print(") || trimmed.starts_with("#define print_string(") {
+            warnings.insert("stripped debug `#define print(...)` macro".into());
+            body_lines.push("#define print(string)".to_string());
+            skip_macro_cont = trimmed.ends_with('\\');
+            continue;
+        }
         if trimmed.starts_with("#version ") {
             if trimmed.contains("compatibility") {
                 warnings.insert("stripped `compatibility` profile -> `#version 450 core`".into());
@@ -464,6 +478,10 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     out.push_str("const float MC_RENDER_QUALITY = 1.0;\n");
     out.push_str("const float MC_SHADOW_QUALITY = 1.0;\n");
     out.push_str("float modf(float x, out float i) { i = trunc(x); return x - i; }\n");
+    out.push_str("bool _iris_isnan(float x) { return !(x == x); }\n");
+    out.push_str("bool _iris_isinf(float x) { return abs(x) > 3.4e38; }\n");
+    out.push_str("#undef isnan\n#define isnan _iris_isnan\n");
+    out.push_str("#undef isinf\n#define isinf _iris_isinf\n");
 
     for decl in &sampler_decls {
         out.push_str(decl);
@@ -485,6 +503,38 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         out.push_str(&format!(
             "layout(location = {k}) out vec4 _iris_frag_data_{k};\n"
         ));
+    }
+
+    // Track if fragment shader writes `layout(location = 0) out vec3 <name>;` so we wrap it
+    // cleanly into `vec4` (wgpu requires Float32x4 output for RGBA/BGRA surface targets!).
+    let mut vec3_out_name: Option<String> = None;
+    for line in &mut body_lines {
+        let t = line.trim();
+        if let Some(loc) = parse_explicit_out_loc(t)
+            && loc == 0
+            && let Some(after_out) = t.split_once(" out ").map(|(_, r)| r)
+            && let Some((ty, names)) = parse_multi_decl(after_out)
+            && ty == "vec3"
+            && let Some(&name) = names.first()
+        {
+            let name = name.to_string();
+            vec3_out_name = Some(name.clone());
+            *line = format!("vec3 {name};");
+            warnings.insert(format!("promoted `out vec3 {name}` -> `layout(location = 0) out vec4`"));
+            break;
+        }
+    }
+    if let Some(ref v3_name) = vec3_out_name {
+        out.push_str("layout(location = 0) out vec4 _iris_promoted_out0;\n");
+        for line in &mut body_lines {
+            let t = line.trim();
+            if t.starts_with("void main") && t.contains('(') {
+                *line = line.replace("void main", "void _iris_inner_main");
+                break;
+            }
+        }
+        // Only push wrapper after final_body assembly below!
+        let _ = v3_name;
     }
 
     // Hoist non-const global initializers that reference mapped uniforms (e.g. `float pw = 1.0 / viewWidth;`)
@@ -540,11 +590,11 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
         }
 
         final_body.push(line_processed);
-        if prev_depth == 0 && t.contains("void main") && t.contains('{') {
+        if prev_depth == 0 && (t.contains("void main") || t.contains("void _iris_inner_main")) && t.contains('{') {
             in_main_open = true;
         } else if prev_depth == 0 && t == "{" && final_body.len() >= 2 {
             let prev = final_body[final_body.len() - 2].trim();
-            if prev.starts_with("void main") {
+            if prev.starts_with("void main") || prev.starts_with("void _iris_inner_main") {
                 in_main_open = true;
             }
         }
@@ -568,6 +618,11 @@ fn normalize_iris_fragment_glsl(raw: &str) -> NormalizedGlsl {
     for line in final_body {
         out.push_str(&line);
         out.push('\n');
+    }
+    if let Some(ref v3_name) = vec3_out_name {
+        out.push_str(&format!(
+            "void main() {{\n    _iris_inner_main();\n    _iris_promoted_out0 = vec4({v3_name}, 1.0);\n}}\n"
+        ));
     }
 
     NormalizedGlsl {

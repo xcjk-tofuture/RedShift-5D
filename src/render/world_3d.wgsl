@@ -103,7 +103,50 @@ fn fs_skybox(in: SkyVertexOut) -> @location(0) vec4<f32> {
     let p_near = cam.inv_view_proj * vec4<f32>(in.ndc, 0.1, 1.0);
     let p_far = cam.inv_view_proj * vec4<f32>(in.ndc, 0.9, 1.0);
     let ray = normalize(p_far.xyz / p_far.w - p_near.xyz / p_near.w);
-    return vec4<f32>(srgb_decode(sky_radiance(ray)), 1.0);
+    var col = sky_radiance(ray);
+
+    // Infinite extended ocean/horizon skirt below the horizon so the playable map
+    // sits naturally inside a boundless sea/atmosphere instead of floating over a black void.
+    if ray.y < -0.002 && cam.fog_info.w < 0.5 {
+        let plane_y = cam.water_params.x;
+        let eye_y = cam.water_eye.y;
+        let dist_plane = (plane_y - eye_y) / ray.y;
+        if dist_plane > 0.0 && dist_plane < 800.0 {
+            let far_p = cam.water_eye.xz + ray.xz * dist_plane;
+            let t = cam.sky_params.x;
+            let wt = t * max(cam.mc_water.z, 0.25);
+            let wf = max(cam.mc_water.x, 0.35);
+            let fade = exp(-dist_plane * 0.011);
+            let n1 = sky_noise(far_p * (0.28 * wf) + vec2<f32>(0.22, -0.14) * wt);
+            let n2 = sky_noise(far_p * (0.62 * wf) - vec2<f32>(0.16, 0.24) * wt);
+            let ripple = (n1 * 0.6 + n2 * 0.4 - 0.5) * fade;
+            let daylight = select(
+                smoothstep(0.30, 0.95, cam.sky_params.z),
+                cam.mc_sky.y,
+                cam.mc_fx.w > 0.5,
+            );
+            let snow = cam.sky_params.w == 1.0;
+            let desert = cam.sky_params.w == 2.0;
+            var deep_sea = mix(
+                vec3<f32>(0.020, 0.045, 0.095),
+                vec3<f32>(0.095, 0.165, 0.265),
+                daylight,
+            );
+            if snow {
+                deep_sea = mix(vec3<f32>(0.05, 0.08, 0.13), vec3<f32>(0.24, 0.32, 0.40), daylight);
+            } else if desert {
+                deep_sea = mix(vec3<f32>(0.06, 0.05, 0.06), vec3<f32>(0.36, 0.30, 0.22), daylight);
+            }
+            let horiz_sky = sky_radiance(normalize(vec3<f32>(ray.x, max(abs(ray.y) * 0.18, 0.03), ray.z)));
+            // Subtle Fresnel sky reflection + wave shimmer on the outer infinite sea
+            let fres = clamp(0.18 + 0.68 * pow(1.0 - clamp(-ray.y, 0.0, 1.0), 3.0), 0.18, 0.88);
+            var ext_col = mix(deep_sea, horiz_sky, fres) + vec3<f32>(0.06, 0.09, 0.12) * ripple * (0.4 + 0.6 * daylight);
+            // Smooth atmospheric fade into exact horizon sky at far distance
+            let dist_haze = smoothstep(18.0, 195.0, dist_plane);
+            col = mix(ext_col, horiz_sky, dist_haze);
+        }
+    }
+    return vec4<f32>(srgb_decode(col), 1.0);
 }
 
 fn mc_hash31(p: vec3<f32>) -> f32 {
@@ -597,9 +640,9 @@ fn field_at(p: vec2<f32>) -> vec4<f32> {
     let step_uv = 1.0 / cam.fog_info.xy;
     let uv = p * step_uv;
     let mid = textureSampleLevel(t_fog_map, s_fog_map, uv, 0.0);
-    // Keep terrain crisp near the edge; only apply a whisper-soft fade on the outermost cells.
-    let edge = smoothstep(0.0, 0.42, mid.b);
-    let opacity = smoothstep(0.0, 0.28, mid.b);
+    // Keep playable terrain sharp; only softly feather the very outermost edge into the extended sea/horizon.
+    let edge = smoothstep(0.0, 0.28, mid.b);
+    let opacity = smoothstep(0.0, 0.22, mid.b);
     if cam.fog_info.z < 0.0 { return vec4<f32>(1.0, 1.0, edge, opacity); }
     if cell.g < 0.5 { return vec4<f32>(0.0, 0.0, edge, opacity); }
 
@@ -630,23 +673,23 @@ fn mist_color(p: vec2<f32>, rgb: vec3<f32>, field: vec4<f32>) -> vec3<f32> {
         + dark * 0.45;
     let local = mix(dark, mix(memory, rgb, field.x), field.y);
 
-    // Subtle, light atmospheric border fade matching the live horizon sky color
-    // (much gentler than the old thick edge fog so the map border no longer looks jarring).
+    // Very subtle outer-edge blend matching the live infinite horizon sea/sky color
+    // (avoids both the old thick dark border wall and jagged pale-blue edge spikes).
     let to_p = p - cam.water_eye.xz;
     let dist_xz = max(length(to_p), 0.001);
-    let horiz_dir = normalize(vec3<f32>(to_p.x, dist_xz * 0.055, to_p.y));
+    let horiz_dir = normalize(vec3<f32>(to_p.x, dist_xz * 0.04, to_p.y));
     var horizon_col: vec3<f32>;
     if cam.mc_fx.w > 0.5 {
-        horizon_col = clamp(mc_sky_radiance_ex(horiz_dir, 0), vec3<f32>(0.0), vec3<f32>(1.1));
+        horizon_col = clamp(mc_sky_radiance_ex(horiz_dir, 0), vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        var h_day = vec3<f32>(0.76, 0.84, 0.90);
-        if snow { h_day = vec3<f32>(0.84, 0.90, 0.96); }
-        if desert { h_day = vec3<f32>(0.92, 0.80, 0.64); }
-        horizon_col = mix(vec3<f32>(0.06, 0.09, 0.16), h_day, day);
+        var h_day = vec3<f32>(0.42, 0.54, 0.66);
+        if snow { h_day = vec3<f32>(0.58, 0.66, 0.76); }
+        if desert { h_day = vec3<f32>(0.68, 0.56, 0.42); }
+        horizon_col = mix(vec3<f32>(0.05, 0.08, 0.14), h_day, day);
         if lunar { horizon_col = vec3<f32>(0.015, 0.020, 0.048); }
     }
-    let border_fade = smoothstep(0.0, 1.0, clamp(field.z * 2.1, 0.0, 1.0));
-    let soft_edge_amt = (1.0 - border_fade) * 0.48;
+    let border_fade = smoothstep(0.0, 1.0, clamp(field.z * 2.8, 0.0, 1.0));
+    let soft_edge_amt = (1.0 - border_fade) * 0.28;
     return mix(local, horizon_col, soft_edge_amt);
 }
 
@@ -1055,17 +1098,22 @@ fn mc_water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample 
         let source = cam.waves[i];
         let offset = p - source.position_size.xz;
         let size = source.position_size.w;
-        let r = length(offset);
-        if r > size * 5.0 || r < 0.001 { continue; }
+        if abs(pos.y - source.position_size.y) > 0.12 || dot(offset, offset) > 64.0 * size * size {
+            continue;
+        }
+        let q = offset / max(size, 0.001);
         let dir = source.dir_phase.xy;
-        let along = dot(offset, dir);
-        let side = dot(offset, vec2<f32>(-dir.y, dir.x));
-        let behind = smoothstep(-size, size * 0.2, -along);
-        let width = size * (0.3 + max(0.0, -along) * 0.45);
-        let arm = exp(-pow((abs(side) - width) / (size * 0.55), 2.0)) * behind * exp(min(along, 0.0) / (size * 3.0));
-        let ring = exp(-pow(r - size * (0.8 + source.dir_phase.z * 0.8), 2.0) / (size * size * 0.14)) * (1.0 - source.dir_phase.z);
-        slope += normalize(offset) * (arm + ring) * 0.28;
-        froth = max(froth, (arm * 0.55 + ring * 0.65) * source.dir_phase.w);
+        let side = vec2<f32>(dir.y, -dir.x);
+        let back = -dot(q, dir);
+        let lat = dot(q, side);
+        // Delicate broken V-wake trailing the stern (matches native water; no giant white keyhole blob).
+        let phase = source.dir_phase.z * 6.283;
+        let mask = smoothstep(0.16, 0.94, back) * (1.0 - smoothstep(1.1, 4.35, back));
+        let edge = abs(lat) - 0.43 - back * 0.24 + (w1 - 0.5) * 0.28;
+        let crest = (1.0 - smoothstep(0.02, 0.30, abs(edge))) * mask;
+        slope += side * sign(lat) * crest * 0.09;
+        froth += crest * (0.10 + 0.18 * w2 + 0.06 * sin(back * 5.0 - wt * 6.0 + phase))
+            + mask * (1.0 - smoothstep(0.10, 0.80, abs(lat))) * w2 * 0.12;
     }
 
     let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));

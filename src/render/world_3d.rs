@@ -4109,11 +4109,13 @@ impl World3DRenderer {
         }
 
         // 6b. Minecraft Shaderpack Post-Processing Pass
-        // If a real unmodified Iris `.zip` / folder pack is active, compile & execute its real
-        // GLSL->WGSL `final` pass directly when available; otherwise fall back transparently to
-        // `McPostProcessor` while surfacing exact compile errors honestly in `F8`.
+        // Always run `McPostProcessor` FIRST so every F8 setting (exposure, contrast, saturation,
+        // vibrance, bloom, light shafts, sharpen, weather fog) responds instantaneously on screen.
+        // When the active real Iris `.zip` pack compiles cleanly into a verified GPU pipeline,
+        // chain its real GLSL->WGSL passes right after `McPostProcessor` onto `color_view`.
         if mc_enabled {
-            let mut ran_real_iris = false;
+            let cel = self.mc_shaderpacks.env().compute_celestial(self.mc_shaderpacks.active());
+            let mut has_iris_live = false;
             if let Some(ip) = self.mc_shaderpacks.active_iris_pack().cloned() {
                 let fmt = self.mc_post.format();
                 let rt = self
@@ -4125,44 +4127,61 @@ impl World3DRenderer {
                     ip.active_profile.as_deref().unwrap_or("")
                 );
                 rt.ensure_compiled(device, &ip, &rev);
-                if rt.has_live_final()
-                    && let Some((scene_view, _)) = self.mc_post.scene_views()
-                {
-                    let vp: [u32; 4] = viewport_rect.into();
-                    let w = vp[2].max(1) as f32;
-                    let h = vp[3].max(1) as f32;
-                    let env = self.mc_shaderpacks.env();
-                    let world_time = (env.time_of_day_hours * 1000.0).rem_euclid(24000.0);
-                    let sun_angle = (world_time / 24000.0).clamp(0.0, 1.0);
-                    let uniforms = crate::render::iris_pack::IrisUniforms {
-                        viewport: [w, h, w / h, 0.05],
-                        timing: [512.0, 0.016, camera.sky_params[0], self.frame_counter as f32],
-                        world_clock: [world_time, 0.0, sun_angle, sun_angle],
-                        climate: [0.0, camera.mc_fx[0], camera.mc_fx[0], camera.mc_fx[2]],
-                        sun_position: [camera.mc_sun_pos[0], camera.mc_sun_pos[1], camera.mc_sun_pos[2], 1.0],
-                        moon_position: [-camera.mc_sun_pos[0], -camera.mc_sun_pos[1], -camera.mc_sun_pos[2], 1.0],
-                        shadow_light_position: [camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2], 1.0],
-                        up_position: [camera.camera_up[0], camera.camera_up[1], camera.camera_up[2], 0.0],
-                        gbuffer_projection: camera.view_proj,
-                        gbuffer_projection_inverse: camera.inv_view_proj,
-                        ..Default::default()
-                    };
-                    ran_real_iris = rt.execute_chain(
-                        device,
-                        queue,
-                        encoder,
-                        scene_view,
-                        color_view,
-                        viewport_rect.into(),
-                        &uniforms,
-                    );
-                }
+                has_iris_live = rt.has_live_final();
             } else if let Some(rt) = self.iris_runtime.as_mut() {
                 rt.clear();
             }
 
-            if !ran_real_iris {
-                let cel = self.mc_shaderpacks.env().compute_celestial(self.mc_shaderpacks.active());
+            if has_iris_live
+                && let Some(post_out) = self.mc_post.post_out_view()
+                && let Some(rt) = self.iris_runtime.as_mut()
+            {
+                let vp: [u32; 4] = viewport_rect.into();
+                self.mc_post.execute(
+                    queue,
+                    encoder,
+                    post_out,
+                    (0, 0, vp[2], vp[3]),
+                    Mat4::from_cols_array_2d(&camera.view_proj),
+                    camera.sun_dir,
+                    camera.sky_params[0],
+                    camera.mc_env[3],
+                    camera.mc_fx[0],
+                    camera.mc_fx[2],
+                    camera.mc_sky,
+                    camera.mc_sun_pos,
+                    camera.mc_light_col,
+                    cel.fog_tint,
+                    self.mc_shaderpacks.active(),
+                );
+                let w = vp[2].max(1) as f32;
+                let h = vp[3].max(1) as f32;
+                let env = self.mc_shaderpacks.env();
+                let world_time = (env.time_of_day_hours * 1000.0).rem_euclid(24000.0);
+                let sun_angle = (world_time / 24000.0).clamp(0.0, 1.0);
+                let uniforms = crate::render::iris_pack::IrisUniforms {
+                    viewport: [w, h, w / h, 0.05],
+                    timing: [512.0, 0.016, camera.sky_params[0], self.frame_counter as f32],
+                    world_clock: [world_time, 0.0, sun_angle, sun_angle],
+                    climate: [0.0, camera.mc_fx[0], camera.mc_fx[0], camera.mc_fx[2]],
+                    sun_position: [camera.mc_sun_pos[0], camera.mc_sun_pos[1], camera.mc_sun_pos[2], 1.0],
+                    moon_position: [-camera.mc_sun_pos[0], -camera.mc_sun_pos[1], -camera.mc_sun_pos[2], 1.0],
+                    shadow_light_position: [camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2], 1.0],
+                    up_position: [camera.camera_up[0], camera.camera_up[1], camera.camera_up[2], 0.0],
+                    gbuffer_projection: camera.view_proj,
+                    gbuffer_projection_inverse: camera.inv_view_proj,
+                    ..Default::default()
+                };
+                let _ = rt.execute_chain(
+                    device,
+                    queue,
+                    encoder,
+                    post_out,
+                    color_view,
+                    viewport_rect.into(),
+                    &uniforms,
+                );
+            } else {
                 self.mc_post.execute(
                     queue,
                     encoder,

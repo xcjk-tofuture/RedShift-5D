@@ -33,6 +33,8 @@ struct PostTargets {
     bloom_h: u32,
     _scene_tex: wgpu::Texture,
     scene_view: wgpu::TextureView,
+    _post_out_tex: wgpu::Texture,
+    post_out_view: wgpu::TextureView,
     _scene_depth_tex: wgpu::Texture,
     scene_depth_view: wgpu::TextureView,
     _bloom_a_tex: wgpu::Texture,
@@ -206,6 +208,7 @@ impl McPostProcessor {
                 (tex, view)
             };
             let (_scene_tex, scene_view) = make_tex("mc_post_scene", vw, vh, self.format);
+            let (_post_out_tex, post_out_view) = make_tex("mc_post_out", vw, vh, self.format);
             let _scene_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("mc_post_scene_depth"),
                 size: wgpu::Extent3d {
@@ -261,6 +264,8 @@ impl McPostProcessor {
                 bloom_h,
                 _scene_tex,
                 scene_view,
+                _post_out_tex,
+                post_out_view,
                 _scene_depth_tex,
                 scene_depth_view,
                 _bloom_a_tex,
@@ -287,6 +292,11 @@ impl McPostProcessor {
         self.targets
             .as_ref()
             .map(|t| (&t.scene_view, &t.scene_depth_view))
+    }
+
+    /// Return the graded/bloomed `McPostProcessor` output view for chaining real Iris passes.
+    pub fn post_out_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.post_out_view)
     }
 
     /// Execute Bloom extract/blur and final MC shaderpack composite onto `dest_view`
