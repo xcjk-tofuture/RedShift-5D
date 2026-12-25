@@ -156,7 +156,7 @@ pub(super) fn apply_event(
                 Some(crate::app::shell_network_setup::MidJoinStaging {
                     match_id: room.match_id,
                     target_house: room.target_house,
-                    elapsed_s: room.elapsed_s,
+                    reserved_names: room.reserved_names,
                 }),
             );
             if authored {
@@ -184,7 +184,7 @@ pub(super) fn apply_event(
             );
             crate::app::shell_network_setup::post_room_notice(
                 state,
-                "请确认地图与规则无误后点击「接受/准备」进入战场，点击「返回」将离开房间并释放占位。",
+                "请确认地图与规则无误后点击「进入游戏」加入战场，点击「返回」将离开房间并释放占位。",
             );
         }
         "mid_join_started" => {

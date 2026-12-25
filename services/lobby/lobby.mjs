@@ -219,10 +219,12 @@ function buildMidJoinDisplayOptions(m,s,chosenHouse) {
 
 function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
   const members=[...dest.players].map(u=>({...member(u),flags:u===dest.host?1:0}));
+  const reserved_names=[...(m.reserved_mid_joins?.keys()??[])].map(u=>u.name);
   return {
     match_id:m.id,
     channel:channel(dest),
     members,
+    reserved_names,
     options:buildMidJoinDisplayOptions(m,s,chosenHouse),
     elapsed_s:Math.max(0,now()-m.created),
     target_house:chosenHouse,

@@ -3256,6 +3256,7 @@ pub(crate) fn apply_trigger_effects(state: &mut AppState, effects: &[TriggerEffe
             } => {
                 if !(*pause_simulation
                     && super::narrative_sync::queue(state, super::narrative_sync::Clip::Radar(*index)))
+                    && !crate::app::lan_service::is_mid_join(state)
                 {
                     crate::app::radar_movie::enqueue(state, *index, *pause_simulation);
                 }
@@ -3263,6 +3264,9 @@ pub(crate) fn apply_trigger_effects(state: &mut AppState, effects: &[TriggerEffe
             TriggerEffect::FullscreenMovie { index } => {
                 if super::narrative_sync::queue(state, super::narrative_sync::Clip::Fullscreen(*index))
                 {
+                    continue;
+                }
+                if crate::app::lan_service::is_mid_join(state) {
                     continue;
                 }
                 let name = state

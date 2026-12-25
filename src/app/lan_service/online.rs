@@ -354,6 +354,23 @@ pub(crate) fn has_online_relay_route(state: &AppState) -> bool {
         .is_some_and(|transport| transport.relay_expires().is_some())
 }
 
+pub(crate) fn is_mid_join(state: &AppState) -> bool {
+    if state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.is_mid_join())
+    {
+        return true;
+    }
+    state
+        .match_state
+        .lan_service
+        .as_ref()
+        .and_then(|service| service.transport.as_ref())
+        .is_some_and(|transport| transport.mid_join_certificate().is_some())
+}
+
 pub(crate) fn renew_online_relay(
     state: &mut AppState,
     address: SocketAddrV4,

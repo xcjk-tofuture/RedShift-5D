@@ -2556,8 +2556,8 @@ pub(crate) use online::begin_direct_spawn;
 use online::poll_direct_start;
 pub(crate) use online::{
     apply_online_timing, begin_online_latency_probe, has_online_relay_route,
-    install_online_transport, mark_online_restore, online_peer_round_trips, online_restore,
-    renew_online_relay,
+    install_online_transport, is_mid_join, mark_online_restore, online_peer_round_trips,
+    online_restore, renew_online_relay,
 };
 pub(crate) use setup_room::{admitted_host_room, force_presence, prepare_host_timing};
 use setup_room::{

@@ -539,7 +539,7 @@ impl Simulation {
                     let entity_id = (event.entity_id != 0).then_some(event.entity_id);
                     if self.network_crew_active() {
                         let previous = self.network_pilot_actor(source);
-                        let accepted = self.apply_network_possession(source, owner, entity_id);
+                        let accepted = self.apply_network_possession_with_rules(source, owner, entity_id, Some(rules));
                         if accepted && entity_id != previous && let Some(id) = entity_id {
                             // Stop through the class setter before the pilot's first input.
                             // A failed or repeated request must not interrupt an order.

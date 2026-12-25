@@ -27,7 +27,8 @@ use crate::render::shell_paint::{
 };
 use crate::render::shell_text_reveal::PathAReveal;
 use crate::ui::score_shell::{
-    BAND_IDS, CONTINUE_BUTTON, NEXT_PAGE, PREVIOUS_PAGE, SCORE_PAGE, ScoreStatics,
+    BAND_IDS, CONTINUE_BUTTON, NEXT_PAGE, PREVIOUS_PAGE, SCORE_PAGE, ScoreLayout, ScoreStatics,
+    ScoreboardTab, format_elapsed, hit_test_scoreboard_tabs, scoreboard_tab_rects,
 };
 use crate::ui::shell::geom::ShellAlign;
 use crate::ui::shell::geom::{RectPx, centred_in_window, dialog_origin};
@@ -36,6 +37,13 @@ use crate::util::time::Instant;
 
 /// The shaded part of the art sits over the art.
 const SHADE_DEPTH: f32 = PARENT_BACKGROUND_DEPTH - 0.00001;
+
+pub(crate) fn score_0x108_tab_rects(layout: &ScoreLayout, rows: usize) -> Option<[RectPx; 2]> {
+    let shaded = layout.shaded_rect(rows.max(1))?;
+    let scale = layout.page.scale.factor();
+    let tab_h = (22.0 * scale).round().max(18.0) as i32;
+    Some(scoreboard_tab_rects(shaded.x, (shaded.y - tab_h - 4).max(8), scale))
+}
 
 /// A score dialog's kind-1 statics (`0x108`, `0x103`, `0xBC7`) as Path-A
 /// labels at `rect_of`'s windows: each in its `0x498` colour, else the
@@ -91,11 +99,18 @@ pub(crate) fn render_score_page(
     }
     let layout = crate::app::frontend::shell_layout::score_layout(state);
     let (screen, scale, dialog) = (layout.page.screen, layout.page.scale, SCORE_PAGE.dialog);
-    let paged = state
-        .frontend
-        .score_page
-        .as_ref()
-        .is_some_and(|page| page.page_count() > 1);
+    let has_fps = !state.frontend.last_match_fps_scores.is_empty();
+    let active_tab = if has_fps {
+        state.frontend.score_tab
+    } else {
+        ScoreboardTab::Rts
+    };
+    let paged = active_tab == ScoreboardTab::Rts
+        && state
+            .frontend
+            .score_page
+            .as_ref()
+            .is_some_and(|page| page.page_count() > 1);
     let rect_of = |id| layout.control_rect(id, paged);
     let tree = page_tree(state, dialog, crate::ui::score_shell::nodes, rect_of, &[]);
     // Only Continue has status help; the paging pair has none.
@@ -115,6 +130,7 @@ pub(crate) fn render_score_page(
     // texts stay hidden until the entry slide's end starts them.
     let leaving = panel.leaving;
     let mut labels: Vec<PaintLabel<'static>> = Vec::new();
+    let mut tab_controls = Vec::new();
     if let Some(window) = panel.title.take() {
         labels.push(PaintLabel {
             text: score_title_text(state).into(),
@@ -124,80 +140,168 @@ pub(crate) fn render_score_page(
             path_a_reveal: Some(shell_reveal_path_a(window)),
         });
     }
+    let rts_rows = state
+        .frontend
+        .score_page
+        .as_ref()
+        .map_or(0, |p| p.visible_range().len());
+    let fps_rows_len = state.frontend.last_match_fps_scores.len().min(8);
+    let shown_rows = match active_tab {
+        ScoreboardTab::Rts => rts_rows,
+        ScoreboardTab::Fps => fps_rows_len,
+    };
+    if !leaving && has_fps
+        && let Some(tabs) = score_0x108_tab_rects(&layout, shown_rows)
+        && let Some(shaded) = layout.shaded_rect(shown_rows.max(1))
+    {
+        let (cx, cy) = state.match_state.input.cursor_px();
+        let hovered = hit_test_scoreboard_tabs(tabs, cx, cy);
+        if let Some(atlas) = state.frontend.skirmish_shell_chrome.as_ref() {
+            crate::app::frontend::skirmish_shell_render::chrome::push_scoreboard_tabs(
+                &mut tab_controls,
+                atlas,
+                tabs,
+                shaded.x,
+                shaded.w,
+                active_tab,
+                hovered,
+                STATIC_IMAGE_DEPTH - 0.00002,
+            );
+        }
+        for (idx, tab) in ScoreboardTab::ALL.into_iter().enumerate() {
+            let rgb = if active_tab == tab {
+                [1.0, 0.96, 0.72]
+            } else if hovered == Some(tab) {
+                [0.92, 0.92, 0.96]
+            } else {
+                [0.72, 0.72, 0.76]
+            };
+            labels.push(PaintLabel {
+                text: tab.label().into(),
+                rect: tabs[idx],
+                align: ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                rgb,
+                path_a_reveal: None,
+            });
+        }
+    }
     // The statics carry the template windows `0x0060B950` keeps; on a
     // stretched page they map onto the window with the table.
-    if let Some(page) = state.frontend.score_page.as_mut().filter(|_| !leaving) {
-        let rect_of = |id| layout.table.get(id);
-        score_static_labels(&mut page.statics, Instant::now(), rect_of, &mut labels);
-    }
-    // Append dedicated per-player FPS settlement breakdown (human K/D + FPS score)
-    // right below the RTS score table when FPS participants played in the match.
-    if !leaving && !state.frontend.last_match_fps_scores.is_empty() {
-        let fps_rows = &state.frontend.last_match_fps_scores;
-        let visible_rts_rows = state
-            .frontend
-            .score_page
-            .as_ref()
-            .map_or(0, |p| p.visible_range().len());
-        let row_h = (20.0 * scale.factor()).round() as i32;
-        let base_rect = layout.shaded_rect(visible_rts_rows.max(1));
-        let (x0, total_w, start_y) = match base_rect {
-            Some(r) => (r.x + 8, (r.w - 16).max(260), r.y + r.h + 10),
-            None => (
-                24,
-                (layout.page.title.x - 48).max(260),
-                layout.page.status_help.y - ((fps_rows.len().min(6) as i32 + 2) * row_h) - 16,
-            ),
-        };
-        let max_bottom = layout.page.status_help.y - 6;
-        let avail_rows = ((max_bottom - start_y - row_h) / row_h.max(1)).clamp(0, 6) as usize;
-        if avail_rows > 0 {
-            let col_name = (total_w * 54) / 100;
-            let col_kd = (total_w * 24) / 100;
-            let col_score = total_w - col_name - col_kd;
+    if !leaving {
+        if active_tab == ScoreboardTab::Rts {
+            if let Some(page) = state.frontend.score_page.as_mut() {
+                let rect_of = |id| layout.table.get(id);
+                score_static_labels(&mut page.statics, Instant::now(), rect_of, &mut labels);
+            }
+        } else if let Some(shaded) = layout.shaded_rect(shown_rows.max(1)) {
+            let row_h = (22.0 * scale.factor()).round() as i32;
+            let x0 = shaded.x + (10.0 * scale.factor()).round() as i32;
+            let total_w = (shaded.w - (20.0 * scale.factor()).round() as i32).max(240);
+            let col_name = (total_w * 38) / 100;
+            let col_role = (total_w * 16) / 100;
+            let col_kills = (total_w * 18) / 100;
+            let col_deaths = (total_w * 12) / 100;
+            let col_score = total_w - col_name - col_role - col_kills - col_deaths;
             let hdr_rgb = [1.0, 0.88, 0.32];
+            // Band 0: title + formatted match time
+            if let (Some(game_rect), Some(time_rect)) = (layout.table.get(0x06D2), layout.table.get(0x03EA))
+                && let Some(page) = state.frontend.score_page.as_ref()
+            {
+                let time_fmt = state.csf_text("TXT_TIME_FORMAT_HOURS");
+                let elapsed = format_elapsed(&page.model, &time_fmt);
+                labels.push(PaintLabel {
+                    text: "FPS 战绩结算".into(),
+                    rect: game_rect,
+                    align: ShellAlign::V_CENTER,
+                    rgb: hdr_rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: elapsed.into(),
+                    rect: time_rect,
+                    align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
+                    rgb: SHELL_TEXT_RGB_ENABLED,
+                    path_a_reveal: None,
+                });
+            }
+            // Band 1: FPS column headers
+            let hdr_y = layout.table.get(0x069D).map_or(shaded.y + row_h + 6, |r| r.y);
+            let hdr_h = layout.table.get(0x069D).map_or(row_h, |r| r.h);
             labels.push(PaintLabel {
-                text: "[FPS 战绩结算] 玩家".into(),
-                rect: RectPx::new(x0, start_y, col_name, row_h),
-                align: ShellAlign::NONE,
+                text: "玩家".into(),
+                rect: RectPx::new(x0, hdr_y, col_name, hdr_h),
+                align: ShellAlign::V_CENTER,
                 rgb: hdr_rgb,
                 path_a_reveal: None,
             });
             labels.push(PaintLabel {
-                text: "K/D(真人)".into(),
-                rect: RectPx::new(x0 + col_name, start_y, col_kd, row_h),
-                align: ShellAlign::H_CENTER,
+                text: "身份".into(),
+                rect: RectPx::new(x0 + col_name, hdr_y, col_role, hdr_h),
+                align: ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            labels.push(PaintLabel {
+                text: "击杀(真人)".into(),
+                rect: RectPx::new(x0 + col_name + col_role, hdr_y, col_kills, hdr_h),
+                align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
+                rgb: hdr_rgb,
+                path_a_reveal: None,
+            });
+            labels.push(PaintLabel {
+                text: "阵亡".into(),
+                rect: RectPx::new(x0 + col_name + col_role + col_kills, hdr_y, col_deaths, hdr_h),
+                align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
                 rgb: hdr_rgb,
                 path_a_reveal: None,
             });
             labels.push(PaintLabel {
                 text: "FPS积分".into(),
-                rect: RectPx::new(x0 + col_name + col_kd, start_y, col_score, row_h),
-                align: ShellAlign::H_RIGHT,
+                rect: RectPx::new(x0 + col_name + col_role + col_kills + col_deaths, hdr_y, col_score, hdr_h),
+                align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
                 rgb: hdr_rgb,
                 path_a_reveal: None,
             });
-            for (idx, row) in fps_rows.iter().take(avail_rows).enumerate() {
-                let y = start_y + (idx as i32 + 1) * row_h;
+            // Player rows aligned onto native PCX horizontal bars
+            const ROW_NAME_IDS: [u16; 8] = [0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418];
+            for (idx, row) in state.frontend.last_match_fps_scores.iter().take(8).enumerate() {
+                let Some(slot_rect) = layout.table.get(ROW_NAME_IDS[idx]) else {
+                    continue;
+                };
+                let (y, h) = (slot_rect.y, slot_rect.h);
                 let rgb = row.rgb.map(|c| f32::from(c) / 255.0);
                 labels.push(PaintLabel {
-                    text: format!("{} [{}]", row.name, row.role_tag).into(),
-                    rect: RectPx::new(x0, y, col_name, row_h),
-                    align: ShellAlign::NONE,
+                    text: row.name.clone().into(),
+                    rect: RectPx::new(x0, y, col_name, h),
+                    align: ShellAlign::V_CENTER,
                     rgb,
                     path_a_reveal: None,
                 });
                 labels.push(PaintLabel {
-                    text: format!("{}/{}", row.kills, row.deaths).into(),
-                    rect: RectPx::new(x0 + col_name, y, col_kd, row_h),
-                    align: ShellAlign::H_CENTER,
+                    text: row.role_tag.clone().into(),
+                    rect: RectPx::new(x0 + col_name, y, col_role, h),
+                    align: ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                    rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: row.kills.to_string().into(),
+                    rect: RectPx::new(x0 + col_name + col_role, y, col_kills, h),
+                    align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
+                    rgb,
+                    path_a_reveal: None,
+                });
+                labels.push(PaintLabel {
+                    text: row.deaths.to_string().into(),
+                    rect: RectPx::new(x0 + col_name + col_role + col_kills, y, col_deaths, h),
+                    align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
                     rgb,
                     path_a_reveal: None,
                 });
                 labels.push(PaintLabel {
                     text: row.score.to_string().into(),
-                    rect: RectPx::new(x0 + col_name + col_kd, y, col_score, row_h),
-                    align: ShellAlign::H_RIGHT,
+                    rect: RectPx::new(x0 + col_name + col_role + col_kills + col_deaths, y, col_score, h),
+                    align: ShellAlign::H_RIGHT | ShellAlign::V_CENTER,
                     rgb,
                     path_a_reveal: None,
                 });
@@ -239,8 +343,7 @@ pub(crate) fn render_score_page(
         }
     }
     if !leaving {
-        let rows = page.visible_range().len();
-        match (art.background_shaded, layout.shaded_rect(rows)) {
+        match (art.background_shaded, layout.shaded_rect(shown_rows)) {
             (Some(shaded), Some(rect)) if scale.is_unscaled() => {
                 push_entry_crop(&mut art_sprites, shaded, origin, rect, SHADE_DEPTH)
             }
@@ -253,7 +356,7 @@ pub(crate) fn render_score_page(
         // Bands 0 and 1 always carry a bar; player bands only up to the row
         // count (`0x005C9D82..0x005C9DD1`, `0x005C9E4C..0x005C9E7A`). The bar
         // image is centred by its authored window and stretched with it.
-        let bands = 2 + rows;
+        let bands = 2 + shown_rows;
         for (id, bar) in BAND_IDS.into_iter().zip(&art.bars).take(bands) {
             let (Some(bar), Some(window)) = (*bar, layout.table.get(id)) else {
                 continue;
@@ -291,6 +394,7 @@ pub(crate) fn render_score_page(
         FamilyFrame::new("Score Shell", &layout.page, panel, title).on(state, dialog, &tree);
     frame.ids = vec![CONTINUE_BUTTON, PREVIOUS_PAGE, NEXT_PAGE];
     frame.labels = labels;
+    frame.over.controls.extend(tab_controls);
     if page.model.background.is_some() {
         frame.under.push(art_draw);
     } else {

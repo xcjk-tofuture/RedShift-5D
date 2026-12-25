@@ -22,7 +22,15 @@ use crate::app::AppState;
 use crate::render::shell_text;
 use crate::ui::campaign_score_shell::campaign_score_background_rect;
 use crate::ui::coop_score_shell::*;
+use crate::ui::score_shell::{ScoreboardTab, hit_test_scoreboard_tabs, scoreboard_tab_rects};
 use crate::ui::shell::geom::{RectPx, ShellAlign};
+
+pub(crate) fn coop_score_tab_rects(layout: &CoopScoreLayout) -> Option<[RectPx; 2]> {
+    let first = layout.control_rect(ROW_CELLS[0][0])?;
+    let scale = layout.page.scale.factor();
+    let tab_h = (22.0 * scale).round().max(18.0) as i32;
+    Some(scoreboard_tab_rects(first.x, (first.y - tab_h - 4).max(8), scale))
+}
 
 pub(crate) fn render_coop_score(
     state: &mut AppState,
@@ -154,73 +162,113 @@ pub(crate) fn render_coop_score(
             ));
         }
     }
-    // The tail's cells: name, then "%d" for each count, in the row colour.
-    for (row, cells) in model.rows.iter().zip(ROW_CELLS) {
-        for (column, (value, id)) in row.cells().iter().zip(cells).enumerate() {
-            let align = if column == 0 {
-                ShellAlign::NONE
-            } else {
-                ShellAlign::H_RIGHT
-            };
-            if let Some(rect) = layout.control_rect(id) {
-                texts.push(text(value, rect, align, rgb(row.rgb)));
-            }
-        }
-    }
-    // Dedicated FPS player breakdown right below the co-op RTS rows.
-    if !state.frontend.last_match_fps_scores.is_empty()
-        && let (Some(first_cell), Some(last_cell)) = (
-            layout.control_rect(ROW_CELLS[1][0]),
-            layout.control_rect(ROW_CELLS[1][4]),
+    // Unified `[RTS 运营榜]` | `[FPS 战绩榜]` tabs right above the score rows inside SCRBK.
+    let has_fps = !state.frontend.last_match_fps_scores.is_empty();
+    let active_tab = if has_fps {
+        state.frontend.score_tab
+    } else {
+        ScoreboardTab::Rts
+    };
+    if has_fps
+        && let (Some(tabs), Some(first_cell), Some(last_cell)) = (
+            coop_score_tab_rects(&layout),
+            layout.control_rect(ROW_CELLS[0][0]),
+            layout.control_rect(ROW_CELLS[0][4]),
         )
     {
+        let total_w = (last_cell.x + last_cell.w - first_cell.x).max(260);
+        let (cx, cy) = state.match_state.input.cursor_px();
+        let hovered = hit_test_scoreboard_tabs(tabs, cx, cy);
+        push_scoreboard_tabs(
+            &mut controls,
+            atlas,
+            tabs,
+            first_cell.x,
+            total_w,
+            active_tab,
+            hovered,
+            SHELL_CONTROL_DEPTH,
+        );
+        for (idx, tab) in ScoreboardTab::ALL.into_iter().enumerate() {
+            let tab_rgb = if active_tab == tab {
+                [1.0, 0.96, 0.72]
+            } else if hovered == Some(tab) {
+                [0.92, 0.92, 0.96]
+            } else {
+                [0.72, 0.72, 0.76]
+            };
+            texts.push(shell_text::draw_in_rect_scaled(
+                font,
+                tab.label(),
+                rect_to_text_rect(tabs[idx]),
+                tab_rgb,
+                ShellAlign::H_CENTER | ShellAlign::V_CENTER,
+                [0.0; 2],
+                SHELL_CONTROL_TEXT_DEPTH,
+                scale.factor(),
+            ));
+        }
+    }
+    if active_tab == ScoreboardTab::Rts {
+        // The tail's cells: name, then "%d" for each count, in the row colour.
+        for (row, cells) in model.rows.iter().zip(ROW_CELLS) {
+            for (column, (value, id)) in row.cells().iter().zip(cells).enumerate() {
+                let align = if column == 0 {
+                    ShellAlign::NONE
+                } else {
+                    ShellAlign::H_RIGHT
+                };
+                if let Some(rect) = layout.control_rect(id) {
+                    texts.push(text(value, rect, align, rgb(row.rgb)));
+                }
+            }
+        }
+    } else if let (Some(first_cell), Some(last_cell)) = (
+        layout.control_rect(ROW_CELLS[0][0]),
+        layout.control_rect(ROW_CELLS[0][4]),
+    ) {
         let x0 = first_cell.x;
-        let total_w = (last_cell.x + last_cell.w - x0).max(220);
-        let row_h = (16.0 * scale.factor()).round() as i32;
-        let start_y = first_cell.y + first_cell.h + 4;
-        let col_name = (total_w * 54) / 100;
-        let col_kd = (total_w * 24) / 100;
-        let col_score = total_w - col_name - col_kd;
+        let total_w = (last_cell.x + last_cell.w - x0).max(260);
+        let row_h = (18.0 * scale.factor()).round().max(15.0) as i32;
+        let start_y = first_cell.y;
+        let col_name = (total_w * 38) / 100;
+        let col_role = (total_w * 16) / 100;
+        let col_kills = (total_w * 18) / 100;
+        let col_deaths = (total_w * 12) / 100;
+        let col_score = total_w - col_name - col_role - col_kills - col_deaths;
         let hdr_rgb = [1.0, 0.88, 0.32];
-        texts.push(text(
-            "[FPS] 玩家",
-            RectPx::new(x0, start_y, col_name, row_h),
-            ShellAlign::NONE,
-            hdr_rgb,
-        ));
-        texts.push(text(
-            "K/D(真人)",
-            RectPx::new(x0 + col_name, start_y, col_kd, row_h),
-            ShellAlign::H_CENTER,
-            hdr_rgb,
-        ));
-        texts.push(text(
-            "FPS积分",
-            RectPx::new(x0 + col_name + col_kd, start_y, col_score, row_h),
-            ShellAlign::H_RIGHT,
-            hdr_rgb,
-        ));
+        push_solid_rect(
+            &mut controls,
+            atlas,
+            RectPx::new(x0 - 2, start_y - 1, total_w + 4, row_h + 2),
+            [0.16, 0.11, 0.06],
+            SHELL_CONTROL_DEPTH,
+        );
+        texts.push(text("玩家", RectPx::new(x0, start_y, col_name, row_h), ShellAlign::V_CENTER, hdr_rgb));
+        texts.push(text("身份", RectPx::new(x0 + col_name, start_y, col_role, row_h), ShellAlign::H_CENTER | ShellAlign::V_CENTER, hdr_rgb));
+        texts.push(text("击杀(真人)", RectPx::new(x0 + col_name + col_role, start_y, col_kills, row_h), ShellAlign::H_RIGHT | ShellAlign::V_CENTER, hdr_rgb));
+        texts.push(text("阵亡", RectPx::new(x0 + col_name + col_role + col_kills, start_y, col_deaths, row_h), ShellAlign::H_RIGHT | ShellAlign::V_CENTER, hdr_rgb));
+        texts.push(text("FPS积分", RectPx::new(x0 + col_name + col_role + col_kills + col_deaths, start_y, col_score, row_h), ShellAlign::H_RIGHT | ShellAlign::V_CENTER, hdr_rgb));
         for (idx, row) in state.frontend.last_match_fps_scores.iter().take(4).enumerate() {
             let y = start_y + (idx as i32 + 1) * row_h;
+            let stripe = if idx % 2 == 0 {
+                [0.06, 0.06, 0.08]
+            } else {
+                [0.10, 0.10, 0.13]
+            };
+            push_solid_rect(
+                &mut controls,
+                atlas,
+                RectPx::new(x0 - 2, y, total_w + 4, row_h),
+                stripe,
+                SHELL_CONTROL_DEPTH,
+            );
             let row_rgb = rgb(row.rgb);
-            texts.push(text(
-                &format!("{} [{}]", row.name, row.role_tag),
-                RectPx::new(x0, y, col_name, row_h),
-                ShellAlign::NONE,
-                row_rgb,
-            ));
-            texts.push(text(
-                &format!("{}/{}", row.kills, row.deaths),
-                RectPx::new(x0 + col_name, y, col_kd, row_h),
-                ShellAlign::H_CENTER,
-                row_rgb,
-            ));
-            texts.push(text(
-                &row.score.to_string(),
-                RectPx::new(x0 + col_name + col_kd, y, col_score, row_h),
-                ShellAlign::H_RIGHT,
-                row_rgb,
-            ));
+            texts.push(text(&row.name, RectPx::new(x0, y, col_name, row_h), ShellAlign::V_CENTER, row_rgb));
+            texts.push(text(&row.role_tag, RectPx::new(x0 + col_name, y, col_role, row_h), ShellAlign::H_CENTER | ShellAlign::V_CENTER, row_rgb));
+            texts.push(text(&row.kills.to_string(), RectPx::new(x0 + col_name + col_role, y, col_kills, row_h), ShellAlign::H_RIGHT | ShellAlign::V_CENTER, row_rgb));
+            texts.push(text(&row.deaths.to_string(), RectPx::new(x0 + col_name + col_role + col_kills, y, col_deaths, row_h), ShellAlign::H_RIGHT | ShellAlign::V_CENTER, row_rgb));
+            texts.push(text(&row.score.to_string(), RectPx::new(x0 + col_name + col_role + col_kills + col_deaths, y, col_score, row_h), ShellAlign::H_RIGHT | ShellAlign::V_CENTER, row_rgb));
         }
     }
     let chrome = atlas.control_chrome();

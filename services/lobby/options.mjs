@@ -53,6 +53,7 @@ function checkCrew(coop, active) {
   const bounds = {
     armor_percent: [0, 75], switch_seconds: [0, 120], death_seconds: [0, 120],
     damage_percent: [100, 300], rof_percent: [100, 300], range_percent: [100, 300],
+    speed_percent: [50, 300], headshot_percent: [100, 500],
     ai_rows: [0, 2 ** seats - 1], operator_rows: [0, 2 ** seats - 1],
   };
   fields(coop, [...Object.keys(bounds), 'crew_leaders', 'ai_levels']);

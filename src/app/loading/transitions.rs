@@ -570,15 +570,19 @@ pub(crate) fn finish_fresh_scenario_read(state: &mut AppState, mut result: init:
         .scenario
         .basic
         .resolve_retained_destinations(&state.match_state.map_basic);
-    let action_movie = result.scenario.startup.campaign().and_then(|startup| {
-        // Start_Scenario683D9C tests its DL argument before the movie.
-        if !startup.plays_action_movie() {
-            return None;
-        }
-        let name = result.scenario.basic.action.as_deref()?;
-        let movies = state.process_assets.native_rules()?.movies();
-        movies.name(movies.find_index(name)).map(str::to_owned)
-    });
+    let action_movie = if crate::app::lan_service::is_mid_join(state) {
+        None
+    } else {
+        result.scenario.startup.campaign().and_then(|startup| {
+            // Start_Scenario683D9C tests its DL argument before the movie.
+            if !startup.plays_action_movie() {
+                return None;
+            }
+            let name = result.scenario.basic.action.as_deref()?;
+            let movies = state.process_assets.native_rules()?.movies();
+            movies.name(movies.find_index(name)).map(str::to_owned)
+        })
+    };
     if let Some(movie) = action_movie {
         if let Some(manager) = result.asset_manager.take() {
             state.process_assets.return_from_loading(manager);

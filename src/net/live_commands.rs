@@ -340,6 +340,10 @@ impl LiveCommandSession {
         self.sequenced.is_some()
     }
 
+    pub fn is_mid_join(&self) -> bool {
+        self.transport.mid_join_certificate().is_some()
+    }
+
     /// Remote Houses whose connection the relay ended in frames dispatched so
     /// far; their shared EVENT_REMOVEPLAYER already ran in that frame.
     pub fn take_lost_houses(&mut self) -> Vec<i8> {

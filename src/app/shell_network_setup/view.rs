@@ -687,7 +687,16 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         // Player combo.
         let adding = Some(row) == add_slot;
         let bare = several && human.is_none() && ai.is_none();
-        if dialog.manual_ready() && !virtual_ai && let Some((index, player)) = human {
+        if let Some(staging) = protocol.mid_join_staging.as_ref() {
+            if !virtual_ai && let Some((_, player)) = human {
+                let pending = is_local
+                    || staging
+                        .reserved_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&player.name));
+                lan_status[visible_row] = Some(if pending { "待进入" } else { "游戏中" });
+            }
+        } else if dialog.manual_ready() && !virtual_ai && let Some((index, player)) = human {
             let owner = if host { is_local } else {
                 host_name.or(lan_host.as_deref()).map_or(row == 0, |name| name.eq_ignore_ascii_case(&player.name))
             };
@@ -1286,14 +1295,22 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     if show_crews || stock_campaign {
         let c = options.host_rules.coop;
         let fields = [
-            (c.damage_percent, 100, 300, 5), (c.armor_percent, 0, 75, 5),
-            (c.rof_percent, 100, 300, 5), (c.range_percent, 100, 300, 5),
-            (c.switch_seconds, 0, 120, 1), (c.death_seconds, 0, 120, 1),
+            (c.damage_percent, 100, 300, 5),
+            (c.armor_percent, 0, 75, 5),
+            (c.rof_percent, 100, 300, 5),
+            (c.range_percent, 100, 300, 5),
+            (c.headshot_percent, 100, 500, 25),
+            (c.speed_percent, 50, 300, 5),
+            (c.switch_seconds, 0, 120, 1),
+            (c.death_seconds, 0, 120, 1),
         ];
         for (id, (value, min, max, step)) in CREW_BARS.into_iter().zip(fields) {
             trackbars.push(SetupTrackbar {
-                id, value: i32::from(value), range: TrackbarRange::new(min, max, step),
-                enabled: host && !starting, visible: true,
+                id,
+                value: i32::from(value),
+                range: TrackbarRange::new(min, max, step),
+                enabled: host && !starting,
+                visible: true,
             });
         }
     }
@@ -1361,6 +1378,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         places: listing.places,
         dialog,
         locked: protocol.locked,
+        mid_join_staging,
         // C2's lockout (0x78F85E..0x78F907, 0x79132A..0x7913D1): Short Game
         // and Bases checked and disabled in a tournament or clan room.
         short_game_locked: host && dialog.wol() && room.tournament_or_clan(),

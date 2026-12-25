@@ -430,6 +430,8 @@ pub(super) struct MidJoinRoom {
     pub match_id: String,
     pub channel: Channel,
     pub members: Vec<Member>,
+    #[serde(default)]
+    pub reserved_names: Vec<String>,
     pub options: Options,
     #[serde(default)]
     pub elapsed_s: u64,

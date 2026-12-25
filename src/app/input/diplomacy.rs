@@ -91,6 +91,8 @@ pub(crate) fn open(state: &mut AppState, request: DiplomacyRequest) {
     match requested_state(request, topology, rule_policy) {
         RequestedState::Nothing => {}
         RequestedState::Diplomacy => {
+            state.match_state.match_presentation.diplomacy_tab =
+                crate::ui::score_shell::ScoreboardTab::Rts;
             App::enter_in_game_menu_state(state, InGameMenuState::Diplomacy);
         }
         RequestedState::MissionBriefing => crate::app::input::restate::open(state),
@@ -453,6 +455,20 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
         return;
     };
     let view = view(state);
+    let has_fps = !view.fps_rows.is_empty();
+    if has_fps && down == Some(true) {
+        let tabs = crate::app::frontend::skirmish_shell_render::diplomacy::diplomacy_tab_rects(&layout);
+        let (cx, cy) = crate::app::frontend::skirmish_shell_render::in_game_shell_cursor(state);
+        if let Some(tab) = crate::ui::score_shell::hit_test_scoreboard_tabs(tabs, cx, cy) {
+            state.match_state.match_presentation.diplomacy_tab = tab;
+            play_checkbox_sound(state);
+            state.platform.window.request_redraw();
+            return;
+        }
+    }
+    let on_fps = has_fps
+        && state.match_state.match_presentation.diplomacy_tab
+            == crate::ui::score_shell::ScoreboardTab::Fps;
     let rect = |id| view.rect(&layout, id);
     let sync = |gui: &mut vera20k_gui::Gui, root| view.sync(&layout, gui, root);
     for event in DIALOG.route(state, down, diplomacy::spec, rect, sync) {
@@ -464,7 +480,9 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
             Some(DiplomacyControl::Return) => {
                 App::enter_in_game_menu_state(state, InGameMenuState::Closed);
             }
-            Some(control @ (DiplomacyControl::PreviousPage | DiplomacyControl::NextPage)) => {
+            Some(control @ (DiplomacyControl::PreviousPage | DiplomacyControl::NextPage))
+                if !on_fps =>
+            {
                 state.match_state.match_presentation.diplomacy_page.change(
                     control == DiplomacyControl::NextPage,
                     view.page_count * DIPLOMACY_ROWS,
@@ -472,9 +490,9 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
                 );
                 state.platform.window.request_redraw();
             }
-            Some(DiplomacyControl::Chat(row)) => toggle_chat_box(state, &view, row),
-            Some(DiplomacyControl::Allies(row)) => press_allies_box(state, &view, row),
-            Some(DiplomacyControl::Taunts) => toggle_taunts_box(state),
+            Some(DiplomacyControl::Chat(row)) if !on_fps => toggle_chat_box(state, &view, row),
+            Some(DiplomacyControl::Allies(row)) if !on_fps => press_allies_box(state, &view, row),
+            Some(DiplomacyControl::Taunts) if !on_fps => toggle_taunts_box(state),
             _ => {}
         }
     }

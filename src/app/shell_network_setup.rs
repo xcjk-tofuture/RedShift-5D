@@ -148,7 +148,7 @@ impl StartPhase {
 pub(crate) struct MidJoinStaging {
     pub(crate) match_id: String,
     pub(crate) target_house: u8,
-    pub(crate) elapsed_s: u64,
+    pub(crate) reserved_names: Vec<String>,
 }
 
 pub(crate) struct NetworkSetupProtocol {

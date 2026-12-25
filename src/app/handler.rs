@@ -703,6 +703,21 @@ impl App {
             return;
         }
         match screen {
+            ScreenPage::Score | ScreenPage::CampaignScore
+                if fresh_press && !state.frontend.last_match_fps_scores.is_empty() =>
+            {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    use crate::ui::score_shell::ScoreboardTab;
+                    match code {
+                        KeyCode::ArrowLeft => state.frontend.score_tab = ScoreboardTab::Rts,
+                        KeyCode::ArrowRight => state.frontend.score_tab = ScoreboardTab::Fps,
+                        KeyCode::Tab => state.frontend.score_tab = state.frontend.score_tab.toggle(),
+                        _ => {}
+                    }
+                    state.platform.window.request_redraw();
+                }
+                return;
+            }
             ScreenPage::CoopScore => return crate::app::input::coop_score::key(state, event),
             ScreenPage::LanLobby => return crate::app::shell_lan::key(state, event),
             // VERA: typing in Choose Map fills its search line.
@@ -867,10 +882,21 @@ impl App {
             // proc keys commands by GetDlgCtrlID(lParam) (0x006581A7), and
             // Return 0x423 is owner-drawn, so Enter and Escape name no child
             // it handles.
+            ScreenPage::InGameShell(InGameMenuState::Diplomacy) => {
+                if fresh_press
+                    && matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
+                    && !crate::app::input::diplomacy::view(state).fps_rows.is_empty()
+                {
+                    state.match_state.match_presentation.diplomacy_tab = match code {
+                        KeyCode::ArrowLeft => crate::ui::score_shell::ScoreboardTab::Rts,
+                        _ => crate::ui::score_shell::ScoreboardTab::Fps,
+                    };
+                    state.platform.window.request_redraw();
+                }
+                return;
+            }
             ScreenPage::InGameShell(
-                InGameMenuState::Sound
-                | InGameMenuState::Diplomacy
-                | InGameMenuState::MissionBriefing,
+                InGameMenuState::Sound | InGameMenuState::MissionBriefing,
             ) => return,
             // B6 accepts default IDOK1 as Resume (4F1A59..4F1A65). Owner
             // buttons reject focus through610CA0:6118BF..DE; their resource

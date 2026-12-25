@@ -94,6 +94,8 @@ test('no overlapping seats, fake constructor rows, invalid links, conflicting ro
     l => {l.options.host_rules.coop.damage_percent = 301;},
     l => {l.options.host_rules.coop.armor_percent = 76;},
     l => {l.options.host_rules.coop.death_seconds = 121;},
+    l => {l.options.host_rules.coop.speed_percent = 301;},
+    l => {l.options.host_rules.coop.headshot_percent = 501;},
   ]) {
     const o = crew();
     corrupt(o.launch);

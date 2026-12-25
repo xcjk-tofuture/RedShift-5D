@@ -221,6 +221,7 @@ pub(crate) fn open_result(state: &mut AppState, victory: bool) {
     state.frontend.score_page = None;
     state.frontend.score_art = None;
     state.frontend.campaign_score_page = None;
+    state.frontend.score_tab = crate::ui::score_shell::ScoreboardTab::Rts;
     state.frontend.coop_score_page = Some(CoopScorePage {
         model,
         ui: Default::default(),

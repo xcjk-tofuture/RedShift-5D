@@ -162,6 +162,7 @@ fn a_one_human_match_orders_through_the_relay_only_when_the_lobby_marked_it() {
             LiveCommandSession::new(agreement, wire, 0, 73, rate, LiveCommandMode::Wol, clock)
                 .unwrap();
         assert_eq!(live.uses_sequenced_lockstep(), alone, "marked: {alone}");
+        assert!(!live.is_mid_join());
     }
 }
 
@@ -262,6 +263,7 @@ fn mid_join_live_command_session_accepts_solo_and_multiplayer_rosters() {
         )
         .expect("mid-join LiveCommandSession::new should accept local_house outside initial agreement");
         assert!(live.uses_sequenced_lockstep());
+        assert!(live.is_mid_join());
         assert!(live.startup.released());
         assert!(live.startup_pending());
     }

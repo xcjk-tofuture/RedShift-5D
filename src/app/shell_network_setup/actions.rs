@@ -510,16 +510,18 @@ fn trackbar(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()
     let value = range.stepped(range.set_up(value));
     if let Some(n) = CREW_BARS.iter().position(|&id| id == control) {
         let mut crew = state.match_state.session.network_setup().context("no setup")?.options.host_rules.coop;
-        let field = match n {
-            0 => &mut crew.damage_percent,
-            1 => &mut crew.armor_percent,
-            2 => &mut crew.rof_percent,
-            3 => &mut crew.range_percent,
-            4 => &mut crew.switch_seconds,
-            _ => &mut crew.death_seconds,
+        let changed = match n {
+            0 if crew.damage_percent != value as u16 => { crew.damage_percent = value as u16; true }
+            1 if crew.armor_percent != value as u16 => { crew.armor_percent = value as u16; true }
+            2 if crew.rof_percent != value as u16 => { crew.rof_percent = value as u16; true }
+            3 if crew.range_percent != value as u16 => { crew.range_percent = value as u16; true }
+            4 if crew.headshot_percent != value as u16 => { crew.headshot_percent = value as u16; true }
+            5 if crew.speed_percent != value as u16 => { crew.speed_percent = value as u16; true }
+            6 if crew.switch_seconds != value as u16 => { crew.switch_seconds = value as u16; true }
+            7 if crew.death_seconds != value as u16 => { crew.death_seconds = value as u16; true }
+            _ => false,
         };
-        if *field != value as u16 {
-            *field = value as u16;
+        if changed {
             publish_crew(state, crew)?;
         }
         return Ok(());

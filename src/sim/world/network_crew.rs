@@ -877,11 +877,29 @@ impl Simulation {
     /// Shared by the ghost preview and the authoritative claim. A cooldown
     /// delays the claim, but a pilot can still inspect a potential next unit.
     pub fn network_pilot_candidate(&self, source: i8, id: u64) -> bool {
+        self.network_pilot_candidate_with_rules(source, id, None)
+    }
+
+    pub fn network_pilot_candidate_with_rules(
+        &self,
+        source: i8,
+        id: u64,
+        rules: Option<&RuleSet>,
+    ) -> bool {
         let Some(seat) = self.crew.seats.get(&source) else { return false };
         seat.pilot && !seat.retired && !self.is_network_hero(id)
             && self.substrate.entities.get(id).is_some_and(|unit| {
+                let category_ok = if unit.category() == crate::map::entities::EntityCategory::Structure {
+                    !unit.in_construction_bstate()
+                        && rules.is_some_and(|r| {
+                            self.object_type(unit.type_ref(), r)
+                                .is_some_and(|o| super::fps_specials_a::fps_is_defense_structure(o, r))
+                        })
+                } else {
+                    true
+                };
                 unit.owner() == seat.owner
-                    && unit.category() != crate::map::entities::EntityCategory::Structure
+                    && category_ok
                     && unit.is_live_on_map()
                     && !unit.death.is_dying()
                     && unit.seldom.spawn_owner_id.owner().is_none()
@@ -894,6 +912,16 @@ impl Simulation {
         source: i8,
         owner: InternedId,
         entity_id: Option<u64>,
+    ) -> bool {
+        self.apply_network_possession_with_rules(source, owner, entity_id, None)
+    }
+
+    pub(super) fn apply_network_possession_with_rules(
+        &mut self,
+        source: i8,
+        owner: InternedId,
+        entity_id: Option<u64>,
+        rules: Option<&RuleSet>,
     ) -> bool {
         self.prune_network_possessions();
         if !self
@@ -914,7 +942,9 @@ impl Simulation {
             self.release_pilot(source, false);
             return true;
         };
-        if self.network_pilot_cooldown(source) > 0 || !self.network_pilot_candidate(source, id) {
+        if self.network_pilot_cooldown(source) > 0
+            || !self.network_pilot_candidate_with_rules(source, id, rules)
+        {
             return false;
         }
         if let Some(previous) = current {
@@ -1022,6 +1052,8 @@ impl Simulation {
         opts.range_percent.hash(h);
         opts.switch_seconds.hash(h);
         opts.death_seconds.hash(h);
+        opts.speed_percent.hash(h);
+        opts.headshot_percent.hash(h);
         self.crew.cooldown_hz.hash(h);
         self.crew.seats.hash(h);
         self.crew.heroes.hash(h);
@@ -1603,5 +1635,66 @@ mod tests {
         let p1 = board.iter().find(|r| r.source == 1).unwrap();
         assert_eq!((p0.kills, p0.deaths, p0.score), (1, 0, 40));
         assert_eq!((p1.kills, p1.deaths, p1.score), (0, 1, 0));
+    }
+
+    #[test]
+    fn network_pilot_can_possess_and_aim_armed_defense_building_but_not_unarmed_structure() {
+        let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[Warheads]\n0=AP\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Weapons]\n0=CampaignCannon\n[CampaignCannon]\nDamage=50\nROF=30\nRange=8\nWarhead=AP\n\
+             [BuildingTypes]\n0=NACNST\n1=CGCAMP\n\
+             [NACNST]\nStrength=1000\n\
+             [CGCAMP]\nStrength=600\nPrimary=CampaignCannon\n",
+        );
+        let ally = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(ally, 0, None, true, 0, 10));
+        sim.session.set_current_house_for_test(Some(ally));
+        sim.session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        sim.session.install_network_timing(15);
+        sim.network_command_queues()
+            .install_timing(0, std::num::NonZeroU8::MIN, [0]);
+        sim.crew.options = Some(CoopOptions::default());
+        sim.crew.seats.insert(
+            0,
+            Seat {
+                owner: ally,
+                pilot: true,
+                standby: false,
+                ready_at: 0,
+                retired: false,
+            },
+        );
+        let unarmed = sim.spawn_object("NACNST", ally, 10, 10, 0, &rules).unwrap();
+        let armed = sim.spawn_object("CGCAMP", ally, 14, 14, 0, &rules).unwrap();
+
+        assert!(!sim.network_pilot_candidate_with_rules(0, unarmed, Some(&rules)));
+        assert!(!sim.apply_network_possession_with_rules(0, ally, Some(unarmed), Some(&rules)));
+
+        assert!(sim.network_pilot_candidate_with_rules(0, armed, Some(&rules)));
+        assert!(sim.apply_network_possession_with_rules(0, ally, Some(armed), Some(&rules)));
+
+        let mut effects = FrameEffects::default();
+        assert!(sim.apply_network_input(
+            0,
+            armed,
+            crate::sim::command::FpsInput::Move {
+                x: 0.0,
+                z: 0.0,
+                facing: 0x4000,
+            },
+            &rules,
+            None,
+            &mut effects,
+        ));
+        assert!(!sim.apply_network_input(
+            0,
+            armed,
+            crate::sim::command::FpsInput::Deploy,
+            &rules,
+            None,
+            &mut effects,
+        ));
     }
 }

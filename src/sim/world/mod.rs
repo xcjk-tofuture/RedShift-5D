@@ -2176,6 +2176,16 @@ impl Simulation {
     }
 
     fn pilot_drive_options(&self) -> FpsDriveOptions {
+        if let Some(opts) = self.network_hero_settings() {
+            return FpsDriveOptions {
+                damage_percent: opts.damage_percent.clamp(25, 500),
+                speed_percent: opts.speed_percent.clamp(50, 300),
+                reduction_percent: opts.armor_percent.min(90),
+                turn_percent: 100,
+                headshot_percent: opts.headshot_percent.clamp(100, 500),
+                steering: HullSteering::Directional,
+            };
+        }
         if !self.network_crew_active() && self.session.game_mode().is_single_player() {
             self.fps_drive_options
         } else {

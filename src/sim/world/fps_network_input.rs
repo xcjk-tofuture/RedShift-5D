@@ -368,12 +368,29 @@ impl Simulation {
             let Some(unit) = world.substrate.entities.get(actor) else {
                 return false;
             };
-            // A carried-over refinery can pack up again. Possession never
-            // grants arbitrary structure movement or weapon commands.
-            if unit.category() == crate::map::entities::EntityCategory::Structure
-                && !matches!(input, FpsInput::Deploy | FpsInput::ReleaseFire)
-            {
-                return false;
+            // A carried-over refinery can pack up again; an armed defense
+            // building may aim and fire while remaining stationary. Possession
+            // never grants arbitrary structure movement or deploy commands.
+            if unit.category() == crate::map::entities::EntityCategory::Structure {
+                let is_defense = !unit.in_construction_bstate()
+                    && world
+                        .object_type(unit.type_ref(), rules)
+                        .is_some_and(|o| super::fps_specials_a::fps_is_defense_structure(o, rules));
+                let allowed = if is_defense {
+                    matches!(
+                        input,
+                        FpsInput::Move { .. }
+                            | FpsInput::AimMove { .. }
+                            | FpsInput::Fire { .. }
+                            | FpsInput::HoldFire { .. }
+                            | FpsInput::ReleaseFire
+                    )
+                } else {
+                    matches!(input, FpsInput::Deploy | FpsInput::ReleaseFire)
+                };
+                if !allowed {
+                    return false;
+                }
             }
             if world.network_tactical_move(actor)
                 && !matches!(input, FpsInput::Move { .. } | FpsInput::AimMove { .. } | FpsInput::ReleaseFire)

@@ -457,6 +457,7 @@ test('solo online start emits VO2C ordered_alone and mid_join_preview reserves a
   assert.equal(preview.options.campaign.stage,'ALL01UMD');
   assert.equal(preview.options.launch.humans.some(h=>h.name==='PreviewFps'),true);
   assert.equal(preview.members.some(m=>m.name==='PreviewFps'),true);
+  assert.equal(preview.reserved_names.includes('PreviewFps'),true);
   assert.equal(preview.target_house,0x80);
   assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
 
