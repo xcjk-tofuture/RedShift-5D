@@ -653,6 +653,7 @@ impl App {
         }
         // Remote EXIT senders run DestroyConnection first (0x0064C9B1).
         crate::app::match_runtime::network_match::drain_mid_join_notices(state);
+        crate::app::match_runtime::network_match::drain_fps_human_kill_notices(state);
         crate::app::match_runtime::network_match::drain_departures(state);
         crate::app::match_runtime::network_match::post_speed_changes(state);
         crate::app::match_runtime::network_match::post_pause_changes(state);

@@ -51,7 +51,8 @@ mod frame_effects;
 mod fps_occupancy_tests;
 mod network_crew;
 pub use network_crew::{
-    CrewHouseSummary, FpsPlayerStats, FpsScoreEntry, LocalCrewRole, MAX_FPS_SEATS_PER_HOUSE,
+    CrewHouseSummary, FpsHumanKillNotice, FpsPlayerStats, FpsScoreEntry, LiveCrewHouseReport,
+    LocalCrewRole, MAX_FPS_SEATS_PER_HOUSE,
 };
 pub(crate) mod fps_network_input;
 pub mod fps_specials_a;
@@ -789,6 +790,8 @@ pub(crate) struct MultiplayerMidJoinSimState {
     fps_magnet_casters: BTreeMap<u64, u64>,
     fps_sov_yuri_state: fps_units_sov_yuri::FpsSovYuriModeState,
     fps_passenger_cooldowns: BTreeMap<u64, u16>,
+    main_rng: SimRng,
+    post_load_particle_system_constructed: bool,
 }
 
 /// The second pair of a four-round FPS salvo stays off the map until it
@@ -1156,6 +1159,9 @@ pub struct Simulation {
     /// Pending mid-join admission notifications `(sender_index)` for top-right HUD toasts.
     #[serde(skip)]
     pub(crate) pending_mid_join_notices: Vec<i8>,
+    /// Pending human-vs-human FPS kill notices for special broadcast & top-right kill feed.
+    #[serde(skip)]
+    pub(crate) pending_fps_human_kill_notices: Vec<FpsHumanKillNotice>,
     /// Direct FPS velocity & aim heading `(vx_cells_per_tick, vz_cells_per_tick, aim_facing_u16)`
     /// driven straight by WASD + mouselook without A* pathfinding (unhashed, non-serialized).
     #[serde(skip)]
@@ -2401,6 +2407,7 @@ impl Simulation {
         self.fps_open_topped_last_aim = None;
         self.pending_fps_possess_notices.clear();
         self.pending_mid_join_notices.clear();
+        self.pending_fps_human_kill_notices.clear();
         self.departed_senders.clear();
         self.executed_exit_owner = None;
         self.quit_requested = false;
@@ -2424,6 +2431,10 @@ impl Simulation {
             fps_magnet_casters: self.fps_magnet_casters.clone(),
             fps_sov_yuri_state: self.fps_sov_yuri_state.clone(),
             fps_passenger_cooldowns: self.fps_passenger_cooldowns.clone(),
+            main_rng: self.main_rng.clone(),
+            post_load_particle_system_constructed: self
+                .post_load_particle_system_constructed
+                .is_constructed(),
         }
     }
 
@@ -2442,6 +2453,11 @@ impl Simulation {
         self.fps_magnet_casters = state.fps_magnet_casters;
         self.fps_sov_yuri_state = state.fps_sov_yuri_state;
         self.fps_passenger_cooldowns = state.fps_passenger_cooldowns;
+        self.main_rng = state.main_rng;
+        self.post_load_particle_system_constructed =
+            crate::sim::ore_twinkle::PostLoadGasCloud::from_constructed(
+                state.post_load_particle_system_constructed,
+            );
     }
 
     pub(crate) fn crew_contains_source(&self, source: i8) -> bool {
@@ -2460,6 +2476,15 @@ impl Simulation {
     /// Drain synchronized mid-join admission notices `(sender_index)` for HUD toasts.
     pub fn take_mid_join_notices(&mut self) -> Vec<i8> {
         std::mem::take(&mut self.pending_mid_join_notices)
+    }
+
+    pub fn has_fps_human_kill_notices(&self) -> bool {
+        !self.pending_fps_human_kill_notices.is_empty()
+    }
+
+    /// Drain synchronized human-vs-human FPS kill notices for special broadcast & kill feed.
+    pub fn take_fps_human_kill_notices(&mut self) -> Vec<FpsHumanKillNotice> {
+        std::mem::take(&mut self.pending_fps_human_kill_notices)
     }
 
     /// Active FPS possessions `(optional sender index, entity_id)` without

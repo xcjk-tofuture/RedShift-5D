@@ -58,6 +58,32 @@ pub struct CrewHouseSummary {
     pub can_claim_fps: bool,
 }
 
+/// Read-only live crew summary for one non-observer human House, used to keep
+/// the lobby's mid-join preview room synchronized with in-match role swaps.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LiveCrewHouseReport {
+    pub house_index: u8,
+    pub leader_source: Option<u8>,
+    pub ai_rts: bool,
+    pub ai_level: u8,
+    pub rts_source: Option<i8>,
+    pub fps_sources: Vec<i8>,
+    pub standby_sources: Vec<i8>,
+}
+
+/// Synchronized edge emitted when one human-piloted FPS unit kills an enemy
+/// human-piloted FPS unit (drives center-top broadcast & top-right kill feed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpsHumanKillNotice {
+    pub victim_entity_id: u64,
+    pub killer_source: i8,
+    pub victim_source: i8,
+    pub killer_unit_type: Option<InternedId>,
+    pub victim_unit_type: Option<InternedId>,
+    pub headshot: bool,
+    pub killer_total_kills: u32,
+}
+
 #[derive(Clone, Hash, serde::Serialize, serde::Deserialize)]
 struct Seat {
     owner: InternedId,
@@ -493,6 +519,82 @@ impl Simulation {
         applied
     }
 
+    /// Live crew layout across every non-observer human House for lobby sync.
+    pub fn live_crew_houses_report(&self) -> Vec<LiveCrewHouseReport> {
+        if !self.session.execution_topology().is_lockstep() {
+            return Vec::new();
+        }
+        let house_count = self.houses.order().len();
+        let mut by_house: BTreeMap<usize, (InternedId, Option<u8>, Vec<i8>)> = BTreeMap::new();
+        for (source, house_index) in self.session.network_sources(house_count) {
+            let Some(&owner) = self.houses.order().get(house_index) else {
+                continue;
+            };
+            if self.session.is_observer_house(owner) {
+                continue;
+            }
+            let entry = by_house
+                .entry(house_index)
+                .or_insert_with(|| (owner, None, Vec::new()));
+            if (0..30).contains(&source) {
+                let s_u8 = source as u8;
+                entry.1 = Some(entry.1.map_or(s_u8, |cur| cur.min(s_u8)));
+            }
+            entry.2.push(source);
+        }
+        let mut out = Vec::with_capacity(by_house.len());
+        for (house_index, (owner, leader_source, mut sources)) in by_house {
+            let Ok(house_u8) = u8::try_from(house_index) else {
+                continue;
+            };
+            sources.sort_unstable();
+            sources.dedup();
+            let ai_rts = self.crew.operators.contains_key(&owner);
+            let ai_level = self
+                .crew
+                .operators
+                .get(&owner)
+                .map_or(0, |op| op.difficulty().as_i32() as u8);
+            let house_has_seats = self.crew.seats.values().any(|s| s.owner == owner);
+            let (rts_source, fps_sources, standby_sources) = if house_has_seats {
+                let mut fps = Vec::new();
+                let mut standby = Vec::new();
+                for (&src, seat) in &self.crew.seats {
+                    if seat.owner != owner || seat.retired {
+                        continue;
+                    }
+                    if seat.standby {
+                        standby.push(src);
+                    } else if seat.pilot {
+                        fps.push(src);
+                    }
+                }
+                fps.sort_unstable();
+                standby.sort_unstable();
+                (self.active_human_rts_source(owner), fps, standby)
+            } else {
+                let active_house = self
+                    .houses
+                    .get(&owner)
+                    .is_some_and(|h| !h.left_game() && !h.is_defeated() && !h.has_lost());
+                let rts = active_house
+                    .then(|| sources.iter().copied().find(|&s| (0..30).contains(&s)))
+                    .flatten();
+                (rts, Vec::new(), Vec::new())
+            };
+            out.push(LiveCrewHouseReport {
+                house_index: house_u8,
+                leader_source,
+                ai_rts,
+                ai_level,
+                rts_source,
+                fps_sources,
+                standby_sources,
+            });
+        }
+        out
+    }
+
     /// Read-only crew state for the local player's House (for in-match swap UI).
     pub fn local_crew_role_summary(&self) -> Option<CrewHouseSummary> {
         if !self.session.execution_topology().is_lockstep()
@@ -685,6 +787,36 @@ impl Simulation {
         None
     }
 
+    fn push_fps_human_kill_notice(
+        &mut self,
+        victim_entity_id: u64,
+        killer_id: u64,
+        killer_source: i8,
+        victim_source: i8,
+        headshot: bool,
+        killer_total_kills: u32,
+    ) {
+        let killer_unit_type = self
+            .substrate
+            .entities
+            .get(killer_id)
+            .map(|e| e.type_ref());
+        let victim_unit_type = self
+            .substrate
+            .entities
+            .get(victim_entity_id)
+            .map(|e| e.type_ref());
+        self.pending_fps_human_kill_notices.push(FpsHumanKillNotice {
+            victim_entity_id,
+            killer_source,
+            victim_source,
+            killer_unit_type,
+            victim_unit_type,
+            headshot,
+            killer_total_kills,
+        });
+    }
+
     /// Deterministic FPS kill/death/score bookkeeping on terminal entity death.
     /// - `D` increments whenever a human-piloted unit dies.
     /// - `K` increments ONLY when a human-piloted unit kills an enemy human-piloted unit.
@@ -727,8 +859,12 @@ impl Simulation {
             && vs != ks
             && self.crew.fps_human_kill_counted.insert(victim_id)
         {
-            let entry = self.crew.fps_stats.entry(ks).or_default();
-            entry.kills = entry.kills.saturating_add(1);
+            let total_kills = {
+                let entry = self.crew.fps_stats.entry(ks).or_default();
+                entry.kills = entry.kills.saturating_add(1);
+                entry.kills
+            };
+            self.push_fps_human_kill_notice(victim_id, killer_id, ks, vs, false, total_kills);
         }
         if self.crew.fps_score_kill_counted.insert(victim_id) {
             let pts = if victim_cost > 0 {
@@ -771,10 +907,29 @@ impl Simulation {
                 if let Some(tid) = ev.target_id
                     && let Some(vs) = self.fps_possessor_of(tid)
                     && vs != ks
-                    && self.crew.fps_human_kill_counted.insert(tid)
                 {
-                    let entry = self.crew.fps_stats.entry(ks).or_default();
-                    entry.kills = entry.kills.saturating_add(1);
+                    if self.crew.fps_human_kill_counted.insert(tid) {
+                        let total_kills = {
+                            let entry = self.crew.fps_stats.entry(ks).or_default();
+                            entry.kills = entry.kills.saturating_add(1);
+                            entry.kills
+                        };
+                        self.push_fps_human_kill_notice(
+                            tid,
+                            ev.shooter_id.unwrap_or(0),
+                            ks,
+                            vs,
+                            ev.headshot_kill,
+                            total_kills,
+                        );
+                    } else if ev.headshot_kill
+                        && let Some(notice) = self
+                            .pending_fps_human_kill_notices
+                            .iter_mut()
+                            .find(|n| n.victim_entity_id == tid)
+                    {
+                        notice.headshot = true;
+                    }
                 }
             } else if ev.damage_dealt > 0 {
                 let hit_pts = ((ev.damage_dealt + 24) / 25).clamp(1, 10);

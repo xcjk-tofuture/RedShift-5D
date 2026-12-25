@@ -1226,6 +1226,7 @@ impl Simulation {
                 // are told apart by their own sources. A watcher sends
                 // nothing: the followed player's EXIT is a remote one too.
                 let local = !self.session.watcher()
+                    && self.session.pending_mid_join_source().is_none()
                     && match (self.session.local_shared_house_source(), sender) {
                         (Some(local), Some(sender)) => local == sender,
                         _ => self

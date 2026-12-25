@@ -510,9 +510,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             if operator {
                 if room.computer_commands() {
                     active=match room.operator_level(){AiDifficulty::Easy=>CREW_AI_EASY,AiDifficulty::Normal=>CREW_AI_NORMAL,AiDifficulty::Hard=>CREW_AI_HARD};
-                    if protocol.mid_join_staging.is_none() {
-                        lan_status[visible_row]=Some("电脑运营");
-                    }
+                    lan_status[visible_row]=Some("电脑运营");
                 }
                 if (room.computer_commands() || room.pilot_count()<4) && (host || is_local || room.computer_commands()){
                     for (code,label) in [(CREW_AI_EASY,"简单电脑"),(CREW_AI_NORMAL,"中等电脑"),(CREW_AI_HARD,"冷酷电脑")] {
@@ -700,7 +698,9 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         let adding = Some(row) == add_slot;
         let bare = several && human.is_none() && ai.is_none();
         if let Some(staging) = protocol.mid_join_staging.as_ref() {
-            if !virtual_ai && let Some((_, player)) = human {
+            if virtual_ai {
+                lan_status[visible_row] = Some("电脑运营");
+            } else if let Some((_, player)) = human {
                 let pending = is_local
                     || staging
                         .reserved_names

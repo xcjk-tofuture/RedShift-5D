@@ -103,19 +103,24 @@ function midJoinGrant(key,address,m,s,house,ttl) {
   return {...base,mid_join_certificate:mj.toString('base64url')};
 }
 
+const activeMatchUsers = m => m.users.filter(u => !u.retired && !m.ended.has(u));
+const matchBuild = r => r.match?.build ?? r.host?.build;
+
 // Compute joinable Houses and open FPS slots for an active match.
 // RTS seats are NEVER exposed externally; only open FPS (UnitsOnly) seats are listed.
 // Reserved staging seats (`reserved_mid_joins`) hold slots so previewing players occupy a seat.
 function openFpsHouses(m,excludeSession=null) {
   const maxTotal=m.options?.campaign?5:30;
-  const activeUsers=m.users.filter(u=>!m.ended.has(u)).length;
+  const activeUsersList=activeMatchUsers(m);
+  const activeUsers=activeUsersList.length;
+  const activeNames=new Set(activeUsersList.map(u=>u.name));
   let otherReserved=0;
   if(m.reserved_mid_joins){
     for(const u of m.reserved_mid_joins.keys())if(u!==excludeSession)otherReserved++;
   }
   const peerHeadroom=Math.min(30-m.users.length-otherReserved,maxTotal-activeUsers-otherReserved);
   if(peerHeadroom<=0)return [];
-  const joinedForHouse=house=>m.mid_joins.filter(j=>j.house===house&&!m.ended.has(j.user)).length;
+  const joinedForHouse=house=>m.mid_joins.filter(j=>j.house===house&&!j.user.retired&&!m.ended.has(j.user));
   const reservedForHouse=house=>{
     let n=0;
     if(m.reserved_mid_joins){
@@ -126,15 +131,28 @@ function openFpsHouses(m,excludeSession=null) {
     return n;
   };
   if(m.options?.campaign){
-    const ps=m.options.campaign.playing_sources??[];
-    let initialActiveFps=0;
-    for(const entry of ps){
-      if(entry.role==='RTS')continue;
-      const u=m.initial_users.find(x=>x.name===entry.player);
-      if(u&&!m.ended.has(u))initialActiveFps++;
-    }
     const house=0x80; // resolves to network_source_house(0) (campaign Player House)
-    const taken=initialActiveFps+joinedForHouse(house)+reservedForHouse(house);
+    const lc=m.live_crew?.houses?.[0];
+    let taken;
+    if(lc){
+      const knownFps=new Set();
+      for(const name of lc.fps_players)if(activeNames.has(name))knownFps.add(name);
+      for(const j of joinedForHouse(house)){
+        if(j.user.name!==lc.rts_player&&!lc.standby_players.includes(j.user.name)){
+          knownFps.add(j.user.name);
+        }
+      }
+      taken=knownFps.size+reservedForHouse(house);
+    } else {
+      const ps=m.options.campaign.playing_sources??[];
+      let initialActiveFps=0;
+      for(const entry of ps){
+        if(entry.role==='RTS')continue;
+        const u=m.initial_users.find(x=>x.name===entry.player);
+        if(u&&!u.retired&&!m.ended.has(u))initialActiveFps++;
+      }
+      taken=initialActiveFps+joinedForHouse(house).length+reservedForHouse(house);
+    }
     const openFps=Math.max(0,Math.min(4-taken,peerHeadroom));
     return openFps>0?[{house,label:m.options.campaign.stage,open_fps:openFps,max_fps:4}]:[];
   }
@@ -144,14 +162,27 @@ function openFpsHouses(m,excludeSession=null) {
     const leaderSource=m.initial_users.findIndex(u=>u.name===g.leader.name);
     if(leaderSource<0||leaderSource>=30)continue;
     const house=0x80|leaderSource;
-    let initialActiveFps=0;
-    for(const h of g.members){
-      const isRts=!g.ai&&h===g.leader;
-      if(isRts)continue;
-      const u=m.initial_users.find(x=>x.name===h.name);
-      if(u&&!m.ended.has(u))initialActiveFps++;
+    const lc=m.live_crew?.houses?.find(h=>h.leader_source===leaderSource);
+    let taken;
+    if(lc){
+      const knownFps=new Set();
+      for(const name of lc.fps_players)if(activeNames.has(name))knownFps.add(name);
+      for(const j of joinedForHouse(house)){
+        if(j.user.name!==lc.rts_player&&!lc.standby_players.includes(j.user.name)){
+          knownFps.add(j.user.name);
+        }
+      }
+      taken=knownFps.size+reservedForHouse(house);
+    } else {
+      let initialActiveFps=0;
+      for(const h of g.members){
+        const isRts=!g.ai&&h===g.leader;
+        if(isRts)continue;
+        const u=m.initial_users.find(x=>x.name===h.name);
+        if(u&&!u.retired&&!m.ended.has(u))initialActiveFps++;
+      }
+      taken=initialActiveFps+joinedForHouse(house).length+reservedForHouse(house);
     }
-    const taken=initialActiveFps+joinedForHouse(house)+reservedForHouse(house);
     const openFps=Math.max(0,Math.min(4-taken,peerHeadroom));
     if(openFps>0){
       out.push({house,label:g.leader.name,open_fps:openFps,max_fps:4});
@@ -163,57 +194,200 @@ function openFpsHouses(m,excludeSession=null) {
 function buildMidJoinDisplayOptions(m,s,chosenHouse) {
   const opts=structuredClone(m.options);
   const launch=opts.launch;
-  const takenRows=new Set();
-  for(const h of launch.humans)if(Number.isInteger(h.raw_slot_index))takenRows.add(h.raw_slot_index);
-  for(const ai of launch.opponents)if(Number.isInteger(ai.raw_slot_index))takenRows.add(ai.raw_slot_index);
-  const nextFreeRow=(limit)=>{for(let r=0;r<limit;r++)if(!takenRows.has(r)){takenRows.add(r);return r;}return null;};
-  const extraUsers=[];
-  for(const j of m.mid_joins)if(!m.ended.has(j.user))extraUsers.push({user:j.user,house:j.house});
+  const activeUsers=activeMatchUsers(m);
+  const activeNames=new Set(activeUsers.map(u=>u.name));
+  const reservedEntries=[];
   if(m.reserved_mid_joins){
     for(const [u,entry] of m.reserved_mid_joins.entries()){
-      if(!extraUsers.some(x=>x.user===u))extraUsers.push({user:u,house:u===s?chosenHouse:entry.house});
+      reservedEntries.push({user:u,house:u===s?chosenHouse:entry.house});
     }
   }
+  if(s&&!reservedEntries.some(x=>x.user===s)){
+    reservedEntries.push({user:s,house:chosenHouse});
+  }
+  const takenRows=new Set();
+  for(const ai of launch.opponents)if(Number.isInteger(ai.raw_slot_index))takenRows.add(ai.raw_slot_index);
+  const nextFreeRow=(limit)=>{for(let r=0;r<limit;r++)if(!takenRows.has(r)){takenRows.add(r);return r;}return null;};
+
   if(opts.campaign){
-    const usedRoles=new Set((opts.campaign.playing_sources??[]).map(x=>x.role));
-    const fpsRoles=['FPS1','FPS2','FPS3','FPS4'];
-    const baseSlot=launch.humans[0]?.slot??{country:0,country_random:false,color_index:0,color_random:false,start_position:'Auto',team:'None'};
-    for(const {user} of extraUsers){
-      if(launch.humans.some(h=>h.name===user.name))continue;
-      const row=nextFreeRow(5);
-      const role=fpsRoles.find(r=>!usedRoles.has(r));
-      if(row===null||!role)continue;
-      usedRoles.add(role);
-      launch.humans.push({
-        name:user.name,
-        raw_slot_index:row,
-        role:{Player:{group:0}},
-        slot:structuredClone(baseSlot),
-      });
-      opts.campaign.playing_sources.push({player:user.name,role});
+    const origPlaying=m.options.campaign.playing_sources??[];
+    const origRts=origPlaying.find(x=>x.role==='RTS');
+    const origRoleByName=new Map(origPlaying.map(x=>[x.player,x.role]));
+    const lc=m.live_crew?.houses?.[0];
+    const rtsName=lc
+      ?(!lc.ai_rts&&lc.rts_player&&activeNames.has(lc.rts_player)?lc.rts_player:null)
+      :(origRts&&activeNames.has(origRts.player)?origRts.player:null);
+    if(rtsName===null){
+      opts.campaign.operator_ai=['Hard','Normal','Easy'][lc?.ai_level??0]??'Hard';
     }
-    opts.campaign.playing_sources.sort((a,b)=>a.player.toLowerCase()<b.player.toLowerCase()?-1:1);
-  } else {
-    const crews=groups(launch);
-    for(const {user,house} of extraUsers){
-      if(launch.humans.some(h=>h.name===user.name))continue;
-      const row=nextFreeRow(30);
-      if(row===null)continue;
-      const leaderSource=(house&0x80)?(house&0x7f):0;
-      const leaderName=m.initial_users[leaderSource]?.name;
-      const group=crews.find(g=>g.leader.name===leaderName)??crews[0];
-      const leader=group?.leader??launch.humans[0];
-      const slot=structuredClone(leader.slot);
-      slot.crew_leader=leader.raw_slot_index;
-      delete slot.crew_difficulty;
-      launch.humans.push({
-        name:user.name,
-        raw_slot_index:row,
-        role:{Player:{group:0}},
-        slot,
-      });
+    const fpsRoles=['FPS1','FPS2','FPS3','FPS4'];
+    const usedRoles=new Set();
+    const entries=[];
+    const seenNames=new Set();
+    if(rtsName){
+      entries.push({name:rtsName,role:'RTS'});
+      usedRoles.add('RTS');
+      seenNames.add(rtsName);
+    }
+    const candidateNames=[];
+    for(const u of activeUsers){
+      if(!seenNames.has(u.name)){seenNames.add(u.name);candidateNames.push(u.name);}
+    }
+    for(const {user} of reservedEntries){
+      if(!seenNames.has(user.name)){seenNames.add(user.name);candidateNames.push(user.name);}
+    }
+    for(const name of candidateNames){
+      if(entries.length>=5)break;
+      const origRole=origRoleByName.get(name);
+      const role=(origRole&&origRole!=='RTS'&&!usedRoles.has(origRole))
+        ?origRole
+        :fpsRoles.find(r=>!usedRoles.has(r));
+      if(!role)continue;
+      usedRoles.add(role);
+      entries.push({name,role});
+    }
+    const baseSlot=structuredClone(m.options.launch.humans[0]?.slot??{country:0,country_random:false,color_index:0,color_random:false,start_position:'Auto',team:'None'});
+    delete baseSlot.crew_leader;
+    delete baseSlot.crew_difficulty;
+    launch.humans=entries.map((entry,row)=>({
+      name:entry.name,
+      raw_slot_index:row,
+      role:{Player:{group:0}},
+      slot:structuredClone(baseSlot),
+    }));
+    launch.local_player_index=0;
+    opts.campaign.playing_sources=entries
+      .map(e=>({player:e.name,role:e.role}))
+      .sort((a,b)=>a.player.toLowerCase()<b.player.toLowerCase()?-1:1);
+    return opts;
+  }
+
+  // Skirmish: strip departed players, apply live crew roles, preserve tuning fields.
+  const origLaunch=m.options.launch;
+  const origCoop=origLaunch.options.host_rules?.coop??{};
+  const origCrews=groups(origLaunch);
+  const crewMetaByLeader=new Map();
+  const memberToLeader=new Map();
+  const origHumanByName=new Map();
+  for(const h of origLaunch.humans)origHumanByName.set(h.name,h);
+  for(const g of origCrews){
+    const leaderSource=m.initial_users.findIndex(u=>u.name===g.leader.name);
+    if(leaderSource<0||leaderSource>=30)continue;
+    const templateSlot=structuredClone(g.leader.slot);
+    delete templateSlot.crew_leader;
+    delete templateSlot.crew_difficulty;
+    const rawLevel=origCoop.ai_levels?.[g.leader.raw_slot_index]??0;
+    crewMetaByLeader.set(leaderSource,{
+      leaderSource,
+      templateSlot,
+      origAi:g.ai,
+      origAiLevel:[0,1,2].includes(rawLevel)?rawLevel:0,
+      origLeaderName:g.leader.name,
+    });
+    for(const h of g.members)memberToLeader.set(h.name,leaderSource);
+  }
+  for(const j of m.mid_joins){
+    if(j.user.retired||m.ended.has(j.user))continue;
+    const ls=(j.house&0x80)?(j.house&0x7f):0;
+    memberToLeader.set(j.user.name,ls);
+  }
+  const fallbackMeta=crewMetaByLeader.values().next().value??{
+    leaderSource:0,
+    templateSlot:{country:0,country_random:false,color_index:0,color_random:false,start_position:'Auto',team:'None'},
+    origAi:true,
+    origAiLevel:0,
+    origLeaderName:'',
+  };
+  const desired=[];
+  const seenNames=new Set();
+  for(const u of activeUsers){
+    if(seenNames.has(u.name))continue;
+    seenNames.add(u.name);
+    const origH=origHumanByName.get(u.name);
+    desired.push({
+      name:u.name,
+      leaderSource:memberToLeader.get(u.name)??fallbackMeta.leaderSource,
+      origRow:origH?.raw_slot_index??null,
+      observer:origH?.role==='Observer',
+      origSlot:origH?.slot??null,
+    });
+  }
+  for(const {user,house} of reservedEntries){
+    if(seenNames.has(user.name))continue;
+    seenNames.add(user.name);
+    const ls=(house&0x80)?(house&0x7f):fallbackMeta.leaderSource;
+    desired.push({
+      name:user.name,
+      leaderSource:ls,
+      origRow:null,
+      observer:false,
+      origSlot:null,
+    });
+  }
+  const newHumans=[];
+  const groupHumansMap=new Map();
+  // Reserve preserved original rows first so surviving initial players keep their seats.
+  for(const d of desired){
+    if(Number.isInteger(d.origRow)&&d.origRow>=0&&d.origRow<30&&!takenRows.has(d.origRow)){
+      takenRows.add(d.origRow);
+      d.assignedRow=d.origRow;
+    } else {
+      d.assignedRow=null;
     }
   }
+  for(const d of desired){
+    const row=d.assignedRow!==null?d.assignedRow:nextFreeRow(30);
+    if(row===null)continue;
+    const meta=crewMetaByLeader.get(d.leaderSource)??fallbackMeta;
+    const slot=structuredClone(d.observer&&d.origSlot?d.origSlot:meta.templateSlot);
+    delete slot.crew_leader;
+    delete slot.crew_difficulty;
+    const human={
+      name:d.name,
+      raw_slot_index:row,
+      role:d.observer?'Observer':{Player:{group:0}},
+      slot,
+    };
+    newHumans.push(human);
+    if(!d.observer){
+      if(!groupHumansMap.has(d.leaderSource))groupHumansMap.set(d.leaderSource,[]);
+      groupHumansMap.get(d.leaderSource).push(human);
+    }
+  }
+  launch.humans=newHumans;
+  launch.local_player_index=0;
+  if(Array.isArray(launch.options.queue)){
+    launch.options.queue=launch.options.queue.filter(n=>newHumans.some(h=>h.name===n&&h.role==='Observer'));
+  }
+  launch.options.host_rules=launch.options.host_rules??{};
+  const coop={...origCoop};
+  const crew_leaders=Array(30).fill(0);
+  const ai_levels=Array(30).fill(0);
+  let ai_rows=0;
+  let operator_rows=0;
+  for(const [leaderSource,groupHumans] of groupHumansMap.entries()){
+    if(!groupHumans.length)continue;
+    const meta=crewMetaByLeader.get(leaderSource)??fallbackMeta;
+    const lc=m.live_crew?.houses?.find(h=>h.leader_source===leaderSource);
+    const rtsHuman=lc
+      ?(!lc.ai_rts&&lc.rts_player?groupHumans.find(h=>h.name===lc.rts_player):null)
+      :(!meta.origAi?groupHumans.find(h=>h.name===meta.origLeaderName):null);
+    const isAiRts=lc?lc.ai_rts:(meta.origAi||!rtsHuman);
+    const anchorRow=rtsHuman?rtsHuman.raw_slot_index:groupHumans[0].raw_slot_index;
+    const aiLevel=lc?lc.ai_level:meta.origAiLevel;
+    const safeAiLevel=[0,1,2].includes(aiLevel)?aiLevel:0;
+    for(const h of groupHumans){
+      crew_leaders[h.raw_slot_index]=anchorRow+1;
+      if(isAiRts)ai_levels[h.raw_slot_index]=safeAiLevel;
+    }
+    if(isAiRts)ai_rows|=1<<anchorRow;
+    else operator_rows|=1<<anchorRow;
+  }
+  coop.crew_leaders=crew_leaders;
+  coop.ai_levels=ai_levels;
+  coop.ai_rows=ai_rows;
+  coop.operator_rows=operator_rows;
+  launch.options.host_rules.coop=coop;
   return opts;
 }
 
@@ -226,8 +400,9 @@ function requestMatchSnapshot(dest,m){
     return m.snapshot;
   }
   if(!m.snapshot_pending||t-m.snapshot_pending.requested_at>=SNAPSHOT_REQUEST_COOLDOWN_SECONDS){
-    const donor=(!dest.host.retired&&m.users.includes(dest.host)&&!m.ended.has(dest.host))
-      ?dest.host
+    const preferred=m.donor_host??dest.host;
+    const donor=(preferred&&!preferred.retired&&m.users.includes(preferred)&&!m.ended.has(preferred))
+      ?preferred
       :m.users.find(u=>!u.retired&&!m.ended.has(u));
     if(donor){
       const request_id=randomUUID();
@@ -239,14 +414,23 @@ function requestMatchSnapshot(dest,m){
 }
 
 function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
-  const members=[...dest.players].map(u=>({...member(u),flags:u===dest.host?1:0}));
+  const options=buildMidJoinDisplayOptions(m,s,chosenHouse);
+  const sessionByName=new Map();
+  for(const u of m.users)if(!u.retired&&!m.ended.has(u))sessionByName.set(u.name,u);
+  if(m.reserved_mid_joins)for(const u of m.reserved_mid_joins.keys())sessionByName.set(u.name,u);
+  for(const u of dest.players)if(!m.ended.has(u)||m.reserved_mid_joins?.has(u))sessionByName.set(u.name,u);
+  const displayHost=m.donor_host??dest.host;
+  const members=options.launch.humans
+    .map(h=>sessionByName.get(h.name))
+    .filter(Boolean)
+    .map(u=>({...member(u),flags:u===displayHost?1:0}));
   const reserved_names=[...(m.reserved_mid_joins?.keys()??[])].map(u=>u.name);
   return {
     match_id:m.id,
     channel:channel(dest),
     members,
     reserved_names,
-    options:buildMidJoinDisplayOptions(m,s,chosenHouse),
+    options,
     elapsed_s:Math.max(0,now()-m.created),
     target_house:chosenHouse,
     houses:openFpsHouses(m,s),
@@ -324,16 +508,19 @@ export class Lobby {
     // Host and guests can leave independently. Never renumber relay sources
     // or revoke the remaining players' grants when the original host leaves.
     const m=r.match;
+    const wasHost=r.host===s;
     m.ended.add(s);
-    const done=m.ended.size===m.users.length;
+    if(m.snapshot_pending?.donor===s)m.snapshot_pending=null;
+    const survivors=activeMatchUsers(m);
+    const done=survivors.length===0;
     // In stock missions, finished players stay in join order until the last
     // finish or departure. Other modes keep their host-only rematch.
-    const canReturn=r.options?.campaign ? r.players.has(r.host) : s===r.host && done;
+    const canReturn=r.options?.campaign ? r.players.has(r.host) : wasHost && done;
     if(!backToRoom || !canReturn){
       const drop=u=>{r.players.delete(u);u.room=null;emit(u,'channel_left');};
       drop(s);
       // No handover: release waiting guests as soon as their host leaves.
-      if(s===r.host)for(const u of r.players)if(m.ended.has(u))drop(u);
+      if(wasHost)for(const u of r.players)if(m.ended.has(u))drop(u);
     }
     if(!r.players.size)this.close(r);
     else if(done){
@@ -341,16 +528,47 @@ export class Lobby {
         for(const u of m.reserved_mid_joins.keys()){r.players.delete(u);u.room=null;emit(u,'channel_left');}
         m.reserved_mid_joins.clear();
       }
-      this.reopen(r);
+      if(!r.players.size){
+        this.close(r);
+      } else {
+        if(r.detachedKey){
+          this.rooms.delete(r.detachedKey);
+          delete r.detachedKey;
+          if(this.rooms.has(r.info.name)){
+            this.close(r);
+            return;
+          }
+          this.rooms.set(r.info.name,r);
+        }
+        this.reopen(r);
+      }
     }
-    else if(s===r.host&&!r.players.has(s)){
-      // Keep expiry, ticket renewal and resource accounting for survivors,
-      // but allow the host to reuse their default room name immediately.
-      this.rooms.delete(r.info.name);
+    else if(wasHost&&!r.players.has(s)){
+      // Keep r.host pointing to the original host (no room-return handover when
+      // survivors finish), keep expiry/ticket renewal, assign a live donor for
+      // mid-join snapshots, and rename the detached match so the departed host
+      // creating a new room never produces duplicate room names.
+      const oldMapKey=r.detachedKey??r.info.name;
+      this.rooms.delete(oldMapKey);
+      const nextDonor=survivors.find(u=>r.players.has(u))??survivors[0];
+      if(nextDonor){
+        m.donor_host=nextDonor;
+        const baseName=`${nextDonor.name}'s_game`.slice(0,48);
+        const nameTaken=candidate=>[...this.rooms.values()].some(other=>other!==r&&other.info.name===candidate);
+        let nextName=baseName;
+        for(let n=2;nameTaken(nextName);n++){
+          const suffix=`#${n}`;
+          nextName=`${baseName.slice(0,48-suffix.length)}${suffix}`;
+        }
+        r.info={...r.info,name:nextName};
+      }
       r.detachedKey=Symbol();
       this.rooms.set(r.detachedKey,r);
       notifyMidJoinObservers(r,m,s);
     } else {
+      if(m.donor_host===s){
+        m.donor_host=survivors.find(u=>r.players.has(u))??survivors[0]??null;
+      }
       notifyMidJoinObservers(r,m,s);
     }
   }
@@ -377,7 +595,7 @@ export class Lobby {
   }
   list(kind,viewer) {
     const rooms=kind===0?[this.public]:[...this.rooms.values()].filter(r=>
-      !r.match && (!viewer || r.host.build===viewer.build));
+      !r.match && (!viewer || matchBuild(r)===viewer.build));
     return {kind,channels:rooms.map(channel)};
   }
   matches(viewer) {
@@ -385,7 +603,9 @@ export class Lobby {
     for(const r of this.rooms.values()){
       const m=r.match;
       if(!m||m.stage!=='playing')continue;
-      if(viewer&&r.host.build!==viewer.build)continue;
+      if(viewer&&matchBuild(r)!==viewer.build)continue;
+      const activeNames=activeMatchUsers(m).map(u=>u.name);
+      if(!activeNames.length)continue;
       const houses=openFpsHouses(m);
       const open_fps_slots=houses.reduce((sum,h)=>sum+h.open_fps,0);
       const map=m.options?.campaign?m.options.campaign.stage:(m.options?.map_metadata?.display_name??'');
@@ -395,7 +615,7 @@ export class Lobby {
         map,
         watchers:0,
         max_watchers:0,
-        names:m.users.filter(u=>!m.ended.has(u)).map(u=>u.name),
+        names:activeNames,
         campaign:!!m.options?.campaign,
         password:!!r.password,
         open_fps_slots,
@@ -456,7 +676,7 @@ export class Lobby {
       check(dest && dest.match?.stage==='playing','unknown_match',409);
       const alreadyReserved=r===dest && dest.match.reserved_mid_joins?.has(s);
       check(!r || r===this.public || alreadyReserved,'match_active',409);
-      check(dest.host.build===s.build,'upgrade_required',426);
+      check(matchBuild(dest)===s.build,'upgrade_required',426);
       check(alreadyReserved || !dest.password || (typeof p.key==='string'&&sha(p.key)===dest.password),'room_password',403);
       const m=dest.match;
       check(!m.users.includes(s) || m.ended.has(s),'match_active',409);
@@ -488,7 +708,7 @@ export class Lobby {
       check(dest && dest.match?.stage==='playing','unknown_match',409);
       const reserved=r===dest ? dest.match.reserved_mid_joins?.get(s) : null;
       check(!r || r===this.public || !!reserved,'match_active',409);
-      check(dest.host.build===s.build,'upgrade_required',426);
+      check(matchBuild(dest)===s.build,'upgrade_required',426);
       check(!!reserved || !dest.password || (typeof p.key==='string'&&sha(p.key)===dest.password),'room_password',403);
       const m=dest.match;
       check(!m.users.includes(s) || m.ended.has(s),'match_active',409);
@@ -587,7 +807,7 @@ export class Lobby {
       return;
     }
     check(r.host,'not_in_room',409);
-    if(['relay_ready','latency_ready','renew_relay','finish','snapshot_upload'].includes(op))return this.matchCommand(s,op,p);
+    if(['relay_ready','latency_ready','renew_relay','finish','snapshot_upload','crew_roles'].includes(op))return this.matchCommand(s,op,p);
     check(!r.match,'match_active',409);
     const host=()=>check(r.host===s,'not_host',403);
     const names=Array.from(r.players,v=>v.name);
@@ -690,7 +910,7 @@ export class Lobby {
       const generations=users.some(u=>u.registered) ? this.accounts.reserve(users) : users.map(u=>u.generation+1);
       const roster=users.map((u,source_index)=>({...member(u),source_index}));
       const seed=randomInt(1,2147483647);
-      const m=r.match={id:randomUUID(),created:now(),rate:tickRate(r.options),users:[...users],
+      const m=r.match={id:randomUUID(),created:now(),build:r.host.build,live_crew:null,rate:tickRate(r.options),users:[...users],
         initial_users:[...users],initial_roster:roster,ordered_alone:users.length===1,
         options:structuredClone(r.options),version:p.version,rules_digest:p.rules_digest,
         seed,pings:null,mid_joins:[],reserved_mid_joins:new Map(),
@@ -731,6 +951,36 @@ export class Lobby {
     }else if(op==='renew_relay'){
       check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
       emit(s,'relay_renewed',{match_id,relay:grant(this.key,this.address,m,s,300)});
+    }else if(op==='crew_roles'){
+      check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
+      check(Number.isInteger(p.frame)&&p.frame>=0&&Array.isArray(p.houses)&&p.houses.length<=30);
+      const houses=[];
+      for(const h of p.houses){
+        check(h&&typeof h==='object'&&!Array.isArray(h));
+        check(Number.isInteger(h.house)&&h.house>=0&&h.house<128);
+        check(typeof h.ai_rts==='boolean');
+        check(h.rts_player===null||typeof h.rts_player==='string');
+        check(Array.isArray(h.fps_players)&&h.fps_players.length<=30&&h.fps_players.every(n=>typeof n==='string'));
+        check(Array.isArray(h.standby_players)&&h.standby_players.length<=30&&h.standby_players.every(n=>typeof n==='string'));
+        const leader_source=(h.leader_source===undefined||h.leader_source===null)?null:h.leader_source;
+        check(leader_source===null||(Number.isInteger(leader_source)&&leader_source>=0&&leader_source<30));
+        const ai_level=(h.ai_level===undefined||h.ai_level===null)?0:h.ai_level;
+        check([0,1,2].includes(ai_level));
+        houses.push({
+          house:h.house,
+          leader_source,
+          ai_rts:h.ai_rts,
+          ai_level,
+          rts_player:h.rts_player,
+          fps_players:[...h.fps_players],
+          standby_players:[...h.standby_players],
+        });
+      }
+      houses.sort((a,b)=>a.house-b.house);
+      if(m.live_crew&&p.frame<m.live_crew.frame)return;
+      const changed=!m.live_crew||!isDeepStrictEqual(m.live_crew.houses,houses);
+      m.live_crew={frame:p.frame,houses};
+      if(changed)notifyMidJoinObservers(r,m);
     }else if(op==='snapshot_upload'){
       check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
       check(typeof p.request_id==='string'&&p.request_id.length>0&&p.request_id.length<=64);

@@ -499,8 +499,47 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     }
     println!("[E2E] Host reached frame {} in {} ms", host_sim.session().binary_frame(), t_start.elapsed().as_millis());
 
-    // 2) P2 calls mid_join_preview -> Host receives snapshot_request -> Host uploads real compressed snapshot.
-    let _ = p2.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
+    // 1b) Host yields RTS to AI over live UDP and reports live crew_roles to lobby.
+    let yield_rec = host_sim
+        .encode_crew_role_swap_record(crate::sim::command::CrewRoleSwapAction::YieldRtsToAi)
+        .expect("host encode YieldRtsToAi");
+    assert!(host_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(
+        yield_rec,
+        host_sim.session().tick(),
+    )));
+    let yield_deadline = Instant::now() + Duration::from_secs(15);
+    while host_sim.local_crew_role_summary().is_some_and(|s| !s.rts_is_ai) {
+        assert!(Instant::now() < yield_deadline, "YieldRtsToAi timed out");
+        if !step_peer_live(&mut host_sim, &mut host_live, &rules) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let crew_report = host_sim.live_crew_houses_report();
+    assert!(crew_report.iter().any(|h| h.ai_rts), "host crew report must show ai_rts=true");
+    let _ = host.cmd(
+        "crew_roles",
+        json!({
+            "match_id": match_id,
+            "frame": host_sim.session().binary_frame().saturating_sub(1),
+            "houses": crew_report.iter().map(|h| json!({
+                "house": h.house_index,
+                "leader_source": h.leader_source,
+                "ai_rts": h.ai_rts,
+                "ai_level": h.ai_level,
+                "rts_player": h.rts_source.map(|_| host_name.clone()),
+                "fps_players": h.fps_sources.iter().map(|_| host_name.clone()).collect::<Vec<_>>(),
+                "standby_players": h.standby_sources.iter().map(|_| host_name.clone()).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }),
+    );
+
+    // 2) P2 calls mid_join_preview -> verifies AI RTS & 3/4 open FPS -> Host uploads real compressed snapshot.
+    let p2_prev_evs = p2.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
+    let p2_room = find_event(&p2_prev_evs, "mid_join_room").expect("p2 mid_join_room").clone();
+    assert_eq!(p2_room["options"]["campaign"]["operator_ai"].as_str(), Some("Hard"), "yielded RTS must show operator_ai=Hard");
+    assert_eq!(p2_room["houses"][0]["open_fps"].as_u64(), Some(3), "yielded host occupies 1 FPS seat -> 3 open");
+    assert!(!p2_room["options"]["campaign"]["playing_sources"].as_array().unwrap().iter().any(|p| p["role"] == "RTS"));
+    assert_eq!(p2_room["members"].as_array().unwrap().len(), p2_room["options"]["launch"]["humans"].as_array().unwrap().len());
     let snap_req = find_event(&host.poll(), "snapshot_request").expect("host must receive snapshot_request").clone();
     let req_id = snap_req["request_id"].as_str().unwrap().to_owned();
     let cp = host_live.last_dispatched_checkpoint().expect("host checkpoint").clone();
@@ -563,13 +602,119 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     assert_eq!(p2_sim.session().binary_frame(), snap_frame + 1);
     println!("[E2E] P2 restored straight to frame {}", p2_sim.session().binary_frame());
 
-    // 4) P3 previews + joins + reuses fresh snapshot!
-    let _ = p3.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
+    // 4) Sync Host + P2 over live UDP until P2 joins, possesses tank_a, and moves.
+    let p2_tail_start = p2_sim.session().binary_frame();
+    let mut p2_caught_up_frame: Option<u32> = None;
+    let phase1_target = host_sim.session().binary_frame() + 45;
+    let mut p2_sent_possess = false;
+    let mut p2_sent_move = false;
+    let mut host_joined_notices = Vec::new();
+    let p1_deadline = Instant::now() + Duration::from_secs(30);
+    while host_sim.session().binary_frame() < phase1_target
+        || p2_sim.session().binary_frame() < phase1_target
+    {
+        assert!(Instant::now() < p1_deadline, "phase1 sync timed out: H={}, P2={}", host_sim.session().binary_frame(), p2_sim.session().binary_frame());
+        if host_sim.session().binary_frame() < phase1_target {
+            step_peer_live(&mut host_sim, &mut host_live, &rules);
+            host_joined_notices.extend(host_sim.take_mid_join_notices());
+        }
+        if p2_sim.session().binary_frame() < phase1_target {
+            let p2_done = step_peer_live(&mut p2_sim, &mut p2_live, &rules);
+            if p2_caught_up_frame.is_none() && !p2_live.restoring_match() {
+                p2_caught_up_frame = Some(p2_sim.session().binary_frame());
+            }
+            if p2_done && !p2_sent_possess && p2_sim.network_local_fps_source() == Some(p2_sender) && !p2_live.restoring_match() {
+                let rec = p2_sim.encode_fps_possess_record(owner, Some(tank_a)).unwrap();
+                assert!(p2_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(rec, p2_sim.session().tick())));
+                p2_sent_possess = true;
+            } else if p2_done && p2_sent_possess && !p2_sent_move {
+                if let Some(mv) = p2_sim.encode_fps_input_record(owner, tank_a, FpsInput::Move { x: 1.0, z: 0.0, facing: 0 }) {
+                    assert!(p2_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(mv, p2_sim.session().tick())));
+                    p2_sent_move = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let p2_tail = p2_caught_up_frame.expect("p2 caught up") - p2_tail_start;
+    assert!(p2_tail < 60, "p2 replayed too many tail frames: {p2_tail}");
+    assert!(p2_sent_move, "expected P2 committed FPS move");
+    assert!(host_joined_notices.contains(&p2_sender), "host missing join notice for P2 ({p2_sender}): {host_joined_notices:?}");
+    assert_eq!(host_sim.state_hash(), p2_sim.state_hash(), "Host vs P2 state_hash mismatch at frame {phase1_target}");
+
+    // 5) Host EXITS the match while P2 stays alive, and immediately creates a new room with the original room_name!
+    let host_exit = host_sim.encode_exit_record(owner).expect("host exit record");
+    assert!(host_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(
+        host_exit,
+        host_sim.session().tick(),
+    )));
+    let mut p2_saw_host_leave = false;
+    let host_dep_deadline = Instant::now() + Duration::from_secs(15);
+    while !p2_saw_host_leave && Instant::now() < host_dep_deadline {
+        if !host_sim.quit_requested() {
+            step_peer_live(&mut host_sim, &mut host_live, &rules);
+        }
+        step_peer_live(&mut p2_sim, &mut p2_live, &rules);
+        if p2_sim.take_departed_senders().contains(&0) {
+            p2_saw_host_leave = true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(p2_saw_host_leave, "P2 did not observe Host departure");
+    let _ = host.cmd("finish", json!({"match_id": match_id}));
+    host.match_id = None;
+    let _ = host.cmd(
+        "create",
+        json!({"channel":{"kind":41,"name":room_name,"max_users":5,"game_flags":8192,"ex_info":""},"key":room_key}),
+    );
+
+    // Confirm lobby renamed P2's ongoing match so there is NO duplicate room name!
+    let p3_matches = p3.get("/v1/matches");
+    let m_entry = p3_matches["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["match_id"].as_str() == Some(match_id.as_str()))
+        .expect("ongoing match must still be listed after host leaves");
+    assert_ne!(
+        m_entry["name"].as_str(),
+        Some(room_name.as_str()),
+        "ongoing match must be renamed after host creates a new room with the original name"
+    );
+    println!("[E2E] After host left, match renamed to {:?}", m_entry["name"]);
+
+    // 6) P3 previews AFTER Host left -> P2 becomes snapshot donor -> P3 restores straight to P2's frame!
+    let p3_prev_evs = p3.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
+    let p3_room = find_event(&p3_prev_evs, "mid_join_room").expect("p3 mid_join_room after host left").clone();
+    assert_eq!(p3_room["options"]["campaign"]["operator_ai"].as_str(), Some("Hard"));
+    assert_eq!(p3_room["members"].as_array().unwrap().len(), p3_room["options"]["launch"]["humans"].as_array().unwrap().len());
+    assert!(!p3_room["members"].as_array().unwrap().iter().any(|m| m["name"] == host_name), "departed host must not appear in mid_join_room members");
+
+    // Step P2 a moment & poll for snapshot_request (or reuse fresh snapshot if within 10s).
+    let p2_poll = p2.poll();
+    let (p3_digest, p3_bytes) = if let Some(req2) = find_event(&p2_poll, "snapshot_request") {
+        let req2_id = req2["request_id"].as_str().unwrap().to_owned();
+        let cp2 = p2_live.last_dispatched_checkpoint().expect("p2 checkpoint").clone();
+        let c2 = encode_compressed(&p2_sim, &cp2).expect("encode p2 snapshot");
+        let d2 = p2.upload_snapshot(&match_id, &req2_id, cp2.committed_frame, &c2);
+        println!("[E2E] P2 acted as snapshot donor after host left (frame={}, {} bytes)", cp2.committed_frame, c2.len());
+        (d2, c2)
+    } else {
+        // Fresh snapshot from host (< 10s) still available.
+        let avail = find_event(&p3_prev_evs, "snapshot_available").expect("p3 snapshot_available").clone();
+        let d = avail["digest"].as_str().unwrap().to_owned();
+        let len = avail["byte_length"].as_u64().unwrap() as usize;
+        (d.clone(), p3.download_snapshot(&match_id, &d, len))
+    };
+    let p3_dl = if p3_bytes.len() == compressed.len() && p3_digest == digest {
+        p3_bytes
+    } else {
+        p3.download_snapshot(&match_id, &p3_digest, p3_bytes.len())
+    };
+
     let p3_join_evs = p3.cmd("mid_join", json!({"match_id": match_id, "key": room_key}));
     let p3_started = find_event(&p3_join_evs, "mid_join_started").expect("p3 mid_join_started").clone();
     p3.match_id = Some(match_id.clone());
-    assert_eq!(p3_started["snapshot"]["digest"].as_str().unwrap(), digest);
-    let p3_dl = p3.download_snapshot(&match_id, &digest, compressed.len());
     let p3_src = p3_started["joined_source"].as_u64().unwrap() as u8;
     let p3_sender = MidJoinRecord::sim_sender_for_relay_source(p3_src).unwrap();
     let (p3_transport, p3_cert) = open_relay_transport(
@@ -593,8 +738,8 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
         .world
         .restore_for_mid_join(
             &rules,
-            host_sim.resolved_terrain().cloned(),
-            host_sim.terrain_speed_config().clone(),
+            p2_sim.resolved_terrain().cloned(),
+            p2_sim.terrain_speed_config().clone(),
             MidJoinLocalIdentity {
                 local_sim_sender: p3_sender,
                 target_house_index: 0,
@@ -604,48 +749,25 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
         .expect("restore p3 snapshot");
     p3_live.restore_from_checkpoint(pkg3.sequenced).expect("restore p3 checkpoint");
 
-    // 5) Run all 3 peers simultaneously over live UDP 47.108.255.31:5000 until all catch up & share 60+ frames!
-    let p2_tail_start = p2_sim.session().binary_frame();
     let p3_tail_start = p3_sim.session().binary_frame();
-    let mut p2_caught_up_frame: Option<u32> = None;
     let mut p3_caught_up_frame: Option<u32> = None;
-    let target_frame = host_sim.session().binary_frame() + 60;
-    let mut p2_sent_possess = false;
+    let target_frame = p2_sim.session().binary_frame() + 60;
     let mut p3_sent_possess = false;
-    let mut p2_sent_move = false;
     let mut p3_sent_move = false;
-    let mut host_joined_notices = Vec::new();
+    let mut p2_joined_notices = Vec::new();
     let run_deadline = Instant::now() + Duration::from_secs(45);
-    while host_sim.session().binary_frame() < target_frame
-        || p2_sim.session().binary_frame() < target_frame
+    while p2_sim.session().binary_frame() < target_frame
         || p3_sim.session().binary_frame() < target_frame
     {
         assert!(
             Instant::now() < run_deadline,
-            "3-peer sync timed out: H={}, P2={}, P3={}, target={target_frame}",
-            host_sim.session().binary_frame(),
+            "post-host-leave sync timed out: P2={}, P3={}, target={target_frame}",
             p2_sim.session().binary_frame(),
             p3_sim.session().binary_frame()
         );
-        if host_sim.session().binary_frame() < target_frame {
-            step_peer_live(&mut host_sim, &mut host_live, &rules);
-            host_joined_notices.extend(host_sim.take_mid_join_notices());
-        }
         if p2_sim.session().binary_frame() < target_frame {
-            let p2_done = step_peer_live(&mut p2_sim, &mut p2_live, &rules);
-            if p2_caught_up_frame.is_none() && !p2_live.restoring_match() {
-                p2_caught_up_frame = Some(p2_sim.session().binary_frame());
-            }
-            if p2_done && !p2_sent_possess && p2_sim.network_local_fps_source() == Some(p2_sender) && !p2_live.restoring_match() {
-                let rec = p2_sim.encode_fps_possess_record(owner, Some(tank_a)).unwrap();
-                assert!(p2_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(rec, p2_sim.session().tick())));
-                p2_sent_possess = true;
-            } else if p2_done && p2_sent_possess && !p2_sent_move {
-                if let Some(mv) = p2_sim.encode_fps_input_record(owner, tank_a, FpsInput::Move { x: 1.0, z: 0.0, facing: 0 }) {
-                    assert!(p2_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(mv, p2_sim.session().tick())));
-                    p2_sent_move = true;
-                }
-            }
+            step_peer_live(&mut p2_sim, &mut p2_live, &rules);
+            p2_joined_notices.extend(p2_sim.take_mid_join_notices());
         }
         if p3_sim.session().binary_frame() < target_frame {
             let p3_done = step_peer_live(&mut p3_sim, &mut p3_live, &rules);
@@ -666,41 +788,36 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let p2_tail = p2_caught_up_frame.expect("p2 caught up") - p2_tail_start;
     let p3_tail = p3_caught_up_frame.expect("p3 caught up") - p3_tail_start;
-    assert!(p2_tail < 60, "p2 replayed too many tail frames: {p2_tail}");
-    assert!(p3_tail < 60, "p3 replayed too many tail frames: {p3_tail}");
-    assert!(p2_sent_move && p3_sent_move, "expected committed FPS moves: p2={p2_sent_move}, p3={p3_sent_move}");
-    assert!(host_joined_notices.contains(&p2_sender), "host missing join notice for P2 ({p2_sender}): {host_joined_notices:?}");
-    assert!(host_joined_notices.contains(&p3_sender), "host missing join notice for P3 ({p3_sender}): {host_joined_notices:?}");
-    assert_eq!(host_sim.state_hash(), p2_sim.state_hash(), "Host vs P2 state_hash mismatch at frame {target_frame}");
-    assert_eq!(host_sim.state_hash(), p3_sim.state_hash(), "Host vs P3 state_hash mismatch at frame {target_frame}");
+    assert!(p3_tail < 120 && p3_tail < p3_tail_start, "p3 replayed too many tail frames: {p3_tail} (started from {p3_tail_start})");
+    assert!(!p3_sim.quit_requested(), "p3 must not set quit_requested when replaying host EXIT before its own Join frame");
+    assert!(p3_sent_move, "expected P3 committed FPS move");
+    assert!(p2_joined_notices.contains(&p3_sender), "P2 missing join notice for P3 ({p3_sender}): {p2_joined_notices:?}");
+    assert_eq!(p2_sim.state_hash(), p3_sim.state_hash(), "P2 vs P3 state_hash mismatch at frame {target_frame}");
 
-    // 6) Verify P3 departure propagates cleanly over live UDP Relay (triggers top-right leave toast!).
+    // 7) Verify P3 departure propagates cleanly over live UDP Relay (guarded for quit_requested).
     let exit_rec = p3_sim.encode_exit_record(owner).expect("encode exit record");
     assert!(p3_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(
         exit_rec,
         p3_sim.session().tick(),
     )));
-    let mut host_departed = Vec::new();
     let mut p2_departed = Vec::new();
     let dep_deadline = Instant::now() + Duration::from_secs(10);
-    while (!host_departed.contains(&p3_sender) || !p2_departed.contains(&p3_sender))
-        && Instant::now() < dep_deadline
-    {
-        step_peer_live(&mut host_sim, &mut host_live, &rules);
+    while !p2_departed.contains(&p3_sender) && Instant::now() < dep_deadline {
         step_peer_live(&mut p2_sim, &mut p2_live, &rules);
-        step_peer_live(&mut p3_sim, &mut p3_live, &rules);
-        host_departed.extend(host_sim.take_departed_senders());
+        if !p3_sim.quit_requested() {
+            step_peer_live(&mut p3_sim, &mut p3_live, &rules);
+        }
         p2_departed.extend(p2_sim.take_departed_senders());
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        host_departed.contains(&p3_sender) && p2_departed.contains(&p3_sender),
-        "P3 departure ({p3_sender}) missing: host={host_departed:?}, p2={p2_departed:?}"
+        p2_departed.contains(&p3_sender),
+        "P3 departure ({p3_sender}) missing on P2: p2={p2_departed:?}"
     );
     println!(
-        "[E2E PASS] frame={target_frame} p2_tail={p2_tail} p3_tail={p3_tail} state_hash={:#018x} p2_possess={p2_sent_possess} p3_possess={p3_sent_possess} joins={host_joined_notices:?} departed={host_departed:?}",
-        host_sim.state_hash()
+        "[E2E PASS] frame={target_frame} p2_tail={p2_tail} p3_tail={p3_tail} state_hash={:#018x} host_left_ok=true renamed={:?} p2_joins={p2_joined_notices:?} departed={p2_departed:?}",
+        p2_sim.state_hash(),
+        m_entry["name"]
     );
 }

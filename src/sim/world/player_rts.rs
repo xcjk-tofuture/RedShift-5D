@@ -394,6 +394,15 @@ impl PlayerRts {
         Self::new(owner, false, tier, 0)
     }
 
+    pub(super) fn difficulty(&self) -> crate::skirmish_launch::AiDifficulty {
+        use crate::skirmish_launch::AiDifficulty;
+        match self.tier {
+            RtsAiTier::Novice => AiDifficulty::Easy,
+            RtsAiTier::Standard => AiDifficulty::Normal,
+            RtsAiTier::Pro => AiDifficulty::Hard,
+        }
+    }
+
     fn new(owner: InternedId, tactical_only: bool, tier: RtsAiTier, next_visit: u64) -> Self {
         Self {
             owner,

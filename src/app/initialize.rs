@@ -1318,6 +1318,7 @@ impl App {
                 debug_pause: false,
                 mid_join_snapshot_wait_started: None,
                 mid_join_snapshot_settled: false,
+                last_reported_crew_digest: None,
             },
             frontend: crate::app::frontend::state::FrontendState {
                 shell_dialog_background: None,

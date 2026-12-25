@@ -99,6 +99,8 @@ pub(crate) struct MatchState {
     /// True once a mid-joiner either installed a snapshot or committed to
     /// frame-0 burst replay fallback.
     pub(crate) mid_join_snapshot_settled: bool,
+    /// Last reported live crew role layout digest sent to the lobby (app-only).
+    pub(crate) last_reported_crew_digest: Option<u64>,
 }
 
 impl MatchState {

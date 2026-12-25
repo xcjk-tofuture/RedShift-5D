@@ -815,6 +815,28 @@ pub(crate) fn mid_join_snapshot_in_flight(state: &AppState) -> bool {
         .is_some_and(|service| service.mid_join_snapshot_downloading.is_some())
 }
 
+pub(crate) fn report_crew_roles(state: &mut AppState, frame: u32, houses: Value) {
+    let Some(service) = state
+        .frontend
+        .wol
+        .as_mut()
+        .and_then(|visit| visit.live_service.as_mut())
+    else {
+        return;
+    };
+    let Some(match_id) = service.match_id.clone() else {
+        return;
+    };
+    service.command(
+        "crew_roles",
+        serde_json::json!({
+            "match_id": match_id,
+            "frame": frame,
+            "houses": houses,
+        }),
+    );
+}
+
 /// Both existing cleanup owners must finish before another online admission.
 /// HTTP logout may complete while the same socket still retries its explicit
 /// relay departure; this observation owns no retry or membership state.

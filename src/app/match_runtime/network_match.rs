@@ -293,6 +293,87 @@ pub(crate) fn drain_mid_join_notices(state: &mut AppState) {
     }
 }
 
+/// Emit special center-top announcement banner, top-right kill feed record,
+/// and celebratory RA2 fanfare when one human FPS player kills another.
+pub(crate) fn drain_fps_human_kill_notices(state: &mut AppState) {
+    if state.match_state.sim_runtime.is_lent() || state.match_state.sim_runtime.runtime().is_none()
+    {
+        return;
+    }
+    let kills = state.match_state.sim_runtime.take_fps_human_kill_notices();
+    if kills.is_empty() {
+        return;
+    }
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
+    if restoring {
+        return;
+    }
+    let now_ms = state
+        .match_state
+        .match_presentation
+        .tooltip_epoch
+        .elapsed()
+        .as_millis() as u64;
+    for notice in kills {
+        let (killer_name, victim_name, local_source, unit_label, promo_sound) = {
+            let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+                return;
+            };
+            let sim = &runtime.simulation;
+            let killer_name = source_display_name(state, sim, notice.killer_source);
+            let victim_name = source_display_name(state, sim, notice.victim_source);
+            let local_source = sim.local_admitted_command_source();
+            let unit_label = notice.killer_unit_type.map(|tid| {
+                let raw = sim.interner().resolve(tid);
+                let csf_key = runtime
+                    .resources
+                    .rules
+                    .object(raw)
+                    .and_then(|o| o.ui_name.as_deref());
+                csf_key
+                    .map(|k| state.csf_text(k))
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("MISSING:"))
+                    .unwrap_or_else(|| raw.to_owned())
+            });
+            let promo_sound = runtime.resources.rules.sound_name("UnitPromoted");
+            (killer_name, victim_name, local_source, unit_label, promo_sound)
+        };
+        let (feed_text, _banner_text) = state
+            .match_state
+            .match_presentation
+            .presence_toasts
+            .record_human_kill(
+                notice.killer_source,
+                notice.victim_source,
+                &killer_name,
+                &victim_name,
+                unit_label.as_deref(),
+                notice.headshot,
+                local_source,
+                now_ms,
+            );
+        crate::app::input::messages::post_relay_notice(state, &feed_text);
+        state.match_state.match_audio.sound_events.push(
+            crate::audio::events::GameSoundEvent::VocAt {
+                sound_id: promo_sound,
+                source: None,
+            },
+        );
+        if local_source == Some(notice.killer_source) {
+            state.match_state.match_audio.sound_events.push(
+                crate::audio::events::GameSoundEvent::Eva {
+                    event: "EVA_UnitPromoted".to_owned(),
+                    type_override: None,
+                },
+            );
+        }
+    }
+}
+
 /// DestroyConnection's line (`0x005DA7A9..0x005DA83E`): the template with the
 /// House's UI name, in its HouseType's `Color=` scheme (`[[House+0x34]+0xC0]`).
 pub(crate) fn post_connection_line(state: &mut AppState, destroyed: ConnectionDestroyed) {

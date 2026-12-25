@@ -100,16 +100,49 @@ pub(crate) fn guest_users_listed(state: &mut AppState, users: &[(String, bool)])
     true
 }
 
-/// Add the active room's other members when entering a real `0xC9` room to
-/// preview a mid-match FPS join. Unlike `guest_users_listed`, this never
-/// aborts if the original host disconnected while the match is still running.
+/// Synchronize the active room's other members when entering or refreshing a
+/// real `0xC9` room to preview a mid-match FPS join. Removes departed remote
+/// participants and adds newcomers so `canonicalize_online_roster` stays 1-to-1
+/// with `options.launch.humans`.
 pub(crate) fn guest_users_listed_mid_join(state: &mut AppState, users: &[(String, bool)]) {
     let preferred_host = users
         .iter()
         .find(|(_, operator)| *operator)
         .or_else(|| users.first())
         .map(|(name, _)| name.clone());
+    // Remove remote participants that are no longer in the live mid-join room.
+    let stale_indices: Vec<usize> = state
+        .match_state
+        .session
+        .network_setup()
+        .map(|launch| {
+            launch
+                .humans
+                .iter()
+                .enumerate()
+                .filter(|(idx, human)| {
+                    *idx != launch.local_player_index
+                        && !users.iter().any(|(name, _)| name == &human.name)
+                })
+                .map(|(idx, _)| idx)
+                .collect()
+        })
+        .unwrap_or_default();
+    for idx in stale_indices.into_iter().rev() {
+        if let Err(error) = state.match_state.session.remove_network_participant(idx) {
+            log::warn!("WOL mid-join user list: failed to remove stale participant {idx}: {error:#}");
+        }
+    }
+    // Add any newly arrived members not already present.
     for (name, _) in users {
+        let already_present = state
+            .match_state
+            .session
+            .network_setup()
+            .is_some_and(|launch| launch.humans.iter().any(|h| h.name == *name));
+        if already_present {
+            continue;
+        }
         let human = crate::skirmish_launch::SkirmishHumanSlot {
             raw_slot_index: None,
             name: name.clone(),
@@ -121,9 +154,7 @@ pub(crate) fn guest_users_listed_mid_join(state: &mut AppState, users: &[(String
             continue;
         }
     }
-    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut()
-        && protocol.wol_host.is_none()
-    {
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.wol_host = preferred_host;
     }
     if let Err(error) = clear_guest_acceptance(state) {

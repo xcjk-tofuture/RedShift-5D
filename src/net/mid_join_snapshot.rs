@@ -211,6 +211,12 @@ mod tests {
             }
         }
         assert_eq!(host.state_hash(), p2.state_hash());
+        // Advance `main_rng` cursor identically on donor and p2 to verify mid-join
+        // snapshots preserve `main_rng` (omitting it caused post-restore desyncs).
+        for _ in 0..23 {
+            let _ = host.main_rng.next_u32();
+            let _ = p2.main_rng.next_u32();
+        }
         let committed_frame = host.session().binary_frame() - 1;
         let cp = dummy_checkpoint(committed_frame, 500);
         let compressed = encode_compressed(&host, &cp).expect("encode compressed snapshot");
@@ -237,6 +243,17 @@ mod tests {
         assert_eq!(p3.session().binary_frame(), host.session().binary_frame());
         assert_eq!(p3.state_hash(), host.state_hash());
         assert_eq!(p3.crew_checksum(), host.crew_checksum());
+        {
+            let mut h_rng = host.main_rng.clone();
+            let mut p3_rng = p3.main_rng.clone();
+            for i in 0..5 {
+                assert_eq!(
+                    h_rng.next_u32(),
+                    p3_rng.next_u32(),
+                    "main_rng cursor diverged after mid-join restore at draw {i}"
+                );
+            }
+        }
 
         let _ = host.take_mid_join_notices();
 

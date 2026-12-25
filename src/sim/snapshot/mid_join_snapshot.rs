@@ -20,7 +20,7 @@ use crate::sim::pathfinding::zone_hierarchy::{ZONE_PRECHECK_LEVELS, ZoneLevelGra
 use crate::sim::world::{MultiplayerMidJoinSimState, Simulation};
 
 pub const MID_JOIN_SNAPSHOT_MAGIC: [u8; 8] = *b"VERAMJ1\0";
-pub const MID_JOIN_SNAPSHOT_VERSION: u32 = 1;
+pub const MID_JOIN_SNAPSHOT_VERSION: u32 = 2;
 
 /// Local identity bound to a mid-joiner after restoring a donor's snapshot.
 #[derive(Debug, Clone)]

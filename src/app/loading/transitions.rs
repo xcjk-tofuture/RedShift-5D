@@ -824,6 +824,7 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     state.match_state.sandbox_full_visibility = result.scenario.sandbox_full_visibility;
     state.match_state.mid_join_snapshot_wait_started = None;
     state.match_state.mid_join_snapshot_settled = false;
+    state.match_state.last_reported_crew_digest = None;
 
     // `Start_Scenario @ 0x00683AB0` after `Read_Scenario`: `[Basic] Theme`
     // resolves through `From_Name` (`0x004758F0`); -1 -> `Stop(fade=1)` of the

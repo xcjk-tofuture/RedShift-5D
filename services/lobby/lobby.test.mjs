@@ -656,3 +656,185 @@ test('mid-join snapshot relay handles request, chunked upload, sha256 check, bro
   const p3Avail=assertEvent(srv.batch(p3,p3p).events,'snapshot_available');
   assert.equal(p3Avail.digest,digest);
 });
+
+function startSoloCampaign(srv, hostName, roomName) {
+  const host=srv.sessions.get(srv.login({nickname:hostName,protocol:4},'local').token);
+  srv.execute(host,'create',{channel:{name:roomName,kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name=hostName;
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:hostName,role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  srv.execute(host,'start',{...proof,users:[hostName]});
+  const match={match_id:host.room.match.id};
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+  return {host,match};
+}
+
+test('host leaving active campaign match transfers host, renames room, and keeps mid_join 1-to-1',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const {host,match}=startSoloCampaign(srv,'OrigHost',"OrigHost's_game");
+  const p2=sign('SurvTwo'), p3=sign('LateThree'), viewer=sign('LobbyView');
+
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+
+  // Original host leaves while P2 remains alive.
+  srv.execute(host,'finish',{match_id:match.match_id});
+
+  // Match room host transfers to P2 and renames cleanly (no duplicate name when host creates a new room).
+  const activeMatches=srv.matches(viewer).matches;
+  assert.equal(activeMatches.length,1);
+  assert.equal(activeMatches[0].name,"SurvTwo's_game");
+  assert.deepEqual(activeMatches[0].names,['SurvTwo']);
+
+  srv.execute(host,'create',{channel:{name:"OrigHost's_game",kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const openRooms=srv.list(41,viewer).channels;
+  assert.deepEqual(openRooms.map(c=>c.name),["OrigHost's_game"]);
+  assert.notEqual(openRooms[0].name,activeMatches[0].name);
+
+  // P3 previews AFTER host left: no departed host, members 1-to-1 with launch.humans, operator_ai set.
+  const p2c0=p2.seq;
+  const p3c0=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const roomEv=assertEvent(srv.batch(p3,p3c0).events,'mid_join_room');
+  assert.equal(roomEv.members.length,roomEv.options.launch.humans.length);
+  assert.deepEqual(roomEv.members.map(m=>m.name),roomEv.options.launch.humans.map(h=>h.name));
+  assert.equal(roomEv.members.some(m=>m.name==='OrigHost'),false);
+  assert.equal(roomEv.options.campaign.operator_ai,'Hard');
+  assert.equal(roomEv.options.campaign.playing_sources.some(p=>p.role==='RTS'),false);
+
+  // Surviving P2 receives snapshot_request as the new donor!
+  const snapReq=assertEvent(srv.batch(p2,p2c0).events,'snapshot_request');
+  assert.equal(snapReq.match_id,match.match_id);
+
+  // P3 completes mid_join cleanly.
+  const p3c1=p3.seq;
+  srv.execute(p3,'mid_join',{match_id:match.match_id});
+  const started=assertEvent(srv.batch(p3,p3c1).events,'mid_join_started');
+  assert.equal(started.joined_source,2);
+});
+
+test('crew_roles updates open_fps_slots and mid_join_room RTS/AI/FPS display live',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const {host,match}=startSoloCampaign(srv,'RoleHost','role-camp');
+  const p2=sign('RoleP2'), viewer=sign('RoleViewer');
+
+  assert.equal(srv.matches(viewer).matches[0].open_fps_slots,4);
+
+  // Host yields RTS to AI (now occupying 1 FPS seat).
+  srv.execute(host,'crew_roles',{
+    match_id:match.match_id,frame:15,
+    houses:[{house:0,leader_source:0,ai_rts:true,ai_level:0,rts_player:null,fps_players:['RoleHost'],standby_players:[]}],
+  });
+  assert.equal(srv.matches(viewer).matches[0].open_fps_slots,3);
+
+  const p2c0=p2.seq;
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  const room1=assertEvent(srv.batch(p2,p2c0).events,'mid_join_room');
+  assert.equal(room1.options.campaign.operator_ai,'Hard');
+  assert.equal(room1.options.campaign.playing_sources.some(x=>x.role==='RTS'),false);
+  assert.equal(room1.options.campaign.playing_sources.find(x=>x.player==='RoleHost')?.role,'FPS1');
+  assert.equal(room1.options.campaign.playing_sources.find(x=>x.player==='RoleP2')?.role,'FPS2');
+
+  // P2 joins and claims RTS from AI -> staging observer refreshes and shows P2 as RTS.
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  const p3=sign('RoleP3');
+  const p3c0=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const p3c1=p3.seq;
+  srv.execute(p2,'crew_roles',{
+    match_id:match.match_id,frame:30,
+    houses:[{house:0,leader_source:0,ai_rts:false,ai_level:0,rts_player:'RoleP2',fps_players:['RoleHost'],standby_players:[]}],
+  });
+  const refreshed=assertEvent(srv.batch(p3,p3c1).events,'mid_join_room');
+  assert.equal(refreshed.options.campaign.playing_sources.find(x=>x.player==='RoleP2')?.role,'RTS');
+  assert.equal(refreshed.options.campaign.playing_sources.find(x=>x.player==='RoleHost')?.role,'FPS1');
+  assert.ok(p3c0>=0);
+});
+
+test('skirmish host yield RTS to AI and leave keeps valid coop options and members 1-to-1',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('SkHost'), p2=sign('SkP2'), p3=sign('SkP3'), viewer=sign('SkViewer');
+  srv.execute(host,'create',{channel:{name:'sk-room',kind:41,max_users:6,game_flags:0,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  o.launch.humans=[o.launch.humans[0]];
+  o.launch.humans[0].name='SkHost';
+  o.launch.humans[0].raw_slot_index=0;
+  delete o.launch.humans[0].slot.crew_leader;
+  delete o.launch.humans[0].slot.crew_difficulty;
+  o.launch.options.host_rules={coop:{crew_leaders:Array(30).fill(0),ai_levels:Array(30).fill(0),ai_rows:0,operator_rows:1,damage_percent:125,armor_percent:20,rof_percent:150,range_percent:200,switch_seconds:5,death_seconds:10}};
+  o.launch.options.host_rules.coop.crew_leaders[0]=1;
+  o.launch.opponents=[{raw_slot_index:1,difficulty:'Hard',country:8,country_random:false,color_index:1,color_random:false,start_position:'Auto',team:{Team:1}}];
+  o.launch.ai_player_count=1;
+  o.launch.humans[0].slot.team={Team:0};
+  o.launch.pre_fill_house_roster={
+    human_nodes:[{priority:o.launch.humans[0].slot.color_index,source_order:0,observer:false}],
+    ai_slots:Array.from({length:8},(_,slot_index)=>({slot_index,valid:slot_index===1})),
+    fixed_tail:['Neutral','Special'],
+  };
+  const mapBytes=Buffer.from('[Basic]\nName=Skirmish\n');
+  const mapSha=digest(mapBytes);
+  o.map_metadata.source_sha256=mapSha;
+  o.map_metadata.byte_length=mapBytes.length;
+  srv.execute(host,'options',{options:o});
+  srv.execute(host,'map_upload',{digest:mapSha,byte_length:mapBytes.length,offset:0,data:mapBytes.toString('base64url')});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:mapSha,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  srv.execute(host,'start',{...proof,users:['SkHost']});
+  const match={match_id:host.room.match.id};
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  srv.execute(host,'crew_roles',{
+    match_id:match.match_id,frame:10,
+    houses:[{house:0,leader_source:0,ai_rts:true,ai_level:1,rts_player:null,fps_players:['SkHost','SkP2'],standby_players:[]}],
+  });
+  srv.execute(host,'finish',{match_id:match.match_id});
+  assert.equal(srv.matches(viewer).matches[0].name,"SkP2's_game");
+
+  const p3c0=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const ev=assertEvent(srv.batch(p3,p3c0).events,'mid_join_room');
+  assert.equal(ev.members.length,ev.options.launch.humans.length);
+  assert.equal(ev.members.some(m=>m.name==='SkHost'),false);
+  const coop=ev.options.launch.options.host_rules.coop;
+  assert.ok(coop.ai_rows>0);
+  assert.equal(coop.ai_rows&coop.operator_rows,0);
+  assert.ok(coop.ai_levels.every(n=>n>=0&&n<=2));
+});
+
+test('last active player finishing closes room when only staging observers remain',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const {host,match}=startSoloCampaign(srv,'GhostHost','ghost-room');
+  const obs=sign('GhostObs'), viewer=sign('GhostViewer');
+  srv.execute(obs,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(host,'finish',{match_id:match.match_id});
+  assert.equal(srv.rooms.size,0);
+  assert.equal(srv.matches(viewer).matches.length,0);
+  assert.equal(obs.room,null);
+});

@@ -48,8 +48,8 @@ pub(crate) use live_service::{
 };
 pub(crate) use live_service::{
     has_pending_snapshot_request, local_choices_agreed, mid_join_snapshot_in_flight,
-    online_cleanup_pending, online_match_id, relay_pass_lapsed, submit_mid_join_snapshot_upload,
-    take_pending_snapshot_request, take_ready_mid_join_snapshot,
+    online_cleanup_pending, online_match_id, relay_pass_lapsed, report_crew_roles,
+    submit_mid_join_snapshot_upload, take_pending_snapshot_request, take_ready_mid_join_snapshot,
 };
 pub(crate) use login::{
     account_form_layout, login_layout, status_key as login_status_key,
