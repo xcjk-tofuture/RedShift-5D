@@ -1825,7 +1825,9 @@ pub(crate) fn attach_from_pilot_map(state: &mut AppState) {
     let Some(source) = pilot_source(state) else { return };
     let hovered = crate::app::input::camera::cursor_over_battlefield(state)
         .then(|| super::entity_pick::cursor_hover_object(state)).flatten()
-        .filter(|obj| obj.techno().is_some()).map(|obj| obj.id());
+        .filter(|obj| obj.techno().is_some()).map(|obj| obj.id())
+        .filter(|&id| state.match_state.sim_runtime.frame()
+            .and_then(|f| f.object(id)).is_some_and(|o| can_attach_to_unit(state, o)));
     let candidate = hovered.or_else(|| {
         match super::dispatch::selected_in_order(state).as_slice() {
             [only] => Some(*only),
@@ -1941,6 +1943,54 @@ pub(crate) fn eject_to_fps_ghost(state: &mut AppState) -> bool {
     crate::app::input::messages::post_selection_navigation_text(state, "已脱离");
     state.platform.window.request_redraw();
     true
+}
+
+/// Synchronize the camera immediately when the local player transitions into
+/// `LocalCrewRole::Fps` mid-match (e.g. after yielding RTS via F11), so unit
+/// selection and E/V possession work without toggling F3 first.
+pub(crate) fn sync_camera_for_fps_role(state: &mut AppState) {
+    let input = &mut state.match_state.input;
+    input.tactical_mouse.cancel_mouse_drag();
+    input.tactical_mouse.release();
+    input.follow_target = None;
+    let cam = &mut input.camera_3d;
+    if cam.enabled && cam.fps_active {
+        cam.pilot_map = false;
+        cam.fog_enabled = true;
+        return;
+    }
+    if !cam.enabled {
+        cam.clear_drag();
+        cam.last_sent_direct_move = None;
+        cam.fps_was_moving_keys = false;
+        cam.ghost_target = None;
+        cam.last_step_secs = None;
+        cam.unit_help_open = false;
+        cam.pilot_map = true;
+        cam.enabled = false;
+        cam.fps_active = false;
+        cam.fps_free_cursor_look = false;
+        cam.fog_enabled = true;
+        cam.rts_view_locked = false;
+    } else {
+        let forward = cam.flat_forward();
+        cam.pilot_map = false;
+        cam.fps_active = true;
+        cam.fps_yaw = forward.z.atan2(forward.x);
+        cam.fps_pitch = -0.22;
+        cam.fps_ghost_y_offset = 1.8;
+        cam.fps_free_cursor_look = true;
+        cam.fog_enabled = true;
+        cam.rts_view_locked = false;
+        cam.clear_drag();
+        cam.last_sent_direct_move = None;
+        cam.fps_was_moving_keys = false;
+        cam.ghost_target = None;
+        cam.last_step_secs = None;
+        cam.unit_help_open = false;
+    }
+    crate::app::input::cursor::reassert_cursor_confinement(state);
+    state.platform.window.request_redraw();
 }
 
 /// Return to the tactical camera without changing the shared simulation.

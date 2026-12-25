@@ -299,46 +299,6 @@ pub(crate) struct WolMatchHouse {
     pub(crate) max_fps: u32,
 }
 
-/// One participant listed in a mid-join staging room preview.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct WolMidJoinPlayer {
-    pub(crate) name: String,
-    pub(crate) role: String,
-    pub(crate) status: String,
-}
-
-/// Match rules displayed in a mid-join staging room preview before confirming join.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct WolMidJoinRules {
-    pub(crate) starting_credits: i32,
-    pub(crate) unit_count: i32,
-    pub(crate) tech_level: i32,
-    pub(crate) game_speed: i32,
-    pub(crate) short_game: bool,
-    pub(crate) bases: bool,
-    pub(crate) super_weapons: bool,
-    pub(crate) crates: bool,
-    pub(crate) fog_of_war: bool,
-    pub(crate) ai_count: usize,
-    pub(crate) campaign_difficulty: Option<i32>,
-    pub(crate) campaign_series: Option<String>,
-}
-
-/// Room preview payload received when entering a mid-join staging room (seat reserved).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct WolMidJoinRoom {
-    pub(crate) match_id: String,
-    pub(crate) name: String,
-    pub(crate) campaign: bool,
-    pub(crate) map: String,
-    pub(crate) mode: String,
-    pub(crate) elapsed_s: u64,
-    pub(crate) target_house: u8,
-    pub(crate) houses: Vec<WolMatchHouse>,
-    pub(crate) players: Vec<WolMidJoinPlayer>,
-    pub(crate) rules: WolMidJoinRules,
-}
-
 /// VERA online: one running match the player can watch or mid-join as FPS
 /// (docs/lobby-protocol.md "Watching"), with what the game list shows and
 /// who plays it.
@@ -523,8 +483,6 @@ pub(crate) enum WolServiceEvent {
     /// VERA online: the lobby refused a [`WolServiceRequest::Watch`] with
     /// this code ([`super::lobby::WATCH_UNKNOWN_MATCH`] and its siblings).
     WatchRefused(u32),
-    /// VERA online: entered mid-join staging room (FPS seat reserved) with status & rules.
-    MidJoinRoom(WolMidJoinRoom),
 }
 
 /// The server status that completes the list wait with event 1, and that
@@ -1210,8 +1168,7 @@ pub(crate) fn service_event(state: &mut AppState, event: WolServiceEvent) {
         | WolServiceEvent::MapStatus { .. }
         | WolServiceEvent::Created(_)
         | WolServiceEvent::Matches(_)
-        | WolServiceEvent::WatchRefused(_)
-        | WolServiceEvent::MidJoinRoom(_)) => {
+        | WolServiceEvent::WatchRefused(_)) => {
             super::lobby::service_event(state, event);
             return;
         }

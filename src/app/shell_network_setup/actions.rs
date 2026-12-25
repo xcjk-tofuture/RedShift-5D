@@ -68,6 +68,21 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
     if held_while_starting(phase, &action, kick) {
         return;
     }
+    if super::is_mid_join_staging(state)
+        && matches!(
+            action,
+            SetupAction::Start
+                | SetupAction::ChooseMap
+                | SetupAction::Toggle { .. }
+                | SetupAction::Trackbar { .. }
+                | SetupAction::Select { .. }
+                | SetupAction::Join { .. }
+                | SetupAction::DropRow { .. }
+                | SetupAction::Lobby
+        )
+    {
+        return;
+    }
     let result = match action {
         SetupAction::Start => start::request_start(state),
         SetupAction::Accept => accept(state),
@@ -1005,6 +1020,22 @@ fn add_ai(
 }
 
 pub(super) fn accept(state: &mut AppState) -> anyhow::Result<()> {
+    if let Some(staging) = super::mid_join_staging(state) {
+        let Some(protocol) = state.frontend.network_setup_protocol.as_mut() else {
+            return Ok(());
+        };
+        if protocol.locked {
+            return Ok(());
+        }
+        protocol.locked = true;
+        super::post_room_notice(state, "正在加入对局，追平进度中...");
+        crate::app::shell_wol::lobby::confirm_mid_join_from_room(
+            state,
+            staging.match_id,
+            staging.target_house,
+        );
+        return Ok(());
+    }
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(ACCEPT), "Accept is not eligible");
     let index = state

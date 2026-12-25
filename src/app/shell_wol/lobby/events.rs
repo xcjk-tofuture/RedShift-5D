@@ -189,7 +189,6 @@ pub(in crate::app::shell_wol) fn service_event(state: &mut AppState, event: WolS
             refill_games(state);
         }
         WolServiceEvent::WatchRefused(code) => watch_refused(state, code),
-        WolServiceEvent::MidJoinRoom(room) => super::mid_join_room_entered(state, room),
         other => log::debug!("WOL event not for the lobby: {other:?}"),
     }
 }

@@ -160,58 +160,73 @@ function openFpsHouses(m,excludeSession=null) {
   return out;
 }
 
-function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
-  const opts=m.options;
-  const rules=opts?.launch?.options??{};
-  const campaign=opts?.campaign??null;
-  const players=[];
-  for(const u of m.initial_users){
-    if(m.ended.has(u))continue;
-    let role='RTS';
-    if(campaign){
-      const ps=(campaign.playing_sources??[]).find(x=>x.player===u.name);
-      if(ps)role=ps.role;
-    } else {
-      const h=(opts?.launch?.humans??[]).find(x=>x.name===u.name);
-      if(h?.role==='Observer')role='观战';
-      else if(h&&h.slot?.crew_leader!=null&&h.slot.crew_leader!==h.raw_slot_index)role='FPS';
-    }
-    players.push({name:u.name,role,status:'对局中'});
-  }
-  for(const j of m.mid_joins){
-    if(m.ended.has(j.user))continue;
-    players.push({name:j.user.name,role:'FPS',status:'中途已入局'});
-  }
+function buildMidJoinDisplayOptions(m,s,chosenHouse) {
+  const opts=structuredClone(m.options);
+  const launch=opts.launch;
+  const takenRows=new Set();
+  for(const h of launch.humans)if(Number.isInteger(h.raw_slot_index))takenRows.add(h.raw_slot_index);
+  for(const ai of launch.opponents)if(Number.isInteger(ai.raw_slot_index))takenRows.add(ai.raw_slot_index);
+  const nextFreeRow=(limit)=>{for(let r=0;r<limit;r++)if(!takenRows.has(r)){takenRows.add(r);return r;}return null;};
+  const extraUsers=[];
+  for(const j of m.mid_joins)if(!m.ended.has(j.user))extraUsers.push({user:j.user,house:j.house});
   if(m.reserved_mid_joins){
-    for(const u of m.reserved_mid_joins.keys()){
-      players.push({name:u.name,role:'FPS',status:u===s?'你 (已占位)':'准备入局 (占位)'});
+    for(const [u,entry] of m.reserved_mid_joins.entries()){
+      if(!extraUsers.some(x=>x.user===u))extraUsers.push({user:u,house:u===s?chosenHouse:entry.house});
     }
   }
-  const houses=openFpsHouses(m,s);
+  if(opts.campaign){
+    const usedRoles=new Set((opts.campaign.playing_sources??[]).map(x=>x.role));
+    const fpsRoles=['FPS1','FPS2','FPS3','FPS4'];
+    const baseSlot=launch.humans[0]?.slot??{country:0,country_random:false,color_index:0,color_random:false,start_position:'Auto',team:'None'};
+    for(const {user} of extraUsers){
+      if(launch.humans.some(h=>h.name===user.name))continue;
+      const row=nextFreeRow(5);
+      const role=fpsRoles.find(r=>!usedRoles.has(r));
+      if(row===null||!role)continue;
+      usedRoles.add(role);
+      launch.humans.push({
+        name:user.name,
+        raw_slot_index:row,
+        role:{Player:{group:0}},
+        slot:structuredClone(baseSlot),
+      });
+      opts.campaign.playing_sources.push({player:user.name,role});
+    }
+    opts.campaign.playing_sources.sort((a,b)=>a.player.toLowerCase()<b.player.toLowerCase()?-1:1);
+  } else {
+    const crews=groups(launch);
+    for(const {user,house} of extraUsers){
+      if(launch.humans.some(h=>h.name===user.name))continue;
+      const row=nextFreeRow(30);
+      if(row===null)continue;
+      const leaderSource=(house&0x80)?(house&0x7f):0;
+      const leaderName=m.initial_users[leaderSource]?.name;
+      const group=crews.find(g=>g.leader.name===leaderName)??crews[0];
+      const leader=group?.leader??launch.humans[0];
+      const slot=structuredClone(leader.slot);
+      slot.crew_leader=leader.raw_slot_index;
+      delete slot.crew_difficulty;
+      launch.humans.push({
+        name:user.name,
+        raw_slot_index:row,
+        role:{Player:{group:0}},
+        slot,
+      });
+    }
+  }
+  return opts;
+}
+
+function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
+  const members=[...dest.players].map(u=>({...member(u),flags:u===dest.host?1:0}));
   return {
     match_id:m.id,
-    name:dest.info.name,
-    campaign:!!campaign,
-    map:campaign?campaign.stage:(opts?.map_metadata?.display_name??''),
-    mode:campaign?'战役模式':(opts?.launch?.mode?.class??'Battle'),
+    channel:channel(dest),
+    members,
+    options:buildMidJoinDisplayOptions(m,s,chosenHouse),
     elapsed_s:Math.max(0,now()-m.created),
     target_house:chosenHouse,
-    houses,
-    players,
-    rules:{
-      starting_credits:rules.starting_credits??10000,
-      unit_count:rules.unit_count??0,
-      tech_level:rules.tech_level??10,
-      game_speed:rules.game_speed??8,
-      short_game:!!rules.short_game,
-      bases:!!rules.bases,
-      super_weapons:!!rules.super_weapons,
-      crates:!!rules.crates,
-      fog_of_war:!!rules.fog_of_war,
-      ai_count:opts?.launch?.opponents?.length??0,
-      campaign_difficulty:campaign?campaign.difficulty:null,
-      campaign_series:campaign?campaign.series:null,
-    },
+    houses:openFpsHouses(m,s),
   };
 }
 
@@ -404,6 +419,9 @@ export class Lobby {
       }
       m.reserved_mid_joins.set(s,{house:chosen.house,reserved_at:now()});
       emit(s,'mid_join_room',buildMidJoinRoomPayload(dest,m,s,chosen.house));
+      if(dest.map?.done){
+        emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
+      }
       return;
     }
     if(op==='mid_join'){

@@ -520,9 +520,10 @@ pub(crate) fn sync_local_crew_role_change(state: &mut AppState) {
                 );
             }
             LocalCrewRole::Fps => {
+                crate::app::input::camera_3d::sync_camera_for_fps_role(state);
                 crate::app::input::messages::post_relay_notice(
                     state,
-                    "当前为 FPS 直控位（按 E 附身单位；按 F11 可在 RTS 空闲时接管）",
+                    "当前为 FPS 直控位（选中单位按 E/V 附身，F3 切换3D/地图，F11 可在 RTS 空闲时接管）",
                 );
             }
             LocalCrewRole::Standby => {

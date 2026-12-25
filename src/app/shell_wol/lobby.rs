@@ -357,12 +357,6 @@ enum BoxThen {
     CreateFailed,
     /// VERA: a refused watch's box: the lobby's commands back.
     WatchFailed,
-    /// VERA: mid-join staging room preview (FPS seat reserved while open).
-    /// Answer 0 confirms joining as FPS; answer 1 leaves & frees the reserved seat.
-    MidJoinConfirm {
-        match_id: String,
-        house: u8,
-    },
     /// `0x00789960`'s `WOL:ResolutionLimited*` Yes/No.
     Resolution { channel: WolChannel },
     /// The runner gives up and returns 0: the welcome.
@@ -2228,109 +2222,49 @@ fn begin_mid_join(state: &mut AppState, match_id: String, house: Option<u8>) {
     );
 }
 
-/// VERA: display the mid-join staging room preview (FPS seat already reserved on server).
-pub(super) fn mid_join_room_entered(state: &mut AppState, room: service::WolMidJoinRoom) {
+/// VERA: enter the real `0xC9` online room after the server reserved 1 FPS seat.
+pub(super) fn enter_mid_join_room(
+    state: &mut AppState,
+    channel: WolChannel,
+    members: Vec<WolMember>,
+) {
+    close_wait(state);
     if let Some(lobby) = lobby_mut(state) {
-        lobby.wait = None;
         lobby.step = Step::Ready;
+        lobby.pending = None;
     }
-    let mins = room.elapsed_s / 60;
-    let secs = room.elapsed_s % 60;
-    let mode_label = match room.mode.as_str() {
-        "Battle" => "经典对战",
-        "FreeForAll" => "自由混战",
-        "Cooperative" => "合作模式",
-        "Siege" => "攻城模式",
-        "ManBattle" => "陆战模式",
-        "Unholy" => "邪恶联盟",
-        other => other,
-    };
-    let rules_line = if room.campaign {
-        let diff = match room.rules.campaign_difficulty {
-            Some(0) => "简单",
-            Some(1) => "中等",
-            Some(2) => "困难",
-            _ => "标准",
-        };
-        format!(
-            "战役关卡: {}  |  难度: {}  |  速度: {}",
-            room.map, diff, room.rules.game_speed
-        )
-    } else {
-        let mut flags = Vec::new();
-        if room.rules.short_game {
-            flags.push("快速游戏");
-        }
-        if room.rules.super_weapons {
-            flags.push("超级武器");
-        }
-        if room.rules.bases {
-            flags.push("基地");
-        }
-        if room.rules.crates {
-            flags.push("宝箱");
-        }
-        if room.rules.fog_of_war {
-            flags.push("战争迷雾");
-        }
-        let flag_text = if flags.is_empty() {
-            "默认".to_owned()
-        } else {
-            flags.join("/")
-        };
-        format!(
-            "地图: {}  |  模式: {}\n资金: {}  部队: {}  科技: {}  速度: {}  AI: {}\n选项: {}",
-            room.map,
-            mode_label,
-            room.rules.starting_credits,
-            room.rules.unit_count,
-            room.rules.tech_level,
-            room.rules.game_speed,
-            room.rules.ai_count,
-            flag_text,
-        )
-    };
-    let house_info = room
-        .houses
-        .iter()
-        .find(|h| h.house == room.target_house)
-        .map(|h| format!("{} (空余 FPS {}/{})", h.label, h.open_fps, h.max_fps))
-        .unwrap_or_else(|| "FPS 直控位".to_owned());
-    let members = room
-        .players
-        .iter()
-        .map(|p| format!("{}[{}·{}]", p.name, p.role, p.status))
-        .collect::<Vec<_>>()
-        .join("  ");
-    let body = format!(
-        "【中途加入房间预览 · 已为你占位 1 个 FPS 席位】\n房间: {}  |  状态: 对局进行中 ({:02}:{:02})\n加入阵营: {}\n{}\n当前成员: {}\n\n确认无误后点击「确认加入」追平进入 FPS 直控位，点击「离开房间」将释放占位。",
-        room.name, mins, secs, house_info, rules_line, members,
-    );
-    let message = crate::ui::wol_shell::yes_no_box(
-        body,
-        "确认加入".to_owned(),
-        "离开房间".to_owned(),
-    );
-    put_box(
-        state,
-        message,
-        BoxThen::MidJoinConfirm {
-            match_id: room.match_id,
-            house: room.target_house,
-        },
-    );
+    let listed = members.clone();
+    sort_lobby(state, |lobby, sort, rank| {
+        lobby.users_listed(channel, members, sort, rank);
+    });
+    request_listed(state, &listed);
+    let mut local = state.frontend.multiplayer_shell_runtime.local_participant();
+    if local.is_observer() {
+        local.role = Default::default();
+    }
+    App::open_wol_joined_setup(state, local, Some(7));
+    let me = nickname(state);
+    let users: Vec<(String, bool)> = lobby(state)
+        .map(|lobby| {
+            lobby
+                .members
+                .iter()
+                .filter(|member| !member.name.eq_ignore_ascii_case(&me))
+                .map(|member| (member.name.clone(), member.flags & MEMBER_OPERATOR != 0))
+                .collect()
+        })
+        .unwrap_or_default();
+    setup::guest_users_listed_mid_join(state, &users);
 }
 
-fn confirm_mid_join(state: &mut AppState, match_id: String, house: u8) {
-    let Some(lobby) = lobby_mut(state) else {
-        return;
-    };
-    lobby.ui.set_commands(false, false, false);
-    lobby.step = Step::Watching {
-        match_id: match_id.clone(),
-        request: None,
-    };
-    show_wait(state, "VERA:ContactingOnline");
+/// VERA: player confirmed mid-join from inside the real `0xC9` room (`Accept`).
+pub(crate) fn confirm_mid_join_from_room(state: &mut AppState, match_id: String, house: u8) {
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.step = Step::Watching {
+            match_id: match_id.clone(),
+            request: None,
+        };
+    }
     request(
         state,
         WolServiceRequest::MidJoin {
@@ -2339,17 +2273,6 @@ fn confirm_mid_join(state: &mut AppState, match_id: String, house: u8) {
             key: String::new(),
         },
     );
-}
-
-fn cancel_mid_join_preview(state: &mut AppState) {
-    request(state, WolServiceRequest::LeaveChannel);
-    if let Some(lobby) = lobby_mut(state) {
-        lobby.step = Step::Ready;
-        lobby
-            .ui
-            .set_commands(true, lobby.ui.selected_game().is_some(), false);
-    }
-    request_games(state);
 }
 
 /// VERA: Join on a watch row sends the lobby's `watch` for its match
@@ -2390,6 +2313,28 @@ pub(crate) fn watch_admitted(state: &mut AppState) -> bool {
     true
 }
 
+fn close_mid_join_room_to_lobby(state: &mut AppState, leave_server: bool) {
+    if state.frontend.shell_route != ShellRoute::NetworkSetup {
+        return;
+    }
+    if leave_server {
+        request(state, WolServiceRequest::LeaveChannel);
+    }
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.members.clear();
+        lobby.current = None;
+        lobby.shown = true;
+    }
+    if state.match_state.session.network_setup().is_some()
+        || state.frontend.network_setup_protocol.is_some()
+    {
+        setup::abandon_for_wol_runner(state);
+    }
+    state.frontend.shell_route = ShellRoute::WolLobby;
+    let dialog = runner_dialog(state);
+    state.frontend.shell_controller.reset_to(dialog);
+}
+
 /// VERA: a granted watch could not start (its map, version or relay): the
 /// wait closes, when it is still up, and a box says why.
 pub(crate) fn watch_failed(state: &mut AppState, key: &str) {
@@ -2400,6 +2345,7 @@ pub(crate) fn watch_failed(state: &mut AppState, key: &str) {
         lobby.step = Step::Ready;
         close_wait(state);
     }
+    close_mid_join_room_to_lobby(state, false);
     show_box(state, key, false, BoxThen::WatchFailed);
 }
 
@@ -2415,6 +2361,7 @@ fn watch_refused(state: &mut AppState, code: u32) {
     }
     lobby.step = Step::Ready;
     close_wait(state);
+    close_mid_join_room_to_lobby(state, true);
     show_box(state, watch_refusal_key(code), false, BoxThen::WatchFailed);
 }
 
@@ -2894,13 +2841,6 @@ pub(super) fn box_command(state: &mut AppState, answer: usize) {
                     lobby
                         .ui
                         .set_commands(true, lobby.ui.selected_game().is_some(), false);
-                }
-            }
-            BoxThen::MidJoinConfirm { match_id, house } => {
-                if answer == 0 {
-                    confirm_mid_join(state, match_id, house);
-                } else {
-                    cancel_mid_join_preview(state);
                 }
             }
             BoxThen::Resolution { channel } => answer_resolution(state, channel, answer == 0),

@@ -614,6 +614,25 @@ pub(super) fn request_setup(
     service: &mut LiveService,
     request: NetworkSetupRequest,
 ) -> Result<()> {
+    if crate::app::shell_network_setup::is_mid_join_staging(state)
+        && matches!(
+            request,
+            NetworkSetupRequest::PublishOptions
+                | NetworkSetupRequest::PublishRoster
+                | NetworkSetupRequest::PublishCooperativeCampaign(_)
+                | NetworkSetupRequest::CrewJoin(_)
+                | NetworkSetupRequest::CrewDifficulty(_, _)
+                | NetworkSetupRequest::PlayerChoices { .. }
+                | NetworkSetupRequest::Ready(_)
+                | NetworkSetupRequest::MapStatus(_)
+                | NetworkSetupRequest::StartGame { .. }
+                | NetworkSetupRequest::Kick { .. }
+                | NetworkSetupRequest::Advertise
+                | NetworkSetupRequest::Balance
+        )
+    {
+        return Ok(());
+    }
     match request {
         // Cooperative's C0 also travels in the host's options.
         NetworkSetupRequest::PublishOptions

@@ -282,18 +282,28 @@ impl LiveCommandSession {
         } else {
             NetworkSendPolicy::FrameSendRate2 { frame_send_rate }
         };
+        let mid_join = transport.mid_join_certificate().is_some();
         let sequenced = clock
             .map(|clock| {
                 sequenced::SequencedSession::new(&agreement, &transport, local_house, &clock)
             })
             .transpose()?;
-        let startup = startup::StartupHandshake::new(
-            agreement,
-            local_house,
-            houses.iter().copied(),
-            initial_seed,
-            frame_send_rate,
-        )?;
+        let startup = if mid_join {
+            startup::StartupHandshake::new_mid_join(
+                agreement,
+                houses.iter().copied(),
+                initial_seed,
+                frame_send_rate,
+            )?
+        } else {
+            startup::StartupHandshake::new(
+                agreement,
+                local_house,
+                houses.iter().copied(),
+                initial_seed,
+                frame_send_rate,
+            )?
+        };
         Ok(Self {
             transport,
             exchange: CommandExchange::new(houses)?,

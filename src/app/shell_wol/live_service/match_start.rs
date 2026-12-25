@@ -214,6 +214,9 @@ pub(super) fn prepare_watch(
             clan: false,
         },
     )?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.set_locked_for_watch();
+    }
     state
         .match_state
         .session
@@ -314,6 +317,9 @@ pub(super) fn prepare_mid_join(
             clan: false,
         },
     )?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.set_locked_for_watch();
+    }
     state
         .match_state
         .session

@@ -453,8 +453,10 @@ test('solo online start emits VO2C ordered_alone and mid_join_preview reserves a
   const c1=late.seq;
   srv.execute(late,'mid_join_preview',{match_id:match.match_id});
   const preview=assertEvent(srv.batch(late,c1).events,'mid_join_room');
-  assert.equal(preview.name,'solo-camp');
-  assert.equal(preview.campaign,true);
+  assert.equal(preview.channel.name,'solo-camp');
+  assert.equal(preview.options.campaign.stage,'ALL01UMD');
+  assert.equal(preview.options.launch.humans.some(h=>h.name==='PreviewFps'),true);
+  assert.equal(preview.members.some(m=>m.name==='PreviewFps'),true);
   assert.equal(preview.target_house,0x80);
   assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
 

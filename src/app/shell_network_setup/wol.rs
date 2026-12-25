@@ -100,6 +100,37 @@ pub(crate) fn guest_users_listed(state: &mut AppState, users: &[(String, bool)])
     true
 }
 
+/// Add the active room's other members when entering a real `0xC9` room to
+/// preview a mid-match FPS join. Unlike `guest_users_listed`, this never
+/// aborts if the original host disconnected while the match is still running.
+pub(crate) fn guest_users_listed_mid_join(state: &mut AppState, users: &[(String, bool)]) {
+    let preferred_host = users
+        .iter()
+        .find(|(_, operator)| *operator)
+        .or_else(|| users.first())
+        .map(|(name, _)| name.clone());
+    for (name, _) in users {
+        let human = crate::skirmish_launch::SkirmishHumanSlot {
+            raw_slot_index: None,
+            name: name.clone(),
+            slot: unset_choices(),
+            role: Default::default(),
+        };
+        if let Err(error) = state.match_state.session.add_network_participant(human) {
+            log::warn!("WOL mid-join user list: {name} has no node: {error:#}");
+            continue;
+        }
+    }
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut()
+        && protocol.wol_host.is_none()
+    {
+        protocol.wol_host = preferred_host;
+    }
+    if let Err(error) = clear_guest_acceptance(state) {
+        log::warn!("WOL mid-join user list: {error:#}");
+    }
+}
+
 /// The guest's first `R` to the host after the user list
 /// (`0x7A7981..0x7A7AFD`): the MultiPlayer Country and Color the persona
 /// just set, start and team -2; the observer preference sends the

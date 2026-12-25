@@ -109,50 +109,82 @@ pub(super) fn apply_event(
         }
         "mid_join_room" => {
             let room: wire::MidJoinRoom = decode(payload)?;
-            service_event(
+            service.revision = 0;
+            service.room = RoomAgreement::default();
+            service.start_preparation = None;
+            service.left_for_match = false;
+            service.member_ids = room
+                .members
+                .iter()
+                .map(|m| (m.name.to_ascii_lowercase(), m.player_id.clone()))
+                .collect();
+            let members: Vec<_> = room
+                .members
+                .into_iter()
+                .map(|member| member.into_member(&local))
+                .collect();
+            let channel = room.channel.into();
+            super::lobby::enter_mid_join_room(state, channel, members);
+
+            // Apply the match's real options/roster/map metadata into the 0xC9 room.
+            let authored = room.options.campaign.is_some();
+            let generated = room.options.random_map.clone();
+            let names: Vec<_> = room
+                .options
+                .launch
+                .humans
+                .iter()
+                .map(|human| human.name.clone())
+                .collect();
+            state
+                .match_state
+                .session
+                .canonicalize_online_roster(&names)
+                .inspect_err(|_| {
+                    log::warn!("Mid-join room options roster was not admitted");
+                })?;
+            let events = room.options.into_setup_events(&local).inspect_err(|_| {
+                log::warn!("Mid-join room options had no admitted local player");
+            })?;
+            for event in events {
+                crate::app::shell_network_setup::service_event(state, event).inspect_err(|_| {
+                    log::warn!("Mid-join room setup event was not admitted");
+                })?;
+            }
+            crate::app::shell_network_setup::set_mid_join_staging(
                 state,
-                WolServiceEvent::MidJoinRoom(super::super::service::WolMidJoinRoom {
+                Some(crate::app::shell_network_setup::MidJoinStaging {
                     match_id: room.match_id,
-                    name: room.name,
-                    campaign: room.campaign,
-                    map: room.map,
-                    mode: room.mode,
-                    elapsed_s: room.elapsed_s,
                     target_house: room.target_house,
-                    houses: room
-                        .houses
-                        .into_iter()
-                        .map(|h| super::super::service::WolMatchHouse {
-                            house: h.house,
-                            label: h.label,
-                            open_fps: h.open_fps,
-                            max_fps: h.max_fps,
-                        })
-                        .collect(),
-                    players: room
-                        .players
-                        .into_iter()
-                        .map(|p| super::super::service::WolMidJoinPlayer {
-                            name: p.name,
-                            role: p.role,
-                            status: p.status,
-                        })
-                        .collect(),
-                    rules: super::super::service::WolMidJoinRules {
-                        starting_credits: room.rules.starting_credits,
-                        unit_count: room.rules.unit_count,
-                        tech_level: room.rules.tech_level,
-                        game_speed: room.rules.game_speed,
-                        short_game: room.rules.short_game,
-                        bases: room.rules.bases,
-                        super_weapons: room.rules.super_weapons,
-                        crates: room.rules.crates,
-                        fog_of_war: room.rules.fog_of_war,
-                        ai_count: room.rules.ai_count,
-                        campaign_difficulty: room.rules.campaign_difficulty,
-                        campaign_series: room.rules.campaign_series,
-                    },
+                    elapsed_s: room.elapsed_s,
                 }),
+            );
+            if authored {
+                maps::cancel(state, service);
+            } else {
+                maps::received_options(state, service, generated)?;
+                poll_maps(state, service);
+            }
+            // IMPORTANT: Do NOT call service.publish_options_agreement(...) here —
+            // lobby.mjs rejects choices/map_status/ready with 409 match_active while r.match is active!
+            let mins = room.elapsed_s / 60;
+            let secs = room.elapsed_s % 60;
+            let house_info = room
+                .houses
+                .iter()
+                .find(|h| h.house == room.target_house)
+                .map(|h| format!("{} (空余 FPS {}/{})", h.label, h.open_fps, h.max_fps))
+                .unwrap_or_else(|| "FPS 直控位".to_owned());
+            crate::app::shell_network_setup::post_room_notice(
+                state,
+                &format!(
+                    "【中途加入房间 · 已为你占位 1 个 FPS 席位】对局已进行 {:02}:{:02} · 加入阵营：{}",
+                    mins, secs, house_info
+                ),
+            );
+            crate::app::shell_network_setup::post_room_notice(
+                state,
+                "请确认地图与规则无误后点击「接受/准备」进入战场，点击「返回」将离开房间并释放占位。",
             );
         }
         "mid_join_started" => {

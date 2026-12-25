@@ -116,6 +116,9 @@ pub(super) fn accept_enabled(state: &AppState) -> bool {
     let session = &state.match_state.session;
     let Some(launch) = session.network_setup() else { return false };
     let Some(protocol) = state.frontend.network_setup_protocol.as_ref() else { return false };
+    if protocol.mid_join_staging.is_some() {
+        return !protocol.locked;
+    }
     let index = launch.local_player_index;
     if super::dialog(state).manual_ready() {
         return !session.host() && !protocol.locked
@@ -1297,7 +1300,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     // The host drags people, itself too, and AI between the boxes of a room
     // with teams; only people go to watch.
     let mut box_of = None;
-    let drag_rows = listing
+    let mut drag_rows: Vec<_> = listing
         .listed
         .iter()
         .filter(|_| host && grouped)
@@ -1335,6 +1338,17 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         for combo in &mut combos {
             combo.list_w = roster_list_width(&combo.choices, |text| font.text_width(text));
         }
+    }
+    let mid_join_staging = protocol.mid_join_staging.is_some();
+    let mut trackbars = trackbars;
+    if mid_join_staging {
+        for combo in &mut combos {
+            combo.enabled = false;
+        }
+        for bar in &mut trackbars {
+            bar.enabled = false;
+        }
+        drag_rows.clear();
     }
     Some(SetupView {
         campaign,
@@ -1383,7 +1397,9 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         row_icons,
         crew_rows,
         headers,
-        lobby_enabled: dialog.wol() && crate::app::shell_wol::lobby_visits(state),
+        lobby_enabled: !mid_join_staging
+            && dialog.wol()
+            && crate::app::shell_wol::lobby_visits(state),
         drag_rows,
         mode_label: if stock_campaign { "战役模式".into() } else if launch.selected_map_file.is_none() {
             label(state, "GUI:None")
