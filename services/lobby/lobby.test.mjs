@@ -568,3 +568,91 @@ test('mid-join broadcasts mid_join_roster to in-game peers and refreshes staging
   const hostRoster2=assertEvent(srv.batch(host,host.seq-1).events,'mid_join_roster');
   assert.equal(hostRoster2.mid_joins.length,2);
 });
+
+test('mid-join snapshot relay handles request, chunked upload, sha256 check, broadcast, reuse, and auth',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('SnapHost'), p2=sign('SnapP2'), p3=sign('SnapP3'), outsider=sign('Outsider');
+  srv.execute(host,'create',{channel:{name:'snap-test',kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name='SnapHost';
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'SnapHost',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  const c0=host.seq;
+  srv.execute(host,'start',{...proof,users:['SnapHost']});
+  const match=assertEvent(srv.batch(host,c0).events,'game_started');
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+
+  // p2 previews -> lobby emits snapshot_request to host.
+  const hc0=host.seq;
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  const snapReq=assertEvent(srv.batch(host,hc0).events,'snapshot_request');
+  assert.equal(snapReq.match_id,match.match_id);
+  assert.ok(snapReq.request_id);
+
+  // Bad digest is rejected cleanly.
+  const payload=Buffer.alloc(40000,0x5a);
+  const digest=createHash('sha256').update(payload).digest('hex');
+  const badDigest='0'.repeat(64);
+  assert.throws(()=>srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:'bad1',digest:badDigest,frame:120,
+    byte_length:32768,offset:0,data:payload.subarray(0,32768).toString('base64url'),
+  }),{code:'hash_mismatch'});
+
+  // Multi-chunk upload (40,000 bytes across 2 chunks) broadcasts snapshot_available to waiting p2.
+  const p2c=p2.seq;
+  srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:snapReq.request_id,digest,frame:120,
+    byte_length:payload.length,offset:0,data:payload.subarray(0,32768).toString('base64url'),
+  });
+  // Idempotent retry of chunk 0 succeeds without error.
+  srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:snapReq.request_id,digest,frame:120,
+    byte_length:payload.length,offset:0,data:payload.subarray(0,32768).toString('base64url'),
+  });
+  srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:snapReq.request_id,digest,frame:120,
+    byte_length:payload.length,offset:32768,data:payload.subarray(32768).toString('base64url'),
+  });
+  const avail=assertEvent(srv.batch(p2,p2c).events,'snapshot_available');
+  assert.equal(avail.digest,digest);
+  assert.equal(avail.frame,120);
+  assert.equal(avail.byte_length,payload.length);
+
+  // Authorized download succeeds and reassembles identically; outsider is denied (403).
+  assert.throws(()=>srv.snapshot(outsider,digest,match.match_id,0),{status:403});
+  const ch0=srv.snapshot(p2,digest,match.match_id,0);
+  assert.equal(ch0.complete,false);
+  const ch1=srv.snapshot(p2,digest,match.match_id,32768);
+  assert.equal(ch1.complete,true);
+  const downloaded=Buffer.concat([Buffer.from(ch0.data,'base64url'),Buffer.from(ch1.data,'base64url')]);
+  assert.deepEqual(downloaded,payload);
+
+  // Fresh snapshot is embedded directly inside p2 and p3 mid_join_started without extra request.
+  const p2j=p2.seq;
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  const p2Started=assertEvent(srv.batch(p2,p2j).events,'mid_join_started');
+  assert.deepEqual(p2Started.snapshot,{digest,frame:120,byte_length:payload.length});
+
+  const p3p=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const p3Avail=assertEvent(srv.batch(p3,p3p).events,'snapshot_available');
+  assert.equal(p3Avail.digest,digest);
+});

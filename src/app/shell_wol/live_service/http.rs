@@ -123,6 +123,20 @@ pub(super) enum Request {
         text: String,
         target: &'static str,
     },
+    /// Compress and upload a multiplayer mid-join snapshot in 32 KB chunks.
+    UploadMidJoinSnapshot {
+        match_id: String,
+        request_id: String,
+        frame: u32,
+        raw_bytes: Vec<u8>,
+    },
+    /// Download and sha256-verify a multiplayer mid-join snapshot in 32 KB chunks.
+    DownloadMidJoinSnapshot {
+        match_id: String,
+        digest: String,
+        frame: u32,
+        byte_length: usize,
+    },
 }
 
 /// How a sign-in proves its name (docs/lobby-protocol.md "Accounts"). It
@@ -429,6 +443,16 @@ pub(super) enum Response {
     Translated {
         id: u64,
         outcome: Result<ChatReply, TranslateFailure>,
+    },
+    MidJoinSnapshotReady {
+        match_id: String,
+        digest: String,
+        frame: u32,
+        bytes: Vec<u8>,
+    },
+    MidJoinSnapshotFailed {
+        match_id: String,
+        digest: String,
     },
 }
 
@@ -1567,6 +1591,163 @@ macro_rules! serial_driver {
                         outcome: Err(TranslateFailure::Unavailable),
                     });
                 }
+            }
+            Some(Request::UploadMidJoinSnapshot {
+                match_id,
+                request_id,
+                frame,
+                raw_bytes,
+            }) => {
+                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                if let Some(token) = client.token.clone() {
+                    let mut worker = client.sibling();
+                    worker.token = Some(token);
+                    let after = client.cursor;
+                    let stop = Arc::clone(&stopping);
+                    let _ = std::thread::Builder::new()
+                        .name("vera-snap-up".into())
+                        .spawn(move || {
+                            let started = Instant::now();
+                            let Ok(compressed) = crate::net::mid_join_snapshot::compress_raw(&raw_bytes) else {
+                                log::warn!("Mid-join snapshot compression failed for frame {frame}");
+                                return;
+                            };
+                            let digest = crate::util::sha256::sha256_hex(&compressed);
+                            let total = compressed.len();
+                            const CHUNK: usize = 32768;
+                            let mut offset = 0usize;
+                            while offset < total {
+                                if stop.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let end = (offset + CHUNK).min(total);
+                                let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                    .encode(&compressed[offset..end]);
+                                let body = json!({
+                                    "request_id": format!("snap-{request_id}-{offset}"),
+                                    "after": after,
+                                    "operation": "snapshot_upload",
+                                    "payload": {
+                                        "match_id": match_id,
+                                        "request_id": request_id,
+                                        "digest": digest,
+                                        "frame": frame,
+                                        "byte_length": total,
+                                        "offset": offset,
+                                        "data": data,
+                                    }
+                                });
+                                if let Err(err) = worker.request("/v1/commands", Some(&body)) {
+                                    log::warn!("Mid-join snapshot upload failed at offset {offset}/{total}: {err:?}");
+                                    return;
+                                }
+                                offset = end;
+                            }
+                            log::info!(
+                                "Uploaded mid-join snapshot at frame {frame}: {total} compressed bytes ({} raw) in {} ms",
+                                raw_bytes.len(),
+                                started.elapsed().as_millis()
+                            );
+                        });
+                }
+            }
+            Some(Request::DownloadMidJoinSnapshot {
+                match_id,
+                digest,
+                frame,
+                byte_length,
+            }) => {
+                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                if let Some(token) = client.token.clone() {
+                    let mut worker = client.sibling();
+                    worker.token = Some(token);
+                    let out = output.clone();
+                    let stop = Arc::clone(&stopping);
+                    let m_id = match_id.clone();
+                    let dig = digest.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("vera-snap-dl".into())
+                        .spawn(move || {
+                            let started = Instant::now();
+                            let result: Result<Vec<u8>, &'static str> = (|| {
+                                if byte_length == 0
+                                    || byte_length > crate::net::mid_join_snapshot::MAX_COMPRESSED_SNAPSHOT_BYTES
+                                {
+                                    return Err("invalid snapshot byte_length");
+                                }
+                                let mut bytes = Vec::with_capacity(byte_length);
+                                let mut offset = 0usize;
+                                while offset < byte_length {
+                                    if stop.load(Ordering::Acquire) {
+                                        return Err("stopped");
+                                    }
+                                    let url = format!(
+                                        "/v1/snapshots/{dig}?match_id={m_id}&offset={offset}"
+                                    );
+                                    let value = worker
+                                        .request(&url, None)
+                                        .map_err(|_| "snapshot chunk fetch failed")?;
+                                    let chunk_b64 = value["data"]
+                                        .as_str()
+                                        .ok_or("missing snapshot chunk data")?;
+                                    let chunk_offset = value["offset"]
+                                        .as_u64()
+                                        .ok_or("missing snapshot chunk offset")?
+                                        as usize;
+                                    if chunk_offset != offset {
+                                        return Err("snapshot chunk offset mismatch");
+                                    }
+                                    let chunk = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                                        .decode(chunk_b64)
+                                        .map_err(|_| "invalid snapshot chunk encoding")?;
+                                    if chunk.is_empty() || offset + chunk.len() > byte_length {
+                                        return Err("invalid snapshot chunk length");
+                                    }
+                                    offset += chunk.len();
+                                    bytes.extend_from_slice(&chunk);
+                                    if value["complete"].as_bool() == Some(true) {
+                                        break;
+                                    }
+                                }
+                                if bytes.len() != byte_length {
+                                    return Err("snapshot length mismatch");
+                                }
+                                if crate::util::sha256::sha256_hex(&bytes) != dig {
+                                    return Err("snapshot sha256 mismatch");
+                                }
+                                Ok(bytes)
+                            })();
+                            match result {
+                                Ok(bytes) => {
+                                    log::info!(
+                                        "Downloaded mid-join snapshot at frame {frame}: {} bytes in {} ms",
+                                        bytes.len(),
+                                        started.elapsed().as_millis()
+                                    );
+                                    let _ = out.send(Response::MidJoinSnapshotReady {
+                                        match_id: m_id,
+                                        digest: dig,
+                                        frame,
+                                        bytes,
+                                    });
+                                }
+                                Err(reason) => {
+                                    log::warn!("Mid-join snapshot download failed: {reason}");
+                                    let _ = out.send(Response::MidJoinSnapshotFailed {
+                                        match_id: m_id,
+                                        digest: dig,
+                                    });
+                                }
+                            }
+                        });
+                    if spawned.is_err() {
+                        let _ = output.send(Response::MidJoinSnapshotFailed { match_id, digest });
+                    }
+                } else {
+                    let _ = output.send(Response::MidJoinSnapshotFailed { match_id, digest });
+                }
+                #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+                let _ = output.send(Response::MidJoinSnapshotFailed { match_id, digest });
             }
             None => {}
         }

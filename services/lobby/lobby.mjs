@@ -217,6 +217,27 @@ function buildMidJoinDisplayOptions(m,s,chosenHouse) {
   return opts;
 }
 
+const SNAPSHOT_FRESH_SECONDS=10;
+const SNAPSHOT_REQUEST_COOLDOWN_SECONDS=4;
+const snapshotMeta=snap=>({digest:snap.digest,frame:snap.frame,byte_length:snap.bytes.length});
+function requestMatchSnapshot(dest,m){
+  const t=now();
+  if(m.snapshot?.done&&t-m.snapshot.created<=SNAPSHOT_FRESH_SECONDS){
+    return m.snapshot;
+  }
+  if(!m.snapshot_pending||t-m.snapshot_pending.requested_at>=SNAPSHOT_REQUEST_COOLDOWN_SECONDS){
+    const donor=(!dest.host.retired&&m.users.includes(dest.host)&&!m.ended.has(dest.host))
+      ?dest.host
+      :m.users.find(u=>!u.retired&&!m.ended.has(u));
+    if(donor){
+      const request_id=randomUUID();
+      m.snapshot_pending={request_id,donor,requested_at:t};
+      emit(donor,'snapshot_request',{match_id:m.id,request_id});
+    }
+  }
+  return m.snapshot?.done?m.snapshot:null;
+}
+
 function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
   const members=[...dest.players].map(u=>({...member(u),flags:u===dest.host?1:0}));
   const reserved_names=[...(m.reserved_mid_joins?.keys()??[])].map(u=>u.name);
@@ -391,6 +412,19 @@ export class Lobby {
     const chunk=m.bytes.subarray(offset,offset+32768);
     return {digest,byte_length:m.bytes.length,offset,data:chunk.toString('base64url'),complete:offset+chunk.length===m.bytes.length};
   }
+  snapshot(s,digest,matchId,offset) {
+    const dest=matchId
+      ? [...this.rooms.values()].find(v=>v.match?.id===matchId)
+      : s.room;
+    const m=dest?.match;
+    check(m && m.stage==='playing' && m.snapshot?.done && m.snapshot.digest===digest,'snapshot_unavailable',404);
+    const authorized=s.room===dest || m.users.includes(s) || m.reserved_mid_joins?.has(s);
+    check(authorized,'unauthorized',403);
+    const snap=m.snapshot;
+    check(Number.isInteger(offset)&&offset>=0&&offset<snap.bytes.length&&offset%32768===0);
+    const chunk=snap.bytes.subarray(offset,offset+32768);
+    return {digest,frame:snap.frame,byte_length:snap.bytes.length,offset,data:chunk.toString('base64url'),complete:offset+chunk.length===snap.bytes.length};
+  }
   command(s,b) {
     const {operation:op,payload:p,request_id:id,after}=b;
     check(typeof id==='string' && id.length>0 && id.length<=64 && typeof op==='string' && p && typeof p==='object' && !Array.isArray(p));
@@ -441,6 +475,10 @@ export class Lobby {
       if(dest.map?.done){
         emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
       }
+      const previewSnap=requestMatchSnapshot(dest,m);
+      if(previewSnap){
+        emit(s,'snapshot_available',{match_id:m.id,...snapshotMeta(previewSnap)});
+      }
       return;
     }
     if(op==='mid_join'){
@@ -481,6 +519,7 @@ export class Lobby {
       const source_index=m.users.length-1;
       m.mid_joins.push({user:s,source_index,house:chosen.house});
       const mid_joins_roster=buildMidJoinsRoster(m);
+      const joinSnap=requestMatchSnapshot(dest,m);
       emit(s,'mid_join_started',{
         match_id:m.id,
         version:m.version,
@@ -494,12 +533,16 @@ export class Lobby {
         pings:m.pings,
         joined_source:source_index,
         target_house:chosen.house,
+        snapshot:joinSnap?snapshotMeta(joinSnap):null,
         relay:midJoinGrant(this.key,this.address,m,s,chosen.house,300),
       });
       each(dest,'mid_join_roster',{match_id:m.id,mid_joins:mid_joins_roster});
       notifyMidJoinObservers(dest,m,s);
       if(dest.map?.done){
         emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
+      }
+      if(joinSnap){
+        emit(s,'snapshot_available',{match_id:m.id,...snapshotMeta(joinSnap)});
       }
       return;
     }
@@ -544,7 +587,7 @@ export class Lobby {
       return;
     }
     check(r.host,'not_in_room',409);
-    if(['relay_ready','latency_ready','renew_relay','finish'].includes(op))return this.matchCommand(s,op,p);
+    if(['relay_ready','latency_ready','renew_relay','finish','snapshot_upload'].includes(op))return this.matchCommand(s,op,p);
     check(!r.match,'match_active',409);
     const host=()=>check(r.host===s,'not_host',403);
     const names=Array.from(r.players,v=>v.name);
@@ -651,6 +694,7 @@ export class Lobby {
         initial_users:[...users],initial_roster:roster,ordered_alone:users.length===1,
         options:structuredClone(r.options),version:p.version,rules_digest:p.rules_digest,
         seed,pings:null,mid_joins:[],reserved_mid_joins:new Map(),
+        snapshot:null,snapshot_pending:null,snapshot_upload:null,
         payload:token(),stage:'relay',deadline:now()+35,ready:new Set(),latencies:new Map(),ended:new Set()};
       for(const [i,u] of users.entries()){
         u.generation=generations[i];
@@ -687,6 +731,38 @@ export class Lobby {
     }else if(op==='renew_relay'){
       check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
       emit(s,'relay_renewed',{match_id,relay:grant(this.key,this.address,m,s,300)});
+    }else if(op==='snapshot_upload'){
+      check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
+      check(typeof p.request_id==='string'&&p.request_id.length>0&&p.request_id.length<=64);
+      check(typeof p.digest==='string'&&/^[a-f0-9]{64}$/.test(p.digest));
+      check(Number.isInteger(p.frame)&&p.frame>=0);
+      check(Number.isInteger(p.byte_length)&&p.byte_length>0&&p.byte_length<=8*1024*1024);
+      check(Number.isInteger(p.offset)&&p.offset>=0&&p.offset%32768===0);
+      check(typeof p.data==='string');
+      const data=Buffer.from(p.data,'base64url');
+      check(data.length>0&&data.length===Math.min(32768,p.byte_length-p.offset));
+      let up=m.snapshot_upload;
+      if(!up||up.request_id!==p.request_id||up.digest!==p.digest||up.uploader!==s){
+        check(p.offset===0,'snapshot_changed',409);
+        up=m.snapshot_upload={request_id:p.request_id,digest:p.digest,frame:p.frame,uploader:s,bytes:Buffer.alloc(p.byte_length),size:0};
+      } else {
+        check(up.frame===p.frame&&up.bytes.length===p.byte_length,'snapshot_changed',409);
+      }
+      check(p.offset<=up.size,'snapshot_gap',409);
+      if(p.offset<up.size){check(data.equals(up.bytes.subarray(p.offset,p.offset+data.length)));return;}
+      data.copy(up.bytes,p.offset);
+      up.size+=data.length;
+      if(up.size===up.bytes.length){
+        if(sha(up.bytes)!==up.digest){m.snapshot_upload=null;check(false,'hash_mismatch');}
+        m.snapshot={digest:up.digest,frame:up.frame,bytes:up.bytes,created:now(),done:true};
+        m.snapshot_upload=null;
+        m.snapshot_pending=null;
+        const meta={match_id:m.id,...snapshotMeta(m.snapshot)};
+        const recipients=new Set();
+        for(const u of m.reserved_mid_joins.keys())recipients.add(u);
+        for(const j of m.mid_joins)if(!j.user.retired&&!m.ended.has(j.user))recipients.add(j.user);
+        for(const u of recipients)emit(u,'snapshot_available',meta);
+      }
     }else{
       if(m.stage!=='playing'){
         r.match=null;each(r,'start_rejected',{message:'A player cancelled the game start.'});return;

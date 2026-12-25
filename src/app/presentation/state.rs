@@ -334,6 +334,10 @@ pub(crate) struct MatchPresentationState {
     pub(crate) in_game_options: crate::ui::shell::in_game_options_state::InGameOptionsState,
     /// Queued simulation `FireEvent` shots awaiting 3D tracer/flash rendering.
     pub(crate) pending_fire_events_3d: Vec<PendingFireEvent3d>,
+    /// Top-right join/leave/disconnect notification toasts (presentation-only).
+    pub(crate) presence_toasts: super::presence_toast::PresenceToasts,
+    /// Mid-join sender IDs already announced in this match (dedup across frames).
+    pub(crate) toasted_mid_joins: std::collections::BTreeSet<i8>,
 }
 
 impl MatchPresentationState {

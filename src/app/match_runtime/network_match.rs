@@ -230,9 +230,114 @@ pub(crate) fn receive_departure(
     destroy_connection(session, sim, source, ConnectionError::Left, Some(live))
 }
 
+pub(crate) fn push_presence_toast(
+    state: &mut AppState,
+    name: &str,
+    kind: crate::app::presentation::presence_toast::PresenceToastKind,
+) {
+    let clean: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return;
+    }
+    let text = kind.format_text(&clean);
+    let now_ms = state
+        .match_state
+        .match_presentation
+        .tooltip_epoch
+        .elapsed()
+        .as_millis() as u64;
+    state
+        .match_state
+        .match_presentation
+        .presence_toasts
+        .push(text, kind, now_ms);
+}
+
+/// Emit top-right join toasts for newly committed mid-joiners (`apply_mid_join`).
+pub(crate) fn drain_mid_join_notices(state: &mut AppState) {
+    if state.match_state.sim_runtime.is_lent() || state.match_state.sim_runtime.runtime().is_none()
+    {
+        return;
+    }
+    let joined = state.match_state.sim_runtime.take_mid_join_notices();
+    if joined.is_empty() {
+        return;
+    }
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
+    for sender in joined {
+        if !state
+            .match_state
+            .match_presentation
+            .toasted_mid_joins
+            .insert(sender)
+        {
+            continue;
+        }
+        let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let is_local = runtime.simulation.local_admitted_command_source() == Some(sender);
+        if restoring || is_local {
+            continue;
+        }
+        let name = source_display_name(state, &runtime.simulation, sender);
+        push_presence_toast(
+            state,
+            &name,
+            crate::app::presentation::presence_toast::PresenceToastKind::Joined,
+        );
+    }
+}
+
 /// DestroyConnection's line (`0x005DA7A9..0x005DA83E`): the template with the
 /// House's UI name, in its HouseType's `Color=` scheme (`[[House+0x34]+0xC0]`).
 pub(crate) fn post_connection_line(state: &mut AppState, destroyed: ConnectionDestroyed) {
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
+    if !restoring {
+        let kind = if destroyed.key == "TXT_CONNECTION_LOST" {
+            crate::app::presentation::presence_toast::PresenceToastKind::Disconnected
+        } else {
+            crate::app::presentation::presence_toast::PresenceToastKind::Left
+        };
+        let display_name = destroyed.player.clone().unwrap_or_else(|| {
+            let owner_name = state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .map(|rt| rt.simulation.interner().resolve(destroyed.owner).to_owned())
+                .unwrap_or_default();
+            if !owner_name.is_empty() {
+                for src in nodes(&state.match_state.session) {
+                    if state
+                        .match_state
+                        .session
+                        .network_source_owner(src)
+                        .as_deref()
+                        == Some(owner_name.as_str())
+                    {
+                        let name = participant_name(&state.match_state.session, src);
+                        let clean: String =
+                            name.trim().chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            return clean;
+                        }
+                    }
+                }
+            }
+            owner_name
+        });
+        if !display_name.is_empty() {
+            push_presence_toast(state, &display_name, kind);
+        }
+    }
     let color = crate::app::input::messages::HouseLineColor::Country;
     match destroyed.player {
         Some(player) => crate::app::input::messages::post_player_house_line(
@@ -264,19 +369,35 @@ pub(crate) fn drain_departures(state: &mut AppState) {
     if state.match_state.sim_runtime.runtime().is_none() {
         return;
     }
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
     let departed = state.match_state.sim_runtime.take_departed_senders();
     for sender in departed {
         let Some(runtime) = state.match_state.sim_runtime.runtime() else {
             return;
         };
-        let Some(source) = house_source(
+        let is_local = runtime.simulation.local_admitted_command_source() == Some(sender);
+        let name = source_display_name(state, &runtime.simulation, sender);
+        let maybe_source = house_source(
             &state.match_state.session,
             &runtime.simulation,
             i32::from(sender),
-        ) else {
-            continue;
-        };
-        kick(state, source, ConnectionError::Left);
+        );
+        if let Some(source) = maybe_source {
+            kick(state, source, ConnectionError::Left);
+        } else if !restoring && !is_local {
+            push_presence_toast(
+                state,
+                &name,
+                crate::app::presentation::presence_toast::PresenceToastKind::Left,
+            );
+            let text = crate::app::presentation::presence_toast::PresenceToastKind::Left
+                .format_text(&name);
+            crate::app::input::messages::post_relay_notice(state, &text);
+        }
     }
     let lost = state
         .match_state
@@ -288,14 +409,25 @@ pub(crate) fn drain_departures(state: &mut AppState) {
         let Some(runtime) = state.match_state.sim_runtime.runtime() else {
             return;
         };
-        let Some(source) = house_source(
+        let is_local = runtime.simulation.local_admitted_command_source() == Some(house);
+        let name = source_display_name(state, &runtime.simulation, house);
+        let maybe_source = house_source(
             &state.match_state.session,
             &runtime.simulation,
             i32::from(house),
-        ) else {
-            continue;
-        };
-        kick(state, source, ConnectionError::Lost);
+        );
+        if let Some(source) = maybe_source {
+            kick(state, source, ConnectionError::Lost);
+        } else if !restoring && !is_local {
+            push_presence_toast(
+                state,
+                &name,
+                crate::app::presentation::presence_toast::PresenceToastKind::Disconnected,
+            );
+            let text = crate::app::presentation::presence_toast::PresenceToastKind::Disconnected
+                .format_text(&name);
+            crate::app::input::messages::post_relay_notice(state, &text);
+        }
     }
 }
 
@@ -413,6 +545,12 @@ pub(crate) fn recovery_notice_text(state: &AppState) -> Option<String> {
         && let Some(rt) = state.match_state.sim_runtime.runtime()
     {
         let frame = rt.simulation.session().binary_frame();
+        if frame == 0
+            && crate::app::lan_service::is_mid_join(state)
+            && !state.match_state.mid_join_snapshot_settled
+        {
+            return Some("正在下载战场快照…".to_owned());
+        }
         let head = live.relay_head_frame().unwrap_or(frame).max(frame);
         if head > 0 {
             let pct = ((u64::from(frame) * 100) / u64::from(head)).min(99);

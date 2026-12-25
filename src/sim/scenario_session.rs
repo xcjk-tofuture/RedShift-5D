@@ -1702,6 +1702,19 @@ impl ScenarioSession {
         true
     }
 
+    pub(crate) fn set_mid_join_local_view(
+        &mut self,
+        current_house: Option<InternedId>,
+        shared_house_source: Option<i8>,
+        pending_mid_join_source: Option<i8>,
+    ) {
+        self.view.watching = false;
+        self.view.observer_sidebar = false;
+        self.view.current_house = current_house;
+        self.view.shared_house_source = shared_house_source;
+        self.view.pending_mid_join_source = pending_mid_join_source;
+    }
+
     pub(crate) fn dynamic_house_sources(&self) -> &BTreeMap<i8, u8> {
         &self.dynamic_house_sources
     }

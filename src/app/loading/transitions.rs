@@ -215,6 +215,12 @@ pub(crate) fn install_world_presentation(
         .match_presentation
         .super_timer_dock
         .reset();
+    state.match_state.match_presentation.presence_toasts.clear();
+    state
+        .match_state
+        .match_presentation
+        .toasted_mid_joins
+        .clear();
     sync_in_game_options_speed_from_sim(state);
 
     state.match_state.match_presentation.tile_atlas = assets.tile_atlas;
@@ -816,6 +822,8 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     state.match_state.input.queued_order_mode = render::OrderMode::Move;
     state.match_state.match_audio.reset_for_new_match();
     state.match_state.sandbox_full_visibility = result.scenario.sandbox_full_visibility;
+    state.match_state.mid_join_snapshot_wait_started = None;
+    state.match_state.mid_join_snapshot_settled = false;
 
     // `Start_Scenario @ 0x00683AB0` after `Read_Scenario`: `[Basic] Theme`
     // resolves through `From_Name` (`0x004758F0`); -1 -> `Stop(fade=1)` of the

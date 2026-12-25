@@ -785,7 +785,14 @@ impl Simulation {
         &self,
         command_owner: crate::sim::intern::InternedId,
     ) -> Option<CommandRecord> {
-        self.encode_header_event(command_owner, crate::sim::command::EXIT_OPCODE)
+        if !self.houses.contains_key(&command_owner) {
+            return None;
+        }
+        let source = self
+            .local_admitted_command_source()
+            .filter(|&s| self.command_sender_owner(s) == Some(command_owner))
+            .or_else(|| self.command_sender(command_owner))?;
+        self.encode_source_header_event(source, crate::sim::command::EXIT_OPCODE)
     }
 
     pub fn encode_options_record(&self, command_owner: InternedId) -> Option<CommandRecord> {

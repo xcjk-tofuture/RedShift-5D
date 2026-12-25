@@ -452,6 +452,14 @@ pub(super) struct MidJoinRosterEntry {
 /// `mid_join_started`: initial match startup state for deterministic replay from
 /// seq 1, plus the lobby-signed mid-join grant admitting an FPS (`UnitsOnly`) seat.
 #[derive(Deserialize)]
+#[derive(Clone)]
+pub(super) struct SnapshotMeta {
+    pub digest: String,
+    pub frame: u32,
+    pub byte_length: usize,
+}
+
+#[derive(Deserialize)]
 pub(super) struct MidJoinStarted {
     pub match_id: String,
     pub version: String,
@@ -468,6 +476,8 @@ pub(super) struct MidJoinStarted {
     pub pings: Vec<i32>,
     pub joined_source: u8,
     pub target_house: u8,
+    #[serde(default)]
+    pub snapshot: Option<SnapshotMeta>,
     pub relay: MidJoinGrant,
 }
 

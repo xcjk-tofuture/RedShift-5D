@@ -80,6 +80,8 @@ const server=http.createServer({requestTimeout:10000,headersTimeout:7000,maxHead
       if(path==='/v1/matches')return send(200,lobby.matches(s));
       const m=/^\/v1\/maps\/([a-f0-9]{64})$/.exec(path);
       if(m)return send(200,lobby.map(s,m[1],Number(q.get('offset'))));
+      const snap=/^\/v1\/snapshots\/([a-f0-9]{64})$/.exec(path);
+      if(snap)return send(200,lobby.snapshot(s,snap[1],q.get('match_id'),Number(q.get('offset'))));
     }
     return send(404,{error:{code:'not_found',message:'Not available in this playtest.'}});
   }catch(e){

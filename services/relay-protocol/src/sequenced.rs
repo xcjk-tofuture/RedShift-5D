@@ -3524,11 +3524,12 @@ impl RelayServer {
             }
             let bit = 1u32 << cert.source;
             let principal = (message.ticket.player, message.ticket.generation);
+            let initial_sources = ordering.certificate.sources_mask & !ordering.admitted_joins;
             let cert_compat = ordering
                 .certificate
                 .same_match_ignoring_mask(&cert.to_ordering_certificate())
-                && (cert.sources_mask & ordering.certificate.sources_mask)
-                    == ordering.certificate.sources_mask;
+                && (cert.sources_mask & initial_sources) == initial_sources
+                && (cert.sources_mask & bit) != 0;
             if ordering.storage_failed {
                 error(OrderError::StorageUnavailable, ordering.next_seq)
             } else if ordering.starts_at.is_none()

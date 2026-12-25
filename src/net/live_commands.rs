@@ -23,7 +23,8 @@ mod startup;
 mod timing;
 pub use sequenced::{
     CommandDeliveryTrace, DeliveryCounters, MatchConnectionChange, MatchPauseChange,
-    MatchSpeedChange, MultiplayerPauseStatus, NarrativeHold, SequencedError, SequencedTiming,
+    MatchSpeedChange, MultiplayerPauseStatus, NarrativeHold, SequencedCheckpoint, SequencedError,
+    SequencedTiming,
 };
 pub use startup::{StartupAgreement, StartupError};
 /// The share of each second the relay lets a player's simulation take,
@@ -344,6 +345,17 @@ impl LiveCommandSession {
         self.transport.mid_join_certificate().is_some()
     }
 
+    pub fn mid_join_local_house_index(&self) -> Option<u8> {
+        let cert = self.transport.mid_join_certificate()?;
+        crate::net::udp::MidJoinCertificate::parse(&cert)
+            .ok()
+            .map(|c| c.house)
+    }
+
+    pub fn mid_join_local_relay_source(&self) -> Option<u8> {
+        self.transport.relay_source()
+    }
+
     /// Remote Houses whose connection the relay ended in frames dispatched so
     /// far; their shared EVENT_REMOVEPLAYER already ran in that frame.
     pub fn take_lost_houses(&mut self) -> Vec<i8> {
@@ -518,6 +530,23 @@ impl LiveCommandSession {
         self.sequenced
             .as_ref()
             .is_some_and(|session| session.restoring())
+    }
+
+    pub fn last_dispatched_checkpoint(&self) -> Option<&sequenced::SequencedCheckpoint> {
+        self.sequenced
+            .as_ref()
+            .and_then(|session| session.last_dispatched_checkpoint())
+    }
+
+    pub fn restore_from_checkpoint(
+        &mut self,
+        checkpoint: sequenced::SequencedCheckpoint,
+    ) -> Result<(), LiveCommandError> {
+        let session = self
+            .sequenced
+            .as_mut()
+            .ok_or(LiveCommandError::Sequenced(SequencedError::InvalidTimeline))?;
+        session.restore_from_checkpoint(checkpoint, Some(&mut self.transport))
     }
 
     /// VERA: this game watches the match instead of playing in it

@@ -1253,6 +1253,64 @@ fn advance_in_game_runtime_mode(
     {
         return false;
     }
+    // Mid-join Plan B: before stepping frame 0, check for a downloaded host
+    // snapshot (or wait briefly while the match is far ahead). Always falls back
+    // cleanly to frame-0 burst replay on error, timeout, or short matches.
+    if crate::app::lan_service::is_mid_join(state)
+        && !state.match_state.mid_join_snapshot_settled
+        && state
+            .match_state
+            .live_network
+            .as_ref()
+            .is_some_and(|live| live.restoring_match())
+    {
+        let wall_bucket = crate::app::match_runtime::frame_pacer::wall_clock_bucket();
+        let (binary_frame, head_frame) = (
+            state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .map_or(0, |rt| rt.simulation.session().binary_frame()),
+            state
+                .match_state
+                .live_network
+                .as_mut()
+                .and_then(|live| {
+                    live.service_transport(wall_bucket);
+                    live.relay_head_frame()
+                }),
+        );
+        if binary_frame > 0 {
+            state.match_state.mid_join_snapshot_settled = true;
+        } else if let Some((snap_frame, compressed)) =
+            crate::app::shell_wol::take_ready_mid_join_snapshot(state)
+        {
+            if snap_frame > 0 {
+                if let Err(err) =
+                    super::restore::apply_mid_join_snapshot_in_place(state, &compressed)
+                {
+                    log::warn!(
+                        "Mid-join snapshot install failed ({err:#}); falling back to frame-0 burst replay"
+                    );
+                }
+            }
+            state.match_state.mid_join_snapshot_settled = true;
+        } else if head_frame.is_some_and(|head| head <= 180) {
+            state.match_state.mid_join_snapshot_settled = true;
+        } else {
+            let started = *state
+                .match_state
+                .mid_join_snapshot_wait_started
+                .get_or_insert_with(crate::util::time::Instant::now);
+            if started.elapsed() < crate::util::time::Duration::from_secs(5) {
+                return false;
+            }
+            log::info!(
+                "Mid-join snapshot wait timed out after 5 s; falling back to frame-0 burst replay"
+            );
+            state.match_state.mid_join_snapshot_settled = true;
+        }
+    }
     if !replaying {
         crate::app::input::build_repeat::top_up(state);
     }
@@ -1575,6 +1633,41 @@ fn after_frame(state: &mut AppState, frame_committed: bool) {
         }
         #[cfg(feature = "phobos")]
         crate::app::presentation::sw_sidebar::refresh_draw_state(state);
+        // Donor side: if the lobby requested a mid-join snapshot, capture it at
+        // this exact committed frame boundary and compress/upload off-thread.
+        if !state.match_state.sim_runtime.is_lent()
+            && crate::app::shell_wol::has_pending_snapshot_request(state)
+        {
+            let capture = state.match_state.live_network.as_ref().and_then(|live| {
+                if live.restoring_match() {
+                    return None;
+                }
+                let cp = live.last_dispatched_checkpoint()?;
+                let rt = state.match_state.sim_runtime.runtime()?;
+                if rt.simulation.session().binary_frame() != cp.committed_frame.checked_add(1)? {
+                    return None;
+                }
+                match crate::net::mid_join_snapshot::encode_raw(&rt.simulation, cp) {
+                    Ok(raw) => Some((cp.committed_frame, raw)),
+                    Err(err) => {
+                        log::warn!("Mid-join snapshot capture failed: {err:#}");
+                        None
+                    }
+                }
+            });
+            if let Some((frame, raw_bytes)) = capture
+                && let Some((match_id, request_id)) =
+                    crate::app::shell_wol::take_pending_snapshot_request(state)
+            {
+                log::info!(
+                    "Captured mid-join snapshot at frame {frame} ({} raw bytes)",
+                    raw_bytes.len()
+                );
+                crate::app::shell_wol::submit_mid_join_snapshot_upload(
+                    state, match_id, request_id, frame, raw_bytes,
+                );
+            }
+        }
     }
 }
 

@@ -94,6 +94,11 @@ pub(crate) struct MatchState {
     /// The debug pause (`J` hotkey): the simulation is frozen
     /// without an in-scenario modal. Every modal transition ends it.
     pub(crate) debug_pause: bool,
+    /// Mid-joiner snapshot wait deadline anchor (app-only, never hashed).
+    pub(crate) mid_join_snapshot_wait_started: Option<crate::util::time::Instant>,
+    /// True once a mid-joiner either installed a snapshot or committed to
+    /// frame-0 burst replay fallback.
+    pub(crate) mid_join_snapshot_settled: bool,
 }
 
 impl MatchState {

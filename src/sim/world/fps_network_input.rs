@@ -9,10 +9,10 @@ use std::hash::{Hash, Hasher};
 type Motion = (f32, f32, u16);
 type Aim = (u64, [f32; 3], [f32; 3], Option<[f32; 3]>, Option<u64>);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NetworkDrivers(BTreeMap<i8, Driver>);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Driver {
     actor: u64,
     motion: Option<Motion>,

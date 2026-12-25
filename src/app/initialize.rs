@@ -1290,6 +1290,8 @@ impl App {
                     outcome_banner_presentation: Default::default(),
                     software_cursor: startup_software_cursor,
                     pending_fire_events_3d: Vec::new(),
+                    presence_toasts: Default::default(),
+                    toasted_mid_joins: Default::default(),
                 },
                 match_audio: Default::default(),
                 match_diagnostics: Default::default(),
@@ -1314,6 +1316,8 @@ impl App {
                 configured_input_delay_ticks: input_delay_ticks,
                 sandbox_full_visibility: false,
                 debug_pause: false,
+                mid_join_snapshot_wait_started: None,
+                mid_join_snapshot_settled: false,
             },
             frontend: crate::app::frontend::state::FrontendState {
                 shell_dialog_background: None,

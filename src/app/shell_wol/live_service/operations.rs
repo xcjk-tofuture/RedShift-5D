@@ -130,6 +130,10 @@ impl LiveService {
             signing_in_remembered: false,
             watching: None,
             spawned_watch: None,
+            pending_snapshot_request: None,
+            mid_join_snapshot_target_match: None,
+            mid_join_snapshot_downloading: None,
+            mid_join_snapshot_ready: None,
         }
     }
 
@@ -265,6 +269,9 @@ impl LiveService {
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
         self.relay_lapses_at = None;
+        self.mid_join_snapshot_target_match = None;
+        self.mid_join_snapshot_downloading = None;
+        self.mid_join_snapshot_ready = None;
         let payload = self.finish_payload(&match_id, now);
         self.back_to_room = false;
         self.network_quality = None;
@@ -488,6 +495,12 @@ impl LiveService {
     /// holds. A room left for the match, as Quick Match leaves it, keeps it.
     pub(super) fn hold_match(&mut self, match_id: Option<String>) {
         if self.match_id != match_id {
+            if match_id.is_none() {
+                self.pending_snapshot_request = None;
+                self.mid_join_snapshot_target_match = None;
+                self.mid_join_snapshot_downloading = None;
+                self.mid_join_snapshot_ready = None;
+            }
             let _ = self
                 .requests
                 .send(http::Request::HoldMatch(match_id.clone()));
@@ -569,6 +582,9 @@ impl LiveService {
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
         self.relay_lapses_at = None;
+        self.mid_join_snapshot_target_match = None;
+        self.mid_join_snapshot_downloading = None;
+        self.mid_join_snapshot_ready = None;
         if watching.mid_join {
             self.command("finish", json!({"match_id": watching.match_id}));
         } else {

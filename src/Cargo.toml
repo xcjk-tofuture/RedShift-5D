@@ -145,6 +145,8 @@ libm = "0.2.16"
 # --- Serialization ---
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Deflate compression for multiplayer mid-join snapshots.
+flate2 = "1"
 
 # --- Binary parsing ---
 # RA2's binary asset formats (.mix, .shp, .vxl, .pal, .tmp, .hva) are parsed by

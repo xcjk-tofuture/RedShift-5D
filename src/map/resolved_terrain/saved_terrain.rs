@@ -41,6 +41,7 @@ enum SavedLandRole {
 
 /// Transient user-file restoration input, extracted from the existing saved
 /// Cell bodies. It is never another serialized simulation plane.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SavedCellLandValues {
     width: u16,
     height: u16,
@@ -344,6 +345,35 @@ impl ResolvedTerrainGrid {
         };
         saved.validate()?;
         Ok(saved)
+    }
+
+    /// Capture every allocated cell's current live `LandType` directly for
+    /// multiplayer mid-join snapshot transfer (preserves craters, destroyed
+    /// bridges, and scorches without needing a baseline template diff).
+    pub fn capture_live_land_values(&self) -> Result<SavedCellLandValues, SavedTerrainError> {
+        let mut cells = Vec::with_capacity(self.cells.len());
+        for (index, cell) in self.cells.iter().enumerate() {
+            if self
+                .native_allocated
+                .as_ref()
+                .is_some_and(|mask| !mask[index])
+            {
+                cells.push(None);
+                continue;
+            }
+            if LandType::from_index(cell.land_type).is_none() {
+                return Err(SavedTerrainError::Land {
+                    index,
+                    land: cell.land_type,
+                });
+            }
+            cells.push(Some(cell.land_type));
+        }
+        Ok(SavedCellLandValues {
+            width: self.width,
+            height: self.height,
+            cells,
+        })
     }
 
     /// Test convenience for capturing baseline metadata plus actual Cell+EC.

@@ -152,6 +152,7 @@ impl Simulation {
                 crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
                     | crate::sim::command::VERA_FPS_POSSESS_OPCODE
                     | crate::sim::command::VERA_FPS_INPUT_OPCODE
+                    | crate::sim::command::EXIT_OPCODE
             );
             let allowed_source = if crew_or_fps_record {
                 self.local_admitted_command_source()

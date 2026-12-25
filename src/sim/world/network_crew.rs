@@ -17,7 +17,7 @@ pub const MAX_FPS_SEATS_PER_HOUSE: usize = 4;
 /// - `kills`: enemy human-piloted unit kills ONLY (AI/unpiloted kills do not increment `K`).
 /// - `deaths`: times this player's piloted unit died.
 /// - `score`: FPS combat points earned while directly piloting units (hits + kills).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FpsPlayerStats {
     pub kills: u32,
     pub deaths: u32,
@@ -58,7 +58,7 @@ pub struct CrewHouseSummary {
     pub can_claim_fps: bool,
 }
 
-#[derive(Clone, Hash)]
+#[derive(Clone, Hash, serde::Serialize, serde::Deserialize)]
 struct Seat {
     owner: InternedId,
     pilot: bool,
@@ -67,8 +67,75 @@ struct Seat {
     retired: bool,
 }
 
-#[derive(Clone, Default)]
+/// Fixed-layout serde helper for `Option<CoopOptions>` because `CoopOptions`
+/// carries JSON-only `skip_serializing_if` attributes that break non-self-describing
+/// `save_codec` binary serialization.
+mod coop_options_opt_serde {
+    use super::CoopOptions;
+    use crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        crew_leaders: [u8; NETWORK_PLAYER_SLOT_COUNT],
+        ai_levels: [u8; NETWORK_PLAYER_SLOT_COUNT],
+        ai_rows: u32,
+        operator_rows: u32,
+        damage_percent: u16,
+        armor_percent: u16,
+        rof_percent: u16,
+        range_percent: u16,
+        switch_seconds: u16,
+        death_seconds: u16,
+        speed_percent: u16,
+        headshot_percent: u16,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<CoopOptions>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .map(|o| Wire {
+                crew_leaders: o.crew_leaders,
+                ai_levels: o.ai_levels,
+                ai_rows: o.ai_rows,
+                operator_rows: o.operator_rows,
+                damage_percent: o.damage_percent,
+                armor_percent: o.armor_percent,
+                rof_percent: o.rof_percent,
+                range_percent: o.range_percent,
+                switch_seconds: o.switch_seconds,
+                death_seconds: o.death_seconds,
+                speed_percent: o.speed_percent,
+                headshot_percent: o.headshot_percent,
+            })
+            .serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<CoopOptions>, D::Error> {
+        Ok(Option::<Wire>::deserialize(d)?.map(|w| CoopOptions {
+            crew_leaders: w.crew_leaders,
+            ai_levels: w.ai_levels,
+            ai_rows: w.ai_rows,
+            operator_rows: w.operator_rows,
+            damage_percent: w.damage_percent,
+            armor_percent: w.armor_percent,
+            rof_percent: w.rof_percent,
+            range_percent: w.range_percent,
+            switch_seconds: w.switch_seconds,
+            death_seconds: w.death_seconds,
+            speed_percent: w.speed_percent,
+            headshot_percent: w.headshot_percent,
+        }))
+    }
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct NetworkCrew {
+    #[serde(with = "coop_options_opt_serde")]
     options: Option<CoopOptions>,
     cooldown_hz: u16,
     seats: BTreeMap<i8, Seat>,
@@ -88,6 +155,16 @@ pub(super) struct NetworkCrew {
     /// Process-local UI edge set when this client's role changes at frame `F`
     /// (mid-join completion or role swap). Never hashed into deterministic state.
     local_role_changed: bool,
+}
+
+impl NetworkCrew {
+    pub(super) fn clear_local_role_changed(&mut self) {
+        self.local_role_changed = false;
+    }
+
+    pub(super) fn has_seat(&self, source: i8) -> bool {
+        self.seats.contains_key(&source)
+    }
 }
 
 impl Simulation {
@@ -321,6 +398,7 @@ impl Simulation {
         if self.session.complete_local_mid_join(source, owner) {
             self.crew.local_role_changed = true;
         }
+        self.pending_mid_join_notices.push(source);
         true
     }
 

@@ -391,6 +391,21 @@ pub(super) struct LiveService {
     /// its bearer only polls for `watch_renewed`, and this service sends no
     /// command, report, finish or leave.
     spawned_watch: Option<String>,
+    /// Donor side: pending `(match_id, request_id)` from the lobby's `snapshot_request`.
+    pending_snapshot_request: Option<(String, String)>,
+    /// Mid-joiner side: target match currently downloading/awaiting a snapshot.
+    mid_join_snapshot_target_match: Option<String>,
+    /// Mid-joiner side: active download `(match_id, digest)` for dedup.
+    mid_join_snapshot_downloading: Option<(String, String)>,
+    /// Mid-joiner side: verified compressed snapshot ready to apply.
+    mid_join_snapshot_ready: Option<ReadyMidJoinSnapshot>,
+}
+
+struct ReadyMidJoinSnapshot {
+    match_id: String,
+    digest: String,
+    frame: u32,
+    bytes: Vec<u8>,
 }
 
 /// VERA: a match this game watches (docs/lobby-protocol.md "Watching"). It
@@ -739,6 +754,65 @@ pub(crate) fn relay_pass_lapsed(state: &AppState, now_ms: u32) -> bool {
         .as_ref()
         .and_then(|visit| visit.live_service.as_ref())
         .is_some_and(|service| service.relay_pass_lapsed(now_ms))
+}
+
+pub(crate) fn has_pending_snapshot_request(state: &AppState) -> bool {
+    state
+        .frontend
+        .wol
+        .as_ref()
+        .and_then(|visit| visit.live_service.as_ref())
+        .is_some_and(|service| service.pending_snapshot_request.is_some())
+}
+
+pub(crate) fn take_pending_snapshot_request(state: &mut AppState) -> Option<(String, String)> {
+    state
+        .frontend
+        .wol
+        .as_mut()
+        .and_then(|visit| visit.live_service.as_mut())
+        .and_then(|service| service.pending_snapshot_request.take())
+}
+
+pub(crate) fn submit_mid_join_snapshot_upload(
+    state: &mut AppState,
+    match_id: String,
+    request_id: String,
+    frame: u32,
+    raw_bytes: Vec<u8>,
+) {
+    if let Some(service) = state
+        .frontend
+        .wol
+        .as_mut()
+        .and_then(|visit| visit.live_service.as_mut())
+    {
+        let _ = service.requests.send(http::Request::UploadMidJoinSnapshot {
+            match_id,
+            request_id,
+            frame,
+            raw_bytes,
+        });
+    }
+}
+
+pub(crate) fn take_ready_mid_join_snapshot(state: &mut AppState) -> Option<(u32, Vec<u8>)> {
+    let service = state
+        .frontend
+        .wol
+        .as_mut()
+        .and_then(|visit| visit.live_service.as_mut())?;
+    let ready = service.mid_join_snapshot_ready.take()?;
+    Some((ready.frame, ready.bytes))
+}
+
+pub(crate) fn mid_join_snapshot_in_flight(state: &AppState) -> bool {
+    state
+        .frontend
+        .wol
+        .as_ref()
+        .and_then(|visit| visit.live_service.as_ref())
+        .is_some_and(|service| service.mid_join_snapshot_downloading.is_some())
 }
 
 /// Both existing cleanup owners must finish before another online admission.
@@ -1264,3 +1338,5 @@ fn answer_local_request(state: &mut AppState, request: &WolServiceRequest) -> bo
 
 #[cfg(all(test, tests_app))]
 mod completion_tests;
+#[cfg(all(test, tests_app))]
+mod mid_join_e2e_tests;

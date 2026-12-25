@@ -34,6 +34,38 @@ pub(super) fn apply_response(
         | http::Response::MapPending { .. }) => {
             maps::response(state, service, response);
         }
+        http::Response::MidJoinSnapshotReady {
+            match_id,
+            digest,
+            frame,
+            bytes,
+        } => {
+            if service.mid_join_snapshot_downloading.as_ref()
+                == Some(&(match_id.clone(), digest.clone()))
+            {
+                service.mid_join_snapshot_downloading = None;
+            }
+            let target_ok = service.mid_join_snapshot_target_match.as_deref()
+                == Some(match_id.as_str())
+                || service.match_id.as_deref() == Some(match_id.as_str());
+            let newer = service
+                .mid_join_snapshot_ready
+                .as_ref()
+                .is_none_or(|prev| prev.match_id != match_id || frame >= prev.frame);
+            if target_ok && newer {
+                service.mid_join_snapshot_ready = Some(super::ReadyMidJoinSnapshot {
+                    match_id,
+                    digest,
+                    frame,
+                    bytes,
+                });
+            }
+        }
+        http::Response::MidJoinSnapshotFailed { match_id, digest } => {
+            if service.mid_join_snapshot_downloading.as_ref() == Some(&(match_id, digest)) {
+                service.mid_join_snapshot_downloading = None;
+            }
+        }
         http::Response::StartRejected { id, retryable } => {
             if !service
                 .start_preparation
