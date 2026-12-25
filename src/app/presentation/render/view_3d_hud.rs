@@ -690,6 +690,27 @@ pub(super) fn append_3d_tactical_aids(
             );
         }
 
+        // A2. Network FPS hero highlight: crisp pulsing gold ground brackets
+        // visible to RTS commanders and other FPS players at any zoom distance.
+        // (`hide_local_1p` was already filtered out above.)
+        if anchor.fog_visible && sim.is_network_hero(id) && fps_possessors.contains_key(&id) {
+            let pulse = 0.76 + 0.24 * (time_f * 3.5).sin();
+            let gold = [1.0, 0.84, 0.22, 0.92 * pulse];
+            let w = f32::from(anchor.fw.max(1)).max(1.1);
+            let h = f32::from(anchor.fh.max(1)).max(1.1);
+            push_cell_corner_brackets(
+                fx_add_verts,
+                live_terrain,
+                anchor.cx - w * 0.5,
+                anchor.cz - h * 0.5,
+                w,
+                h,
+                0.38,
+                0.06,
+                gold,
+            );
+        }
+
         // B. Crisp Unoccluded Screen-Space Health Bars (focused & softened), Friendly Badges
         if anchor.fog_visible {
             if let Some(top_px) =

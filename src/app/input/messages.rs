@@ -1024,7 +1024,7 @@ pub(crate) fn show_status_notices(state: &mut AppState) {
     let rgb = grey_rgb(rules);
     let delay_ms = message_delay_timeout_ms(rules.general.message_delay_minutes);
     let network =
-        crate::app::match_runtime::network_match::recovery_notice(state).map(crate::i18n::tr);
+        crate::app::match_runtime::network_match::recovery_notice_text(state);
     let vote = crate::app::match_runtime::narrative_sync::radar_notice(state);
     let pause = crate::app::input::pause_menu::multiplayer_control(state)
         .filter(|_| vote.is_none())

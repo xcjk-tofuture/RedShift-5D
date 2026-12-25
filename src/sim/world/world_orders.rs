@@ -54,7 +54,17 @@ impl<'a> ControlProjection<'a> {
 
     pub fn local_command_house(&self) -> Option<InternedId> {
         if self.session.has_custom_control_grants() {
-            self.source.map(|(_, house)| house)
+            if let Some((_, house)) = self.source {
+                return Some(house);
+            }
+            if !self.session.watcher()
+                && self.session.pending_mid_join_source().is_none()
+                && let Some(source) = self.session.local_shared_house_source()
+                && let Some(index) = self.session.network_source_house(source)
+            {
+                return self.houses.order().get(index).copied();
+            }
+            None
         } else {
             self.native_player_pointer()
         }

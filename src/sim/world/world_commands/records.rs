@@ -238,7 +238,10 @@ impl Simulation {
         actor: u64,
         input: crate::sim::command::FpsInput,
     ) -> Option<CommandRecord> {
-        let source = self.command_sender(owner)?;
+        let source = self
+            .local_admitted_command_source()
+            .filter(|&s| self.command_sender_owner(s) == Some(owner))
+            .or_else(|| self.command_sender(owner))?;
         if !self.network_fps_source(source) || self.network_pilot_actor(source) != Some(actor) {
             return None;
         }
@@ -251,8 +254,17 @@ impl Simulation {
         owner: InternedId,
         entity_id: Option<u64>,
     ) -> Option<CommandRecord> {
-        let header =
-            self.encode_header_event(owner, crate::sim::command::VERA_FPS_POSSESS_OPCODE)?;
+        if !self.houses.contains_key(&owner) {
+            return None;
+        }
+        let source = self
+            .local_admitted_command_source()
+            .filter(|&s| self.command_sender_owner(s) == Some(owner))
+            .or_else(|| self.command_sender(owner))?;
+        let header = self.encode_source_header_event(
+            source,
+            crate::sim::command::VERA_FPS_POSSESS_OPCODE,
+        )?;
         crate::sim::command::FpsPossessRecord {
             house_id: header.house_id(),
             frame: header.frame_stamp(),

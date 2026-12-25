@@ -1398,10 +1398,31 @@ pub(crate) fn start_network_camera(state: &mut AppState) {
     let pilot = pilot_source(state).is_some();
     state.match_state.input.camera_3d.fog_enabled = true;
     let text = if pilot {
+        let focus_unit = state.match_state.sim_runtime.presentation().and_then(|rt| {
+            let house = rt.simulation.session().current_house()?;
+            let frame = state.match_state.sim_runtime.frame()?;
+            let ent = frame.objects().find(|e| {
+                e.is_object_alive()
+                    && !e.in_limbo()
+                    && e.owner() == house
+                    && (is_valid_fps_entity(e) || is_defense_structure(state, e))
+            })?;
+            Some([
+                ent.position.rx() as f32 + ent.position.sub_x().to_num::<f32>() / 256.0,
+                ent.position.ry() as f32 + ent.position.sub_y().to_num::<f32>() / 256.0,
+            ])
+        });
         if !state.match_state.input.camera_3d.enabled {
             toggle_3d_mode(state);
         }
+        if let Some(target) = focus_unit {
+            state.match_state.input.camera_3d.target_cell = target;
+            clamp_target_to_map(state);
+            sync_2d_camera_to_target(state);
+        }
         let cam = &mut state.match_state.input.camera_3d;
+        cam.pilot_map = false;
+        cam.enabled = true;
         let forward = cam.flat_forward();
         cam.fps_active = true;
         cam.fps_yaw = forward.z.atan2(forward.x);
@@ -1418,7 +1439,30 @@ pub(crate) fn start_network_camera(state: &mut AppState) {
     state.platform.window.request_redraw();
 }
 
+pub(crate) fn clear_pending_network_actor(state: &mut AppState) {
+    state.match_state.input.camera_3d.pending_network_actor = None;
+}
+
+pub(crate) fn sync_network_camera_state(state: &mut AppState, now: f64) {
+    if state.match_state.paused() {
+        return;
+    }
+    sync_network_camera(state, now);
+}
+
 fn request_network_actor(state: &mut AppState, next: Option<u64>) -> bool {
+    if state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match())
+    {
+        crate::app::input::messages::post_selection_navigation_text(
+            state,
+            "正在同步对局进度，同步完成后即可附身",
+        );
+        return false;
+    }
     let Some(source) = pilot_source(state) else { return false };
     let Some(rt) = state.match_state.sim_runtime.presentation() else { return false };
     let sim = &rt.simulation;
@@ -1703,6 +1747,8 @@ pub(crate) fn toggle_fps_roleplay(state: &mut AppState) {
         return;
     }
     if state.match_state.session_mode().is_network() {
+        start_network_camera(state);
+        hijack_aimed_or_nearest_unit(state);
         return;
     }
 
@@ -1828,15 +1874,30 @@ pub(crate) fn attach_from_pilot_map(state: &mut AppState) {
         .filter(|obj| obj.techno().is_some()).map(|obj| obj.id())
         .filter(|&id| state.match_state.sim_runtime.frame()
             .and_then(|f| f.object(id)).is_some_and(|o| can_attach_to_unit(state, o)));
-    let candidate = hovered.or_else(|| {
-        match super::dispatch::selected_in_order(state).as_slice() {
+    let centre = crate::app::input::camera::tactical_centre_cell(state);
+    let candidate = hovered
+        .or_else(|| match super::dispatch::selected_in_order(state).as_slice() {
             [only] => Some(*only),
             _ => None,
-        }
-    });
-    let Some(id) = candidate.filter(|&id| state.match_state.sim_runtime.frame()
-        .and_then(|f| f.object(id)).is_some_and(|o| can_attach_to_unit(state, o))) else {
-        super::messages::post_selection_navigation_text(state, "请指向或单选可接管的本方单位");
+        })
+        .filter(|&id| {
+            state
+                .match_state
+                .sim_runtime
+                .frame()
+                .and_then(|f| f.object(id))
+                .is_some_and(|o| can_attach_to_unit(state, o))
+        })
+        .or_else(|| {
+            find_nearest_fps_unit(
+                state,
+                [f32::from(centre.0) + 0.5, f32::from(centre.1) + 0.5],
+                None,
+                f32::INFINITY,
+            )
+        });
+    let Some(id) = candidate else {
+        super::messages::post_selection_navigation_text(state, "无可接管的本方单位");
         return;
     };
     if request_network_actor(state, Some(id)) {
@@ -1864,9 +1925,19 @@ pub(crate) fn hijack_aimed_or_nearest_unit(state: &mut AppState) -> bool {
     }
     let current_id = state.match_state.input.camera_3d.fps_unit_id;
     if current_id.is_none() && pilot_source(state).is_some() {
-        // The unit displayed on the last frame owns E. If a teammate
-        // claimed it in the meantime, never substitute a different actor.
-        let Some((id, aimed)) = state.match_state.input.camera_3d.ghost_target else {
+        // The unit displayed on the last frame owns E. If `refresh_ghost_target`
+        // has not run yet (e.g. first frame after entering 3D), resolve on demand.
+        let Some((id, aimed)) = state
+            .match_state
+            .input
+            .camera_3d
+            .ghost_target
+            .or_else(|| resolve_pilot_target(state, true))
+        else {
+            crate::app::input::messages::post_selection_navigation_text(
+                state,
+                "无可接管的本方单位",
+            );
             return false;
         };
         return possess_fps_unit(state, id, !aimed, true);
@@ -3909,14 +3980,17 @@ fn sync_locked_target_from_2d_camera(state: &mut AppState) {
 
 /// Advance continuous WASD / Arrow / Q / E 3D camera & standalone FPS motion once per frame.
 pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
-    if !state.match_state.input.camera_3d.enabled || state.match_state.paused() {
+    if state.match_state.paused() {
+        return;
+    }
+    sync_network_camera(state, now_secs);
+    if !state.match_state.input.camera_3d.enabled {
         return;
     }
     let cam = &mut state.match_state.input.camera_3d;
     if let Some(last) = cam.last_step_secs {
         cam.recoil.advance((now_secs - last).max(0.) as f32);
     }
-    sync_network_camera(state, now_secs);
     sync_fps_camera_pose(state);
     let dt = match state.match_state.input.camera_3d.last_step_secs {
         Some(prev) => ((now_secs - prev) as f32).clamp(0.0, 0.1),

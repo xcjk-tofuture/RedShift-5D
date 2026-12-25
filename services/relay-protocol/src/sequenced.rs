@@ -16,6 +16,10 @@ const ORDERING_CERTIFICATE_LEN: usize = 66;
 const ORDERING_CERTIFICATE_V2_LEN: usize = 67;
 pub const ORDERING_BATCH_CAPACITY: usize = 512;
 const ORDERING_PULL_LIMIT: usize = 32;
+// Far-behind readers (mid-joiners / restoring players) receive larger pull
+// bursts (4 PACKs, up to 256 records) to avoid 32-record-per-RTT stalls.
+const RESTORE_PULL_PACKS: usize = 4;
+const RESTORE_PULL_LIMIT: usize = 256;
 const CERTIFICATE_MAGIC: &[u8; 4] = b"VO1C";
 const CERTIFICATE_DOMAIN: &[u8] = b"VERA20k relay ordering certificate v1\0";
 const CERTIFICATE_V2_MAGIC: &[u8; 4] = b"VO2C";
@@ -2990,11 +2994,23 @@ impl OrderingRoom {
                     }
                     archive_pulls.charge(now, 1);
                 }
-                match self.history_page(next, ORDERING_PULL_LIMIT) {
+                let behind = self.next_seq.saturating_sub(next);
+                let burst = behind > ORDERING_PULL_LIMIT as u64;
+                let limit = if burst {
+                    RESTORE_PULL_LIMIT
+                } else {
+                    ORDERING_PULL_LIMIT
+                };
+                match self.history_page(next, limit) {
                     Ok(records) => {
                         let mut output = vec![self.status(now_ms)];
+                        let max_packs = if burst {
+                            RESTORE_PULL_PACKS
+                        } else {
+                            records.len()
+                        };
                         output.extend(
-                            pack::encode_pack(&records, records.len())
+                            pack::encode_pack(&records, max_packs)
                                 .into_iter()
                                 .map(|(pack, _)| pack),
                         );

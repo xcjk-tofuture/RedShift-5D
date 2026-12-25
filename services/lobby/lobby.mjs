@@ -232,6 +232,18 @@ function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
   };
 }
 
+function buildMidJoinsRoster(m) {
+  return m.mid_joins.map(j=>({source_index:j.source_index,name:j.user.name,house:j.house}));
+}
+
+function notifyMidJoinObservers(dest,m,exclude=null) {
+  if(!m?.reserved_mid_joins?.size)return;
+  for(const [observer,entry] of m.reserved_mid_joins.entries()){
+    if(observer===exclude)continue;
+    emit(observer,'mid_join_room',buildMidJoinRoomPayload(dest,m,observer,entry.house));
+  }
+}
+
 export class Lobby {
   sessions=new Map();
   rooms=new Map();
@@ -275,6 +287,7 @@ export class Lobby {
     if(r.match?.reserved_mid_joins?.has(s)){
       r.match.reserved_mid_joins.delete(s);
       r.players.delete(s);s.room=null;emit(s,'channel_left');
+      notifyMidJoinObservers(r,r.match,s);
       return;
     }
     if(r.match?.stage==='playing'){
@@ -315,6 +328,9 @@ export class Lobby {
       this.rooms.delete(r.info.name);
       r.detachedKey=Symbol();
       this.rooms.set(r.detachedKey,r);
+      notifyMidJoinObservers(r,m,s);
+    } else {
+      notifyMidJoinObservers(r,m,s);
     }
   }
   reopen(r) {
@@ -421,6 +437,7 @@ export class Lobby {
       }
       m.reserved_mid_joins.set(s,{house:chosen.house,reserved_at:now()});
       emit(s,'mid_join_room',buildMidJoinRoomPayload(dest,m,s,chosen.house));
+      notifyMidJoinObservers(dest,m,s);
       if(dest.map?.done){
         emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
       }
@@ -463,6 +480,7 @@ export class Lobby {
       m.users.push(s);
       const source_index=m.users.length-1;
       m.mid_joins.push({user:s,source_index,house:chosen.house});
+      const mid_joins_roster=buildMidJoinsRoster(m);
       emit(s,'mid_join_started',{
         match_id:m.id,
         version:m.version,
@@ -471,12 +489,15 @@ export class Lobby {
         tournament:0,
         quick_coop:false,
         users:m.initial_roster,
+        mid_joins:mid_joins_roster,
         options:m.options,
         pings:m.pings,
         joined_source:source_index,
         target_house:chosen.house,
         relay:midJoinGrant(this.key,this.address,m,s,chosen.house,300),
       });
+      each(dest,'mid_join_roster',{match_id:m.id,mid_joins:mid_joins_roster});
+      notifyMidJoinObservers(dest,m,s);
       if(dest.map?.done){
         emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
       }

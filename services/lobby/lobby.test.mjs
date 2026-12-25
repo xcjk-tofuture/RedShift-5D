@@ -499,3 +499,72 @@ test('solo online start emits VO2C ordered_alone and mid_join_preview reserves a
   assert.equal(host.room.match,null);
   assert.equal(srv.matches(other).matches.length,0);
 });
+
+test('mid-join broadcasts mid_join_roster to in-game peers and refreshes staging observers',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('CampHost'), p2=sign('MidFpsTwo'), p3=sign('MidFpsThree');
+  srv.execute(host,'create',{channel:{name:'roster-test',kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name='CampHost';
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'CampHost',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  const c0=host.seq;
+  srv.execute(host,'start',{...proof,users:['CampHost']});
+  const match=assertEvent(srv.batch(host,c0).events,'game_started');
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+
+  // Both p2 and p3 enter the staging room (both in reserved_names -> 待进入; Host NOT -> 游戏中).
+  const p2c0=p2.seq, p3c0=p3.seq, hc0=host.seq;
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  const p2Preview1=assertEvent(srv.batch(p2,p2c0).events,'mid_join_room');
+  assert.equal(p2Preview1.reserved_names.includes('CampHost'),false);
+  assert.equal(p2Preview1.reserved_names.includes('MidFpsTwo'),true);
+
+  const p2c1=p2.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const p3Preview1=assertEvent(srv.batch(p3,p3c0).events,'mid_join_room');
+  assert.equal(p3Preview1.reserved_names.includes('MidFpsTwo'),true);
+  assert.equal(p3Preview1.reserved_names.includes('MidFpsThree'),true);
+  // p2 got live observer refresh showing p3 reserved too.
+  const p2Preview2=assertEvent(srv.batch(p2,p2c1).events,'mid_join_room');
+  assert.equal(p2Preview2.reserved_names.includes('MidFpsThree'),true);
+
+  // p2 enters the match: host gets mid_join_roster, p3 gets refreshed mid_join_room
+  // where MidFpsTwo is NO LONGER in reserved_names (-> 游戏中!).
+  const p3c1=p3.seq;
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  const hostRoster=assertEvent(srv.batch(host,hc0).events,'mid_join_roster');
+  assert.deepEqual(hostRoster.mid_joins,[{source_index:1,name:'MidFpsTwo',house:0x80}]);
+  const p3Preview2=assertEvent(srv.batch(p3,p3c1).events,'mid_join_room');
+  assert.equal(p3Preview2.reserved_names.includes('MidFpsTwo'),false);
+  assert.equal(p3Preview2.reserved_names.includes('MidFpsThree'),true);
+
+  // p3 enters the match and receives BOTH MidFpsTwo and MidFpsThree in mid_joins.
+  const p3c2=p3.seq;
+  srv.execute(p3,'mid_join',{match_id:match.match_id});
+  const p3Started=assertEvent(srv.batch(p3,p3c2).events,'mid_join_started');
+  assert.deepEqual(p3Started.mid_joins,[
+    {source_index:1,name:'MidFpsTwo',house:0x80},
+    {source_index:2,name:'MidFpsThree',house:0x80},
+  ]);
+  const hostRoster2=assertEvent(srv.batch(host,host.seq-1).events,'mid_join_roster');
+  assert.equal(hostRoster2.mid_joins.length,2);
+});

@@ -109,6 +109,8 @@ pub(super) fn apply_event(
         }
         "mid_join_room" => {
             let room: wire::MidJoinRoom = decode(payload)?;
+            let updating_existing = crate::app::shell_network_setup::mid_join_staging(state)
+                .is_some_and(|staging| staging.match_id == room.match_id);
             service.revision = 0;
             service.room = RoomAgreement::default();
             service.start_preparation = None;
@@ -124,7 +126,16 @@ pub(super) fn apply_event(
                 .map(|member| member.into_member(&local))
                 .collect();
             let channel = room.channel.into();
-            super::lobby::enter_mid_join_room(state, channel, members);
+            if updating_existing {
+                let users: Vec<(String, bool)> = members
+                    .iter()
+                    .filter(|member| !member.name.eq_ignore_ascii_case(&local))
+                    .map(|member| (member.name.clone(), member.flags & 1 != 0))
+                    .collect();
+                crate::app::shell_network_setup::guest_users_listed_mid_join(state, &users);
+            } else {
+                super::lobby::enter_mid_join_room(state, channel, members);
+            }
 
             // Apply the match's real options/roster/map metadata into the 0xC9 room.
             let authored = room.options.campaign.is_some();
@@ -159,33 +170,59 @@ pub(super) fn apply_event(
                     reserved_names: room.reserved_names,
                 }),
             );
-            if authored {
-                maps::cancel(state, service);
-            } else {
-                maps::received_options(state, service, generated)?;
-                poll_maps(state, service);
+            if !updating_existing {
+                if authored {
+                    maps::cancel(state, service);
+                } else {
+                    maps::received_options(state, service, generated)?;
+                    poll_maps(state, service);
+                }
+                // IMPORTANT: Do NOT call service.publish_options_agreement(...) here —
+                // lobby.mjs rejects choices/map_status/ready with 409 match_active while r.match is active!
+                let mins = room.elapsed_s / 60;
+                let secs = room.elapsed_s % 60;
+                let house_info = room
+                    .houses
+                    .iter()
+                    .find(|h| h.house == room.target_house)
+                    .map(|h| format!("{} (空余 FPS {}/{})", h.label, h.open_fps, h.max_fps))
+                    .unwrap_or_else(|| "FPS 直控位".to_owned());
+                crate::app::shell_network_setup::post_room_notice(
+                    state,
+                    &format!(
+                        "【中途加入房间 · 已为你占位 1 个 FPS 席位】对局已进行 {:02}:{:02} · 加入阵营：{}",
+                        mins, secs, house_info
+                    ),
+                );
+                crate::app::shell_network_setup::post_room_notice(
+                    state,
+                    "请确认地图与规则无误后点击「进入游戏」加入战场，点击「返回」将离开房间并释放占位。",
+                );
             }
-            // IMPORTANT: Do NOT call service.publish_options_agreement(...) here —
-            // lobby.mjs rejects choices/map_status/ready with 409 match_active while r.match is active!
-            let mins = room.elapsed_s / 60;
-            let secs = room.elapsed_s % 60;
-            let house_info = room
-                .houses
-                .iter()
-                .find(|h| h.house == room.target_house)
-                .map(|h| format!("{} (空余 FPS {}/{})", h.label, h.open_fps, h.max_fps))
-                .unwrap_or_else(|| "FPS 直控位".to_owned());
-            crate::app::shell_network_setup::post_room_notice(
-                state,
-                &format!(
-                    "【中途加入房间 · 已为你占位 1 个 FPS 席位】对局已进行 {:02}:{:02} · 加入阵营：{}",
-                    mins, secs, house_info
-                ),
-            );
-            crate::app::shell_network_setup::post_room_notice(
-                state,
-                "请确认地图与规则无误后点击「进入游戏」加入战场，点击「返回」将离开房间并释放占位。",
-            );
+        }
+        "mid_join_roster" => {
+            #[derive(Deserialize)]
+            struct RosterUpdate {
+                match_id: String,
+                mid_joins: Vec<wire::MidJoinRosterEntry>,
+            }
+            let update: RosterUpdate = decode(payload)?;
+            let matches_current = service.match_id.as_deref() == Some(update.match_id.as_str())
+                || service
+                    .watching
+                    .as_ref()
+                    .is_some_and(|w| w.match_id == update.match_id)
+                || crate::app::shell_network_setup::mid_join_staging(state)
+                    .is_some_and(|s| s.match_id == update.match_id);
+            if matches_current {
+                for entry in update.mid_joins {
+                    let _ = entry.house;
+                    state
+                        .match_state
+                        .session
+                        .record_mid_join_name(entry.source_index, entry.name);
+                }
+            }
         }
         "mid_join_started" => {
             let id = payload["match_id"]

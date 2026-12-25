@@ -405,6 +405,63 @@ pub(crate) fn recovery_notice(state: &AppState) -> Option<&'static str> {
     })
 }
 
+/// Live progress string for the in-game status notice during mid-join / restore
+/// catchup, falling back to the standard localized notice otherwise.
+pub(crate) fn recovery_notice_text(state: &AppState) -> Option<String> {
+    if let Some(live) = state.match_state.live_network.as_ref()
+        && live.restoring_match()
+        && let Some(rt) = state.match_state.sim_runtime.runtime()
+    {
+        let frame = rt.simulation.session().binary_frame();
+        let head = live.relay_head_frame().unwrap_or(frame).max(frame);
+        if head > 0 {
+            let pct = ((u64::from(frame) * 100) / u64::from(head)).min(99);
+            return Some(format!("正在高速同步战场进度：{pct}% ({frame}/{head} 帧)"));
+        }
+        return Some("正在高速同步战场进度…".to_owned());
+    }
+    recovery_notice(state).map(crate::i18n::tr)
+}
+
+/// Canonical non-empty display name for any simulation command source,
+/// covering initial roster participants, lobby-synced mid-joiners (`>= 64`),
+/// local identity, and deterministic fallbacks (`FPS #N` / `PN`).
+pub(crate) fn source_display_name(state: &AppState, sim: &Simulation, source: i8) -> String {
+    let clean = |s: &str| -> String { s.trim().chars().filter(|c| !c.is_control()).collect() };
+    if let Some(idx) = house_source(&state.match_state.session, sim, i32::from(source)) {
+        let name = clean(&participant_name(&state.match_state.session, idx));
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if let Some(name) = state.match_state.session.mid_join_player_name(source) {
+        let name = clean(name);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if sim.local_admitted_command_source() == Some(source) {
+        let online = clean(&state.persistence.options_profile.online_name);
+        if !online.is_empty() {
+            return online;
+        }
+        if let Some(local) = state.match_state.session.local_player_name() {
+            let local = clean(local);
+            if !local.is_empty() {
+                return local;
+            }
+        }
+    }
+    if source >= crate::sim::command::MID_JOIN_SOURCE_BASE {
+        format!(
+            "FPS #{}",
+            i32::from(source - crate::sim::command::MID_JOIN_SOURCE_BASE) + 1
+        )
+    } else {
+        format!("P{}", i32::from(source) + 1)
+    }
+}
+
 /// The name of the player whose House is `house`, when it has one.
 fn house_player_name(state: &AppState, house: i8) -> Option<String> {
     let runtime = state.match_state.sim_runtime.runtime()?;
@@ -414,6 +471,13 @@ fn house_player_name(state: &AppState, house: i8) -> Option<String> {
         i32::from(house),
     )
     .map(|source| participant_name(&state.match_state.session, source))
+    .or_else(|| {
+        state
+            .match_state
+            .session
+            .mid_join_player_name(house)
+            .map(str::to_owned)
+    })
     .filter(|name| !name.is_empty())
 }
 
@@ -481,6 +545,16 @@ pub(crate) fn sync_local_crew_role_change(state: &mut AppState) {
     {
         return;
     }
+    // Wait until mid-join / restore catchup completes before transitioning
+    // camera & announcing FPS role, so the player drops straight into live play.
+    if state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match())
+    {
+        return;
+    }
     let changed = state
         .match_state
         .sim_runtime
@@ -520,10 +594,22 @@ pub(crate) fn sync_local_crew_role_change(state: &mut AppState) {
                 );
             }
             LocalCrewRole::Fps => {
-                crate::app::input::camera_3d::sync_camera_for_fps_role(state);
+                crate::app::input::camera_3d::clear_pending_network_actor(state);
+                let is_mid_join = state
+                    .match_state
+                    .live_network
+                    .as_ref()
+                    .is_some_and(|live| live.is_mid_join());
+                let in_2d_idle = !state.match_state.input.camera_3d.enabled
+                    && !state.match_state.input.camera_3d.fps_active;
+                if is_mid_join && in_2d_idle {
+                    crate::app::input::camera_3d::start_network_camera(state);
+                } else {
+                    crate::app::input::camera_3d::sync_camera_for_fps_role(state);
+                }
                 crate::app::input::messages::post_relay_notice(
                     state,
-                    "当前为 FPS 直控位（选中单位按 E/V 附身，F3 切换3D/地图，F11 可在 RTS 空闲时接管）",
+                    "当前为 FPS 直控位（按 E/V 附身单位，F3 切换3D/地图，F11 可在 RTS 空闲时接管）",
                 );
             }
             LocalCrewRole::Standby => {
@@ -561,10 +647,7 @@ pub(crate) fn post_fps_possess_changes(state: &mut AppState) {
         let sim = &rt.simulation;
         let rules = &rt.resources.rules;
         for (source, entity_id) in notices {
-            let player_name = house_source(&state.match_state.session, sim, i32::from(source))
-                .map(|idx| participant_name(&state.match_state.session, idx))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| format!("P{}", i32::from(source) + 1));
+            let player_name = source_display_name(state, sim, source);
             let text = match entity_id {
                 Some(eid) => {
                     let unit_name = sim

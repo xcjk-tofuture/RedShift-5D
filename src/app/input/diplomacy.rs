@@ -356,7 +356,6 @@ pub(crate) fn view(state: &AppState) -> DiplomacyView {
 pub(crate) fn resolve_fps_score_rows(
     state: &AppState,
 ) -> Vec<crate::ui::score_shell::FpsScoreRow> {
-    use crate::sim::command::MID_JOIN_SOURCE_BASE;
     use crate::sim::world::LocalCrewRole;
     let Some(sim) = state
         .match_state
@@ -368,22 +367,6 @@ pub(crate) fn resolve_fps_score_rows(
     };
     let computer = state.csf_text("TXT_COMPUTER");
     let sources = HouseUiSources::from_state(state, &computer);
-    let local_source = if sim.session().execution_topology().is_lockstep() {
-        sim.local_admitted_command_source()
-    } else {
-        Some(0)
-    };
-    let launch_humans = state
-        .match_state
-        .session
-        .network_setup()
-        .map(|launch| launch.humans.as_slice());
-    let local_online_name = state
-        .persistence
-        .options_profile
-        .online_name
-        .trim()
-        .to_owned();
     let entries = sim.fps_scoreboard_entries();
     entries
         .into_iter()
@@ -395,20 +378,11 @@ pub(crate) fn resolve_fps_score_rows(
             }
             .to_owned();
             let name = if sim.session().execution_topology().is_lockstep() {
-                if let Some(humans) = launch_humans
-                    && entry.source >= 0
-                    && let Some(h) = humans.get(usize::try_from(entry.source).unwrap_or(usize::MAX))
-                {
-                    h.name.clone()
-                } else if local_source == Some(entry.source) && !local_online_name.is_empty() {
-                    local_online_name.clone()
-                } else if entry.source >= MID_JOIN_SOURCE_BASE {
-                    format!("中途FPS #{}", entry.source - MID_JOIN_SOURCE_BASE + 1)
-                } else {
-                    sources.ui_name(sim, entry.owner, sim.houses().get(&entry.owner).and_then(|h| h.country()), &|country| {
-                        crate::app::presentation::house_ui::country_display_name(state, sim, country)
-                    })
-                }
+                crate::app::match_runtime::network_match::source_display_name(
+                    state,
+                    sim,
+                    entry.source,
+                )
             } else {
                 sources.ui_name(
                     sim,

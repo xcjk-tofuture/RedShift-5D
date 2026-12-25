@@ -1791,4 +1791,151 @@ mod tests {
         sim.compute_multiplayer_frame_checksum()
             .expect("checksum must succeed after magnetron wave is cleared (no display leak)");
     }
+
+    #[test]
+    fn three_peer_campaign_mid_join_with_custom_grants_possesses_and_syncs() {
+        use crate::sim::command::{FpsInput, MID_JOIN_ROLE_UNITS_ONLY, MidJoinRecord};
+        use crate::sim::control_authority::{ControlGrant, ControlGrantLevel};
+
+        let (mut host, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[VehicleTypes]\n0=MTNK\n1=FV\n\
+             [MTNK]\nStrength=300\nSpeed=5\nROT=6\nTurret=yes\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+             [FV]\nStrength=200\nSpeed=8\nROT=6\nTurret=yes\nSpeedType=Wheel\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let owner = host.interner.intern("Americans");
+        let ally = host.interner.intern("Russians");
+        host.houses
+            .register(HouseState::new(owner, 0, None, true, 0, 10));
+        host.houses
+            .register(HouseState::new(ally, 1, None, false, 0, 10));
+        host.session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        host.session.game_options_mut_for_test().short_game = false;
+        host.session.install_current_house(Some(owner));
+        host.session.install_shared_house_sources(vec![0], Some(0));
+        host.session.install_network_timing(10);
+        host.session
+            .install_network_command_timing(0, std::num::NonZeroU8::new(1).unwrap(), [0]);
+        // Install custom control grants (as campaign rooms do!).
+        host.install_control_grants(vec![ControlGrant {
+            source: 0,
+            house: 1,
+            level: ControlGrantLevel::UnitsOnly,
+        }])
+        .expect("campaign-style grants install");
+        assert!(host.session.has_custom_control_grants());
+        host.install_campaign_crew(owner, &[false], None, CoopOptions::default());
+
+        let tank_a = host.spawn_object("MTNK", owner, 12, 12, 0, &rules).unwrap();
+        let tank_b = host.spawn_object("FV", owner, 16, 12, 0, &rules).unwrap();
+        let _ally_tank = host.spawn_object("MTNK", ally, 24, 24, 0, &rules).unwrap();
+
+        let s1 = MidJoinRecord::sim_sender_for_relay_source(1).unwrap();
+        let s2 = MidJoinRecord::sim_sender_for_relay_source(2).unwrap();
+
+        let mut p2 = host.clone();
+        p2.set_pending_mid_join_source(Some(s1));
+        let mut p3 = host.clone();
+        p3.set_pending_mid_join_source(Some(s2));
+
+        let join1 = MidJoinRecord {
+            source: s1,
+            frame: 0,
+            target_house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .encode()
+        .unwrap();
+        let join2 = MidJoinRecord {
+            source: s2,
+            frame: 0,
+            target_house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .encode()
+        .unwrap();
+
+        for sim in [&mut host, &mut p2, &mut p3] {
+            sim.admit_native_command_record(join1.clone());
+            sim.admit_native_command_record(join2.clone());
+            sim.advance_tick(&[], Some(&rules), None, Some(&registry), 15);
+        }
+
+        // Verify mid-joiners with UnitsOnly + custom grants resolve their command house
+        // and encode/admit FpsPossessRecord cleanly!
+        assert_eq!(p2.network_local_fps_source(), Some(s1));
+        assert_eq!(p3.network_local_fps_source(), Some(s2));
+        assert_eq!(p2.control_projection().local_command_house(), Some(owner));
+        assert_eq!(p3.control_projection().local_command_house(), Some(owner));
+
+        let possess_p2 = p2
+            .encode_fps_possess_record(owner, Some(tank_a))
+            .expect("mid-joiner 1 must encode FpsPossessRecord under custom grants");
+        assert_eq!(possess_p2.house_id(), s1);
+        assert!(p2.can_issue_local_command(
+            &crate::sim::command::Command::SynchronizedRecord {
+                record: possess_p2.clone(),
+            },
+            &rules
+        ));
+        assert!(p2.clone().issue_local_command(
+            crate::sim::command::CommandEnvelope::synchronized(
+                possess_p2.clone(),
+                p2.session.tick(),
+            )
+        ));
+        let possess_p3_conflict = p3
+            .encode_fps_possess_record(owner, Some(tank_a))
+            .expect("mid-joiner 2 encodes conflicting claim");
+        assert_eq!(possess_p3_conflict.house_id(), s2);
+        let possess_p3 = p3
+            .encode_fps_possess_record(owner, Some(tank_b))
+            .expect("mid-joiner 2 must encode FpsPossessRecord under custom grants");
+        assert_eq!(possess_p3.house_id(), s2);
+
+        for sim in [&mut host, &mut p2, &mut p3] {
+            sim.admit_native_command_record(possess_p2.clone());
+            sim.admit_native_command_record(possess_p3_conflict.clone());
+            sim.admit_native_command_record(possess_p3.clone());
+            sim.advance_tick(&[], Some(&rules), None, Some(&registry), 15);
+        }
+
+        // p2 wins tank_a; p3's conflict on tank_a is refused; p3 wins tank_b!
+        assert_eq!(host.network_pilot_actor(s1), Some(tank_a));
+        assert_eq!(host.network_pilot_actor(s2), Some(tank_b));
+        assert_eq!(p2.network_pilot_actor(s1), Some(tank_a));
+        assert_eq!(p3.network_pilot_actor(s2), Some(tank_b));
+
+        // Both mid-joiners encode & apply live FpsInput under custom grants!
+        let move_p2 = p2
+            .encode_fps_input_record(owner, tank_a, FpsInput::Move { x: 1.0, z: 0.0, facing: 0 })
+            .expect("mid-joiner 1 must encode FpsInput under custom grants");
+        let move_p3 = p3
+            .encode_fps_input_record(owner, tank_b, FpsInput::Move { x: 0.0, z: 1.0, facing: 0x4000 })
+            .expect("mid-joiner 2 must encode FpsInput under custom grants");
+        for sim in [&mut host, &mut p2, &mut p3] {
+            sim.admit_native_command_record(move_p2.clone());
+            sim.admit_native_command_record(move_p3.clone());
+            sim.advance_tick(&[], Some(&rules), None, Some(&registry), 15);
+            sim.step_network_drivers(&rules, Some(&registry), &mut FrameEffects::empty());
+        }
+
+        // All 3 peers agree 100% on state hash, crew checksum, and multiplayer checksum!
+        assert_eq!(host.crew_checksum(), p2.crew_checksum());
+        assert_eq!(host.crew_checksum(), p3.crew_checksum());
+        assert_eq!(host.state_hash(), p2.state_hash());
+        assert_eq!(host.state_hash(), p3.state_hash());
+        let c_host = host.compute_multiplayer_frame_checksum().unwrap();
+        let c_p2 = p2.compute_multiplayer_frame_checksum().unwrap();
+        let c_p3 = p3.compute_multiplayer_frame_checksum().unwrap();
+        assert_eq!(c_host, c_p2);
+        assert_eq!(c_host, c_p3);
+        // Host (RTS) sees BOTH mid-joiners in network_sources & network_pilot_actor!
+        let sources: Vec<i8> = host
+            .session
+            .network_sources(host.houses.len())
+            .map(|(s, _)| s)
+            .collect();
+        assert!(sources.contains(&s1) && sources.contains(&s2));
+    }
 }

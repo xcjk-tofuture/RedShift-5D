@@ -27,6 +27,10 @@ use crate::sim::world::{
 use crate::util::time::Instant;
 
 const BUFFERED_FRAMES: usize = 64;
+// While replaying history (mid-join / reconnect restore), buffer far more
+// frames and pull rapidly whenever the previous pull advanced our cursor.
+const RESTORE_BUFFERED_FRAMES: usize = 2048;
+const RESTORE_FAST_PULL_INTERVAL_MS: i32 = 16;
 // The most records a relay's frame carries: each federated relay's batches,
 // each batch at most a whole OutList (`decode_batch`), and one leaving record
 // per source.
@@ -508,6 +512,8 @@ pub(super) struct SequencedSession {
     // lies in the history it is reading, so it submits nothing until caught up.
     restoring: bool,
     last_restore_log: Option<u32>,
+    last_restore_pull_seq: u64,
+    restore_started_at: Option<Instant>,
     submissions: VecDeque<Submission>,
     sample_sent: Option<u32>,
     // Derived checksum samples from immutable post-Logic contexts, evicted in
@@ -587,6 +593,7 @@ impl SequencedSession {
         session.pacing = cert.pacing;
         if mid_join {
             session.restoring = true;
+            session.restore_started_at = Some(Instant::now());
         }
         session.watch = watch_delay.map(|delay_seconds| Watch {
             delay_seconds,
@@ -651,6 +658,8 @@ impl SequencedSession {
             refused: 0,
             restoring: false,
             last_restore_log: None,
+            last_restore_pull_seq: 0,
+            restore_started_at: None,
             submissions: VecDeque::new(),
             sample_sent: None,
             samples: VecDeque::new(),
@@ -669,6 +678,10 @@ impl SequencedSession {
     /// batch counter to restore.
     pub(super) fn begin_restore(&mut self) {
         self.restoring = self.watch.is_none();
+        if self.restoring {
+            self.restore_started_at = Some(Instant::now());
+            self.last_restore_pull_seq = 0;
+        }
     }
 
     pub(super) fn restoring(&self) -> bool {
@@ -693,13 +706,15 @@ impl SequencedSession {
     fn buffered_frames(&self) -> usize {
         if self.watch.is_some() {
             usize::MAX
+        } else if self.restoring {
+            RESTORE_BUFFERED_FRAMES
         } else {
             BUFFERED_FRAMES
         }
     }
 
     fn reorder_window(&self) -> u64 {
-        if self.watch.is_some() {
+        if self.watch.is_some() || self.restoring {
             WATCH_REORDER_WINDOW
         } else {
             REORDER_WINDOW
@@ -725,8 +740,17 @@ impl SequencedSession {
             && self.head_frame.saturating_sub(frame) <= u32::from(self.pace_fps) / 2
         {
             self.restoring = false;
+            let elapsed_ms = self
+                .restore_started_at
+                .take()
+                .map_or(0, |at| at.elapsed().as_millis());
+            let fps = if elapsed_ms > 0 {
+                (u128::from(frame) * 1000) / elapsed_ms
+            } else {
+                0
+            };
             log::info!(
-                "Rejoined the match at frame {frame} after batch {}",
+                "Rejoined the match at frame {frame} after batch {} (catchup {elapsed_ms} ms, ~{fps} fps)",
                 self.last_batch[usize::from(self.local_source)]
             );
         }
@@ -1132,12 +1156,20 @@ impl SequencedSession {
             return;
         }
         if self.restoring {
-            // RESTORING: the relay pushes no new records; read them by PULL.
+            // RESTORING: the relay pushes no new records; pipeline PULLs quickly
+            // while the previous pull advanced `next_sequence`, otherwise back off
+            // to `RESTORE_PULL_INTERVAL_MS` to wait for in-flight packets / loss retry.
+            let pull_interval = if self.next_sequence > self.last_restore_pull_seq {
+                RESTORE_FAST_PULL_INTERVAL_MS
+            } else {
+                RESTORE_PULL_INTERVAL_MS as i32
+            };
             if self.ordering_gap().is_some()
-                && service_due(self.last_control, now, RESTORE_PULL_INTERVAL_MS as i32)
+                && service_due(self.last_control, now, pull_interval)
                 && transport.pull_ordering(self.next_sequence).is_ok()
             {
                 self.last_control = Some(now);
+                self.last_restore_pull_seq = self.next_sequence;
             }
             return;
         }

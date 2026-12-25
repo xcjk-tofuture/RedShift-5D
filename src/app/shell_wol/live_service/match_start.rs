@@ -324,6 +324,29 @@ pub(super) fn prepare_mid_join(
         .match_state
         .session
         .canonicalize_online_roster(&names)?;
+    for entry in &started.mid_joins {
+        state
+            .match_state
+            .session
+            .record_mid_join_name(entry.source_index, entry.name.clone());
+    }
+    if state
+        .match_state
+        .session
+        .mid_join_player_name(
+            crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(started.joined_source)
+                .unwrap_or(-1),
+        )
+        .is_none()
+    {
+        let local_name = state.frontend.wol_account.nickname.trim().to_owned();
+        if !local_name.is_empty() {
+            state
+                .match_state
+                .session
+                .record_mid_join_name(started.joined_source, local_name);
+        }
+    }
     if let Some(room) = room {
         state
             .match_state

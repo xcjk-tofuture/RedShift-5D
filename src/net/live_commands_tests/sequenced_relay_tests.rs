@@ -2012,3 +2012,160 @@ fn mid_join_session_survives_pause_status_before_join_entry_and_completes_catchu
         Err(LiveCommandError::Sequenced(SequencedError::InvalidTimeline))
     ));
 }
+
+#[test]
+fn three_peer_mid_join_replays_both_joins_and_buffers_burst_frames() {
+    use crate::net::udp::test_support::{SecretKey, derive_packet_key};
+    use crate::net::udp::{CertificatePacing, MidJoinCertificate, OrderingCertificate, RelayTicket, relay_peer_endpoint};
+    use crate::sim::command::MID_JOIN_ROLE_UNITS_ONLY;
+    use vera20k_relay_protocol::{OrderEntry, OrderEvent};
+
+    let rate = NonZeroU32::new(1).unwrap();
+    let key = SecretKey::new([93; 32]);
+    let ticket = RelayTicket {
+        room: [88; 16],
+        source: 2,
+        expires: 86_500,
+        nonce: [4; 16],
+        player: [9; 16],
+        generation: 1,
+    }
+    .sign(&key)
+    .unwrap();
+    let mut wire = transport();
+    wire.enable_relay(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9),
+        &ticket,
+        *derive_packet_key(&key, &ticket).expose_for_https(),
+        [33; 32],
+    )
+    .unwrap();
+    wire.set_ordering_certificate(
+        OrderingCertificate {
+            room: [88; 16],
+            sources_mask: 0b111,
+            tick_hz: 30,
+            expires: 86_500,
+            pacing: CertificatePacing::On,
+            ordered_alone: true,
+        }
+        .sign(&key)
+        .unwrap(),
+    )
+    .unwrap();
+    wire.set_mid_join_certificate(
+        MidJoinCertificate {
+            room: [88; 16],
+            sources_mask: 0b111,
+            tick_hz: 30,
+            expires: 86_500,
+            pacing: CertificatePacing::On,
+            ordered_alone: true,
+            source: 2,
+            house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .sign(&key)
+        .unwrap(),
+    )
+    .unwrap();
+    wire.connections_mut()
+        .add_peer(0, relay_peer_endpoint(0).unwrap())
+        .unwrap();
+    let agreement = StartupAgreement::new([(0, 0)], [0], 73, 10, 30, rate, 0, 0, "", "").unwrap();
+    let clock = relay_clock(LiveCommandMode::Wol, &wire, 2).unwrap();
+    let mut live =
+        LiveCommandSession::new(agreement, wire, 66, 73, rate, LiveCommandMode::Wol, clock).unwrap();
+    assert!(live.is_mid_join());
+
+    // Push > 64 frames in one burst (exceeding normal BUFFERED_FRAMES=64) with
+    // Join(source=1) on frame 40 and Join(source=2) on frame 100.
+    let head_frame = 120u32;
+    let mut status = sequenced::fixtures::started_status();
+    status.head_frame = head_frame;
+    status.next_seq = (head_frame as u64) + 3;
+    status.active_sources = 0b111;
+    status.tick_hz = 30;
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::Status(status));
+    let mut seq = 1u64;
+    for f in 1..=head_frame {
+        if f == 40 {
+            live.transport
+                .push_ordering_received_for_test(OrderEvent::Entry(OrderEntry::Join {
+                    sequence: seq,
+                    frame: f,
+                    source: 1,
+                    house: 0x80,
+                    role: MID_JOIN_ROLE_UNITS_ONLY,
+                }));
+            seq += 1;
+        }
+        if f == 100 {
+            live.transport
+                .push_ordering_received_for_test(OrderEvent::Entry(OrderEntry::Join {
+                    sequence: seq,
+                    frame: f,
+                    source: 2,
+                    house: 0x80,
+                    role: MID_JOIN_ROLE_UNITS_ONLY,
+                }));
+            seq += 1;
+        }
+        live.transport
+            .push_ordering_received_for_test(OrderEvent::Entry(OrderEntry::FrameEnd {
+                sequence: seq,
+                frame: f,
+            }));
+        seq += 1;
+    }
+
+    let (mut sim, _, _) = stop_scene();
+    sim.session.set_game_mode(ScenarioGameMode::Wol);
+    sim.session.install_network_timing(10);
+    sim.session
+        .install_network_command_timing(0, std::num::NonZeroU8::new(10).unwrap(), [0]);
+    let mut seen_joins = Vec::new();
+    for f in 0..=head_frame {
+        sim.session.set_binary_frame_for_test(f);
+        let mut queues = sim.network_command_queues();
+        let pass = live
+            .poll(
+                &mut queues,
+                NetworkQueueContext {
+                    frame: f,
+                    checksum: 0,
+                },
+                10,
+                f + 1,
+                16 * (f + 1),
+                0,
+            )
+            .expect("burst restore replay must succeed");
+        assert!(!live.has_terminal_network_error());
+        if f == 0 {
+            assert_eq!(pass, NetworkQueuePass::SkipDispatch);
+        } else {
+            assert_eq!(pass, NetworkQueuePass::Dispatch);
+            for env in sim.pending_command_snapshot() {
+                if let crate::sim::command::Command::SynchronizedRecord { record } = &env.payload {
+                    if let Some(m) = crate::sim::command::MidJoinRecord::decode(record) {
+                        seen_joins.push((f, m.source, m.target_house, m.role));
+                    }
+                }
+            }
+        }
+        let _ = sim.take_frame_commands_for_test();
+    }
+    assert_eq!(
+        seen_joins,
+        vec![
+            (40, 65, 0x80, MID_JOIN_ROLE_UNITS_ONLY),
+            (100, 66, 0x80, MID_JOIN_ROLE_UNITS_ONLY),
+        ]
+    );
+    assert!(
+        !live.sequenced.as_ref().unwrap().restoring(),
+        "restoring must settle once head frame is replayed"
+    );
+}

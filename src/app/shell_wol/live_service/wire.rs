@@ -441,6 +441,14 @@ pub(super) struct MidJoinRoom {
     pub houses: Vec<MatchHouse>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct MidJoinRosterEntry {
+    pub source_index: u8,
+    pub name: String,
+    #[serde(default)]
+    pub house: u8,
+}
+
 /// `mid_join_started`: initial match startup state for deterministic replay from
 /// seq 1, plus the lobby-signed mid-join grant admitting an FPS (`UnitsOnly`) seat.
 #[derive(Deserialize)]
@@ -454,6 +462,8 @@ pub(super) struct MidJoinStarted {
     #[serde(default)]
     pub quick_coop: bool,
     pub users: Vec<WatchedUser>,
+    #[serde(default)]
+    pub mid_joins: Vec<MidJoinRosterEntry>,
     pub options: Options,
     pub pings: Vec<i32>,
     pub joined_source: u8,

@@ -386,8 +386,15 @@ impl Simulation {
                 return false;
             }
         }
-        if (has_grants && sender.is_some() && granted_source.is_none())
-            || (!pilot_order && self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None))
+        let crew_or_pilot_exempt = sender.is_some_and(|s| {
+            (self.network_fps_source(s) && (Self::pilot_command(cmd) || pilot_order))
+                || matches!(cmd, Command::SynchronizedRecord { record }
+                    if record.opcode() == crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE)
+        });
+        if (has_grants && sender.is_some() && granted_source.is_none() && !crew_or_pilot_exempt)
+            || (!pilot_order
+                && !crew_or_pilot_exempt
+                && self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None))
         {
             return false;
         }

@@ -623,6 +623,22 @@ impl LocalFramePacer {
         }
     }
 
+    /// Extended headless catch-up slice for restoring/mid-joining clients:
+    /// spends up to 100 ms advancing simulation ticks per UI refresh (~10 Hz)
+    /// so progress text stays responsive while >90% of CPU replays history.
+    pub(crate) fn permits_catch_up_for_restore(
+        attempts: usize,
+        elapsed: std::time::Duration,
+        watcher: bool,
+        restoring: bool,
+    ) -> bool {
+        if restoring {
+            elapsed < std::time::Duration::from_millis(100)
+        } else {
+            Self::permits_catch_up(attempts, elapsed, watcher)
+        }
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             last_frame_start_ms: None,

@@ -229,12 +229,12 @@ impl App {
             state,
             crate::app::match_runtime::frame_pacer::wall_clock_ms() as u32,
         );
-        let restoring = state
+        let restore_only = state
             .match_state
             .live_network
             .as_ref()
-            .is_some_and(|live| live.restoring_match())
-            || watcher_catching_up;
+            .is_some_and(|live| live.restoring_match());
+        let restoring = restore_only || watcher_catching_up;
         let profile = &state.persistence.options_profile;
         let (sound, voice) = (
             f64::from(profile.sound_volume),
@@ -249,7 +249,7 @@ impl App {
                 state.platform.frame_pacer.begin_service_pass(
                     started,
                     attempts,
-                    watcher_catching_up,
+                    restoring,
                 );
             }
             let before = state.match_state.sim_runtime.runtime().map(|runtime| {
@@ -282,10 +282,11 @@ impl App {
                 || state.match_state.scenario_outcome.is_some()
                 || Self::house_outcome_wait_pending(state)
                 || crate::app::match_runtime::network_failure::pending(state)
-                || !crate::app::match_runtime::frame_pacer::LocalFramePacer::permits_catch_up(
+                || !crate::app::match_runtime::frame_pacer::LocalFramePacer::permits_catch_up_for_restore(
                     attempts,
                     started.elapsed(),
                     watcher_catching_up,
+                    restore_only,
                 )
                 // A tick is running beside this thread: draw. Another pass
                 // would only find it running; its end wakes the next one.
