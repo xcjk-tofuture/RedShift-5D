@@ -4260,11 +4260,22 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             let fire_held = combat_capable && (tapped || cam.fps_firing_held);
             // Heading intent precedes any Fire command, including a short tap.
             // Do not wait for the gun to be aligned before asking it to turn.
+            let is_gattling = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .is_some_and(|rt| {
+                    rt.resources
+                        .rules
+                        .object(&cam.fps_unit_type_upper)
+                        .is_some_and(|o| o.is_gattling)
+                });
             let free_launch = matches!(cam.fps_unit_type_upper.as_str(),
                 "DRED" | "DREAD" | "VLAD" | "V3" | "BSUB" | "AEGIS" | "ZEP"
                 | "CARRIER" | "CAOS" | "DISK")
                 || cam.fps_garrison_host_id.is_some()
-                || unit_category == EntityCategory::Structure;
+                || unit_category == EntityCategory::Structure
+                || is_gattling;
             let turn_for_shot = fire_held && unit_category==EntityCategory::Unit
                 && !sim_has_turret && !free_launch;
             sync_pilot_motion(state,Some((vx,vz,aim_facing)),turn_for_shot);
@@ -4306,7 +4317,7 @@ pub(crate) fn step_held_keys(state: &mut AppState, now_secs: f64) {
             if network_fire {
                 // Renew held intent on the simulation clock. Stop the old ray
                 // while turning; the next volley needs a confirmed heading.
-                if fire_held && !aligned && !is_magnetron {
+                if fire_held && !aligned && !is_magnetron && !is_gattling {
                     sync_sim_fps_firing_held(state, false);
                 }
                 if fire_held && aligned && pose_ready

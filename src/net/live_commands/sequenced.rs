@@ -1229,8 +1229,11 @@ impl SequencedSession {
                 epoch,
                 ..
             } => {
-                let sources = roster_mask(&self.houses);
-                if (supported_sources | active_sources) & !sources != 0
+                // Mid-match joins expand the relay's active source mask before peers
+                // replay `OrderEntry::Join` from the journal. Only bits at or beyond
+                // `MAX_PEERS` (outside the protocol's 30-source space) are invalid.
+                let valid_sources = (1_u32 << MAX_PEERS) - 1;
+                if (supported_sources | active_sources) & !valid_sources != 0
                     || request_id >= self.next_pause_request
                 {
                     return Err(SequencedError::InvalidTimeline);

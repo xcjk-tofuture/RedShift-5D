@@ -117,7 +117,7 @@ function checkMission(options, final, members) {
     'attempt','player_limit','difficulty','playing_sources','carry_over','fps','operator_ai']);
   if ('operator_ai' in c) check(levels.includes(c.operator_ai));
   if ('fps' in c) {
-    fields(c.fps,['ai_rows','operator_rows','damage_percent','armor_percent','rof_percent','range_percent','switch_seconds','death_seconds']);
+    fields(c.fps,['ai_rows','operator_rows','damage_percent','armor_percent','rof_percent','range_percent','switch_seconds','death_seconds','speed_percent','headshot_percent']);
     checkCrew(c.fps,0);
   }
   const side = typeof c.series==='string' && /^RS5D_(?:YR|RA2)_(ALL|SOV|TRN)$/.exec(c.series)?.[1];

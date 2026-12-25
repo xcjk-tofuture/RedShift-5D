@@ -409,7 +409,7 @@ export class Lobby {
       check(dest.host.build===s.build,'upgrade_required',426);
       check(alreadyReserved || !dest.password || (typeof p.key==='string'&&sha(p.key)===dest.password),'room_password',403);
       const m=dest.match;
-      check(!m.users.includes(s),'match_active',409);
+      check(!m.users.includes(s) || m.ended.has(s),'match_active',409);
       const houses=openFpsHouses(m,s);
       check(houses.length>0,'room_full',409);
       const chosen=p.house===undefined?houses[0]:houses.find(h=>h.house===p.house);
@@ -436,7 +436,7 @@ export class Lobby {
       check(dest.host.build===s.build,'upgrade_required',426);
       check(!!reserved || !dest.password || (typeof p.key==='string'&&sha(p.key)===dest.password),'room_password',403);
       const m=dest.match;
-      check(!m.users.includes(s),'match_active',409);
+      check(!m.users.includes(s) || m.ended.has(s),'match_active',409);
       check(m.users.length<30,'room_full',409);
       const houses=openFpsHouses(m,s);
       check(houses.length>0,'room_full',409);
@@ -452,6 +452,14 @@ export class Lobby {
       }
       const generation=s.registered?this.accounts.reserve([s])[0]:s.generation+1;
       s.generation=generation;
+      if(m.users.includes(s)){
+        const retired={id:s.id,name:s.name,retired:true};
+        for(let i=0;i<m.users.length;i++)if(m.users[i]===s)m.users[i]=retired;
+        for(let i=0;i<m.initial_users.length;i++)if(m.initial_users[i]===s)m.initial_users[i]=retired;
+        for(const j of m.mid_joins)if(j.user===s)j.user=retired;
+        m.ended.delete(s);
+        m.ended.add(retired);
+      }
       m.users.push(s);
       const source_index=m.users.length-1;
       m.mid_joins.push({user:s,source_index,house:chosen.house});

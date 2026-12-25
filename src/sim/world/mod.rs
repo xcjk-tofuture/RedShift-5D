@@ -2231,7 +2231,7 @@ impl Simulation {
 
     fn clear_fps_magnet_wave_for(&mut self, caster_id: u64) {
         if let Some(wid) = self.active_wave_links.remove(&caster_id) {
-            let _ = self.unregister_logic_object(wid);
+            let _ = self.unregister_non_entity_object(wid);
             self.waves.remove(wid);
         }
     }

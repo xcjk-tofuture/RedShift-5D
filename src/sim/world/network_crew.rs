@@ -1697,4 +1697,98 @@ mod tests {
             &mut effects,
         ));
     }
+
+    #[test]
+    fn fps_yaggun_builds_gattling_charge_without_idle_or_guard_drain() {
+        let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[General]\nGuardAreaTargetingDelay=0\n\
+             [Warheads]\n0=AP\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Weapons]\n0=GatWpn\n[GatWpn]\nDamage=10\nROF=10\nRange=6\nWarhead=AP\n\
+             [BuildingTypes]\n0=YAGGUN\n\
+             [YAGGUN]\nStrength=600\nIsBaseDefense=yes\nIsGattling=yes\nTurretCount=1\nTurretAnimIsVoxel=yes\n\
+             WeaponStages=3\nStage1=5\nStage2=10\nStage3=15\nRateUp=1\nRateDown=1\n\
+             WeaponCount=6\nWeapon1=GatWpn\nWeapon2=GatWpn\nWeapon3=GatWpn\nWeapon4=GatWpn\nWeapon5=GatWpn\nWeapon6=GatWpn\n",
+        );
+        let ally = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(ally, 0, None, true, 0, 10));
+        sim.session.set_current_house_for_test(Some(ally));
+        let yaggun = sim.spawn_object("YAGGUN", ally, 12, 12, 0, &rules).unwrap();
+        sim.set_fps_controlled_entity(Some(yaggun));
+        sim.set_fps_firing_held(true);
+
+        for _ in 0..12 {
+            sim.advance_app_frame(
+                &[],
+                &rules,
+                33,
+                crate::sim::world::TickLane::Ordinary,
+                &mut FrameEffects::empty(),
+            )
+            .unwrap();
+        }
+        let gatt = sim.substrate.entities.get(yaggun).unwrap().gattling;
+        assert!(
+            gatt.value() >= 10 && gatt.stage() >= 2,
+            "expected YAGGUN gattling charge >= 10 and stage >= 2, got value={} stage={}",
+            gatt.value(),
+            gatt.stage()
+        );
+
+        let peak = gatt.value();
+        sim.set_fps_firing_held(false);
+        for _ in 0..2 {
+            sim.advance_app_frame(
+                &[],
+                &rules,
+                33,
+                crate::sim::world::TickLane::Ordinary,
+                &mut FrameEffects::empty(),
+            )
+            .unwrap();
+        }
+        let cooled = sim.substrate.entities.get(yaggun).unwrap().gattling.value();
+        assert!(
+            cooled < peak,
+            "expected YAGGUN gattling charge to cool down after release: peak={peak} cooled={cooled}"
+        );
+    }
+
+    #[test]
+    fn fps_magnetron_wave_clear_keeps_multiplayer_checksum_clean() {
+        let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[Warheads]\n0=MagneWH\n[MagneWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [Weapons]\n0=MagneticBeam\n[MagneticBeam]\nDamage=1\nROF=30\nRange=10\nWarhead=MagneWH\n\
+             [VehicleTypes]\n0=TELE\n1=MTNK\n\
+             [TELE]\nStrength=300\nSpeed=6\nPrimary=MagneticBeam\n\
+             [MTNK]\nStrength=300\nSpeed=6\n",
+        );
+        let ally = sim.interner.intern("Americans");
+        let enemy = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(ally, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(enemy, 1, None, true, 0, 10));
+        sim.session.set_current_house_for_test(Some(ally));
+        let tele = sim.spawn_object("TELE", ally, 12, 12, 0, &rules).unwrap();
+        let mtnk = sim.spawn_object("MTNK", enemy, 15, 12, 0, &rules).unwrap();
+        sim.set_fps_controlled_entity(Some(tele));
+        let _ = sim.set_fps_magnet_beam(Some((tele, Some(mtnk), [15.5, 0.0, 12.5])));
+        let mut effects = FrameEffects::default();
+        sim.step_fps_driver(&rules, None, &mut effects, true, None);
+        assert!(
+            sim.active_wave_links.contains_key(&tele),
+            "magnetron should admit an active magnetic wave"
+        );
+        sim.compute_multiplayer_frame_checksum()
+            .expect("checksum must succeed while magnetron wave is active");
+
+        let _ = sim.set_fps_magnet_beam(None);
+        assert!(
+            !sim.active_wave_links.contains_key(&tele),
+            "clearing magnetron beam must remove wave link"
+        );
+        sim.compute_multiplayer_frame_checksum()
+            .expect("checksum must succeed after magnetron wave is cleared (no display leak)");
+    }
 }

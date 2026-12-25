@@ -1808,3 +1808,207 @@ fn a_reported_relay_failure_stays_with_its_session() {
         Some("history_expired")
     );
 }
+
+#[test]
+fn mid_join_session_survives_pause_status_before_join_entry_and_completes_catchup() {
+    use crate::net::udp::{
+        CertificatePacing, MID_JOIN_ROLE_UNITS_ONLY, MidJoinCertificate, RelayTicket,
+        relay_peer_endpoint,
+        test_support::{SecretKey, derive_packet_key},
+    };
+    use vera20k_relay_protocol::{OrderEntry, OrderEvent};
+
+    let key = SecretKey::new([53; 32]);
+    let rate = NonZeroU32::new(1).unwrap();
+    let ticket = RelayTicket {
+        room: [77; 16],
+        player: [11; 16],
+        source: 1,
+        generation: 1,
+        expires: 300,
+        nonce: [13; 16],
+    }
+    .sign(&key)
+    .unwrap();
+    let mut wire = transport();
+    wire.enable_relay(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9),
+        &ticket,
+        *derive_packet_key(&key, &ticket).expose_for_https(),
+        [31; 32],
+    )
+    .unwrap();
+    wire.set_ordering_certificate(
+        OrderingCertificate {
+            room: [77; 16],
+            sources_mask: 0b11,
+            tick_hz: 30,
+            expires: 86_500,
+            pacing: CertificatePacing::On,
+            ordered_alone: true,
+        }
+        .sign(&key)
+        .unwrap(),
+    )
+    .unwrap();
+    wire.set_mid_join_certificate(
+        MidJoinCertificate {
+            room: [77; 16],
+            sources_mask: 0b11,
+            tick_hz: 30,
+            expires: 86_500,
+            pacing: CertificatePacing::On,
+            ordered_alone: true,
+            source: 1,
+            house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .sign(&key)
+        .unwrap(),
+    )
+    .unwrap();
+    wire.connections_mut()
+        .add_peer(0, relay_peer_endpoint(0).unwrap())
+        .unwrap();
+    let agreement = StartupAgreement::new([(0, 0)], [0], 73, 10, 30, rate, 0, 0, "", "").unwrap();
+    let clock = relay_clock(LiveCommandMode::Wol, &wire, 1).unwrap();
+    let mut live =
+        LiveCommandSession::new(agreement, wire, 65, 73, rate, LiveCommandMode::Wol, clock).unwrap();
+    assert!(live.is_mid_join());
+
+    // Simulate relay sending Status and PauseStatus(0b11) BEFORE this player's
+    // OrderEntry::Join(source=1) has been replayed from the journal.
+    let mut status = sequenced::fixtures::started_status();
+    status.head_frame = 2;
+    status.next_seq = 4;
+    status.active_sources = 0b11;
+    status.tick_hz = 30;
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::Status(status));
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::PauseStatus {
+            supported_sources: 0b11,
+            active_sources: 0b11,
+            request_id: 0,
+            epoch: 0,
+            paused: false,
+            frame: 0,
+        });
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::Entry(OrderEntry::FrameEnd {
+            sequence: 1,
+            frame: 1,
+        }));
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::Entry(OrderEntry::Join {
+            sequence: 2,
+            frame: 2,
+            source: 1,
+            house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }));
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::Entry(OrderEntry::FrameEnd {
+            sequence: 3,
+            frame: 2,
+        }));
+
+    let (mut sim, _, _) = stop_scene();
+    sim.session.set_game_mode(ScenarioGameMode::Wol);
+    sim.session.install_network_timing(10);
+    sim.session
+        .install_network_command_timing(0, std::num::NonZeroU8::new(10).unwrap(), [0]);
+    let mut queues = sim.network_command_queues();
+    let f0 = live
+        .poll(
+            &mut queues,
+            NetworkQueueContext {
+                frame: 0,
+                checksum: 0,
+            },
+            10,
+            1,
+            16,
+            0,
+        )
+        .expect("PauseStatus(0b11) before Join(1) must not fail with InvalidTimeline");
+    assert!(!live.has_terminal_network_error());
+    assert_eq!(f0, NetworkQueuePass::SkipDispatch);
+    let _ = sim.take_frame_commands_for_test();
+
+    let mut queues = sim.network_command_queues();
+    let f1 = live
+        .poll(
+            &mut queues,
+            NetworkQueueContext {
+                frame: 1,
+                checksum: 0,
+            },
+            10,
+            2,
+            32,
+            0,
+        )
+        .expect("Frame 1 before Join(1) must replay cleanly");
+    assert!(!live.has_terminal_network_error());
+    assert_eq!(f1, NetworkQueuePass::Dispatch);
+    let _ = sim.take_frame_commands_for_test();
+
+    let mut queues = sim.network_command_queues();
+    let f2 = live
+        .poll(
+            &mut queues,
+            NetworkQueueContext {
+                frame: 2,
+                checksum: 0,
+            },
+            10,
+            3,
+            48,
+            0,
+        )
+        .expect("Join(1) frame must replay cleanly");
+    assert!(!live.has_terminal_network_error());
+    assert_eq!(f2, NetworkQueuePass::Dispatch);
+    let delivered = sim.pending_command_snapshot();
+    let has_mid_join_record = delivered.iter().any(|env| match &env.payload {
+        crate::sim::command::Command::SynchronizedRecord { record } => {
+            crate::sim::command::MidJoinRecord::decode(record).is_some_and(|m| {
+                m.source == 65 && m.target_house == 0x80 && m.role == MID_JOIN_ROLE_UNITS_ONLY
+            })
+        }
+        _ => false,
+    });
+    assert!(
+        has_mid_join_record,
+        "replayed frame 2 must carry MidJoinRecord for source 1; got {delivered:?}"
+    );
+    assert!(!live.sequenced.as_ref().unwrap().restoring());
+
+    // Out-of-range source bit (>= MAX_PEERS) MUST still fail with InvalidTimeline.
+    live.transport
+        .push_ordering_received_for_test(OrderEvent::PauseStatus {
+            supported_sources: 1_u32 << vera20k_relay_protocol::MAX_PEERS,
+            active_sources: 0b11,
+            request_id: 0,
+            epoch: 0,
+            paused: false,
+            frame: 0,
+        });
+    let mut queues = sim.network_command_queues();
+    let bad = live.poll(
+        &mut queues,
+        NetworkQueueContext {
+            frame: 3,
+            checksum: 0,
+        },
+        10,
+        4,
+        64,
+        0,
+    );
+    assert!(matches!(
+        bad,
+        Err(LiveCommandError::Sequenced(SequencedError::InvalidTimeline))
+    ));
+}

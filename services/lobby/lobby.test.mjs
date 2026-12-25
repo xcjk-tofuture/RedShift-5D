@@ -476,4 +476,26 @@ test('solo online start emits VO2C ordered_alone and mid_join_preview reserves a
   assert.equal(mjCert[34],2); // matches VO2C ordered_alone!
   assert.equal(mj.joined_source,1);
   assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+
+  // If player 2 disconnects/fails (finish), they can preview and re-mid-join cleanly
+  // with a fresh source_index without hitting 409 match_active!
+  srv.execute(late,'finish',{match_id:match.match_id});
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,4);
+  const c3=late.seq;
+  srv.execute(late,'mid_join_preview',{match_id:match.match_id});
+  const preview2=assertEvent(srv.batch(late,c3).events,'mid_join_room');
+  assert.equal(preview2.reserved_names.includes('PreviewFps'),true);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+  const c4=late.seq;
+  srv.execute(late,'mid_join',{match_id:match.match_id});
+  const mj2=assertEvent(srv.batch(late,c4).events,'mid_join_started');
+  assert.equal(mj2.joined_source,2);
+  assert.equal(mj2.relay.source_index,2);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+
+  // When both host and re-joined player 2 finish with back_to_room, the room cleanly reopens.
+  srv.execute(host,'finish',{match_id:match.match_id,back_to_room:true});
+  srv.execute(late,'finish',{match_id:match.match_id,back_to_room:true});
+  assert.equal(host.room.match,null);
+  assert.equal(srv.matches(other).matches.length,0);
 });

@@ -172,9 +172,11 @@ test('single campaign House allows one commander and four pilots without AI oppo
   assert.ok(validateStart(o,names(o)));
   const bad=mutate=>{const x=structuredClone(o);mutate(x);invalid(()=>publish(x));};
   o.campaign.fps={damage_percent:140,armor_percent:35,rof_percent:175,range_percent:225,
-    switch_seconds:8,death_seconds:15,ai_rows:0,operator_rows:0};
+    switch_seconds:8,death_seconds:15,speed_percent:150,headshot_percent:250,ai_rows:0,operator_rows:0};
   assert.ok(publish(o));
   bad(x=>x.campaign.fps.range_percent=301);
+  bad(x=>x.campaign.fps.speed_percent=301);
+  bad(x=>x.campaign.fps.headshot_percent=501);
   bad(x=>x.campaign.fps.ai_rows=1);
   bad(x=>x.campaign.fps.crew_leaders=[]);
   bad(x=>x.campaign.operator_ai="unknown");
