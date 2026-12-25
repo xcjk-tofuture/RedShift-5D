@@ -11,9 +11,6 @@ use crate::ui::game_screen::GameScreen;
 const TOAST_LIFETIME_MS: u64 = 5_000;
 const KILL_TOAST_LIFETIME_MS: u64 = 6_500;
 const TOAST_FADE_MS: u64 = 800;
-const BANNER_LIFETIME_MS: u64 = 3_800;
-const BANNER_FADE_MS: u64 = 700;
-const BANNER_TOP_Y: f32 = 52.0;
 const MAX_TOASTS: usize = 6;
 const DEDUP_WINDOW_MS: u64 = 2_000;
 
@@ -97,15 +94,6 @@ pub(crate) struct PresenceToastEntry {
     pub(crate) created_ms: u64,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct KillAnnouncementBanner {
-    pub(crate) title: String,
-    pub(crate) subtitle: String,
-    pub(crate) accent_rgb: [f32; 3],
-    pub(crate) title_rgb: [f32; 3],
-    pub(crate) created_ms: u64,
-}
-
 fn clean_label(raw: &str) -> String {
     raw.trim().chars().filter(|c| !c.is_control()).collect()
 }
@@ -113,7 +101,6 @@ fn clean_label(raw: &str) -> String {
 #[derive(Default)]
 pub(crate) struct PresenceToasts {
     entries: Vec<PresenceToastEntry>,
-    kill_banner: Option<KillAnnouncementBanner>,
     match_human_kills: u32,
     kill_streaks: std::collections::BTreeMap<i8, u32>,
 }
@@ -121,7 +108,6 @@ pub(crate) struct PresenceToasts {
 impl PresenceToasts {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.kill_banner = None;
         self.match_human_kills = 0;
         self.kill_streaks.clear();
     }
@@ -148,8 +134,9 @@ impl PresenceToasts {
         self.entries.truncate(MAX_TOASTS);
     }
 
-    /// Record a human-vs-human FPS kill: pushes a top-right kill feed entry AND
-    /// updates the center-top special broadcast banner (First Blood, streaks, headshot).
+    /// Record a human-vs-human FPS kill: pushes a top-right kill feed entry for
+    /// everyone and returns `(feed_text, personal_center_banner)` so the killer
+    /// can stack the special announcement onto their personal center FPS score feed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_human_kill(
         &mut self,
@@ -178,11 +165,30 @@ impl PresenceToasts {
             *s
         };
 
-        let feed_text = match (unit.as_deref(), headshot) {
+        let base_text = match (unit.as_deref(), headshot) {
             (Some(u), true) => format!("{killer} [爆头·{u}] 击杀 {victim}"),
             (Some(u), false) => format!("{killer} [{u}] 击杀 {victim}"),
             (None, true) => format!("{killer} [爆头] 击杀 {victim}"),
             (None, false) => format!("{killer} 击杀 {victim}"),
+        };
+        let (zh_tag, hud_prefix) = if self.match_human_kills == 1 {
+            (Some("首杀".to_owned()), "FIRST BLOOD".to_owned())
+        } else if streak >= 5 {
+            (Some(format!("{streak}连杀")), format!("{streak} KILL STREAK"))
+        } else if streak == 4 {
+            (Some("四连杀".to_owned()), "QUADRA KILL".to_owned())
+        } else if streak == 3 {
+            (Some("三连杀".to_owned()), "TRIPLE KILL".to_owned())
+        } else if streak == 2 {
+            (Some("双杀".to_owned()), "DOUBLE KILL".to_owned())
+        } else if headshot {
+            (None, "HEADSHOT".to_owned())
+        } else {
+            (None, "PLAYER KILLED".to_owned())
+        };
+        let feed_text = match zh_tag.as_deref() {
+            Some(tag) => format!("【{tag}】{base_text}"),
+            None => base_text,
         };
         let involves_local =
             local_source == Some(killer_source) || local_source == Some(victim_source);
@@ -195,57 +201,19 @@ impl PresenceToasts {
             now_ms,
         );
 
-        let title = if self.match_human_kills == 1 {
-            "★ 首次真人击杀 · FIRST BLOOD ★".to_owned()
-        } else if streak >= 5 {
-            format!("★ 无人能挡 · {streak} 连杀 ★")
-        } else if streak == 4 {
-            "★ 四连绝世 · QUADRA KILL ★".to_owned()
-        } else if streak == 3 {
-            "★ 三连击杀 · TRIPLE KILL ★".to_owned()
-        } else if streak == 2 {
-            "★ 双杀 · DOUBLE KILL ★".to_owned()
-        } else if headshot {
-            "★ 精准爆头击杀 · HEADSHOT ★".to_owned()
+        let ascii_victim: String = victim
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(16)
+            .collect();
+        let personal_label = if ascii_victim.is_empty() {
+            hud_prefix
+        } else if hud_prefix == "PLAYER KILLED" {
+            format!("PLAYER KILLED {}", ascii_victim.to_ascii_uppercase())
         } else {
-            "★ 真人击杀播报 ★".to_owned()
+            format!("{hud_prefix} - {}", ascii_victim.to_ascii_uppercase())
         };
-        let verb = if headshot { "爆头击杀了" } else { "击杀了" };
-        let subtitle = match unit.as_deref() {
-            Some(u) => format!("{killer} ({u}) {verb} {victim}"),
-            None => format!("{killer} {verb} {victim}"),
-        };
-        let (accent_rgb, title_rgb) = if local_source == Some(killer_source) {
-            ([1.0, 0.80, 0.20], [1.0, 0.96, 0.72])
-        } else if local_source == Some(victim_source) {
-            ([0.96, 0.22, 0.22], [1.0, 0.80, 0.80])
-        } else {
-            ([1.0, 0.48, 0.18], [1.0, 0.92, 0.78])
-        };
-        self.kill_banner = Some(KillAnnouncementBanner {
-            title: title.clone(),
-            subtitle: subtitle.clone(),
-            accent_rgb,
-            title_rgb,
-            created_ms: now_ms,
-        });
-        (feed_text, format!("{title} {subtitle}"))
-    }
-
-    pub(crate) fn active_banner(&self, now_ms: u64) -> Option<(&KillAnnouncementBanner, f32)> {
-        let banner = self.kill_banner.as_ref()?;
-        let age = now_ms.saturating_sub(banner.created_ms);
-        if age >= BANNER_LIFETIME_MS {
-            return None;
-        }
-        let fade_start = BANNER_LIFETIME_MS.saturating_sub(BANNER_FADE_MS);
-        let alpha = if age <= fade_start {
-            1.0
-        } else {
-            let remaining = BANNER_LIFETIME_MS - age;
-            (remaining as f32 / BANNER_FADE_MS as f32).clamp(0.0, 1.0)
-        };
-        Some((banner, alpha))
+        (feed_text, personal_label)
     }
 
     pub(crate) fn active_entries(&self, now_ms: u64) -> Vec<(&PresenceToastEntry, f32)> {
@@ -269,13 +237,10 @@ impl PresenceToasts {
     }
 }
 
-/// Top-right anchor width for the current view mode (2D tactical or 3D full-screen).
+/// Right edge of the battlefield, left of the sidebar column (radar), in every
+/// view mode: the sidebar stays on screen in 3D and FPS views too.
 fn toast_view_right_edge(state: &AppState) -> f32 {
-    if state.match_state.input.camera_3d.enabled && state.match_state.input.camera_3d.fps_active {
-        state.render_width() as f32
-    } else {
-        crate::app::input::camera::tactical_viewport_size(state).0 as f32
-    }
+    crate::app::input::camera::tactical_viewport_size(state).0 as f32
 }
 
 pub(crate) fn build_instances(state: &AppState) -> (Vec<SpriteInstance>, Vec<SpriteInstance>) {
@@ -293,8 +258,7 @@ pub(crate) fn build_instances(state: &AppState) -> (Vec<SpriteInstance>, Vec<Spr
         .as_millis() as u64;
     let toasts = &state.match_state.match_presentation.presence_toasts;
     let active = toasts.active_entries(now_ms);
-    let active_banner = toasts.active_banner(now_ms);
-    if active.is_empty() && active_banner.is_none() {
+    if active.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
@@ -308,7 +272,7 @@ pub(crate) fn build_instances(state: &AppState) -> (Vec<SpriteInstance>, Vec<Spr
         TOP_Y_DEFAULT
     };
 
-    let mut fills = Vec::with_capacity(active.len() * 2 + 5);
+    let mut fills = Vec::with_capacity(active.len() * 2);
     let mut texts = Vec::new();
     for (entry, alpha) in active {
         let text_width = font.text_width(&entry.text) as f32;
@@ -345,83 +309,6 @@ pub(crate) fn build_instances(state: &AppState) -> (Vec<SpriteInstance>, Vec<Spr
             camera,
         ));
         y += box_h + GAP_Y;
-    }
-
-    if let Some((banner, alpha)) = active_banner {
-        let title_w = font.text_width(&banner.title) as f32;
-        let sub_w = font.text_width(&banner.subtitle) as f32;
-        let box_w = title_w.max(sub_w) + 36.0;
-        let box_h = text_height * 2.0 + 20.0;
-        let box_x = ((view_width - box_w) * 0.5).max(8.0);
-        let box_y = BANNER_TOP_Y;
-        // Translucent dark crimson-charcoal announcement panel
-        fills.push(SpriteInstance {
-            position: [box_x + camera[0], box_y + camera[1]],
-            size: [box_w, box_h],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            tint: [0.08, 0.03, 0.04],
-            alpha: 0.86 * alpha,
-            ..Default::default()
-        });
-        // Glowing top & bottom borders
-        fills.push(SpriteInstance {
-            position: [box_x + camera[0], box_y + camera[1]],
-            size: [box_w, 2.0],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            tint: banner.accent_rgb,
-            alpha: 0.95 * alpha,
-            ..Default::default()
-        });
-        fills.push(SpriteInstance {
-            position: [box_x + camera[0], box_y + box_h - 2.0 + camera[1]],
-            size: [box_w, 2.0],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            tint: banner.accent_rgb,
-            alpha: 0.95 * alpha,
-            ..Default::default()
-        });
-        // Left & right accent bars
-        fills.push(SpriteInstance {
-            position: [box_x + camera[0], box_y + camera[1]],
-            size: [ACCENT_WIDTH, box_h],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            tint: banner.accent_rgb,
-            alpha: 0.95 * alpha,
-            ..Default::default()
-        });
-        fills.push(SpriteInstance {
-            position: [box_x + box_w - ACCENT_WIDTH + camera[0], box_y + camera[1]],
-            size: [ACCENT_WIDTH, box_h],
-            uv_origin: [0.0, 0.0],
-            uv_size: [1.0, 1.0],
-            tint: banner.accent_rgb,
-            alpha: 0.95 * alpha,
-            ..Default::default()
-        });
-        let title_x = box_x + (box_w - title_w) * 0.5;
-        let sub_x = box_x + (box_w - sub_w) * 0.5;
-        texts.extend(font.build_text(
-            &banner.title,
-            title_x,
-            box_y + 7.0,
-            alpha,
-            0.0,
-            banner.title_rgb,
-            camera,
-        ));
-        texts.extend(font.build_text(
-            &banner.subtitle,
-            sub_x,
-            box_y + 11.0 + text_height,
-            alpha,
-            0.0,
-            [1.0, 0.96, 0.92],
-            camera,
-        ));
     }
     (fills, texts)
 }
@@ -480,7 +367,7 @@ mod tests {
         let mut toasts = PresenceToasts::default();
 
         // First blood with unit label
-        let (feed1, _) = toasts.record_human_kill(
+        let (feed1, personal1) = toasts.record_human_kill(
             0,
             1,
             "Alice",
@@ -490,35 +377,34 @@ mod tests {
             Some(0),
             1_000,
         );
-        assert_eq!(feed1, "Alice [灰熊坦克] 击杀 Bob");
-        let (b1, a1) = toasts.active_banner(1_500).unwrap();
-        assert!(b1.title.contains("FIRST BLOOD"));
-        assert!((a1 - 1.0).abs() < 1e-5);
+        assert_eq!(feed1, "【首杀】Alice [灰熊坦克] 击杀 Bob");
+        assert_eq!(personal1, "FIRST BLOOD - BOB");
 
         // Double kill with headshot
-        let (feed2, _) =
+        let (feed2, personal2) =
             toasts.record_human_kill(0, 2, "Alice", "Carol", Some("狙击手"), true, Some(0), 2_000);
-        assert_eq!(feed2, "Alice [爆头·狙击手] 击杀 Carol");
-        let (b2, _) = toasts.active_banner(2_100).unwrap();
-        assert!(b2.title.contains("DOUBLE KILL"));
-        assert!(b2.subtitle.contains("爆头击杀了"));
+        assert_eq!(feed2, "【双杀】Alice [爆头·狙击手] 击杀 Carol");
+        assert_eq!(personal2, "DOUBLE KILL - CAROL");
 
         // Triple kill
-        toasts.record_human_kill(0, 1, "Alice", "Bob", None, false, Some(0), 3_000);
-        assert!(toasts.active_banner(3_100).unwrap().0.title.contains("TRIPLE KILL"));
+        let (feed3, personal3) =
+            toasts.record_human_kill(0, 1, "Alice", "Bob", None, false, Some(0), 3_000);
+        assert_eq!(feed3, "【三连杀】Alice 击杀 Bob");
+        assert_eq!(personal3, "TRIPLE KILL - BOB");
 
-        // Victim kills Alice -> Alice's streak resets, Bob gets headshot banner (not first blood)
-        toasts.record_human_kill(1, 0, "Bob", "Alice", None, true, Some(0), 4_000);
-        assert!(toasts.active_banner(4_100).unwrap().0.title.contains("HEADSHOT"));
+        // Victim kills Alice -> Alice's streak resets, Bob gets headshot (not first blood)
+        let (feed4, personal4) =
+            toasts.record_human_kill(1, 0, "Bob", "Alice", None, true, Some(0), 4_000);
+        assert_eq!(feed4, "Bob [爆头] 击杀 Alice");
+        assert_eq!(personal4, "HEADSHOT - ALICE");
+
         // Next kill by Alice starts fresh (not 4-kill streak)
-        toasts.record_human_kill(0, 1, "Alice", "Bob", None, false, Some(0), 5_000);
-        assert!(toasts.active_banner(5_100).unwrap().0.title.contains("真人击杀播报"));
+        let (feed5, personal5) =
+            toasts.record_human_kill(0, 1, "Alice", "Bob", None, false, Some(0), 5_000);
+        assert_eq!(feed5, "Alice 击杀 Bob");
+        assert_eq!(personal5, "PLAYER KILLED BOB");
 
-        // Banner fades near end and disappears after BANNER_LIFETIME_MS
-        let mid_alpha = toasts.active_banner(5_000 + BANNER_LIFETIME_MS - 350).unwrap().1;
-        assert!(mid_alpha > 0.0 && mid_alpha < 1.0);
-        assert!(toasts.active_banner(5_000 + BANNER_LIFETIME_MS).is_none());
-        // Kill feed entries remain visible longer than banner
+        // All 5 kill feed entries remain visible in top-right feed
         assert_eq!(toasts.active_entries(5_000 + 2_000).len(), 5);
     }
 }

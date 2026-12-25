@@ -241,6 +241,10 @@ mod tests {
             .expect("restore mid-join snapshot");
 
         assert_eq!(p3.session().binary_frame(), host.session().binary_frame());
+        assert!(
+            p3.session().started(),
+            "mid-join snapshot restore must publish ScenarioSession.started (A8ED5C=1)"
+        );
         assert_eq!(p3.state_hash(), host.state_hash());
         assert_eq!(p3.crew_checksum(), host.crew_checksum());
         {

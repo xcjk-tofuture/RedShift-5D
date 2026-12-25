@@ -335,7 +335,7 @@ fn watch_rows_name_each_match_with_its_watchers() {
         observers: Some(2),
         computers: Some(1),
     });
-    let rows = watch_rows(&matches, "Watch");
+    let rows = watch_rows(&matches, &[], "Watch");
     let shown: Vec<_> = rows
         .iter()
         .map(|row| (row.name.as_str(), row.text.as_str(), row.greyed))
@@ -350,6 +350,42 @@ fn watch_rows_name_each_match_with_its_watchers() {
     assert!(rows.iter().enumerate().all(|(record, row)| {
         row.record == record && row.watch && row.tag.as_deref() == Some("Watch")
     }));
+}
+
+#[test]
+fn watch_rows_emits_one_row_per_multi_house_mid_join_match_with_player_name() {
+    let matches = [service::WolMatch {
+        match_id: "m-skirmish".into(),
+        name: "CustomRoom".into(),
+        map: "Heck Freezes Over".into(),
+        watchers: 0,
+        max_watchers: 0,
+        names: vec!["Guest1001".into(), "Guest2002".into()],
+        summary: None,
+        open_fps_slots: 8,
+        campaign: false,
+        password: false,
+        houses: vec![
+            service::WolMatchHouse {
+                house: 0x80,
+                label: "Guest1001".into(),
+                open_fps: 4,
+                max_fps: 4,
+            },
+            service::WolMatchHouse {
+                house: 0x81,
+                label: "Guest2002".into(),
+                open_fps: 4,
+                max_fps: 4,
+            },
+        ],
+    }];
+    let rows = watch_rows(&matches, &[], "Watch");
+    assert_eq!(rows.len(), 1, "multi-house skirmish must emit strictly one lobby row");
+    assert_eq!(rows[0].name, "m-skirmish#128");
+    assert!(rows[0].text.contains("Guest1001"), "room row must display player name: {}", rows[0].text);
+    assert!(rows[0].text.contains("[FPS空位8/8]"), "room row must show total open FPS: {}", rows[0].text);
+    assert_eq!(rows[0].tag.as_deref(), Some("中途FPS +8"));
 }
 
 #[test]

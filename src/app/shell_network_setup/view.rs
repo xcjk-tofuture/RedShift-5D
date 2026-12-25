@@ -548,10 +548,18 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 let same = local.raw_slot_index.and_then(|r| launch.crew_leader_row(r)) == Some(leader);
                 let own_operator = local.raw_slot_index == Some(leader)
                     && launch.options.host_rules.coop.ai_rows & launch.crew_members(leader) == 0;
+                let enabled = if let Some(staging) = protocol.mid_join_staging.as_ref() {
+                    !starting
+                        && placed
+                        && !same
+                        && staging.house_for_anchor_row(leader).is_some()
+                } else {
+                    !starting && placed && count < 4 && (!same || own_operator)
+                };
                 crew_rows[visible_row] = Some(CrewRow::Join {
                     leader,
                     count,
-                    enabled: !starting && placed && count < 4 && (!same || own_operator),
+                    enabled,
                 });
                 continue;
             }
@@ -1390,6 +1398,11 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         }
     }
     let mid_join_staging = protocol.mid_join_staging.is_some();
+    let mid_join_room_name = protocol
+        .mid_join_staging
+        .as_ref()
+        .map(|s| s.room_name.clone())
+        .filter(|n| !n.is_empty());
     let mut trackbars = trackbars;
     if mid_join_staging {
         for combo in &mut combos {
@@ -1412,6 +1425,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         dialog,
         locked: protocol.locked,
         mid_join_staging,
+        mid_join_room_name,
         // C2's lockout (0x78F85E..0x78F907, 0x79132A..0x7913D1): Short Game
         // and Bases checked and disabled in a tournament or clan room.
         short_game_locked: host && dialog.wol() && room.tournament_or_clan(),

@@ -1521,6 +1521,22 @@ fn refill_games(state: &mut AppState) {
         .iter()
         .find(|mode| mode.class == crate::skirmish_modes::MpModeClass::Cooperative)
         .map(|mode| state.csf_text(&mode.ui_name_key));
+    let active_match_names: std::collections::HashSet<String> = if lobby.ui.is_modern() {
+        lobby
+            .matches
+            .iter()
+            .filter(|m| !m.name.is_empty())
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    if !active_match_names.is_empty() {
+        rows.retain(|row| {
+            let channel = &lobby.games[row.record];
+            !active_match_names.contains(&channel.name.to_ascii_lowercase())
+        });
+    }
     for row in &mut rows {
         let channel = &lobby.games[row.record];
         if lobby.ui.is_modern() {
@@ -1557,7 +1573,25 @@ fn refill_games(state: &mut AppState) {
         }
     }
     if lobby.ui.is_modern() {
-        rows.extend(watch_rows(&lobby.matches, &crate::i18n::tr(WATCH_LIST_TAG)));
+        let match_labels: Vec<Option<String>> = lobby
+            .matches
+            .iter()
+            .map(|watch| {
+                watch.campaign.then(|| {
+                    let file = watch
+                        .summary
+                        .as_ref()
+                        .and_then(|s| s.map.as_deref())
+                        .unwrap_or(&watch.map);
+                    lobby.stock_labels.title(state, file)
+                })
+            })
+            .collect();
+        rows.extend(watch_rows(
+            &lobby.matches,
+            &match_labels,
+            &crate::i18n::tr(WATCH_LIST_TAG),
+        ));
         // VERA: the online page's filter row hides the rest.
         let filter = state.frontend.wol_lobby_globals.room_filter;
         let search = lobby.ui.search_text();
@@ -1604,59 +1638,86 @@ fn room_heading(
     )
 }
 
-/// Matches follow open rooms. Active matches with open FPS (`UnitsOnly`) seats
-/// expose one joinable entry per open House (both Online Skirmish and Online Campaign);
-/// RTS seats are never exposed externally.
-fn watch_rows(matches: &[service::WolMatch], tag: &str) -> Vec<WolGameRow> {
-    let mut rows = Vec::new();
+/// Matches follow open rooms. Every active match appears as strictly ONE row
+/// in the lobby list (even when multiple Skirmish Houses have open FPS seats);
+/// players pick or switch their target faction inside the staging room.
+fn watch_rows(
+    matches: &[service::WolMatch],
+    campaign_titles: &[Option<String>],
+    tag: &str,
+) -> Vec<WolGameRow> {
+    let mut rows = Vec::with_capacity(matches.len());
     for (record, watch) in matches.iter().enumerate() {
-        let name = if watch.name.is_empty() {
-            &watch.map
+        let base_name = if !watch.name.is_empty() {
+            watch.name.clone()
+        } else if let Some(first) = watch.names.first() {
+            format!("{first}'s_game")
         } else {
-            &watch.name
+            watch.map.clone()
         };
-        let heading = room_heading(&watch.name, watch.summary.as_ref(), &watch.map)
-            .unwrap_or_else(|| name.to_owned());
-        if watch.open_fps_slots > 0 && !watch.houses.is_empty() {
-            for house in &watch.houses {
-                if house.open_fps == 0 {
-                    continue;
-                }
-                let house_tag = if watch.campaign {
-                    format!("中途FPS·战役 +{}", house.open_fps)
-                } else {
-                    format!("中途FPS +{}", house.open_fps)
-                };
-                let text = if watch.houses.len() > 1 {
-                    format!(
-                        "{heading} [阵营:{} FPS空位{}/{}]",
-                        house.label, house.open_fps, house.max_fps
-                    )
-                } else {
-                    format!(
-                        "{heading} [FPS空位{}/{}]",
-                        house.open_fps, house.max_fps
-                    )
-                };
-                rows.push(WolGameRow {
-                    record,
-                    name: format!("{}#{}", watch.match_id, house.house),
-                    text,
-                    greyed: false,
-                    kind: GameTypeIcon::Plain,
-                    keyed: watch.password,
-                    limit_icon: None,
-                    ping: -1,
-                    tag: Some(house_tag),
-                    watch: true,
-                });
-            }
+        let display_name = if !watch.names.is_empty()
+            && !base_name
+                .to_ascii_lowercase()
+                .contains(&watch.names[0].to_ascii_lowercase())
+        {
+            format!("{base_name} ({})", watch.names[0])
+        } else {
+            base_name
+        };
+        let map_label = campaign_titles
+            .get(record)
+            .and_then(|t| t.as_deref())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&watch.map);
+        let heading = if watch.campaign {
+            format!("[战役模式] {map_label} · {display_name}")
+        } else {
+            let raw = room_heading(&display_name, watch.summary.as_ref(), map_label)
+                .unwrap_or_else(|| display_name.clone());
+            format!("[经典模式] {raw}")
+        };
+        let first_open = watch.houses.iter().find(|h| h.open_fps > 0);
+        if watch.open_fps_slots > 0
+            && let Some(house) = first_open
+        {
+            let max_fps: u32 = watch
+                .houses
+                .iter()
+                .filter(|h| h.open_fps > 0)
+                .map(|h| h.max_fps)
+                .sum();
+            let house_tag = if watch.campaign {
+                format!("中途FPS·战役 +{}", watch.open_fps_slots)
+            } else {
+                format!("中途FPS +{}", watch.open_fps_slots)
+            };
+            let text = format!("{heading} [FPS空位{}/{}]", watch.open_fps_slots, max_fps);
+            rows.push(WolGameRow {
+                record,
+                name: format!("{}#{}", watch.match_id, house.house),
+                text,
+                greyed: false,
+                kind: GameTypeIcon::Plain,
+                keyed: watch.password,
+                limit_icon: None,
+                ping: -1,
+                tag: Some(house_tag),
+                watch: true,
+            });
         } else {
             rows.push(WolGameRow {
                 record,
                 name: watch.match_id.clone(),
-                text: room_heading(&watch.name, watch.summary.as_ref(), &watch.map)
-                    .unwrap_or_else(|| format!("{name} {}/{}", watch.watchers, watch.max_watchers)),
+                text: room_heading(&watch.name, watch.summary.as_ref(), &watch.map).unwrap_or_else(
+                    || {
+                        let fallback = if watch.name.is_empty() {
+                            &watch.map
+                        } else {
+                            &watch.name
+                        };
+                        format!("{fallback} {}/{}", watch.watchers, watch.max_watchers)
+                    },
+                ),
                 greyed: watch.watchers >= watch.max_watchers,
                 kind: GameTypeIcon::Plain,
                 keyed: false,
@@ -2255,6 +2316,18 @@ pub(super) fn enter_mid_join_room(
         })
         .unwrap_or_default();
     setup::guest_users_listed_mid_join(state, &users);
+}
+
+/// VERA: switch reserved target House in-place inside an open `0xC9` mid-join room.
+pub(crate) fn switch_mid_join_house_in_room(state: &mut AppState, match_id: String, house: u8) {
+    request(
+        state,
+        WolServiceRequest::MidJoinPreview {
+            match_id,
+            house: Some(house),
+            key: String::new(),
+        },
+    );
 }
 
 /// VERA: player confirmed mid-join from inside the real `0xC9` room (`Accept`).

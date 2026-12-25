@@ -293,8 +293,9 @@ pub(crate) fn drain_mid_join_notices(state: &mut AppState) {
     }
 }
 
-/// Emit special center-top announcement banner, top-right kill feed record,
-/// and celebratory RA2 fanfare when one human FPS player kills another.
+/// Emit top-right kill feed for everyone, and stack the special human-kill
+/// announcement onto the killer's own center FPS kill-score feed (no top-left
+/// message duplication).
 pub(crate) fn drain_fps_human_kill_notices(state: &mut AppState) {
     if state.match_state.sim_runtime.is_lent() || state.match_state.sim_runtime.runtime().is_none()
     {
@@ -318,8 +319,9 @@ pub(crate) fn drain_fps_human_kill_notices(state: &mut AppState) {
         .tooltip_epoch
         .elapsed()
         .as_millis() as u64;
+    let now_secs = crate::app::presentation::render::wall_clock_secs();
     for notice in kills {
-        let (killer_name, victim_name, local_source, unit_label, promo_sound) = {
+        let (killer_name, victim_name, local_source, unit_label, victim_pts, promo_sound) = {
             let Some(runtime) = state.match_state.sim_runtime.runtime() else {
                 return;
             };
@@ -339,10 +341,29 @@ pub(crate) fn drain_fps_human_kill_notices(state: &mut AppState) {
                     .filter(|s| !s.trim().is_empty() && !s.starts_with("MISSING:"))
                     .unwrap_or_else(|| raw.to_owned())
             });
+            let victim_cost = notice
+                .victim_unit_type
+                .and_then(|tid| {
+                    let raw = sim.interner().resolve(tid);
+                    runtime.resources.rules.object(raw).map(|o| o.cost)
+                })
+                .unwrap_or(0);
+            let victim_pts = if victim_cost > 0 {
+                (victim_cost / 10).max(1)
+            } else {
+                10
+            };
             let promo_sound = runtime.resources.rules.sound_name("UnitPromoted");
-            (killer_name, victim_name, local_source, unit_label, promo_sound)
+            (
+                killer_name,
+                victim_name,
+                local_source,
+                unit_label,
+                victim_pts,
+                promo_sound,
+            )
         };
-        let (feed_text, _banner_text) = state
+        let (_feed_text, personal_label) = state
             .match_state
             .match_presentation
             .presence_toasts
@@ -356,14 +377,38 @@ pub(crate) fn drain_fps_human_kill_notices(state: &mut AppState) {
                 local_source,
                 now_ms,
             );
-        crate::app::input::messages::post_relay_notice(state, &feed_text);
-        state.match_state.match_audio.sound_events.push(
-            crate::audio::events::GameSoundEvent::VocAt {
-                sound_id: promo_sound,
-                source: None,
-            },
-        );
         if local_source == Some(notice.killer_source) {
+            // Stack the special human-kill announcement directly onto the
+            // killer's own center FPS score feed (never shown to other players).
+            let cam = &mut state.match_state.input.camera_3d;
+            cam.fps_last_score_secs = now_secs;
+            if let Some(last) = cam.fps_kill_feed.last_mut()
+                && !last.human_kill
+                && (now_secs - last.born).abs() <= 0.25
+            {
+                last.label = personal_label;
+                last.born = now_secs;
+                last.headshot = last.headshot || notice.headshot;
+                last.human_kill = true;
+            } else {
+                cam.fps_kill_feed
+                    .push(crate::app::input::camera_3d::KillFeedEntry {
+                        label: personal_label,
+                        points: victim_pts,
+                        born: now_secs,
+                        headshot: notice.headshot,
+                        human_kill: true,
+                    });
+                if cam.fps_kill_feed.len() > 5 {
+                    cam.fps_kill_feed.remove(0);
+                }
+            }
+            state.match_state.match_audio.sound_events.push(
+                crate::audio::events::GameSoundEvent::VocAt {
+                    sound_id: promo_sound,
+                    source: None,
+                },
+            );
             state.match_state.match_audio.sound_events.push(
                 crate::audio::events::GameSoundEvent::Eva {
                     event: "EVA_UnitPromoted".to_owned(),
@@ -382,6 +427,7 @@ pub(crate) fn post_connection_line(state: &mut AppState, destroyed: ConnectionDe
         .live_network
         .as_ref()
         .is_some_and(|live| live.restoring_match());
+    let mut toasted = false;
     if !restoring {
         let kind = if destroyed.key == "TXT_CONNECTION_LOST" {
             crate::app::presentation::presence_toast::PresenceToastKind::Disconnected
@@ -417,7 +463,16 @@ pub(crate) fn post_connection_line(state: &mut AppState, destroyed: ConnectionDe
         });
         if !display_name.is_empty() {
             push_presence_toast(state, &display_name, kind);
+            toasted = true;
         }
+    }
+    let keep_legacy_top_left = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .is_some_and(|rt| rt.simulation.session().wol_tournament_game());
+    if toasted && !keep_legacy_top_left {
+        return;
     }
     let color = crate::app::input::messages::HouseLineColor::Country;
     match destroyed.player {
@@ -475,9 +530,6 @@ pub(crate) fn drain_departures(state: &mut AppState) {
                 &name,
                 crate::app::presentation::presence_toast::PresenceToastKind::Left,
             );
-            let text = crate::app::presentation::presence_toast::PresenceToastKind::Left
-                .format_text(&name);
-            crate::app::input::messages::post_relay_notice(state, &text);
         }
     }
     let lost = state
@@ -505,9 +557,6 @@ pub(crate) fn drain_departures(state: &mut AppState) {
                 &name,
                 crate::app::presentation::presence_toast::PresenceToastKind::Disconnected,
             );
-            let text = crate::app::presentation::presence_toast::PresenceToastKind::Disconnected
-                .format_text(&name);
-            crate::app::input::messages::post_relay_notice(state, &text);
         }
     }
 }

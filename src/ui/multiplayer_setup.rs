@@ -958,6 +958,7 @@ pub(crate) struct SetupView {
     pub(crate) locked: bool,
     /// True while viewing a real `0xC9` room after reserving a mid-join FPS seat.
     pub(crate) mid_join_staging: bool,
+    pub(crate) mid_join_room_name: Option<String>,
     /// C2's Short Game and Bases are held on in a tournament or clan room.
     pub(crate) short_game_locked: bool,
     /// The team header `0x794`; hidden in a clan room.
@@ -2777,6 +2778,7 @@ mod tests {
             dialog: dialog(true, SetupFlavor::Wol, true),
             locked: false,
             mid_join_staging: false,
+            mid_join_room_name: None,
             short_game_locked: false,
             team_header: true,
             accept_enabled: false,

@@ -76,7 +76,6 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
                 | SetupAction::Toggle { .. }
                 | SetupAction::Trackbar { .. }
                 | SetupAction::Select { .. }
-                | SetupAction::Join { .. }
                 | SetupAction::DropRow { .. }
                 | SetupAction::Lobby
         )
@@ -847,6 +846,19 @@ fn commit_row(
 fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "Join is not offered");
+    if let Some(staging) = super::mid_join_staging(state) {
+        if let Some(n) = crew_join_row(control)
+            && let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n]
+            && let Some(house) = staging.house_for_anchor_row(leader)
+        {
+            crate::app::shell_wol::lobby::switch_mid_join_house_in_room(
+                state,
+                staging.match_id,
+                house,
+            );
+        }
+        return Ok(());
+    }
     if let Some(n) = crew_join_row(control) {
         let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n] else { return Ok(()) };
         let row = state.match_state.session.network_setup().context("no setup")?

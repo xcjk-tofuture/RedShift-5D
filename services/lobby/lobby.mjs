@@ -191,7 +191,7 @@ function openFpsHouses(m,excludeSession=null) {
   return out;
 }
 
-function buildMidJoinDisplayOptions(m,s,chosenHouse) {
+function buildMidJoinDisplayOptions(m,s,chosenHouse,anchorRowsOut=null) {
   const opts=structuredClone(m.options);
   const launch=opts.launch;
   const activeUsers=activeMatchUsers(m);
@@ -374,6 +374,7 @@ function buildMidJoinDisplayOptions(m,s,chosenHouse) {
       :(!meta.origAi?groupHumans.find(h=>h.name===meta.origLeaderName):null);
     const isAiRts=lc?lc.ai_rts:(meta.origAi||!rtsHuman);
     const anchorRow=rtsHuman?rtsHuman.raw_slot_index:groupHumans[0].raw_slot_index;
+    if(anchorRowsOut)anchorRowsOut.set(0x80|leaderSource,anchorRow);
     const aiLevel=lc?lc.ai_level:meta.origAiLevel;
     const safeAiLevel=[0,1,2].includes(aiLevel)?aiLevel:0;
     for(const h of groupHumans){
@@ -414,7 +415,8 @@ function requestMatchSnapshot(dest,m){
 }
 
 function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
-  const options=buildMidJoinDisplayOptions(m,s,chosenHouse);
+  const anchorRows=new Map();
+  const options=buildMidJoinDisplayOptions(m,s,chosenHouse,anchorRows);
   const sessionByName=new Map();
   for(const u of m.users)if(!u.retired&&!m.ended.has(u))sessionByName.set(u.name,u);
   if(m.reserved_mid_joins)for(const u of m.reserved_mid_joins.keys())sessionByName.set(u.name,u);
@@ -425,6 +427,10 @@ function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
     .filter(Boolean)
     .map(u=>({...member(u),flags:u===displayHost?1:0}));
   const reserved_names=[...(m.reserved_mid_joins?.keys()??[])].map(u=>u.name);
+  const houses=openFpsHouses(m,s).map(h=>({
+    ...h,
+    anchor_row:anchorRows.has(h.house)?anchorRows.get(h.house):null,
+  }));
   return {
     match_id:m.id,
     channel:channel(dest),
@@ -433,7 +439,7 @@ function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
     options,
     elapsed_s:Math.max(0,now()-m.created),
     target_house:chosenHouse,
-    houses:openFpsHouses(m,s),
+    houses,
   };
 }
 

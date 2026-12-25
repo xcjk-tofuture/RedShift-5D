@@ -177,7 +177,8 @@ pub(super) fn apply_event(
                 .into_iter()
                 .map(|member| member.into_member(&local))
                 .collect();
-            let channel = room.channel.into();
+            let channel: crate::ui::wol_lobby::WolChannel = room.channel.into();
+            let room_name = channel.name.clone();
             if updating_existing {
                 let users: Vec<(String, bool)> = members
                     .iter()
@@ -218,8 +219,18 @@ pub(super) fn apply_event(
                 state,
                 Some(crate::app::shell_network_setup::MidJoinStaging {
                     match_id: room.match_id,
+                    room_name,
                     target_house: room.target_house,
                     reserved_names: room.reserved_names,
+                    houses: room
+                        .houses
+                        .iter()
+                        .map(|h| crate::app::shell_network_setup::MidJoinHouseOption {
+                            house: h.house,
+                            anchor_row: h.anchor_row,
+                            open_fps: h.open_fps,
+                        })
+                        .collect(),
                 }),
             );
             if !updating_existing {

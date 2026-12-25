@@ -3335,31 +3335,56 @@ fn append_fps_crosshair(
     if !cam_3d.fps_kill_feed.is_empty() {
         for (idx, entry) in cam_3d.fps_kill_feed.iter().rev().enumerate() {
             let age = (now_secs - entry.born) as f32;
-            if !(0.0..=2.60).contains(&age) || idx >= 4 {
+            let max_age = if entry.human_kill { 3.60 } else { 2.60 };
+            if !(0.0..=max_age).contains(&age) || idx >= 4 {
                 continue;
             }
+            let fade_start = max_age - 0.95;
             let alpha = if age < 0.12 {
                 (age / 0.12).clamp(0.0, 1.0)
             } else {
-                (1.0 - ((age - 1.65) / 0.95).max(0.0)).clamp(0.0, 1.0)
+                (1.0 - ((age - fade_start) / 0.95).max(0.0)).clamp(0.0, 1.0)
             };
             let pop_slide = (1.0 - (age / 0.18).min(1.0)) * 10.0;
             let cy = mid_y + 74.0 + y_off + pop_slide;
-            let banner = format!("{}  +{}", entry.label, entry.points);
-            let col = if idx == 0 {
+            let banner = if entry.points > 0 {
+                format!("{}  +{}", entry.label, entry.points)
+            } else {
+                entry.label.clone()
+            };
+            let col = if entry.human_kill {
+                [1.0, 0.86, 0.24, alpha]
+            } else if idx == 0 {
                 [1.0, 0.78, 0.20, alpha]
             } else {
                 [0.92, 0.95, 1.0, alpha * 0.88]
             };
+            let half_w = if entry.human_kill {
+                ((banner.chars().count() as f32 * 4.5) + 28.0).max(162.0)
+            } else {
+                148.0
+            };
+            let bg_col = if entry.human_kill {
+                [0.14, 0.04, 0.04, 0.84 * alpha]
+            } else {
+                [0.03, 0.05, 0.07, 0.72 * alpha]
+            };
             push_hud_rect(
                 fx_solid_verts,
-                mid_x - 148.0,
-                cy - 9.0,
-                mid_x + 148.0,
-                cy + 9.0,
+                mid_x - half_w,
+                cy - 10.0,
+                mid_x + half_w,
+                cy + 10.0,
                 0.048,
-                [0.03, 0.05, 0.07, 0.72 * alpha],
+                bg_col,
             );
+            if entry.human_kill {
+                let border = [1.0, 0.74, 0.16, 0.95 * alpha];
+                push_hud_rect(fx_add_verts, mid_x - half_w, cy - 10.0, mid_x + half_w, cy - 8.5, 0.02, border);
+                push_hud_rect(fx_add_verts, mid_x - half_w, cy + 8.5, mid_x + half_w, cy + 10.0, 0.02, border);
+                push_hud_rect(fx_add_verts, mid_x - half_w, cy - 10.0, mid_x - half_w + 3.0, cy + 10.0, 0.02, border);
+                push_hud_rect(fx_add_verts, mid_x + half_w - 3.0, cy - 10.0, mid_x + half_w, cy + 10.0, 0.02, border);
+            }
             // Match the pixel HUD without relying on an installed emoji font.
             let text_x = if entry.headshot {
                 let left = (mid_x - (banner.chars().count() as f32 * 4.0 + 10.0)).round();
@@ -4321,7 +4346,7 @@ fn push_diamond_billboard(
 
 /// 3x5 compact bitmap glyphs for uppercase HUD badges like `"PRIMARY"`, `"HTNK"`, `"E1"`.
 fn glyph_3x5(ch: char) -> [u8; 5] {
-    match ch {
+    match ch.to_ascii_uppercase() {
         'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
         'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
         'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
@@ -4365,6 +4390,12 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '*' => [0b101, 0b010, 0b111, 0b010, 0b101],
         '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
         '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '[' => [0b110, 0b100, 0b100, 0b100, 0b110],
+        ']' => [0b011, 0b001, 0b001, 0b001, 0b011],
+        '|' => [0b010, 0b010, 0b010, 0b010, 0b010],
         _ => [0b000; 5],
     }
 }

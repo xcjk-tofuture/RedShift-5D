@@ -145,10 +145,28 @@ impl StartPhase {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct MidJoinHouseOption {
+    pub(crate) house: u8,
+    pub(crate) anchor_row: Option<u8>,
+    pub(crate) open_fps: u32,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct MidJoinStaging {
     pub(crate) match_id: String,
+    pub(crate) room_name: String,
     pub(crate) target_house: u8,
     pub(crate) reserved_names: Vec<String>,
+    pub(crate) houses: Vec<MidJoinHouseOption>,
+}
+
+impl MidJoinStaging {
+    pub(crate) fn house_for_anchor_row(&self, anchor_row: u8) -> Option<u8> {
+        self.houses
+            .iter()
+            .find(|h| h.open_fps > 0 && h.anchor_row == Some(anchor_row))
+            .map(|h| h.house)
+    }
 }
 
 pub(crate) struct NetworkSetupProtocol {

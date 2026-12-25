@@ -121,6 +121,7 @@ pub(crate) struct KillFeedEntry {
     pub points: i32,
     pub born: f64,
     pub headshot: bool,
+    pub human_kill: bool,
 }
 
 /// A shot queues an impulse. Its first frame stays on the accepted ray;

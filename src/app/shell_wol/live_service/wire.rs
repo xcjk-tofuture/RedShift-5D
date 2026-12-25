@@ -258,6 +258,8 @@ pub(super) struct MatchHouse {
     pub open_fps: u32,
     #[serde(default)]
     pub max_fps: u32,
+    #[serde(default)]
+    pub anchor_row: Option<u8>,
 }
 
 #[derive(Deserialize)]

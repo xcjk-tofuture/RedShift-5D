@@ -190,8 +190,12 @@ impl MultiplayerMidJoinSnapshot {
             });
         }
 
-        // Sanitize host-local transient state (OutList, local FPS input, UI queues).
+        // Sanitize host-local transient state (OutList, local FPS input, UI queues)
+        // and publish ScenarioSession.started (A8ED5C=1, serde-skipped) so Tag
+        // destructors (`delete_live_tag` / `adjust_tag_destructor_cursors` /
+        // `removed_allow_win_tag`) match the live host bit-for-bit.
         simulation.sanitize_local_state_after_mid_join_restore();
+        simulation.publish_scenario_started();
 
         // Configure this mid-joiner's local view identity.
         if simulation.crew_contains_source(local_mid_join.local_sim_sender) {

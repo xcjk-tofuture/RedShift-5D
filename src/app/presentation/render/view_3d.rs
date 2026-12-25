@@ -360,7 +360,7 @@ fn pilot_stride_clock(seconds: f64, id: u64) -> u32 {
     ((seconds * 11.0) as u32).wrapping_add((id as u32).wrapping_mul(7))
 }
 
-fn wall_clock_secs() -> f64 {
+pub(crate) fn wall_clock_secs() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
@@ -1574,6 +1574,7 @@ pub(super) fn render_3d_tactical_pass(
                     points: pts,
                     born: now_secs,
                     headshot: ev.headshot_kill,
+                    human_kill: false,
                 });
                 if cam.fps_kill_feed.len() > 5 {
                     cam.fps_kill_feed.remove(0);

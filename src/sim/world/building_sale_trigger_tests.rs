@@ -25,6 +25,10 @@ const TRIGGER: &str = "061FF03C";
 const WAYPOINT: (u16, u16) = (53, 69);
 
 fn campaign_scene(map_name: &str, remove_home: bool) -> HeadlessScenario {
+    campaign_scene_with_seed(map_name, remove_home, 0x44A1_EF)
+}
+
+fn campaign_scene_with_seed(map_name: &str, remove_home: bool, seed: u32) -> HeadlessScenario {
     let (root, mut assets) = crate::rules::retail_ini_fixture::retail_assets()
         .expect("run with RA2_DIR and VERA20K_REQUIRE_RETAIL_ASSETS=1");
     let mut map =
@@ -70,7 +74,7 @@ fn campaign_scene(map_name: &str, remove_home: bool) -> HeadlessScenario {
     let bounds = NativeStartBounds::from_map_header(&map.header).expect("ALL01 cell-array bounds");
     map.special_flags.resolve_campaign_defaults(None);
     let descriptor = ScenarioDescriptor {
-        seed: 0x44A1_EF,
+        seed,
         map_name: map_name.into(),
         theater: map.header.theater.clone(),
         rule_policy: crate::rules::rule_policy::RulePolicy::stock_campaign(),
@@ -517,5 +521,157 @@ fn stock_all02_hidden_player_flak_waits_for_discovery() {
             .current()
             .known(),
         Some(MissionType::Guard)
+    );
+}
+
+#[test]
+#[ignore = "physical retail ALL01 campaign mid-join snapshot determinism soak"]
+fn all01umd_mid_join_snapshot_matches_live_through_frame_5000() {
+    use crate::sim::command::{
+        CommandEnvelope, CrewRoleSwapAction, CrewRoleSwapRecord, MidJoinRecord,
+    };
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::snapshot::mid_join_snapshot::{
+        MidJoinLocalIdentity, MultiplayerMidJoinSnapshot, MultiplayerMidJoinSnapshotRef,
+    };
+    use crate::util::save_codec;
+
+    // Exact seed from user's ALL01UMD desync replay (replay_tick10106_1798224638.json).
+    let mut scene = campaign_scene_with_seed(MAP, false, 439_939_405);
+    let terrain_template = scene
+        .sim()
+        .resolved_terrain()
+        .expect("resolved terrain")
+        .clone();
+    let rules = scene.runtime.resources.rules.clone();
+    let terrain_speed = *scene.sim().terrain_speed_config();
+    let owner = scene.sim().session().current_house().expect("player house");
+    let player_name = Some(scene.sim().interner().resolve(owner).to_owned());
+
+    // Configure online campaign crew (Host = RTS on source 0), matching live WOL campaign.
+    scene.runtime.simulation.session.set_game_mode(ScenarioGameMode::Wol);
+    scene.runtime.simulation.session.install_shared_house_sources(vec![0], Some(0));
+    scene.runtime.simulation.session.install_network_timing(60);
+    scene.runtime.simulation.session.install_network_command_timing(
+        0,
+        std::num::NonZeroU8::new(1).unwrap(),
+        [0],
+    );
+    scene.runtime.simulation.install_campaign_crew(
+        owner,
+        &[false],
+        None,
+        crate::skirmish_launch::CoopOptions::default(),
+    );
+
+    let yield_record = CrewRoleSwapRecord {
+        house_id: 0,
+        frame: 1687,
+        target_house: 0,
+        action: CrewRoleSwapAction::YieldRtsToAi,
+    }
+    .encode()
+    .expect("encode YieldRtsToAi");
+    let mid_join_record = MidJoinRecord {
+        source: 65,
+        frame: 3505,
+        target_house: 0x80,
+        role: 1,
+    }
+    .encode()
+    .expect("encode MidJoin");
+
+    // Advance live host simulation to committed_frame = 2170 (binary_frame = 2171).
+    let snap_committed_frame: u32 = 2170;
+    while scene.sim().session().binary_frame() <= snap_committed_frame {
+        let f = scene.sim().session().binary_frame();
+        let cmds: Vec<CommandEnvelope> = if f == 1687 {
+            vec![CommandEnvelope::synchronized(yield_record.clone(), f as u64)]
+        } else {
+            Vec::new()
+        };
+        scene
+            .runtime
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("host frame before snapshot");
+    }
+    assert_eq!(scene.sim().session().binary_frame(), snap_committed_frame + 1);
+    assert!(
+        scene.sim().network_ai_operator(owner),
+        "YieldRtsToAi must have activated PlayerRts AI operator before snapshot"
+    );
+
+    let snap_ref = MultiplayerMidJoinSnapshotRef::capture(scene.sim(), snap_committed_frame)
+        .expect("capture mid-join snapshot");
+    let bytes = save_codec::serialize(&snap_ref).expect("serialize mid-join snapshot");
+    let decoded: MultiplayerMidJoinSnapshot =
+        save_codec::deserialize(&bytes).expect("deserialize mid-join snapshot");
+    let (restored_sim, _) = decoded
+        .restore_for_mid_join(
+            &rules,
+            Some(terrain_template),
+            terrain_speed,
+            MidJoinLocalIdentity {
+                local_sim_sender: 65,
+                target_house_index: 0,
+                fallback_followed_house: player_name,
+            },
+        )
+        .expect("restore mid-join snapshot");
+
+    let mut restored_rt = crate::sim::runtime::SimRuntime {
+        simulation: restored_sim,
+        resources: scene.runtime.resources.clone(),
+    };
+    assert!(
+        restored_rt.simulation.session().started(),
+        "mid-join snapshot restore must publish ScenarioSession.started"
+    );
+    assert_eq!(
+        scene.sim().state_hash(),
+        restored_rt.simulation.state_hash(),
+        "initial restored state_hash mismatch"
+    );
+
+    let target_frame: u32 = 5000;
+    while scene.sim().session().binary_frame() < target_frame {
+        let f = scene.sim().session().binary_frame();
+        let cmds: Vec<CommandEnvelope> = if f == 3505 {
+            vec![CommandEnvelope::synchronized(mid_join_record.clone(), f as u64)]
+        } else {
+            Vec::new()
+        };
+        scene
+            .runtime
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("host frame");
+        restored_rt
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("restored frame");
+        let h_live = scene.sim().state_hash();
+        let h_rest = restored_rt.simulation.state_hash();
+        if h_live != h_rest {
+            let live_owners = scene.sim().state_hash_owners();
+            let rest_owners = restored_rt.simulation.state_hash_owners();
+            let diffs: Vec<String> = live_owners
+                .iter()
+                .zip(rest_owners.iter())
+                .filter(|((_, a), (_, b))| a != b)
+                .map(|((k, a), (_, b))| format!("{k}: live={a:#018x} rest={b:#018x}"))
+                .collect();
+            panic!(
+                "DESYNC at binary_frame={} (after stepping frame {f}): live={h_live:#018x} rest={h_rest:#018x}\n  started: live={} rest={}\n  diffs:\n  {}",
+                scene.sim().session().binary_frame(),
+                scene.sim().session().started(),
+                restored_rt.simulation.session().started(),
+                diffs.join("\n  ")
+            );
+        }
+    }
+    println!(
+        "[ALL01UMD PASS] frames {}..{} bit-identical! final state_hash={:#018x}",
+        snap_committed_frame + 1,
+        target_frame,
+        scene.sim().state_hash()
     );
 }

@@ -63,7 +63,10 @@ pub(crate) fn render_multiplayer_setup(
     }
     let zoom_layout = ensure_zoom_texture(state, scale, !sliding);
     let heading = if view.mid_join_staging {
-        "对局进行中".to_owned()
+        match view.mid_join_room_name.as_deref() {
+            Some(name) if !name.is_empty() => format!("对局进行中 · {name}"),
+            _ => "对局进行中".to_owned(),
+        }
     } else {
         state.csf_label(view.page().title_key, view.page().title_key)
     };
