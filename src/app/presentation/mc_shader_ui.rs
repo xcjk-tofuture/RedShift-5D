@@ -90,39 +90,32 @@ fn set_live_control_norm(
 ) {
     let spec = &LIVE_CONTROLS[idx.min(LIVE_CONTROLS.len() - 1)];
     let v = spec.lo + (spec.hi - spec.lo) * norm.clamp(0.0, 1.0);
-    if idx == 10 {
+    {
         let env = world_3d.mc_env_mut();
-        env.terrain_relief = v;
+        match idx {
+            0 => env.core.cloud_density = v,
+            1 => env.core.cloud_height = v,
+            2 => env.core.cloud_speed = v,
+            3 => env.core.star_brightness = v,
+            4 => env.core.night_brightness = v,
+            5 => env.core.water_wave_freq = v,
+            6 => env.core.water_wave_amp = v,
+            7 => env.core.water_wave_speed = v,
+            8 => env.core.water_reflect_boost = v,
+            9 => env.core.water_caustics = v,
+            10 => env.terrain_relief = v,
+            11 => env.core.exposure = v,
+            12 => env.core.saturation = v,
+            13 => env.core.contrast = v,
+            14 => env.core.sharpen_strength = v,
+            15 => env.core.bloom_strength = v,
+            16 => env.core.light_shaft_strength = v,
+            _ => env.core.fog_density = v,
+        }
         env.sanitize();
-        return;
     }
-    let p = world_3d.active_mc_shaderpack_mut();
-    match idx {
-        0 => p.cloud_density = v,
-        1 => p.cloud_height = v,
-        2 => p.cloud_speed = v,
-        3 => p.star_brightness = v,
-        4 => p.night_brightness = v,
-        5 => p.water_wave_freq = v,
-        6 => p.water_wave_amp = v,
-        7 => p.water_wave_speed = v,
-        8 => p.water_reflect_boost = v,
-        9 => p.water_caustics = v,
-        11 => p.exposure = v,
-        12 => p.saturation = v,
-        13 => p.contrast = v,
-        14 => p.sharpen_strength = v,
-        15 => {
-            p.bloom_enabled = v > 0.01;
-            p.bloom_strength = v;
-        }
-        16 => {
-            p.light_shafts_enabled = v > 0.01;
-            p.light_shaft_strength = v;
-        }
-        _ => p.fog_density = v,
-    }
-    p.sanitize();
+    let core = world_3d.mc_env().core;
+    core.apply_to_pack(world_3d.active_mc_shaderpack_mut());
 }
 
 fn live_iris_entries(ip: &crate::render::iris_pack::IrisPack) -> Vec<String> {

@@ -194,6 +194,108 @@ pub struct McCelestialState {
     pub fog_tint: [f32; 3],
 }
 
+/// Shared "核心画面" (Core Visual) slider baseline kept identical across ALL shaderpacks
+/// so switching between packs compares each pack's authentic sky/cloud/water/star/shadow/tonemap
+/// qualities on an exact apples-to-apples footing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McCoreVisualControls {
+    pub cloud_density: f32,
+    pub cloud_height: f32,
+    pub cloud_speed: f32,
+    pub star_brightness: f32,
+    pub night_brightness: f32,
+    pub water_wave_freq: f32,
+    pub water_wave_amp: f32,
+    pub water_wave_speed: f32,
+    pub water_reflect_boost: f32,
+    pub water_caustics: f32,
+    pub exposure: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub sharpen_strength: f32,
+    pub bloom_strength: f32,
+    pub light_shaft_strength: f32,
+    pub fog_density: f32,
+}
+
+impl Default for McCoreVisualControls {
+    fn default() -> Self {
+        Self {
+            cloud_density: 0.55,
+            cloud_height: 1.00,
+            cloud_speed: 1.00,
+            star_brightness: 1.00,
+            night_brightness: 1.00,
+            water_wave_freq: 1.00,
+            water_wave_amp: 1.00,
+            water_wave_speed: 1.00,
+            water_reflect_boost: 1.40,
+            water_caustics: 1.00,
+            exposure: 1.12,
+            saturation: 1.08,
+            contrast: 1.06,
+            sharpen_strength: 0.30,
+            bloom_strength: 0.20,
+            light_shaft_strength: 0.18,
+            fog_density: 0.08,
+        }
+    }
+}
+
+impl McCoreVisualControls {
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        let f = |v: f32, def: f32| if v.is_finite() { v } else { def };
+        self.cloud_density = f(self.cloud_density, d.cloud_density).clamp(0.0, 1.0);
+        self.cloud_height = f(self.cloud_height, d.cloud_height).clamp(0.5, 2.0);
+        self.cloud_speed = f(self.cloud_speed, d.cloud_speed).clamp(0.0, 2.5);
+        self.star_brightness = f(self.star_brightness, d.star_brightness).clamp(0.0, 2.0);
+        self.night_brightness = f(self.night_brightness, d.night_brightness).clamp(0.4, 2.0);
+        self.water_wave_freq = f(self.water_wave_freq, d.water_wave_freq).clamp(0.35, 2.8);
+        self.water_wave_amp = f(self.water_wave_amp, d.water_wave_amp).clamp(0.2, 2.4);
+        self.water_wave_speed = f(self.water_wave_speed, d.water_wave_speed).clamp(0.2, 2.6);
+        self.water_reflect_boost = f(self.water_reflect_boost, d.water_reflect_boost).clamp(0.5, 2.0);
+        self.water_caustics = f(self.water_caustics, d.water_caustics).clamp(0.0, 2.5);
+        self.exposure = f(self.exposure, d.exposure).clamp(0.45, 2.0);
+        self.saturation = f(self.saturation, d.saturation).clamp(0.4, 1.8);
+        self.contrast = f(self.contrast, d.contrast).clamp(0.65, 1.65);
+        self.sharpen_strength = f(self.sharpen_strength, d.sharpen_strength).clamp(0.0, 0.65);
+        self.bloom_strength = f(self.bloom_strength, d.bloom_strength).clamp(0.0, 0.65);
+        self.light_shaft_strength = f(self.light_shaft_strength, d.light_shaft_strength).clamp(0.0, 0.55);
+        self.fog_density = f(self.fog_density, d.fog_density).clamp(0.0, 0.35);
+    }
+
+    /// Apply the shared core visual sliders onto `pack` while preserving every pack-authentic
+    /// GLSL-extracted trait (sky/horizon/night/dusk palettes, cloud blockiness/cirrus/thickness,
+    /// water tint/absorption/foam/stylize/sharpness, star density/size/color/galaxy/aurora,
+    /// shadow map res/softness/cloud shadows, and tonemap curve).
+    pub fn apply_to_pack(&self, pack: &mut McShaderpackConfig) {
+        if !pack.enabled {
+            return;
+        }
+        pack.cloud_density = self.cloud_density;
+        pack.cloud_height = self.cloud_height;
+        pack.cloud_speed = self.cloud_speed;
+        pack.star_brightness = self.star_brightness;
+        pack.night_brightness = self.night_brightness;
+        pack.water_wave_freq = self.water_wave_freq;
+        pack.water_wave_amp = self.water_wave_amp;
+        pack.water_wave_speed = self.water_wave_speed;
+        pack.water_reflect_boost = self.water_reflect_boost;
+        pack.water_caustics = self.water_caustics;
+        pack.exposure = self.exposure;
+        pack.saturation = self.saturation;
+        pack.contrast = self.contrast;
+        pack.sharpen_strength = self.sharpen_strength;
+        pack.bloom_enabled = self.bloom_strength > 0.01;
+        pack.bloom_strength = self.bloom_strength;
+        pack.light_shafts_enabled = self.light_shaft_strength > 0.01;
+        pack.light_shaft_strength = self.light_shaft_strength;
+        pack.fog_density = self.fog_density;
+        pack.sanitize();
+    }
+}
+
 /// Shared world environment state (persists across shaderpack switches, just like
 /// Minecraft Iris/OptiFine & Blender world lighting rigs).
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +318,8 @@ pub struct McEnvironmentState {
     pub meteor_enabled: bool,
     /// Procedural terrain micro-relief & grass/cliff bump strength (`0.0..=1.5`).
     pub terrain_relief: f32,
+    /// Unified "核心画面" sliders shared across every shaderpack for direct apples-to-apples comparison.
+    pub core: McCoreVisualControls,
     last_advance_secs: Option<f64>,
 }
 
@@ -232,7 +336,8 @@ impl Default for McEnvironmentState {
             aurora_strength: 0.0,
             milkyway_strength: 0.35,
             meteor_enabled: false,
-            terrain_relief: 0.45,
+            terrain_relief: 0.50,
+            core: McCoreVisualControls::default(),
             last_advance_secs: None,
         }
     }
@@ -247,7 +352,8 @@ impl McEnvironmentState {
         self.puddle_strength = finite(self.puddle_strength, 0.88).clamp(0.0, 1.0);
         self.aurora_strength = finite(self.aurora_strength, 0.85).clamp(0.0, 1.0);
         self.milkyway_strength = finite(self.milkyway_strength, 0.90).clamp(0.0, 1.0);
-        self.terrain_relief = finite(self.terrain_relief, 0.95).clamp(0.0, 1.5);
+        self.terrain_relief = finite(self.terrain_relief, 0.50).clamp(0.0, 1.5);
+        self.core.sanitize();
     }
 
     pub fn phase(&self) -> McTimePhase {
@@ -2228,6 +2334,16 @@ impl McShaderpackStore {
 
     pub fn reset_env(&mut self) {
         self.env = McEnvironmentState::default();
+        self.apply_shared_core_to_all();
+    }
+
+    /// Keep all loaded shaderpacks aligned to the exact same "核心画面" slider baseline
+    /// so switching packs compares their real GLSL sky/cloud/water/star/shadow traits fairly.
+    pub fn apply_shared_core_to_all(&mut self) {
+        let core = self.env.core;
+        for p in &mut self.packs {
+            core.apply_to_pack(p);
+        }
     }
 
     pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
@@ -2264,14 +2380,17 @@ impl McShaderpackStore {
         self.active()
     }
 
-    /// Pull the currently selected real Iris pack's options into the live `McShaderpackConfig`.
+    /// Pull the currently selected real Iris pack's options into the live `McShaderpackConfig`,
+    /// then re-apply the shared "核心画面" slider baseline so switching packs never jumps slider values.
     pub fn sync_active_iris(&mut self) {
+        let core = self.env.core;
         let Some(p) = self.packs.get_mut(self.active_index) else {
             return;
         };
         if let Some(ip) = self.iris_packs.get(&p.id) {
             p.sync_from_iris(ip);
         }
+        core.apply_to_pack(p);
     }
 
     pub fn reset_active(&mut self) {
@@ -2363,6 +2482,7 @@ impl McShaderpackStore {
         }
         self.packs = packs;
         self.iris_packs = iris_packs;
+        self.apply_shared_core_to_all();
         self.active_index = self
             .packs
             .iter()
@@ -3006,5 +3126,25 @@ mod tests {
         env.advance(10.0);
         env.advance(10.2);
         assert!(env.time_of_day_hours < 1.0);
+    }
+
+    #[test]
+    fn shared_core_visual_controls_stay_identical_across_pack_switches() {
+        let dir = Path::new(r"F:\Vera20k3DAssets\shaderpacks");
+        if !dir.is_dir() {
+            return;
+        }
+        let mut store = McShaderpackStore::new(vec![dir.to_path_buf()]);
+        assert!(store.packs().len() > 2);
+        store.env_mut().core.exposure = 1.33;
+        store.env_mut().core.cloud_density = 0.72;
+        store.env_mut().core.fog_density = 0.14;
+        store.apply_shared_core_to_all();
+        for idx in 1..store.packs().len() {
+            let p = store.select_index(idx);
+            assert!((p.exposure - 1.33).abs() < 1e-4, "{} exposure diverged", p.display_name);
+            assert!((p.cloud_density - 0.72).abs() < 1e-4, "{} cloud_density diverged", p.display_name);
+            assert!((p.fog_density - 0.14).abs() < 1e-4, "{} fog_density diverged", p.display_name);
+        }
     }
 }
