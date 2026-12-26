@@ -528,7 +528,8 @@ pub(crate) fn ini_from_file_bytes(bytes: Cow<'_, [u8]>) -> Result<IniFile, MapEr
         let archive = MixArchive::from_bytes(bytes.into_owned())?;
         pick_map_ini(&archive, false)
     } else {
-        Ok(IniFile::from_bytes(&bytes)?)
+        let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        Ok(IniFile::from_bytes(stripped)?)
     }
 }
 
@@ -632,7 +633,8 @@ fn pick_map_ini(archive: &MixArchive, transferred: bool) -> Result<IniFile, MapE
         if transferred {
             validate_transfer_text(data)?;
         }
-        match IniFile::from_bytes(data) {
+        let ini_bytes = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+        match IniFile::from_bytes(ini_bytes) {
             Ok(ini) => match ini.section("Map").map(|map| map.name == "Map") {
                 Some(_) if !transferred => return Ok(ini),
                 Some(exact_name) => {

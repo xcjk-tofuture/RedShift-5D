@@ -169,6 +169,54 @@ fn fps_elite_tesla_hits_launch_two_real_fragments_from_the_victim() {
 }
 
 #[test]
+fn fps_ifv_keeps_the_selected_gunner_weapon_in_flight() {
+    let (mut sim, rules, _) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=FV\n[FV]\nStrength=200\nSpeed=6\nGunner=yes\nPassengers=1\nSizeLimit=2\n\
+         TurretCount=4\nWeaponCount=17\nWeapon8=CRNuke\nWeapon17=CRMissileLauncher\nWeapon1=HoverMissile\nWeapon2=RepairBullet\n\
+         Weapon3=CRM60\nWeapon4=CRFlakGuyGun\nWeapon5=CRMP5\nWeapon6=AWPE\nWeapon7=CRElectricBolt\n\
+         [InfantryTypes]\n2=E1\n[E1]\nStrength=100\nSpeed=4\nSize=1\nIFVMode=2\n\
+         [HoverMissile]\nDamage=25\nROF=20\nRange=6\nProjectile=AAHeatSeeker2\nWarhead=SA\n\
+         [CRM60]\nDamage=25\nROF=20\nRange=6\nProjectile=InvisibleLow\nWarhead=SA\n\
+         [CRElectricBolt]\nDamage=60\nROF=20\nRange=6\nProjectile=InvisibleLow\nIsElectricBolt=yes\nWarhead=SA\n\
+         [CRMissileLauncher]\nDamage=30\nROF=20\nRange=6\nProjectile=AAHeatSeeker2\nWarhead=SA\nBurst=2\n\
+         [CRNuke]\nDamage=200\nROF=15\nWarhead=SA\nRadLevel=500\nSuicide=yes\n\
+         [AWPE]\nDamage=125\nRange=10\nWarhead=SA\nProjectile=InvisibleLow\n\
+         [CRFlakGuyGun]\nDamage=25\nRange=6\nProjectile=FlakTProj\nWarhead=SA\n\
+         [CRMP5]\nDamage=125\nRange=6\nProjectile=InvisibleLow\nWarhead=SA\n\
+         [RepairBullet]\nDamage=-50\nRange=4\nProjectile=InvisibleLow\nWarhead=SA\n\
+         [Projectiles]\n0=InvisibleLow\n1=AAHeatSeeker2\n2=FlakTProj\n[InvisibleLow]\nInviso=yes\n\
+         [AAHeatSeeker2]\nROT=60\n[FlakTProj]\nFlakScatter=yes\n",
+    );
+    let owner = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(owner, 0, None, true, 0, 10));
+    let fv = sim.spawn_object("FV", owner, 10, 10, 0, &rules).unwrap();
+    let gi = sim.spawn_object("E1", owner, 11, 10, 0, &rules).unwrap();
+    assert_eq!(sim.fps_gunner_shot(fv, &rules), Some(GunnerShot::Missile));
+    assert!(crate::sim::passenger::board_passenger(&mut sim, &rules, gi, fv,
+        crate::sim::passenger::BoardingArm::InfantryTransport, None, &mut FrameEffects::default()));
+    sim.set_fps_controlled_entity(Some(fv));
+    assert!(sim.spawn_fps_bullet(fv, [10.5,0.5,10.5], [1.,0.,0.], &rules, [1.;3], true).is_some());
+    assert_eq!(sim.fps_bullets.len(), 1);
+    let rifle = sim.fps_bullets.pop().unwrap();
+    assert_eq!(rifle.projectile_name, "InvisibleLow");
+    assert!(!rifle.is_beam && !rifle.is_explosive && rifle.homing_turn_rad == 0.);
+    for (slot, kind) in [(1, GunnerShot::Repair), (3, GunnerShot::Flak),
+        (4, GunnerShot::Rifle), (5, GunnerShot::Sniper), (6, GunnerShot::Tesla), (0, GunnerShot::Missile)] {
+        sim.substrate.entities.get_mut(fv).unwrap().set_gunner_weapon(slot, rules.object("FV").unwrap(), rules.ares());
+        assert_eq!(sim.fps_gunner_shot(fv, &rules), Some(kind));
+    }
+    assert_eq!(rifle.gunner, Some(GunnerShot::Rifle));
+    sim.substrate.entities.get_mut(fv).unwrap().set_gunner_weapon(16, rules.object("FV").unwrap(), rules.ares());
+    sim.fps_fire_cooldown_ticks = 0;
+    assert!(sim.spawn_fps_bullet(fv, [10.5,0.5,10.5], [1.,0.,0.], &rules, [1.;3], false).is_some());
+    assert_eq!(sim.fps_bullets.len(), 2);
+    assert!(sim.fps_bullets.iter().all(|b| b.gunner == Some(GunnerShot::Missile) && b.damage == 30));
+    sim.substrate.entities.get_mut(fv).unwrap().set_gunner_weapon(7, rules.object("FV").unwrap(), rules.ares());
+    assert_eq!(sim.fps_gunner_shot(fv, &rules), Some(GunnerShot::Heavy));
+    assert_eq!(fps_specials_b::fps_click_action(&sim, fv, None, &rules), fps_specials_b::FpsClickAction::Suicide);
+}
+
+#[test]
 fn fps_racks_use_distinct_ports_and_elite_followup_without_an_extra_trigger() {
     let Some(retail) = crate::rules::retail_ini_fixture::retail_battle_rules() else { return };
     let rules = &retail.rules;
@@ -353,6 +401,90 @@ fn drive_east(sim: &mut Simulation, speed: f32) {
     let frame = sim.session.binary_frame();
     sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0x4000, frame);
     sim.set_fps_direct_move(Some((speed, 0.0, 0x4000)));
+}
+
+#[test]
+fn fps_solo_hull_modes_preserve_manual_turns_and_scale_travel() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let id = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(id));
+    let step = |s: &mut Simulation, forward: f32, right: f32| {
+        s.set_fps_direct_move(Some((right, -forward, 0)));
+        s.step_fps_direct_control(Some(&rules), Some(&registry));
+        let unit = s.entities().get(id).unwrap();
+        (unit.body_facing.current(0), crate::sim::movement::ground_pose::position_world_xy(&unit.position))
+    };
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0x4000, 0);
+    let (idle, start) = step(&mut sim, 0., 0.);
+    let (normal, _) = step(&mut sim, 0., 1.);
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(idle, 0);
+    sim.set_fps_drive_options(100, 200, 0, 200, 1);
+    let (straight, moved) = step(&mut sim, 1., 0.);
+    assert_eq!(straight, idle, "traditional W follows the hull, not the north-facing camera");
+    assert_eq!(moved, [start[0] + 30, start[1]]);
+    sim.set_fps_drive_options(100, 100, 0, 200, 2);
+    let (turned, at) = step(&mut sim, 0., 1.);
+    assert_eq!(turned - idle, 2 * (normal - idle), "D wins over mouse aim");
+    assert_eq!(at, moved);
+    assert_eq!(step(&mut sim, 0., 0.), (idle, moved), "mouse steers even at rest");
+    sim.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+    assert_eq!(step(&mut sim, 0., 0.), (idle, moved), "local steering must not enter lockstep");
+}
+
+#[test]
+fn fps_solo_car_requires_throttle_and_directional_mode_accepts_strafe() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let id = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    sim.set_fps_controlled_entity(Some(id));
+    sim.substrate.entities.get_mut(id).unwrap().body_facing.snap(0, 0);
+    let step = |s: &mut Simulation, mode, forward: f32| {
+        s.set_fps_drive_options(100, 100, 0, 100, mode);
+        s.set_fps_direct_move(Some((0.7, -forward, 0)));
+        s.step_fps_direct_control(Some(&rules), Some(&registry));
+        let tank = s.entities().get(id).unwrap();
+        (tank.body_facing.current(0), crate::sim::movement::ground_pose::position_world_xy(&tank.position))
+    };
+    let parked = crate::sim::movement::ground_pose::position_world_xy(
+        &sim.entities().get(id).unwrap().position,
+    );
+    let (idle, start) = step(&mut sim, 3, 0.);
+    assert_eq!(start, parked);
+    assert_eq!(idle, 0);
+    let (right, forward) = step(&mut sim, 3, 0.7);
+    assert!(right > 0 && right < 0x4000);
+    let (reversed, before) = step(&mut sim, 3, -0.7);
+    assert_eq!(reversed, idle);
+    let (_, after) = step(&mut sim, 4, 0.);
+    assert!(after[0] > before[0] && after[1] == before[1]);
+    // The forward and reverse steps travel at different headings.
+    assert!(forward[1] < start[1] && before[1] > forward[1]);
+}
+
+#[test]
+fn fps_solo_damage_is_limited_to_the_controlled_actor_and_offline_play() {
+    let (mut sim, rules, registry) = fps_shore_fixture();
+    let pilot = sim.spawn_object("MTNK", "Americans", 12, 12, 0, &rules).unwrap();
+    let enemy = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        enemy, 1, None, false, 0, 20,
+    ));
+    let target = sim.spawn_object("MTNK", "Russians", 16, 12, 0, &rules).unwrap();
+    let warhead = sim.interner.intern("SA");
+    let hit = |s: &mut Simulation, from: u64, to: u64| {
+        let hp = s.entities().get(to).unwrap().health.current();
+        s.apply_fps_entity_damage(to, 40, from, None, warhead, &rules, Some(&registry), &mut FrameEffects::default());
+        hp - s.entities().get(to).unwrap().health.current()
+    };
+    sim.set_fps_drive_options(200, 100, 50, 100, 0);
+    sim.set_fps_controlled_entity(Some(pilot));
+    assert_eq!(hit(&mut sim, pilot, target), 80);
+    assert_eq!(hit(&mut sim, target, pilot), 20);
+    sim.set_fps_controlled_entity(None);
+    assert_eq!(hit(&mut sim, pilot, target), 40);
+    sim.set_fps_controlled_entity(Some(pilot));
+    sim.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+    assert_eq!(hit(&mut sim, pilot, target), 40);
+    assert_eq!(hit(&mut sim, target, pilot), 40);
 }
 
 #[test]
@@ -1155,6 +1287,57 @@ fn fps_tank_crushes_enemy_infantry_and_blocks_clipping_into_noncrushable_tank() 
 }
 
 #[test]
+fn fps_headshot_uses_first_contact_and_only_marks_lethal_direct_hits() {
+    let (mut world, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nSpeed=6\nPrimary=Cannon\n\
+         [Cannon]\nDamage=40\nROF=15\nRange=10\nProjectile=Shell\nWarhead=SA\n\
+         [Projectiles]\n0=Shell\n[Shell]\nImage=120MM\n",
+    );
+    for (index, name) in ["Americans", "Russians"].into_iter().enumerate() {
+        let house = world.interner.intern(name);
+        world.houses.register(crate::sim::house_state::HouseState::new(
+            house, index as i32, None, index == 0, 0, 10,
+        ));
+    }
+    let shooter = world.spawn_object("MTNK", "Americans", 10, 10, 0, &rules).unwrap();
+    let victim = world.spawn_object("ENGINEER", "Russians", 12, 10, 0, &rules).unwrap();
+    world.substrate.entities.get_mut(victim).unwrap().position.put_world_xy([12 * 256 + 128, 10 * 256 + 128]);
+    world.update_fps_entity_local_bounds(&[(victim, [-0.3, 0., -0.3], [0.3, 1.4, 0.3])]);
+    world.set_fps_controlled_entity(Some(shooter));
+    let fire = |mut sim: Simulation, height: f32, offset: f32, beam: bool| {
+        assert!(sim.spawn_fps_bullet(shooter, [10.5, height, 10.5 + offset],
+            [1., 0., 0.], &rules, [1.; 3], beam).is_some());
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+        let hit = sim.fps_impact_events().iter().find(|e| e.target_id == Some(victim)).unwrap();
+        (hit.damage_dealt, hit.headshot_kill)
+    };
+    assert_eq!(fire(world.clone(), 1.2, 0., false), (40, false));
+    world.set_fps_headshots(true, 150);
+    assert_eq!(fire(world.clone(), 1.2, 0., false), (60, false));
+    world.set_fps_headshots(true, 200);
+    assert_eq!(fire(world.clone(), 0.65, 0., false), (40, false));
+    assert_eq!(fire(world.clone(), 1.2, 0.28, false), (40, false));
+    assert_eq!(fire(world.clone(), 1.2, 0., true), (40, false));
+    assert!(fire(world.clone(), 1.2, 0., false).1);
+    world.session.set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Lan);
+    assert_eq!(fire(world, 1.2, 0., false), (40, false));
+}
+
+#[test]
+fn fps_headshot_prone_volume_follows_the_front_of_the_pose() {
+    let bounds = ([-0.5, 0., -0.2], [0.5, 0.35, 0.2]);
+    let shot = |x, facing| infantry_head_contact(
+        [x, 0.21, -1.], [0., 0., 2.], 0.4, bounds, Some([facing, 0.]),
+    );
+    assert!(shot(0.33, 1.));
+    assert!(!shot(0.33, -1.));
+    assert!(!shot(0., 1.));
+    // The first step can stop just inside the outside face of the target.
+    let bounds = ([2.96, 0., -0.3], [3.56, 1.4, 0.3]);
+    assert!(infantry_head_contact([0., 1.2, 0.], [3., 0., 0.], 2.96 / 3., bounds, None));
+}
+
+#[test]
 fn fps_bullet_uses_synced_model_local_bounds() {
     let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
         "[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\nCost=900\nSpeed=6\nPrimary=Cannon105\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n[BuildingTypes]\n0=TOWER\n[TOWER]\nStrength=200\nCost=500\n[Cannon105]\nDamage=100\nROF=10\nRange=12\nWarhead=AP\nProjectile=CannonProj\n[AP]\nVerses=100%,100%,100%,100%,100%\n[CannonProj]\nImage=120MM\n",
@@ -1783,6 +1966,249 @@ fn campaign_rally_gathers_all_combat_units_and_respects_manual_claims() {
         "all 10 combat units should rally in Campaign mode"
     );
 }
+
+#[test]
+fn fps_kirov_bomb_ground_hit_splashes_area_and_3star_elite() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[AircraftTypes]\n0=ZEP\n\
+         [ZEP]\nStrength=2000\nSpeed=5\nPrimary=BlimpBomb\nElitePrimary=BlimpBombE\nConsideredAircraft=yes\nBalloonHover=yes\nLocomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nStrength=300\nArmor=heavy\nSpeed=6\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [BlimpBomb]\nDamage=250\nROF=50\nRange=1.5\nProjectile=BlimpBombP\nSpeed=20\nWarhead=BlimpHE\n\
+         [BlimpBombE]\nDamage=250\nROF=50\nRange=1.5\nProjectile=BlimpBombP\nSpeed=20\nWarhead=KTSTLEXP\n\
+         [BlimpBombP]\nVertical=yes\nDropping=yes\n\
+         [Warheads]\n2=BlimpHE\n3=KTSTLEXP\n\
+         [BlimpHE]\nCellSpread=2\nPercentAtMax=.5\nVerses=100%,100%,100%,70%,35%,35%,85%,75%,50%,100%,100%\n\
+         [KTSTLEXP]\nCellSpread=2\nPercentAtMax=.5\nVerses=100%,100%,100%,70%,35%,35%,85%,75%,50%,100%,100%\n",
+    );
+    let sov = sim.interner.intern("Russians");
+    let us = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(sov, 1, None, true, 0, 10));
+    sim.houses.register(crate::sim::house_state::HouseState::new(us, 0, None, false, 0, 10));
+
+    let zep = sim
+        .spawn_object_with_overlay_registry("ZEP", "Russians", 12, 12, 0, &rules, &registry)
+        .expect("spawn ZEP");
+    // Place 2 enemy tanks nearby on the ground around (12, 12) so the bomb hits EMPTY ground at (12.5, 0, 12.5)
+    let tank_near = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 13, 12, 0, &rules, &registry)
+        .expect("spawn near MTNK");
+    let tank_side = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 12, 13, 0, &rules, &registry)
+        .expect("spawn side MTNK");
+
+    sim.set_fps_controlled_entity(Some(zep));
+    sim.fps_fire_cooldown_ticks = 0;
+    assert!(sim
+        .spawn_fps_bullet(
+            zep,
+            [12.5, 2.2, 12.5],
+            [0.0, -1.0, 0.0],
+            &rules,
+            [1.0, 0.7, 0.2],
+            false,
+        )
+        .is_some());
+    for _ in 0..35 {
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+    }
+    let hp_near = sim.substrate.entities.get(tank_near).unwrap().health.current();
+    let hp_side = sim.substrate.entities.get(tank_side).unwrap().health.current();
+    assert!(
+        hp_near < 300 && hp_side < 300,
+        "Kirov bomb ground hit MUST splash nearby enemy tanks (near={hp_near}, side={hp_side})"
+    );
+}
+
+#[test]
+fn fps_deployed_ggi_0star_and_3star_elite_missiles_reliably_hit_and_damage() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[InfantryTypes]\n0=GGI\n\
+         [GGI]\nStrength=100\nSpeed=3\nPrimary=M60\nSecondary=MissileLauncher\nElitePrimary=M60E\nEliteSecondary=MissileLauncherE\nDeployer=yes\nDeployFire=yes\nLocomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n\
+         [VehicleTypes]\n0=MTNK\n\
+         [MTNK]\nStrength=400\nArmor=heavy\nSpeed=6\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [M60]\nDamage=15\nROF=20\nRange=6\nWarhead=SA\nProjectile=InvisibleLow\n\
+         [M60E]\nDamage=25\nROF=15\nRange=6\nWarhead=SA\nProjectile=InvisibleLow\n\
+         [MissileLauncher]\nDamage=40\nROF=40\nRange=8\nSpeed=30\nWarhead=GUARDWH\nProjectile=AAHeatSeeker2\n\
+         [MissileLauncherE]\nDamage=50\nROF=20\nRange=8\nSpeed=40\nWarhead=GUARDWH\nProjectile=AAHeatSeeker2\n\
+         [InvisibleLow]\nInviso=yes\n\
+         [AAHeatSeeker2]\nAA=yes\nAG=yes\nROT=60\nImage=DRAGON\nSubjectToWalls=no\n\
+         [Warheads]\n2=GUARDWH\n\
+         [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [GUARDWH]\nCellSpread=.5\nPercentAtMax=.5\nVerses=20%,20%,20%,100%,50%,100%,10%,10%,10%,100%,100%\n",
+    );
+    let us = sim.interner.intern("Americans");
+    let sov = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(us, 0, None, true, 0, 10));
+    sim.houses.register(crate::sim::house_state::HouseState::new(sov, 1, None, false, 0, 10));
+
+    let ggi = sim
+        .spawn_object_with_overlay_registry("GGI", "Americans", 10, 10, 0, &rules, &registry)
+        .expect("spawn GGI");
+    sim.substrate
+        .entities
+        .get_mut(ggi)
+        .unwrap()
+        .mission_leaf
+        .set_infantry_doing_verified(28)
+        .unwrap();
+    sim.set_fps_controlled_entity(Some(ggi));
+
+    // Place enemy tank near max range (7.8 cells away, right where curving flare previously caused misses!)
+    let tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Russians", 18, 10, 0, &rules, &registry)
+        .expect("spawn MTNK");
+
+    // 1. 0-star deployed GGI shot with aim_world_hint + target_id
+    sim.fps_fire_cooldown_ticks = 0;
+    sim.set_fps_aim_world_hint(Some([18.5, 0.5, 10.5]));
+    assert!(sim
+        .spawn_fps_bullet_with_target(
+            ggi,
+            Some(tank),
+            [10.5, 0.5, 10.5],
+            [1.0, 0.0, 0.0],
+            &rules,
+            [1.0, 0.65, 0.25],
+            false,
+        )
+        .is_some());
+    for _ in 0..80 {
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+    }
+    let hp_after_rookie = sim.substrate.entities.get(tank).unwrap().health.current();
+    assert!(
+        hp_after_rookie < 400,
+        "0-star deployed GGI missile near max range MUST hit and damage enemy tank (hp={hp_after_rookie})"
+    );
+
+    // 2. Promote GGI to 3-star Elite (`MissileLauncherE`, Speed=40) and fire while target is moving!
+    sim.substrate
+        .entities
+        .get_mut(ggi)
+        .unwrap()
+        .veterancy
+        .set_elite();
+    let hp_before_elite = sim.substrate.entities.get(tank).unwrap().health.current();
+    sim.fps_fire_cooldown_ticks = 0;
+    sim.set_fps_aim_world_hint(Some([18.5, 0.5, 10.5]));
+    assert!(sim
+        .spawn_fps_bullet_with_target(
+            ggi,
+            Some(tank),
+            [10.5, 0.5, 10.5],
+            [1.0, 0.0, 0.0],
+            &rules,
+            [1.0, 0.65, 0.25],
+            false,
+        )
+        .is_some());
+    // Move the target 1.2 cells sideways mid-flight so homing lock is genuinely exercised!
+    for step in 0..80 {
+        if step == 4 {
+            if let Some(t_ent) = sim.substrate.entities.get_mut(tank) {
+                t_ent.position.put_world_xy([18 * 256 + 128, 11 * 256 + 180]);
+            }
+        }
+        sim.step_fps_bullets(&rules, Some(&registry), &mut FrameEffects::default());
+    }
+    let hp_after_elite = sim.substrate.entities.get(tank).unwrap().health.current();
+    assert!(
+        hp_after_elite < hp_before_elite,
+        "3-star Elite deployed GGI missile MUST track & damage moving enemy tank (before={hp_before_elite}, after={hp_after_elite})"
+    );
+}
+
+#[test]
+fn dreadnought_3star_elite_preserves_dmislewh_and_splashes_3_cells() {
+    let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+        "[General]\nDMislType=DMISL\nDMislDamage=300\nDMislEliteDamage=600\nDMislPauseFrames=1\nDMislTiltFrames=1\nDMislBodyLength=128\n\
+         [CombatDamage]\nDMislWarhead=DMISLWH\nDMislEliteWarhead=DMISLEWH\n\
+         [VehicleTypes]\n0=DRED\n1=MTNK\n\
+         [AircraftTypes]\n0=DMISL\n\
+         [DRED]\nStrength=800\nArmor=heavy\nSpeed=4\nPrimary=DredLauncher\nSpawns=DMISL\nSpawnsNumber=2\nSpawnRegenRate=80\nNaval=yes\nLocomotor={2BEA74E1-7CCA-11d3-BE14-00104B62A16C}\n\
+         [DMISL]\nStrength=50\nArmor=special_2\nSpeed=18\nSpawned=yes\nMissileSpawn=yes\nAmmo=1\nLocomotor={B7B49766-E576-11d3-9BD9-00104B972FE8}\n\
+         [MTNK]\nStrength=1000\nArmor=heavy\nSpeed=6\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+         [DredLauncher]\nDamage=50\nROF=50\nBurst=2\nRange=25\nSpawner=yes\nProjectile=InvisibleHigh\nWarhead=Special\n\
+         [InvisibleHigh]\nInviso=yes\n\
+         [Warheads]\n2=DMISLWH\n3=DMISLEWH\n\
+         [DMISLWH]\nCellSpread=1.5\nPercentAtMax=.25\nVerses=100%,90%,80%,100%,80%,80%,85%,65%,28%,80%,0%\n\
+         [DMISLEWH]\nCellSpread=3\nPercentAtMax=.5\nVerses=100%,90%,80%,100%,80%,80%,85%,65%,28%,80%,0%\n",
+    );
+    let sov = sim.interner.intern("Russians");
+    let us = sim.interner.intern("Americans");
+    sim.houses.register(crate::sim::house_state::HouseState::new(sov, 1, None, true, 0, 10));
+    sim.houses.register(crate::sim::house_state::HouseState::new(us, 0, None, false, 0, 10));
+
+    let dred = sim
+        .spawn_object_with_overlay_registry("DRED", "Russians", 6, 12, 0, &rules, &registry)
+        .expect("spawn DRED");
+    sim.substrate
+        .entities
+        .get_mut(dred)
+        .unwrap()
+        .veterancy
+        .set_elite();
+    sim.set_fps_controlled_entity(Some(dred));
+
+    let dmisl = sim
+        .spawn_object_with_overlay_registry("DMISL", "Russians", 16, 12, 0, &rules, &registry)
+        .expect("spawn DMISL");
+    sim.substrate
+        .entities
+        .get_mut(dmisl)
+        .unwrap()
+        .seldom
+        .spawn_owner_id
+        .set_for_test(Some(dred));
+
+    // Enemy tanks at 0 cells and 2.2 cells away from detonation at (16, 12):
+    // 0-star DMISLWH (CellSpread=1.5) CANNOT reach 2.2 cells; 3-star DMISLEWH (CellSpread=3.0) MUST hit both!
+    let center_tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 16, 12, 0, &rules, &registry)
+        .expect("spawn center MTNK");
+    let outer_tank = sim
+        .spawn_object_with_overlay_registry("MTNK", "Americans", 18, 12, 0, &rules, &registry)
+        .expect("spawn outer MTNK");
+
+    assert_eq!(rules.missile_spawn.dmisl.damage_for(true), 600);
+    assert_eq!(rules.missile_spawn.dmisl.warhead_for(true), "DMISLEWH");
+
+    // Simulate rocket detonation via rocket_move_to + process_rocket at ground level
+    let dest = crate::sim::components::DriveCoord {
+        x: 16 * 256 + 128,
+        y: 12 * 256 + 128,
+        z: 0,
+    };
+    Simulation::rocket_move_to(
+        &sim.interner,
+        &sim.session,
+        &mut sim.substrate,
+        dmisl,
+        dest,
+        &rules,
+    );
+    let mut fx = FrameEffects::default();
+    for step in 1..=8_u32 {
+        sim.session.set_binary_frame_for_test(step);
+        let _ = sim.process_rocket(dmisl, &rules, &mut fx);
+        if sim.substrate.entities.get(dmisl).is_none_or(|e| !e.is_object_alive()) {
+            break;
+        }
+    }
+    let hp_center = sim.substrate.entities.get(center_tank).unwrap().health.current();
+    let hp_outer = sim.substrate.entities.get(outer_tank).unwrap().health.current();
+    assert!(
+        hp_center < 600 && hp_outer < 1000,
+        "3-star Elite Dreadnought DMISLEWH must deal heavy center damage AND splash 2+ cells out (center={hp_center}, outer={hp_outer})"
+    );
+    assert!(
+        sim.fps_impact_events().iter().any(|ev| ev.shooter_id == Some(dred) && ev.damage_dealt > 0),
+        "FPS Dreadnought detonation must emit FpsImpactEvent damage feedback for the pilot"
+    );
+}
+
+
 
 
 

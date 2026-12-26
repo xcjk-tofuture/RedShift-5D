@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// player. The rest of the mobile half keeps attacking.
 pub(super) const RALLY_SQUAD_MAX: usize = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) enum SquadRole {
     HomeGuard,
     Patrol,
@@ -71,7 +71,7 @@ pub(super) struct UnitFacts {
     pub idle_guard: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct SquadAssignment {
     pub role: SquadRole,
     pub post: Option<(u16, u16)>,

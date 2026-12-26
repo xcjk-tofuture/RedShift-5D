@@ -387,6 +387,60 @@ impl ZoneGrid {
             .hash(hasher);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn debug_navigation_diff(&self, other: &Self) -> String {
+        use std::hash::{Hash, Hasher};
+        let hash_val = |f: &dyn Fn(&mut crate::util::state_hasher::StateHasher)| -> u64 {
+            let mut h = crate::util::state_hasher::StateHasher::new();
+            f(&mut h);
+            h.finish()
+        };
+        let mut parts = Vec::new();
+        parts.push(format!(
+            "rebuilt_unchanged: self={:?} other={:?}",
+            self.rebuilt_unchanged, other.rebuilt_unchanged
+        ));
+        if self.bridge_records != other.bridge_records {
+            parts.push(format!(
+                "bridge_records DIFFER: len {} vs {}",
+                self.bridge_records.len(),
+                other.bridge_records.len()
+            ));
+        }
+        if self.base_topology.movement_classes != other.base_topology.movement_classes {
+            let diff_count = self
+                .base_topology
+                .movement_classes
+                .iter()
+                .zip(&other.base_topology.movement_classes)
+                .filter(|(a, b)| a != b)
+                .count();
+            parts.push(format!("movement_classes DIFFER: {diff_count} cells"));
+        }
+        if self.base_topology.levels != other.base_topology.levels {
+            parts.push("levels DIFFER".to_string());
+        }
+        if self.base_topology.zone_ids != other.base_topology.zone_ids {
+            let diff_count = self
+                .base_topology
+                .zone_ids
+                .iter()
+                .zip(&other.base_topology.zone_ids)
+                .filter(|(a, b)| a != b)
+                .count();
+            parts.push(format!("base.zone_ids DIFFER: {diff_count} cells"));
+        }
+        if self.base_topology.raw_zone_ids_by_row != other.base_topology.raw_zone_ids_by_row {
+            parts.push("raw_zone_ids_by_row DIFFER".to_string());
+        }
+        let h_self = hash_val(&|h| self.hierarchy.fold_history_hash(h));
+        let h_other = hash_val(&|h| other.hierarchy.fold_history_hash(h));
+        if h_self != h_other {
+            parts.push(format!("hierarchy DIFFERS: {h_self:#018x} vs {h_other:#018x}"));
+        }
+        parts.join("; ")
+    }
+
     fn invalidate_navigation_history(&mut self) {
         self.navigation_history_hash.take();
     }

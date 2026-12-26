@@ -25,7 +25,7 @@ use crate::render::world_3d_fx::{
     FxVertex3D, MissileTrailId, SmokeStyle, WeaponVfxKind, push_beam_segment, push_electric_bolt_3d,
     push_falling_bomb_3d, push_flak_streak, push_glow_disc, push_magnetron_ribbon_3d_ex, push_missile_dart_3d,
     push_muzzle_star, push_nuke_thruster_3d, push_rad_beam_3d, push_star_flare,
-    push_storm_cloud_3d, push_tapered_streak,
+    push_storm_cloud_3d, push_tapered_streak, push_tesla_arc_cluster_3d,
 };
 use crate::rules::house_colors;
 use crate::rules::voxel_asset_catalog::VoxelPart;
@@ -129,6 +129,63 @@ fn jumpjet_air_pose(phase: f32, piloted: bool) -> (f32, Mat4) {
     let amplitude = if piloted { 0.25 } else { 1.0 };
     let bob = ((phase * 3.8).sin() * 0.085 + (phase * 1.9).cos() * 0.035) * amplitude;
     (bob, Mat4::IDENTITY)
+}
+
+fn gunner_fx(shot: crate::sim::world::GunnerShot) -> WeaponVfxKind {
+    use crate::sim::world::GunnerShot as G;
+    match shot {
+        G::Rifle | G::Sniper => WeaponVfxKind::SmallArms,
+        G::Flak => WeaponVfxKind::Flak,
+        G::Heavy => WeaponVfxKind::TankCannon,
+        G::Missile => WeaponVfxKind::Rocket,
+        G::Virus | G::Radiation => WeaponVfxKind::Radiation,
+        G::Chrono => WeaponVfxKind::Chrono,
+        G::Tesla => WeaponVfxKind::Tesla,
+        G::Laser | G::Psychic | G::Repair => WeaponVfxKind::Prism,
+    }
+}
+
+fn unit_weapon_fx(unit: &str) -> WeaponVfxKind {
+    match unit {
+        "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST" | "SCHD" | "XCOMET"
+        | "UTNK" => WeaponVfxKind::TankCannon,
+        "FLAKT" | "HTK" | "HYD" => WeaponVfxKind::Flak,
+        "YTNK" => WeaponVfxKind::Gattling,
+        "SREF" | "DISK" => WeaponVfxKind::Prism,
+        "TTNK" | "SHK" => WeaponVfxKind::Tesla,
+        "MGTK" => WeaponVfxKind::Mirage,
+        "DESO" | "VIRUS" => WeaponVfxKind::Radiation,
+        "CLEG" | "CCOMAND" => WeaponVfxKind::Chrono,
+        "DLPH" => WeaponVfxKind::Sonic,
+        "CAOS" => WeaponVfxKind::Chaos,
+        "SUB" | "BSUB" => WeaponVfxKind::Torpedo,
+        "V3" | "DRED" | "VLAD" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
+        _ => WeaponVfxKind::SmallArms,
+    }
+}
+
+/// Art.ini MuzzleFlash positions are screen pixels (BuildingClass::GetFLH
+/// 0x00453840). In 3D, trace inward from the side facing the target until
+/// we reach the drawn wall. Keep the projected altitude only inside the facade.
+fn garrison_muzzle(
+    cover: &crate::sim::world::FpsCover, id: u64, (lo, hi): (Vec3, Vec3),
+    projected: Vec3, target: Vec3,
+) -> Vec3 {
+    let mid = (lo + hi) * 0.5;
+    let half = (hi - lo) * 0.5;
+    let d = target - mid;
+    let out = Vec3::new(d.x, 0., d.z).normalize_or(Vec3::Z);
+    let depth = (half.x / out.x.abs().max(1e-5)).min(half.z / out.z.abs().max(1e-5));
+    let height = (projected.y - lo.y) / (hi.y - lo.y).max(0.01);
+    let first = if (0.22..=0.78).contains(&height) { height } else { 0.42 };
+    let reach = depth + 0.1;
+    for fraction in [first, 0.30, 0.60, 0.18] {
+        let start = Vec3::new(mid.x, lo.y + fraction * (hi.y - lo.y), mid.z) + out * reach;
+        if let Some(t) = cover.refine(id, start, -out, reach, 0.1, None) {
+            return (start - out * t).clamp(lo, hi);
+        }
+    }
+    Vec3::new(mid.x, lo.y + first * (hi.y - lo.y), mid.z) + out * depth
 }
 
 // The 1P camera can pitch independently of a tank's chassis. Traverse still
@@ -245,14 +302,21 @@ fn anim_coord_to_world(coord: crate::sim::anim_class::AnimWorldCoord) -> Vec3 {
 }
 
 fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
-    if upper_name.eq_ignore_ascii_case("RING1") || upper_name.contains("MOVEFLSH") {
+    if upper_name.eq_ignore_ascii_case("RING")
+        || upper_name.eq_ignore_ascii_case("RING1")
+        || upper_name.contains("MOVEFLSH")
+    {
         return None;
     }
     if upper_name.contains("NUKE") || upper_name.contains("ATOMB") || upper_name.contains("DEMOB") {
         return Some((5.5, true));
     }
-    if upper_name.contains("TWLT100") || upper_name.contains("TWLT070") || upper_name.contains("V3EXP") {
-        return Some((2.2, true));
+    if upper_name.contains("TWLT100")
+        || upper_name.contains("TWLT070")
+        || upper_name.contains("V3EXP")
+        || upper_name.contains("KTSTL")
+    {
+        return Some((2.35, true));
     }
     if upper_name.contains("SONIC") || upper_name.contains("PSYGAS") {
         return None;
@@ -300,7 +364,7 @@ fn pilot_stride_clock(seconds: f64, id: u64) -> u32 {
     ((seconds * 11.0) as u32).wrapping_add((id as u32).wrapping_mul(7))
 }
 
-fn wall_clock_secs() -> f64 {
+pub(crate) fn wall_clock_secs() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
@@ -1073,7 +1137,7 @@ pub(super) fn render_3d_tactical_pass(
 ) {
     camera_3d::step_held_keys(state, wall_clock_secs());
 
-    let health_bar_mode = state.health_bar_mode();
+    let nearby_hp = state.persistence.options_profile.pilot.nearby_hp != 0;
     let sandbox_full_visibility = state.match_state.sandbox_full_visibility;
     let local_owner_name = crate::app::input::commands::preferred_local_owner_name(state);
 
@@ -1297,7 +1361,7 @@ pub(super) fn render_3d_tactical_pass(
         .input
         .camera_3d
         .fps_kill_feed
-        .retain(|(_, _, born)| now_secs - *born <= 2.60);
+        .retain(|entry| now_secs - entry.born <= 2.60);
 
     let impact_owner = crate::app::input::commands::preferred_local_owner(state);
     let directly_controlled = crate::app::input::control_modes::play_mode(state).controls_unit();
@@ -1305,22 +1369,7 @@ pub(super) fn render_3d_tactical_pass(
         return;
     };
     world_3d.vfx.set_live_fps_bullets(live_bullets);
-    let fps_unit_vfx_kind = match state.match_state.input.camera_3d.fps_unit_type_upper.as_str() {
-        "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST" | "SCHD" | "XCOMET"
-        | "UTNK" => WeaponVfxKind::TankCannon,
-        "FLAKT" | "HTK" | "HYD" => WeaponVfxKind::Flak,
-        "YTNK" => WeaponVfxKind::Gattling,
-        "SREF" | "DISK" => WeaponVfxKind::Prism,
-        "TTNK" | "SHK" => WeaponVfxKind::Tesla,
-        "MGTK" => WeaponVfxKind::Mirage,
-        "DESO" | "VIRUS" => WeaponVfxKind::Radiation,
-        "CLEG" | "CCOMAND" => WeaponVfxKind::Chrono,
-        "DLPH" => WeaponVfxKind::Sonic,
-        "CAOS" => WeaponVfxKind::Chaos,
-        "SUB" | "BSUB" => WeaponVfxKind::Torpedo,
-        "V3" | "DRED" | "VLAD" | "FV" | "AEGIS" | "ORCA" | "BEAG" | "HORNET" => WeaponVfxKind::Rocket,
-        _ => WeaponVfxKind::SmallArms,
-    };
+    let fps_unit_vfx_kind = unit_weapon_fx(&state.match_state.input.camera_3d.fps_unit_type_upper);
     for (from, to, color, is_beam) in state
         .match_state
         .input
@@ -1379,6 +1428,74 @@ pub(super) fn render_3d_tactical_pass(
         cam.fps_active && !cam.fps_third_person && cam.fps_garrison_host_id.is_none()
             && Some(*id) == fps_view_unit_id
     });
+/// Classify the terrain/water surface under world position `pos` for physical projectile impact VFX
+/// (water geyser + wave rings, golden desert/beach sand plume, dirt/grass clods, snow spray, concrete dust).
+fn classify_surface_impact(
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    theater_name: &str,
+    pos: Vec3,
+) -> crate::render::world_3d_fx::SurfaceImpactKind {
+    use crate::render::world_3d_fx::SurfaceImpactKind;
+    use crate::rules::terrain_rules::LandType;
+    let theater_up = theater_name.to_ascii_uppercase();
+    let is_snow = theater_up.contains("SNOW");
+    let is_desert = theater_up.contains("DESERT");
+    let is_urban = theater_up.contains("URBAN");
+    if let Some(rt) = terrain {
+        let rx = pos.x.floor().max(0.0) as u16;
+        let ry = pos.z.floor().max(0.0) as u16;
+        if let Some(cell) = rt.cell(rx, ry) {
+            let water_y = f32::from(cell.level as i8) * ELEVATION_TO_WORLD;
+            let on_high_bridge = cell.high_bridge_deck_level().is_some() && pos.y > water_y + 0.55;
+            if on_high_bridge {
+                return SurfaceImpactKind::Concrete;
+            }
+            if cell.land_type == LandType::Water as u8 {
+                return SurfaceImpactKind::Water;
+            }
+            if cell.land_type == LandType::Beach as u8 {
+                return if is_snow { SurfaceImpactKind::Snow } else { SurfaceImpactKind::Sand };
+            }
+            if cell.land_type == LandType::Road as u8
+                || cell.land_type == LandType::Railroad as u8
+                || cell.land_type == LandType::Rock as u8
+                || cell.land_type == LandType::Wall as u8
+                || cell.has_bridge_deck
+            {
+                return SurfaceImpactKind::Concrete;
+            }
+            // Buildable concrete slabs / plazas / piers / airport aprons use `LandType::Clear` in RA2!
+            // Detect neutral grey pavement/concrete directly from the resolved tile radar RGB so
+            // shells hitting concrete slabs kick up grey stone dust instead of yellow/brown dirt.
+            let r = (u16::from(cell.radar_left[0]) + u16::from(cell.radar_right[0])) / 2;
+            let g = (u16::from(cell.radar_left[1]) + u16::from(cell.radar_right[1])) / 2;
+            let b = (u16::from(cell.radar_left[2]) + u16::from(cell.radar_right[2])) / 2;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = max_c - min_c;
+            let luma = (r * 3 + g * 6 + b) / 10;
+            if !is_snow && sat <= 24 && (56..=212).contains(&luma) {
+                return SurfaceImpactKind::Concrete;
+            }
+            if !is_snow && !is_desert && r >= 148 && g >= 122 && b <= 112 && r.saturating_sub(b) >= 34 {
+                return SurfaceImpactKind::Sand;
+            }
+            if is_snow && luma >= 175 {
+                return SurfaceImpactKind::Snow;
+            }
+        }
+    }
+    if is_snow {
+        SurfaceImpactKind::Snow
+    } else if is_desert {
+        SurfaceImpactKind::Sand
+    } else if is_urban {
+        SurfaceImpactKind::Concrete
+    } else {
+        SurfaceImpactKind::Dirt
+    }
+}
+
     for (ev, extra_sound) in new_impacts {
         let from = Vec3::from_array(ev.start_pos);
         let to = Vec3::from_array(ev.hit_pos);
@@ -1387,61 +1504,128 @@ pub(super) fn render_3d_tactical_pass(
             continue;
         }
         let from_visible = (!network && to_visible) || impact_fog_visible(&state.match_state.sim_runtime, from);
-        let is_magnet_impact =
-            ev.is_beam && ev.color[0] > 0.72 && ev.color[1] < 0.36 && ev.color[2] > 0.85;
+        // Psychic Jab is also purple. Only the Magnetron has a separately
+        // rendered held beam; never suppress gunner fire by its RGB value.
+        let is_magnet_impact = ev.is_beam && ev.gunner.is_none()
+            && ev.shooter_id.is_some_and(|id| {
+                let frame = state.match_state.sim_runtime.frame();
+                let rt = state.match_state.sim_runtime.presentation();
+                frame.zip(rt).is_some_and(|(frame, rt)| {
+                    frame.object(id).is_some_and(|entity| {
+                        rt.simulation.interner().resolve(entity.type_ref()).eq_ignore_ascii_case("TELE")
+                    })
+                })
+            });
+        let impact_kind = ev.passenger.and_then(|rider| {
+            state.match_state.sim_runtime.presentation().map(|rt| {
+                unit_weapon_fx(rt.simulation.interner().resolve(rider.infantry_type))
+            })
+        }).or_else(|| ev.gunner.map(gunner_fx)).unwrap_or(fps_unit_vfx_kind);
+        let socketed = ev.launch_port.is_some()
+            && (ev.passenger.is_some() || ev.gunner.is_some() || (pilot.is_some() && ev.shooter_id == pilot));
         if ev.contact_only || ev.secondary_hit {
             // Contact animation and damage feedback only.
         } else if ev.sonic && from_visible {
             world_3d.vfx.spawn_weapon_shot_vfx(from, to, WeaponVfxKind::Sonic, [0.5,0.9,1.0]);
         } else if ev.missile && to_visible {
             world_3d.vfx.spawn_weapon_impact_vfx(to, WeaponVfxKind::Rocket, ev.color, ev.killed);
+            let live_t = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| rt.simulation.resolved_terrain());
+            let surf = classify_surface_impact(
+                live_t,
+                &state.match_state.match_presentation.theater_name,
+                to,
+            );
+            let surf_y = sample_terrain_world_y(live_t, to.x, to.z);
+            if (to.y - surf_y).abs() <= 1.35 || ev.target_id.is_none() {
+                world_3d.vfx.spawn_surface_impact_vfx(
+                    Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z),
+                    surf,
+                    if ev.killed { 1.30 } else { 0.95 },
+                    live_t,
+                );
+            }
         } else if ev.is_beam && !is_magnet_impact && from_visible {
             let beam_kind = if ev.is_electric {
                 WeaponVfxKind::Tesla
             } else if matches!(
-                fps_unit_vfx_kind,
+                impact_kind,
                 WeaponVfxKind::Prism
                     | WeaponVfxKind::Mirage
                     | WeaponVfxKind::Radiation
                     | WeaponVfxKind::Chrono
                     | WeaponVfxKind::Sonic
             ) {
-                fps_unit_vfx_kind
+                impact_kind
             } else {
                 WeaponVfxKind::Prism
             };
-            if pilot.is_some() && ev.shooter_id == pilot && ev.launch_port.is_some() {
+            if socketed {
                 pilot_impacts.push((ev, Some(beam_kind)));
             } else {
                 world_3d.vfx.spawn_weapon_shot_vfx(from, to, beam_kind, ev.color);
             }
         } else if to_visible {
-            if pilot.is_some() && ev.shooter_id == pilot && ev.launch_port.is_some()
+            if socketed
                 && from_visible && !ev.is_beam && !ev.sonic && !ev.missile
             {
                 pilot_impacts.push((ev, None));
             }
+            let live_t_impact = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| rt.simulation.resolved_terrain());
+            let impact_surf = if ev.is_explosive {
+                Some(classify_surface_impact(
+                    live_t_impact,
+                    &state.match_state.match_presentation.theater_name,
+                    to,
+                ))
+            } else {
+                None
+            };
+            let hits_open_water = ev.is_explosive
+                && ev.target_id.is_none()
+                && impact_surf == Some(crate::render::world_3d_fx::SurfaceImpactKind::Water);
             if ev.is_explosive {
-                let imp_kind = match fps_unit_vfx_kind {
-                    WeaponVfxKind::Rocket
-                    | WeaponVfxKind::Flak
-                    | WeaponVfxKind::Prism
-                    | WeaponVfxKind::Tesla
-                    | WeaponVfxKind::Mirage
-                    | WeaponVfxKind::Radiation
-                    | WeaponVfxKind::Chrono
-                    | WeaponVfxKind::Sonic
-                    | WeaponVfxKind::Torpedo
-                    | WeaponVfxKind::Chaos => fps_unit_vfx_kind,
-                    _ => WeaponVfxKind::TankCannon,
-                };
-                world_3d
-                    .vfx
-                    .spawn_weapon_impact_vfx(to, imp_kind, ev.color, ev.killed);
+                // Shells splashing into empty open water produce clean 3D water geysers & ripples
+                // without an orange land-explosion fireball inside the water column.
+                if !hits_open_water {
+                    let imp_kind = match impact_kind {
+                        WeaponVfxKind::Rocket
+                        | WeaponVfxKind::Flak
+                        | WeaponVfxKind::Prism
+                        | WeaponVfxKind::Tesla
+                        | WeaponVfxKind::Mirage
+                        | WeaponVfxKind::Radiation
+                        | WeaponVfxKind::Chrono
+                        | WeaponVfxKind::Sonic
+                        | WeaponVfxKind::Torpedo
+                        | WeaponVfxKind::Chaos => impact_kind,
+                        _ => WeaponVfxKind::TankCannon,
+                    };
+                    world_3d
+                        .vfx
+                        .spawn_weapon_impact_vfx(to, imp_kind, ev.color, ev.killed);
+                }
             } else {
                 world_3d
                     .vfx
-                    .spawn_weapon_impact_vfx(to, fps_unit_vfx_kind, ev.color, ev.killed);
+                    .spawn_weapon_impact_vfx(to, impact_kind, ev.color, ev.killed);
+            }
+            // Physical explosive shell/cannon/bomb-to-surface interaction: ONLY explosive ordnance
+            // (not small-arms bullets!) kicks up sand plumes, dirt/grass clods, concrete dust & water waves.
+            if let Some(surf) = impact_surf {
+                let surf_y = sample_terrain_world_y(live_t_impact, to.x, to.z);
+                if (to.y - surf_y).abs() <= 1.25 || ev.target_id.is_none() {
+                    let surf_pos = Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z);
+                    let power = if ev.killed { 1.35 } else { 1.0 };
+                    world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_t_impact);
+                }
             }
         }
         let own_hit = !network || (fps_unit_id.is_some() && ev.shooter_id == fps_unit_id);
@@ -1451,6 +1635,7 @@ pub(super) fn render_3d_tactical_pass(
                 if to_visible {
                     world_3d.vfx.mark_entity_hit(tid, now_secs + 0.24);
                     world_3d.vfx.mark_entity_attacked(tid, now_secs + 4.5);
+                    world_3d.vfx.mark_player_target(tid, now_secs);
                 }
             }
             let mut kill_reward: Option<(String, i32)> = None;
@@ -1491,9 +1676,14 @@ pub(super) fn render_3d_tactical_pass(
                 kill_reward = Some((lbl, pts));
             }
             let cam = &mut state.match_state.input.camera_3d;
-            cam.fps_hitmarker_until_secs = now_secs + 0.28;
-            cam.fps_hit_was_kill = ev.killed;
-            cam.fps_last_hit_damage = ev.damage_dealt;
+            // A simultaneous, nonlethal splash must not erase the kill confirmation.
+            if ev.killed || (ev.damage_dealt > 0
+                && (!cam.fps_hit_was_kill || cam.fps_hitmarker_until_secs <= now_secs))
+            {
+                cam.fps_hitmarker_until_secs = now_secs + if ev.killed { 0.28 } else { 0.16 };
+                cam.fps_hit_was_kill = ev.killed;
+                cam.fps_last_hit_damage = ev.damage_dealt;
+            }
             if ev.damage_dealt > 0 && cam.damage_popups_enabled && to_visible {
                 cam.fps_damage_popups
                     .push((to + Vec3::Y * 0.60, ev.damage_dealt, ev.killed, now_secs));
@@ -1501,7 +1691,13 @@ pub(super) fn render_3d_tactical_pass(
             if let Some((lbl, pts)) = kill_reward {
                 cam.fps_total_score = cam.fps_total_score.saturating_add(pts);
                 cam.fps_last_score_secs = now_secs;
-                cam.fps_kill_feed.push((lbl, pts, now_secs));
+                cam.fps_kill_feed.push(camera_3d::KillFeedEntry {
+                    label: lbl,
+                    points: pts,
+                    born: now_secs,
+                    headshot: ev.headshot_kill,
+                    human_kill: false,
+                });
                 if cam.fps_kill_feed.len() > 5 {
                     cam.fps_kill_feed.remove(0);
                 }
@@ -1510,6 +1706,15 @@ pub(super) fn render_3d_tactical_pass(
                 cam.fps_total_score = cam.fps_total_score.saturating_add(hit_pts);
                 cam.fps_last_score_secs = now_secs;
             }
+        }
+        if let Some(sim_score) = state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .map(|rt| rt.simulation.local_fps_stats().score)
+            && sim_score > 0
+        {
+            state.match_state.input.camera_3d.fps_total_score = sim_score;
         }
         if let Some(sound_name) = extra_sound
             && !sound_name.is_empty()
@@ -1528,6 +1733,7 @@ pub(super) fn render_3d_tactical_pass(
     }
 
     world_3d.poll_unit_calibrations(now_secs);
+    world_3d.poll_mc_shaderpacks(now_secs);
     let sim_pres = state.match_state.sim_runtime.presentation();
     let live_terrain = sim_pres.and_then(|rt| rt.view().resolved_terrain());
     // Ordinary low bridges occupy the ground layer. Only a high deck
@@ -1706,6 +1912,13 @@ pub(super) fn render_3d_tactical_pass(
         live_terrain.and_then(|t| t.cell(x, z)).is_some_and(|c|
             b.contains_height_aware_packed(i32::from(x), i32::from(z), c.level as i8, c.slope_type))
     });
+    let theater = match state.match_state.match_presentation.theater_name.to_ascii_uppercase().as_str() {
+        "SNOW" => 1.0,
+        "DESERT" => 2.0,
+        "URBAN" | "NEWURBAN" => 3.0,
+        "LUNAR" => 4.0,
+        _ => 0.0,
+    };
     let fog_info = world_3d.ensure_fog_texture(
         &state.renderer.gpu.device,
         &state.renderer.gpu.queue,
@@ -1715,6 +1928,7 @@ pub(super) fn render_3d_tactical_pass(
         bounds,
         fog_enabled,
         fog_of_war,
+        theater,
     );
 
     let render_style = state.persistence.options_profile.render_style_3d;
@@ -1744,16 +1958,23 @@ pub(super) fn render_3d_tactical_pass(
             ([-0.50, 0.82, 0.20, 0.0], [0.89, 0.14, 0.56, 0.62], 5.0)
         }
     };
-    let theater = match state.match_state.match_presentation.theater_name.to_ascii_uppercase().as_str() {
-        "SNOW" => 1.0,
-        "DESERT" => 2.0,
-        "URBAN" | "NEWURBAN" => 3.0,
-        "LUNAR" => 4.0,
-        _ => 0.0,
+    world_3d.advance_mc_env(now_secs);
+    let mc_pack = world_3d.active_mc_shaderpack();
+    let mc_env_state = world_3d.mc_env();
+    let cel = mc_env_state.compute_celestial(mc_pack);
+    let sun_dir = if mc_pack.enabled {
+        cel.light_dir
+    } else {
+        mc_pack.apply_sun_rotation(sun_dir)
     };
     let ambient = sim_pres.map_or(1.0, |rt| {
         (rt.simulation.session().lighting().current_ambient() as f32 / 100.0).clamp(0.0, 1.5)
     });
+    let ambient = if mc_pack.enabled {
+        cel.sky_ambient
+    } else {
+        ambient
+    };
     let mut focus = Vec3::new(cam_state.target_cell[0], target_level * ELEVATION_TO_WORLD, cam_state.target_cell[1]);
     let radius = if cam_state.fps_active || cam_state.fps_unit_id.is_some() {
         focus += cam_state.flat_forward() * 9.0;
@@ -1762,6 +1983,94 @@ pub(super) fn render_3d_tactical_pass(
         (cam_state.distance * aspect.max(1.0) * 0.65).clamp(18.0, 64.0)
     };
     let shadow_focus = (focus, radius);
+    let mc_enabled_f = if mc_pack.enabled { 1.0 } else { 0.0 };
+    let weather_kind = mc_env_state.weather;
+    let weather_intensity = mc_env_state.weather_intensity;
+    let wetness = if mc_pack.enabled
+        && matches!(
+            weather_kind,
+            crate::render::mc_shaderpack::McWeatherKind::Rain
+                | crate::render::mc_shaderpack::McWeatherKind::Storm
+        )
+    {
+        weather_intensity
+    } else {
+        0.0
+    };
+    let lightning_flash = if mc_pack.enabled
+        && weather_kind == crate::render::mc_shaderpack::McWeatherKind::Storm
+        && weather_intensity > 0.1
+    {
+        // Periodic double-pulse thunder flash
+        let cycle = (now_secs % 6.7) as f32;
+        let p1 = ((cycle - 0.12).abs() / 0.10).clamp(0.0, 1.0);
+        let p2 = ((cycle - 0.34).abs() / 0.14).clamp(0.0, 1.0);
+        ((1.0 - p1).powi(3) + 0.75 * (1.0 - p2).powi(3)).min(1.0) * weather_intensity
+    } else {
+        0.0
+    };
+    let mc_env = [
+        mc_pack.cloud_density,
+        mc_pack.water_reflect_boost,
+        mc_pack.foliage_wind,
+        weather_kind.as_f32(),
+    ];
+    let mc_fx = [
+        weather_intensity,
+        wetness,
+        lightning_flash,
+        mc_enabled_f,
+    ];
+    let mc_sky = [
+        mc_env_state.time_of_day_hours,
+        cel.daylight,
+        cel.twilight,
+        mc_pack.style_id(),
+    ];
+    let mc_sun_pos = [
+        cel.true_sun_dir[0],
+        cel.true_sun_dir[1],
+        cel.true_sun_dir[2],
+        cel.sun_elevation,
+    ];
+    let mc_light_col = [
+        cel.key_light_rgb[0],
+        cel.key_light_rgb[1],
+        cel.key_light_rgb[2],
+        cel.key_light_strength,
+    ];
+    let mc_fog = [
+        mc_pack.fog_density,
+        if mc_pack.cloud_shadows {
+            mc_pack.cloud_shadow_strength.clamp(0.15, 1.0) * 0.65
+        } else {
+            0.0
+        },
+        mc_env_state.puddle_strength,
+        mc_pack.shadow_softness,
+    ];
+    let mc_wonders = [
+        0.0,
+        if mc_pack.has_real_galaxy_tex {
+            1.0
+        } else {
+            0.0
+        },
+        0.0,
+        mc_pack.terrain_relief,
+    ];
+    let mc_water = [
+        mc_pack.water_wave_freq,
+        mc_pack.water_wave_amp,
+        mc_pack.water_wave_speed,
+        mc_pack.water_caustics,
+    ];
+    let mc_atmos = [
+        mc_pack.cloud_height,
+        mc_pack.cloud_speed,
+        mc_pack.star_brightness,
+        mc_pack.night_brightness,
+    ];
     let mut cam_uniform = Camera3DUniform {
         view_proj: view_proj.to_cols_array_2d(),
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -1773,7 +2082,27 @@ pub(super) fn render_3d_tactical_pass(
         sky_params: [now_secs as f32, style_id, ambient, theater],
         combat: Default::default(),
         water: Default::default(),
+        mc_env,
+        mc_fx,
+        mc_sky,
+        mc_sun_pos,
+        mc_light_col,
+        mc_fog,
+        mc_wonders,
+        mc_water,
+        mc_atmos,
+        mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+        mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+        mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+        mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+        mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+        mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+        mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+        mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+        mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
     };
+    cam_uniform.apply_pack_optics(&mc_pack);
+    world_3d.set_first_person_lens(cam_state.fps_active && !cam_state.fps_third_person);
     cam_uniform.water.eye = _eye.extend(1.0).to_array();
 
     // Gather 3D VXL+HVA unit instances, textured GLB overrides, SHP parent anchors, health bars & 3D VFX
@@ -1802,6 +2131,7 @@ pub(super) fn render_3d_tactical_pass(
     // are tinted crimson in `push_object_billboard` as well as their 3D models.
     let mut airstrike_tinted_ids: HashSet<u64> = HashSet::new();
     let mut hidden_3d_effect_ids: HashSet<u64> = HashSet::new();
+    let mut pending_blast_shake: f32 = 0.0;
     let mut damage_fire_ids: HashSet<u64> = HashSet::new();
     let mut hang_below_effect_ids: HashSet<u64> = HashSet::new();
     let mut effect_world_positions: HashMap<u64, Vec3> = HashMap::new();
@@ -1822,6 +2152,9 @@ pub(super) fn render_3d_tactical_pass(
     let mut structure_beam_tips: Vec<(Vec3, Vec3, bool)> = Vec::new();
     let mut rendered_entity_bounds: Vec<(u64, [f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     let mut fps_cover = crate::sim::world::FpsCover::default();
+    let mut passenger_ports = HashMap::new();
+    let mut garrison_bounds = HashMap::new();
+    let mut garrison_cover = crate::sim::world::FpsCover::default();
     let expand_aabb_xform =
         |bmin: &mut Vec3, bmax: &mut Vec3, m: Mat4, lmin: [f32; 3], lmax: [f32; 3]| {
             for &x in &[lmin[0], lmax[0]] {
@@ -1871,6 +2204,27 @@ pub(super) fn render_3d_tactical_pass(
             HashMap::new()
         };
 
+        // A local gunner's locked missile can take several seconds to land.
+        // Free-aim rounds identify their actual victim in the impact pass above.
+        for round in sim.fps_bullets() {
+            if Some(round.shooter_id) == fps_unit_id && !round.is_repair
+                && let Some(target) = round.target_id
+            {
+                world_3d.vfx.mark_player_target(target, now_secs);
+            }
+        }
+        let player_attacker = |actor: &crate::app::presentation::frame::ObjectRecord| {
+            Some(actor.stable_id()) == fps_unit_id
+                || (!cam_state.fps_active && actor.selection.is_selected()
+                    && viewer_id == Some(actor.owner()) && !sim.is_network_hero(actor.stable_id()))
+        };
+        for fire in &pending_fire_events {
+            if let crate::sim::combat::TargetKind::Entity(target) = fire.target
+                && frame.object(fire.attacker_id).is_some_and(player_attacker)
+            {
+                world_3d.vfx.mark_player_target(target, now_secs);
+            }
+        }
         for entity in frame.objects() {
             // The map can retain a dying infantry body until its SHP sequence
             // ends. It still needs its matching voxel frame for that interval.
@@ -1879,6 +2233,11 @@ pub(super) fn render_3d_tactical_pass(
                     crate::render::world_3d::infantry_death_action(action));
             if entity.in_limbo() || (!entity.is_object_alive() && !dying_pose && !entity.sinking.is_active()) {
                 continue;
+            }
+            if !nearby_hp && player_attacker(entity)
+                && let Some(target) = entity.attack_target_entity()
+            {
+                world_3d.vfx.mark_player_target(target, now_secs);
             }
             let sinking = entity.sinking.is_active() && entity.category() == EntityCategory::Unit;
             let first_voxel = voxel_draws.len();
@@ -1929,10 +2288,13 @@ pub(super) fn render_3d_tactical_pass(
                 let ey = ((zl as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
                     * ELEVATION_TO_WORLD)
                     .max(gy);
-                // The local first-person body is hidden but it still displaces water.
+                // The local first-person body is hidden but still displaces water or stamps ground treads.
+                let self_on_water = !entity.on_bridge()
+                    && world_3d.water_at(pos.rx(), pos.ry())
+                    && !over_low_deck(pos.rx(), pos.ry());
                 if matches!(entity.category(), EntityCategory::Infantry | EntityCategory::Unit)
-                    && ey <= gy + 0.10 && !entity.on_bridge()
-                    && world_3d.water_at(pos.rx(), pos.ry()) && !over_low_deck(pos.rx(), pos.ry())
+                    && ey <= gy + 0.10
+                    && self_on_water
                 {
                     let pos = Vec3::new(cx, gy, cz);
                     let motion = world_3d.pilot_wake.motion(entity.stable_id(), binary_frame, pos);
@@ -1947,6 +2309,27 @@ pub(super) fn render_3d_tactical_pass(
                             .and_then(|r| r.object(interner.resolve(entity.type_ref())))
                             .is_some_and(|o| o.underwater),
                         (entity.stable_id() % 113) as f32 / 113.0,
+                    );
+                } else if entity.category() == EntityCategory::Unit
+                    && !self_on_water
+                    && ey <= gy + 0.36
+                {
+                    let step = (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
+                    let fwd = (basis * voxel_body_facing(step)).transform_vector3(Vec3::X);
+                    let tread_col = if (theater - 1.0).abs() < 0.2 {
+                        [0.42, 0.48, 0.58]
+                    } else if (theater - 2.0).abs() < 0.2 {
+                        [0.44, 0.34, 0.20]
+                    } else if (theater - 3.0).abs() < 0.2 {
+                        [0.16, 0.16, 0.17]
+                    } else {
+                        [0.24, 0.20, 0.14]
+                    };
+                    world_3d.vfx.stamp_vehicle_tread(
+                        entity.stable_id(),
+                        Vec3::new(cx, gy, cz),
+                        [fwd.x, fwd.z],
+                        tread_col,
                     );
                 }
                 let ix = (cx - cz) * 30.0;
@@ -2181,13 +2564,29 @@ pub(super) fn render_3d_tactical_pass(
             let fog_visible = !fog_enabled
                 || is_allied
                 || viewer_id.is_none_or(|viewer| {
-                    crate::app::presentation::instances::cell_shows_objects(
-                        viewer,
-                        sim.fog(),
-                        pos.rx(),
-                        pos.ry(),
-                        fog_of_war,
-                    )
+                    if cat == EntityCategory::Structure && (fw > 1 || fh > 1) {
+                        let w = u16::from(fw.max(1));
+                        let h = u16::from(fh.max(1));
+                        (0..h).any(|dy| {
+                            (0..w).any(|dx| {
+                                crate::app::presentation::instances::cell_shows_objects(
+                                    viewer,
+                                    sim.fog(),
+                                    pos.rx().saturating_add(dx),
+                                    pos.ry().saturating_add(dy),
+                                    fog_of_war,
+                                )
+                            })
+                        })
+                    } else {
+                        crate::app::presentation::instances::cell_shows_objects(
+                            viewer,
+                            sim.fog(),
+                            pos.rx(),
+                            pos.ry(),
+                            fog_of_war,
+                        )
+                    }
                 });
             // The first admitted infantry determines a civilian garrison's color.
             // Limbo records still carry the occupants' houses in the frame.
@@ -2303,7 +2702,18 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 raw_entity_world_y
             };
-            let concealed = !inside_board(pos.rx(), pos.ry()) || if cat == EntityCategory::Structure {
+            let entity_inside_board = if cat == EntityCategory::Structure && (fw > 1 || fh > 1) {
+                let w = u16::from(fw.max(1));
+                let h = u16::from(fh.max(1));
+                (0..h).any(|dy| {
+                    (0..w).any(|dx| {
+                        inside_board(pos.rx().saturating_add(dx), pos.ry().saturating_add(dy))
+                    })
+                })
+            } else {
+                inside_board(pos.rx(), pos.ry())
+            };
+            let concealed = !entity_inside_board || if cat == EntityCategory::Structure {
                 !is_revealed
             } else {
                 !fog_visible
@@ -2392,8 +2802,53 @@ pub(super) fn render_3d_tactical_pass(
                     if cat == EntityCategory::Infantry { 0.22 } else { 0.55 },
                     moving, (entity.stable_id() % 113) as f32 / 113.0,
                 );
+            } else if !unit_on_water
+                && fog_visible
+                && !sinking
+                && cat == EntityCategory::Unit
+                && entity_world_y <= ground_y_center + 0.36
+            {
+                let step = (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
+                let fwd = (basis * voxel_body_facing(step)).transform_vector3(Vec3::X);
+                let unit_pos = Vec3::new(entity_cx, entity_world_y, entity_cz);
+                let dist_sq = _eye.distance_squared(unit_pos);
+                // Displacement-driven dual-track tread marks & sunlit dust trails: works for EVERY
+                // grounded vehicle (vanilla tanks, FPS-piloted units, and user-added custom units)!
+                if dist_sq < 56.0 * 56.0 {
+                    let tread_col = if (theater - 1.0).abs() < 0.2 {
+                        [0.42, 0.48, 0.58] // packed cool snow grooves
+                    } else if (theater - 2.0).abs() < 0.2 {
+                        [0.44, 0.34, 0.20] // pressed desert sand tracks
+                    } else if (theater - 3.0).abs() < 0.2 {
+                        [0.16, 0.16, 0.17] // dark asphalt/urban tire marks
+                    } else {
+                        [0.24, 0.20, 0.14] // damp mud/earth tank treads
+                    };
+                    let stamped = world_3d.vfx.stamp_vehicle_tread(
+                        entity.stable_id(),
+                        Vec3::new(entity_cx, ground_y_center, entity_cz),
+                        [fwd.x, fwd.z],
+                        tread_col,
+                    );
+                    if (stamped || entity.place.moving_now || entity.place.moving == Some(true))
+                        && (binary_frame.wrapping_add(entity.stable_id() as u32)) % 8 == 0
+                        && dist_sq < 38.0 * 38.0
+                    {
+                        let rear = unit_pos - fwd * 0.32;
+                        let dust_col = if (theater - 1.0).abs() < 0.2 {
+                            [0.82, 0.88, 0.96]
+                        } else if (theater - 2.0).abs() < 0.2 {
+                            [0.84, 0.72, 0.52]
+                        } else if (theater - 3.0).abs() < 0.2 {
+                            [0.58, 0.57, 0.54]
+                        } else {
+                            [0.72, 0.66, 0.54]
+                        };
+                        world_3d.vfx.spawn_vehicle_dust(rear, -fwd * 0.45, dust_col);
+                    }
+                }
+                // Tank headlights shelved for now so dynamic light slots stay focused on buildings, fires & combat!
             }
-            let _ = health_bar_mode;
             let wants_health_bar = fog_visible && !sinking
                 && matches!(
                     cat,
@@ -2404,7 +2859,7 @@ pub(super) fn render_3d_tactical_pass(
                 )
                 && object_type
                     .is_some_and(|obj| obj.strength > 0 && !obj.ares_firestorm_wall())
-                && (!is_passive || selected);
+                && (!is_passive || selected || !nearby_hp);
 
             let mut entity_max_y = entity_world_y
                 + match cat {
@@ -2916,6 +3371,11 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         upper_id.as_str()
                     };
+                    let struct_turret_rot = if is_fps_self_ctrl {
+                        Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
+                    } else {
+                        voxel_body_facing(tstep)
+                    };
                     let mut slot1_xf = Mat4::IDENTITY;
                     for (slot, limb_idx, local, pivot_vxl) in split_parts {
                         let part_xf = if slot == 0 {
@@ -2927,7 +3387,7 @@ pub(super) fn render_3d_tactical_pass(
                             let src_piv = Vec3::new(-12.1, 0.0, pivot_vxl.z);
                             let dst_ring = Vec3::new(-10.0, 0.0, pivot_vxl.z);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            let motion = voxel_body_facing(tstep)
+                            let motion = struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0));
                             Mat4::from_translation(dst_ring)
                                 * motion
@@ -2951,7 +3411,7 @@ pub(super) fn render_3d_tactical_pass(
                                     } else {
                                         0.0
                                     };
-                                    voxel_body_facing(tstep)
+                                    struct_turret_rot
                                         * Mat4::from_translation(Vec3::new(rec, 0.0, rec_z))
                                 }
                                 // Radar dishes swing smoothly back and forth when online (not continuous 360 spin)
@@ -3047,7 +3507,11 @@ pub(super) fn render_3d_tactical_pass(
                         .unit_muzzle_calibration(&raw_split_upper)
                         .or_else(|| world_3d.unit_muzzle_calibration(canonical_id))
                     {
-                        let turret_xf = if cal.anchor.eq_ignore_ascii_case("body") {
+                        let rotate_for_fps_turret = is_fps_self_ctrl
+                            && matches!(canonical_id, "NALASR" | "NAFLAK" | "NASAM" | "YAGGUN");
+                        let turret_xf = if cal.anchor.eq_ignore_ascii_case("body")
+                            && !rotate_for_fps_turret
+                        {
                             Mat4::IDENTITY
                         } else {
                             slot1_xf
@@ -3080,20 +3544,30 @@ pub(super) fn render_3d_tactical_pass(
                                         - entity.last_fire_frame.frame())
                                         <= 18;
                                 let pulse = 0.68 + 0.32 * (t_anim * if attacking { 10.0 } else { 3.5 }).sin();
-                                let rad = if attacking { 0.42 } else { 0.25 } * pulse;
-                                push_glow_disc(
-                                    &mut fx_add_verts,
+                                if attacking {
+                                    push_star_flare(
+                                        &mut fx_add_verts,
+                                        apex,
+                                        0.38 * pulse,
+                                        cam_right,
+                                        cam_up,
+                                        [0.62, 0.96, 1.0, 0.92 * pulse],
+                                        t_anim * 0.9,
+                                    );
+                                }
+                                let night_m = if mc_enabled_f > 0.5 {
+                                    ((1.0 - cel.daylight) * 0.96 + cel.twilight * 0.52).clamp(0.22, 1.0)
+                                } else {
+                                    (1.0 - ambient).clamp(0.0, 1.0) * 0.85 + 0.18
+                                };
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
                                     apex,
-                                    rad,
-                                    cam_right,
-                                    cam_up,
-                                    [0.52, 0.92, 1.0, 0.88 * pulse],
+                                    apex,
+                                    [0.44, 0.90, 1.0],
+                                    if attacking { 5.8 } else { 4.2 },
+                                    if attacking { 1.05 } else { 0.46 * night_m },
                                 );
-                                let ring_r = 0.28 + 0.08 * pulse;
-                                let a0 = t_anim * 2.3;
-                                let p0 = apex + Vec3::new(a0.cos() * ring_r, 0.0, a0.sin() * ring_r);
-                                let p1 = apex - Vec3::new(a0.cos() * ring_r, 0.0, a0.sin() * ring_r);
-                                push_beam_segment(&mut fx_add_verts, p0, p1, cam_forward, 0.035, [0.75, 0.98, 1.0, 0.72]);
                             }
                             "NAYARD" => {
                                 let beacon = Vec3::new(entity_cx, entity_world_y + model_h * 0.78, entity_cz);
@@ -3106,6 +3580,28 @@ pub(super) fn render_3d_tactical_pass(
                                     cam_up,
                                     [1.0, 0.42, 0.22, 0.65 * pulse],
                                 );
+                            }
+                            "GAPILL" | "NASAM" | "NAFLAK" | "GTGCAN" | "BUNKER" | "YAGNTC" => {
+                                // Defense turret directional night searchlight illuminating forward ground
+                                let night_light_mul_glb = if mc_enabled_f > 0.5 {
+                                    ((1.0 - cel.daylight) * 0.96 + cel.twilight * 0.52).clamp(0.22, 1.0)
+                                } else {
+                                    (1.0 - ambient).clamp(0.0, 1.0) * 0.85 + 0.18
+                                };
+                                if night_light_mul_glb > 0.42 {
+                                    let tstep = (vxl_raster::voxel_facing_step_u16(entity.pose.turret) & 31) as u8;
+                                    let dir = (basis * voxel_body_facing(tstep)).transform_vector3(Vec3::X);
+                                    let s_from = Vec3::new(entity_cx, entity_world_y + model_h * 0.65, entity_cz) + dir * 0.45;
+                                    let s_to = s_from + dir * 3.1 + Vec3::Y * -0.35;
+                                    cam_uniform.combat.add(
+                                        shadow_focus.0,
+                                        s_from,
+                                        s_to,
+                                        [1.0, 0.92, 0.72],
+                                        2.8,
+                                        0.38 * night_light_mul_glb,
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -3134,6 +3630,12 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::from_rotation_z(-2.0_f32.to_radians())
                         } else if upper_id == "NAMISL" {
                             Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                        } else if upper_id == "NATBNK" {
+                            // `NATBNK.vxl` was authored with a ~3.4 deg diagonal tilt
+                            // (z = -0.02998*x + 0.05075*y + 1.9029); level it dead-flat onto z = 0!
+                            Mat4::from_translation(Vec3::new(0.0, 0.0, -1.90))
+                                * Mat4::from_rotation_y((-0.02998_f32).atan())
+                                * Mat4::from_rotation_x((-0.05075_f32).atan())
                         } else {
                             Mat4::IDENTITY
                         }
@@ -3262,8 +3764,14 @@ pub(super) fn render_3d_tactical_pass(
                     };
                     let online = building_powered_active;
                     let t_anim = now_secs as f32 + (entity.stable_id() as f32) * 0.61;
+                    let night_light_mul = if mc_enabled_f > 0.5 {
+                        ((1.0 - cel.daylight) * 0.96 + cel.twilight * 0.52).clamp(0.22, 1.0)
+                    } else {
+                        (1.0 - ambient).clamp(0.0, 1.0) * 0.85 + 0.18
+                    };
                     if cat == EntityCategory::Structure && online && fog_visible {
                         let apex = Vec3::new(entity_cx, entity_world_y + model_h * 0.86, entity_cz);
+                        let ent_seed = entity.stable_id();
                         match upper_id.as_str() {
                             "ATESLA" => {
                                 let (_, rec_active) = entity.voxel_recoil();
@@ -3273,102 +3781,117 @@ pub(super) fn render_3d_tactical_pass(
                                         <= 18;
                                 let pulse = 0.68
                                     + 0.32 * (t_anim * if attacking { 10.0 } else { 3.5 }).sin();
-                                let rad = if attacking { 0.42 } else { 0.25 } * pulse;
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    apex,
-                                    rad,
-                                    cam_right,
-                                    cam_up,
-                                    [0.52, 0.92, 1.0, 0.88 * pulse],
-                                );
-                                let ring_r = 0.28 + 0.08 * pulse;
-                                let a0 = t_anim * 2.3;
-                                let p0 = apex + Vec3::new(a0.cos() * ring_r, 0.0, a0.sin() * ring_r);
-                                let p1 = apex - Vec3::new(a0.cos() * ring_r, 0.0, a0.sin() * ring_r);
-                                push_beam_segment(
-                                    &mut fx_add_verts,
-                                    p0,
-                                    p1,
-                                    cam_forward,
-                                    0.035,
-                                    [0.75, 0.98, 1.0, 0.72],
+                                if attacking {
+                                    push_star_flare(
+                                        &mut fx_add_verts,
+                                        apex,
+                                        0.42 * pulse,
+                                        cam_right,
+                                        cam_up,
+                                        [0.62, 0.96, 1.0, 0.92 * pulse],
+                                        t_anim * 0.8,
+                                    );
+                                }
+                                let light_p = apex + Vec3::Y * 0.15;
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    light_p,
+                                    light_p,
+                                    [0.44, 0.90, 1.0],
+                                    if attacking { 5.8 } else { 4.2 },
+                                    if attacking { 1.05 } else { 0.46 * night_light_mul },
                                 );
                             }
                             "TESLA" => {
-                                // Top terminal ball stays completely static; render crackling electric arcs
-                                // climbing across the lower copper coil rings beneath the sphere.
+                                // Soviet Tesla Coil (磁暴线圈 / 磁约束环): authentic high-voltage RA2
+                                // crackling forked electric arcs leaping across all 3 copper induction rings
+                                // up to the top terminal sphere (NO crude floating round glow ball!).
                                 let attacking = (i64::from(sim.session().binary_frame())
                                     - entity.last_fire_frame.frame())
                                     <= 18;
-                                let pulse = 0.65 + 0.35 * (t_anim * if attacking { 11.0 } else { 4.2 }).sin();
-                                let collar = Vec3::new(entity_cx, entity_world_y + model_h * 0.68, entity_cz);
-                                let coil_low = Vec3::new(entity_cx, entity_world_y + model_h * 0.28, entity_cz);
-                                let arc_r = if attacking { 0.44 } else { 0.32 };
-                                let a0 = t_anim * 5.2;
-                                let p_low = coil_low + Vec3::new(a0.cos() * arc_r, 0.0, a0.sin() * arc_r);
-                                let p_mid = collar + Vec3::new((a0 + 2.1).cos() * (arc_r * 0.72), -0.06, (a0 + 2.1).sin() * (arc_r * 0.72));
-                                push_electric_bolt_3d(
+                                let sphere = Vec3::new(entity_cx, entity_world_y + model_h * 0.82, entity_cz);
+                                let ring_hi = Vec3::new(entity_cx, entity_world_y + model_h * 0.62, entity_cz);
+                                let ring_mid = Vec3::new(entity_cx, entity_world_y + model_h * 0.44, entity_cz);
+                                let ring_lo = Vec3::new(entity_cx, entity_world_y + model_h * 0.26, entity_cz);
+                                let snap_rate = if attacking { 24.0 } else { 13.5 };
+                                let snap = (t_anim * snap_rate) as u64;
+                                let arc_r = if attacking { 0.48 } else { 0.36 };
+                                let inten = if attacking { 1.0 } else { 0.86 };
+                                let w_scale = if attacking { 1.25 } else { 0.95 };
+
+                                for k in 0..3u64 {
+                                    let s = snap.wrapping_mul(31).wrapping_add(ent_seed).wrapping_add(k * 97);
+                                    let ang0 = ((s % 360) as f32).to_radians();
+                                    let ang1 = ang0 + 1.15 + ((s / 7) % 100) as f32 * 0.012;
+                                    let p_from = match k {
+                                        0 => ring_lo + Vec3::new(ang0.cos() * arc_r, 0.0, ang0.sin() * arc_r),
+                                        1 => ring_mid + Vec3::new(ang0.cos() * (arc_r * 0.92), 0.02, ang0.sin() * (arc_r * 0.92)),
+                                        _ => ring_hi + Vec3::new(ang0.cos() * (arc_r * 0.78), 0.0, ang0.sin() * (arc_r * 0.78)),
+                                    };
+                                    let p_to = match k {
+                                        0 => ring_hi + Vec3::new(ang1.cos() * (arc_r * 0.76), 0.0, ang1.sin() * (arc_r * 0.76)),
+                                        1 => sphere + Vec3::new(ang1.cos() * 0.22, -0.06, ang1.sin() * 0.22),
+                                        _ => sphere + Vec3::new(ang1.cos() * 0.16, 0.05, ang1.sin() * 0.16),
+                                    };
+                                    push_tesla_arc_cluster_3d(
+                                        &mut fx_add_verts,
+                                        p_from,
+                                        p_to,
+                                        cam_forward,
+                                        cam_right,
+                                        cam_up,
+                                        s,
+                                        inten,
+                                        w_scale,
+                                        true,
+                                    );
+                                }
+                                let h_seed = snap.wrapping_mul(17).wrapping_add(ent_seed ^ 0x44f1);
+                                let ha = ((h_seed % 360) as f32).to_radians();
+                                let hp0 = ring_mid + Vec3::new(ha.cos() * arc_r, 0.0, ha.sin() * arc_r);
+                                let hp1 = ring_mid + Vec3::new((ha + 2.2).cos() * arc_r, 0.04, (ha + 2.2).sin() * arc_r);
+                                push_tesla_arc_cluster_3d(
                                     &mut fx_add_verts,
-                                    p_low,
-                                    p_mid,
+                                    hp0,
+                                    hp1,
                                     cam_forward,
-                                    (t_anim * 18.0) as i32,
-                                    if attacking { 4 } else { 7 },
-                                    [0.24, 0.72, 1.0],
-                                    [0.92, 0.98, 1.0],
-                                );
-                                let p_low2 = coil_low + Vec3::new((a0 + 3.14).cos() * arc_r, 0.05, (a0 + 3.14).sin() * arc_r);
-                                push_electric_bolt_3d(
-                                    &mut fx_add_verts,
-                                    p_low2,
-                                    collar,
-                                    cam_forward,
-                                    (t_anim * 18.0) as i32 + 11,
-                                    if attacking { 4 } else { 8 },
-                                    [0.32, 0.78, 1.0],
-                                    [0.92, 0.98, 1.0],
-                                );
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    Vec3::new(entity_cx, entity_world_y + model_h * 0.48, entity_cz),
-                                    if attacking { 0.30 } else { 0.18 } * pulse,
                                     cam_right,
                                     cam_up,
-                                    [0.28, 0.78, 1.0, 0.55 * pulse],
+                                    h_seed,
+                                    inten * 0.82,
+                                    w_scale * 0.85,
+                                    attacking,
+                                );
+                                // Dynamic electric-blue night/combat point light illuminating ground & nearby tanks
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    sphere,
+                                    ring_mid,
+                                    [0.22, 0.72, 1.0],
+                                    if attacking { 6.4 } else { 4.8 },
+                                    if attacking { 1.15 } else { 0.62 * night_light_mul },
                                 );
                             }
                             "GAPOWR" => {
-                                // Allied Power Plant: center brazier / turbine pit glows brightly when powered.
-                                let pulse = 0.74 + 0.26 * (t_anim * 3.6).sin();
-                                let brazier = Vec3::new(
-                                    entity_cx,
-                                    entity_world_y + model_h * 0.46,
-                                    entity_cz,
-                                );
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    brazier,
-                                    0.42 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [1.0, 0.68, 0.18, 0.85 * pulse],
-                                );
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    brazier + Vec3::Y * 0.06,
-                                    0.24 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.52, 0.92, 1.0, 0.65 * pulse],
+                                // Allied Power Plant: real dynamic warm-gold light illuminating turbine pit & base
+                                // (no crude round glow orb pasted on top!).
+                                let lp = Vec3::new(entity_cx, entity_world_y + model_h * 0.65, entity_cz);
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    lp,
+                                    lp,
+                                    [1.0, 0.72, 0.28],
+                                    5.0,
+                                    0.64 * night_light_mul,
                                 );
                             }
                             "NAPOWR" => {
-                                // Soviet Tesla Reactor: electric arcs across top terminal sphere + lower coils when powered.
-                                let pulse = 0.72 + 0.28 * (t_anim * 4.8).sin();
+                                // Soviet Tesla Reactor (磁能发电厂): tightly fitted high-voltage
+                                // electric arcs crackling across the central reactor orb & 3 inner prongs
+                                // (compact area & radius so night light hugs the actual orb, never washing out surrounding tiles).
                                 let sphere_ctr = Vec3::new(
                                     entity_cx,
-                                    entity_world_y + model_h * 0.78,
+                                    entity_world_y + model_h * 0.56,
                                     entity_cz,
                                 );
                                 let lower_ctr = Vec3::new(
@@ -3376,133 +3899,180 @@ pub(super) fn render_3d_tactical_pass(
                                     entity_world_y + model_h * 0.30,
                                     entity_cz,
                                 );
-                                let a0 = t_anim * 4.6;
-                                let top_a = sphere_ctr + Vec3::new(a0.cos() * 0.36, 0.06, a0.sin() * 0.36);
-                                let top_b = sphere_ctr + Vec3::new((a0 + 2.3).cos() * 0.36, -0.04, (a0 + 2.3).sin() * 0.36);
-                                push_electric_bolt_3d(
-                                    &mut fx_add_verts,
-                                    top_a,
-                                    top_b,
-                                    cam_forward,
-                                    (t_anim * 16.0) as i32,
-                                    6,
-                                    [0.28, 0.76, 1.0],
-                                    [0.92, 0.98, 1.0],
-                                );
-                                let base_a = lower_ctr + Vec3::new((a0 + 1.1).cos() * 0.44, 0.0, (a0 + 1.1).sin() * 0.44);
-                                let base_b = sphere_ctr + Vec3::new((a0 + 1.9).cos() * 0.30, -0.22, (a0 + 1.9).sin() * 0.30);
-                                push_electric_bolt_3d(
-                                    &mut fx_add_verts,
-                                    base_a,
-                                    base_b,
-                                    cam_forward,
-                                    (t_anim * 16.0) as i32 + 13,
-                                    7,
-                                    [0.24, 0.72, 1.0],
-                                    [0.90, 0.98, 1.0],
-                                );
-                                push_glow_disc(
-                                    &mut fx_add_verts,
+                                let snap = (t_anim * 12.5) as u64;
+                                for k in 0..2u64 {
+                                    let s = snap.wrapping_mul(29).wrapping_add(ent_seed).wrapping_add(k * 61);
+                                    let a0 = ((s % 360) as f32).to_radians();
+                                    let a1 = a0 + 1.85 + ((s / 11) % 70) as f32 * 0.014;
+                                    let p0 = sphere_ctr + Vec3::new(a0.cos() * 0.24, 0.04, a0.sin() * 0.24);
+                                    let p1 = sphere_ctr + Vec3::new(a1.cos() * 0.22, -0.04, a1.sin() * 0.22);
+                                    push_tesla_arc_cluster_3d(
+                                        &mut fx_add_verts,
+                                        p0,
+                                        p1,
+                                        cam_forward,
+                                        cam_right,
+                                        cam_up,
+                                        s,
+                                        0.76,
+                                        0.58,
+                                        true,
+                                    );
+                                }
+                                {
+                                    let s = snap.wrapping_mul(37).wrapping_add(ent_seed ^ 0x8b13);
+                                    let a0 = ((s % 360) as f32).to_radians();
+                                    let a1 = a0 + 0.85;
+                                    let base_p = lower_ctr + Vec3::new(a0.cos() * 0.30, 0.0, a0.sin() * 0.30);
+                                    let top_p = sphere_ctr + Vec3::new(a1.cos() * 0.20, -0.06, a1.sin() * 0.20);
+                                    push_tesla_arc_cluster_3d(
+                                        &mut fx_add_verts,
+                                        base_p,
+                                        top_p,
+                                        cam_forward,
+                                        cam_right,
+                                        cam_up,
+                                        s,
+                                        0.72,
+                                        0.54,
+                                        true,
+                                    );
+                                }
+                                // Compact focused electric-cyan night light centered on the reactor orb!
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
                                     sphere_ctr,
-                                    0.26 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.34, 0.84, 1.0, 0.62 * pulse],
-                                );
-                                push_glow_disc(
-                                    &mut fx_add_verts,
                                     lower_ctr,
-                                    0.24 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.24, 0.72, 1.0, 0.48 * pulse],
+                                    [0.24, 0.76, 1.0],
+                                    3.5,
+                                    0.50 * night_light_mul,
                                 );
                             }
                             "NANRCT" => {
-                                let pulse = 0.72 + 0.28 * (t_anim * 2.8).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    Vec3::new(entity_cx, entity_world_y + model_h * 0.64, entity_cz),
-                                    0.46 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.26, 1.0, 0.46, 0.72 * pulse],
+                                // Soviet Nuclear / Fusion Reactor (核子/聚变发电厂):
+                                // Self-emissive reactor vents in shader + backlit rising cooling-tower steam
+                                // + strong Cherenkov emerald dynamic night point light (NO crude green ball!).
+                                let core_p = Vec3::new(entity_cx, entity_world_y + model_h * 0.56, entity_cz);
+                                let vent_p = Vec3::new(entity_cx, entity_world_y + model_h * 0.88, entity_cz);
+                                if (binary_frame.wrapping_add(ent_seed as u32)) % 16 == 0
+                                    && _eye.distance_squared(vent_p) < 48.0 * 48.0
+                                {
+                                    let steam_col = [
+                                        0.72 * (1.0 - night_light_mul * 0.45) + 0.22 * night_light_mul,
+                                        0.86 * (1.0 - night_light_mul * 0.18) + 0.90 * night_light_mul * 0.25,
+                                        0.78 * (1.0 - night_light_mul * 0.38) + 0.48 * night_light_mul * 0.30,
+                                    ];
+                                    world_3d.vfx.spawn_cooling_steam(vent_p + Vec3::Y * 0.08, steam_col);
+                                }
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    vent_p,
+                                    core_p,
+                                    [0.20, 1.0, 0.46],
+                                    6.4,
+                                    0.82 * night_light_mul,
                                 );
                             }
                             "YAPOWR" => {
-                                let pulse = 0.70 + 0.30 * (t_anim * 3.1).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    Vec3::new(entity_cx, entity_world_y + model_h * 0.56, entity_cz),
-                                    0.34 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.72, 0.30, 1.0, 0.74 * pulse],
+                                let core = Vec3::new(entity_cx, entity_world_y + model_h * 0.58, entity_cz);
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    core,
+                                    core,
+                                    [0.76, 0.30, 1.0],
+                                    5.0,
+                                    0.64 * night_light_mul,
                                 );
                             }
                             "GAAIRC" | "AMRADR" | "NARADR" => {
-                                let pulse = 0.55 + 0.45 * (t_anim * 2.4).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
                                     apex,
-                                    0.14 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.40, 0.92, 1.0, 0.65 * pulse],
+                                    apex,
+                                    [0.36, 0.86, 1.0],
+                                    3.8,
+                                    0.42 * night_light_mul,
                                 );
                             }
                             "NAPSIS" | "YATECH" => {
-                                let pulse = 0.60 + 0.40 * (t_anim * 3.0).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
                                     apex,
-                                    0.22 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.86, 0.32, 1.0, 0.78 * pulse],
+                                    apex,
+                                    [0.86, 0.32, 1.0],
+                                    4.6,
+                                    0.56 * night_light_mul,
                                 );
                             }
-                            "YAGRND" => {
-                                let pulse = 0.65 + 0.35 * (t_anim * 5.2).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    Vec3::new(entity_cx, entity_world_y + model_h * 0.48, entity_cz),
-                                    0.24 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.92, 0.38, 1.0, 0.55 * pulse],
-                                );
-                            }
+                            "YAGRND" => {}
                             "YAPSYT" => {
-                                let pulse = 0.65 + 0.35 * (t_anim * 3.4).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    apex,
-                                    0.28 * pulse,
-                                    cam_right,
-                                    cam_up,
-                                    [0.88, 0.28, 1.0, 0.82 * pulse],
-                                );
                                 for k in 0..2 {
                                     let ang = t_anim * 2.2 + k as f32 * std::f32::consts::PI;
                                     let orb = apex + Vec3::new(ang.cos() * 0.32, 0.04, ang.sin() * 0.32);
-                                    push_glow_disc(&mut fx_add_verts, orb, 0.11, cam_right, cam_up, [1.0, 0.55, 1.0, 0.85]);
+                                    push_star_flare(&mut fx_add_verts, orb, 0.14, cam_right, cam_up, [1.0, 0.55, 1.0, 0.82], t_anim + k as f32);
                                 }
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    apex,
+                                    apex,
+                                    [0.92, 0.30, 1.0],
+                                    4.8,
+                                    0.58 * night_light_mul,
+                                );
+                            }
+                            "GACSPH" | "GAWEAT" | "NAIRON" | "NAMISL" => {
+                                let col = match upper_id.as_str() {
+                                    "GACSPH" => [0.20, 0.94, 1.0],
+                                    "GAWEAT" => [0.46, 0.78, 1.0],
+                                    "NAIRON" => [1.0, 0.24, 0.16],
+                                    _ => [1.0, 0.58, 0.18],
+                                };
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    apex,
+                                    apex,
+                                    col,
+                                    5.6,
+                                    0.68 * night_light_mul,
+                                );
                             }
                             "GAYARD" | "YAYARD" => {
-                                let pulse = 0.55 + 0.45 * (t_anim * 2.6).sin();
-                                push_glow_disc(
-                                    &mut fx_add_verts,
-                                    Vec3::new(entity_cx, entity_world_y + model_h * 0.72, entity_cz),
-                                    0.17,
-                                    cam_right,
-                                    cam_up,
-                                    if upper_id == "YAYARD" {
-                                        [0.82, 0.32, 1.0, 0.65 * pulse]
-                                    } else {
-                                        [0.36, 0.88, 1.0, 0.65 * pulse]
-                                    },
+                                let col = if upper_id == "YAYARD" {
+                                    [0.82, 0.32, 1.0]
+                                } else {
+                                    [0.36, 0.88, 1.0]
+                                };
+                                let p = Vec3::new(entity_cx, entity_world_y + model_h * 0.72, entity_cz);
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    p,
+                                    p,
+                                    col,
+                                    4.0,
+                                    0.44 * night_light_mul,
                                 );
+                            }
+                            "GAPILL" | "NASAM" | "NAFLAK" | "GTGCAN" | "BUNKER" | "YAGNTC" => {
+                                // Defense turret directional night searchlight illuminating forward ground
+                                let night_light_mul_glb = if mc_enabled_f > 0.5 {
+                                    ((1.0 - cel.daylight) * 0.96 + cel.twilight * 0.52).clamp(0.22, 1.0)
+                                } else {
+                                    (1.0 - ambient).clamp(0.0, 1.0) * 0.85 + 0.18
+                                };
+                                if night_light_mul_glb > 0.42 {
+                                    let tstep = (vxl_raster::voxel_facing_step_u16(entity.pose.turret) & 31) as u8;
+                                    let dir = (basis * voxel_body_facing(tstep)).transform_vector3(Vec3::X);
+                                    let s_from = Vec3::new(entity_cx, entity_world_y + model_h * 0.65, entity_cz) + dir * 0.45;
+                                    let s_to = s_from + dir * 3.1 + Vec3::Y * -0.35;
+                                    cam_uniform.combat.add(
+                                        shadow_focus.0,
+                                        s_from,
+                                        s_to,
+                                        [1.0, 0.92, 0.72],
+                                        2.8,
+                                        0.38 * night_light_mul_glb,
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -3511,6 +4081,11 @@ pub(super) fn render_3d_tactical_pass(
                     let nuke_open_frame = entity.turret_anim_frame.frame();
                     let tstep =
                         (vxl_raster::voxel_facing_step_u16(entity.pose.turret) & 31) as u8;
+                    let struct_turret_rot = if is_fps_self_ctrl {
+                        Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
+                    } else {
+                        voxel_body_facing(tstep)
+                    };
                     let (_, rec_active) = entity.voxel_recoil();
                     let attacking = rec_active
                         || (i64::from(sim.session().binary_frame()) - entity.last_fire_frame.frame())
@@ -3616,9 +4191,9 @@ pub(super) fn render_3d_tactical_pass(
                             // Rotate only the Flak Cannon upper turret & recoil along its barrel
                             // while keeping the four concrete base legs stationary on the ground.
                             // `NAFLAK.vxl` + `NAFLAK.hva` places the resting barrel at ~+62.8 deg;
-                            // align it cleanly to +X before applying recoil and `voxel_body_facing(tstep)`.
+                            // align it cleanly to +X before applying recoil and `struct_turret_rot`.
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            voxel_body_facing(tstep)
+                            struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                                 * Mat4::from_rotation_z(-62.8_f32.to_radians())
                         } else if limb_idx == 1 && upper_id == "GTGCAN" {
@@ -3627,7 +4202,7 @@ pub(super) fn render_3d_tactical_pass(
                             let piv = Vec3::new(-5.5, -5.2, 0.0);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
                             Mat4::from_translation(piv)
-                                * voxel_body_facing(tstep)
+                                * struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                                 * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_4)
                                 * Mat4::from_translation(-piv)
@@ -3706,11 +4281,17 @@ pub(super) fn render_3d_tactical_pass(
                     }
                     // Use the bounds of the limbs actually drawn. In
                     // particular NAMISL's stowed missile adds no height.
-                    if slice_params[3] == 0.0 && entity_aabb_max.y > entity_world_y
-                        && let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible)
-                    {
-                        for (_, part) in &mut voxel_draws[first_limb..] {
-                            part.slice_params = [-f32::from(palette), entity_world_y, entity_aabb_max.y, 0.];
+                    if slice_params[3] == 0.0 && entity_aabb_max.y > entity_world_y {
+                        if let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible) {
+                            for (_, part) in &mut voxel_draws[first_limb..] {
+                                part.slice_params = [-f32::from(palette), entity_world_y, entity_aabb_max.y, 0.];
+                            }
+                        } else if raw_type.eq_ignore_ascii_case("NAPOWR") {
+                            let h = (entity_aabb_max.y - entity_world_y).max(1.0);
+                            let sp_y = entity_world_y + h * 0.56;
+                            for (_, part) in &mut voxel_draws[first_limb..] {
+                                part.slice_params = [entity_cx, sp_y, entity_cz, -7.0];
+                            }
                         }
                     }
                     let raw_type_upper = raw_type.to_ascii_uppercase();
@@ -3745,12 +4326,12 @@ pub(super) fn render_3d_tactical_pass(
                     {
                         let turret_xf = if cal.anchor != "body" && upper_id == "NAFLAK" {
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            voxel_body_facing(tstep) * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
+                            struct_turret_rot * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                         } else if cal.anchor != "body" && upper_id == "GTGCAN" {
                             let piv = Vec3::new(-5.5, -5.2, 0.0);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
                             Mat4::from_translation(piv)
-                                * voxel_body_facing(tstep)
+                                * struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
                                 * Mat4::from_translation(-piv)
                         } else {
@@ -4400,13 +4981,11 @@ pub(super) fn render_3d_tactical_pass(
                         0
                     };
                     let body_mat = body_anchor * body_rot;
-                    if raw_upper_vxl == "BFRT"
-                        && let Some(cargo) = sim.entities().get(eid_cur)
-                            .and_then(|e| e.passenger_role().cargo())
-                    {
-                        for (index, passenger) in cargo.passengers().iter().enumerate() {
+                    if raw_upper_vxl == "BFRT" {
+                        for (index, passenger) in entity.passenger_role.cargo_passengers().iter().enumerate() {
                             if let Some(port) = crate::sim::world::fps_specials_b::battle_fortress_port_vxl(index) {
                                 let point = body_mat.transform_point3(Vec3::from_array(port));
+                                passenger_ports.insert(*passenger, point);
                                 unit_muzzle_tips.insert(*passenger, (point, None, None));
                             }
                         }
@@ -4445,7 +5024,11 @@ pub(super) fn render_3d_tactical_pass(
                             Mat4::IDENTITY
                         };
                         let turret_rot = if cat == EntityCategory::Structure {
-                            voxel_body_facing(turret_step)
+                            if is_fps_self_ctrl {
+                                Mat4::from_rotation_z(-cam_state.fps_smooth_aim_yaw)
+                            } else {
+                                voxel_body_facing(turret_step)
+                            }
                         } else if spin_turret_now {
                             body_rot
                                 * Mat4::from_rotation_z(
@@ -4553,9 +5136,9 @@ pub(super) fn render_3d_tactical_pass(
                             || (i64::from(binary_frame_i32) - entity.last_fire_frame.frame()) <= 4;
                         if just_fired {
                             let (flash_r, flash_col) = match gat_stage {
-                                0 => (0.20, [1.0, 0.86, 0.38, 0.88]),
-                                1 => (0.28, [1.0, 0.64, 0.18, 0.94]),
-                                _ => (0.38, [1.0, 0.44, 0.12, 0.98]),
+                                0 => (0.12, [1.0, 0.86, 0.38, 0.56]),
+                                1 => (0.16, [1.0, 0.66, 0.20, 0.64]),
+                                _ => (0.20, [1.0, 0.48, 0.14, 0.70]),
                             };
                             let roll = (now_secs as f32) * 31.0 + (eid_cur as f32) * 1.7;
                             push_muzzle_star(
@@ -4566,30 +5149,18 @@ pub(super) fn render_3d_tactical_pass(
                                 cam_up,
                                 flash_col,
                                 roll,
-                                if gat_stage >= 2 { 6.0 } else { 5.0 },
+                                6.0,
                             );
-                            if gat_stage >= 2 {
-                                push_muzzle_star(
-                                    &mut fx_add_verts,
-                                    tip,
-                                    0.22,
-                                    cam_right,
-                                    cam_up,
-                                    [1.0, 0.96, 0.78, 0.95],
-                                    roll + 0.52,
-                                    6.0,
-                                );
-                            }
                         }
                         if gat_stage >= 2 || gat_val >= 350 {
                             let heat_pulse = 0.72 + 0.28 * ((now_secs as f32) * 22.0).sin();
                             push_glow_disc(
                                 &mut fx_add_verts,
                                 tip,
-                                0.15 * heat_pulse,
+                                0.068 * heat_pulse,
                                 cam_right,
                                 cam_up,
-                                [1.0, 0.30, 0.06, 0.62 * heat_pulse],
+                                [1.0, 0.34, 0.08, 0.34 * heat_pulse],
                             );
                         }
                     }
@@ -5157,6 +5728,16 @@ pub(super) fn render_3d_tactical_pass(
                         )
                     };
                     if cat == EntityCategory::Structure {
+                        if entity.passenger_role.occupants_count() > 0 {
+                            garrison_bounds.insert(entity.stable_id(), (gmin, gmax));
+                            if first_voxel < voxel_draws.len() && first_mesh == mesh_draws.len()
+                                && let Some(parts) = voxel_draws[first_voxel..].iter()
+                                    .map(|(key, instance)| world_3d.cover_part(key, Mat4::from_cols_array_2d(&instance.model)))
+                                    .collect::<Option<Vec<_>>>()
+                            {
+                                garrison_cover.insert(entity.stable_id(), gmin, parts);
+                            }
+                        }
                         crate::render::world_3d_fx::push_occupied_marker(
                             &mut fx_solid_verts, gmin, gmax, ground_y_center, house_rgb, now_secs as f32,
                         );
@@ -5207,6 +5788,7 @@ pub(super) fn render_3d_tactical_pass(
         enum TerrainModel {
             Voxels(Vec<(VoxelMeshKey, Mat4)>),
             Glb(String),
+            Boulder(String),
         }
         let mut species = std::collections::HashMap::new();
         let frame_idx = (now_secs * 10.0) as u32;
@@ -5230,8 +5812,22 @@ pub(super) fn render_3d_tactical_pass(
                             .collect()));
                     }
                 }
-                world_3d.custom_glb_max_y(device, queue, batch_renderer, &id)
-                    .map(|_| TerrainModel::Glb(id))
+                if world_3d.custom_glb_max_y(device, queue, batch_renderer, &id).is_some() {
+                    return Some(TerrainModel::Glb(id));
+                }
+                // Collision-blocking `[Terrain]` rock objects (`ROCK01..`, `BOULDER*`, `CRAG*`)
+                if id.starts_with("ROCK") || id.contains("BOULDER") || id.contains("CRAG") {
+                    let v = (id.bytes().fold(0u8, |a, b| a.wrapping_add(b))) % 4;
+                    let key = world_3d.procedural_boulder_mesh(
+                        device,
+                        queue,
+                        batch_renderer,
+                        v,
+                        &presentation.theater_name,
+                    );
+                    return Some(TerrainModel::Boulder(key));
+                }
+                None
             });
             let Some(model) = model.as_ref() else { continue };
             let x = f32::from(rx) + 0.5;
@@ -5246,7 +5842,7 @@ pub(super) fn render_3d_tactical_pass(
                         voxel_draws.push((key, VoxelInstanceGpu {
                             model: (anchor * local).to_cols_array_2d(),
                             tint_alpha,
-                            remap_and_pal: [0, 0],
+                            remap_and_pal: [0, 0x8000], // VXL_FOLIAGE_SWAY
                             slice_params: [1.0, 0.0, 1.0, 0.0],
                         }));
                     }
@@ -5254,8 +5850,21 @@ pub(super) fn render_3d_tactical_pass(
                 TerrainModel::Glb(id) => mesh_draws.push((id.clone(), MeshInstanceGpu {
                     model: anchor.to_cols_array_2d(),
                     tint_alpha,
-                    house_rgb: [0.0; 4],
+                    house_rgb: [0.0, 0.0, 0.0, -2.0], // GLB tree wind sway
                 })),
+                TerrainModel::Boulder(id) => {
+                    let h = (rx as u32).wrapping_mul(73).wrapping_add((ry as u32).wrapping_mul(137));
+                    let yaw = (h % 360) as f32 * (std::f32::consts::TAU / 360.0);
+                    let sx = 0.86 + ((h >> 3) % 28) as f32 * 0.01;
+                    let sy = 0.84 + ((h >> 7) % 34) as f32 * 0.01;
+                    let sz = 0.86 + ((h >> 11) % 28) as f32 * 0.01;
+                    let bm = anchor * Mat4::from_rotation_y(yaw) * Mat4::from_scale(Vec3::new(sx, sy, sz));
+                    mesh_draws.push((id.clone(), MeshInstanceGpu {
+                        model: bm.to_cols_array_2d(),
+                        tint_alpha,
+                        house_rgb: [0.0; 4], // solid rock — zero wind sway
+                    }));
+                }
             }
             replaced_terrain_ids.insert(obj.stable_id());
         }
@@ -5376,7 +5985,45 @@ pub(super) fn render_3d_tactical_pass(
                 .anim_coord(anim_id)
                 .unwrap_or_else(|| anim.world_coord());
             let type_name = interner.resolve(anim.type_id()).to_ascii_uppercase();
-            if matches!(type_name.as_str(), "CDGAS" | "GUNFIRE" | "RING1" | "GUNFIRE2") {
+            // Hide ALL legacy 2D SHP water splash sprites (both rules.combat_damage.splash_list
+            // and known water-splash names) and replace them cleanly with 3D volumetric water sprays.
+            let is_water_splash = rules.is_some_and(|r| {
+                r.combat_damage
+                    .splash_list
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&type_name))
+            }) || matches!(
+                type_name.as_str(),
+                "H2O_EXP1" | "H2O_EXP2" | "H2O_EXP3" | "WTRSPLSH" | "WATREXPL"
+            ) || type_name.starts_with("H2O_EXP")
+                || type_name.starts_with("WATRSP")
+                || type_name.starts_with("WATERSPL")
+                || type_name.starts_with("WATEREXP")
+                || type_name.starts_with("WTRSPL")
+                || type_name.starts_with("SPLASH");
+            if is_water_splash {
+                hidden_3d_effect_ids.insert(anim_id);
+                let wpos = anim_coord_to_world(coord);
+                if pos_fog_visible(wpos) && !world_3d.vfx.has_seen_anim(anim_id) {
+                    let splash_p = if type_name.ends_with('3') || type_name == "WATREXPL" {
+                        1.35
+                    } else if type_name.ends_with('2') {
+                        1.00
+                    } else {
+                        0.78
+                    };
+                    world_3d.vfx.mark_anim_seen(anim_id);
+                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                    world_3d.vfx.spawn_surface_impact_vfx(
+                        Vec3::new(wpos.x, surf_y, wpos.z),
+                        crate::render::world_3d_fx::SurfaceImpactKind::Water,
+                        splash_p,
+                        live_terrain,
+                    );
+                }
+                continue;
+            }
+            if weapon_anim_replaced(&type_name) {
                 hidden_3d_effect_ids.insert(anim_id);
                 continue;
             }
@@ -5473,13 +6120,41 @@ pub(super) fn render_3d_tactical_pass(
                     let pull = (bfw.min(bfh) * 0.36 + 0.46).min(1.60);
                     let fire_pos = Vec3::new(fx, fire_y.max(gy + 0.28), fz) - cam_forward * pull;
                     effect_world_positions.insert(anim_id, fire_pos);
+                    // Burning building casts flickering warm orange firelight!
+                    if pos_fog_visible(wpos) {
+                        let flicker = 0.76 + 0.24 * (now_secs as f32 * 12.0 + (anim_id % 97) as f32).sin();
+                        let lp = Vec3::new(fx, fire_y.max(gy + 0.45), fz);
+                        cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.46, 0.12], 4.8, 0.64 * flicker);
+                    }
                 } else if pos_fog_visible(wpos) {
-                    effect_world_positions
-                        .insert(anim_id, Vec3::new(wpos.x, wpos.y.max(gy + 0.08), wpos.z));
+                    let fp = Vec3::new(wpos.x, wpos.y.max(gy + 0.08), wpos.z);
+                    effect_world_positions.insert(anim_id, fp);
+                    let flicker = 0.74
+                        + 0.20 * (now_secs as f32 * 13.0 + (anim_id % 97) as f32).sin()
+                        + 0.10 * (now_secs as f32 * 23.0 + (anim_id % 41) as f32).cos();
+                    let lp = fp + Vec3::Y * 0.40;
+                    cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.46, 0.10], 5.4, 0.96 * flicker);
                 } else {
                     hidden_3d_effect_ids.insert(anim_id);
                 }
                 continue;
+            }
+            // Burning soldiers (`FLAMGUY`, `BURN*`), burning trees, shrubs & ground/explosion fire anims cast vivid warm firelight!
+            if type_name.contains("FIRE")
+                || type_name.contains("BURN")
+                || type_name.contains("FLAME")
+                || type_name.contains("FLAM")
+                || type_name.contains("NAPALM")
+            {
+                let wpos = anim_coord_to_world(coord);
+                if pos_fog_visible(wpos) {
+                    let gy = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                    let flicker = 0.72
+                        + 0.20 * (now_secs as f32 * 14.5 + (anim_id % 73) as f32).sin()
+                        + 0.12 * (now_secs as f32 * 25.0 + (anim_id % 31) as f32).cos();
+                    let lp = Vec3::new(wpos.x, wpos.y.max(gy + 0.42), wpos.z);
+                    cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.44, 0.09], 5.2, 0.94 * flicker);
+                }
             }
             let is_building_slot = anim.building_slot().is_some();
             let attached_owner = anim
@@ -5512,7 +6187,14 @@ pub(super) fn render_3d_tactical_pass(
                 }
                 continue;
             }
-            if type_name.contains("MOVEFLSH") {
+            let is_move_flash = type_name.contains("MOVEFLSH")
+                || type_name == "RING"
+                || type_name == "RING1"
+                || rules.is_some_and(|r| {
+                    !r.general.move_flash.name.is_empty()
+                        && r.general.move_flash.name.eq_ignore_ascii_case(&type_name)
+                });
+            if is_move_flash {
                 hidden_3d_effect_ids.insert(anim_id);
                 let (sx, sy) = crate::util::lepton::absolute_leptons_to_screen(
                     coord.x, coord.y, coord.z,
@@ -5622,7 +6304,52 @@ pub(super) fn render_3d_tactical_pass(
             }
 
             if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
-                world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
+                let is_fresh = !world_3d.vfx.has_seen_anim(anim_id);
+                let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
+                let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                // When a non-heavy shell/warhead without Conventional=yes hits empty open water
+                // (not a ship exploding!), hide its blocky 2D land-explosion SHP billboard & fireball
+                // and replace it cleanly with our 3D volumetric water geyser & ripples.
+                let open_water_shell = !heavy
+                    && surf == crate::render::world_3d_fx::SurfaceImpactKind::Water
+                    && (wpos.y - surf_y).abs() <= 1.15
+                    && !frame.objects().any(|e| {
+                        let ex = f32::from(e.position.rx()) + 0.5;
+                        let ez = f32::from(e.position.ry()) + 0.5;
+                        let dx = ex - wpos.x;
+                        let dz = ez - wpos.z;
+                        dx * dx + dz * dz < 1.55 * 1.55
+                    });
+                if open_water_shell {
+                    hidden_3d_effect_ids.insert(anim_id);
+                    effect_world_positions.remove(&anim_id);
+                    if is_fresh {
+                        world_3d.vfx.mark_anim_seen(anim_id);
+                        let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
+                        let power = (scale * 0.90).clamp(0.55, 1.8);
+                        world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                    }
+                } else {
+                    world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
+                    // Only genuine shell/artillery/bomb explosions kick up ground sand/dirt/concrete plumes (skip tiny bullet puffs!)
+                    if is_fresh && (heavy || scale >= 0.60) {
+                        if (wpos.y - surf_y).abs() <= 1.35 {
+                            let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
+                            let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.48, 2.2);
+                            world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                        }
+                    }
+                }
+                // Restrained first-person camera shockwave micro-shake on nearby heavy explosions!
+                if is_fresh && (cam_state.fps_active || cam_state.fps_unit_id.is_some()) {
+                    let dist = _eye.distance(wpos);
+                    let max_r = if heavy { 15.0 } else { 9.5 };
+                    if dist < max_r {
+                        let falloff = (1.0 - dist / max_r).powi(2);
+                        let amp = falloff * if heavy { 0.85 } else { 0.42 } * scale.clamp(0.6, 1.8);
+                        pending_blast_shake = pending_blast_shake.max(amp);
+                    }
+                }
             }
         }
         world_3d.vfx.sync_seen_anims(&live_anim_ids);
@@ -5742,7 +6469,11 @@ pub(super) fn render_3d_tactical_pass(
             }
             let raw_origin = projectile_coord_to_world(projectile.launch_origin());
             let mut visual_origin = raw_origin;
-            if is_new && let Some(&tips) = unit_muzzle_tips.get(&projectile.source_id()) {
+            if is_new && let Some(&bounds) = garrison_bounds.get(&projectile.source_id()) {
+                visual_origin = garrison_muzzle(&garrison_cover, projectile.source_id(), bounds,
+                    raw_origin, projectile_coord_to_world(projectile.launch_target()));
+                world_3d.vfx.register_garrison_launch(proj_id, visual_origin - raw_origin);
+            } else if is_new && let Some(&tips) = unit_muzzle_tips.get(&projectile.source_id()) {
                 let muz = world_3d.vfx.next_muzzle(projectile.source_id(), tips);
                 visual_origin = muz;
                 world_3d
@@ -5759,12 +6490,7 @@ pub(super) fn render_3d_tactical_pass(
                 .and_then(|n| rules.and_then(|r| r.projectile(n)));
             let shooter_upper = frame
                 .object(projectile.source_id())
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                .or_else(|| {
-                    sim.entities()
-                        .get(projectile.source_id())
-                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                });
+                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase());
             let vis_kind = classify_projectile_visual(
                 proj_type.as_deref().unwrap_or_default(),
                 ptype,
@@ -5831,6 +6557,40 @@ pub(super) fn render_3d_tactical_pass(
                 ProjectileVisKind::Missile => {
                     push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
                         p_world, flight_dir, now_secs as f32, 1.0, [0.72, 0.76, 0.78]);
+                    // Blazing HDR missile exhaust flame plume + dynamic flying rocket tail light (Parallax Incursion 00:20/00:24!)
+                    let is_heavy_msl = matches!(
+                        shooter_upper.as_deref(),
+                        Some("V3" | "DRED" | "DREAD" | "VLAD" | "BSUB" | "ORCA" | "BEAG" | "HORNET" | "NASAM" | "GAPAT")
+                    );
+                    let m_len = if is_heavy_msl { 1.12 } else { 0.64 };
+                    let m_wid = if is_heavy_msl { 0.092 } else { 0.064 };
+                    let flick = 0.80 + 0.20 * ((now_secs as f32 * 44.0) + (proj_id as f32 * 1.7)).sin();
+                    let nozzle = p_world - flight_dir * 0.11;
+                    let flame_tail = nozzle - flight_dir * (m_len * flick);
+                    push_tapered_streak(
+                        &mut fx_add_verts,
+                        flame_tail,
+                        nozzle,
+                        cam_forward,
+                        m_wid * flick,
+                        [1.0, 0.54, 0.10, 0.94],
+                    );
+                    push_tapered_streak(
+                        &mut fx_add_verts,
+                        nozzle - flight_dir * (m_len * 0.42 * flick),
+                        nozzle,
+                        cam_forward,
+                        m_wid * 0.48 * flick,
+                        [1.0, 0.96, 0.78, 0.98],
+                    );
+                    cam_uniform.combat.add(
+                        shadow_focus.0,
+                        nozzle,
+                        nozzle,
+                        [1.0, 0.56, 0.14],
+                        if is_heavy_msl { 6.0 } else { 4.8 },
+                        if is_heavy_msl { 1.24 } else { 0.95 } * flick,
+                    );
                     if small_missile_trail(proj_type.as_deref().unwrap_or_default(),
                         ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
                     {
@@ -5885,15 +6645,17 @@ pub(super) fn render_3d_tactical_pass(
                     } else {
                         [1.0, 0.72, 0.26, 0.94]
                     };
-                    push_tapered_streak(&mut fx_add_verts, tail, tip, cam_forward, 0.032, col);
-                    push_glow_disc(
-                        &mut fx_add_verts,
-                        p_world,
-                        0.10,
-                        cam_right,
-                        cam_up,
-                        [1.0, 0.92, 0.55, 0.86],
-                    );
+                    push_tapered_streak(&mut fx_add_verts, tail, tip, cam_forward, 0.026, col);
+                    if _eye.distance_squared(p_world) > 2.25 {
+                        push_glow_disc(
+                            &mut fx_add_verts,
+                            p_world,
+                            0.044,
+                            cam_right,
+                            cam_up,
+                            [1.0, 0.92, 0.55, 0.48],
+                        );
+                    }
                     if emit_smoke_tick && !bright {
                         world_3d.vfx.spawn_projectile_trail_styled(
                             p_world,
@@ -5978,7 +6740,49 @@ pub(super) fn render_3d_tactical_pass(
                     continue;
                 }
             }
-            let mut from = if let Some(&tips) = unit_muzzle_tips.get(&ev.attacker_id) {
+            let to = match ev.target {
+                crate::sim::combat::TargetKind::Entity(tid) => {
+                    // Use the entity's actual 3D rendered model bounds center (so flying aircraft
+                    // & rocketeers get hit RIGHT IN THEIR FUSELAGE CENTER, never halfway to the ground!)
+                    if let Some(&(_, wmin, wmax, _, _)) =
+                        rendered_entity_bounds.iter().find(|&&(id, ..)| id == tid)
+                    {
+                        Vec3::new(
+                            (wmin[0] + wmax[0]) * 0.5,
+                            wmin[1] + (wmax[1] - wmin[1]) * 0.52,
+                            (wmin[2] + wmax[2]) * 0.5,
+                        )
+                    } else if let Some(ent) = frame.object(tid) {
+                        let tx = ent.position.rx() as f32 + ent.position.sub_x().to_num::<f32>() / 256.0;
+                        let tz = ent.position.ry() as f32 + ent.position.sub_y().to_num::<f32>() / 256.0;
+                        let gy = sample_terrain_world_y(live_terrain, tx, tz);
+                        let wy = ent
+                            .position
+                            .exact_z_leptons()
+                            .map_or(gy, |z| {
+                                (z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                                    * ELEVATION_TO_WORLD
+                            })
+                            .max(gy);
+                        let y_off = if ent.category() == EntityCategory::Aircraft { 0.22 } else { 0.38 };
+                        Vec3::new(tx, wy + y_off, tz)
+                    } else if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == tid) {
+                        Vec3::new(a.cx, a.ground_y + (a.max_y - a.ground_y).max(0.45) * 0.52, a.cz)
+                    } else {
+                        continue;
+                    }
+                }
+                crate::sim::combat::TargetKind::Cell(cell_x, cell_y) => {
+                    let tx = cell_x as f32 + 0.5;
+                    let tz = cell_y as f32 + 0.5;
+                    let ty = sample_terrain_world_y(live_terrain, tx, tz) + 0.14;
+                    Vec3::new(tx, ty, tz)
+                }
+            };
+            let mut from = if let Some(&bounds) = garrison_bounds.get(&ev.attacker_id) {
+                garrison_muzzle(&garrison_cover, ev.attacker_id, bounds,
+                    projectile_coord_to_world(ev.fire_coord), to)
+            } else if let Some(&tips) = unit_muzzle_tips.get(&ev.attacker_id) {
                 world_3d.vfx.next_muzzle(ev.attacker_id, tips)
             } else {
                 let mut f = projectile_coord_to_world(ev.fire_coord);
@@ -5992,37 +6796,38 @@ pub(super) fn render_3d_tactical_pass(
             if from.y < min_fy_cal {
                 from.y = min_fy_cal;
             }
-            let to = match ev.target {
-                crate::sim::combat::TargetKind::Entity(tid) => {
-                    if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == tid) {
-                        Vec3::new(a.cx, a.ground_y + (a.max_y - a.ground_y).max(0.45) * 0.52, a.cz)
-                    } else if let Some(ent) = frame.object(tid) {
-                        let tx = ent.position.rx() as f32 + ent.position.sub_x().to_num::<f32>() / 256.0;
-                        let tz = ent.position.ry() as f32 + ent.position.sub_y().to_num::<f32>() / 256.0;
-                        let ty = sample_terrain_world_y(live_terrain, tx, tz) + 0.35;
-                        Vec3::new(tx, ty, tz)
-                    } else {
-                        continue;
-                    }
-                }
-                crate::sim::combat::TargetKind::Cell(cell_x, cell_y) => {
-                    let tx = cell_x as f32 + 0.5;
-                    let tz = cell_y as f32 + 0.5;
-                    let ty = sample_terrain_world_y(live_terrain, tx, tz) + 0.14;
-                    Vec3::new(tx, ty, tz)
-                }
-            };
             let wname = interner.resolve(ev.weapon_id);
             let wname_up = wname.to_ascii_uppercase();
             let wpn = rules.and_then(|r| r.weapon(wname));
             let is_mirage_ray = wname.eq_ignore_ascii_case("MirageGun")
                 || wpn.is_some_and(|w| w.warhead.as_deref().is_some_and(|wh| wh.eq_ignore_ascii_case("MirageWH")));
             let is_electric = wpn.is_some_and(|w| w.is_electric_bolt);
+            let sniper = matches!(shooter.as_str(), "SNIPE" | "VIRUS") || wname_up.starts_with("AWP");
             let is_flak_wpn = wname_up.contains("FLAK");
             let is_gat_wpn = wname_up.contains("GATTLING");
             let is_chaos_wpn = wname_up.contains("CHAOS");
             let is_chrono_wpn = wname_up.contains("NEUTRON") || wname_up.contains("CHRONO");
-            let wvfx = if is_electric {
+            // An RTS IFV also uses the weapon recorded at FireAt, not the
+            // occupant at redraw time. A high-damage MP5 is still a rifle.
+            let gunner = if shooter == "FV" {
+                wpn.zip(rules).map(|(w, r)| crate::sim::world::GunnerShot::for_weapon(w, r))
+            } else {
+                None
+            };
+            let is_infantry_shooter = frame
+                .object(ev.attacker_id)
+                .is_some_and(|e| e.category() == EntityCategory::Infantry);
+            let is_small_arms_name = wname_up.contains("AKM")
+                || wname_up.contains("PISTOL")
+                || wname_up.contains("MP5")
+                || wname_up.contains("M60")
+                || wname_up.contains("PARA")
+                || wname_up.contains("RIFLE")
+                || wname_up.contains("MAVERICK")
+                || wname_up.contains("SUBMACHINE");
+            let wvfx = if let Some(shot) = gunner {
+                gunner_fx(shot)
+            } else if is_electric {
                 WeaponVfxKind::Tesla
             } else if is_mirage_ray {
                 WeaponVfxKind::Mirage
@@ -6043,7 +6848,9 @@ pub(super) fn render_3d_tactical_pass(
                 WeaponVfxKind::Flak
             } else if is_gat_wpn {
                 WeaponVfxKind::Gattling
-            } else if wpn.is_some_and(|w| w.damage >= 45)
+            } else if sniper || is_small_arms_name {
+                WeaponVfxKind::SmallArms
+            } else if (!is_infantry_shooter && wpn.is_some_and(|w| w.damage >= 45))
                 || wname_up.contains("120MM")
                 || wname_up.contains("105MM")
                 || wname_up.contains("155MM")
@@ -6055,7 +6862,9 @@ pub(super) fn render_3d_tactical_pass(
             } else {
                 WeaponVfxKind::SmallArms
             };
-            let color = if is_mirage_ray {
+            let color = if let Some(shot) = gunner {
+                shot.tracer().0
+            } else if is_mirage_ray {
                 [1.0, 0.44, 0.14]
             } else if is_chaos_wpn {
                 [0.86, 0.34, 0.96]
@@ -6092,7 +6901,7 @@ pub(super) fn render_3d_tactical_pass(
                     || wname.eq_ignore_ascii_case("AAGattling2E")
                 {
                     [1.0, 0.68, 0.24]
-                } else if w.damage >= 45 {
+                } else if !sniper && w.damage >= 45 {
                     [1.0, 0.64, 0.18]
                 } else {
                     [1.0, 0.88, 0.40]
@@ -6131,11 +6940,17 @@ pub(super) fn render_3d_tactical_pass(
             if is_turret_origin && let Some(&tip) = unit_turret_tips.get(&eid) {
                 return Some(tip);
             }
-            let anchor_pt = hud_anchors.iter().find(|(_, a)| a.stable_id == eid).map(|(_, a)| {
-                let h = (a.max_y - a.ground_y).max(0.45);
-                Vec3::new(a.cx, a.ground_y + h * height_frac, a.cz)
-            });
-            let mut p = if let Some(pt) = anchor_pt {
+            let bounds_pt = rendered_entity_bounds
+                .iter()
+                .find(|&&(id, ..)| id == eid)
+                .map(|&(_, wmin, wmax, _, _)| {
+                    Vec3::new(
+                        (wmin[0] + wmax[0]) * 0.5,
+                        wmin[1] + (wmax[1] - wmin[1]) * height_frac,
+                        (wmin[2] + wmax[2]) * 0.5,
+                    )
+                });
+            let mut p = if let Some(pt) = bounds_pt {
                 pt
             } else if let Some(ent) = frame_opt.as_ref().and_then(|f| f.object(eid)) {
                 let pos = &ent.position;
@@ -6149,7 +6964,17 @@ pub(super) fn render_3d_tactical_pass(
                             * ELEVATION_TO_WORLD
                     })
                     .max(gy);
-                Vec3::new(wx, wy + if is_turret_origin { 0.56 } else { 0.36 }, wz)
+                let y_off = if is_turret_origin {
+                    0.56
+                } else if ent.category() == EntityCategory::Aircraft {
+                    0.22
+                } else {
+                    0.36
+                };
+                Vec3::new(wx, wy + y_off, wz)
+            } else if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == eid) {
+                let h = (a.max_y - a.ground_y).max(0.45);
+                Vec3::new(a.cx, a.ground_y + h * height_frac, a.cz)
             } else {
                 return None;
             };
@@ -6372,19 +7197,129 @@ pub(super) fn render_3d_tactical_pass(
     let vm_muzzle_world = vm_muzzle_view.and_then(project_port);
     let vm_muzzle_alt_world = vm_muzzle_alt_view.and_then(project_port);
 
+    // First-person Viewmodel directional HDR muzzle flash (crisp star spikes + forward flame jet,
+    // compact core so it NEVER obstructs aiming, plus synchronized world dynamic flash light!)
+    let mut vm_fx_verts: Vec<FxVertex3D> = Vec::new();
+    if let Some(ref vm_in) = vm_input
+        && vm_in.firing_age_secs >= 0.0
+    {
+        let vk = vm_in.type_key;
+        let is_silent_or_melee = matches!(
+            vk,
+            "DOG" | "ADOG" | "BRUTE" | "BRUT" | "TERROR" | "DRON" | "SPY" | "ENGI"
+                | "ENGINEER" | "SENGINEER" | "YENGINEER" | "YURI" | "YURIPR" | "PTROOP"
+                | "BORIS_AIRSTRIKE" | "MIND" | "DLPH" | "CAOS"
+        );
+        if !is_silent_or_melee {
+            let is_heavy = matches!(
+                vk,
+                "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST"
+                    | "UTNK" | "SCHD" | "XCOMET" | "V3" | "DRED" | "DREAD" | "VLAD"
+            );
+            let flash_dur = if is_heavy { 0.125 } else { 0.078 };
+            if vm_in.firing_age_secs < flash_dur {
+                let active_vm_tip = if vm_in.shot_parity {
+                    vm_muzzle_alt_view.or(vm_muzzle_view)
+                } else {
+                    vm_muzzle_view
+                };
+                if let Some(tip) = active_vm_tip {
+                    let frac = (1.0 - vm_in.firing_age_secs / flash_dur).clamp(0.0, 1.0);
+                    let intensity = frac * frac;
+                    let (outer_rgb, core_rgb) = match vk {
+                        "TTNK" | "SHK" => ([0.32, 0.78, 1.0], [0.90, 0.98, 1.0]),
+                        "SREF" | "DISK" => ([0.62, 0.90, 1.0], [1.0, 1.0, 1.0]),
+                        "DESO" | "VIRUS" => ([0.34, 1.0, 0.42], [0.88, 1.0, 0.82]),
+                        "CLEG" | "CCOMAND" => ([0.44, 0.88, 1.0], [0.95, 1.0, 1.0]),
+                        _ => ([1.0, 0.64, 0.16], [1.0, 0.96, 0.82]),
+                    };
+                    let scale = if is_heavy { 0.24 } else { 0.115 } * (0.68 + 0.48 * intensity);
+                    let roll = (state.match_state.input.camera_3d.fps_shot_count as f32) * 1.17;
+                    let spikes = if is_heavy { 6.0 } else { 4.0 };
+                    let vm_right = Vec3::X;
+                    let vm_up = Vec3::Y;
+                    let vm_fwd = Vec3::NEG_Z;
+                    let flash_pos = tip + vm_fwd * if is_heavy { 0.08 } else { 0.045 };
+                    // 1) Crisp star-burst spikes perpendicular to barrel (zero oversized round blob!)
+                    push_muzzle_star(
+                        &mut vm_fx_verts,
+                        flash_pos,
+                        scale * 1.18,
+                        vm_right,
+                        vm_up,
+                        [outer_rgb[0], outer_rgb[1], outer_rgb[2], (0.94 * intensity).clamp(0.0, 1.0)],
+                        roll,
+                        spikes,
+                    );
+                    push_muzzle_star(
+                        &mut vm_fx_verts,
+                        flash_pos,
+                        scale * 0.56,
+                        vm_right,
+                        vm_up,
+                        [core_rgb[0], core_rgb[1], core_rgb[2], (0.98 * intensity).clamp(0.0, 1.0)],
+                        roll + 0.52,
+                        spikes,
+                    );
+                    // 2) Punchy forward flame jets bursting along barrel axis (-Z)
+                    let jet_len = if is_heavy { 0.46 } else { 0.22 } * (0.60 + 0.55 * intensity);
+                    let jet_w = if is_heavy { 0.055 } else { 0.026 } * (0.70 + 0.35 * intensity);
+                    push_tapered_streak(
+                        &mut vm_fx_verts,
+                        tip,
+                        tip + vm_fwd * jet_len,
+                        Vec3::Y,
+                        jet_w,
+                        [outer_rgb[0], outer_rgb[1], outer_rgb[2], (0.88 * intensity).clamp(0.0, 1.0)],
+                    );
+                    push_tapered_streak(
+                        &mut vm_fx_verts,
+                        tip,
+                        tip + vm_fwd * (jet_len * 0.62),
+                        Vec3::X,
+                        jet_w * 0.62,
+                        [core_rgb[0], core_rgb[1], core_rgb[2], (0.95 * intensity).clamp(0.0, 1.0)],
+                    );
+                    // 3) Synchronized world-space dynamic muzzle illumination on nearby ground/walls/tanks!
+                    let world_tip = if vm_in.shot_parity {
+                        vm_muzzle_alt_world.or(vm_muzzle_world)
+                    } else {
+                        vm_muzzle_world
+                    }
+                    .unwrap_or(_eye + cam_forward * 0.85);
+                    cam_uniform.combat.add(
+                        shadow_focus.0,
+                        world_tip,
+                        world_tip + cam_forward * 0.6,
+                        outer_rgb,
+                        if is_heavy { 9.5 } else { 5.2 },
+                        if is_heavy { 1.65 } else { 0.95 } * intensity,
+                    );
+                }
+            }
+        }
+    }
+    world_3d.set_viewmodel_fx_add_verts(vm_fx_verts);
+
     let pilot_ports = vm_muzzle_world.map(|p| (p, vm_muzzle_alt_world, None))
         .or_else(|| unit_muzzle_tips.get(&pilot?).copied());
     let launch_tip = |shooter, offset| {
         pilot_launch_tip(shooter, pilot, offset, cam_state.fps_shot_count, pilot_ports)
     };
-    world_3d.vfx.follow_pilot_beams(pilot, pilot_ports);
+    // A rider always uses its own cargo port, never the pilot's viewmodel.
+    let rider_tip = |id: u64| passenger_ports.get(&id).copied();
+    world_3d.vfx.follow_pilot_beams(pilot, pilot_ports, rider_tip);
     for (ev, beam) in pilot_impacts {
-        let tip = launch_tip(ev.shooter_id, ev.launch_port);
+        let tip = ev.passenger.map(|p| rider_tip(p.id).unwrap_or(Vec3::from_array(ev.start_pos)))
+            .or_else(|| launch_tip(ev.shooter_id, ev.launch_port))
+            .or_else(|| ev.gunner.map(|_| Vec3::from_array(ev.start_pos)));
         let to = Vec3::from_array(ev.hit_pos);
         if let Some(kind) = beam {
             let from = tip.unwrap_or_else(|| Vec3::from_array(ev.start_pos));
             world_3d.vfx.spawn_weapon_shot_vfx(from, to, kind, ev.color);
-            if tip.is_some() && let (Some(id), Some(port)) = (pilot, ev.launch_port) {
+            if let Some(rider) = ev.passenger {
+                world_3d.vfx.attach_pilot_beam(rider.id, 0);
+            } else if tip.is_some() && let (Some(id), Some(port)) = (pilot, ev.launch_port) {
                 world_3d.vfx.attach_pilot_beam(id, cam_state.fps_shot_count.saturating_sub(1) + u32::from(port));
             }
         } else if let Some(from) = tip {
@@ -6414,15 +7349,18 @@ pub(super) fn render_3d_tactical_pass(
             // Keep authoritative world positions for collision, visibility and
             // flight after launch. The initial segment alone uses a local socket.
             let id = MissileTrailId::fps(b.shooter_id, b.start_pos, b.age_ticks, binary_frame);
-            let launch = launch_tip(Some(b.shooter_id), b.launch_port)
+            let raw = Vec3::from_array(b.start_pos);
+            let launch = b.passenger.map(|rider| {
+                if b.age_ticks <= 1 { rider_tip(rider.id).unwrap_or(raw) } else { raw }
+            }).or_else(|| launch_tip(Some(b.shooter_id), b.launch_port))
+                .or_else(|| b.gunner.map(|_| raw))
                 .filter(|_| b.age_ticks <= 8)
                 .map(|tip| world_3d.vfx.fps_launch_sample(id, tip, b.age_ticks));
-            let raw = Vec3::from_array(b.start_pos);
             let start = launch.map_or(raw, |(tip, _)| tip);
             // A slow round can still be inside the hull after the first tick.
             // Ease the visual offset out over the initial flight, never move
             // the collision path or rewrite the missile's actual destination.
-            let p_world = if b.age_ticks == 0 { start } else if network && launch.is_some() {
+            let p_world = if b.age_ticks == 0 { start } else if (network || b.passenger.is_some()) && launch.is_some() {
                 let reach = b.target_pos.map(|p| Vec3::from_array(p).distance(raw))
                     .unwrap_or(1.5).clamp(0.01, 1.5);
                 p_world + (start - raw) * (1.0 - p_world.distance(raw) / reach).clamp(0.0, 1.0)
@@ -6434,16 +7372,14 @@ pub(super) fn render_3d_tactical_pass(
                 vel.normalize_or(Vec3::Y)
             };
             let ptype = rules.and_then(|r| r.projectile(pname));
-            let shooter_upper = frame
-                .object(b.shooter_id)
-                .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                .or_else(|| {
-                    sim.entities()
-                        .get(b.shooter_id)
-                        .map(|e| interner.resolve(e.type_ref()).to_ascii_uppercase())
-                });
-            let vis_kind =
-                classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref());
+            let shooter_upper = b.passenger.map(|p| p.infantry_type)
+                .or_else(|| frame.object(b.shooter_id).map(|e| e.type_ref()))
+                .map(|kind| interner.resolve(kind).to_ascii_uppercase());
+            let vis_kind = match b.gunner {
+                Some(crate::sim::world::GunnerShot::Flak) => ProjectileVisKind::Flak,
+                Some(crate::sim::world::GunnerShot::Missile) => ProjectileVisKind::Missile,
+                _ => classify_projectile_visual(&pname.to_ascii_uppercase(), ptype, shooter_upper.as_deref()),
+            };
             if let Some((tip, true)) = launch
                 && matches!(vis_kind, ProjectileVisKind::Shell | ProjectileVisKind::Flak)
             {
@@ -6472,18 +7408,67 @@ pub(super) fn render_3d_tactical_pass(
                     }
                 }
                 ProjectileVisKind::Missile => {
+                    let is_aircraft_ordnance = matches!(
+                        shooter_upper.as_deref(),
+                        Some("ORCA" | "BEAG" | "HORNET" | "BPLN" | "INTRUDER" | "HARRIER")
+                    );
+                    let dart_scale = if is_aircraft_ordnance { 1.25 } else { 1.0 };
                     push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
-                        p_world, m_dir, now_secs as f32, 1.0, [0.72, 0.76, 0.78]);
-                    if small_missile_trail(&pname.to_ascii_uppercase(),
-                        ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
+                        p_world, m_dir, now_secs as f32, dart_scale, [0.76, 0.80, 0.84]);
+                    // Blazing HDR FPS missile exhaust flame plume + dynamic flying rocket tail light!
+                    let m_len = if is_aircraft_ordnance { 1.05 } else { 0.66 };
+                    let m_wid = if is_aircraft_ordnance { 0.088 } else { 0.064 };
+                    let flick = 0.80 + 0.20 * ((now_secs as f32 * 44.0) + (idx as f32 * 2.3)).sin();
+                    let nozzle = p_world - m_dir * (0.11 * dart_scale);
+                    if _eye.distance_squared(nozzle) > 0.65 {
+                        push_tapered_streak(
+                            &mut fx_add_verts,
+                            nozzle - m_dir * (m_len * dart_scale * flick),
+                            nozzle,
+                            cam_forward,
+                            m_wid * dart_scale * flick,
+                            [1.0, 0.54, 0.10, 0.94],
+                        );
+                        push_tapered_streak(
+                            &mut fx_add_verts,
+                            nozzle - m_dir * (m_len * 0.42 * dart_scale * flick),
+                            nozzle,
+                            cam_forward,
+                            m_wid * 0.48 * dart_scale * flick,
+                            [1.0, 0.96, 0.78, 0.98],
+                        );
+                    }
+                    cam_uniform.combat.add(
+                        shadow_focus.0,
+                        nozzle,
+                        nozzle,
+                        [1.0, 0.56, 0.14],
+                        if is_aircraft_ordnance { 5.8 } else { 4.8 },
+                        if is_aircraft_ordnance { 1.18 } else { 0.95 } * flick,
+                    );
+                    if is_aircraft_ordnance
+                        || small_missile_trail(&pname.to_ascii_uppercase(),
+                            ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
                     {
                         let seeded = launch.is_some_and(|(_, first)| first)
                             && world_3d.vfx.track_missile_trail(id, start, binary_frame.wrapping_sub(1));
                         let rear = p_world - m_dir * p_world.distance(start).min(0.07);
                         let fresh = world_3d.vfx.track_missile_trail(id, rear, binary_frame);
+                        if is_aircraft_ordnance && emit_smoke_tick {
+                            world_3d.vfx.spawn_projectile_trail_styled(
+                                p_world,
+                                vel,
+                                [0.88, 0.88, 0.86],
+                                false,
+                                SmokeStyle::Smoke,
+                            );
+                        }
                         if (seeded || fresh)
-                            && b.age_ticks <= 1 && shooter_upper.as_deref() == Some("FV")
-                            && pname.eq_ignore_ascii_case("AAHeatSeeker2")
+                            && b.age_ticks <= 1
+                            && (is_aircraft_ordnance
+                                || b.passenger.is_some()
+                                || (shooter_upper.as_deref() == Some("FV")
+                                    && pname.eq_ignore_ascii_case("AAHeatSeeker2")))
                         {
                             world_3d.vfx.spawn_weapon_muzzle_vfx(
                                 start, m_dir, WeaponVfxKind::Rocket, b.color, 0.75,
@@ -6498,7 +7483,16 @@ pub(super) fn render_3d_tactical_pass(
                             (basis * voxel_body_facing(step)).transform_vector3(Vec3::X).normalize_or(Vec3::X)
                         }).unwrap_or(Vec3::X)
                     } else { m_dir };
-                    push_falling_bomb_3d(&mut fx_solid_verts, p_world, heading, 0.95);
+                    push_falling_bomb_3d(&mut fx_solid_verts, p_world, heading, 1.05);
+                    if emit_smoke_tick {
+                        world_3d.vfx.spawn_projectile_trail_styled(
+                            p_world,
+                            vel,
+                            [0.72, 0.72, 0.70],
+                            false,
+                            SmokeStyle::Smoke,
+                        );
+                    }
                 }
                 ProjectileVisKind::Flak => {
                     let aa = shooter_upper.as_deref() == Some("HTK")
@@ -6518,17 +7512,19 @@ pub(super) fn render_3d_tactical_pass(
                         tail,
                         tip,
                         cam_forward,
-                        if b.is_explosive { 0.032 } else { 0.019 },
-                        [b.color[0], b.color[1], b.color[2], 0.96],
+                        if b.is_explosive { 0.026 } else { 0.015 },
+                        [b.color[0], b.color[1], b.color[2], 0.88],
                     );
-                    push_glow_disc(
-                        &mut fx_add_verts,
-                        p_world,
-                        0.085,
-                        cam_right,
-                        cam_up,
-                        [1.0, 0.94, 0.72, 0.82],
-                    );
+                    if _eye.distance_squared(p_world) > 2.25 {
+                        push_glow_disc(
+                            &mut fx_add_verts,
+                            p_world,
+                            if b.is_explosive { 0.040 } else { 0.026 },
+                            cam_right,
+                            cam_up,
+                            [1.0, 0.94, 0.72, 0.42],
+                        );
+                    }
                 }
             }
         }
@@ -6840,6 +7836,7 @@ pub(super) fn render_3d_tactical_pass(
                 let is_wall = flags.is_some_and(|f| f.wall);
                 let is_tiberium = flags.is_some_and(|f| f.tiberium);
                 let is_crate = flags.is_some_and(|f| f.crate_type);
+                let is_rock_overlay = flags.is_some_and(|f| f.is_a_rock);
                 let overlay_name = overlay_id.and_then(|id| {
                     overlay_registry
                         .and_then(|registry| registry.name(id))
@@ -7046,6 +8043,41 @@ pub(super) fn render_3d_tactical_pass(
                             ));
                             rendered_3d_resource = true;
                         }
+                    } else if is_rock_overlay {
+                        // Collision-blocking RA2 Overlay rocks (`IsARock=yes`, e.g. ROCK01..ROCK07):
+                        // render sculpted 3D faceted boulders matching collision 1-to-1 with real shadows & SSAO!
+                        let hash = (rx as u32)
+                            .wrapping_mul(89)
+                            .wrapping_add((ry as u32).wrapping_mul(149))
+                            .wrapping_add(u32::from(overlay_id.unwrap_or(0)) * 31)
+                            .wrapping_add(u32::from(wall_frame) * 17);
+                        let variant = (hash % 4) as u8;
+                        let key = world_3d.procedural_boulder_mesh(
+                            device,
+                            queue,
+                            batch_renderer,
+                            variant,
+                            &presentation.theater_name,
+                        );
+                        let yaw = (hash % 360) as f32 * (std::f32::consts::TAU / 360.0);
+                        let sx = 0.84 + ((hash >> 3) % 30) as f32 * 0.01;
+                        let sy = 0.80 + ((hash >> 7) % 38) as f32 * 0.01;
+                        let sz = 0.84 + ((hash >> 11) % 30) as f32 * 0.01;
+                        let model = Mat4::from_translation(Vec3::new(
+                            rx as f32 + 0.5,
+                            ground_y,
+                            ry as f32 + 0.5,
+                        )) * Mat4::from_rotation_y(yaw)
+                            * Mat4::from_scale(Vec3::new(sx, sy, sz));
+                        mesh_draws.push((
+                            key,
+                            MeshInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha,
+                                house_rgb: [0.0; 4],
+                            },
+                        ));
+                        rendered_3d_resource = true;
                     } else if is_tiberium {
                         let is_gem = overlay_name
                             .is_some_and(|n| n.to_ascii_uppercase().contains("GEM"));
@@ -7289,20 +8321,13 @@ pub(super) fn render_3d_tactical_pass(
         if inst.size[0] <= 0.5 || inst.size[1] <= 0.5 {
             return;
         }
-        let page_opt = match target {
-            // Skip ALL SHP/terrain embedded shadow frames in 3D mode
-            ObjectTexture::SpriteAtlasEdit(_, TerrainPiece::Shadow)
-            | ObjectTexture::TerrainShp(TerrainPiece::Shadow) => return,
-            ObjectTexture::ShpPage(p) | ObjectTexture::SpriteAtlasEdit(p, _) => Some(p),
-            ObjectTexture::TerrainShp(TerrainPiece::Body) => None,
-            _ => return,
-        };
+        if !world_billboard_allowed(target, owner_id, &replaced_terrain_ids) {
+            return;
+        }
+        let page_opt = if let ObjectTexture::ShpPage(page) = target { Some(page) } else { None };
         if owner_id.is_some_and(|oid| {
             replaced_entity_ids.contains(&oid) || hidden_3d_effect_ids.contains(&oid)
         }) {
-            return;
-        }
-        if terrain_billboard_replaced(target, owner_id, &replaced_terrain_ids) {
             return;
         }
         // Project the original animated WAKE1 frame onto the sea, centred on
@@ -7720,11 +8745,18 @@ pub(super) fn render_3d_tactical_pass(
             } else if let Some((limbs, _model_h, _)) =
                 world_3d.custom_vxl_limbs_at_frame(device, &upper_armed, 0)
             {
+                let ghost_align = if upper_armed == "NATBNK" {
+                    Mat4::from_translation(Vec3::new(0.0, 0.0, -1.90))
+                        * Mat4::from_rotation_y((-0.02998_f32).atan())
+                        * Mat4::from_rotation_x((-0.05075_f32).atan())
+                } else {
+                    Mat4::IDENTITY
+                };
                 for (limb_idx, local) in limbs.into_iter().enumerate() {
                     voxel_draws.push((
                         VoxelMeshKey::new(&upper_armed, 0, 0, limb_idx),
                         VoxelInstanceGpu {
-                            model: (ghost_anchor * local).to_cols_array_2d(),
+                            model: (ghost_anchor * ghost_align * local).to_cols_array_2d(),
                             tint_alpha: ghost_tint,
                             remap_and_pal: [0, 0],
                             slice_params: [1.0, 0.0, 1.0, 0.0],
@@ -7791,6 +8823,9 @@ pub(super) fn render_3d_tactical_pass(
     let mut dirty_sim_bounds: Vec<(u64, [f32; 3], [f32; 3])> = Vec::new();
     {
         let cam_3d = &mut state.match_state.input.camera_3d;
+        if pending_blast_shake > 0.01 {
+            cam_3d.trigger_blast_shake(now_secs, pending_blast_shake);
+        }
         cam_3d.fps_cover = std::sync::Arc::new(fps_cover);
         cam_3d.entity_world_bounds.clear();
         for &(eid, wmin, wmax, lmin, lmax) in &rendered_entity_bounds {
@@ -7905,8 +8940,13 @@ pub(super) fn render_3d_tactical_pass(
             false,
         );
     } else if let Some(mw) = vm_muzzle_view
-        && !fps_view_unit_id.is_some_and(|id| state.match_state.sim_runtime.presentation()
-            .is_some_and(|rt| rt.simulation.fps_gunner_psi_pulse(id, &rt.resources.rules)))
+        && !fps_view_unit_id.is_some_and(|id| {
+            state
+                .match_state
+                .sim_runtime
+                .frame()
+                .is_some_and(|f| f.object(id).is_some_and(|e| e.fps_gunner_psi_pulse()))
+        })
         && !crate::sim::world::fps_specials_a::contact_only(&state.match_state.input.camera_3d.fps_unit_type_upper)
         && !matches!(state.match_state.input.camera_3d.fps_unit_type_upper.as_str(), "CAOS" | "DLPH" | "ZEP" | "SPY")
     {
@@ -7915,33 +8955,72 @@ pub(super) fn render_3d_tactical_pass(
         let mw = if cam_3d.fps_shot_count.wrapping_sub(1) % 2 == 1 {
             vm_muzzle_alt_view.unwrap_or(mw)
         } else { mw };
-        if (0.0..0.075).contains(&shot_age) {
-            let fade = 1.0 - (shot_age / 0.075) as f32;
+        let is_heavy_cannon_1p = matches!(
+            cam_3d.fps_unit_type_upper.as_str(),
+            "MTNK" | "HTNK" | "APOC" | "LASH" | "TNKD" | "MGTK" | "DEST" | "GTGCAN"
+        );
+        let flash_dur = if is_heavy_cannon_1p { 0.072 } else { 0.048 };
+        if (0.0..flash_dur).contains(&shot_age) {
+            let fade = 1.0 - (shot_age / flash_dur) as f32;
+            let ads_scale = 1.0 - if is_heavy_cannon_1p { 0.28 } else { 0.42 } * cam_3d.fps_vm_ads_t.clamp(0.0, 1.0);
             let roll = (cam_3d.fps_shot_count as f32) * 1.17;
             let is_optical_1p = matches!(
                 cam_3d.fps_unit_type_upper.as_str(),
                 "SREF" | "ATESLA" | "SHK" | "TTNK" | "CLEG" | "CCOMAND" | "DISK" | "DESO"
             );
-            if is_optical_1p {
+            let gunner = fps_unit_id.and_then(|id| {
+                state
+                    .match_state
+                    .sim_runtime
+                    .frame()?
+                    .object(id)?
+                    .fps_gunner_shot()
+            });
+            if is_optical_1p || gunner.is_some_and(|g| g.tracer().1) {
                 push_star_flare(
                     &mut vm_fx_verts,
                     mw,
-                    0.095 * fade + 0.024,
+                    (0.038 * fade + 0.008) * ads_scale,
                     Vec3::X,
                     Vec3::Y,
-                    [0.62, 0.94, 1.0, 0.85 * fade],
+                    {
+                        let [r, g, b] = gunner.map_or([0.62, 0.94, 1.0], |shot| shot.tracer().0);
+                        [r, g, b, 0.44 * fade * fade]
+                    },
                     roll,
+                );
+            } else if is_heavy_cannon_1p {
+                // Heavy tank cannon: forceful, crisp high-energy starburst + hot forward blast tongue
+                push_muzzle_star(
+                    &mut vm_fx_verts,
+                    mw,
+                    (0.066 * fade + 0.014) * ads_scale,
+                    Vec3::X,
+                    Vec3::Y,
+                    [1.0, 0.76, 0.26, 0.78 * fade.powf(1.4)],
+                    roll,
+                    6.0,
+                );
+                push_muzzle_star(
+                    &mut vm_fx_verts,
+                    mw + Vec3::new(0.0, 0.0, -0.045),
+                    (0.042 * fade + 0.009) * ads_scale,
+                    Vec3::X,
+                    Vec3::Y,
+                    [1.0, 0.94, 0.68, 0.68 * fade.powf(1.6)],
+                    roll + 0.52,
+                    5.0,
                 );
             } else {
                 push_muzzle_star(
                     &mut vm_fx_verts,
                     mw,
-                    0.075 * fade + 0.018,
+                    (0.032 * fade + 0.007) * ads_scale,
                     Vec3::X,
                     Vec3::Y,
-                    [1.0, 0.84, 0.38, 0.85 * fade],
+                    [1.0, 0.84, 0.38, 0.48 * fade * fade],
                     roll,
-                    5.0,
+                    6.0,
                 );
             }
         }
@@ -8013,15 +9092,32 @@ fn rotate_around_vxl_pivot(piv: Vec3, angle_z: f32) -> Mat4 {
     Mat4::from_translation(piv) * Mat4::from_rotation_z(angle_z) * Mat4::from_translation(-piv)
 }
 
-/// Terrain SHP instances retain their owning simulation object through the
-/// draw plan. A cropped frame's projected anchor can land in a different cell.
-fn terrain_billboard_replaced(
+/// Stock weapon flashes are separate AnimClass objects, not the bullet.
+/// CRM60 uses the eight compass sprites; CRFlakGuyGun uses GUNFIRE.
+fn weapon_anim_replaced(name: &str) -> bool {
+    matches!(name,
+        "CDGAS" | "GUNFIRE" | "GUNFIRE2" | "RING1" | "UCFLASH" | "UCCONS" | "UCINIT"
+        | "MGUN-N" | "MGUN-NE" | "MGUN-E" | "MGUN-SE"
+        | "MGUN-S" | "MGUN-SW" | "MGUN-W" | "MGUN-NW"
+    )
+}
+
+/// Only the 3D pass filters the shared plan; 2D and PiP need all pieces.
+/// Both projectile builders in instances/projectiles.rs submit the SHP body
+/// as SpriteAtlasEdit. A round can already be gone from the live projectile
+/// list when that display plan is drawn, so its ID alone is insufficient.
+fn world_billboard_allowed(
     target: ObjectTexture,
     owner_id: Option<u64>,
     replaced_terrain_ids: &HashSet<u64>,
 ) -> bool {
-    matches!(target, ObjectTexture::TerrainShp(TerrainPiece::Body))
-        && owner_id.is_some_and(|id| replaced_terrain_ids.contains(&id))
+    match target {
+        ObjectTexture::ShpPage(_) => true,
+        ObjectTexture::TerrainShp(TerrainPiece::Body) => {
+            !owner_id.is_some_and(|id| replaced_terrain_ids.contains(&id))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(all(test, tests_app_presentation_render))]
@@ -8045,6 +9141,33 @@ mod tests {
                 .collect();
             assert_eq!(seen.len(), 6);
         }
+    }
+
+    #[test]
+    fn occupied_building_uses_its_target_facing_wall_even_with_remote_sprite_offsets() {
+        let cover = crate::sim::world::FpsCover::default();
+        let bounds = (Vec3::new(10., 2., 20.), Vec3::new(13., 7., 22.));
+        let raw = Vec3::new(5., 0., 18.);
+        for target in [Vec3::new(19., 1., 19.), Vec3::new(11., 9., 4.)] {
+            let p = garrison_muzzle(&cover, 1, bounds, raw, target);
+            assert!(p.cmpge(bounds.0).all() && p.cmple(bounds.1).all());
+            assert!(if target.x > 13. { p.x == 13. } else { p.z == 20. });
+        }
+    }
+
+    #[test]
+    fn recessed_garrison_port_stops_at_the_first_solid_voxel() {
+        use crate::sim::world::{CoverGrid, FpsCover};
+        // The top floor overhangs the firing floor by one cell.
+        let lo = Vec3::new(10., 2., 20.);
+        let hi = lo + Vec3::new(3., 2., 1.);
+        let grid = CoverGrid::new(&[1, 1, 1, 1, 0, 1], [3, 2, 1], [1.; 3]).unwrap();
+        let mut cover = FpsCover::default();
+        cover.insert(7, lo, vec![grid.part(Mat4::from_translation(lo)).unwrap()]);
+        let target = Vec3::new(20., 2., 20.5);
+        let port = garrison_muzzle(&cover, 7, (lo, hi), Vec3::ZERO, target);
+        assert!((port.x - 12.).abs() < 1e-4);
+        assert!((2.0..3.0).contains(&port.y));
     }
 
     #[test]
@@ -8098,6 +9221,17 @@ mod tests {
         }
         let low = first_person_barrel(basis, Vec3::new(0.4,-0.9,0.), tip);
         assert!(low.transform_point3(tip).z > 2.99);
+    }
+
+    #[test]
+    fn ifv_weapon_fx_is_bound_to_the_launch_loadout() {
+        use crate::sim::world::GunnerShot as G;
+        assert_eq!(gunner_fx(G::Rifle), WeaponVfxKind::SmallArms);
+        assert_eq!(gunner_fx(G::Sniper), WeaponVfxKind::SmallArms);
+        assert_eq!(gunner_fx(G::Missile), WeaponVfxKind::Rocket);
+        assert_eq!(gunner_fx(G::Tesla), WeaponVfxKind::Tesla);
+        assert_eq!(gunner_fx(G::Radiation), WeaponVfxKind::Radiation);
+        assert_eq!(gunner_fx(G::Chrono), WeaponVfxKind::Chrono);
     }
 
     #[test]
@@ -8193,14 +9327,27 @@ mod tests {
     fn terrain_billboard_keeps_fallback_for_each_unreplaced_owner() {
         let replaced = HashSet::from([10]);
         let terrain_body = ObjectTexture::TerrainShp(TerrainPiece::Body);
-        assert!(terrain_billboard_replaced(terrain_body, Some(10), &replaced));
-        assert!(!terrain_billboard_replaced(terrain_body, Some(11), &replaced));
-        assert!(!terrain_billboard_replaced(terrain_body, None, &replaced));
-        assert!(!terrain_billboard_replaced(
-            ObjectTexture::ShpPage(0),
-            Some(10),
-            &replaced,
-        ));
+        assert!(!world_billboard_allowed(terrain_body, Some(10), &replaced));
+        assert!(world_billboard_allowed(terrain_body, Some(11), &replaced));
+        assert!(world_billboard_allowed(terrain_body, None, &replaced));
+        assert!(world_billboard_allowed(ObjectTexture::ShpPage(0), Some(10), &replaced));
+    }
+
+    #[test]
+    fn ifv_shots_never_billboard_stale_projectiles_or_directional_flashes() {
+        let replaced = HashSet::new();
+        for part in [TerrainPiece::Body, TerrainPiece::Shadow] {
+            let bullet = ObjectTexture::SpriteAtlasEdit(3, part);
+            assert!(!world_billboard_allowed(bullet, None, &replaced));
+            assert!(!world_billboard_allowed(bullet, Some(17), &replaced));
+        }
+        assert!(world_billboard_allowed(ObjectTexture::ShpPage(3), Some(17), &replaced));
+        for dir in ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] {
+            assert!(weapon_anim_replaced(&format!("MGUN-{dir}")));
+        }
+        assert!(weapon_anim_replaced("GUNFIRE"));
+        assert!(!weapon_anim_replaced("MGUN-NORTH"));
+        assert!(!weapon_anim_replaced("WAKE1"));
     }
 
     #[test]

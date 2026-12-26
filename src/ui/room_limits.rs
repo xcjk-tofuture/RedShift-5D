@@ -31,7 +31,7 @@ pub(crate) const PLAYERS: TrackbarRange =
 
 /// LAN and Internet publish the same two kinds of room. The mode is
 /// committed only when the create dialog is confirmed.
-pub(crate) const MODES: [&str; 2] = ["精简模式", "战役模式"];
+pub(crate) const MODES: [&str; 2] = ["经典模式", "战役模式"];
 
 pub(crate) fn mode_widgets(
     caption: u16,

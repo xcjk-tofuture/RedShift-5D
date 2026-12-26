@@ -1503,13 +1503,13 @@ fn gameplay_binding_uses_source_order_and_constructed_house_ids() {
     }
     // Gameplay requires a frozen start and admitted endpoints. Rejection
     // does not take or mutate any sockets.
-    assert!(gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING).is_err());
+    assert!(gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING, false).is_err());
     let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 30123);
     session.bind_network_endpoint(&host_name, host).unwrap();
     session.prepare_network_timing(2, || 0).unwrap();
     session.freeze_network_start(19, None).unwrap();
     let (local_house, seed, connections) =
-        gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING).unwrap();
+        gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING, false).unwrap();
     assert_eq!((local_house, seed), (0, 19));
     assert_eq!(connections.peers().collect::<Vec<_>>(), vec![(1, host)]);
     assert_eq!(session.network_endpoint(0), Some(host));
@@ -1558,7 +1558,7 @@ fn loading_survivor_connections_handoff_the_original_majority_certificate() {
     assert_eq!(session.network_endpoint(0), Some(host));
     assert_eq!(session.network_setup().unwrap().humans.len(), 3);
     let (local, seed, connections) =
-        gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING).unwrap();
+        gameplay_connections(&session, &sim, LOBBY_RETRY_TIMING, false).unwrap();
     let rate = NonZeroU32::new(5).unwrap();
     let agreement = StartupAgreement::new(
         [(0, 2), (1, 0), (2, 1)],

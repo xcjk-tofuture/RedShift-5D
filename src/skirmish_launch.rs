@@ -535,6 +535,17 @@ pub struct CoopOptions {
     pub range_percent: u16,
     pub switch_seconds: u16,
     pub death_seconds: u16,
+    #[serde(default = "default_coop_percent", skip_serializing_if = "is_coop_percent_default")]
+    pub speed_percent: u16,
+    #[serde(default = "default_coop_percent", skip_serializing_if = "is_coop_percent_default")]
+    pub headshot_percent: u16,
+}
+
+fn default_coop_percent() -> u16 {
+    100
+}
+fn is_coop_percent_default(value: &u16) -> bool {
+    *value == 100
 }
 
 impl Default for CoopOptions {
@@ -550,6 +561,8 @@ impl Default for CoopOptions {
             range_percent: 200,
             switch_seconds: 5,
             death_seconds: 10,
+            speed_percent: 100,
+            headshot_percent: 100,
         }
     }
 }
@@ -583,13 +596,15 @@ impl CoopOptions {
         if !(100..=300).contains(&self.damage_percent)
             || !(100..=300).contains(&self.rof_percent)
             || !(100..=300).contains(&self.range_percent)
+            || !(50..=300).contains(&self.speed_percent)
+            || !(100..=500).contains(&self.headshot_percent)
             || self.ai_levels.iter().any(|&n| n > 2)
             || self.armor_percent > 75
             || self.switch_seconds > 120
             || self.death_seconds > 120
         {
             return Err(
-                "FPS 伤害、射速和射程须为 100～300%，减伤 0～75%，切换和阵亡冷却 0～120 秒".into(),
+                "FPS 伤害/射速/射程 100～300%，减伤 0～75%，移速 50～300%，爆头 100～500%，冷却 0～120 秒".into(),
             );
         }
         if (self.operator_rows | self.ai_rows) >> NETWORK_PLAYER_SLOT_COUNT != 0

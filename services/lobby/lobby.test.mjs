@@ -319,3 +319,532 @@ test('cancelling the mission return releases the name and keeps the remaining re
   assert.equal(srv.rooms.size,1);
   assert.equal(srv.rooms.get('story'),host.room);
 });
+
+test('mid_join supports online campaign FPS seats, blocks RTS, and enforces 5-player cap',()=>{
+  const {srv,match}=playMission();
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const viewer=sign('Charlie');
+  const listed=srv.matches(viewer).matches;
+  assert.equal(listed.length,1);
+  assert.equal(listed[0].match_id,match.match_id);
+  assert.equal(listed[0].campaign,true);
+  assert.equal(listed[0].open_fps_slots,3);
+  assert.equal(listed[0].houses[0].house,0x80);
+
+  // External mid-join can NEVER request RTS.
+  assert.throws(()=>srv.execute(viewer,'mid_join',{match_id:match.match_id,role:'rts'}),/mid_join_fps_only/);
+
+  // Join as FPS (source_index 2) into the shared campaign player House.
+  const c0=viewer.seq;
+  srv.execute(viewer,'mid_join',{match_id:match.match_id});
+  const ev=assertEvent(srv.batch(viewer,c0).events,'mid_join_started');
+  assert.equal(ev.joined_source,2);
+  assert.equal(ev.target_house,0x80);
+  assert.equal(ev.users.length,2); // exact initial startup roster!
+  assert.equal(ev.relay.source_index,2);
+  const mj=Buffer.from(ev.relay.mid_join_certificate,'base64url');
+  assert.equal(mj.length,70);
+  assert.equal(mj.subarray(0,4).toString(),'VMJ1');
+  assert.equal(mj.readUInt32LE(20),0b111);
+  assert.equal(mj[35],2);
+  assert.equal(mj[36],0x80);
+  assert.equal(mj[37],1);
+
+  // Fill remaining 2 FPS slots (total 5 players: 1 RTS + 4 FPS), then 6th is rejected.
+  const p4=sign('Dave'), p5=sign('Eve'), p6=sign('Frank');
+  srv.execute(p4,'mid_join',{match_id:match.match_id});
+  srv.execute(p5,'mid_join',{match_id:match.match_id});
+  assert.equal(srv.matches(p6).matches[0].open_fps_slots,0);
+  assert.throws(()=>srv.execute(p6,'mid_join',{match_id:match.match_id}),/room_full/);
+
+  // Mid-joiner leaving frees its FPS slot again.
+  srv.execute(p5,'leave',{});
+  assert.equal(srv.matches(p6).matches[0].open_fps_slots,1);
+  srv.execute(p6,'mid_join',{match_id:match.match_id});
+});
+
+test('mid_join supports online skirmish per-House FPS seats and map download',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('Host'), guest=sign('Guest'), late=sign('LateFps');
+  srv.execute(host,'create',{channel:{name:'skirmish',kind:41,max_users:8,ex_info:''}});
+  srv.execute(guest,'join',{channel:'skirmish'});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  o.launch.humans[0].name='Host';
+  o.launch.humans[1].name='Guest';
+  const map=Buffer.from('[Basic]\nName=MidJoinTest\n');
+  const mapDigest=digest(map);
+  o.map_metadata.byte_length=map.length;
+  o.map_metadata.source_sha256=mapDigest;
+  o.map_metadata.effective_digest=mapDigest;
+  srv.execute(host,'options',{options:o});
+  srv.execute(host,'map_upload',{digest:mapDigest,byte_length:map.length,offset:0,data:map.toString('base64url')});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:mapDigest,effective_map_digest:mapDigest,staging_digest:''};
+  for(const u of [host,guest]){
+    srv.execute(u,'map_status',{...proof,status:1});
+    srv.execute(u,'ready',{...proof,ready:true});
+  }
+  srv.execute(host,'start',{...proof,users:['Host','Guest']});
+  const match={match_id:host.room.match.id};
+  for(const u of [host,guest])srv.execute(u,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[{source_index:1,round_trip_ms:30}]});
+  srv.execute(guest,'latency_ready',{...match,pings:[{source_index:0,round_trip_ms:40}]});
+
+  const listed=srv.matches(late).matches;
+  assert.equal(listed.length,1);
+  assert.equal(listed[0].campaign,false);
+  assert.equal(listed[0].houses.length,2);
+  assert.deepEqual(listed[0].houses.map(h=>h.house),[0x80,0x81]);
+  assert.equal(listed[0].open_fps_slots,8);
+
+  // Late player chooses Guest's House (0x81) specifically.
+  const c0=late.seq;
+  srv.execute(late,'mid_join',{match_id:match.match_id,house:0x81});
+  const ev=assertEvent(srv.batch(late,c0).events,'mid_join_started');
+  assert.equal(ev.joined_source,2);
+  assert.equal(ev.target_house,0x81);
+  assert.equal(ev.pings.length,2);
+  // Late joiner can download the room's map directly!
+  const chunk=srv.map(late,mapDigest,0);
+  assert.equal(chunk.complete,true);
+});
+
+test('solo online start emits VO2C ordered_alone and mid_join_preview reserves and releases FPS seat',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('SoloHost'), late=sign('PreviewFps'), other=sign('OtherViewer');
+  srv.execute(host,'create',{channel:{name:'solo-camp',kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name='SoloHost';
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'SoloHost',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  const c0=host.seq;
+  srv.execute(host,'start',{...proof,users:['SoloHost']});
+  const started=assertEvent(srv.batch(host,c0).events,'game_started');
+  const cert=Buffer.from(started.relay.ordering_certificate,'base64url');
+  assert.equal(cert.subarray(0,4).toString(),'VO2C');
+  assert.equal(cert[34],2); // CERTIFICATE_ORDERED_ALONE
+  const match={match_id:host.room.match.id};
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+  assert.equal(host.room.match.stage,'playing');
+
+  // 4 FPS seats initially open.
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,4);
+
+  // Preview enters the staging room and RESERVES 1 FPS seat (占位).
+  const c1=late.seq;
+  srv.execute(late,'mid_join_preview',{match_id:match.match_id});
+  const preview=assertEvent(srv.batch(late,c1).events,'mid_join_room');
+  assert.equal(preview.channel.name,'solo-camp');
+  assert.equal(preview.options.campaign.stage,'ALL01UMD');
+  assert.equal(preview.options.launch.humans.some(h=>h.name==='PreviewFps'),true);
+  assert.equal(preview.members.some(m=>m.name==='PreviewFps'),true);
+  assert.equal(preview.reserved_names.includes('PreviewFps'),true);
+  assert.equal(preview.target_house,0x80);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+
+  // Leaving staging room frees the reserved seat immediately.
+  srv.execute(late,'leave',{});
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,4);
+
+  // Preview again, then confirm mid_join using the reserved seat!
+  srv.execute(late,'mid_join_preview',{match_id:match.match_id});
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+  const c2=late.seq;
+  srv.execute(late,'mid_join',{match_id:match.match_id});
+  const mj=assertEvent(srv.batch(late,c2).events,'mid_join_started');
+  const mjCert=Buffer.from(mj.relay.mid_join_certificate,'base64url');
+  assert.equal(mjCert.subarray(0,4).toString(),'VMJ1');
+  assert.equal(mjCert[34],2); // matches VO2C ordered_alone!
+  assert.equal(mj.joined_source,1);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+
+  // If player 2 disconnects/fails (finish), they can preview and re-mid-join cleanly
+  // with a fresh source_index without hitting 409 match_active!
+  srv.execute(late,'finish',{match_id:match.match_id});
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,4);
+  const c3=late.seq;
+  srv.execute(late,'mid_join_preview',{match_id:match.match_id});
+  const preview2=assertEvent(srv.batch(late,c3).events,'mid_join_room');
+  assert.equal(preview2.reserved_names.includes('PreviewFps'),true);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+  const c4=late.seq;
+  srv.execute(late,'mid_join',{match_id:match.match_id});
+  const mj2=assertEvent(srv.batch(late,c4).events,'mid_join_started');
+  assert.equal(mj2.joined_source,2);
+  assert.equal(mj2.relay.source_index,2);
+  assert.equal(srv.matches(other).matches[0].open_fps_slots,3);
+
+  // When both host and re-joined player 2 finish with back_to_room, the room cleanly reopens.
+  srv.execute(host,'finish',{match_id:match.match_id,back_to_room:true});
+  srv.execute(late,'finish',{match_id:match.match_id,back_to_room:true});
+  assert.equal(host.room.match,null);
+  assert.equal(srv.matches(other).matches.length,0);
+});
+
+test('mid-join broadcasts mid_join_roster to in-game peers and refreshes staging observers',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('CampHost'), p2=sign('MidFpsTwo'), p3=sign('MidFpsThree');
+  srv.execute(host,'create',{channel:{name:'roster-test',kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name='CampHost';
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'CampHost',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  const c0=host.seq;
+  srv.execute(host,'start',{...proof,users:['CampHost']});
+  const match=assertEvent(srv.batch(host,c0).events,'game_started');
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+
+  // Both p2 and p3 enter the staging room (both in reserved_names -> 待进入; Host NOT -> 游戏中).
+  const p2c0=p2.seq, p3c0=p3.seq, hc0=host.seq;
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  const p2Preview1=assertEvent(srv.batch(p2,p2c0).events,'mid_join_room');
+  assert.equal(p2Preview1.reserved_names.includes('CampHost'),false);
+  assert.equal(p2Preview1.reserved_names.includes('MidFpsTwo'),true);
+
+  const p2c1=p2.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const p3Preview1=assertEvent(srv.batch(p3,p3c0).events,'mid_join_room');
+  assert.equal(p3Preview1.reserved_names.includes('MidFpsTwo'),true);
+  assert.equal(p3Preview1.reserved_names.includes('MidFpsThree'),true);
+  // p2 got live observer refresh showing p3 reserved too.
+  const p2Preview2=assertEvent(srv.batch(p2,p2c1).events,'mid_join_room');
+  assert.equal(p2Preview2.reserved_names.includes('MidFpsThree'),true);
+
+  // p2 enters the match: host gets mid_join_roster, p3 gets refreshed mid_join_room
+  // where MidFpsTwo is NO LONGER in reserved_names (-> 游戏中!).
+  const p3c1=p3.seq;
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  const hostRoster=assertEvent(srv.batch(host,hc0).events,'mid_join_roster');
+  assert.deepEqual(hostRoster.mid_joins,[{source_index:1,name:'MidFpsTwo',house:0x80}]);
+  const p3Preview2=assertEvent(srv.batch(p3,p3c1).events,'mid_join_room');
+  assert.equal(p3Preview2.reserved_names.includes('MidFpsTwo'),false);
+  assert.equal(p3Preview2.reserved_names.includes('MidFpsThree'),true);
+
+  // p3 enters the match and receives BOTH MidFpsTwo and MidFpsThree in mid_joins.
+  const p3c2=p3.seq;
+  srv.execute(p3,'mid_join',{match_id:match.match_id});
+  const p3Started=assertEvent(srv.batch(p3,p3c2).events,'mid_join_started');
+  assert.deepEqual(p3Started.mid_joins,[
+    {source_index:1,name:'MidFpsTwo',house:0x80},
+    {source_index:2,name:'MidFpsThree',house:0x80},
+  ]);
+  const hostRoster2=assertEvent(srv.batch(host,host.seq-1).events,'mid_join_roster');
+  assert.equal(hostRoster2.mid_joins.length,2);
+});
+
+test('mid-join snapshot relay handles request, chunked upload, sha256 check, broadcast, reuse, and auth',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('SnapHost'), p2=sign('SnapP2'), p3=sign('SnapP3'), outsider=sign('Outsider');
+  srv.execute(host,'create',{channel:{name:'snap-test',kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name='SnapHost';
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:'SnapHost',role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  const c0=host.seq;
+  srv.execute(host,'start',{...proof,users:['SnapHost']});
+  const match=assertEvent(srv.batch(host,c0).events,'game_started');
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+
+  // p2 previews and joins; preview/mid_join do NOT prematurely capture a stale pre-load snapshot.
+  const hc0=host.seq;
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  assert.equal(srv.batch(host,hc0).events.some(e=>e.type==='snapshot_request'),false);
+
+  // After loading map/3D assets, p2 calls request_snapshot -> lobby emits snapshot_request to host.
+  const hc1=host.seq;
+  srv.execute(p2,'request_snapshot',{match_id:match.match_id});
+  const snapReq=assertEvent(srv.batch(host,hc1).events,'snapshot_request');
+  assert.equal(snapReq.match_id,match.match_id);
+  assert.ok(snapReq.request_id);
+
+  // Bad digest is rejected cleanly.
+  const payload=Buffer.alloc(40000,0x5a);
+  const digest=createHash('sha256').update(payload).digest('hex');
+  const badDigest='0'.repeat(64);
+  assert.throws(()=>srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:'bad1',digest:badDigest,frame:120,
+    byte_length:32768,offset:0,data:payload.subarray(0,32768).toString('base64url'),
+  }),{code:'hash_mismatch'});
+
+  // Multi-chunk upload (40,000 bytes across 2 chunks) broadcasts snapshot_available to waiting p2.
+  const p2c=p2.seq;
+  srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:snapReq.request_id,digest,frame:120,
+    byte_length:payload.length,offset:0,data:payload.subarray(0,32768).toString('base64url'),
+  });
+  // Idempotent retry of chunk 0 succeeds without error.
+  srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:snapReq.request_id,digest,frame:120,
+    byte_length:payload.length,offset:0,data:payload.subarray(0,32768).toString('base64url'),
+  });
+  srv.execute(host,'snapshot_upload',{
+    match_id:match.match_id,request_id:snapReq.request_id,digest,frame:120,
+    byte_length:payload.length,offset:32768,data:payload.subarray(32768).toString('base64url'),
+  });
+  const avail=assertEvent(srv.batch(p2,p2c).events,'snapshot_available');
+  assert.equal(avail.digest,digest);
+  assert.equal(avail.frame,120);
+  assert.equal(avail.byte_length,payload.length);
+
+  // Authorized download succeeds and reassembles identically; outsider is denied (403).
+  assert.throws(()=>srv.snapshot(outsider,digest,match.match_id,0),{status:403});
+  const ch0=srv.snapshot(p2,digest,match.match_id,0);
+  assert.equal(ch0.complete,false);
+  const ch1=srv.snapshot(p2,digest,match.match_id,32768);
+  assert.equal(ch1.complete,true);
+  const downloaded=Buffer.concat([Buffer.from(ch0.data,'base64url'),Buffer.from(ch1.data,'base64url')]);
+  assert.deepEqual(downloaded,payload);
+
+  // Within the 2s freshness window, p3 calling request_snapshot reuses the fresh snapshot without re-asking host.
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const p3j=p3.seq;
+  srv.execute(p3,'mid_join',{match_id:match.match_id});
+  const p3Started=assertEvent(srv.batch(p3,p3j).events,'mid_join_started');
+  assert.deepEqual(p3Started.snapshot,{digest,frame:120,byte_length:payload.length});
+  const hc2=host.seq;
+  const p3r=p3.seq;
+  srv.execute(p3,'request_snapshot',{match_id:match.match_id});
+  const p3Avail=assertEvent(srv.batch(p3,p3r).events,'snapshot_available');
+  assert.equal(p3Avail.digest,digest);
+  assert.equal(srv.batch(host,hc2).events.some(e=>e.type==='snapshot_request'),false);
+});
+
+function startSoloCampaign(srv, hostName, roomName) {
+  const host=srv.sessions.get(srv.login({nickname:hostName,protocol:4},'local').token);
+  srv.execute(host,'create',{channel:{name:roomName,kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  const l=o.launch, md=o.map_metadata;
+  l.humans=[l.humans[0]];
+  l.humans[0].name=hostName;
+  l.humans[0].raw_slot_index=0;
+  delete l.humans[0].slot.crew_leader;
+  delete l.humans[0].slot.crew_difficulty;
+  delete l.options.host_rules;
+  l.ai_player_count=0;l.opponents=[];l.selected_map_file='ALL01UMD.MAP';
+  md.player_capacity=5;o.observer_row=null;o.cooperative_campaign=null;
+  o.campaign={series:'RS5D_YR_ALL',stage:'ALL01UMD',player_limit:5,
+    manifest_sha256:'1'.repeat(64),map_sha256:md.source_sha256,
+    effective_map_digest:md.effective_digest,difficulty:1,attempt:1,
+    carry_over:{globals:null,countdown_frames:null,map_stage:null,houses:[]},
+    playing_sources:[{player:hostName,role:'RTS'}]};
+  srv.execute(host,'options',{options:o});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:o.map_metadata.source_sha256,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  srv.execute(host,'start',{...proof,users:[hostName]});
+  const match={match_id:host.room.match.id};
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+  return {host,match};
+}
+
+test('host leaving active campaign match transfers host, renames room, and keeps mid_join 1-to-1',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const {host,match}=startSoloCampaign(srv,'OrigHost',"OrigHost's_game");
+  const p2=sign('SurvTwo'), p3=sign('LateThree'), viewer=sign('LobbyView');
+
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+
+  // Original host leaves while P2 remains alive.
+  srv.execute(host,'finish',{match_id:match.match_id});
+
+  // Match room host transfers to P2 and renames cleanly (no duplicate name when host creates a new room).
+  const activeMatches=srv.matches(viewer).matches;
+  assert.equal(activeMatches.length,1);
+  assert.equal(activeMatches[0].name,"SurvTwo's_game");
+  assert.deepEqual(activeMatches[0].names,['SurvTwo']);
+
+  srv.execute(host,'create',{channel:{name:"OrigHost's_game",kind:41,max_users:5,game_flags:8192,ex_info:''}});
+  const openRooms=srv.list(41,viewer).channels;
+  assert.deepEqual(openRooms.map(c=>c.name),["OrigHost's_game"]);
+  assert.notEqual(openRooms[0].name,activeMatches[0].name);
+
+  // P3 previews AFTER host left: no departed host, members 1-to-1 with launch.humans, operator_ai set.
+  const p2c0=p2.seq;
+  const p3c0=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const roomEv=assertEvent(srv.batch(p3,p3c0).events,'mid_join_room');
+  assert.equal(roomEv.members.length,roomEv.options.launch.humans.length);
+  assert.deepEqual(roomEv.members.map(m=>m.name),roomEv.options.launch.humans.map(h=>h.name));
+  assert.equal(roomEv.members.some(m=>m.name==='OrigHost'),false);
+  assert.equal(roomEv.options.campaign.operator_ai,'Hard');
+  assert.equal(roomEv.options.campaign.playing_sources.some(p=>p.role==='RTS'),false);
+
+  // P3 completes mid_join cleanly, then calls post-load request_snapshot.
+  const p3c1=p3.seq;
+  srv.execute(p3,'mid_join',{match_id:match.match_id});
+  const started=assertEvent(srv.batch(p3,p3c1).events,'mid_join_started');
+  assert.equal(started.joined_source,2);
+
+  // Surviving P2 receives snapshot_request as the new donor!
+  const p2c1=p2.seq;
+  srv.execute(p3,'request_snapshot',{match_id:match.match_id});
+  const snapReq=assertEvent(srv.batch(p2,p2c1).events,'snapshot_request');
+  assert.equal(snapReq.match_id,match.match_id);
+});
+
+test('crew_roles updates open_fps_slots and mid_join_room RTS/AI/FPS display live',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const {host,match}=startSoloCampaign(srv,'RoleHost','role-camp');
+  const p2=sign('RoleP2'), viewer=sign('RoleViewer');
+
+  assert.equal(srv.matches(viewer).matches[0].open_fps_slots,4);
+
+  // Host yields RTS to AI (now occupying 1 FPS seat).
+  srv.execute(host,'crew_roles',{
+    match_id:match.match_id,frame:15,
+    houses:[{house:0,leader_source:0,ai_rts:true,ai_level:0,rts_player:null,fps_players:['RoleHost'],standby_players:[]}],
+  });
+  assert.equal(srv.matches(viewer).matches[0].open_fps_slots,3);
+
+  const p2c0=p2.seq;
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  const room1=assertEvent(srv.batch(p2,p2c0).events,'mid_join_room');
+  assert.equal(room1.options.campaign.operator_ai,'Hard');
+  assert.equal(room1.options.campaign.playing_sources.some(x=>x.role==='RTS'),false);
+  assert.equal(room1.options.campaign.playing_sources.find(x=>x.player==='RoleHost')?.role,'FPS1');
+  assert.equal(room1.options.campaign.playing_sources.find(x=>x.player==='RoleP2')?.role,'FPS2');
+
+  // P2 joins and claims RTS from AI -> staging observer refreshes and shows P2 as RTS.
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  const p3=sign('RoleP3');
+  const p3c0=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const p3c1=p3.seq;
+  srv.execute(p2,'crew_roles',{
+    match_id:match.match_id,frame:30,
+    houses:[{house:0,leader_source:0,ai_rts:false,ai_level:0,rts_player:'RoleP2',fps_players:['RoleHost'],standby_players:[]}],
+  });
+  const refreshed=assertEvent(srv.batch(p3,p3c1).events,'mid_join_room');
+  assert.equal(refreshed.options.campaign.playing_sources.find(x=>x.player==='RoleP2')?.role,'RTS');
+  assert.equal(refreshed.options.campaign.playing_sources.find(x=>x.player==='RoleHost')?.role,'FPS1');
+  assert.ok(p3c0>=0);
+});
+
+test('skirmish host yield RTS to AI and leave keeps valid coop options and members 1-to-1',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const host=sign('SkHost'), p2=sign('SkP2'), p3=sign('SkP3'), viewer=sign('SkViewer');
+  srv.execute(host,'create',{channel:{name:'sk-room',kind:41,max_users:6,game_flags:0,ex_info:''}});
+  const o=JSON.parse(readFileSync(fixture)).rooms.cooperative;
+  o.launch.humans=[o.launch.humans[0]];
+  o.launch.humans[0].name='SkHost';
+  o.launch.humans[0].raw_slot_index=0;
+  delete o.launch.humans[0].slot.crew_leader;
+  delete o.launch.humans[0].slot.crew_difficulty;
+  o.launch.options.host_rules={coop:{crew_leaders:Array(30).fill(0),ai_levels:Array(30).fill(0),ai_rows:0,operator_rows:1,damage_percent:125,armor_percent:20,rof_percent:150,range_percent:200,switch_seconds:5,death_seconds:10}};
+  o.launch.options.host_rules.coop.crew_leaders[0]=1;
+  o.launch.opponents=[{raw_slot_index:1,difficulty:'Hard',country:8,country_random:false,color_index:1,color_random:false,start_position:'Auto',team:{Team:1}}];
+  o.launch.ai_player_count=1;
+  o.launch.humans[0].slot.team={Team:0};
+  o.launch.pre_fill_house_roster={
+    human_nodes:[{priority:o.launch.humans[0].slot.color_index,source_order:0,observer:false}],
+    ai_slots:Array.from({length:8},(_,slot_index)=>({slot_index,valid:slot_index===1})),
+    fixed_tail:['Neutral','Special'],
+  };
+  const mapBytes=Buffer.from('[Basic]\nName=Skirmish\n');
+  const mapSha=digest(mapBytes);
+  o.map_metadata.source_sha256=mapSha;
+  o.map_metadata.byte_length=mapBytes.length;
+  srv.execute(host,'options',{options:o});
+  srv.execute(host,'map_upload',{digest:mapSha,byte_length:mapBytes.length,offset:0,data:mapBytes.toString('base64url')});
+  const proof={revision:host.room.revision,version:'local',rules_digest:'rules',
+    map_digest:mapSha,effective_map_digest:o.map_metadata.effective_digest,staging_digest:''};
+  srv.execute(host,'map_status',{...proof,status:1});
+  srv.execute(host,'ready',{...proof,ready:true});
+  srv.execute(host,'start',{...proof,users:['SkHost']});
+  const match={match_id:host.room.match.id};
+  srv.execute(host,'relay_ready',match);
+  srv.execute(host,'latency_ready',{...match,pings:[]});
+
+  srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  srv.execute(host,'crew_roles',{
+    match_id:match.match_id,frame:10,
+    houses:[{house:0,leader_source:0,ai_rts:true,ai_level:1,rts_player:null,fps_players:['SkHost','SkP2'],standby_players:[]}],
+  });
+  srv.execute(host,'finish',{match_id:match.match_id});
+  assert.equal(srv.matches(viewer).matches[0].name,"SkP2's_game");
+
+  const p3c0=p3.seq;
+  srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
+  const ev=assertEvent(srv.batch(p3,p3c0).events,'mid_join_room');
+  assert.equal(ev.members.length,ev.options.launch.humans.length);
+  assert.equal(ev.members.some(m=>m.name==='SkHost'),false);
+  const coop=ev.options.launch.options.host_rules.coop;
+  assert.ok(coop.ai_rows>0);
+  assert.equal(coop.ai_rows&coop.operator_rows,0);
+  assert.ok(coop.ai_levels.every(n=>n>=0&&n<=2));
+});
+
+test('last active player finishing closes room when only staging observers remain',()=>{
+  const srv=new Lobby(randomBytes(32),'127.0.0.1:5000','local');
+  const sign=nickname=>srv.sessions.get(srv.login({nickname,protocol:4},'local').token);
+  const {host,match}=startSoloCampaign(srv,'GhostHost','ghost-room');
+  const obs=sign('GhostObs'), viewer=sign('GhostViewer');
+  srv.execute(obs,'mid_join_preview',{match_id:match.match_id});
+  srv.execute(host,'finish',{match_id:match.match_id});
+  assert.equal(srv.rooms.size,0);
+  assert.equal(srv.matches(viewer).matches.length,0);
+  assert.equal(obs.room,null);
+});

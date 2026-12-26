@@ -213,6 +213,9 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     if crate::app::input::campaign_input::is_locked(state) {
         return;
     }
+    if crate::app::presentation::mc_shader_ui::handle_mouse(state, button, pressed) {
+        return;
+    }
     if super::control_modes::hud_mouse(state, button, pressed)
         || super::control_modes::target_mouse(state, button, pressed)
     {
@@ -1192,6 +1195,9 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
     // VERA: a part grabbed in the layout edit mode follows the cursor.
     if crate::app::input::layout_edit::active(state) && !state.match_state.paused() {
         crate::app::input::layout_edit::cursor_moved(state);
+        return;
+    }
+    if crate::app::presentation::mc_shader_ui::handle_cursor_moved(state) {
         return;
     }
     // Paused in-game Options overlay: drive a live slider drag (visual/stored only —

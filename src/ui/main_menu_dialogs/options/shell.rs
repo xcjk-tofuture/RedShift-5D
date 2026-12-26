@@ -126,7 +126,11 @@ impl ShellGui {
     /// The slider holding the mouse since a press on it.
     fn held_slider(&self) -> Option<LauncherTrackbarId> {
         match self.gui.pressed().and_then(|node| self.control_of(node)) {
-            Some(Control::Setting(Setting::Slider(id))) => Some(id),
+            Some(Control::Setting(Setting::Slider(id)))
+                if !pilot_is_toggle(id) && !pilot_is_choice(id) =>
+            {
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -165,6 +169,48 @@ impl ShellGui {
         if let Some(dialog) = self.gui.top_dialog() {
             self.gui.set_dialog_scale(dialog, scale);
         }
+    }
+}
+
+/// Boolean Pilot options rendered as point-and-click checkboxes instead of sliders.
+fn pilot_is_toggle(id: LauncherTrackbarId) -> bool {
+    matches!(
+        id,
+        LauncherTrackbarId::PilotHeadshots
+            | LauncherTrackbarId::PilotInvert
+            | LauncherTrackbarId::PilotNearbyHp
+    )
+}
+
+/// Multi-choice Pilot options rendered as dropdown lists instead of sliders.
+fn pilot_is_choice(id: LauncherTrackbarId) -> bool {
+    matches!(
+        id,
+        LauncherTrackbarId::PilotSteering | LauncherTrackbarId::PilotShoulder
+    )
+}
+
+fn pilot_choice_items(id: LauncherTrackbarId) -> Option<Vec<String>> {
+    match id {
+        LauncherTrackbarId::PilotSteering => Some(
+            [
+                "VERA:PilotHybrid",
+                "VERA:PilotTank",
+                "VERA:PilotFollow",
+                "VERA:PilotCar",
+                "VERA:PilotOmni",
+            ]
+            .into_iter()
+            .map(tr)
+            .collect(),
+        ),
+        LauncherTrackbarId::PilotShoulder => Some(
+            ["VERA:PilotLeft", "VERA:PilotCenter", "VERA:PilotRight"]
+                .into_iter()
+                .map(tr)
+                .collect(),
+        ),
+        _ => None,
     }
 }
 
@@ -522,6 +568,9 @@ impl LauncherOptionsLayout {
         }
         let first_row = if internet && category == Category::Gameplay {
             IN_GAME_FIRST_ROW_UNDER_FF_GROUP
+        } else if category == Category::Display && height < 500 {
+            // Keep the fifth list and final checkbox above the status line at 640x480.
+            FIRST_ROW
         } else {
             IN_GAME_FIRST_ROW
         };
@@ -536,7 +585,43 @@ impl LauncherOptionsLayout {
                 _ => true,
             })
             .collect();
-        let end = page_rows(&mut controls, &settings, first_row, px);
+        let end = if category == Category::Pilot {
+            // Keep both columns above the 640x480 status line.
+            // Coordinates are in the 800x600 shell, including its sidebar.
+            for (solo, x, key) in [(true, 125, "VERA:PilotCombat"), (false, 354, "VERA:PilotCamera")] {
+                let label = |id| Control::Label(id);
+                controls.push((label(PageLabel::Localized(key)), px(RectPx::new(x, 77, 191, 18))));
+                let items = settings.iter().filter_map(|setting| match *setting {
+                    Setting::Slider(id) if id.solo_only() == solo => Some(id),
+                    _ => None,
+                });
+                for (i, id) in items.enumerate() {
+                    let y = 96 + i as i32 * 44;
+                    let setting = Setting::Slider(id);
+                    if pilot_is_toggle(id) {
+                        controls.push((Control::Setting(setting), px(RectPx::new(x, y + 10, 180, 20))));
+                    } else if pilot_is_choice(id) {
+                        controls.push((label(PageLabel::Caption(setting)), px(RectPx::new(x, y, 180, 16))));
+                        controls.push((Control::Setting(setting), px(RectPx::new(x, y + 16, OPTIONS_COMBO_W, COMBO_FACE_H))));
+                    } else {
+                        controls.push((label(PageLabel::Caption(setting)), px(RectPx::new(x, y, 116, 18))));
+                        controls.push((label(PageLabel::Step(id)), px(RectPx::new(x + 116, y, 65, 18))));
+                        controls.push((Control::Setting(setting), px(RectPx::new(x, y + 18, 181, 22))));
+                    }
+                }
+            }
+            controls.push((Control::Button(LauncherButton::PilotReset), px(RectPx::new(125, 492, 125, 24))));
+            controls.push((Control::Label(PageLabel::Localized("VERA:PilotTip")),
+                px(RectPx::new(265, 495, 280, 18))));
+            0
+        } else {
+            page_rows(&mut controls, &settings, first_row, px)
+        };
+        if matches!(category, Category::GameControls | Category::Controls) {
+            // Below the five possible match-mode buttons, above the bottom row.
+            controls.push((Control::Button(LauncherButton::Category(Category::Pilot)),
+                px(RectPx::new(405, 348, 125, 24))));
+        }
         controls.extend(page_button(category, end, px));
         if category == Category::GameControls {
             // One row of buttons the size of Check for Updates ends the page:
@@ -796,6 +881,18 @@ impl OptionsDialogState {
                 self.game_speed_caption.as_str().into()
             }
             PageLabel::Caption(setting) => self.text(setting.text().0),
+            PageLabel::Localized("VERA:PilotTip") if self.network_pilot => tr("VERA:PilotLocked").into(),
+            PageLabel::Localized("VERA:PilotTip") => {
+                let mode = self.trackbar_position(LauncherTrackbarId::PilotSteering);
+                let key = match mode {
+                    1 => "VERA:PilotTankTip",
+                    2 => "VERA:PilotFollowTip",
+                    3 => "VERA:PilotCarTip",
+                    4 => "VERA:PilotOmniTip",
+                    _ => "VERA:PilotHybridTip",
+                };
+                tr(key).into()
+            }
             PageLabel::Localized(key) => tr(key).into(),
             PageLabel::Step(id) => return (self.slider_step(id), ShellAlign::H_RIGHT),
             PageLabel::Blank => self.labels.get("GUI:Blank").into(),
@@ -808,7 +905,22 @@ impl OptionsDialogState {
     /// level its position stands for, so the player never sees a 0 for
     /// gamemd's own colours.
     pub(super) fn slider_step(&self, id: LauncherTrackbarId) -> Cow<'_, str> {
+        if self.network_pilot && id.solo_only() {
+            return tr("VERA:PilotRoom").into();
+        }
         let position = usize::from(self.trackbar_position(id));
+        if let Some(&value) = id.pilot_steps().get(position) {
+            use LauncherTrackbarId as S;
+            let index = usize::from(value);
+            return Cow::Owned(match id {
+                S::PilotSteering => tr(["VERA:PilotHybrid", "VERA:PilotTank", "VERA:PilotFollow", "VERA:PilotCar", "VERA:PilotOmni"][index]),
+                S::PilotShoulder => tr(["VERA:PilotLeft", "VERA:PilotCenter", "VERA:PilotRight"][index]),
+                S::PilotHeadshotScale => format!("{:.2}x", f32::from(value) / 100.0),
+                S::PilotHeadshots | S::PilotNearbyHp | S::PilotInvert => tr(["VERA:PilotOff", "VERA:PilotOn"][index]),
+                S::PilotFov => format!("{value}°"),
+                _ => format!("{value}%"),
+            });
+        }
         Cow::Borrowed(match id {
             LauncherTrackbarId::GameSpeed => self
                 .game_speed_names
@@ -862,6 +974,7 @@ impl OptionsDialogState {
             LauncherButton::InGameBack => "GUI:Back",
             LauncherButton::CheckForUpdates => "VERA:CheckForUpdates",
             LauncherButton::EditLayout => "VERA:LayoutEdit",
+            LauncherButton::PilotReset => "VERA:PilotReset",
             LauncherButton::SetWindowSize => {
                 let (width, height) = self.launch_window_size;
                 return Cow::Owned(format!("{width}x{height}"));
@@ -1019,6 +1132,9 @@ impl OptionsDialogState {
     ) -> Option<&'static str> {
         let id = match control {
             Control::Label(_) => return None,
+            Control::Setting(Setting::Slider(id)) if self.network_pilot && id.solo_only() => {
+                return Some("VERA:PilotLocked");
+            }
             // A slider greyed for want of sound keeps its own help.
             Control::Setting(Setting::Slider(id)) if self.in_match && id.fixed_in_match() => {
                 return Some(NOT_IN_MATCH_HELP);
@@ -1038,6 +1154,7 @@ impl OptionsDialogState {
             // Its help starts with "in a match", so the greyed button
             // says why as well.
             LauncherButton::EditLayout => "VERA:EditLayoutHelp",
+            LauncherButton::PilotReset => "VERA:PilotResetHelp",
             LauncherButton::Exit(LauncherParentResult::Mods) => {
                 crate::ui::mods_shell::BUTTON_HELP_KEY
             }
@@ -1067,6 +1184,8 @@ impl OptionsDialogState {
         let control_spec = |control: Control, rect: RectPx| {
             let kind = match control {
                 Control::Label(_) => NodeKind::Text,
+                Control::Setting(Setting::Slider(id)) if pilot_is_toggle(id) => NodeKind::Checkbox,
+                Control::Setting(Setting::Slider(id)) if pilot_is_choice(id) => NodeKind::Combo,
                 Control::Setting(Setting::Slider(_)) => NodeKind::Trackbar,
                 Control::Setting(Setting::Checkbox(_)) => NodeKind::Checkbox,
                 Control::Setting(Setting::List(_)) => NodeKind::Combo,
@@ -1081,6 +1200,37 @@ impl OptionsDialogState {
                     let (caption, align) = self.page_label(layout, label);
                     node.with(Prop::Text, Value::Text(caption.into_owned()))
                         .with(Prop::Align, Value::Int(i32::from(align.0)))
+                }
+                Control::Setting(Setting::Slider(id)) if pilot_is_toggle(id) => {
+                    let enabled = self.trackbar_enabled(id);
+                    let mut caption = self.text(Setting::Slider(id).text().0).into_owned();
+                    if self.network_pilot && id.solo_only() {
+                        caption = format!("{caption} ({})", tr("VERA:PilotRoom"));
+                    }
+                    node.with(Prop::Checked, Value::Bool(self.trackbar_position(id) != 0))
+                        .with(Prop::Text, Value::Text(caption))
+                        .with(Prop::Enabled, Value::Bool(enabled))
+                }
+                Control::Setting(Setting::Slider(id)) if pilot_is_choice(id) => {
+                    let enabled = self.trackbar_enabled(id);
+                    let items = pilot_choice_items(id).unwrap_or_default();
+                    let sel = usize::from(self.trackbar_position(id));
+                    let face = if self.network_pilot && id.solo_only() {
+                        tr("VERA:PilotRoom")
+                    } else {
+                        items.get(sel).cloned().unwrap_or_default()
+                    };
+                    let mut n = node
+                        .with(Prop::Selected, Value::Int(sel as i32))
+                        .with(Prop::Text, Value::Text(face))
+                        .with(Prop::Items, Value::Items(items))
+                        .with(Prop::TextInset, Value::Rect(RectPx::new(3, 0, 20, 0)))
+                        .with(Prop::OpenAnywhere, Value::Bool(true))
+                        .with(Prop::Enabled, Value::Bool(enabled));
+                    if let Some(body) = esc_menu {
+                        n = n.with(Prop::PopupBottom, Value::Int(body.y + body.h));
+                    }
+                    n
                 }
                 Control::Setting(Setting::Slider(id)) => {
                     let base = id.value_base();
@@ -1257,8 +1407,24 @@ impl OptionsDialogState {
                 (PageEvent::Toggled(_, on), Control::Setting(Setting::Checkbox(id))) => {
                     self.set_checkbox(id, on)
                 }
+                (PageEvent::Toggled(_, on), Control::Setting(Setting::Slider(id)))
+                    if pilot_is_toggle(id) =>
+                {
+                    if self.trackbar_enabled(id) {
+                        self.set_trackbar_position(id, u8::from(on));
+                    }
+                }
                 (PageEvent::Slid { value, .. }, Control::Setting(Setting::Slider(id))) => {
                     if let Ok(position) = u8::try_from(value - id.value_base()) {
+                        self.set_trackbar_position(id, position);
+                    }
+                }
+                (PageEvent::Picked(_, row), Control::Setting(Setting::Slider(id)))
+                    if pilot_is_choice(id) =>
+                {
+                    if self.trackbar_enabled(id)
+                        && let Ok(position) = u8::try_from(row)
+                    {
                         self.set_trackbar_position(id, position);
                     }
                 }
@@ -1283,6 +1449,17 @@ impl OptionsDialogState {
             LauncherButton::InGameOptions => return self.select_category(Category::ALL[0]),
             LauncherButton::InGameBack => return self.select_category(Category::GameControls),
             LauncherButton::CheckForUpdates => return self.request_update_check(),
+            LauncherButton::PilotReset => {
+                let defaults = super::LauncherOptionsValues::default();
+                let cues = self.pending_cues.len();
+                for setting in Category::Pilot.settings() {
+                    if let Setting::Slider(id) = setting {
+                        self.set_trackbar_position(id, defaults[id]);
+                    }
+                }
+                self.pending_cues.truncate(cues + 1);
+                return;
+            }
             LauncherButton::EditLayout => LauncherOptionsEvent::EditLayoutRequested,
             LauncherButton::SetWindowSize => LauncherOptionsEvent::SetWindowSizeRequested,
             LauncherButton::InGameKeyboard => LauncherOptionsEvent::InGameKeyboardRequested,
@@ -1724,7 +1901,7 @@ mod tests {
             ((640, 480), true),
             ((1920, 1080), true),
         ] {
-            for category in [Category::GameControls].into_iter().chain(Category::ALL) {
+            for category in [Category::GameControls, Category::Pilot].into_iter().chain(Category::ALL) {
                 let menu = in_game_menu(size, category, internet);
                 let layout = in_game(size, category, internet);
                 for (id, rect) in trackbars(&layout) {
@@ -1770,6 +1947,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pilot_page_opens_from_esc_and_locks_only_gameplay_in_network_games() {
+        use LauncherTrackbarId as S;
+        let size = (640, 480);
+        let landing = in_game(size, Category::GameControls, false);
+        let entry = button(&landing, LauncherButton::Category(Category::Pilot));
+        let mut dialog = state();
+        dialog.select_category(Category::GameControls);
+        dialog.shell_mouse_down(entry.x + 5, entry.y + 5, &landing);
+        dialog.shell_mouse_up(entry.x + 5, entry.y + 5, &landing);
+        assert_eq!(dialog.category(), Category::Pilot);
+        let layout = in_game(size, Category::Pilot, false);
+        assert_eq!(trackbars(&layout).len(), 17);
+        assert_eq!(dialog.trackbar_position(S::PilotHeadshots), 0);
+        assert_eq!(dialog.slider_step(S::PilotHeadshotScale), "2.00x");
+        assert_eq!(dialog.trackbar_position(S::PilotNearbyHp), 1);
+        dialog.set_trackbar_position(S::PilotHeadshots, 1);
+        dialog.set_trackbar_position(S::PilotNearbyHp, 0);
+        dialog.set_trackbar_position(S::PilotSteering, 4);
+        dialog.set_trackbar_position(S::PilotFov, 0);
+        assert_eq!(dialog.slider_step(S::PilotFov), "50°");
+        dialog.network_pilot = true;
+        assert!(!dialog.trackbar_enabled(S::FpsRofScale));
+        assert!(!dialog.trackbar_enabled(S::PilotTurn));
+        assert!(!dialog.trackbar_enabled(S::PilotHeadshots));
+        assert!(!dialog.trackbar_enabled(S::PilotHeadshotScale));
+        assert!(dialog.trackbar_enabled(S::PilotNearbyHp));
+        assert!(dialog.trackbar_enabled(S::PilotLook));
+        dialog.activate_button(LauncherButton::PilotReset);
+        assert_eq!(dialog.trackbar_position(S::PilotSteering), 4);
+        assert_eq!(dialog.slider_step(S::PilotFov), "62°");
+        dialog.network_pilot = false;
+        dialog.activate_button(LauncherButton::PilotReset);
+        assert_eq!(dialog.trackbar_position(S::PilotSteering), 0);
+        assert_eq!(dialog.trackbar_position(S::PilotShoulder), 2);
+        assert_eq!(dialog.trackbar_position(S::PilotHeadshots), 0);
+        assert_eq!(dialog.trackbar_position(S::PilotNearbyHp), 1);
     }
 
     /// Game Controls has Options in the sidebar row under it. Options gives

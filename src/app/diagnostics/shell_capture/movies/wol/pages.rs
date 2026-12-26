@@ -432,6 +432,7 @@ impl WolCapture {
                 watchers: 1,
                 max_watchers: 8,
                 summary: Some(summary(watch_map, teams)),
+                ..Default::default()
             }]),
         );
 

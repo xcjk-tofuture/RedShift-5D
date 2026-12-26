@@ -141,6 +141,11 @@ impl<T, const CAPACITY: usize> LocalCommandStage<T, CAPACITY> {
         self.entries.is_empty()
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.native_count = 0;
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.entries.iter()
     }

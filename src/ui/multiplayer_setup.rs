@@ -76,7 +76,9 @@ pub(crate) const CREW_TRANSFER: i32 = 100;
 // operator rows are 0..29, a separate RTS seat on teams A..O uses 224..238.
 pub(crate) const RTS_TEAM: u8 = 224;
 pub(crate) const RTS_INDEPENDENT: u8 = 239;
-pub(crate) const CREW_BARS: [u16; 6] = [0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205];
+pub(crate) const CREW_BARS: [u16; 8] = [
+    0x7200, 0x7201, 0x7202, 0x7203, 0x7204, 0x7205, 0x7208, 0x7209,
+];
 pub(crate) const CREW_RESET: u16 = 0x7206;
 pub(crate) const MISSION_SPEED:u16=0x7207;
 pub(crate) const MISSION_PILOT:u8=240;
@@ -954,6 +956,9 @@ pub(crate) struct SetupView {
     pub(crate) roster_scroll: (usize, usize),
     pub(crate) dialog: SetupDialog,
     pub(crate) locked: bool,
+    /// True while viewing a real `0xC9` room after reserving a mid-join FPS seat.
+    pub(crate) mid_join_staging: bool,
+    pub(crate) mid_join_room_name: Option<String>,
     /// C2's Short Game and Bases are held on in a tournament or clan room.
     pub(crate) short_game_locked: bool,
     /// The team header `0x794`; hidden in a clan room.
@@ -1369,8 +1374,8 @@ pub(crate) struct MultiplayerSetupLayout {
     /// teams, and Bulk Seat Actions.
     pub(crate) team_bar: Option<RectPx>,
     pub(crate) crew_bar: Option<RectPx>,
-    pub(crate) crew_labels: [RectPx; 6],
-    pub(crate) crew_tracks: [RectPx; 6],
+    pub(crate) crew_labels: [RectPx; 8],
+    pub(crate) crew_tracks: [RectPx; 8],
     pub(crate) crew_reset: RectPx,
     pub(crate) crew_caption: RectPx,
     pub(crate) teams_label: RectPx,
@@ -1466,8 +1471,8 @@ impl MultiplayerSetupLayout {
             superweapon_limit_label: RectPx::new(0, 0, 0, 0),
             team_bar: None,
             crew_bar: None,
-            crew_labels: [RectPx::new(0, 0, 0, 0); 6],
-            crew_tracks: [RectPx::new(0, 0, 0, 0); 6],
+            crew_labels: [RectPx::new(0, 0, 0, 0); 8],
+            crew_tracks: [RectPx::new(0, 0, 0, 0); 8],
             crew_reset: RectPx::new(0, 0, 0, 0),
             crew_caption: RectPx::new(0, 0, 0, 0),
             teams_label: RectPx::new(0, 0, 0, 0),
@@ -1699,7 +1704,7 @@ impl MultiplayerSetupLayout {
         let width = self.roster_columns.w + 2 * mx;
         let mut x = left;
         let mut bottom = ROSTER_BOTTOM + my;
-        let height = 94;
+        let height = 114;
         if let Some(team) = self.team_bar {
             let mut team = scale.base_rect(team);
             let team_width = if self.team_menu.is_some() { 328 } else { 255 };
@@ -1724,9 +1729,9 @@ impl MultiplayerSetupLayout {
         self.crew_reset = rect(bar.w - 90, 2, 84, 19);
         let small = self.control_scale(CREW_BARS[0]);
         let half = (bar.w - 8) / 2;
-        for n in 0..6 {
-            let dx = 5 + (n / 3) as i32 * half;
-            let y = 24 + (n % 3) as i32 * 23;
+        for n in 0..8 {
+            let dx = 5 + (n / 4) as i32 * half;
+            let y = 24 + (n % 4) as i32 * 22;
             let label = half - 109;
             self.crew_labels[n] = rect(dx, y, label, 18);
             let p = small.base_rect(rect(dx + label, y + 1, 101, 17));
@@ -2772,6 +2777,8 @@ mod tests {
             roster_scroll: (0, 0),
             dialog: dialog(true, SetupFlavor::Wol, true),
             locked: false,
+            mid_join_staging: false,
+            mid_join_room_name: None,
             short_game_locked: false,
             team_header: true,
             accept_enabled: false,

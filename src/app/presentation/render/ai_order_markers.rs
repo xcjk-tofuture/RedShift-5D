@@ -23,7 +23,7 @@
 use glam::Vec3;
 
 use crate::app::AppState;
-use crate::app::input::{camera_3d, control_modes, entity_pick};
+use crate::app::input::{camera_3d, control_modes};
 use crate::app::match_runtime::sim_tick::screen_point_to_world_cell;
 use crate::app::presentation::frame::PresentationFrame;
 use crate::app::presentation::target_lines::TacticalViewport;
@@ -95,8 +95,11 @@ impl OrderMarker {
 
 /// The active delegated directive as a drawable marker.
 pub(super) fn active_marker(state: &AppState) -> Option<OrderMarker> {
-    let runtime = state.match_state.sim_runtime.presentation()?;
-    let (directive, cell, entity) = runtime.simulation.player_rts_effective_target()?;
+    let (directive, cell, entity) = state
+        .match_state
+        .sim_runtime
+        .frame()?
+        .player_rts_effective_target()?;
     marker_for(directive, cell, entity, false)
 }
 
@@ -117,7 +120,8 @@ pub(super) fn pending_preview(state: &AppState) -> Option<OrderMarker> {
                 .and_then(|(rx, ry, _)| terrain_cell(state, rx, ry)),
         )
     } else {
-        let entity = entity_pick::cursor_hover_object(state)
+        let entity = crate::app::input::cursor::CursorTargets::read(state)
+            .hover
             .and_then(|hover| hover.techno())
             .map(|target| target.stable_id);
         let (rx, ry) = screen_point_to_world_cell(state, cursor_x, cursor_y);
@@ -134,11 +138,26 @@ fn preview_for_hover(
 ) -> Option<OrderMarker> {
     let runtime = state.match_state.sim_runtime.presentation()?;
     let sim = &runtime.simulation;
+    let owner = sim.player_rts_order_owner_for_preview()?;
+    let frame = state.match_state.sim_runtime.frame()?;
+    let live_object = |id: u64| {
+        frame
+            .object(id)
+            .filter(|obj| obj.is_object_alive() && !obj.in_limbo())
+    };
     match order {
         control_modes::AiOrder::PrecisionStrike => {
             if let Some(id) = entity {
                 let directive = RtsDirective::PrecisionStrike(RtsTarget::Entity(id));
-                if sim.player_rts_directive_admits(directive) {
+                let admits = live_object(id).is_some_and(|actor| {
+                    !sim.house_alliances()
+                        .is_allied(sim.interner(), owner, actor.owner())
+                        && sim
+                            .houses()
+                            .get(&actor.owner())
+                            .is_none_or(|house| !house.multiplay_passive())
+                });
+                if admits {
                     return marker_for(
                         directive,
                         live_entity_cell(state, id).or(cell),
@@ -166,17 +185,14 @@ fn preview_for_hover(
             }
             let id = entity?;
             let directive = RtsDirective::Occupy(RtsTarget::Entity(id));
-            sim.player_rts_directive_admits(directive)
-                .then(|| marker_for(directive, live_entity_cell(state, id), Some(id), true))
-                .flatten()
+            live_object(id)
+                .and_then(|actor| marker_for(directive, Some((actor.position.rx(), actor.position.ry())), Some(id), true))
         }
         control_modes::AiOrder::RallyForce => {
             let id = entity?;
             let directive = RtsDirective::RallyForce(Some(id));
-            if !sim.player_rts_directive_admits(directive) {
-                return None;
-            }
-            marker_for(directive, live_entity_cell(state, id), Some(id), true)
+            let actor = live_object(id)?;
+            marker_for(directive, Some((actor.position.rx(), actor.position.ry())), Some(id), true)
         }
         control_modes::AiOrder::Normal
         | control_modes::AiOrder::ActiveDefense
@@ -218,11 +234,9 @@ fn marker_for(
 }
 
 fn live_entity_cell(state: &AppState, id: u64) -> Option<(u16, u16)> {
-    let runtime = state.match_state.sim_runtime.presentation()?;
-    runtime
-        .simulation
-        .entities()
-        .get(id)
+    let frame = state.match_state.sim_runtime.frame()?;
+    frame
+        .object(id)
         .map(|entity| (entity.position.rx(), entity.position.ry()))
 }
 

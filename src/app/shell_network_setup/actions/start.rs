@@ -332,10 +332,6 @@ pub(in crate::app::shell_network_setup) fn request_campaign_start(
         message(state, "VERA:CampaignRoomObservers", &[]);
         return Ok(());
     }
-    if wol && room.is_stock() && launch.humans.len()<2 {
-        message(state,"TXT_ONLY_ONE",&[]);
-        return Ok(());
-    }
     if wol && room.is_stock() && !all_ready(state) {return Ok(());}
     if !wol && let Some(notice) = campaign_file_notice(&state.match_state.session, &launch) {
         super::super::room_notice(state, &notice);

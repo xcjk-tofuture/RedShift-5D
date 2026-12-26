@@ -116,6 +116,9 @@ pub(super) fn accept_enabled(state: &AppState) -> bool {
     let session = &state.match_state.session;
     let Some(launch) = session.network_setup() else { return false };
     let Some(protocol) = state.frontend.network_setup_protocol.as_ref() else { return false };
+    if protocol.mid_join_staging.is_some() {
+        return !protocol.locked;
+    }
     let index = launch.local_player_index;
     if super::dialog(state).manual_ready() {
         return !session.host() && !protocol.locked
@@ -472,7 +475,7 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             if !operator && player.is_none() {
                 crew_rows[visible_row]=Some(CrewRow::Join{
                     leader:MISSION_PILOT+visible_row as u8-1,count:room.pilot_count(),
-                    enabled:placed && !starting,
+                    enabled:placed && !starting && protocol.mid_join_staging.is_none(),
                 });
                 continue;
             }
@@ -485,10 +488,20 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             if let Some((index,h))=human {
                 let owner=if host{is_local}else{host_name.or(lan_host.as_deref())
                     .map_or(raw==0,|name| name.eq_ignore_ascii_case(&h.name))};
-                let ready=session.network_player_ready(index);
-                lan_status[visible_row]=Some(if owner{"房主"}else if ready{"已准备"}else{"未准备"});
+                let (status, accepted) = if let Some(staging) = protocol.mid_join_staging.as_ref() {
+                    let pending = is_local
+                        || staging
+                            .reserved_names
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(&h.name));
+                    (if pending { "待进入" } else { "游戏中" }, !pending)
+                } else {
+                    let ready=session.network_player_ready(index);
+                    (if owner{"房主"}else if ready{"已准备"}else{"未准备"}, ready)
+                };
+                lan_status[visible_row]=Some(status);
                 row_icons[visible_row]=Some(SetupRowIcon{
-                    country:None,host:owner,local:is_local,accepted:ready,
+                    country:None,host:owner,local:is_local,accepted,
                     badge:dialog.wol().then(||player_badge(state,&h.name)).flatten()
                 });
                 let tag=if operator{"RTS"}else{"FPS"};
@@ -535,10 +548,18 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 let same = local.raw_slot_index.and_then(|r| launch.crew_leader_row(r)) == Some(leader);
                 let own_operator = local.raw_slot_index == Some(leader)
                     && launch.options.host_rules.coop.ai_rows & launch.crew_members(leader) == 0;
+                let enabled = if let Some(staging) = protocol.mid_join_staging.as_ref() {
+                    !starting
+                        && placed
+                        && !same
+                        && staging.house_for_anchor_row(leader).is_some()
+                } else {
+                    !starting && placed && count < 4 && (!same || own_operator)
+                };
                 crew_rows[visible_row] = Some(CrewRow::Join {
                     leader,
                     count,
-                    enabled: !starting && placed && count < 4 && (!same || own_operator),
+                    enabled,
                 });
                 continue;
             }
@@ -684,7 +705,18 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         // Player combo.
         let adding = Some(row) == add_slot;
         let bare = several && human.is_none() && ai.is_none();
-        if dialog.manual_ready() && !virtual_ai && let Some((index, player)) = human {
+        if let Some(staging) = protocol.mid_join_staging.as_ref() {
+            if virtual_ai {
+                lan_status[visible_row] = Some("电脑运营");
+            } else if let Some((_, player)) = human {
+                let pending = is_local
+                    || staging
+                        .reserved_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&player.name));
+                lan_status[visible_row] = Some(if pending { "待进入" } else { "游戏中" });
+            }
+        } else if dialog.manual_ready() && !virtual_ai && let Some((index, player)) = human {
             let owner = if host { is_local } else {
                 host_name.or(lan_host.as_deref()).map_or(row == 0, |name| name.eq_ignore_ascii_case(&player.name))
             };
@@ -1058,10 +1090,20 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                 id: SetupColumn::Country.control(visible_row), row,
                 enabled: false, visible, selected, choices: countries, list_w: 0,
             });
-            let ready = host_name.map_or(row == 0, |name| human.is_some_and(|(_, h)| h.name == name))
-                || human.is_some_and(|(index, _)| session.network_player_ready(index));
+            let accepted = if let Some(staging) = protocol.mid_join_staging.as_ref() {
+                human.is_some_and(|(_, h)| {
+                    !is_local
+                        && !staging
+                            .reserved_names
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(&h.name))
+                })
+            } else {
+                host_name.map_or(row == 0, |name| human.is_some_and(|(_, h)| h.name == name))
+                    || human.is_some_and(|(index, _)| session.network_player_ready(index))
+            };
             row_icons[visible_row] = Some(SetupRowIcon {
-                country: None, host: false, accepted: ready, badge: None, local: is_local,
+                country: None, host: false, accepted, badge: None, local: is_local,
             });
             continue;
         }
@@ -1188,8 +1230,19 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
                     Some(host) => human.name == host,
                     None => row == 0,
                 }),
-                accepted: ai.is_some()
-                    || human.is_some_and(|(index, _)| session.network_player_ready(index)),
+                accepted: if let Some(staging) = protocol.mid_join_staging.as_ref() {
+                    ai.is_some()
+                        || human.is_some_and(|(_, h)| {
+                            !is_local
+                                && !staging
+                                    .reserved_names
+                                    .iter()
+                                    .any(|n| n.eq_ignore_ascii_case(&h.name))
+                        })
+                } else {
+                    ai.is_some()
+                        || human.is_some_and(|(index, _)| session.network_player_ready(index))
+                },
                 // VERA's online room shows each player's badge, as the
                 // lobby's player list does.
                 badge: human
@@ -1283,21 +1336,29 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
     if show_crews || stock_campaign {
         let c = options.host_rules.coop;
         let fields = [
-            (c.damage_percent, 100, 300, 5), (c.armor_percent, 0, 75, 5),
-            (c.rof_percent, 100, 300, 5), (c.range_percent, 100, 300, 5),
-            (c.switch_seconds, 0, 120, 1), (c.death_seconds, 0, 120, 1),
+            (c.damage_percent, 100, 300, 5),
+            (c.armor_percent, 0, 75, 5),
+            (c.rof_percent, 100, 300, 5),
+            (c.range_percent, 100, 300, 5),
+            (c.headshot_percent, 100, 500, 25),
+            (c.speed_percent, 50, 300, 5),
+            (c.switch_seconds, 0, 120, 1),
+            (c.death_seconds, 0, 120, 1),
         ];
         for (id, (value, min, max, step)) in CREW_BARS.into_iter().zip(fields) {
             trackbars.push(SetupTrackbar {
-                id, value: i32::from(value), range: TrackbarRange::new(min, max, step),
-                enabled: host && !starting, visible: true,
+                id,
+                value: i32::from(value),
+                range: TrackbarRange::new(min, max, step),
+                enabled: host && !starting,
+                visible: true,
             });
         }
     }
     // The host drags people, itself too, and AI between the boxes of a room
     // with teams; only people go to watch.
     let mut box_of = None;
-    let drag_rows = listing
+    let mut drag_rows: Vec<_> = listing
         .listed
         .iter()
         .filter(|_| host && grouped)
@@ -1336,6 +1397,22 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
             combo.list_w = roster_list_width(&combo.choices, |text| font.text_width(text));
         }
     }
+    let mid_join_staging = protocol.mid_join_staging.is_some();
+    let mid_join_room_name = protocol
+        .mid_join_staging
+        .as_ref()
+        .map(|s| s.room_name.clone())
+        .filter(|n| !n.is_empty());
+    let mut trackbars = trackbars;
+    if mid_join_staging {
+        for combo in &mut combos {
+            combo.enabled = false;
+        }
+        for bar in &mut trackbars {
+            bar.enabled = false;
+        }
+        drag_rows.clear();
+    }
     Some(SetupView {
         campaign,
         stock_campaign,
@@ -1347,6 +1424,8 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         places: listing.places,
         dialog,
         locked: protocol.locked,
+        mid_join_staging,
+        mid_join_room_name,
         // C2's lockout (0x78F85E..0x78F907, 0x79132A..0x7913D1): Short Game
         // and Bases checked and disabled in a tournament or clan room.
         short_game_locked: host && dialog.wol() && room.tournament_or_clan(),
@@ -1383,7 +1462,9 @@ pub(crate) fn view(state: &AppState) -> Option<SetupView> {
         row_icons,
         crew_rows,
         headers,
-        lobby_enabled: dialog.wol() && crate::app::shell_wol::lobby_visits(state),
+        lobby_enabled: !mid_join_staging
+            && dialog.wol()
+            && crate::app::shell_wol::lobby_visits(state),
         drag_rows,
         mode_label: if stock_campaign { "战役模式".into() } else if launch.selected_map_file.is_none() {
             label(state, "GUI:None")

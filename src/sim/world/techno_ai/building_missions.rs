@@ -1144,6 +1144,10 @@ fn gattling_step(
     if !is_gattling(sim, id, rules) {
         return false;
     }
+    if sim.fps_owns_steering(id) {
+        clear_ai_counter(&mut sim.substrate, id);
+        return true;
+    }
     let Some(ticks) = sim
         .substrate
         .entities
@@ -1187,6 +1191,17 @@ pub(super) fn gattling_idle(
     id: u64,
     rules: &RuleSet,
 ) {
+    gattling_idle_for_update(interner, session, substrate, id, rules, false);
+}
+
+pub(super) fn gattling_idle_for_update(
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    substrate: &mut ObjectSubstrate,
+    id: u64,
+    rules: &RuleSet,
+    skip_idle_decay: bool,
+) {
     if !super::ai_alive(&*substrate, id) {
         return;
     }
@@ -1229,10 +1244,12 @@ pub(super) fn gattling_idle(
     if entity.mission.effective() == MissionId::from_known(MissionType::Attack) {
         return;
     }
-    let since = now.wrapping_sub(entity.last_fire_frame.frame() as i32);
-    if since > rules.general.guard_area_targeting_delay.wrapping_add(5) {
-        let elite = is_elite(entity);
-        entity.gattling.idle_decay(&obj.gattling_stages, elite);
+    if !skip_idle_decay {
+        let since = now.wrapping_sub(entity.last_fire_frame.frame() as i32);
+        if since > rules.general.guard_area_targeting_delay.wrapping_add(5) {
+            let elite = is_elite(entity);
+            entity.gattling.idle_decay(&obj.gattling_stages, elite);
+        }
     }
     if entity.gattling.value() > 0 {
         entity.turret_anim_frame.advance();

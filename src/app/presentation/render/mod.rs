@@ -48,7 +48,7 @@ mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
 mod view_3d;
-pub(crate) use view_3d::prewarm_3d_scene_for_match;
+pub(crate) use view_3d::{prewarm_3d_scene_for_match, wall_clock_secs};
 mod view_3d_bridges;
 mod view_3d_hud;
 mod ai_order_hud;
@@ -805,8 +805,10 @@ pub(crate) fn render_game(
     // EBolt4C2830 moves each owned bolt to its Unit's FLH before drawing it,
     // once per composite; the owner reads take no Main draw, so they run
     // ahead of the borrow.
+    // `owner_source` reads the live entity store for FLH, so skip while a tick
+    // holds the live world (bolts keep their last valid source for that frame).
     if steps > 0
-        && let Some(runtime) = state.match_state.sim_runtime.presentation()
+        && let Some(runtime) = state.match_state.sim_runtime.home_runtime()
     {
         let sim = runtime.view().simulation();
         let rules = &runtime.resources.rules;
@@ -1246,8 +1248,13 @@ fn upload_to_gpu(
 
     // GScreenClass_DrawText's Phobos build description, the tactical view's
     // top-right identity box; empty outside Phobos builds.
-    let (build_text_fill, build_text_text) =
+    let (mut build_text_fill, mut build_text_text) =
         crate::app::presentation::build_text::build_instances(state);
+    // Top-right player join/leave/disconnect toasts (drawn across 2D, zoomed & 3D).
+    let (toast_fill, toast_text) =
+        crate::app::presentation::presence_toast::build_instances(state);
+    build_text_fill.extend(toast_fill);
+    build_text_text.extend(toast_text);
     state.renderer.bit_font.set_raster(frame_raster);
     let [
         message_fill,
@@ -1577,8 +1584,8 @@ fn upload_to_gpu(
                 }
             };
             let shooter_type = |id: u64| -> String {
-                sim.entities()
-                    .get(id)
+                frame
+                    .object(id)
                     .map(|e| sim.interner().resolve(e.type_ref()).to_ascii_uppercase())
                     .unwrap_or_default()
             };
@@ -1687,7 +1694,7 @@ fn upload_to_gpu(
                 push_pip_dot(&mut fps_pip_overlay, wp, 6.0, [0.28, 0.96, 0.65], 0.90);
             }
             if let Some(bay_id) = sim.fps_miner_auto_return_bay()
-                && let Some(bay) = sim.entities().get(bay_id)
+                && let Some(bay) = frame.object(bay_id)
                 && let Some(wp) = project_world_to_pip(
                     f32::from(bay.position.rx()) + 0.5,
                     0.2,

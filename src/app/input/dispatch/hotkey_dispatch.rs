@@ -159,6 +159,10 @@ fn handle_hotkey_pressed_inner(
     resolution: HotkeyResolution,
     physical_code: winit::keyboard::KeyCode,
 ) {
+    if physical_code == KeyCode::Escape && state.match_state.input.camera_3d.mc_shader_ui_open {
+        crate::app::input::camera_3d::toggle_mc_shader_ui(state);
+        return;
+    }
     if matches!(physical_code, KeyCode::Escape | KeyCode::Backquote)
         && crate::app::input::control_modes::cancel_pending_order(state)
     {
@@ -196,6 +200,20 @@ fn handle_hotkey_pressed_inner(
     }
     if physical_code == KeyCode::F7 && state.match_state.input.camera_3d.enabled {
         crate::app::input::camera_3d::cycle_render_style_3d(state);
+        return;
+    }
+    if physical_code == KeyCode::F8 && state.match_state.input.camera_3d.enabled {
+        if state.match_state.input.hotkey_modifiers.shift_key() {
+            crate::app::input::camera_3d::cycle_mc_shaderpack(state);
+        } else {
+            crate::app::input::camera_3d::toggle_mc_shader_ui(state);
+        }
+        return;
+    }
+    if physical_code == KeyCode::F11
+        && state.match_state.session_mode().is_network()
+        && crate::app::input::control_modes::request_crew_role_swap(state)
+    {
         return;
     }
     let mods = state.match_state.input.hotkey_modifiers;

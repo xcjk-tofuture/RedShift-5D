@@ -68,6 +68,20 @@ pub(crate) fn apply_action(state: &mut AppState, action: SetupAction) {
     if held_while_starting(phase, &action, kick) {
         return;
     }
+    if super::is_mid_join_staging(state)
+        && matches!(
+            action,
+            SetupAction::Start
+                | SetupAction::ChooseMap
+                | SetupAction::Toggle { .. }
+                | SetupAction::Trackbar { .. }
+                | SetupAction::Select { .. }
+                | SetupAction::DropRow { .. }
+                | SetupAction::Lobby
+        )
+    {
+        return;
+    }
     let result = match action {
         SetupAction::Start => start::request_start(state),
         SetupAction::Accept => accept(state),
@@ -495,16 +509,18 @@ fn trackbar(state: &mut AppState, control: u16, value: i32) -> anyhow::Result<()
     let value = range.stepped(range.set_up(value));
     if let Some(n) = CREW_BARS.iter().position(|&id| id == control) {
         let mut crew = state.match_state.session.network_setup().context("no setup")?.options.host_rules.coop;
-        let field = match n {
-            0 => &mut crew.damage_percent,
-            1 => &mut crew.armor_percent,
-            2 => &mut crew.rof_percent,
-            3 => &mut crew.range_percent,
-            4 => &mut crew.switch_seconds,
-            _ => &mut crew.death_seconds,
+        let changed = match n {
+            0 if crew.damage_percent != value as u16 => { crew.damage_percent = value as u16; true }
+            1 if crew.armor_percent != value as u16 => { crew.armor_percent = value as u16; true }
+            2 if crew.rof_percent != value as u16 => { crew.rof_percent = value as u16; true }
+            3 if crew.range_percent != value as u16 => { crew.range_percent = value as u16; true }
+            4 if crew.headshot_percent != value as u16 => { crew.headshot_percent = value as u16; true }
+            5 if crew.speed_percent != value as u16 => { crew.speed_percent = value as u16; true }
+            6 if crew.switch_seconds != value as u16 => { crew.switch_seconds = value as u16; true }
+            7 if crew.death_seconds != value as u16 => { crew.death_seconds = value as u16; true }
+            _ => false,
         };
-        if *field != value as u16 {
-            *field = value as u16;
+        if changed {
             publish_crew(state, crew)?;
         }
         return Ok(());
@@ -830,6 +846,19 @@ fn commit_row(
 fn join(state: &mut AppState, control: u16) -> anyhow::Result<()> {
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(control), "Join is not offered");
+    if let Some(staging) = super::mid_join_staging(state) {
+        if let Some(n) = crew_join_row(control)
+            && let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n]
+            && let Some(house) = staging.house_for_anchor_row(leader)
+        {
+            crate::app::shell_wol::lobby::switch_mid_join_house_in_room(
+                state,
+                staging.match_id,
+                house,
+            );
+        }
+        return Ok(());
+    }
     if let Some(n) = crew_join_row(control) {
         let Some(CrewRow::Join { leader, .. }) = current.crew_rows[n] else { return Ok(()) };
         let row = state.match_state.session.network_setup().context("no setup")?
@@ -1005,6 +1034,22 @@ fn add_ai(
 }
 
 pub(super) fn accept(state: &mut AppState) -> anyhow::Result<()> {
+    if let Some(staging) = super::mid_join_staging(state) {
+        let Some(protocol) = state.frontend.network_setup_protocol.as_mut() else {
+            return Ok(());
+        };
+        if protocol.locked {
+            return Ok(());
+        }
+        protocol.locked = true;
+        super::post_room_notice(state, "正在加入对局，追平进度中...");
+        crate::app::shell_wol::lobby::confirm_mid_join_from_room(
+            state,
+            staging.match_id,
+            staging.target_house,
+        );
+        return Ok(());
+    }
     let current = super::view(state).ok_or_else(|| anyhow::anyhow!("no setup"))?;
     anyhow::ensure!(current.enabled(ACCEPT), "Accept is not eligible");
     let index = state

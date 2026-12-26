@@ -41,6 +41,7 @@ enum SavedLandRole {
 
 /// Transient user-file restoration input, extracted from the existing saved
 /// Cell bodies. It is never another serialized simulation plane.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SavedCellLandValues {
     width: u16,
     height: u16,
@@ -346,6 +347,35 @@ impl ResolvedTerrainGrid {
         Ok(saved)
     }
 
+    /// Capture every allocated cell's current live `LandType` directly for
+    /// multiplayer mid-join snapshot transfer (preserves craters, destroyed
+    /// bridges, and scorches without needing a baseline template diff).
+    pub fn capture_live_land_values(&self) -> Result<SavedCellLandValues, SavedTerrainError> {
+        let mut cells = Vec::with_capacity(self.cells.len());
+        for (index, cell) in self.cells.iter().enumerate() {
+            if self
+                .native_allocated
+                .as_ref()
+                .is_some_and(|mask| !mask[index])
+            {
+                cells.push(None);
+                continue;
+            }
+            if LandType::from_index(cell.land_type).is_none() {
+                return Err(SavedTerrainError::Land {
+                    index,
+                    land: cell.land_type,
+                });
+            }
+            cells.push(Some(cell.land_type));
+        }
+        Ok(SavedCellLandValues {
+            width: self.width,
+            height: self.height,
+            cells,
+        })
+    }
+
     /// Test convenience for capturing baseline metadata plus actual Cell+EC.
     /// Production captures Land later, at the actual save-write boundary.
     /// Native Cell Save483C10 / Load4839F0 preserve these across literal crate
@@ -397,6 +427,29 @@ impl ResolvedTerrainGrid {
                 || cell.terrain_object_blocks
                 || cell.overlay_blocks;
             cell.zone_type = zone_class::GROUND;
+        }
+        Ok(())
+    }
+
+    /// Capture each cell's live `zone_type` (`Cell+0x4C`) for multiplayer
+    /// mid-join snapshots (unlike single-player `CellClass::Load`, a live
+    /// multiplayer host never clears `Cell+0x4C` to `GROUND`, and runtime wall
+    /// cleanup compares `old_zone != new_zone` to gate `MergeAdjacent`).
+    pub(crate) fn capture_live_zone_types(&self) -> Vec<u8> {
+        self.cells.iter().map(|cell| cell.zone_type).collect()
+    }
+
+    /// Restore exact live `zone_type` values after `restore_user_loaded_land`
+    /// during multiplayer mid-join snapshot restore.
+    pub(crate) fn restore_live_zone_types(
+        &mut self,
+        zone_types: &[u8],
+    ) -> Result<(), SavedTerrainError> {
+        if self.cells.len() != zone_types.len() {
+            return Err(SavedTerrainError::LiveLandShape);
+        }
+        for (cell, &zone_type) in self.cells.iter_mut().zip(zone_types.iter()) {
+            cell.zone_type = zone_type;
         }
         Ok(())
     }

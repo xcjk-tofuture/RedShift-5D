@@ -53,6 +53,7 @@ function checkCrew(coop, active) {
   const bounds = {
     armor_percent: [0, 75], switch_seconds: [0, 120], death_seconds: [0, 120],
     damage_percent: [100, 300], rof_percent: [100, 300], range_percent: [100, 300],
+    speed_percent: [50, 300], headshot_percent: [100, 500],
     ai_rows: [0, 2 ** seats - 1], operator_rows: [0, 2 ** seats - 1],
   };
   fields(coop, [...Object.keys(bounds), 'crew_leaders', 'ai_levels']);
@@ -77,7 +78,7 @@ function checkCrew(coop, active) {
 
 // Mirror SkirmishLaunchSession::humans_with_house_leaders. Explicit assignments
 // use 1-based links; legacy rooms can also share a start, even with Teams off.
-function groups(launch) {
+export function groups(launch) {
   const coop = launch.options.host_rules?.coop ?? {};
   const { ai_rows: ai = 0, operator_rows: op = 0 } = coop;
   const rooms = new Map();
@@ -116,7 +117,7 @@ function checkMission(options, final, members) {
     'attempt','player_limit','difficulty','playing_sources','carry_over','fps','operator_ai']);
   if ('operator_ai' in c) check(levels.includes(c.operator_ai));
   if ('fps' in c) {
-    fields(c.fps,['ai_rows','operator_rows','damage_percent','armor_percent','rof_percent','range_percent','switch_seconds','death_seconds']);
+    fields(c.fps,['ai_rows','operator_rows','damage_percent','armor_percent','rof_percent','range_percent','switch_seconds','death_seconds','speed_percent','headshot_percent']);
     checkCrew(c.fps,0);
   }
   const side = typeof c.series==='string' && /^RS5D_(?:YR|RA2)_(ALL|SOV|TRN)$/.exec(c.series)?.[1];

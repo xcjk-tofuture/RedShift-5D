@@ -357,15 +357,40 @@ impl MissileSpawnRules {
         &mut self,
         mut resolve: impl FnMut(&str) -> Option<Option<String>>,
     ) {
-        let mut read = |key: &str, default: &str| {
-            resolve(key).map_or_else(|| default.to_owned(), Option::unwrap_or_default)
+        let v3_r = resolve("V3Warhead");
+        let dm_r = resolve("DMislWarhead");
+        let v3_er = resolve("V3EliteWarhead");
+        let dm_er = resolve("DMislEliteWarhead");
+        let cm_r = resolve("CMislWarhead");
+        let cm_er = resolve("CMislEliteWarhead");
+
+        let v3_changed = v3_r.is_some();
+        if let Some(v) = v3_r {
+            self.v3.warhead = v.unwrap_or_default();
+        }
+        let dm_changed = dm_r.is_some();
+        if let Some(v) = dm_r {
+            self.dmisl.warhead = v.unwrap_or_default();
+        }
+        self.v3.elite_warhead = match v3_er {
+            Some(v) => v.unwrap_or_default(),
+            None if self.v3.elite_warhead.is_empty() || v3_changed => self.v3.warhead.clone(),
+            None => self.v3.elite_warhead.clone(),
         };
-        self.v3.warhead = read("V3Warhead", &self.v3.warhead);
-        self.dmisl.warhead = read("DMislWarhead", &self.dmisl.warhead);
-        self.v3.elite_warhead = read("V3EliteWarhead", &self.v3.warhead);
-        self.dmisl.elite_warhead = read("DMislEliteWarhead", &self.dmisl.warhead);
-        self.cmisl.warhead = read("CMislWarhead", &self.cmisl.warhead);
-        self.cmisl.elite_warhead = read("CMislEliteWarhead", &self.cmisl.warhead);
+        self.dmisl.elite_warhead = match dm_er {
+            Some(v) => v.unwrap_or_default(),
+            None if self.dmisl.elite_warhead.is_empty() || dm_changed => self.dmisl.warhead.clone(),
+            None => self.dmisl.elite_warhead.clone(),
+        };
+        let cm_changed = cm_r.is_some();
+        if let Some(v) = cm_r {
+            self.cmisl.warhead = v.unwrap_or_default();
+        }
+        self.cmisl.elite_warhead = match cm_er {
+            Some(v) => v.unwrap_or_default(),
+            None if self.cmisl.elite_warhead.is_empty() || cm_changed => self.cmisl.warhead.clone(),
+            None => self.cmisl.elite_warhead.clone(),
+        };
     }
 
     /// The types and warheads Full_Init's Type reset leaves dangling,
@@ -569,13 +594,22 @@ mod tests {
         let first = "[CombatDamage]\n\
              V3Warhead=V3WH\n\
              V3EliteWarhead=V3EWH\n\
+             DMislWarhead=DMISLWH\n\
+             DMislEliteWarhead=DMISLEWH\n\
              CMislWarhead=CMISLWH\n";
         let rules = parse(first);
         assert_eq!(rules.v3.elite_warhead, "V3EWH");
+        assert_eq!(rules.dmisl.elite_warhead, "DMISLEWH");
         assert_eq!(rules.cmisl.elite_warhead, "CMISLWH");
+        // An unrelated [CombatDamage] map/mode tweak must NOT wipe out V3EWH / DMISLEWH!
         let rules = parse_layers(&[first, "[CombatDamage]\nC4Delay=0.03\n"]);
         assert_eq!(rules.v3.warhead, "V3WH");
-        assert_eq!(rules.v3.elite_warhead, "V3WH");
+        assert_eq!(rules.v3.elite_warhead, "V3EWH");
+        assert_eq!(rules.dmisl.elite_warhead, "DMISLEWH");
+        // Explicitly overriding the base warhead without a new elite warhead still falls back.
+        let rules = parse_layers(&[first, "[CombatDamage]\nV3Warhead=V3CUSTOM\n"]);
+        assert_eq!(rules.v3.warhead, "V3CUSTOM");
+        assert_eq!(rules.v3.elite_warhead, "V3CUSTOM");
     }
 
     #[test]

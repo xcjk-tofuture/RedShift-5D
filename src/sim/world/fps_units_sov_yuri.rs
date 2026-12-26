@@ -48,7 +48,7 @@ use crate::sim::world::{EngineerBuildingAction, FrameEffects, Simulation};
 use std::collections::BTreeMap;
 
 /// The FPS weapon mode toggled by `R` on Boris.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FpsBorisWeaponMode {
     /// The ordinary `AKM` rifle shot.
     #[default]
@@ -58,7 +58,7 @@ pub enum FpsBorisWeaponMode {
 }
 
 /// One player-visible poison cloud left by a `VIRUS` kill.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FpsVirusCloud {
     /// The killing house (the cloud damages its enemies).
     pub owner: InternedId,
@@ -85,7 +85,7 @@ pub struct FpsVirusCloud {
 
 /// All FPS state owned by the Soviet/Yuri special-unit bridge. `world/mod.rs`
 /// only needs to embed this one field.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FpsSovYuriModeState {
     pub boris_mode: BTreeMap<u64, FpsBorisWeaponMode>,
     // Latest valid follow-up only, with the original force-fire choice.
@@ -1193,6 +1193,9 @@ pub fn fps_try_fire_spawner_missiles(
     let launched = ready.saturating_sub(after);
     if launched == 0 {
         return Some(FpsSovYuriOutcome::default());
+    }
+    if upper == "BSUB" {
+        crate::sim::combat::world_fire::start_uncloaking_to_fire(sim, rules, id);
     }
     let msg = format!("已发射导弹（发射 {launched}，待发 {after}/{slots_len}）");
     // The launched `V3ROCKET`/`DMISL`/`CMISL` entities are the visible
@@ -3662,6 +3665,9 @@ Inviso=yes\n\
         for bullet in &manual_bullets {
             let origin = glam::Vec3::from_array(bullet.start_pos);
             let velocity = glam::Vec3::from_array(bullet.vel);
+            let speed = rules.weapon("RedEye2").unwrap().speed;
+            let expected = if speed > 0 { (speed as f32 / 256.).clamp(0.2, 2.) } else { 1. };
+            assert!((velocity.length() - expected).abs() < 0.001);
             let time = (aim - origin).dot(velocity) / velocity.length_squared();
             assert!(time > 0.0);
             assert!((origin + velocity * time).distance(aim) < 0.001);

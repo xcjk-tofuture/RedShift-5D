@@ -241,11 +241,105 @@ impl RocketHost for RocketProcessHost<'_> {
             return;
         };
         let warhead_ref = self.sim.interner.intern(warhead);
+        let spawner_id = self.owner().seldom.spawn_owner_id.owner();
+        let fps_pilot = spawner_id.filter(|&sid| self.sim.fps_controlled_entity == Some(sid));
+        let impact_x = coord[0] as f32 / 256.0;
+        let impact_z = coord[1] as f32 / 256.0;
+        let pre_fps_targets: Vec<(u64, i32, [f32; 3])> = if let Some(pilot_id) = fps_pilot
+            && let Some(pilot_ent) = self.sim.substrate.entities.get(pilot_id)
+        {
+            let pilot_owner = self.sim.fps_damage_owner(pilot_ent.owner());
+            let spread_r = (warhead_type.cell_spread_f64 as f32 + 3.0).max(3.5);
+            let spread_r_sq = spread_r * spread_r;
+            self.sim
+                .substrate
+                .entities
+                .values()
+                .filter_map(|e| {
+                    let eid = e.stable_id();
+                    if eid == self.id || eid == pilot_id {
+                        return None;
+                    }
+                    if !e.lifecycle.object_alive() || e.lifecycle.in_limbo() || e.health.current() <= 0 {
+                        return None;
+                    }
+                    let is_ally = e.owner() == pilot_owner
+                        || self
+                            .sim
+                            .house_alliances
+                            .is_allied(&self.sim.interner, pilot_owner, e.owner());
+                    if is_ally {
+                        return None;
+                    }
+                    let (ex, ez) = if e.category() == crate::map::entities::EntityCategory::Structure {
+                        let raw_name = self.sim.interner.resolve(e.type_ref());
+                        let (fw, fh) = self
+                            .rules
+                            .object(raw_name)
+                            .map_or((1, 1), |o| o.foundation.dimensions());
+                        (
+                            f32::from(e.position.rx()) + f32::from(fw.max(1)) * 0.5,
+                            f32::from(e.position.ry()) + f32::from(fh.max(1)) * 0.5,
+                        )
+                    } else {
+                        let xy = crate::sim::movement::ground_pose::position_world_xy(&e.position);
+                        (xy[0] as f32 / 256.0, xy[1] as f32 / 256.0)
+                    };
+                    let dx = ex - impact_x;
+                    let dz = ez - impact_z;
+                    if dx * dx + dz * dz <= spread_r_sq {
+                        let ey = self
+                            .sim
+                            .resolved_terrain
+                            .as_ref()
+                            .and_then(|t| t.cell(e.position.rx(), e.position.ry()))
+                            .map_or(0.0, |c| {
+                                f32::from(c.level as i8) * crate::map::terrain::ELEVATION_TO_WORLD
+                            })
+                            + 0.45;
+                        Some((eid, e.health.current(), [ex, ey, ez]))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Clamp ground-level rocket impact Z onto the terrain/bridge surface when detonating near ground
+        // so elevated nose/hillside coordinates never shrink horizontal AoE blast radius (e.g. DMISLEWH).
+        let impact_z_lep = {
+            let rx = (coord[0].max(0) / 256) as u16;
+            let ry = (coord[1].max(0) / 256) as u16;
+            self.sim
+                .resolved_terrain
+                .as_ref()
+                .and_then(|t| t.cell(rx, ry))
+                .map_or(coord[2], |c| {
+                    let gz = i32::from(c.level as i8)
+                        * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+                    if let Some(deck_lvl) = c.high_bridge_deck_level() {
+                        let dz = i32::from(deck_lvl)
+                            * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+                        if (coord[2] - dz).abs() < (coord[2] - gz).abs() {
+                            dz
+                        } else {
+                            gz
+                        }
+                    } else if coord[2] <= gz + 256 {
+                        gz
+                    } else {
+                        coord[2]
+                    }
+                })
+        };
+
         self.bridge_state_changed |= crate::sim::combat::world_receiver::apply_area_damage(
             self.sim,
             self.rules,
             Some(self.rules.overlay_registry()),
-            ProjectileCoord::new(coord[0], coord[1], coord[2]),
+            ProjectileCoord::new(coord[0], coord[1], impact_z_lep),
             damage,
             warhead_type,
             true,
@@ -253,6 +347,55 @@ impl RocketHost for RocketProcessHost<'_> {
             &mut self.frame_effects,
         )
         .bridge_state_changed;
+
+        if let Some(pilot_id) = fps_pilot {
+            let impact_y = (coord[2] as f32
+                / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                * crate::map::terrain::ELEVATION_TO_WORLD;
+            for (eid, before_hp, epos) in pre_fps_targets {
+                let (after_hp, after_alive) = self
+                    .sim
+                    .substrate
+                    .entities
+                    .get(eid)
+                    .map_or((0, false), |e| {
+                        (
+                            e.health.current(),
+                            e.lifecycle.object_alive() && e.health.current() > 0,
+                        )
+                    });
+                let sdmg = (before_hp - after_hp).max(0);
+                let skilled = before_hp > 0 && !after_alive;
+                if sdmg > 0 || skilled {
+                    let (s_val, s_kind) = self.sim.fps_target_meta(eid, self.rules);
+                    self.sim.fps_impact_seq = self.sim.fps_impact_seq.wrapping_add(1);
+                    self.sim.fps_impact_events.push(super::FpsImpactEvent {
+                        headshot_kill: false,
+                        gunner: None,
+                        passenger: None,
+                        launch_port: None,
+                        shooter_id: Some(pilot_id),
+                        contact_only: false,
+                        secondary_hit: true,
+                        missile: true,
+                        sonic: false,
+                        seq: self.sim.fps_impact_seq,
+                        start_pos: [impact_x, impact_y + 1.5, impact_z],
+                        hit_pos: epos,
+                        target_id: Some(eid),
+                        target_value: s_val,
+                        target_kind: s_kind,
+                        hit_enemy: true,
+                        killed: skilled,
+                        damage_dealt: sdmg.max(1),
+                        color: [1.0, 0.72, 0.24],
+                        is_beam: false,
+                        is_electric: false,
+                        is_explosive: true,
+                    });
+                }
+            }
+        }
     }
     fn weapon_detonation(&mut self, weapon: &str, coord: [i32; 3]) {
         use crate::sim::projectile::{

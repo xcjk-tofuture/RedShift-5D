@@ -107,6 +107,10 @@ pub(crate) struct HudBomb {
 }
 
 impl HudBomb {
+    pub(crate) fn seen_by_observer(&self) -> bool {
+        self.seen_by_observer
+    }
+
     /// `Simulation::bomb_clock_frame` at `binary_frame`, the captured one,
     /// over an image of `frames` frames. `ares_form` is the game's
     /// `RuleSet::ares_form`, which `Simulation::bomb_clock_frame` reads.
@@ -1095,10 +1099,7 @@ impl TacticalTags {
 fn pilot_name(
     state: &AppState, sim: &crate::sim::world::Simulation, source: i8,
 ) -> Option<String> {
-    let session = &state.match_state.session;
-    let index = crate::app::match_runtime::network_match::house_source(session, sim, i32::from(source))?;
-    let name = crate::app::match_runtime::network_match::participant_name(session, index);
-    let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+    let name = crate::app::match_runtime::network_match::source_display_name(state, sim, source);
     (!name.is_empty()).then_some(name)
 }
 

@@ -412,6 +412,7 @@ impl Simulation {
                 }
                 let object_pass =
                     self.advance_live_object_pass(rules, overlay_registry, effects)?;
+                let impact_start = self.fps_impact_events.len();
                 if self.network_crew_active() {
                     self.prune_network_possessions();
                     self.step_network_drivers(rules, overlay_registry, effects);
@@ -419,6 +420,7 @@ impl Simulation {
                     self.step_fps_direct_control_with_effects(Some(rules), overlay_registry, effects);
                     self.step_fps_bullets(rules, overlay_registry, effects);
                 }
+                self.tally_fps_impact_stats(impact_start);
                 frame.ownership_changed |= object_pass.ownership_changed();
                 inputs.tube_turns = object_pass.tube_turns;
                 frame.spawned_entities |= std::mem::take(&mut self.mission_spawned_entities);

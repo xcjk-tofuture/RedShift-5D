@@ -173,6 +173,8 @@ pub(crate) struct LanService {
     // This process replaces one that left the match: the others are already
     // playing, and its loading is nobody's business but its own.
     online_restore: bool,
+    // Present when this client joined an active match mid-game as a UnitsOnly FPS seat.
+    online_mid_join_source: Option<u8>,
     games: Vec<DiscoveryRecord>,
     stock_labels: crate::app::shell_network_setup::campaign_room::StockListingLabels,
     /// Radio observations for BB only; never admitted as gameplay endpoints.
@@ -263,6 +265,7 @@ impl LanService {
             online_closing: false,
             online_timing: None,
             online_restore: false,
+            online_mid_join_source: None,
             games: Vec::new(),
             stock_labels: Default::default(),
             observed_participants: Vec::new(),
@@ -1170,6 +1173,7 @@ impl LanService {
         self.maps.cancel();
         self.online_timing = None;
         self.online_restore = false;
+        self.online_mid_join_source = None;
         self.setup_scope = None;
         self.setup_agreement = None;
         self.received_options = None;
@@ -2552,8 +2556,8 @@ pub(crate) use online::begin_direct_spawn;
 use online::poll_direct_start;
 pub(crate) use online::{
     apply_online_timing, begin_online_latency_probe, has_online_relay_route,
-    install_online_transport, mark_online_restore, online_peer_round_trips, online_restore,
-    renew_online_relay,
+    install_online_transport, is_mid_join, mark_online_restore, online_peer_round_trips,
+    online_restore, renew_online_relay,
 };
 pub(crate) use setup_room::{admitted_host_room, force_presence, prepare_host_timing};
 use setup_room::{
@@ -2891,6 +2895,7 @@ fn gameplay_connections(
     session: &super::match_runtime::session::MatchSession,
     sim: &crate::sim::world::Simulation,
     timing: RetryTiming,
+    mid_join: bool,
 ) -> anyhow::Result<(i8, u32, LanConnections)> {
     let launch = session
         .network_setup()
@@ -2906,10 +2911,11 @@ fn gameplay_connections(
     // DestroyConnection (0x005DA750) retires loading sources at 0x005DAA8A.
     // Its historical endpoint remains part of the original admission, but
     // must not recreate a private channel when surviving gameplay installs.
+    // For a mid-match joiner, every initial startup human is a remote peer.
     let peers: Vec<_> = connected
         .iter()
         .copied()
-        .filter(|source| *source != local)
+        .filter(|source| mid_join || *source != local)
         .map(|source| {
             let house = super::match_runtime::network_match::source_house(session, sim, source)
                 .ok_or_else(|| anyhow::anyhow!("LAN source {source} has no constructed House"))?;
@@ -2923,7 +2929,11 @@ fn gameplay_connections(
         .network_start_seed()
         .ok_or_else(|| anyhow::anyhow!("LAN startup has no agreed seed"))?;
     let config = LanConnectionConfig {
-        max_peers: crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT - 1,
+        max_peers: if mid_join {
+            crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT
+        } else {
+            crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT - 1
+        },
         ..Default::default()
     };
     let mut connections = LanConnections::new(config, timing);

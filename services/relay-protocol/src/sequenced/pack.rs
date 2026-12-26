@@ -27,7 +27,7 @@
 
 use super::{
     BATCH_EVENT, CANONICAL_HEAD, DEPARTURE_EVENT, DESYNC_EVENT, DESYNC_TAIL, FRAME_END_EVENT,
-    ORDERING_BATCH_CAPACITY, PACK_EVENT, PAUSE_EVENT, RATE_EVENT, RATE_TAIL,
+    JOIN_EVENT, JOIN_TAIL, ORDERING_BATCH_CAPACITY, PACK_EVENT, PAUSE_EVENT, RATE_EVENT, RATE_TAIL,
 };
 use crate::envelope::PACK_LIMIT;
 use crate::link::Reader;
@@ -360,6 +360,7 @@ pub(crate) fn decode_pack(payload: &[u8]) -> Result<Vec<Vec<u8>>, RelayError> {
             }
             RATE_EVENT => record.extend_from_slice(reader.take(RATE_TAIL)?),
             DESYNC_EVENT => record.extend_from_slice(reader.take(DESYNC_TAIL)?),
+            JOIN_EVENT => record.extend_from_slice(reader.take(JOIN_TAIL)?),
             _ => return Err(RelayError::Malformed),
         }
         records.push(record);
