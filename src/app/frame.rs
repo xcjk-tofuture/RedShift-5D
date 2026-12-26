@@ -1372,6 +1372,58 @@ impl App {
                 );
             }
             GameScreen::InGame => {
+                // Mid-join sync curtain: while waiting for the fresh post-load
+                // snapshot or bursting through the tiny remaining tail frames
+                // (~50-90 frames), skip heavy 3D/world rendering so 100% of CPU
+                // runs lockstep catch-up (~0.15s) and the player lands directly
+                // into live real-time gameplay with zero visible fast-forward.
+                let sync_curtain_active = crate::app::lan_service::is_mid_join(state)
+                    && !crate::app::match_runtime::network_failure::pending(state)
+                    && state
+                        .match_state
+                        .live_network
+                        .as_ref()
+                        .is_some_and(|live| live.restoring_match())
+                    && state
+                        .match_state
+                        .mid_join_sync_curtain_started
+                        .is_none_or(|started| {
+                            started.elapsed() < crate::util::time::Duration::from_secs(10)
+                        });
+                if sync_curtain_active {
+                    let detail = if !state.match_state.mid_join_snapshot_settled {
+                        if crate::app::shell_wol::mid_join_snapshot_in_flight(state) {
+                            "正在下载最新战局快照...".to_string()
+                        } else {
+                            "正在向房间请求最新战局快照...".to_string()
+                        }
+                    } else {
+                        let current = state
+                            .match_state
+                            .sim_runtime
+                            .runtime()
+                            .map_or(0, |rt| rt.simulation.session().binary_frame());
+                        match state
+                            .match_state
+                            .live_network
+                            .as_ref()
+                            .and_then(|live| live.relay_head_frame())
+                        {
+                            Some(head) if head > 0 => {
+                                format!("正在同步实时战局进度 ({current} / {head} 帧)...")
+                            }
+                            _ => "正在同步实时战局进度...".to_string(),
+                        }
+                    };
+                    crate::app::frontend::status_screen::render(
+                        state,
+                        &mut encoder,
+                        &view,
+                        "正在同步实时战局",
+                        &detail,
+                        crate::app::frontend::status_screen::Buttons::NONE,
+                    );
+                } else {
                 //53B460 copies the already-composed surface, before this
                 //frame's world replaces it. The effect owns the retained copy.
                 let chrono_tactical = crate::app::input::camera::tactical_viewport_px(state);
@@ -1467,6 +1519,7 @@ impl App {
                     render_output
                 };
                 game_render_output = Some(game_output);
+                }
             }
             GameScreen::MissionResult { title, detail } => {
                 // The fallback card's strings are copied out before the score

@@ -96,6 +96,8 @@ pub(crate) struct MatchState {
     pub(crate) debug_pause: bool,
     /// Mid-joiner snapshot wait deadline anchor (app-only, never hashed).
     pub(crate) mid_join_snapshot_wait_started: Option<crate::util::time::Instant>,
+    /// Mid-joiner sync curtain start anchor (app-only, never hashed).
+    pub(crate) mid_join_sync_curtain_started: Option<crate::util::time::Instant>,
     /// True once a mid-joiner either installed a snapshot or committed to
     /// frame-0 burst replay fallback.
     pub(crate) mid_join_snapshot_settled: bool,

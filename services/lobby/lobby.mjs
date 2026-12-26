@@ -392,26 +392,27 @@ function buildMidJoinDisplayOptions(m,s,chosenHouse,anchorRowsOut=null) {
   return opts;
 }
 
-const SNAPSHOT_FRESH_SECONDS=10;
-const SNAPSHOT_REQUEST_COOLDOWN_SECONDS=4;
+const SNAPSHOT_FRESH_SECONDS=2;
+const SNAPSHOT_REQUEST_COOLDOWN_SECONDS=1;
 const snapshotMeta=snap=>({digest:snap.digest,frame:snap.frame,byte_length:snap.bytes.length});
-function requestMatchSnapshot(dest,m){
+function freshMatchSnapshot(m){
+  return (m.snapshot?.done&&now()-m.snapshot.created<=SNAPSHOT_FRESH_SECONDS)?m.snapshot:null;
+}
+function requestMatchSnapshot(dest,m,requester=null){
+  const fresh=freshMatchSnapshot(m);
+  if(fresh)return fresh;
   const t=now();
-  if(m.snapshot?.done&&t-m.snapshot.created<=SNAPSHOT_FRESH_SECONDS){
-    return m.snapshot;
-  }
   if(!m.snapshot_pending||t-m.snapshot_pending.requested_at>=SNAPSHOT_REQUEST_COOLDOWN_SECONDS){
+    const eligible=u=>u&&!u.retired&&m.users.includes(u)&&!m.ended.has(u)&&u!==requester;
     const preferred=m.donor_host??dest.host;
-    const donor=(preferred&&!preferred.retired&&m.users.includes(preferred)&&!m.ended.has(preferred))
-      ?preferred
-      :m.users.find(u=>!u.retired&&!m.ended.has(u));
+    const donor=eligible(preferred)?preferred:m.users.find(eligible);
     if(donor){
       const request_id=randomUUID();
       m.snapshot_pending={request_id,donor,requested_at:t};
       emit(donor,'snapshot_request',{match_id:m.id,request_id});
     }
   }
-  return m.snapshot?.done?m.snapshot:null;
+  return null;
 }
 
 function buildMidJoinRoomPayload(dest,m,s,chosenHouse) {
@@ -701,10 +702,6 @@ export class Lobby {
       if(dest.map?.done){
         emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
       }
-      const previewSnap=requestMatchSnapshot(dest,m);
-      if(previewSnap){
-        emit(s,'snapshot_available',{match_id:m.id,...snapshotMeta(previewSnap)});
-      }
       return;
     }
     if(op==='mid_join'){
@@ -745,7 +742,7 @@ export class Lobby {
       const source_index=m.users.length-1;
       m.mid_joins.push({user:s,source_index,house:chosen.house});
       const mid_joins_roster=buildMidJoinsRoster(m);
-      const joinSnap=requestMatchSnapshot(dest,m);
+      const joinSnap=freshMatchSnapshot(m);
       emit(s,'mid_join_started',{
         match_id:m.id,
         version:m.version,
@@ -766,9 +763,6 @@ export class Lobby {
       notifyMidJoinObservers(dest,m,s);
       if(dest.map?.done){
         emit(s,'map_available',{digest:dest.map.digest,byte_length:dest.map.bytes.length});
-      }
-      if(joinSnap){
-        emit(s,'snapshot_available',{match_id:m.id,...snapshotMeta(joinSnap)});
       }
       return;
     }
@@ -813,7 +807,7 @@ export class Lobby {
       return;
     }
     check(r.host,'not_in_room',409);
-    if(['relay_ready','latency_ready','renew_relay','finish','snapshot_upload','crew_roles'].includes(op))return this.matchCommand(s,op,p);
+    if(['relay_ready','latency_ready','renew_relay','finish','snapshot_upload','crew_roles','request_snapshot'].includes(op))return this.matchCommand(s,op,p);
     check(!r.match,'match_active',409);
     const host=()=>check(r.host===s,'not_host',403);
     const names=Array.from(r.players,v=>v.name);
@@ -957,6 +951,12 @@ export class Lobby {
     }else if(op==='renew_relay'){
       check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
       emit(s,'relay_renewed',{match_id,relay:grant(this.key,this.address,m,s,300)});
+    }else if(op==='request_snapshot'){
+      check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
+      const fresh=requestMatchSnapshot(r,m,s);
+      if(fresh){
+        emit(s,'snapshot_available',{match_id,...snapshotMeta(fresh)});
+      }
     }else if(op==='crew_roles'){
       check(m.stage==='playing'&&!m.ended.has(s),'unknown_match',409);
       check(Number.isInteger(p.frame)&&p.frame>=0&&Array.isArray(p.houses)&&p.houses.length<=30);

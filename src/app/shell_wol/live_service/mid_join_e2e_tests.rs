@@ -389,12 +389,14 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     let host_name = format!("E2H_{suffix}");
     let p2_name = format!("E22_{suffix}");
     let p3_name = format!("E23_{suffix}");
+    let p4_name = format!("E24_{suffix}");
     let room_name = format!("E2R_{suffix}");
     let room_key = format!("k{suffix}");
 
     let mut host = HttpClient::login(&lobby, &build, &host_name);
     let mut p2 = HttpClient::login(&lobby, &build, &p2_name);
     let mut p3 = HttpClient::login(&lobby, &build, &p3_name);
+    let mut p4 = HttpClient::login(&lobby, &build, &p4_name);
     let host_id = host.name.clone();
 
     host.cmd(
@@ -533,14 +535,28 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
         }),
     );
 
-    // 2) P2 calls mid_join_preview -> verifies AI RTS & 3/4 open FPS -> Host uploads real compressed snapshot.
+    // 2) P2 calls mid_join_preview -> verifies AI RTS & 3/4 open FPS, and NO premature snapshot_request.
     let p2_prev_evs = p2.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
     let p2_room = find_event(&p2_prev_evs, "mid_join_room").expect("p2 mid_join_room").clone();
     assert_eq!(p2_room["options"]["campaign"]["operator_ai"].as_str(), Some("Hard"), "yielded RTS must show operator_ai=Hard");
     assert_eq!(p2_room["houses"][0]["open_fps"].as_u64(), Some(3), "yielded host occupies 1 FPS seat -> 3 open");
     assert!(!p2_room["options"]["campaign"]["playing_sources"].as_array().unwrap().iter().any(|p| p["role"] == "RTS"));
     assert_eq!(p2_room["members"].as_array().unwrap().len(), p2_room["options"]["launch"]["humans"].as_array().unwrap().len());
-    let snap_req = find_event(&host.poll(), "snapshot_request").expect("host must receive snapshot_request").clone();
+    assert!(
+        find_event(&host.poll(), "snapshot_request").is_none(),
+        "mid_join_preview must NOT prematurely trigger snapshot_request before joiner loads map"
+    );
+
+    // 3) P2 joins match, finishes loading, then sends post-load `request_snapshot` -> Host uploads fresh snapshot!
+    let p2_join_evs = p2.cmd("mid_join", json!({"match_id": match_id, "key": room_key}));
+    let p2_started = find_event(&p2_join_evs, "mid_join_started").expect("p2 mid_join_started").clone();
+    p2.match_id = Some(match_id.clone());
+    assert!(
+        find_event(&host.poll(), "snapshot_request").is_none(),
+        "mid_join must NOT prematurely trigger snapshot_request before post-load request_snapshot"
+    );
+    let _ = p2.cmd("request_snapshot", json!({"match_id": match_id}));
+    let snap_req = find_event(&host.poll(), "snapshot_request").expect("host must receive snapshot_request after post-load request_snapshot").clone();
     let req_id = snap_req["request_id"].as_str().unwrap().to_owned();
     let cp = host_live.last_dispatched_checkpoint().expect("host checkpoint").clone();
     let snap_frame = cp.committed_frame;
@@ -548,7 +564,7 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     let up_t0 = Instant::now();
     let digest = host.upload_snapshot(&match_id, &req_id, snap_frame, &compressed);
     println!(
-        "[E2E] Host uploaded snapshot frame={snap_frame}, bytes={} (sha256={}) in {} ms",
+        "[E2E] Host uploaded fresh post-load snapshot frame={snap_frame}, bytes={} (sha256={}) in {} ms",
         compressed.len(),
         &digest[..12],
         up_t0.elapsed().as_millis()
@@ -560,12 +576,6 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     let dl_t0 = Instant::now();
     let dl_bytes = p2.download_snapshot(&match_id, &digest, compressed.len());
     println!("[E2E] P2 downloaded snapshot in {} ms", dl_t0.elapsed().as_millis());
-
-    // 3) P2 joins match, connects to live UDP Relay, restores straight to snap_frame, catches up tail only!
-    let p2_join_evs = p2.cmd("mid_join", json!({"match_id": match_id, "key": room_key}));
-    let p2_started = find_event(&p2_join_evs, "mid_join_started").expect("p2 mid_join_started").clone();
-    p2.match_id = Some(match_id.clone());
-    assert_eq!(p2_started["snapshot"]["digest"].as_str().unwrap(), digest, "fresh snapshot reused in mid_join_started");
     let p2_src = p2_started["joined_source"].as_u64().unwrap() as u8;
     let p2_sender = MidJoinRecord::sim_sender_for_relay_source(p2_src).unwrap();
     let (p2_transport, p2_cert) = open_relay_transport(
@@ -683,38 +693,35 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     );
     println!("[E2E] After host left, match renamed to {:?}", m_entry["name"]);
 
-    // 6) P3 previews AFTER Host left -> P2 becomes snapshot donor -> P3 restores straight to P2's frame!
+    // 6) P3 previews & joins AFTER Host left -> post-load `request_snapshot` triggers P2 as donor!
     let p3_prev_evs = p3.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
     let p3_room = find_event(&p3_prev_evs, "mid_join_room").expect("p3 mid_join_room after host left").clone();
     assert_eq!(p3_room["options"]["campaign"]["operator_ai"].as_str(), Some("Hard"));
     assert_eq!(p3_room["members"].as_array().unwrap().len(), p3_room["options"]["launch"]["humans"].as_array().unwrap().len());
     assert!(!p3_room["members"].as_array().unwrap().iter().any(|m| m["name"] == host_name), "departed host must not appear in mid_join_room members");
 
-    // Step P2 a moment & poll for snapshot_request (or reuse fresh snapshot if within 10s).
-    let p2_poll = p2.poll();
-    let (p3_digest, p3_bytes) = if let Some(req2) = find_event(&p2_poll, "snapshot_request") {
-        let req2_id = req2["request_id"].as_str().unwrap().to_owned();
-        let cp2 = p2_live.last_dispatched_checkpoint().expect("p2 checkpoint").clone();
-        let c2 = encode_compressed(&p2_sim, &cp2).expect("encode p2 snapshot");
-        let d2 = p2.upload_snapshot(&match_id, &req2_id, cp2.committed_frame, &c2);
-        println!("[E2E] P2 acted as snapshot donor after host left (frame={}, {} bytes)", cp2.committed_frame, c2.len());
-        (d2, c2)
-    } else {
-        // Fresh snapshot from host (< 10s) still available.
-        let avail = find_event(&p3_prev_evs, "snapshot_available").expect("p3 snapshot_available").clone();
-        let d = avail["digest"].as_str().unwrap().to_owned();
-        let len = avail["byte_length"].as_u64().unwrap() as usize;
-        (d.clone(), p3.download_snapshot(&match_id, &d, len))
-    };
-    let p3_dl = if p3_bytes.len() == compressed.len() && p3_digest == digest {
-        p3_bytes
-    } else {
-        p3.download_snapshot(&match_id, &p3_digest, p3_bytes.len())
-    };
-
     let p3_join_evs = p3.cmd("mid_join", json!({"match_id": match_id, "key": room_key}));
     let p3_started = find_event(&p3_join_evs, "mid_join_started").expect("p3 mid_join_started").clone();
     p3.match_id = Some(match_id.clone());
+
+    // Simulate P3 loading map/3D assets for 2.2s while P2 keeps playing live ticks over UDP!
+    let load_end = Instant::now() + Duration::from_millis(2200);
+    while Instant::now() < load_end {
+        step_peer_live(&mut p2_sim, &mut p2_live, &rules);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = p3.cmd("request_snapshot", json!({"match_id": match_id}));
+    let p2_poll = p2.poll();
+    let req2 = find_event(&p2_poll, "snapshot_request")
+        .expect("P2 must receive snapshot_request as new donor after 2s TTL + host departure");
+    let req2_id = req2["request_id"].as_str().unwrap().to_owned();
+    let cp2 = p2_live.last_dispatched_checkpoint().expect("p2 checkpoint").clone();
+    let c2 = encode_compressed(&p2_sim, &cp2).expect("encode p2 snapshot");
+    let p3_digest = p2.upload_snapshot(&match_id, &req2_id, cp2.committed_frame, &c2);
+    println!("[E2E] P2 acted as snapshot donor after host left (frame={}, {} bytes)", cp2.committed_frame, c2.len());
+    let p3_avail = find_event(&p3.poll(), "snapshot_available").expect("p3 snapshot_available").clone();
+    assert_eq!(p3_avail["digest"].as_str().unwrap(), p3_digest);
+    let p3_dl = p3.download_snapshot(&match_id, &p3_digest, c2.len());
     let p3_src = p3_started["joined_source"].as_u64().unwrap() as u8;
     let p3_sender = MidJoinRecord::sim_sender_for_relay_source(p3_src).unwrap();
     let (p3_transport, p3_cert) = open_relay_transport(
@@ -724,7 +731,7 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
         p3_started["relay"]["mid_join_certificate"].as_str(),
     );
     let mut p3_live = LiveCommandSession::new(
-        agreement,
+        agreement.clone(),
         p3_transport,
         p3_src as i8,
         seed,
@@ -751,19 +758,27 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
 
     let p3_tail_start = p3_sim.session().binary_frame();
     let mut p3_caught_up_frame: Option<u32> = None;
-    let target_frame = p2_sim.session().binary_frame() + 60;
+    let mut target_frame = p2_sim.session().binary_frame() + 60;
     let mut p3_sent_possess = false;
     let mut p3_sent_move = false;
     let mut p2_joined_notices = Vec::new();
     let run_deadline = Instant::now() + Duration::from_secs(45);
     while p2_sim.session().binary_frame() < target_frame
         || p3_sim.session().binary_frame() < target_frame
+        || p3_live.restoring_match()
+        || !p3_sent_move
     {
+        if (p3_live.restoring_match() || !p3_sent_move)
+            && p2_sim.session().binary_frame() >= target_frame
+        {
+            target_frame = p2_sim.session().binary_frame() + 20;
+        }
         assert!(
             Instant::now() < run_deadline,
-            "post-host-leave sync timed out: P2={}, P3={}, target={target_frame}",
+            "post-host-leave sync timed out: P2={}, P3={}, restoring={}, target={target_frame}",
             p2_sim.session().binary_frame(),
-            p3_sim.session().binary_frame()
+            p3_sim.session().binary_frame(),
+            p3_live.restoring_match(),
         );
         if p2_sim.session().binary_frame() < target_frame {
             step_peer_live(&mut p2_sim, &mut p2_live, &rules);
@@ -795,6 +810,101 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     assert!(p2_joined_notices.contains(&p3_sender), "P2 missing join notice for P3 ({p3_sender}): {p2_joined_notices:?}");
     assert_eq!(p2_sim.state_hash(), p3_sim.state_hash(), "P2 vs P3 state_hash mismatch at frame {target_frame}");
 
+    // 6b) 4th peer (P4) joins via post-load `request_snapshot`, syncs with P2+P3 (3 live simultaneous peers)!
+    let _ = p4.cmd("mid_join_preview", json!({"match_id": match_id, "key": room_key}));
+    let p4_join_evs = p4.cmd("mid_join", json!({"match_id": match_id, "key": room_key}));
+    let p4_started = find_event(&p4_join_evs, "mid_join_started").expect("p4 mid_join_started").clone();
+    p4.match_id = Some(match_id.clone());
+    let p4_req_evs = p4.cmd("request_snapshot", json!({"match_id": match_id}));
+    let p4_dl = if let Some(avail) = find_event(&p4_req_evs, "snapshot_available") {
+        let d = avail["digest"].as_str().unwrap();
+        let len = avail["byte_length"].as_u64().unwrap() as usize;
+        p4.download_snapshot(&match_id, d, len)
+    } else {
+        let p2_poll4 = p2.poll();
+        let req4 = find_event(&p2_poll4, "snapshot_request")
+            .expect("P2 must receive snapshot_request for P4");
+        let req4_id = req4["request_id"].as_str().unwrap().to_owned();
+        let cp4 = p2_live.last_dispatched_checkpoint().expect("p2 checkpoint for p4").clone();
+        let c4 = encode_compressed(&p2_sim, &cp4).expect("encode p2 snapshot for p4");
+        let d4 = p2.upload_snapshot(&match_id, &req4_id, cp4.committed_frame, &c4);
+        let p4_poll4 = p4.poll();
+        let avail4 = find_event(&p4_poll4, "snapshot_available").expect("p4 snapshot_available");
+        assert_eq!(avail4["digest"].as_str().unwrap(), d4);
+        p4.download_snapshot(&match_id, &d4, c4.len())
+    };
+    let p4_src = p4_started["joined_source"].as_u64().unwrap() as u8;
+    let p4_sender = MidJoinRecord::sim_sender_for_relay_source(p4_src).unwrap();
+    let (p4_transport, p4_cert) = open_relay_transport(
+        &p4_started["relay"],
+        &match_id,
+        &p4_name,
+        p4_started["relay"]["mid_join_certificate"].as_str(),
+    );
+    let mut p4_live = LiveCommandSession::new(
+        agreement,
+        p4_transport,
+        p4_src as i8,
+        seed,
+        frame_rate,
+        LiveCommandMode::Wol,
+        Some(p4_cert),
+    )
+    .expect("p4 live session");
+    let pkg4 = decode_compressed(&p4_dl).expect("decode snapshot for p4");
+    let (mut p4_sim, _) = pkg4
+        .world
+        .restore_for_mid_join(
+            &rules,
+            p2_sim.resolved_terrain().cloned(),
+            p2_sim.terrain_speed_config().clone(),
+            MidJoinLocalIdentity {
+                local_sim_sender: p4_sender,
+                target_house_index: 0,
+                fallback_followed_house: Some("Americans".to_owned()),
+            },
+        )
+        .expect("restore p4 snapshot");
+    p4_live.restore_from_checkpoint(pkg4.sequenced).expect("restore p4 checkpoint");
+    let p4_tail_start = p4_sim.session().binary_frame();
+    let mut p4_caught_up_frame: Option<u32> = None;
+    let mut p4_target = p2_sim.session().binary_frame() + 45;
+    let p4_deadline = Instant::now() + Duration::from_secs(45);
+    while p2_sim.session().binary_frame() < p4_target
+        || p3_sim.session().binary_frame() < p4_target
+        || p4_sim.session().binary_frame() < p4_target
+        || p4_live.restoring_match()
+    {
+        if p4_live.restoring_match() && p2_sim.session().binary_frame() >= p4_target {
+            p4_target = p2_sim.session().binary_frame() + 20;
+        }
+        assert!(
+            Instant::now() < p4_deadline,
+            "4-peer sync timed out: P2={}, P3={}, P4={}, restoring={}, target={p4_target}",
+            p2_sim.session().binary_frame(),
+            p3_sim.session().binary_frame(),
+            p4_sim.session().binary_frame(),
+            p4_live.restoring_match(),
+        );
+        if p2_sim.session().binary_frame() < p4_target {
+            step_peer_live(&mut p2_sim, &mut p2_live, &rules);
+        }
+        if p3_sim.session().binary_frame() < p4_target {
+            step_peer_live(&mut p3_sim, &mut p3_live, &rules);
+        }
+        if p4_sim.session().binary_frame() < p4_target {
+            step_peer_live(&mut p4_sim, &mut p4_live, &rules);
+            if p4_caught_up_frame.is_none() && !p4_live.restoring_match() {
+                p4_caught_up_frame = Some(p4_sim.session().binary_frame());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let p4_tail = p4_caught_up_frame.expect("p4 caught up") - p4_tail_start;
+    assert!(p4_tail < 120, "p4 replayed too many tail frames: {p4_tail}");
+    assert_eq!(p2_sim.state_hash(), p3_sim.state_hash(), "P2 vs P3 hash mismatch after P4 join");
+    assert_eq!(p2_sim.state_hash(), p4_sim.state_hash(), "P2 vs P4 hash mismatch after P4 join");
+
     // 7) Verify P3 departure propagates cleanly over live UDP Relay (guarded for quit_requested).
     let exit_rec = p3_sim.encode_exit_record(owner).expect("encode exit record");
     assert!(p3_sim.issue_local_command(crate::sim::command::CommandEnvelope::synchronized(
@@ -805,6 +915,7 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
     let dep_deadline = Instant::now() + Duration::from_secs(10);
     while !p2_departed.contains(&p3_sender) && Instant::now() < dep_deadline {
         step_peer_live(&mut p2_sim, &mut p2_live, &rules);
+        step_peer_live(&mut p4_sim, &mut p4_live, &rules);
         if !p3_sim.quit_requested() {
             step_peer_live(&mut p3_sim, &mut p3_live, &rules);
         }
@@ -816,7 +927,7 @@ fn live_3peer_mid_join_snapshot_e2e_against_server() {
         "P3 departure ({p3_sender}) missing on P2: p2={p2_departed:?}"
     );
     println!(
-        "[E2E PASS] frame={target_frame} p2_tail={p2_tail} p3_tail={p3_tail} state_hash={:#018x} host_left_ok=true renamed={:?} p2_joins={p2_joined_notices:?} departed={p2_departed:?}",
+        "[E2E 4-PEER PASS] frame={p4_target} p2_tail={p2_tail} p3_tail={p3_tail} p4_tail={p4_tail} state_hash={:#018x} host_left_ok=true renamed={:?} p2_joins={p2_joined_notices:?} departed={p2_departed:?}",
         p2_sim.state_hash(),
         m_entry["name"]
     );

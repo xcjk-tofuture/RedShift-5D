@@ -431,6 +431,29 @@ impl ResolvedTerrainGrid {
         Ok(())
     }
 
+    /// Capture each cell's live `zone_type` (`Cell+0x4C`) for multiplayer
+    /// mid-join snapshots (unlike single-player `CellClass::Load`, a live
+    /// multiplayer host never clears `Cell+0x4C` to `GROUND`, and runtime wall
+    /// cleanup compares `old_zone != new_zone` to gate `MergeAdjacent`).
+    pub(crate) fn capture_live_zone_types(&self) -> Vec<u8> {
+        self.cells.iter().map(|cell| cell.zone_type).collect()
+    }
+
+    /// Restore exact live `zone_type` values after `restore_user_loaded_land`
+    /// during multiplayer mid-join snapshot restore.
+    pub(crate) fn restore_live_zone_types(
+        &mut self,
+        zone_types: &[u8],
+    ) -> Result<(), SavedTerrainError> {
+        if self.cells.len() != zone_types.len() {
+            return Err(SavedTerrainError::LiveLandShape);
+        }
+        for (cell, &zone_type) in self.cells.iter_mut().zip(zone_types.iter()) {
+            cell.zone_type = zone_type;
+        }
+        Ok(())
+    }
+
     /// Derived asset/catalog binding shared by fresh construction and saved
     /// loading. It never materializes cells or enters the variant selector.
     pub(super) fn bind_asset_catalogs(

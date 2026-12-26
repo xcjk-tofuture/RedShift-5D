@@ -1295,18 +1295,18 @@ fn advance_in_game_runtime_mode(
                 }
             }
             state.match_state.mid_join_snapshot_settled = true;
-        } else if head_frame.is_some_and(|head| head <= 180) {
+        } else if head_frame.is_some_and(|head| head <= 60) {
             state.match_state.mid_join_snapshot_settled = true;
         } else {
             let started = *state
                 .match_state
                 .mid_join_snapshot_wait_started
                 .get_or_insert_with(crate::util::time::Instant::now);
-            if started.elapsed() < crate::util::time::Duration::from_secs(5) {
+            if started.elapsed() < crate::util::time::Duration::from_secs(6) {
                 return false;
             }
             log::info!(
-                "Mid-join snapshot wait timed out after 5 s; falling back to frame-0 burst replay"
+                "Mid-join snapshot wait timed out after 6 s; falling back to frame-0 burst replay"
             );
             state.match_state.mid_join_snapshot_settled = true;
         }
@@ -1643,6 +1643,9 @@ fn after_frame(state: &mut AppState, frame_committed: bool) {
                     return None;
                 }
                 let cp = live.last_dispatched_checkpoint()?;
+                if cp.committed_frame == 0 {
+                    return None;
+                }
                 let rt = state.match_state.sim_runtime.runtime()?;
                 if rt.simulation.session().binary_frame() != cp.committed_frame.checked_add(1)? {
                     return None;

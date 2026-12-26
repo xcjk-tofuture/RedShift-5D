@@ -815,6 +815,35 @@ pub(crate) fn mid_join_snapshot_in_flight(state: &AppState) -> bool {
         .is_some_and(|service| service.mid_join_snapshot_downloading.is_some())
 }
 
+/// Ask the lobby for a fresh snapshot right AFTER the mid-joiner finishes
+/// loading the map and 3D assets, discarding any stale pre-load snapshot so
+/// catch-up tail stays minimal (~50-90 frames).
+pub(crate) fn request_fresh_mid_join_snapshot(state: &mut AppState) {
+    let Some(service) = state
+        .frontend
+        .wol
+        .as_mut()
+        .and_then(|visit| visit.live_service.as_mut())
+    else {
+        return;
+    };
+    let Some(match_id) = service
+        .match_id
+        .clone()
+        .or_else(|| service.mid_join_snapshot_target_match.clone())
+    else {
+        return;
+    };
+    service.mid_join_snapshot_ready = None;
+    service.mid_join_snapshot_downloading = None;
+    service.mid_join_snapshot_target_match = Some(match_id.clone());
+    service.command(
+        "request_snapshot",
+        serde_json::json!({ "match_id": match_id }),
+    );
+    log::info!("Requested fresh post-load mid-join snapshot for match {match_id}");
+}
+
 pub(crate) fn report_crew_roles(state: &mut AppState, frame: u32, houses: Value) {
     let Some(service) = state
         .frontend

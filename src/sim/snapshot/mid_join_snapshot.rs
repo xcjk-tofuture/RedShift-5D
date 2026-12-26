@@ -20,7 +20,7 @@ use crate::sim::pathfinding::zone_hierarchy::{ZONE_PRECHECK_LEVELS, ZoneLevelGra
 use crate::sim::world::{MultiplayerMidJoinSimState, Simulation};
 
 pub const MID_JOIN_SNAPSHOT_MAGIC: [u8; 8] = *b"VERAMJ1\0";
-pub const MID_JOIN_SNAPSHOT_VERSION: u32 = 2;
+pub const MID_JOIN_SNAPSHOT_VERSION: u32 = 3;
 
 /// Local identity bound to a mid-joiner after restoring a donor's snapshot.
 #[derive(Debug, Clone)]
@@ -42,6 +42,7 @@ pub struct MultiplayerMidJoinSnapshotRef<'a> {
     sim: &'a Simulation,
     continuation: SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>,
     saved_land: Option<SavedCellLandValues>,
+    saved_zone_types: Option<Vec<u8>>,
     mp_state: MultiplayerMidJoinSimState,
 }
 
@@ -66,6 +67,9 @@ impl<'a> MultiplayerMidJoinSnapshotRef<'a> {
             })?),
             None => None,
         };
+        let saved_zone_types = sim
+            .resolved_terrain()
+            .map(ResolvedTerrainGrid::capture_live_zone_types);
         Ok(Self {
             magic: MID_JOIN_SNAPSHOT_MAGIC,
             version: MID_JOIN_SNAPSHOT_VERSION,
@@ -75,6 +79,7 @@ impl<'a> MultiplayerMidJoinSnapshotRef<'a> {
             sim,
             continuation: SnapshotContinuation::capture(sim),
             saved_land,
+            saved_zone_types,
             mp_state: sim.capture_multiplayer_mid_join_state(),
         })
     }
@@ -104,6 +109,7 @@ pub struct MultiplayerMidJoinSnapshot {
     sim: Simulation,
     continuation: SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]>,
     saved_land: Option<SavedCellLandValues>,
+    saved_zone_types: Option<Vec<u8>>,
     mp_state: MultiplayerMidJoinSimState,
 }
 
@@ -146,6 +152,13 @@ impl MultiplayerMidJoinSnapshot {
                 overlay_registry,
                 self.saved_land,
             )?;
+            if let (Some(terrain), Some(zone_types)) =
+                (simulation.resolved_terrain.as_mut(), self.saved_zone_types.as_deref())
+            {
+                terrain
+                    .restore_live_zone_types(zone_types)
+                    .map_err(|error| SnapshotRestoreError::InvalidSavedCellLand(error.to_string()))?;
+            }
             Some(output)
         } else {
             None

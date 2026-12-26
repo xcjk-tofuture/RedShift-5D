@@ -1317,6 +1317,7 @@ impl App {
                 sandbox_full_visibility: false,
                 debug_pause: false,
                 mid_join_snapshot_wait_started: None,
+                mid_join_sync_curtain_started: None,
                 mid_join_snapshot_settled: false,
                 last_reported_crew_digest: None,
             },

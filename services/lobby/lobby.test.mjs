@@ -600,10 +600,16 @@ test('mid-join snapshot relay handles request, chunked upload, sha256 check, bro
   srv.execute(host,'relay_ready',match);
   srv.execute(host,'latency_ready',{...match,pings:[]});
 
-  // p2 previews -> lobby emits snapshot_request to host.
+  // p2 previews and joins; preview/mid_join do NOT prematurely capture a stale pre-load snapshot.
   const hc0=host.seq;
   srv.execute(p2,'mid_join_preview',{match_id:match.match_id});
-  const snapReq=assertEvent(srv.batch(host,hc0).events,'snapshot_request');
+  srv.execute(p2,'mid_join',{match_id:match.match_id});
+  assert.equal(srv.batch(host,hc0).events.some(e=>e.type==='snapshot_request'),false);
+
+  // After loading map/3D assets, p2 calls request_snapshot -> lobby emits snapshot_request to host.
+  const hc1=host.seq;
+  srv.execute(p2,'request_snapshot',{match_id:match.match_id});
+  const snapReq=assertEvent(srv.batch(host,hc1).events,'snapshot_request');
   assert.equal(snapReq.match_id,match.match_id);
   assert.ok(snapReq.request_id);
 
@@ -645,16 +651,18 @@ test('mid-join snapshot relay handles request, chunked upload, sha256 check, bro
   const downloaded=Buffer.concat([Buffer.from(ch0.data,'base64url'),Buffer.from(ch1.data,'base64url')]);
   assert.deepEqual(downloaded,payload);
 
-  // Fresh snapshot is embedded directly inside p2 and p3 mid_join_started without extra request.
-  const p2j=p2.seq;
-  srv.execute(p2,'mid_join',{match_id:match.match_id});
-  const p2Started=assertEvent(srv.batch(p2,p2j).events,'mid_join_started');
-  assert.deepEqual(p2Started.snapshot,{digest,frame:120,byte_length:payload.length});
-
-  const p3p=p3.seq;
+  // Within the 2s freshness window, p3 calling request_snapshot reuses the fresh snapshot without re-asking host.
   srv.execute(p3,'mid_join_preview',{match_id:match.match_id});
-  const p3Avail=assertEvent(srv.batch(p3,p3p).events,'snapshot_available');
+  const p3j=p3.seq;
+  srv.execute(p3,'mid_join',{match_id:match.match_id});
+  const p3Started=assertEvent(srv.batch(p3,p3j).events,'mid_join_started');
+  assert.deepEqual(p3Started.snapshot,{digest,frame:120,byte_length:payload.length});
+  const hc2=host.seq;
+  const p3r=p3.seq;
+  srv.execute(p3,'request_snapshot',{match_id:match.match_id});
+  const p3Avail=assertEvent(srv.batch(p3,p3r).events,'snapshot_available');
   assert.equal(p3Avail.digest,digest);
+  assert.equal(srv.batch(host,hc2).events.some(e=>e.type==='snapshot_request'),false);
 });
 
 function startSoloCampaign(srv, hostName, roomName) {
@@ -721,15 +729,17 @@ test('host leaving active campaign match transfers host, renames room, and keeps
   assert.equal(roomEv.options.campaign.operator_ai,'Hard');
   assert.equal(roomEv.options.campaign.playing_sources.some(p=>p.role==='RTS'),false);
 
-  // Surviving P2 receives snapshot_request as the new donor!
-  const snapReq=assertEvent(srv.batch(p2,p2c0).events,'snapshot_request');
-  assert.equal(snapReq.match_id,match.match_id);
-
-  // P3 completes mid_join cleanly.
+  // P3 completes mid_join cleanly, then calls post-load request_snapshot.
   const p3c1=p3.seq;
   srv.execute(p3,'mid_join',{match_id:match.match_id});
   const started=assertEvent(srv.batch(p3,p3c1).events,'mid_join_started');
   assert.equal(started.joined_source,2);
+
+  // Surviving P2 receives snapshot_request as the new donor!
+  const p2c1=p2.seq;
+  srv.execute(p3,'request_snapshot',{match_id:match.match_id});
+  const snapReq=assertEvent(srv.batch(p2,p2c1).events,'snapshot_request');
+  assert.equal(snapReq.match_id,match.match_id);
 });
 
 test('crew_roles updates open_fps_slots and mid_join_room RTS/AI/FPS display live',()=>{

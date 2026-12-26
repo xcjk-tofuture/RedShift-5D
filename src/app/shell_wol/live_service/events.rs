@@ -127,14 +127,15 @@ pub(super) fn apply_event(
                 byte_length: usize,
             }
             let avail: SnapAvail = decode(payload)?;
-            let matches_target = service.mid_join_snapshot_target_match.as_deref()
-                == Some(avail.match_id.as_str())
+            let matches_target = (state.frontend.screen == crate::ui::game_screen::GameScreen::InGame
+                && (service.mid_join_snapshot_target_match.as_deref()
+                    == Some(avail.match_id.as_str())
+                    || (service.match_id.as_deref() == Some(avail.match_id.as_str())
+                        && crate::app::lan_service::is_mid_join(state))))
                 || service
                     .watching
                     .as_ref()
-                    .is_some_and(|w| w.match_id == avail.match_id)
-                || (service.match_id.as_deref() == Some(avail.match_id.as_str())
-                    && crate::app::lan_service::is_mid_join(state));
+                    .is_some_and(|w| w.match_id == avail.match_id);
             if matches_target {
                 let already_have_better = service
                     .mid_join_snapshot_ready
@@ -294,31 +295,10 @@ pub(super) fn apply_event(
                 .to_owned();
             relay_uuid(&id)?;
             service.mid_join_snapshot_target_match = Some(id.clone());
+            // Do not download any pre-load snapshot here: map + 3D prewarm
+            // takes several seconds, so `transitions.rs` requests a fresh
+            // snapshot immediately after loading finishes.
             let decoded: wire::MidJoinStarted = decode(payload)?;
-            if let Some(meta) = decoded.snapshot.clone() {
-                let already_have = service
-                    .mid_join_snapshot_ready
-                    .as_ref()
-                    .is_some_and(|r| {
-                        r.match_id == id && (r.digest == meta.digest || r.frame >= meta.frame)
-                    });
-                let already_dl = service
-                    .mid_join_snapshot_downloading
-                    .as_ref()
-                    .is_some_and(|(m, d)| m == &id && d == &meta.digest);
-                if !already_have && !already_dl {
-                    service.mid_join_snapshot_downloading =
-                        Some((id.clone(), meta.digest.clone()));
-                    let _ = service
-                        .requests
-                        .send(super::http::Request::DownloadMidJoinSnapshot {
-                            match_id: id.clone(),
-                            digest: meta.digest,
-                            frame: meta.frame,
-                            byte_length: meta.byte_length,
-                        });
-                }
-            }
             let awaited = super::lobby::awaits_watch(state, &id);
             let player_id = service.player_id.clone();
             if let Err(error) = service.receive_watch_start(&id, awaited, || {

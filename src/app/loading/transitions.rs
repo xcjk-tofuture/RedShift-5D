@@ -823,6 +823,7 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     state.match_state.match_audio.reset_for_new_match();
     state.match_state.sandbox_full_visibility = result.scenario.sandbox_full_visibility;
     state.match_state.mid_join_snapshot_wait_started = None;
+    state.match_state.mid_join_sync_curtain_started = None;
     state.match_state.mid_join_snapshot_settled = false;
     state.match_state.last_reported_crew_digest = None;
 
@@ -970,6 +971,11 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
             }
             crate::app::input::control_modes::apply_campaign_default_mode(state);
             crate::app::presentation::render::prewarm_3d_scene_for_match(state);
+            if crate::app::lan_service::is_mid_join(state) {
+                state.match_state.mid_join_sync_curtain_started =
+                    Some(crate::util::time::Instant::now());
+                crate::app::shell_wol::request_fresh_mid_join_snapshot(state);
+            }
             crate::app::match_runtime::network_match::post_network_match_welcome(state);
             log::info!("Transitioned to InGame after scenario installation");
         }
