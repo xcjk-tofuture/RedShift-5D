@@ -57,6 +57,97 @@ pub struct TileAtlas {
     uv_map: LookupMap<TileKey, TileUV>,
     // Only tiles with actual coverage above the upper diamond edges need a profile.
     relief: LookupMap<TileKey, [u8; 60]>,
+    // 5x5 dry-rock elevation mask (0..255) for mixed water+rock tiles (sea reefs & rocky islets).
+    reef_heights: LookupMap<TileKey, [u8; 25]>,
+}
+
+fn is_tmp_water_pixel(r: u8, g: u8, b: u8, a: u8) -> bool {
+    if a < 128 {
+        return true;
+    }
+    let rf = f32::from(r);
+    let gf = f32::from(g);
+    let bf = f32::from(b);
+    let cool = bf >= rf - 1.0 && bf >= gf * 0.81 && bf >= 52.0 && rf.max(gf) <= 106.0 && bf <= 124.0;
+    let slate = bf >= rf + 8.0 && bf >= gf + 3.0 && bf >= 66.0 && bf <= 164.0 && rf <= 118.0 && gf <= 128.0;
+    let charcoal = (rf - gf).abs() < 2.0 && (gf - bf).abs() < 2.0 && bf >= 48.0 && bf <= 102.0;
+    let key_blue = r < 36 && g < 41 && b > 92;
+    cool || slate || charcoal || key_blue
+}
+
+/// Detect mixed water+rock tiles (sea reefs, coastal outcrops) and build a 5x5 normalized
+/// dry-rock height grid matching the exact original TMP rock silhouette.
+fn tmp_reef_heights(tile: &TileImage) -> Option<[u8; 25]> {
+    let mut grid = [0u8; 25];
+    let mut water_cnt = 0u32;
+    let mut dry_cnt = 0u32;
+    for gz in 0..5usize {
+        for gx in 0..5usize {
+            let u = gx as f32 * 0.25;
+            let v = gz as f32 * 0.25;
+            // Project cell (u, v) in [0, 1]^2 onto the RA2 60x30 isometric diamond
+            let dx = 30.0 + (u - v) * 28.0;
+            let dy = (u + v) * 14.0 + 1.0;
+            let px = (dx - tile.offset_x as f32).round() as i32;
+            let py = (dy - tile.offset_y as f32).round() as i32;
+            let mut local_dry = 0u32;
+            let mut local_total = 0u32;
+            for oy in -2..=2 {
+                for ox in -2..=2 {
+                    let sx = px + ox;
+                    let sy = py + oy;
+                    if sx < 0 || sy < 0 || sx >= tile.width as i32 || sy >= tile.height as i32 {
+                        continue;
+                    }
+                    let idx = (sy as usize * tile.width as usize + sx as usize) * 4;
+                    if let Some(&[r, g, b, a]) = tile.rgba.get(idx..idx + 4) {
+                        if a < 128 {
+                            continue;
+                        }
+                        local_total += 1;
+                        if !is_tmp_water_pixel(r, g, b, a) {
+                            local_dry += 1;
+                        }
+                    }
+                }
+            }
+            if local_total > 0 {
+                let frac = local_dry as f32 / local_total as f32;
+                if frac > 0.35 {
+                    dry_cnt += 1;
+                    grid[gz * 5 + gx] = ((frac * 255.0).round() as u32).min(255) as u8;
+                } else {
+                    water_cnt += 1;
+                }
+            }
+        }
+    }
+    if dry_cnt >= 2 && water_cnt >= 4 {
+        // Gentle interior mound peak where dry rock is surrounded by dry neighbors
+        let src = grid;
+        for gz in 0..5usize {
+            for gx in 0..5usize {
+                let c = src[gz * 5 + gx];
+                if c == 0 {
+                    continue;
+                }
+                let mut sum = u32::from(c) * 2;
+                let mut cnt = 2u32;
+                for (dx, dz) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = gx as i32 + dx;
+                    let nz = gz as i32 + dz;
+                    if (0..5).contains(&nx) && (0..5).contains(&nz) {
+                        sum += u32::from(src[nz as usize * 5 + nx as usize]);
+                        cnt += 1;
+                    }
+                }
+                grid[gz * 5 + gx] = ((sum / cnt).min(255)) as u8;
+            }
+        }
+        Some(grid)
+    } else {
+        None
+    }
 }
 
 // TMP extra pixels on a vertical face repeat the depth at its foot. The
@@ -94,6 +185,10 @@ impl TileAtlas {
         self.relief.get(&key)
     }
 
+    pub(crate) fn reef_heights(&self, key: TileKey) -> Option<&[u8; 25]> {
+        self.reef_heights.get(&key)
+    }
+
     /// Look up UV and rendering data for a tile. Returns None if not in the atlas.
     pub fn get_uv(&self, key: TileKey) -> Option<TileUV> {
         self.uv_map.get(&key).copied()
@@ -129,6 +224,7 @@ pub fn build_atlas(
             zdepth_bind_group,
             uv_map: LookupMap::default(),
             relief: LookupMap::default(),
+            reef_heights: LookupMap::default(),
         };
     }
 
@@ -173,6 +269,7 @@ pub fn build_atlas(
     let ah: f32 = atlas_height as f32;
 
     let mut relief = LookupMap::default();
+    let mut reef_heights = LookupMap::default();
     for placed in &plan.placements {
         let [px, py] = placed.origin;
         let key = sorted_keys[placed.index];
@@ -187,6 +284,9 @@ pub fn build_atlas(
         blit_depth(&mut depth_buf, atlas_width, px, py, tile);
         if let Some(columns) = tmp_relief(tile) {
             relief.insert(key, columns);
+        }
+        if let Some(rh) = tmp_reef_heights(tile) {
+            reef_heights.insert(key, rh);
         }
 
         uv_map.insert(
@@ -231,6 +331,7 @@ pub fn build_atlas(
         zdepth_bind_group,
         uv_map,
         relief,
+        reef_heights,
     }
 }
 

@@ -916,8 +916,10 @@ impl WaterView {
 #[derive(Default)]
 struct WaterField {
     stride: usize,
+    rows: usize,
     shore: Vec<u8>,
     wet: Vec<bool>,
+    cell_levels: Vec<i8>,
     // A single Shore TMP can have Beach and Rough subtiles. Both can
     // contain part of the same waterline, regardless of passability.
     beach_tiles: HashSet<i32>,
@@ -935,6 +937,7 @@ impl WaterField {
         let mut shore = vec![6u8; stride * rows];
         let mut patches = HashSet::new();
         let mut wet = vec![false; stride * rows];
+        let mut cell_levels = vec![i8::MIN; stride * rows];
         let mut beach_tiles = HashSet::new();
         use crate::rules::terrain_rules::LandType;
         let water = LandType::Water as u8;
@@ -970,6 +973,7 @@ impl WaterField {
             };
             let i = cell.ry as usize * stride + cell.rx as usize;
             wet[i] = bridge_water(c);
+            cell_levels[i] = c.level as i8;
             if c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8 {
                 beach_tiles.insert(c.final_tile_index);
             }
@@ -1012,8 +1016,10 @@ impl WaterField {
         patches.sort_unstable();
         Self {
             stride,
+            rows,
             shore,
             wet,
+            cell_levels,
             beach_tiles,
             patches,
         }
@@ -1023,6 +1029,56 @@ impl WaterField {
         x < self.stride && self.wet.get(usize::from(z) * self.stride + x).copied().unwrap_or(false)
     }
 
+    fn touches_same_level_water(&self, x: u16, z: u16, level: i8, radius: i32) -> bool {
+        if self.stride == 0 {
+            return false;
+        }
+        let xi = i32::from(x);
+        let zi = i32::from(z);
+        for dz in -radius..=radius {
+            let nz = zi + dz;
+            if nz < 0 || nz as usize >= self.rows {
+                continue;
+            }
+            for dx in -radius..=radius {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let nx = xi + dx;
+                if nx < 0 || nx as usize >= self.stride {
+                    continue;
+                }
+                let idx = nz as usize * self.stride + nx as usize;
+                if self.wet.get(idx).copied().unwrap_or(false)
+                    && self.cell_levels.get(idx).copied().unwrap_or(i8::MIN) == level
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn water_neighbor_count(&self, x: u16, z: u16, level: i8) -> u8 {
+        if self.stride == 0 {
+            return 0;
+        }
+        let mut cnt = 0u8;
+        for (dx, dz) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = i32::from(x) + dx;
+            let nz = i32::from(z) + dz;
+            if nx >= 0 && nz >= 0 && (nx as usize) < self.stride && (nz as usize) < self.rows {
+                let idx = nz as usize * self.stride + nx as usize;
+                if self.wet.get(idx).copied().unwrap_or(false)
+                    && self.cell_levels.get(idx).copied().unwrap_or(i8::MIN) == level
+                {
+                    cnt += 1;
+                }
+            }
+        }
+        cnt
+    }
+
     fn corners(&self, x: u16, z: u16, cell: Option<&crate::map::resolved_terrain::ResolvedTerrainCell>) -> [[f32; 2]; 4] {
         use crate::rules::terrain_rules::LandType;
         if self.stride == 0 {
@@ -1030,11 +1086,33 @@ impl WaterField {
         }
         let mode = if self.is_water(x, z) {
             1.0
-        } else if cell.is_some_and(|c| {
-            c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8
-                || (c.land_type == LandType::Rough as u8 && self.beach_tiles.contains(&c.final_tile_index))
-        }) {
-            2.0
+        } else if let Some(c) = cell {
+            let is_beach = c.land_type == LandType::Beach as u8
+                || c.base_land_type == LandType::Beach as u8
+                || (c.land_type == LandType::Rough as u8 && self.beach_tiles.contains(&c.final_tile_index));
+            // Cliff-foot water aprons & sea reefs (`LandType::Rock`/`Rough`/`Clear` at exact water level
+            // touching water) contain flat 2D TMP water pixels around rocks/cliffs: classify them as
+            // mixed shore/water (`mode = 2.0`) so `shore_water(tex)` converts their water pixels to live 3D sea!
+            let is_coastal_rock_or_apron = c.slope_type == 0
+                && !c.has_bridge_deck
+                && !c.bridge_facts.has_structural_bridge()
+                && matches!(
+                    c.land_type,
+                    x if x == LandType::Rock as u8
+                        || x == LandType::Rough as u8
+                        || x == LandType::Clear as u8
+                )
+                && self.touches_same_level_water(
+                    x,
+                    z,
+                    c.level as i8,
+                    if c.land_type == LandType::Rock as u8 { 2 } else { 1 },
+                );
+            if is_beach || is_coastal_rock_or_apron {
+                2.0
+            } else {
+                return [[0.; 2]; 4];
+            }
         } else {
             return [[0.; 2]; 4];
         };
@@ -1078,6 +1156,7 @@ impl WaterReflection {
         layout: &wgpu::BindGroupLayout,
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
+        border_biome: &wgpu::TextureView,
     ) -> Self {
         use wgpu::*;
         let target = |format| {
@@ -1119,6 +1198,10 @@ impl WaterReflection {
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::Sampler(fog_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(border_biome),
                 },
             ],
         });
@@ -1530,9 +1613,11 @@ pub struct CustomSplitBuilding {
 // Quantize the light-space center to whole shadow texels to keep vehicle
 // silhouettes stable when panning the camera across flat ground.
 fn sun_projection(sun: Vec3, center: Vec3, radius: f32, resolution: u32) -> Mat4 {
-    let light = Mat4::look_at_rh(sun.normalize() * 96.0, Vec3::ZERO, Vec3::Y);
+    let dir = sun.normalize_or(Vec3::new(0.45, 0.80, -0.38));
+    let up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+    let light = Mat4::look_at_rh(dir * 96.0, Vec3::ZERO, up);
     let p = light.transform_point3(center);
-    let step = 2.0 * radius / resolution as f32;
+    let step = (2.0 * radius / resolution.max(1) as f32).max(1e-4);
     let x = (p.x / step).round() * step;
     let y = (p.y / step).round() * step;
     Mat4::orthographic_rh(
@@ -1562,6 +1647,7 @@ impl SunShadow {
         reflection: &WaterReflection,
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
+        border_biome: &wgpu::TextureView,
     ) -> Self {
         use wgpu::*;
         // One reusable 2048px depth target for crisp grounded + airborne shadows.
@@ -1610,6 +1696,10 @@ impl SunShadow {
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::Sampler(fog_sampler),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(border_biome),
                 },
             ],
         });
@@ -1749,9 +1839,14 @@ pub struct World3DRenderer {
     hud_cam_bind_group: wgpu::BindGroup,
     fog_texture: wgpu::Texture,
     fog_view: wgpu::TextureView,
+    border_texture: wgpu::Texture,
+    border_view: wgpu::TextureView,
     fog_sampler: wgpu::Sampler,
     fog_tex_dims: (u32, u32),
     fog_bytes: Vec<u8>,
+    border_bytes: Vec<u8>,
+    border_theater: f32,
+    border_base_y: f32,
     fog_cells: Vec<(u16, u16)>,
     fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u64)>,
     sdr: ScenePipelines,
@@ -1873,6 +1968,16 @@ impl World3DRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1948,6 +2053,21 @@ impl World3DRenderer {
             view_formats: &[],
         });
         let fog_view = fog_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let border_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world_3d_border_biome"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let border_view = border_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let fog_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world_3d_fog_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1972,6 +2092,10 @@ impl World3DRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&fog_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&border_view),
+                },
             ],
         });
         let vm_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1989,6 +2113,10 @@ impl World3DRenderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&fog_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&border_view),
                 },
             ],
         });
@@ -2008,6 +2136,10 @@ impl World3DRenderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&fog_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&border_view),
+                },
             ],
         });
 
@@ -2019,8 +2151,8 @@ impl World3DRenderer {
             bias: wgpu::DepthBiasState::default(),
         });
 
-        let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler);
-        let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler);
+        let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler, &border_view);
+        let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler, &border_view);
 
         // Shared layouts (models now receive real 2048px soft shadows via group 2!)
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2543,9 +2675,14 @@ impl World3DRenderer {
             hud_cam_bind_group,
             fog_texture,
             fog_view,
+            border_texture,
+            border_view,
             fog_sampler,
             fog_tex_dims: (1, 1),
             fog_bytes: Vec::new(),
+            border_bytes: Vec::new(),
+            border_theater: -1.0,
+            border_base_y: 0.0,
             fog_cells: Vec::new(),
             fog_shape: None,
             sdr,
@@ -2961,7 +3098,9 @@ impl World3DRenderer {
         Some(cand)
     }
 
-    /// Update the bilinear-filtered 2D shroud/fog-of-war texture sampled by 3D shaders.
+    /// Update the bilinear-filtered 2D shroud/fog-of-war texture and adaptive
+    /// border biome map sampled by 3D terrain & infinite horizon shaders.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_fog_texture(
         &mut self,
         device: &wgpu::Device,
@@ -2972,6 +3111,7 @@ impl World3DRenderer {
         bounds: Option<crate::map::playfield::PlayfieldBounds>,
         fog_enabled: bool,
         fog_of_war: bool,
+        theater: f32,
     ) -> [f32; 4] {
         let Some(terrain) = terrain else { return [1., 1., 0., 0.] };
         let (width, height) = (terrain.width(), terrain.height());
@@ -2997,6 +3137,23 @@ impl World3DRenderer {
             self.fog_view = self
                 .fog_texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
+            self.border_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("world_3d_border_biome"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.border_view = self
+                .border_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
             self.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("world_3d_cam_bg"),
                 layout: &self.cam_bgl,
@@ -3012,6 +3169,10 @@ impl World3DRenderer {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.border_view),
                     },
                 ],
             });
@@ -3031,6 +3192,10 @@ impl World3DRenderer {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.border_view),
+                    },
                 ],
             });
             self.shadows.caster = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3040,6 +3205,7 @@ impl World3DRenderer {
                     wgpu::BindGroupEntry { binding: 0, resource: self.shadows.camera.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.fog_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.fog_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.border_view) },
                 ],
             });
             self.fog_tex_dims = (w, h);
@@ -3049,10 +3215,12 @@ impl World3DRenderer {
         // to the boundary, A is the exact playable cell mask.
         let shape = (bounds, self.terrain_cache.as_ref().map_or(0, |cache| cache.frame_built));
         let stride = usize::from(width);
+        let rows_usize = usize::from(height);
         let mut changed = self.fog_shape != Some(shape);
+        let border_dirty = changed || (self.border_theater - theater).abs() > 0.01;
         if changed {
             self.fog_shape = Some(shape);
-            self.fog_bytes.resize(stride * usize::from(height) * 4, 0);
+            self.fog_bytes.resize(stride * rows_usize * 4, 0);
             self.fog_bytes.fill(0);
             self.fog_cells.clear();
             for cell in terrain.iter() {
@@ -3067,6 +3235,201 @@ impl World3DRenderer {
                 self.fog_cells.push((x, z));
             }
             feather_playfield(&mut self.fog_bytes, stride);
+        }
+        if border_dirty {
+            use crate::rules::terrain_rules::LandType;
+            self.border_theater = theater;
+            self.border_bytes.resize(stride * rows_usize * 4, 0);
+            let mut inside_mask = vec![false; stride * rows_usize];
+            let mut min_edge_level = i8::MAX;
+            for cell in terrain.iter() {
+                let (x, z) = (cell.rx, cell.ry);
+                if bounds.is_some_and(|b| !b.contains_height_aware_packed(
+                    i32::from(x), i32::from(z), cell.level as i8, cell.slope_type,
+                )) {
+                    continue;
+                }
+                let idx = usize::from(z) * stride + usize::from(x);
+                inside_mask[idx] = true;
+                let at = idx * 4;
+                if self.fog_bytes.get(at + 2).copied().unwrap_or(255) < 120 {
+                    min_edge_level = min_edge_level.min(cell.level as i8);
+                }
+                let is_water = cell.land_type == LandType::Water as u8
+                    || (cell.base_land_type == LandType::Water as u8 && cell.slope_type == 0);
+                let mut rgb: [u8; 3] = if is_water {
+                    [46, 62, 86]
+                } else if (theater - 1.0).abs() < 0.2 {
+                    // Snow theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 || x == LandType::Wall as u8 => [146, 154, 166],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [130, 138, 148],
+                        _ => [202, 214, 226],
+                    }
+                } else if (theater - 2.0).abs() < 0.2 {
+                    // Desert theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 => [156, 136, 106],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [150, 114, 78],
+                        _ => [194, 158, 106],
+                    }
+                } else if (theater - 3.0).abs() < 0.2 {
+                    // Urban / NewUrban theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 || x == LandType::Wall as u8 => [124, 128, 132],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [114, 118, 112],
+                        _ => [132, 144, 114],
+                    }
+                } else if (theater - 4.0).abs() < 0.2 {
+                    [116, 120, 134]
+                } else {
+                    // Temperate theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 => [132, 130, 124],
+                        x if x == LandType::Beach as u8 => [180, 162, 126],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [118, 116, 102],
+                        _ => [114, 138, 84],
+                    }
+                };
+                if !is_water {
+                    let lift = ((cell.level as i8).clamp(0, 8) as u8).saturating_mul(2);
+                    for ch in &mut rgb {
+                        *ch = ch.saturating_add(lift);
+                    }
+                }
+                self.border_bytes[at..at + 4].copy_from_slice(&[
+                    rgb[0],
+                    rgb[1],
+                    rgb[2],
+                    if is_water { 255 } else { 0 },
+                ]);
+            }
+            self.border_base_y = if min_edge_level == i8::MAX {
+                0.0
+            } else {
+                f32::from(min_edge_level) * ELEVATION_TO_WORLD
+            };
+            // Nearest-border outward flood fill so out-of-bounds skybox rays inherit the exact
+            // adjacent playable edge biome (water -> infinite ocean, urban/land -> infinite land!).
+            let mut dist = vec![u16::MAX / 2; stride * rows_usize];
+            for (i, &ins) in inside_mask.iter().enumerate() {
+                if ins {
+                    dist[i] = 0;
+                }
+            }
+            // Forward pass (top-left to bottom-right)
+            for y in 0..rows_usize {
+                for x in 0..stride {
+                    let i = y * stride + x;
+                    if dist[i] == 0 { continue; }
+                    let mut best_d = dist[i];
+                    let mut best_src = None;
+                    for (dx, dy, cost) in [(-1isize, 0isize, 2u16), (0, -1, 2), (-1, -1, 3), (1, -1, 3)] {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < stride && (ny as usize) < rows_usize {
+                            let ni = ny as usize * stride + nx as usize;
+                            let cand = dist[ni].saturating_add(cost);
+                            if cand < best_d {
+                                best_d = cand;
+                                best_src = Some(ni);
+                            }
+                        }
+                    }
+                    if let Some(src) = best_src {
+                        dist[i] = best_d;
+                        let s = src * 4;
+                        let d = i * 4;
+                        let px = [
+                            self.border_bytes[s],
+                            self.border_bytes[s + 1],
+                            self.border_bytes[s + 2],
+                            self.border_bytes[s + 3],
+                        ];
+                        self.border_bytes[d..d + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            // Backward pass (bottom-right to top-left)
+            for y in (0..rows_usize).rev() {
+                for x in (0..stride).rev() {
+                    let i = y * stride + x;
+                    if dist[i] == 0 { continue; }
+                    let mut best_d = dist[i];
+                    let mut best_src = None;
+                    for (dx, dy, cost) in [(1isize, 0isize, 2u16), (0, 1, 2), (1, 1, 3), (-1, 1, 3)] {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < stride && (ny as usize) < rows_usize {
+                            let ni = ny as usize * stride + nx as usize;
+                            let cand = dist[ni].saturating_add(cost);
+                            if cand < best_d {
+                                best_d = cand;
+                                best_src = Some(ni);
+                            }
+                        }
+                    }
+                    if let Some(src) = best_src {
+                        dist[i] = best_d;
+                        let s = src * 4;
+                        let d = i * 4;
+                        let px = [
+                            self.border_bytes[s],
+                            self.border_bytes[s + 1],
+                            self.border_bytes[s + 2],
+                            self.border_bytes[s + 3],
+                        ];
+                        self.border_bytes[d..d + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            // 2-pass gentle 3x3 box blur on out-of-bounds ring for silky harbor-to-land transitions
+            let mut tmp = self.border_bytes.clone();
+            for _ in 0..2 {
+                tmp.copy_from_slice(&self.border_bytes);
+                for y in 0..rows_usize {
+                    for x in 0..stride {
+                        let i = y * stride + x;
+                        if inside_mask[i] { continue; }
+                        let mut acc = [0u32; 4];
+                        let mut cnt = 0u32;
+                        for dy in -1isize..=1 {
+                            let ny = (y as isize + dy).clamp(0, rows_usize as isize - 1) as usize;
+                            for dx in -1isize..=1 {
+                                let nx = (x as isize + dx).clamp(0, stride as isize - 1) as usize;
+                                let s = (ny * stride + nx) * 4;
+                                for ch in 0..4 {
+                                    acc[ch] += u32::from(tmp[s + ch]);
+                                }
+                                cnt += 1;
+                            }
+                        }
+                        let d = i * 4;
+                        for ch in 0..4 {
+                            self.border_bytes[d + ch] = (acc[ch] / cnt) as u8;
+                        }
+                    }
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.border_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.border_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
         if let Some((fog, viewer_id)) = vision {
             for &(x, z) in &self.fog_cells {
@@ -3547,7 +3910,7 @@ impl World3DRenderer {
             cache.water.reflection_level(&frustum, shadow_focus.0)
         );
         let mut scene = *camera;
-        scene.water.params[0] = water_level.unwrap_or(0.0);
+        scene.water.params[0] = water_level.unwrap_or(self.border_base_y);
         scene.water.params[3] = if water_level.is_some() { 1.0 } else { 0.0 };
         queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&scene));
 
@@ -3876,6 +4239,23 @@ impl World3DRenderer {
                 }
             }
 
+            // 3. Explosions, smoke plumes, Tesla arcs, and weapon beams reflected on ocean waves!
+            if !fx_alpha_verts.is_empty()
+                && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
+            {
+                pass.set_pipeline(&self.sdr.fx_alpha);
+                pass.set_bind_group(0, &self.reflection.group, &[]);
+                pass.set_vertex_buffer(0, fx_albuf.slice(..));
+                pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
+            }
+            if !fx_add_verts.is_empty()
+                && let Some((fx_abuf, _)) = &self.fx_add_vbuf
+            {
+                pass.set_pipeline(&self.sdr.fx_additive);
+                pass.set_bind_group(0, &self.reflection.group, &[]);
+                pass.set_vertex_buffer(0, fx_abuf.slice(..));
+                pass.draw(0..(fx_add_verts.len() as u32), 0..1);
+            }
         }
 
         let mc_enabled = self.mc_shaderpacks.active().enabled && vw > 0 && vh > 0;
@@ -4063,6 +4443,11 @@ impl World3DRenderer {
                 &vm_raw,
             );
             if let Some((vm_inst_buf, _)) = &self.vm_mesh_instance_buf {
+                let vm_depth_target = if mc_enabled {
+                    self.mc_post.vm_depth_view().unwrap_or(scene_depth_view)
+                } else {
+                    scene_depth_view
+                };
                 let mut vm_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("world_3d_viewmodel_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4075,7 +4460,7 @@ impl World3DRenderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: scene_depth_view,
+                        view: vm_depth_target,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -4639,24 +5024,252 @@ fn map_rock_face(
     None
 }
 
+#[inline]
+fn cliff_hash2(ix: i32, iz: i32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x9e37_79b9) ^ (iz as u32).wrapping_mul(0x85eb_ca6b);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+    ((h ^ (h >> 16)) >> 8) as f32 / 16_777_216.0
+}
+
+fn cliff_noise2(x: f32, z: f32) -> f32 {
+    let ix = x.floor() as i32;
+    let iz = z.floor() as i32;
+    let fx = x - ix as f32;
+    let fz = z - iz as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let a = cliff_hash2(ix, iz);
+    let b = cliff_hash2(ix + 1, iz);
+    let c = cliff_hash2(ix, iz + 1);
+    let d = cliff_hash2(ix + 1, iz + 1);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uz
+}
+
+/// Deterministic 3D world-space VERTICAL columnar rock pillar & crevice displacement for sculpted cliffs.
+/// Matches iconic RA2 fluted vertical sandstone/basalt cliff walls (zero horizontal zebra banding!).
+/// Shared world coordinates guarantee 100% watertight seams across adjacent cliff faces & corners.
+fn cliff_rock_disp_3d(x: f32, y: f32, z: f32) -> f32 {
+    let u = x + z;
+    let wobble = (cliff_noise2(u * 0.90 + 2.7, y * 0.42 - 1.3) - 0.5) * 0.42;
+    let uc = u + wobble;
+    let pillar_a = (uc * 5.2).sin();
+    let pillar_b = (uc * 10.6 + 1.4).sin() * 0.45;
+    let cleft_raw = (cliff_noise2(uc * 2.8 + 5.1, y * 0.32 + 3.7) * 2.0 - 1.0).abs();
+    let cleft = (1.0 - cleft_raw).clamp(0.0, 1.0);
+    let fine_crag = (cliff_noise2(x * 3.0 - z * 2.4, y * 0.95) - 0.5) * 0.08;
+    pillar_a * 0.13 + pillar_b * 0.075 - cleft * cleft * 0.17 + fine_crag
+}
+
+#[derive(Clone, Copy, Default)]
+struct CliffCornerInfo {
+    active: bool,
+    high_y: f32,
+    rim_off: [f32; 2],
+    out_dir: [f32; 2],
+}
+
+/// Precomputed per-grid-corner organic cliff silhouette & shared outward normal map.
+/// Breaks razor-straight 90-degree cliff grid lines & corners while keeping every top
+/// plateau quad and every sculpted cliff wall 100% watertight!
+struct CliffCornerMap {
+    w: usize,
+    h: usize,
+    corners: Vec<CliffCornerInfo>,
+}
+
+impl CliffCornerMap {
+    fn build(grid: &TerrainGrid, live_terrain: Option<&ResolvedTerrainGrid>) -> Self {
+        let mut max_x = 0usize;
+        let mut max_z = 0usize;
+        for c in &grid.cells {
+            max_x = max_x.max(usize::from(c.rx));
+            max_z = max_z.max(usize::from(c.ry));
+        }
+        let cw = max_x + 2;
+        let ch = max_z + 2;
+        let cell_w = max_x + 1;
+        let cell_h = max_z + 1;
+        // Per-cell (world_y, is_rigid_gameplay_surface)
+        let mut cell_y = vec![f32::NAN; cell_w * cell_h];
+        let mut cell_rigid = vec![false; cell_w * cell_h];
+        use crate::rules::terrain_rules::LandType;
+        for cell in &grid.cells {
+            let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
+            let (lvl, slope, rigid) = if let Some(c) = live {
+                let is_bridge = c.high_bridge_deck_level().is_some()
+                    || (c.bridge_facts.raw_flags
+                        & (crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
+                            | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
+                            | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP))
+                        != 0;
+                let is_road = c.land_type == LandType::Road as u8
+                    || c.land_type == LandType::Railroad as u8;
+                (f32::from(c.level as i8), c.slope_type, is_bridge || c.slope_type != 0 || is_road)
+            } else {
+                (f32::from(cell.z as i8), 0, false)
+            };
+            let idx = usize::from(cell.ry) * cell_w + usize::from(cell.rx);
+            cell_y[idx] = lvl * ELEVATION_TO_WORLD;
+            cell_rigid[idx] = rigid || slope != 0;
+        }
+
+        let mut corners = vec![CliffCornerInfo::default(); cw * ch];
+        for gz in 0..ch {
+            for gx in 0..cw {
+                // 4 cells meeting at grid corner (gx, gz)
+                let offsets: [(isize, isize, f32, f32); 4] = [
+                    (-1, -1, -0.5, -0.5),
+                    (0, -1, 0.5, -0.5),
+                    (0, 0, 0.5, 0.5),
+                    (-1, 0, -0.5, 0.5),
+                ];
+                let mut max_y = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut any_rigid = false;
+                let mut valid = 0u32;
+                let mut samples = [(f32::NAN, 0.0f32, 0.0f32); 4];
+                for (k, &(dx, dz, cx, cz)) in offsets.iter().enumerate() {
+                    let nx = gx as isize + dx;
+                    let nz = gz as isize + dz;
+                    if nx >= 0 && nz >= 0 && (nx as usize) < cell_w && (nz as usize) < cell_h {
+                        let idx = nz as usize * cell_w + nx as usize;
+                        let y = cell_y[idx];
+                        if y.is_finite() {
+                            valid += 1;
+                            max_y = max_y.max(y);
+                            min_y = min_y.min(y);
+                            if cell_rigid[idx] {
+                                any_rigid = true;
+                            }
+                            samples[k] = (y, cx, cz);
+                        }
+                    }
+                }
+                if valid < 4 || any_rigid || (max_y - min_y) < 0.70 {
+                    continue;
+                }
+                let mut hi_cnt = 0u32;
+                let mut lo_cnt = 0u32;
+                let mut hi_sum = [0.0f32; 2];
+                let mut lo_sum = [0.0f32; 2];
+                for &(y, cx, cz) in &samples {
+                    if !y.is_finite() { continue; }
+                    if y >= max_y - 0.16 {
+                        hi_cnt += 1;
+                        hi_sum[0] += cx;
+                        hi_sum[1] += cz;
+                    } else if y <= max_y - 0.65 {
+                        lo_cnt += 1;
+                        lo_sum[0] += cx;
+                        lo_sum[1] += cz;
+                    }
+                }
+                if hi_cnt == 0 || lo_cnt == 0 {
+                    continue;
+                }
+                let ox = lo_sum[0] / lo_cnt as f32 - hi_sum[0] / hi_cnt as f32;
+                let oz = lo_sum[1] / lo_cnt as f32 - hi_sum[1] / hi_cnt as f32;
+                let olen = (ox * ox + oz * oz).sqrt();
+                if olen < 1e-4 {
+                    continue;
+                }
+                let out_dir = [ox / olen, oz / olen];
+                let n_wave = (cliff_noise2(gx as f32 * 0.58 + 2.3, gz as f32 * 0.58 - 4.1) - 0.5) * 2.0;
+                // Round sharp 90-deg convex corners inward, fillet 90-deg concave notches outward,
+                // and curve straight cliff runs organically!
+                let shift = if hi_cnt == 1 && lo_cnt == 3 {
+                    -0.21 + n_wave * 0.035
+                } else if hi_cnt == 3 && lo_cnt == 1 {
+                    0.15 + n_wave * 0.035
+                } else {
+                    n_wave * 0.125
+                };
+                corners[gz * cw + gx] = CliffCornerInfo {
+                    active: true,
+                    high_y: max_y,
+                    rim_off: [out_dir[0] * shift, out_dir[1] * shift],
+                    out_dir,
+                };
+            }
+        }
+        Self { w: cw, h: ch, corners }
+    }
+
+    #[inline]
+    fn corner(&self, gx: u16, gz: u16) -> CliffCornerInfo {
+        let gx = usize::from(gx);
+        let gz = usize::from(gz);
+        if gx < self.w && gz < self.h {
+            self.corners[gz * self.w + gx]
+        } else {
+            CliffCornerInfo::default()
+        }
+    }
+
+    /// Evaluate the exact curved rim offset `[dx, dz]` along the edge connecting integer
+    /// corners `(ax, az)` and `(bx, bz)` at parameter `t` in `[0, 1]`.
+    /// Symmetric under edge reversal so plateau top & cliff wall share identical vertices!
+    fn rim_offset_along(
+        &self,
+        a: (u16, u16),
+        b: (u16, u16),
+        high_y: f32,
+        outward: Vec3,
+        t: f32,
+        is_cliff_edge: bool,
+    ) -> [f32; 2] {
+        let ca = self.corner(a.0, a.1);
+        let cb = self.corner(b.0, b.1);
+        let oa = if ca.active && (ca.high_y - high_y).abs() < 0.18 { ca.rim_off } else { [0.0, 0.0] };
+        let ob = if cb.active && (cb.high_y - high_y).abs() < 0.18 { cb.rim_off } else { [0.0, 0.0] };
+        let base_x = oa[0] + (ob[0] - oa[0]) * t;
+        let base_z = oa[1] + (ob[1] - oa[1]) * t;
+        // Apply organic mid-edge crag ONLY on actual cliff-drop edges (never on shared high-to-high
+        // interior edges!) so adjacent plateau cells stay 100% bit-identical & watertight!
+        if !is_cliff_edge {
+            return [base_x, base_z];
+        }
+        let px = f32::from(a.0) + (f32::from(b.0) - f32::from(a.0)) * t;
+        let pz = f32::from(a.1) + (f32::from(b.1) - f32::from(a.1)) * t;
+        let sin_env = (t * std::f32::consts::PI).sin();
+        let mid_crag = (cliff_noise2(px * 1.45 + 5.7, pz * 1.45 - 2.9) - 0.5) * 0.13 * sin_env;
+        [base_x + outward.x * mid_crag, base_z + outward.z * mid_crag]
+    }
+
+    fn corner_outward(&self, g: (u16, u16), high_y: f32, fallback: Vec3) -> Vec3 {
+        let c = self.corner(g.0, g.1);
+        if c.active && (c.high_y - high_y).abs() < 0.18 {
+            Vec3::new(c.out_dir[0], 0.0, c.out_dir[1]).normalize_or(fallback)
+        } else {
+            fallback
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_tmp_edge(
     vertices: &mut Vec<TerrainVertex>, indices: &mut Vec<u32>,
     a: Vec3, b: Vec3, high: [f32; 2], inward: Vec3,
     uv: crate::render::tile_atlas::TileUV, start: usize, strip: Option<&[u8]>,
     reverse: Option<RockFace>, tint: [f32; 3], fallback: [f32; 2],
+    grid_a: (u16, u16), grid_b: (u16, u16),
+    cliff_corners: Option<&CliffCornerMap>,
 ) {
     // A TMP silhouette includes pixels that overlap neighboring diamonds.
     // Only the map can create a height discontinuity. For crossing ramps,
     // each cell owns exactly the part of the edge for which it is lower.
     let da = high[0] - a.y;
     let db = high[1] - b.y;
-    if da.max(db) <= 0.0001 {
+    let max_d = da.max(db);
+    if max_d <= 0.0001 {
         return;
     }
     let start_t = if da < 0.0 { da / (da - db) } else { 0.0 };
     let end_t = if db < 0.0 { da / (da - db) } else { 1.0 };
-    let required = da.max(db) * HEIGHT_STEP / ELEVATION_TO_WORLD;
+    let required = max_d * HEIGHT_STEP / ELEVATION_TO_WORLD;
     // Never stretch a thin snow cap or a few isolated columns over a cliff.
     // Choose a single continuous atlas region for both triangles.
     let own = strip.and_then(|line| {
@@ -4666,6 +5279,120 @@ fn append_tmp_edge(
         })
     });
     let face = own.or(reverse);
+
+    // Sculpted 3D Battered & Displaced Rocky Cliff Mesh for real cliffs (>= 0.45 world units,
+    // non-bridge/non-exterior). Replaces the flat 2-triangle 90-degree cardboard box with a
+    // subdivided 4x5 3D craggy rock face with natural battered talus slope & smooth vertex normals!
+    if let Some(cmap) = cliff_corners
+        && max_d >= 0.45
+        && (end_t - start_t) > 0.98
+        && (high[0] - high[1]).abs() < 0.16
+    {
+        const SEG_U: usize = 6;
+        const SEG_V: usize = 5;
+        let high_y = (high[0] + high[1]) * 0.5;
+        // Outward cliff face direction points from the high plateau into the lower cell (= `inward` here)
+        let out_a = cmap.corner_outward(grid_a, high_y, inward);
+        let out_b = cmap.corner_outward(grid_b, high_y, inward);
+        let mut grid_pos = [[Vec3::ZERO; SEG_V + 1]; SEG_U + 1];
+        let mut grid_uv = [[[0.0f32; 2]; SEG_V + 1]; SEG_U + 1];
+
+        for iu in 0..=SEG_U {
+            let t = iu as f32 / SEG_U as f32;
+            let base_foot = a.lerp(b, t);
+            let top_y = high[0] + (high[1] - high[0]) * t;
+            let height = (top_y - base_foot.y).max(0.0);
+            let rim_off = cmap.rim_offset_along(grid_a, grid_b, high_y, inward, t, true);
+            let dir_out = out_a.lerp(out_b, t).normalize_or(inward);
+            // Taper batter smoothly on shallow drops; full natural talus slope on tall cliffs
+            let cliff_scale = ((height - 0.35) / 0.90).clamp(0.35, 1.0);
+            for iv in 0..=SEG_V {
+                let v = iv as f32 / SEG_V as f32; // 0.0 = foot, 1.0 = top rim
+                // Natural battered slope (narrower at top rim, wider rocky base at bottom!)
+                // + slight rounded cliff shoulder just below the top rim (never a razor 90-deg cut)
+                let talus = (1.0 - v).powf(1.42) * 0.21 * cliff_scale;
+                let shoulder = (v * std::f32::consts::PI).sin().powf(0.80) * 0.055 * cliff_scale;
+                let y_raw = base_foot.y + height * v;
+                // Tuck the bottom row slightly below the lower cell plane so the battered rock base
+                // sits seamlessly grounded on land/water with zero floating gap!
+                let y = if iv == 0 { base_foot.y - 0.05 } else { y_raw };
+                let world_x = base_foot.x + rim_off[0];
+                let world_z = base_foot.z + rim_off[1];
+                // 3D rocky shelf/crag displacement tapered to 0 at v=1 (watertight lock onto plateau!)
+                // and softly tapered near v=0
+                let disp_env = if iv == SEG_V {
+                    0.0
+                } else {
+                    (v * std::f32::consts::PI).sin().powf(0.55) * cliff_scale
+                };
+                let rock_disp = cliff_rock_disp_3d(world_x, y, world_z) * disp_env;
+                let total_out = if iv == SEG_V {
+                    0.0
+                } else {
+                    (talus + shoulder + rock_disp).max(-0.04)
+                };
+                grid_pos[iu][iv] = Vec3::new(
+                    world_x + dir_out.x * total_out,
+                    y,
+                    world_z + dir_out.z * total_out,
+                );
+                grid_uv[iu][iv] = if let Some(face) = face {
+                    face.sample(t, v * height / max_d)
+                } else {
+                    tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * v)
+                };
+            }
+        }
+
+        // Accumulate smooth area-weighted vertex normals from the actual sculpted 3D rock triangles
+        let mut grid_norm = [[Vec3::ZERO; SEG_V + 1]; SEG_U + 1];
+        let mut add_tri_norm = |i0: (usize, usize), i1: (usize, usize), i2: (usize, usize)| {
+            let p0 = grid_pos[i0.0][i0.1];
+            let p1 = grid_pos[i1.0][i1.1];
+            let p2 = grid_pos[i2.0][i2.1];
+            let mut fnrm = (p1 - p0).cross(p2 - p0);
+            if fnrm.dot(inward) < 0.0 {
+                fnrm = -fnrm;
+            }
+            grid_norm[i0.0][i0.1] += fnrm;
+            grid_norm[i1.0][i1.1] += fnrm;
+            grid_norm[i2.0][i2.1] += fnrm;
+        };
+        for iu in 0..SEG_U {
+            for iv in 0..SEG_V {
+                add_tri_norm((iu, iv), (iu + 1, iv), (iu + 1, iv + 1));
+                add_tri_norm((iu, iv), (iu + 1, iv + 1), (iu, iv + 1));
+            }
+        }
+
+        let base = vertices.len() as u32;
+        let stride_v = (SEG_V + 1) as u32;
+        let fallback_n = (inward + Vec3::Y * 0.42).normalize();
+        for iu in 0..=SEG_U {
+            for iv in 0..=SEG_V {
+                let n = (grid_norm[iu][iv] + fallback_n * 0.04).normalize_or(fallback_n);
+                vertices.push(TerrainVertex {
+                    pos: grid_pos[iu][iv].into(),
+                    normal: n.to_array(),
+                    uv: grid_uv[iu][iv],
+                    tint,
+                    fallback_uv: fallback,
+                    water: [0.0, 0.0],
+                });
+            }
+        }
+        for iu in 0..SEG_U as u32 {
+            for iv in 0..SEG_V as u32 {
+                let bl = base + iu * stride_v + iv;
+                let br = base + (iu + 1) * stride_v + iv;
+                let tr = br + 1;
+                let tl = bl + 1;
+                indices.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
+            }
+        }
+        return;
+    }
+
     let normal = (inward + Vec3::Y * 0.42).normalize().to_array();
     let mut edge = |t: f32| {
         let foot = a.lerp(b, t);
@@ -4679,7 +5406,7 @@ fn append_tmp_edge(
             }
             let tex = if let Some(face) = face {
                 // Anchor to the foot even where a ramp tapers to zero.
-                face.sample(t, amount * height / da.max(db))
+                face.sample(t, amount * height / max_d)
             } else {
                 tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * amount)
             };
@@ -4816,6 +5543,7 @@ fn build_terrain_mesh_buffers(
         .map_or(([[0.0, 0.0]; 4], [0.0, 0.0]), |u| clear_tile_diamond_uvs(&u));
 
     let reverse = map_rock_face(grid, live_terrain, tile_atlas);
+    let cliff_corners = CliffCornerMap::build(grid, live_terrain);
     for cell in &grid.cells {
         let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
         let (tile_id, sub_tile, variant, level, slope_type) = match (live_terrain, live) {
@@ -4927,19 +5655,6 @@ fn build_terrain_mesh_buffers(
             terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
         let wet = water.corners(cell.rx, cell.ry, live);
-        let base_idx = vertices.len() as u32;
-        vertices.extend_from_slice(&[
-            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
-            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne, water: wet[1] },
-            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se, water: wet[2] },
-            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw, water: wet[3] },
-        ]);
-        indices.extend_from_slice(&[
-            base_idx, base_idx + 1, base_idx + 2,
-            base_idx, base_idx + 2, base_idx + 3,
-        ]);
-
-        // Neighbor height + terrain metadata for beveled cliff/shoreline modeling
         let is_bridge_like_cell = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| -> bool {
             c.high_bridge_deck_level().is_some()
                 || (c.bridge_facts.raw_flags
@@ -4949,6 +5664,174 @@ fn build_terrain_mesh_buffers(
                     != 0
         };
         let cell_is_bridge = live.is_some_and(is_bridge_like_cell);
+        let cell_is_water = water.is_water(cell.rx, cell.ry);
+        let cell_is_road = live.is_some_and(|c| {
+            c.land_type == LandType::Road as u8 || c.land_type == LandType::Railroad as u8
+        });
+
+        let g_nw = (cell.rx, cell.ry);
+        let g_ne = (cell.rx + 1, cell.ry);
+        let g_se = (cell.rx + 1, cell.ry + 1);
+        let g_sw = (cell.rx, cell.ry + 1);
+        let top_y = corners[0];
+        let can_curve_top = slope_type == 0 && !cell_is_bridge && !cell_is_road;
+        let has_curved_rim = can_curve_top
+            && [g_nw, g_ne, g_se, g_sw].iter().any(|&(gx, gz)| {
+                let c = cliff_corners.corner(gx, gz);
+                c.active && (c.high_y - top_y).abs() < 0.18
+            });
+        // 3D Sculpted Sea Reefs (`海上的礁石`): when a mixed Rock/Rough cell is surrounded by
+        // same-level water, extrude a 4x4 3D rocky reef mesh matching the exact TMP silhouette!
+        let reef_heights_opt = if !cell_is_water
+            && wet[0][0] > 1.5
+            && slope_type == 0
+            && !cell_is_bridge
+            && live.is_some_and(|c| {
+                (c.land_type == LandType::Rock as u8 || c.land_type == LandType::Rough as u8)
+                    && water.water_neighbor_count(cell.rx, cell.ry, c.level as i8) >= 2
+            })
+        {
+            tile_atlas.reef_heights(key)
+        } else {
+            None
+        };
+
+        if let Some(rh) = reef_heights_opt {
+            // Subdivide sea-reef cell into 4x4 3D craggy rock mound rising out of the water
+            let mut rpos = [[Vec3::ZERO; 5]; 5];
+            let mut ruv = [[[0.0f32; 2]; 5]; 5];
+            let mut rfb = [[[0.0f32; 2]; 5]; 5];
+            let mut rwet = [[[0.0f32; 2]; 5]; 5];
+            let bilerp2 = |c00: [f32; 2], c10: [f32; 2], c11: [f32; 2], c01: [f32; 2], u: f32, v: f32| -> [f32; 2] {
+                let top = [c00[0] + (c10[0] - c00[0]) * u, c00[1] + (c10[1] - c00[1]) * u];
+                let bot = [c01[0] + (c11[0] - c01[0]) * u, c01[1] + (c11[1] - c01[1]) * u];
+                [top[0] + (bot[0] - top[0]) * v, top[1] + (bot[1] - top[1]) * v]
+            };
+            for gv in 0..5usize {
+                for gu in 0..5usize {
+                    let u = gu as f32 * 0.25;
+                    let v = gv as f32 * 0.25;
+                    let wx = x0 + u;
+                    let wz = z0 + v;
+                    // Keep outer cell perimeter locked at water_level so ocean seams stay 100% watertight
+                    let border_mask = if gu == 0 || gu == 4 || gv == 0 || gv == 4 { 0.0 } else { 1.0 };
+                    let h_norm = f32::from(rh[gv * 5 + gu]) / 255.0;
+                    let crag = 0.72 + 0.56 * cliff_noise2(wx * 3.6 + 2.1, wz * 3.6 - 1.4);
+                    let dy = h_norm * border_mask * 0.34 * crag;
+                    rpos[gv][gu] = Vec3::new(wx, top_y + dy, wz);
+                    ruv[gv][gu] = bilerp2(uv_nw, uv_ne, uv_se, uv_sw, u, v);
+                    rfb[gv][gu] = bilerp2(fb_nw, fb_ne, fb_se, fb_sw, u, v);
+                    rwet[gv][gu] = bilerp2(wet[0], wet[1], wet[2], wet[3], u, v);
+                }
+            }
+            let mut rnorm = [[Vec3::ZERO; 5]; 5];
+            for gv in 0..4usize {
+                for gu in 0..4usize {
+                    let p00 = rpos[gv][gu];
+                    let p10 = rpos[gv][gu + 1];
+                    let p11 = rpos[gv + 1][gu + 1];
+                    let p01 = rpos[gv + 1][gu];
+                    let mut n1 = (p11 - p00).cross(p10 - p00);
+                    if n1.y < 0.0 { n1 = -n1; }
+                    let mut n2 = (p01 - p00).cross(p11 - p00);
+                    if n2.y < 0.0 { n2 = -n2; }
+                    rnorm[gv][gu] += n1 + n2;
+                    rnorm[gv][gu + 1] += n1;
+                    rnorm[gv + 1][gu + 1] += n1 + n2;
+                    rnorm[gv + 1][gu] += n2;
+                }
+            }
+            let base_idx = vertices.len() as u32;
+            for gv in 0..5usize {
+                for gu in 0..5usize {
+                    let rn = rnorm[gv][gu].normalize_or(Vec3::Y);
+                    vertices.push(TerrainVertex {
+                        pos: rpos[gv][gu].into(),
+                        normal: rn.to_array(),
+                        uv: ruv[gv][gu],
+                        tint,
+                        fallback_uv: rfb[gv][gu],
+                        water: rwet[gv][gu],
+                    });
+                }
+            }
+            for gv in 0..4u32 {
+                for gu in 0..4u32 {
+                    let i00 = base_idx + gv * 5 + gu;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + 5;
+                    let i11 = i01 + 1;
+                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+        } else if has_curved_rim {
+            // Subdivided top plateau fan matching the 6-segment curved cliff rims 1-to-1 (zero cracks!)
+            const SEG_U: usize = 6;
+            let ctr_pos = Vec3::new(x0 + 0.5, top_y, z0 + 0.5);
+            let avg2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]| -> [f32; 2] {
+                [(a[0] + b[0] + c[0] + d[0]) * 0.25, (a[1] + b[1] + c[1] + d[1]) * 0.25]
+            };
+            let lerp2 = |a: [f32; 2], b: [f32; 2], t: f32| -> [f32; 2] {
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            };
+            let ctr_idx = vertices.len() as u32;
+            vertices.push(TerrainVertex {
+                pos: ctr_pos.into(),
+                normal: n_arr,
+                uv: avg2(uv_nw, uv_ne, uv_se, uv_sw),
+                tint,
+                fallback_uv: avg2(fb_nw, fb_ne, fb_se, fb_sw),
+                water: avg2(wet[0], wet[1], wet[2], wet[3]),
+            });
+            let is_lower_adj = |nx: Option<u16>, nz: Option<u16>| -> bool {
+                let (Some(nx), Some(nz)) = (nx, nz) else { return false };
+                live_terrain
+                    .and_then(|rt| rt.cell(nx, nz))
+                    .is_some_and(|c| f32::from(c.level as i8) * ELEVATION_TO_WORLD <= top_y - 0.45)
+            };
+            let edge_defs = [
+                (p_nw, p_ne, g_nw, g_ne, Vec3::new(0.0, 0.0, -1.0), uv_nw, uv_ne, fb_nw, fb_ne, wet[0], wet[1], is_lower_adj(Some(cell.rx), cell.ry.checked_sub(1))),
+                (p_ne, p_se, g_ne, g_se, Vec3::new(1.0, 0.0, 0.0), uv_ne, uv_se, fb_ne, fb_se, wet[1], wet[2], is_lower_adj(cell.rx.checked_add(1), Some(cell.ry))),
+                (p_se, p_sw, g_se, g_sw, Vec3::new(0.0, 0.0, 1.0), uv_se, uv_sw, fb_se, fb_sw, wet[2], wet[3], is_lower_adj(Some(cell.rx), cell.ry.checked_add(1))),
+                (p_sw, p_nw, g_sw, g_nw, Vec3::new(-1.0, 0.0, 0.0), uv_sw, uv_nw, fb_sw, fb_nw, wet[3], wet[0], is_lower_adj(cell.rx.checked_sub(1), Some(cell.ry))),
+            ];
+            let ring_start = vertices.len() as u32;
+            let mut ring_len = 0u32;
+            for (pa, pb, ga, gb, out_n, ua, ub, fa, fb, wa, wb, cliff_drop) in edge_defs {
+                for iu in 0..SEG_U {
+                    let t = iu as f32 / SEG_U as f32;
+                    let base_p = pa.lerp(pb, t);
+                    let off = cliff_corners.rim_offset_along(ga, gb, top_y, out_n, t, cliff_drop);
+                    vertices.push(TerrainVertex {
+                        pos: [base_p.x + off[0], top_y, base_p.z + off[1]],
+                        normal: n_arr,
+                        uv: lerp2(ua, ub, t),
+                        tint,
+                        fallback_uv: lerp2(fa, fb, t),
+                        water: lerp2(wa, wb, t),
+                    });
+                    ring_len += 1;
+                }
+            }
+            for i in 0..ring_len {
+                let next = (i + 1) % ring_len;
+                indices.extend_from_slice(&[ctr_idx, ring_start + i, ring_start + next]);
+            }
+        } else {
+            let base_idx = vertices.len() as u32;
+            vertices.extend_from_slice(&[
+                TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
+                TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne, water: wet[1] },
+                TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se, water: wet[2] },
+                TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw, water: wet[3] },
+            ]);
+            indices.extend_from_slice(&[
+                base_idx, base_idx + 1, base_idx + 2,
+                base_idx, base_idx + 2, base_idx + 3,
+            ]);
+        }
+
+        // Neighbor height + terrain metadata for sculpted 3D cliff/shoreline modeling
         let neighbor_info = |rx: u16, ry: u16| -> Option<([f32; 4], u8, bool)> {
             let rt = live_terrain?;
             let c = rt.cell(rx, ry)?;
@@ -4959,18 +5842,18 @@ fn build_terrain_mesh_buffers(
             ))
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
-        let cell_is_water = water.is_water(cell.rx, cell.ry);
         // Ramps already project their extra pixels onto the sloping surface.
         let profile = if slope_type == 0 && !cell_is_bridge {
             tile_atlas.relief(key)
         } else {
             None
         };
-        let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), (usize, usize), Vec3); 4] = [
+        let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), ((u16, u16), (u16, u16)), (usize, usize), Vec3); 4] = [
             // North edge (NW -> NE) meets (rx, ry - 1) SE/SW
             (
                 cell.ry.checked_sub(1).and_then(|ny| neighbor_info(cell.rx, ny)),
                 (p_nw, p_ne),
+                (g_nw, g_ne),
                 (3, 2),
                 Vec3::new(0.0, 0.0, -1.0),
             ),
@@ -4978,6 +5861,7 @@ fn build_terrain_mesh_buffers(
             (
                 neighbor_info(cell.rx + 1, cell.ry),
                 (p_ne, p_se),
+                (g_ne, g_se),
                 (0, 3),
                 Vec3::new(1.0, 0.0, 0.0),
             ),
@@ -4987,6 +5871,7 @@ fn build_terrain_mesh_buffers(
                     .checked_add(1)
                     .and_then(|ny| neighbor_info(cell.rx, ny)),
                 (p_se, p_sw),
+                (g_se, g_sw),
                 (1, 0),
                 Vec3::new(0.0, 0.0, 1.0),
             ),
@@ -4994,19 +5879,22 @@ fn build_terrain_mesh_buffers(
             (
                 cell.rx.checked_sub(1).and_then(|nx| neighbor_info(nx, cell.ry)),
                 (p_sw, p_nw),
+                (g_sw, g_nw),
                 (2, 1),
                 Vec3::new(-1.0, 0.0, 0.0),
             ),
         ];
 
-        for (side, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
-            let (a, b, high, can_use_rock) = if let Some((nc, land, bridge)) = adj {
-                (a, b, [nc[la], nc[lb]], !bridge && !cell_is_bridge
-                    && !cell_is_water && !is_water_land(land))
+        for (side, (adj, (a, b), (ga, gb), (la, lb), wall_n)) in edges.into_iter().enumerate() {
+            let (a, b, high, can_use_rock, can_sculpt) = if let Some((nc, land, bridge)) = adj {
+                // Allow rock texture & 3D cliff sculpting even when a high land cliff drops into water!
+                let both_water = cell_is_water && is_water_land(land);
+                let ok_rock = !bridge && !cell_is_bridge && !both_water;
+                (a, b, [nc[la], nc[lb]], ok_rock, ok_rock)
             } else {
                 // Close the exterior below the map, including the ends of ramp edges.
                 let y = level * ELEVATION_TO_WORLD - 2.0;
-                (Vec3::new(a.x,y,a.z), Vec3::new(b.x,y,b.z), [a.y,b.y], false)
+                (Vec3::new(a.x,y,a.z), Vec3::new(b.x,y,b.z), [a.y,b.y], false, false)
             };
             let start = if side == 0 { 30 } else { 0 };
             let strip = match side {
@@ -5017,6 +5905,8 @@ fn build_terrain_mesh_buffers(
             append_tmp_edge(
                 &mut vertices, &mut indices, a, b, high, inward, uv, start, strip,
                 if can_use_rock { reverse } else { None }, tint, cell_clear_mid,
+                ga, gb,
+                if can_sculpt { Some(&cliff_corners) } else { None },
             );
         }
     }
@@ -7598,6 +8488,7 @@ mod tests {
         let mut grass = Vec::with_capacity(1800 * 4);
         let mut sand = Vec::with_capacity(1800 * 4);
         let mut water = Vec::with_capacity(1800 * 4);
+        let mut reef = Vec::with_capacity(1800 * 4);
         for i in 0..1800 {
             let x = i % 60;
             let y = i / 60;
@@ -7615,6 +8506,18 @@ mod tests {
             let sv = sn as u8;
             sand.extend_from_slice(&[184 + sv / 2, 158 + sv / 2, 104 + sv / 3, 255]);
             water.extend_from_slice(&[52, 68, 96, 255]);
+            // Mixed Sea-Reef TMP tile: dusty slate-blue TMP water surrounding jagged golden-brown rock reef!
+            let dx = (x as f32 - 30.0) / 14.0;
+            let dy = (y as f32 - 15.0) / 7.5;
+            let r2 = dx * dx + dy * dy + ((n as f32 - 50.0) * 0.008);
+            if r2 < 0.72 {
+                let d = (n % 32) as u8;
+                reef.extend_from_slice(&[178 + d, 138 + d / 2, 74 + d / 3, 255]);
+            } else {
+                // Exact dusty slate-blue water color from user's sea-reef screenshot (`RGB ~ 82, 92, 136`)
+                let d = (n % 12) as u8;
+                reef.extend_from_slice(&[78 + d, 88 + d, 130 + d, 255]);
+            }
         }
         let mk_tile = |rgba: Vec<u8>| crate::map::theater::TileImage {
             width: 60, height: 30, offset_x: 0, offset_y: 0, rgba, depth: vec![0; 1800],
@@ -7625,12 +8528,23 @@ mod tests {
                 (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile(grass)),
                 (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile(water)),
                 (TileKey { tile_id: 2, sub_tile: 0, variant: 0 }, mk_tile(sand)),
+                (TileKey { tile_id: 3, sub_tile: 0, variant: 0 }, mk_tile(reef)),
             ]),
         );
         let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
             let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
             let is_far_isle = x >= 11 && x <= 19 && z >= 6 && z <= 10;
-            if z < 16 && !is_far_isle {
+            let is_reef = (x == 16 || x == 17) && z == 13;
+            let is_cliff_high = (is_far_isle && x >= 12 && x <= 18 && z >= 7 && z <= 9)
+                || (x <= 7 && z >= 19)
+                || (x >= 8 && x <= 9 && z >= 21 && z <= 25);
+            if is_cliff_high {
+                c.level = 3;
+            }
+            if is_reef {
+                c.final_tile_index = 3;
+                c.land_type = LandType::Rock as u8;
+            } else if z < 16 && !is_far_isle {
                 c.final_tile_index = 1;
                 c.land_type = LandType::Water as u8;
             } else if x >= 11 && x <= 19 && z >= 18 {
@@ -7645,19 +8559,20 @@ mod tests {
         let terrain_grid = TerrainGrid {
             cells: (0..32).flat_map(|x| (0..32).map(move |z| {
                 let is_far_isle = x >= 11 && x <= 19 && z >= 6 && z <= 10;
-                let is_water = z < 16 && !is_far_isle;
-                let is_sand = !is_water && x >= 11 && x <= 19 && z >= 18;
-                // Elevated cliffs on far-left ridge AND on the far island across the water (tests planar cliff reflections!)
-                let elev_z = if is_far_isle && x >= 12 && x <= 18 && z >= 7 && z <= 9 {
-                    2
-                } else if !is_water && x <= 7 && z >= 19 {
-                    2
+                let is_reef = (x == 16 || x == 17) && z == 13;
+                let is_water = z < 16 && !is_far_isle && !is_reef;
+                let is_sand = !is_water && !is_reef && x >= 11 && x <= 19 && z >= 18;
+                // Elevated L-shaped cliffs on far-left ridge AND on the far island across the water
+                let elev_z = if (is_far_isle && x >= 12 && x <= 18 && z >= 7 && z <= 9)
+                    || (!is_water && !is_reef && ((x <= 7 && z >= 19) || (x >= 8 && x <= 9 && z >= 21 && z <= 25)))
+                {
+                    3
                 } else {
                     0
                 };
                 crate::map::terrain::TerrainCell {
                     screen_x: 0., screen_y: 0.,
-                    tile_id: if is_water { 1 } else if is_sand { 2 } else { 0 },
+                    tile_id: if is_reef { 3 } else if is_water { 1 } else if is_sand { 2 } else { 0 },
                     sub_tile: 0, z: elev_z, rx: x, ry: z, variant: 0,
                     tint: [1.; 3], radar_left: [0; 3], radar_right: [0; 3],
                 }
@@ -7954,6 +8869,7 @@ mod tests {
                     wgpu::BindGroupEntry { binding: 0, resource: renderer.cam_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&renderer.fog_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.fog_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&renderer.border_view) },
                 ],
             });
             *renderer.active_mc_shaderpack_mut() = base_day.clone();
@@ -8131,6 +9047,218 @@ mod tests {
             let px = gpu.finish(enc, &[read], size).remove(0);
             image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("14_cliff_normal_closeup.png")).unwrap();
             eprintln!("Saved {}", out_dir.join("14_cliff_normal_closeup.png").display());
+
+            // 15. Urban Adaptive Infinite Border (Option A: flat intact urban land -> matching endless outskirts!)
+            let mut urban_border = vec![0u8; 32 * 32 * 4];
+            for i in 0..(32 * 32) {
+                urban_border[i * 4..i * 4 + 4].copy_from_slice(&[130, 138, 122, 0]);
+            }
+            renderer.border_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("probe_urban_border"),
+                size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &renderer.border_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &urban_border,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            renderer.border_view = renderer.border_texture.create_view(&Default::default());
+            renderer.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("probe_urban_cam_bg"),
+                layout: &renderer.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: renderer.cam_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&renderer.fog_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.fog_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&renderer.border_view) },
+                ],
+            });
+            let u_eye = Vec3::new(24.0, 6.2, 26.5);
+            let u_target = Vec3::new(28.0, 0.2, 31.0);
+            let u_view = Mat4::look_at_rh(u_eye, u_target, Vec3::Y);
+            let u_vp = Mat4::perspective_rh(50f32.to_radians(), 16. / 9., 0.1, 160.) * u_view;
+            let u_inv = u_view.inverse();
+            let mut u_cam = c_cam;
+            u_cam.view_proj = u_vp.to_cols_array_2d();
+            u_cam.inv_view_proj = u_vp.inverse().to_cols_array_2d();
+            u_cam.camera_right = [u_inv.x_axis.x, u_inv.x_axis.y, u_inv.x_axis.z, 0.];
+            u_cam.camera_up = [u_inv.y_axis.x, u_inv.y_axis.y, u_inv.y_axis.z, 0.];
+            u_cam.fog_info = [32., 32., -1., 0.];
+            u_cam.sky_params[3] = 3.0; // Urban theater
+            u_cam.water.eye = u_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &u_cam, (Vec3::new(25.0, 0., 28.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("15_urban_adaptive_border.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("15_urban_adaptive_border.png").display());
+
+            // 16. Sea-reef 3D rock extrusion + live 3D water close-up!
+            let r_eye = Vec3::new(16.5, 2.9, 17.6);
+            let r_target = Vec3::new(16.8, 0.1, 13.0);
+            let r_view = Mat4::look_at_rh(r_eye, r_target, Vec3::Y);
+            let r_vp = Mat4::perspective_rh(46f32.to_radians(), 16. / 9., 0.1, 120.) * r_view;
+            let r_inv = r_view.inverse();
+            let mut r_cam = c_cam;
+            r_cam.view_proj = r_vp.to_cols_array_2d();
+            r_cam.inv_view_proj = r_vp.inverse().to_cols_array_2d();
+            r_cam.camera_right = [r_inv.x_axis.x, r_inv.x_axis.y, r_inv.x_axis.z, 0.];
+            r_cam.camera_up = [r_inv.y_axis.x, r_inv.y_axis.y, r_inv.y_axis.z, 0.];
+            r_cam.fog_info = [32., 32., 0., 0.];
+            r_cam.water.eye = r_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &r_cam, (Vec3::new(16.5, 0., 13.5), 18.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("16_sea_reef_3d_closeup.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("16_sea_reef_3d_closeup.png").display());
+
+            // 17. Night base with authentic forked Tesla/NAPOWR arcs + dynamic night point lights + water fireball reflection!
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Night);
+                env.weather = McWeatherKind::Clear;
+            }
+            let n_env = renderer.mc_env().clone();
+            let n_cel = n_env.compute_celestial(&base_day);
+            let n_eye = Vec3::new(16.0, 5.2, 26.0);
+            let n_target = Vec3::new(16.0, 0.8, 16.5);
+            let n_view = Mat4::look_at_rh(n_eye, n_target, Vec3::Y);
+            let n_vp = Mat4::perspective_rh(50f32.to_radians(), 16. / 9., 0.1, 140.) * n_view;
+            let n_inv = n_view.inverse();
+            let n_right = n_inv.x_axis.truncate();
+            let n_up = n_inv.y_axis.truncate();
+            let n_fwd = (n_target - n_eye).normalize();
+            let mut n_fx_add = Vec::new();
+            let mut n_cam = Camera3DUniform {
+                view_proj: n_vp.to_cols_array_2d(),
+                inv_view_proj: n_vp.inverse().to_cols_array_2d(),
+                camera_right: [n_right.x, n_right.y, n_right.z, 0.],
+                camera_up: [n_up.x, n_up.y, n_up.z, 0.],
+                sun_dir: n_cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [2.4, 6., n_cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [n_env.time_of_day_hours, n_cel.daylight, n_cel.twilight, base_day.style_id()],
+                mc_sun_pos: [n_cel.true_sun_dir[0], n_cel.true_sun_dir[1], n_cel.true_sun_dir[2], n_cel.sun_elevation],
+                mc_light_col: [n_cel.key_light_rgb[0], n_cel.key_light_rgb[1], n_cel.key_light_rgb[2], n_cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, n_env.puddle_strength, 0.],
+                mc_wonders: [0.0, n_env.milkyway_strength, 0.0, n_env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+            };
+            n_cam.water.eye = n_eye.extend(1.0).to_array();
+            // Emit authentic multi-forked high-voltage Tesla arcs + nuclear Cherenkov glow + over-water fireball
+            let tesla_c = Vec3::new(13.0, 1.35, 19.0);
+            for k in 0..3u64 {
+                let a = (k as f32) * 2.1;
+                crate::render::world_3d_fx::push_tesla_arc_cluster_3d(
+                    &mut n_fx_add,
+                    tesla_c + Vec3::new(a.cos() * 0.45, -0.55, a.sin() * 0.45),
+                    tesla_c + Vec3::new((a + 1.2).cos() * 0.28, 0.35, (a + 1.2).sin() * 0.28),
+                    n_fwd, n_right, n_up, 100 + k * 37, 0.96, 1.15, true,
+                );
+            }
+            crate::render::world_3d_fx::push_glow_disc(&mut n_fx_add, tesla_c, 0.38, n_right, n_up, [0.32, 0.84, 1.0, 0.85]);
+            n_cam.combat.add(n_target, tesla_c, tesla_c, [0.22, 0.74, 1.0], 5.6, 0.85);
+            // Nuclear reactor emerald-cyan glow + point light
+            let nuke_c = Vec3::new(19.0, 1.25, 19.0);
+            crate::render::world_3d_fx::push_glow_disc(&mut n_fx_add, nuke_c, 0.56, n_right, n_up, [0.22, 1.0, 0.46, 0.88]);
+            n_cam.combat.add(n_target, nuke_c, nuke_c, [0.20, 1.0, 0.46], 6.0, 0.90);
+            // Blazing explosion fireball over ocean water (verifies water planar FX reflection!)
+            let blast_p = Vec3::new(16.0, 1.15, 12.5);
+            crate::render::world_3d_fx::push_glow_disc(&mut n_fx_add, blast_p, 1.15, n_right, n_up, [1.0, 0.54, 0.14, 0.96]);
+            n_cam.combat.add(n_target, blast_p, blast_p, [1.0, 0.52, 0.14], 6.5, 1.10);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &n_cam, (n_target, 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &n_fx_add, &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("17_night_tesla_arcs_and_water_fx_refl.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("17_night_tesla_arcs_and_water_fx_refl.png").display());
+
+            // 18. First-Person Horizon Eye-Level Trees Check (with active viewmodel pass -> ZERO white bar!)
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Day);
+                env.weather = McWeatherKind::Clear;
+            }
+            let fp_env = renderer.mc_env().clone();
+            let fp_cel = fp_env.compute_celestial(&base_day);
+            // Restore ocean border for coastal horizon test
+            let mut ocean_border = vec![0u8; 32 * 32 * 4];
+            for i in 0..(32 * 32) {
+                ocean_border[i * 4..i * 4 + 4].copy_from_slice(&[46, 62, 86, 255]);
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &renderer.border_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &ocean_border,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            let fp_eye = Vec3::new(15.5, 1.35, 22.0);
+            let fp_target = Vec3::new(15.5, 1.25, 10.0);
+            let fp_view = Mat4::look_at_rh(fp_eye, fp_target, Vec3::Y);
+            let fp_vp = Mat4::perspective_rh(62f32.to_radians(), 16. / 9., 0.08, 160.) * fp_view;
+            let fp_inv = fp_view.inverse();
+            let mut fp_cam = c_cam;
+            fp_cam.view_proj = fp_vp.to_cols_array_2d();
+            fp_cam.inv_view_proj = fp_vp.inverse().to_cols_array_2d();
+            fp_cam.camera_right = [fp_inv.x_axis.x, fp_inv.x_axis.y, fp_inv.x_axis.z, 0.];
+            fp_cam.camera_up = [fp_inv.y_axis.x, fp_inv.y_axis.y, fp_inv.y_axis.z, 0.];
+            fp_cam.sun_dir = fp_cel.light_dir;
+            fp_cam.fog_info = [32., 32., -1., 0.];
+            fp_cam.sky_params = [1.1, 6., fp_cel.sky_ambient, 0.];
+            fp_cam.mc_sky = [fp_env.time_of_day_hours, fp_cel.daylight, fp_cel.twilight, base_day.style_id()];
+            fp_cam.water.eye = fp_eye.extend(1.0).to_array();
+            // Simulate an active 1P viewmodel pass by attaching a dummy viewmodel draw so vm_depth_view isolation is truly exercised!
+            let _ = renderer.prepare_viewmodel(device, queue, &batch, None);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &fp_cam, (fp_target, 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("18_fps_horizon_trees_check.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("18_fps_horizon_trees_check.png").display());
         }
         let day_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.65, false);
         let night_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, false);
@@ -8151,6 +9279,290 @@ mod tests {
             "[LiveSliderDelta] cloud={d_cloud:.3} cloud_h={d_cloud_h:.3} water={d_water:.3} exp={d_exp:.3} star={d_star:.3} night={d_night:.3} relief={d_relief:.3}"
         );
         assert!(d_cloud > 0.2 && d_cloud_h > 0.05 && d_water > 0.1 && d_exp > 1.0 && d_night > 1.0 && d_relief > 0.1);
+    }
+
+    /// Long-duration headless RTX 5060 GPU match soak test:
+    /// Renders 2,400 frames cycling all 7 real `.zip` shaderpacks + Off, all time-of-day phases,
+    /// all weather regimes (Clear/Rain/Storm+Lightning/Snow), 24 dynamic combat/base lights,
+    /// active forked Tesla arcs & explosions, RTS + FPS cameras, and dynamic viewport resizes
+    /// (including 0x0 minimized guard), asserting ZERO wgpu Validation/Internal/OOM errors!
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn mc_shaderpack_gpu_soak_test() {
+        use crate::render::mc_shaderpack::{McTimePhase, McWeatherKind};
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        use crate::rules::terrain_rules::LandType;
+
+        let total_frames: usize = std::env::var("VERA_GPU_SOAK_FRAMES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2400);
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VERA_3D_ASSETS").unwrap_or_else(|| "F:\\Vera20k3DAssets".into()),
+        );
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        renderer.set_custom_assets_root(Some(root.clone()));
+
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
+            ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device, queue, &pal, &pal, &ramps, &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+
+        let mk_tile = |rgb: [u8; 4]| crate::map::theater::TileImage {
+            width: 60, height: 30, offset_x: 0, offset_y: 0,
+            rgba: rgb.repeat(1800), depth: vec![0; 1800],
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device, queue, &batch,
+            &HashMap::from([
+                (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile([102, 134, 68, 255])),
+                (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile([52, 68, 96, 255])),
+            ]),
+        );
+        let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+            let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+            if z < 16 {
+                c.final_tile_index = 1;
+                c.land_type = LandType::Water as u8;
+            } else {
+                c.final_tile_index = 0;
+                c.land_type = LandType::Clear as u8;
+                if x <= 7 && z >= 20 { c.level = 3; }
+            }
+            c
+        });
+        let terrain_grid = TerrainGrid {
+            cells: (0..32).flat_map(|x| (0..32).map(move |z| crate::map::terrain::TerrainCell {
+                screen_x: 0., screen_y: 0.,
+                tile_id: u16::from(z < 16), sub_tile: 0,
+                z: if z >= 20 && x <= 7 { 3 } else { 0 },
+                rx: x, ry: z, variant: 0, tint: [1.; 3],
+                radar_left: [0; 3], radar_right: [0; 3],
+            })).collect(),
+            world_width: 1920., world_height: 960., origin_x: 0., origin_y: 0.,
+            bridge_middle_tiles: None, deformation_tiles: vec![],
+        };
+        renderer.begin_3d_frame();
+        renderer.ensure_terrain_mesh(device, &terrain_grid, Some(&terrain), None, &atlas);
+        let fog_info = renderer.ensure_fog_texture(device, queue, None, None, Some(&terrain), None, false, false, 0.0);
+
+        let mut draws = Vec::new();
+        for (id, pos, remap, flags) in [
+            ("GAPOWR", Vec3::new(14.0, 0.0, 20.0), 1u32, 0x2000u32),
+            ("NAPOWR", Vec3::new(18.0, 0.0, 20.0), 0u32, 0x2000u32),
+            ("TESLA", Vec3::new(16.0, 0.0, 18.0), 0u32, 0x2000u32),
+            ("NANRCT", Vec3::new(22.0, 0.0, 21.0), 0u32, 0x2000u32),
+            ("TREE06", Vec3::new(11.0, 0.0, 18.0), 0u32, 0x8000u32),
+            ("TREE06", Vec3::new(21.0, 0.0, 17.5), 0u32, 0x8000u32),
+        ] {
+            if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                let basis = if id.starts_with("TREE") { tree_basis(id) } else { vxl_to_world_basis() };
+                let model = Mat4::from_translation(pos) * basis;
+                for (li, local) in limbs.into_iter().enumerate() {
+                    draws.push((
+                        VoxelMeshKey::new(id, 0, 0, li),
+                        VoxelInstanceGpu {
+                            model: (model * local).to_cols_array_2d(),
+                            tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                            remap_and_pal: [remap, flags],
+                            slice_params: [1.0, 0.0, 1.0, 0.0],
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Load all discovered real `.zip` shaderpacks from shaderpacks dir
+        let pack_count = renderer.mc_shaderpacks().len();
+        eprintln!("[GPU Soak] Starting {total_frames}-frame RTX 5060 soak test across {pack_count} shaderpack entries...");
+
+        let make_targets = |w: u32, h: u32| {
+            let color = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("soak_color"),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("soak_depth"),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            (color, depth)
+        };
+        let sizes: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (800, 600), (1280, 720)];
+        let mut cur_size = sizes[0];
+        let (mut color_tex, mut depth_tex) = make_targets(cur_size.0, cur_size.1);
+
+        let phases = [
+            McTimePhase::Dawn, McTimePhase::Day, McTimePhase::Dusk, McTimePhase::Night,
+        ];
+        let weathers = [
+            (McWeatherKind::Clear, 0.0f32),
+            (McWeatherKind::Rain, 0.80f32),
+            (McWeatherKind::Storm, 1.0f32),
+            (McWeatherKind::Snow, 0.85f32),
+        ];
+
+        let mut frame_ms = Vec::with_capacity(total_frames);
+        let soak_start = std::time::Instant::now();
+        for f in 0..total_frames {
+            // Switch shaderpack every 150 frames (covers Off + all 7 real .zip packs multiple times!)
+            if f % 150 == 0 && pack_count > 0 {
+                let idx = (f / 150) % pack_count;
+                let _ = renderer.select_mc_shaderpack(idx);
+                if idx == 0 {
+                    renderer.active_mc_shaderpack_mut().enabled = false;
+                } else {
+                    renderer.active_mc_shaderpack_mut().enabled = true;
+                }
+            }
+            // Dynamically resize viewport every 400 frames (tests target reallocation + zero leaks)
+            if f > 0 && f % 400 == 0 {
+                cur_size = sizes[(f / 400) % sizes.len()];
+                let (c, d) = make_targets(cur_size.0, cur_size.1);
+                color_tex = c;
+                depth_tex = d;
+            }
+            // Cycle time of day, weather, and theater
+            let t = f as f32 * (1.0 / 30.0);
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(phases[(f / 120) % phases.len()]);
+                let (w_kind, w_int) = weathers[(f / 90) % weathers.len()];
+                env.weather = w_kind;
+                env.weather_intensity = w_int;
+            }
+            renderer.advance_mc_env(t as f64);
+            let pack = renderer.active_mc_shaderpack().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let is_fps_frame = (f / 60) % 2 == 1;
+            let angle = t * 0.22;
+            let (eye, target) = if is_fps_frame {
+                (
+                    Vec3::new(16.0 + angle.cos() * 4.5, 1.45, 22.0 + angle.sin() * 2.5),
+                    Vec3::new(16.0, 1.10, 12.0),
+                )
+            } else {
+                (
+                    Vec3::new(16.0 + angle.cos() * 11.0, 7.5 + (t * 0.5).sin() * 2.0, 26.0 + angle.sin() * 4.0),
+                    Vec3::new(16.0, 0.5, 16.0),
+                )
+            };
+            let aspect = cur_size.0 as f32 / cur_size.1.max(1) as f32;
+            let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+            let vp = Mat4::perspective_rh(54f32.to_radians(), aspect, 0.08, 160.0) * view;
+            let inv_v = view.inverse();
+            let right = inv_v.x_axis.truncate();
+            let up = inv_v.y_axis.truncate();
+            let fwd = (target - eye).normalize();
+
+            // Simulate active explosions, smoke, debris, Tesla arcs & 24 dynamic lights every frame
+            let mut fx_solid = Vec::new();
+            let mut fx_add = Vec::new();
+            let mut fx_alpha = Vec::new();
+            if f % 20 == 0 {
+                let bx = 12.0 + ((f * 17) % 10) as f32;
+                let bz = 11.0 + ((f * 13) % 9) as f32;
+                renderer.vfx.register_explosion_if_new(f as u64 + 1, Vec3::new(bx, 0.4, bz), 1.35, f % 60 == 0);
+            }
+            renderer.vfx.begin_frame(t as f64, Some(&terrain));
+            renderer.vfx.append_geometry(right, up, &mut fx_solid, &mut fx_alpha, &mut fx_add);
+            for k in 0..3u64 {
+                let a = t * 3.0 + k as f32 * 2.1;
+                let base = Vec3::new(16.0, 1.1, 18.0);
+                crate::render::world_3d_fx::push_tesla_arc_cluster_3d(
+                    &mut fx_add,
+                    base + Vec3::new(a.cos() * 0.4, -0.4, a.sin() * 0.4),
+                    base + Vec3::new((a + 1.0).cos() * 0.25, 0.4, (a + 1.0).sin() * 0.25),
+                    fwd, right, up, (f as u64) * 19 + k * 41, 0.92, 1.0, true,
+                );
+            }
+            let is_rain = matches!(env.weather, McWeatherKind::Rain | McWeatherKind::Storm);
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [right.x, right.y, right.z, 0.0],
+                camera_up: [up.x, up.y, up.z, 0.0],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [t, 6.0, cel.sky_ambient, ((f / 300) % 4) as f32],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, env.weather.as_f32()],
+                mc_fx: [env.weather_intensity, if is_rain { 0.85 } else { 0.0 }, if f % 95 == 0 { 0.9 } else { 0.0 }, if pack.enabled { 1.0 } else { 0.0 }],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, if is_rain { 0.85 } else { 0.0 }],
+                mc_wonders: [env.aurora_strength, env.milkyway_strength, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+            };
+            cam.water.eye = eye.extend(1.0).to_array();
+            // Fill all 24 dynamic light slots (testing full 24-light array bounds!)
+            for li in 0..24 {
+                let p = Vec3::new(8.0 + (li % 6) as f32 * 3.0, 1.0, 12.0 + (li / 6) as f32 * 3.0);
+                cam.combat.add(target, p, p, [0.25, 0.78, 1.0], 4.5, 0.65);
+            }
+
+            let t0 = std::time::Instant::now();
+            let s_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let s_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let s_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let mut enc = device.create_command_encoder(&Default::default());
+            // Exercise 0x0 minimized-window guard on frame 500
+            let vp_rect = if f == 500 { [0, 0, 0, 0] } else { [0, 0, cur_size.0, cur_size.1] };
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color_tex.create_view(&Default::default()),
+                &depth_tex.create_view(&Default::default()),
+                vp_rect,
+                &cam, (target, 24.0),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &fx_solid, &fx_alpha, &fx_add, &[], &[],
+            );
+            queue.submit(std::iter::once(enc.finish()));
+            if f % 30 == 29 || f == total_frames - 1 {
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let e_oom = crate::render::gpu::block_on(s_oom.pop());
+            let e_int = crate::render::gpu::block_on(s_int.pop());
+            let e_val = crate::render::gpu::block_on(s_val.pop());
+            assert!(e_val.is_none(), "GPU Validation error at frame {f}: {e_val:?}");
+            assert!(e_int.is_none(), "GPU Internal error at frame {f}: {e_int:?}");
+            assert!(e_oom.is_none(), "GPU OutOfMemory error at frame {f}: {e_oom:?}");
+            frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let elapsed = soak_start.elapsed().as_secs_f64();
+        frame_ms.sort_by(f64::total_cmp);
+        let p50 = frame_ms[frame_ms.len() / 2];
+        let p95 = frame_ms[(frame_ms.len() * 95) / 100];
+        let max_ms = *frame_ms.last().unwrap_or(&0.0);
+        let avg_fps = total_frames as f64 / elapsed.max(0.001);
+        eprintln!(
+            "[GPU Soak PASS] {total_frames} frames in {elapsed:.2}s (avg {avg_fps:.1} FPS, p50={p50:.2}ms, p95={p95:.2}ms, max={max_ms:.2}ms) — 0 Validation, 0 Internal, 0 OOM errors!"
+        );
     }
 
     fn render_asset_fixture(forest_bench: bool) {
@@ -9319,7 +10731,7 @@ mod tests {
         let mut indices = vec![];
         let top = 4.0 * ELEVATION_TO_WORLD;
         append_tmp_edge(&mut vertices,&mut indices,Vec3::ZERO,Vec3::X,
-            [top,top],Vec3::Z,uv,30,Some(&[60;30]),None,[1.0;3],[0.5;2]);
+            [top,top],Vec3::Z,uv,30,Some(&[60;30]),None,[1.0;3],[0.5;2],(0,0),(1,0),None);
         assert_eq!(indices.len(),6);
         assert_eq!(vertices[0].pos,[0.0;3]);
         assert_eq!(vertices[1].pos,[0.0,top,0.0]);
@@ -9337,7 +10749,7 @@ mod tests {
         let mut indices = vec![];
         for high in [[0.0, 0.0], [-1.0, -1.0], [0.0, -1.0]] {
             append_tmp_edge(&mut vertices, &mut indices, Vec3::Z, Vec3::ZERO,
-                high, Vec3::X, uv, 0, Some(&[60; 30]), None, [1.0; 3], [0.5; 2]);
+                high, Vec3::X, uv, 0, Some(&[60; 30]), None, [1.0; 3], [0.5; 2], (0, 1), (0, 0), None);
         }
         assert!(vertices.is_empty() && indices.is_empty());
     }
@@ -9352,7 +10764,7 @@ mod tests {
         let mut indices = vec![];
         let face = RockFace { uv, start: 30, height: 60.0 };
         append_tmp_edge(&mut vertices, &mut indices, Vec3::ZERO, Vec3::X,
-            [-1.0, 1.0], Vec3::Z, uv, 0, Some(&[3; 30]), Some(face), [1.0; 3], [0.5; 2]);
+            [-1.0, 1.0], Vec3::Z, uv, 0, Some(&[3; 30]), Some(face), [1.0; 3], [0.5; 2], (0, 0), (1, 0), None);
         assert_eq!(indices, [0, 1, 2]);
         assert_eq!(vertices[0].pos, [0.5, 0.0, 0.0]);
         assert_eq!(vertices[2].pos, [1.0, 1.0, 0.0]);

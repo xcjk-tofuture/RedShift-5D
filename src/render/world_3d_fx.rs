@@ -177,7 +177,7 @@ const PSI_DELAY: f32 = 0.14;
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct CombatLights {
     meta: [u32; 4],
-    lights: [[[f32; 4]; 3]; 12],
+    lights: [[[f32; 4]; 3]; 24],
 }
 
 impl CombatLights {
@@ -1706,6 +1706,56 @@ impl Vfx3dState {
         tip
     }
 
+    /// Emit a subtle sunlit terrain dust puff kicked up by moving ground tanks/vehicles.
+    pub fn spawn_vehicle_dust(&mut self, pos: Vec3, vel: Vec3, color: [f32; 3]) {
+        if !pos.is_finite() || self.smoke.len() > 260 {
+            return;
+        }
+        let seed = self.next_rand();
+        let puff = SmokePuff {
+            pos: pos + Vec3::new((self.next_rand() - 0.5) * 0.24, 0.08, (self.next_rand() - 0.5) * 0.24),
+            vel: vel + Vec3::new((self.next_rand() - 0.5) * 0.35, 0.22 + self.next_rand() * 0.20, (self.next_rand() - 0.5) * 0.35),
+            radius: 0.14 + self.next_rand() * 0.10,
+            grow_rate: 0.38,
+            drag: 2.2,
+            gravity: -0.04,
+            color,
+            alpha: 0.34,
+            age: 0.0,
+            duration: 0.95 + self.next_rand() * 0.45,
+            seed,
+            style: SmokeStyle::Smoke,
+            is_ember: false,
+            is_spark_streak: false,
+        };
+        self.push_puff_capped(puff);
+    }
+
+    /// Emit soft illuminated steam rising from Nuclear/Fusion Reactor cooling towers.
+    pub fn spawn_cooling_steam(&mut self, pos: Vec3, tint: [f32; 3]) {
+        if !pos.is_finite() || self.smoke.len() > 280 {
+            return;
+        }
+        let seed = self.next_rand();
+        let puff = SmokePuff {
+            pos: pos + Vec3::new((self.next_rand() - 0.5) * 0.22, 0.0, (self.next_rand() - 0.5) * 0.22),
+            vel: Vec3::new((self.next_rand() - 0.5) * 0.24, 0.55 + self.next_rand() * 0.32, (self.next_rand() - 0.5) * 0.24),
+            radius: 0.20 + self.next_rand() * 0.12,
+            grow_rate: 0.42,
+            drag: 0.95,
+            gravity: -0.10,
+            color: tint,
+            alpha: 0.44,
+            age: 0.0,
+            duration: 1.75 + self.next_rand() * 0.75,
+            seed,
+            style: SmokeStyle::Smoke,
+            is_ember: false,
+            is_spark_streak: false,
+        };
+        self.push_puff_capped(puff);
+    }
+
     pub(crate) fn spawn_psi_pulse(&mut self, pos: Vec3, radius: f32) {
         if pos.is_finite() && radius.is_finite() && radius > 0.0 {
             self.psi_pulses.push(PsiPulse { pos, radius, age: 0.0 });
@@ -2314,6 +2364,114 @@ pub fn push_electric_bolt_3d(
         );
         prev = pt;
     }
+}
+
+/// Emit an authentic high-voltage RA2 crackling Tesla electric arc with layered HDR plasma halo,
+/// blazing white-hot core, snapping jagged kinks, and forking secondary micro-branches.
+#[allow(clippy::too_many_arguments)]
+pub fn push_tesla_arc_cluster_3d(
+    out: &mut Vec<FxVertex3D>,
+    from: Vec3,
+    to: Vec3,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    seed: u64,
+    intensity: f32,
+    width_scale: f32,
+    fork_branches: bool,
+) {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 0.04 || intensity <= 0.02 {
+        return;
+    }
+    let dir = delta / len;
+    let perp1 = if dir.y.abs() < 0.9 {
+        dir.cross(Vec3::Y).normalize()
+    } else {
+        dir.cross(Vec3::X).normalize()
+    };
+    let perp2 = dir.cross(perp1).normalize();
+
+    let segments = ((len * 8.5).ceil() as usize).clamp(5, 14);
+    let jitter_amp = (len * 0.20).clamp(0.06, 0.28);
+    let ws = width_scale.clamp(0.5, 2.2);
+    let alpha = intensity.clamp(0.15, 1.0);
+
+    let mut prev = from;
+    for i in 1..=segments {
+        let t = i as f32 / segments as f32;
+        let pt = if i == segments {
+            to
+        } else {
+            let h1 = hash_signed(seed, i as u64, 11);
+            let h2 = hash_signed(seed, i as u64, 23);
+            let envelope = (t * std::f32::consts::PI).sin().powf(0.75);
+            from + delta * t + (perp1 * h1 + perp2 * h2) * jitter_amp * envelope
+        };
+        // 1. Wide atmospheric electric-blue plasma aura
+        push_beam_segment(
+            out,
+            prev,
+            pt,
+            cam_forward,
+            0.090 * ws,
+            [0.14, 0.58, 1.0, alpha * 0.36],
+        );
+        // 2. Vivid cyan-blue inner discharge ribbon
+        push_beam_segment(
+            out,
+            prev,
+            pt,
+            cam_forward,
+            0.040 * ws,
+            [0.44, 0.88, 1.0, alpha * 0.80],
+        );
+        // 3. Blazing white-hot jagged filament core
+        push_beam_segment(
+            out,
+            prev,
+            pt,
+            cam_forward,
+            0.016 * ws,
+            [0.97, 0.99, 1.0, alpha],
+        );
+        // Forking secondary lightning micro-branches sprouting off mid-arc kinks (classic RA2 look!)
+        if fork_branches && i > 1 && i < segments && ((seed.wrapping_add(i as u64 * 7)) % 3 == 0) {
+            let b1 = hash_signed(seed ^ 0x51a9, i as u64, 3);
+            let b2 = hash_signed(seed ^ 0x9e37, i as u64, 5);
+            let branch_dir = (dir * 0.45 + perp1 * b1 + perp2 * b2).normalize_or(perp1);
+            let branch_len = len * (0.24 + 0.16 * b1.abs());
+            let mid_b = pt + branch_dir * (branch_len * 0.52) + perp2 * (b2 * 0.08);
+            let end_b = pt + branch_dir * branch_len + perp1 * (b1 * 0.10);
+            push_beam_segment(out, pt, mid_b, cam_forward, 0.032 * ws, [0.30, 0.82, 1.0, alpha * 0.58]);
+            push_beam_segment(out, pt, mid_b, cam_forward, 0.011 * ws, [0.94, 0.99, 1.0, alpha * 0.85]);
+            push_beam_segment(out, mid_b, end_b, cam_forward, 0.020 * ws, [0.24, 0.74, 1.0, alpha * 0.40]);
+            push_beam_segment(out, mid_b, end_b, cam_forward, 0.008 * ws, [0.90, 0.98, 1.0, alpha * 0.62]);
+        }
+        prev = pt;
+    }
+    // Crisp high-voltage electrode spark flares at both contact nodes
+    let roll = (seed % 37) as f32 * 0.17;
+    push_star_flare(
+        out,
+        from,
+        0.13 * ws,
+        cam_right,
+        cam_up,
+        [0.48, 0.90, 1.0, alpha * 0.78],
+        roll,
+    );
+    push_star_flare(
+        out,
+        to,
+        0.16 * ws,
+        cam_right,
+        cam_up,
+        [0.58, 0.94, 1.0, alpha * 0.88],
+        roll + 0.78,
+    );
 }
 
 // WaveClass::Draw_NonMagnetic 0x761640 / 0x762F60 sweeps two edges

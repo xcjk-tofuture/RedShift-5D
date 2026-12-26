@@ -570,6 +570,10 @@ impl IrisRuntime {
 
         // Build a matching vertex shader covering every `@location(N)` varying the fragment shader declares.
         let vs_wgsl = build_matching_vs_wgsl(&compiled.input_locations);
+        // Isolate GPU shader/pipeline validation & driver compiler errors so an invalid
+        // third-party `.zip` shaderpack can NEVER panic or poison the player's wgpu device.
+        let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iris_dynamic_vs"),
             source: wgpu::ShaderSource::Wgsl(vs_wgsl.into()),
@@ -611,6 +615,8 @@ impl IrisRuntime {
 
         let max_tex = device.limits().max_sampled_textures_per_shader_stage as usize;
         if active_textures.len() > max_tex {
+            let _ = crate::render::gpu::block_on(validation_scope.pop());
+            let _ = crate::render::gpu::block_on(internal_scope.pop());
             return Err(format!(
                 "采样纹理槽位 {} 超出 GPU 上限 {max_tex}",
                 active_textures.len()
@@ -660,6 +666,11 @@ impl IrisRuntime {
             multiview_mask: None,
             cache: None,
         });
+        let val_err = crate::render::gpu::block_on(validation_scope.pop());
+        let int_err = crate::render::gpu::block_on(internal_scope.pop());
+        if let Some(err) = val_err.or(int_err) {
+            return Err(format!("WGPU 校验拒绝: {err}"));
+        }
         Ok(CompiledPipeline {
             pass_name: compiled.pass_name,
             has_ubo,

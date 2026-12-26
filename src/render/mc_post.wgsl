@@ -320,17 +320,19 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
     var col = sample_scene(in.uv);
     let raw_d = load_depth_uv(in.uv);
-    let is_sky = raw_d >= 0.99992;
+    let is_sky = raw_d >= 0.99999;
     var w_pos = u.eye_pos.xyz + vec3<f32>(0.0, 100.0, 0.0);
     var world_dist = 999.0;
     var has_fog_surface = false;
+    var horizon_fog_w = 1.0;
     if !is_sky {
         w_pos = reconstruct_world_pos(in.uv, raw_d);
         world_dist = length(w_pos - u.eye_pos.xyz);
         has_fog_surface = true;
     } else {
-        // Reconstruct outer infinite ocean plane intersection so outer sea gets the EXACT SAME
-        // 3D exponential aerial perspective fog as playable map water (zero inside/outside fog seam!).
+        // Reconstruct outer infinite ocean/land plane intersection so outer terrain & sea get
+        // the EXACT SAME 3D exponential aerial perspective fog as the map — with a smooth
+        // roll-off right at ray.y -> 0 so there is NEVER a hard 1-pixel horizon band!
         let p_near = reconstruct_world_pos(in.uv, 0.1);
         let p_far = reconstruct_world_pos(in.uv, 0.9);
         let ray = normalize(p_far - p_near);
@@ -341,6 +343,7 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
                 w_pos = u.eye_pos.xyz + ray * dist_plane;
                 world_dist = dist_plane;
                 has_fog_surface = true;
+                horizon_fog_w = smoothstep(-0.002, -0.022, ray.y);
             }
         }
     }
@@ -406,7 +409,7 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         let eff_dist = max(world_dist - fog_start, 0.0);
         let height_atten = exp(-max(w_pos.y - 0.5, 0.0) * 0.14);
         let weather_boost = 1.0 + twilight * 0.42 + u.celestial.w * 0.85;
-        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.088 * weather_boost)) * height_atten, 0.0, 0.82);
+        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.088 * weather_boost)) * height_atten * horizon_fog_w, 0.0, 0.82);
         // Subtle warm Mie sun scatter into distant aerial haze (always linearize CPU sRGB fog_color)
         let sun_scatter = exp(-length(u.sun.xy - in.uv) * 2.2) * sun_vis * (0.18 + twilight * 0.40);
         let fog_rgb = pow(max(u.fog_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) + glow_tint * sun_scatter * 0.22;
@@ -609,7 +612,7 @@ fn fs_fxaa_cas(in: VsOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
     let center = fxaa_pass(in.uv, texel);
     let raw_d = load_depth_uv(in.uv);
-    let is_sky = raw_d >= 0.99992;
+    let is_sky = raw_d >= 0.99999;
 
     // AMD FidelityFX CAS (Contrast-Adaptive Sharpening) on non-sky pixels:
     // sharpens fine textures & contours cleanly WITHOUT ringing or exaggerating jaggies!

@@ -41,6 +41,8 @@ struct PostTargets {
     post_out_view: wgpu::TextureView,
     _scene_depth_tex: wgpu::Texture,
     scene_depth_view: wgpu::TextureView,
+    _vm_depth_tex: wgpu::Texture,
+    vm_depth_view: wgpu::TextureView,
     _bloom_a_tex: wgpu::Texture,
     bloom_a_view: wgpu::TextureView,
     _bloom_b_tex: wgpu::Texture,
@@ -243,6 +245,24 @@ impl McPostProcessor {
                 view_formats: &[],
             });
             let scene_depth_view = _scene_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            // Dedicated first-person viewmodel depth target so clearing depth for the 1P gun
+            // NEVER wipes `scene_depth_view` (which previously fooled mc_post into treating
+            // foreground trees/buildings as sky and slapping a white horizon bar across them!).
+            let _vm_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mc_post_vm_depth"),
+                size: wgpu::Extent3d {
+                    width: vw,
+                    height: vh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let vm_depth_view = _vm_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
             // True 16-bit HDR linear bloom targets (prevents 8-bit highlight clipping)
             let (_bloom_a_tex, bloom_a_view) =
                 make_tex("mc_post_bloom_a_hdr", bloom_w, bloom_h, wgpu::TextureFormat::Rgba16Float);
@@ -292,6 +312,8 @@ impl McPostProcessor {
                 post_out_view,
                 _scene_depth_tex,
                 scene_depth_view,
+                _vm_depth_tex,
+                vm_depth_view,
                 _bloom_a_tex,
                 bloom_a_view,
                 _bloom_b_tex,
@@ -317,6 +339,11 @@ impl McPostProcessor {
         self.targets
             .as_ref()
             .map(|t| (&t.scene_view, &t.scene_depth_view))
+    }
+
+    /// Return the dedicated first-person viewmodel depth view (isolated from `scene_depth_view`).
+    pub fn vm_depth_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.vm_depth_view)
     }
 
     /// Return the graded/bloomed `McPostProcessor` output view for chaining real Iris passes.
