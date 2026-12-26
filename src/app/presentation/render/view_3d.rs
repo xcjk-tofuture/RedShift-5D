@@ -2055,7 +2055,7 @@ fn classify_surface_impact(
         } else {
             0.0
         },
-        mc_env_state.terrain_relief,
+        mc_pack.terrain_relief,
     ];
     let mc_water = [
         mc_pack.water_wave_freq,
@@ -2285,10 +2285,13 @@ fn classify_surface_impact(
                 let ey = ((zl as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
                     * ELEVATION_TO_WORLD)
                     .max(gy);
-                // The local first-person body is hidden but it still displaces water.
+                // The local first-person body is hidden but still displaces water or stamps ground treads.
+                let self_on_water = !entity.on_bridge()
+                    && world_3d.water_at(pos.rx(), pos.ry())
+                    && !over_low_deck(pos.rx(), pos.ry());
                 if matches!(entity.category(), EntityCategory::Infantry | EntityCategory::Unit)
-                    && ey <= gy + 0.10 && !entity.on_bridge()
-                    && world_3d.water_at(pos.rx(), pos.ry()) && !over_low_deck(pos.rx(), pos.ry())
+                    && ey <= gy + 0.10
+                    && self_on_water
                 {
                     let pos = Vec3::new(cx, gy, cz);
                     let motion = world_3d.pilot_wake.motion(entity.stable_id(), binary_frame, pos);
@@ -2303,6 +2306,27 @@ fn classify_surface_impact(
                             .and_then(|r| r.object(interner.resolve(entity.type_ref())))
                             .is_some_and(|o| o.underwater),
                         (entity.stable_id() % 113) as f32 / 113.0,
+                    );
+                } else if entity.category() == EntityCategory::Unit
+                    && !self_on_water
+                    && ey <= gy + 0.36
+                {
+                    let step = (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
+                    let fwd = (basis * voxel_body_facing(step)).transform_vector3(Vec3::X);
+                    let tread_col = if (theater - 1.0).abs() < 0.2 {
+                        [0.42, 0.48, 0.58]
+                    } else if (theater - 2.0).abs() < 0.2 {
+                        [0.44, 0.34, 0.20]
+                    } else if (theater - 3.0).abs() < 0.2 {
+                        [0.16, 0.16, 0.17]
+                    } else {
+                        [0.24, 0.20, 0.14]
+                    };
+                    world_3d.vfx.stamp_vehicle_tread(
+                        entity.stable_id(),
+                        Vec3::new(cx, gy, cz),
+                        [fwd.x, fwd.z],
+                        tread_col,
                     );
                 }
                 let ix = (cx - cz) * 30.0;
@@ -2779,14 +2803,15 @@ fn classify_surface_impact(
                 && fog_visible
                 && !sinking
                 && cat == EntityCategory::Unit
-                && entity_world_y <= ground_y_center + 0.12
+                && entity_world_y <= ground_y_center + 0.36
             {
                 let step = (vxl_raster::voxel_facing_step_u16(entity.pose.body) & 31) as u8;
                 let fwd = (basis * voxel_body_facing(step)).transform_vector3(Vec3::X);
                 let unit_pos = Vec3::new(entity_cx, entity_world_y, entity_cz);
                 let dist_sq = _eye.distance_squared(unit_pos);
-                // Parallax-Incursion sunlit track/wheel dust trails + persistent dual-track tread marks!
-                if entity.place.moving_now && dist_sq < 38.0 * 38.0 {
+                // Displacement-driven dual-track tread marks & sunlit dust trails: works for EVERY
+                // grounded vehicle (vanilla tanks, FPS-piloted units, and user-added custom units)!
+                if dist_sq < 56.0 * 56.0 {
                     let tread_col = if (theater - 1.0).abs() < 0.2 {
                         [0.42, 0.48, 0.58] // packed cool snow grooves
                     } else if (theater - 2.0).abs() < 0.2 {
@@ -2796,14 +2821,15 @@ fn classify_surface_impact(
                     } else {
                         [0.24, 0.20, 0.14] // damp mud/earth tank treads
                     };
-                    world_3d.vfx.stamp_vehicle_tread(
+                    let stamped = world_3d.vfx.stamp_vehicle_tread(
                         entity.stable_id(),
                         Vec3::new(entity_cx, ground_y_center, entity_cz),
                         [fwd.x, fwd.z],
                         tread_col,
                     );
-                    if (binary_frame.wrapping_add(entity.stable_id() as u32)) % 8 == 0
-                        && dist_sq < 34.0 * 34.0
+                    if (stamped || entity.place.moving_now || entity.place.moving == Some(true))
+                        && (binary_frame.wrapping_add(entity.stable_id() as u32)) % 8 == 0
+                        && dist_sq < 38.0 * 38.0
                     {
                         let rear = unit_pos - fwd * 0.32;
                         let dust_col = if (theater - 1.0).abs() < 0.2 {
@@ -3857,25 +3883,26 @@ fn classify_surface_impact(
                                 );
                             }
                             "NAPOWR" => {
-                                // Soviet Tesla Reactor (磁能发电厂): authentic multi-forked high-voltage
-                                // electric arcs crackling across the 3 outer prongs, induction rings & dome!
+                                // Soviet Tesla Reactor (磁能发电厂): tightly fitted high-voltage
+                                // electric arcs crackling across the central reactor orb & 3 inner prongs
+                                // (compact area & radius so night light hugs the actual orb, never washing out surrounding tiles).
                                 let sphere_ctr = Vec3::new(
                                     entity_cx,
-                                    entity_world_y + model_h * 0.76,
+                                    entity_world_y + model_h * 0.56,
                                     entity_cz,
                                 );
                                 let lower_ctr = Vec3::new(
                                     entity_cx,
-                                    entity_world_y + model_h * 0.28,
+                                    entity_world_y + model_h * 0.30,
                                     entity_cz,
                                 );
                                 let snap = (t_anim * 12.5) as u64;
                                 for k in 0..2u64 {
                                     let s = snap.wrapping_mul(29).wrapping_add(ent_seed).wrapping_add(k * 61);
                                     let a0 = ((s % 360) as f32).to_radians();
-                                    let a1 = a0 + 2.0 + ((s / 11) % 90) as f32 * 0.014;
-                                    let p0 = sphere_ctr + Vec3::new(a0.cos() * 0.40, 0.05, a0.sin() * 0.40);
-                                    let p1 = sphere_ctr + Vec3::new(a1.cos() * 0.38, -0.04, a1.sin() * 0.38);
+                                    let a1 = a0 + 1.85 + ((s / 11) % 70) as f32 * 0.014;
+                                    let p0 = sphere_ctr + Vec3::new(a0.cos() * 0.24, 0.04, a0.sin() * 0.24);
+                                    let p1 = sphere_ctr + Vec3::new(a1.cos() * 0.22, -0.04, a1.sin() * 0.22);
                                     push_tesla_arc_cluster_3d(
                                         &mut fx_add_verts,
                                         p0,
@@ -3884,17 +3911,17 @@ fn classify_surface_impact(
                                         cam_right,
                                         cam_up,
                                         s,
-                                        0.92,
-                                        0.96,
+                                        0.76,
+                                        0.58,
                                         true,
                                     );
                                 }
-                                for k in 0..2u64 {
-                                    let s = snap.wrapping_mul(37).wrapping_add(ent_seed ^ 0x8b13).wrapping_add(k * 109);
+                                {
+                                    let s = snap.wrapping_mul(37).wrapping_add(ent_seed ^ 0x8b13);
                                     let a0 = ((s % 360) as f32).to_radians();
-                                    let a1 = a0 + 0.95;
-                                    let base_p = lower_ctr + Vec3::new(a0.cos() * 0.48, 0.0, a0.sin() * 0.48);
-                                    let top_p = sphere_ctr + Vec3::new(a1.cos() * 0.28, -0.14, a1.sin() * 0.28);
+                                    let a1 = a0 + 0.85;
+                                    let base_p = lower_ctr + Vec3::new(a0.cos() * 0.30, 0.0, a0.sin() * 0.30);
+                                    let top_p = sphere_ctr + Vec3::new(a1.cos() * 0.20, -0.06, a1.sin() * 0.20);
                                     push_tesla_arc_cluster_3d(
                                         &mut fx_add_verts,
                                         base_p,
@@ -3903,19 +3930,19 @@ fn classify_surface_impact(
                                         cam_right,
                                         cam_up,
                                         s,
-                                        0.86,
-                                        0.90,
+                                        0.72,
+                                        0.54,
                                         true,
                                     );
                                 }
-                                // Dynamic electric-cyan night light illuminating the Soviet base!
+                                // Compact focused electric-cyan night light centered on the reactor orb!
                                 cam_uniform.combat.add(
                                     shadow_focus.0,
                                     sphere_ctr,
                                     lower_ctr,
                                     [0.24, 0.76, 1.0],
-                                    5.4,
-                                    0.72 * night_light_mul,
+                                    3.5,
+                                    0.50 * night_light_mul,
                                 );
                             }
                             "NANRCT" => {

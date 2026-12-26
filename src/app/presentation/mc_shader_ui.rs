@@ -58,7 +58,7 @@ const LIVE_CONTROLS: [LiveControlSpec; 18] = [
 
 fn get_live_control_val(
     pack: &crate::render::mc_shaderpack::McShaderpackConfig,
-    env: &crate::render::mc_shaderpack::McEnvironmentState,
+    _env: &crate::render::mc_shaderpack::McEnvironmentState,
     idx: usize,
 ) -> f32 {
     match idx {
@@ -72,7 +72,7 @@ fn get_live_control_val(
         7 => pack.water_wave_speed,
         8 => pack.water_reflect_boost,
         9 => pack.water_caustics,
-        10 => env.terrain_relief,
+        10 => pack.terrain_relief,
         11 => pack.exposure,
         12 => pack.saturation,
         13 => pack.contrast,
@@ -90,32 +90,36 @@ fn set_live_control_norm(
 ) {
     let spec = &LIVE_CONTROLS[idx.min(LIVE_CONTROLS.len() - 1)];
     let v = spec.lo + (spec.hi - spec.lo) * norm.clamp(0.0, 1.0);
-    {
-        let env = world_3d.mc_env_mut();
-        match idx {
-            0 => env.core.cloud_density = v,
-            1 => env.core.cloud_height = v,
-            2 => env.core.cloud_speed = v,
-            3 => env.core.star_brightness = v,
-            4 => env.core.night_brightness = v,
-            5 => env.core.water_wave_freq = v,
-            6 => env.core.water_wave_amp = v,
-            7 => env.core.water_wave_speed = v,
-            8 => env.core.water_reflect_boost = v,
-            9 => env.core.water_caustics = v,
-            10 => env.terrain_relief = v,
-            11 => env.core.exposure = v,
-            12 => env.core.saturation = v,
-            13 => env.core.contrast = v,
-            14 => env.core.sharpen_strength = v,
-            15 => env.core.bloom_strength = v,
-            16 => env.core.light_shaft_strength = v,
-            _ => env.core.fog_density = v,
+    // Edit ONLY the active shaderpack — all packs initialize to the same neutral midpoint
+    // defaults for apples-to-apples comparison, while each pack keeps its own independent edits!
+    let pack = world_3d.active_mc_shaderpack_mut();
+    match idx {
+        0 => pack.cloud_density = v,
+        1 => pack.cloud_height = v,
+        2 => pack.cloud_speed = v,
+        3 => pack.star_brightness = v,
+        4 => pack.night_brightness = v,
+        5 => pack.water_wave_freq = v,
+        6 => pack.water_wave_amp = v,
+        7 => pack.water_wave_speed = v,
+        8 => pack.water_reflect_boost = v,
+        9 => pack.water_caustics = v,
+        10 => pack.terrain_relief = v,
+        11 => pack.exposure = v,
+        12 => pack.saturation = v,
+        13 => pack.contrast = v,
+        14 => pack.sharpen_strength = v,
+        15 => {
+            pack.bloom_enabled = v > 0.01;
+            pack.bloom_strength = v;
         }
-        env.sanitize();
+        16 => {
+            pack.light_shafts_enabled = v > 0.01;
+            pack.light_shaft_strength = v;
+        }
+        _ => pack.fog_density = v,
     }
-    let core = world_3d.mc_env().core;
-    core.apply_to_pack(world_3d.active_mc_shaderpack_mut());
+    pack.sanitize();
 }
 
 fn live_iris_entries(ip: &crate::render::iris_pack::IrisPack) -> Vec<String> {

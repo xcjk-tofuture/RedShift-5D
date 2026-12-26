@@ -194,9 +194,9 @@ pub struct McCelestialState {
     pub fog_tint: [f32; 3],
 }
 
-/// Shared "核心画面" (Core Visual) slider baseline kept identical across ALL shaderpacks
-/// so switching between packs compares each pack's authentic sky/cloud/water/star/shadow/tonemap
-/// qualities on an exact apples-to-apples footing.
+/// Default "核心画面" (Core Visual) neutral midpoint baseline applied when initializing each
+/// shaderpack so all packs start with the exact same slider values for apples-to-apples
+/// comparison, while subsequent slider edits belong independently to each shaderpack.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct McCoreVisualControls {
     pub cloud_density: f32,
@@ -209,6 +209,7 @@ pub struct McCoreVisualControls {
     pub water_wave_speed: f32,
     pub water_reflect_boost: f32,
     pub water_caustics: f32,
+    pub terrain_relief: f32,
     pub exposure: f32,
     pub saturation: f32,
     pub contrast: f32,
@@ -229,8 +230,9 @@ impl Default for McCoreVisualControls {
             water_wave_freq: 1.00,
             water_wave_amp: 1.00,
             water_wave_speed: 1.00,
-            water_reflect_boost: 1.40,
+            water_reflect_boost: 1.25,
             water_caustics: 1.00,
+            terrain_relief: 0.50,
             exposure: 1.12,
             saturation: 1.08,
             contrast: 1.06,
@@ -256,6 +258,7 @@ impl McCoreVisualControls {
         self.water_wave_speed = f(self.water_wave_speed, d.water_wave_speed).clamp(0.2, 2.6);
         self.water_reflect_boost = f(self.water_reflect_boost, d.water_reflect_boost).clamp(0.5, 2.0);
         self.water_caustics = f(self.water_caustics, d.water_caustics).clamp(0.0, 2.5);
+        self.terrain_relief = f(self.terrain_relief, d.terrain_relief).clamp(0.0, 1.5);
         self.exposure = f(self.exposure, d.exposure).clamp(0.45, 2.0);
         self.saturation = f(self.saturation, d.saturation).clamp(0.4, 1.8);
         self.contrast = f(self.contrast, d.contrast).clamp(0.65, 1.65);
@@ -265,10 +268,33 @@ impl McCoreVisualControls {
         self.fog_density = f(self.fog_density, d.fog_density).clamp(0.0, 0.35);
     }
 
-    /// Apply the shared core visual sliders onto `pack` while preserving every pack-authentic
+    pub fn from_pack(pack: &McShaderpackConfig) -> Self {
+        Self {
+            cloud_density: pack.cloud_density,
+            cloud_height: pack.cloud_height,
+            cloud_speed: pack.cloud_speed,
+            star_brightness: pack.star_brightness,
+            night_brightness: pack.night_brightness,
+            water_wave_freq: pack.water_wave_freq,
+            water_wave_amp: pack.water_wave_amp,
+            water_wave_speed: pack.water_wave_speed,
+            water_reflect_boost: pack.water_reflect_boost,
+            water_caustics: pack.water_caustics,
+            terrain_relief: pack.terrain_relief,
+            exposure: pack.exposure,
+            saturation: pack.saturation,
+            contrast: pack.contrast,
+            sharpen_strength: pack.sharpen_strength,
+            bloom_strength: if pack.bloom_enabled { pack.bloom_strength } else { 0.0 },
+            light_shaft_strength: if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
+            fog_density: pack.fog_density,
+        }
+    }
+
+    /// Apply these 18 core visual sliders onto `pack` while preserving every pack-authentic
     /// GLSL-extracted trait (sky/horizon/night/dusk palettes, cloud blockiness/cirrus/thickness,
     /// water tint/absorption/foam/stylize/sharpness, star density/size/color/galaxy/aurora,
-    /// shadow map res/softness/cloud shadows, and tonemap curve).
+    /// real PNG textures, shadow map res/softness/cloud shadows, and tonemap curve).
     pub fn apply_to_pack(&self, pack: &mut McShaderpackConfig) {
         if !pack.enabled {
             return;
@@ -283,6 +309,7 @@ impl McCoreVisualControls {
         pack.water_wave_speed = self.water_wave_speed;
         pack.water_reflect_boost = self.water_reflect_boost;
         pack.water_caustics = self.water_caustics;
+        pack.terrain_relief = self.terrain_relief;
         pack.exposure = self.exposure;
         pack.saturation = self.saturation;
         pack.contrast = self.contrast;
@@ -526,8 +553,15 @@ pub struct McShaderpackConfig {
     pub water_wave_speed: f32,
     /// Shallow water caustic shimmer intensity (`0.0..=2.5`).
     pub water_caustics: f32,
+    /// Procedural terrain micro-relief & grass/cliff bump strength (`0.0..=1.5`), per-pack independent.
+    pub terrain_relief: f32,
     /// Foliage / tree leaf wind sway multiplier (`0.0..=2.0`).
     pub foliage_wind: f32,
+    /// Real PNG texture assets discovered inside this shaderpack `.zip` and bound on GPU (`@binding(4..6)`).
+    pub has_real_cloud_tex: bool,
+    pub has_real_water_tex: bool,
+    pub water_tex_is_normal: bool,
+    pub has_real_galaxy_tex: bool,
     /// Weather system mode (Clear / Rain / Storm / Snow).
     pub weather: McWeatherKind,
     /// Weather intensity (`0.0..=1.0`).
@@ -645,7 +679,12 @@ impl McShaderpackConfig {
             water_wave_amp: 1.0,
             water_wave_speed: 1.0,
             water_caustics: 0.0,
+            terrain_relief: 0.50,
             foliage_wind: 0.0,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.0,
             has_milkyway: false,
@@ -725,7 +764,12 @@ impl McShaderpackConfig {
             water_wave_amp: 1.0,
             water_wave_speed: 1.0,
             water_caustics: 0.95,
+            terrain_relief: 0.50,
             foliage_wind: 1.0,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
             has_milkyway: false,
@@ -803,7 +847,12 @@ impl McShaderpackConfig {
             water_wave_amp: 0.82,
             water_wave_speed: 0.90,
             water_caustics: 0.85,
+            terrain_relief: 0.50,
             foliage_wind: 1.0,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
             has_milkyway: false,
@@ -881,7 +930,12 @@ impl McShaderpackConfig {
             water_wave_amp: 1.05,
             water_wave_speed: 1.05,
             water_caustics: 1.25,
+            terrain_relief: 0.50,
             foliage_wind: 0.9,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
             has_milkyway: true,
@@ -959,7 +1013,12 @@ impl McShaderpackConfig {
             water_wave_amp: 1.18,
             water_wave_speed: 1.10,
             water_caustics: 1.35,
+            terrain_relief: 0.50,
             foliage_wind: 1.05,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
             has_milkyway: true,
@@ -1037,7 +1096,12 @@ impl McShaderpackConfig {
             water_wave_amp: 1.35,
             water_wave_speed: 1.25,
             water_caustics: 1.15,
+            terrain_relief: 0.50,
             foliage_wind: 1.25,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
             has_milkyway: false,
@@ -1115,7 +1179,12 @@ impl McShaderpackConfig {
             water_wave_amp: 0.90,
             water_wave_speed: 0.95,
             water_caustics: 1.45,
+            terrain_relief: 0.50,
             foliage_wind: 1.15,
+            has_real_cloud_tex: false,
+            has_real_water_tex: false,
+            water_tex_is_normal: false,
+            has_real_galaxy_tex: false,
             weather: McWeatherKind::Clear,
             weather_intensity: 0.65,
             has_milkyway: false,
@@ -1184,6 +1253,7 @@ impl McShaderpackConfig {
         self.water_wave_amp = finite(self.water_wave_amp, 1.0).clamp(0.2, 2.4);
         self.water_wave_speed = finite(self.water_wave_speed, 1.0).clamp(0.2, 2.6);
         self.water_caustics = finite(self.water_caustics, 1.0).clamp(0.0, 2.5);
+        self.terrain_relief = finite(self.terrain_relief, 0.50).clamp(0.0, 1.5);
         self.foliage_wind = finite(self.foliage_wind, 1.0).clamp(0.0, 2.0);
         self.weather_intensity = finite(self.weather_intensity, 0.70).clamp(0.0, 1.0);
         self.shadow_softness = finite(self.shadow_softness, 1.50).clamp(0.55, 3.0);
@@ -2191,6 +2261,37 @@ impl McShaderpackConfig {
             self.tonemap = McTonemapMode::Aces;
         }
 
+        // =====================================================================
+        // 7. REAL EMBEDDED PNG TEXTURES (cloud, water normal/height, galaxy) & MC BIOMES
+        // =====================================================================
+        let mut tex_names: Vec<String> = Vec::new();
+        if let Some((path, _)) = ip.cloud_texture_png() {
+            self.has_real_cloud_tex = true;
+            tex_names.push(path.rsplit('/').next().unwrap_or(path).to_string());
+        }
+        if let Some((path, _, is_norm)) = ip.water_texture_png() {
+            self.has_real_water_tex = true;
+            self.water_tex_is_normal = is_norm;
+            let short = path.rsplit('/').next().unwrap_or(path).to_string();
+            if !tex_names.contains(&short) {
+                tex_names.push(short);
+            }
+        }
+        if let Some((path, _)) = ip.galaxy_texture_png() {
+            self.has_real_galaxy_tex = true;
+            self.has_milkyway = true;
+            tex_names.push(path.rsplit('/').next().unwrap_or(path).to_string());
+        }
+        if !tex_names.is_empty() {
+            self.parsed_features
+                .push(format!("真实贴图({})", tex_names.join("+")));
+        }
+        if parse_f32(&["AIR_FOG_RAYLEIGH_R_SNOWY", "AIR_FOG_RAYLEIGH_R_ARID", "WEATHER_SR"]).is_some()
+            || ip.files.values().any(|t| t.contains("isSnowy") || t.contains("isDesert") || t.contains("biome"))
+        {
+            self.parsed_features.push("群系气候映射".into());
+        }
+
         if !self.parse_warnings.is_empty() {
             log::warn!(
                 "Shaderpack '{}' parsed with warnings: {}",
@@ -2204,6 +2305,9 @@ impl McShaderpackConfig {
                 self.parsed_features.join(", ")
             );
         }
+        // Align initial 18 "核心画面" sliders to the exact same neutral midpoint defaults across
+        // all shaderpacks so switching packs out of the box compares them apples-to-apples.
+        McCoreVisualControls::default().apply_to_pack(self);
         self.sanitize();
     }
 
@@ -2334,15 +2438,13 @@ impl McShaderpackStore {
 
     pub fn reset_env(&mut self) {
         self.env = McEnvironmentState::default();
-        self.apply_shared_core_to_all();
     }
 
-    /// Keep all loaded shaderpacks aligned to the exact same "核心画面" slider baseline
-    /// so switching packs compares their real GLSL sky/cloud/water/star/shadow traits fairly.
-    pub fn apply_shared_core_to_all(&mut self) {
-        let core = self.env.core;
+    /// Initialize all loaded shaderpacks to the exact same neutral midpoint "核心画面" defaults.
+    pub fn apply_default_core_to_all(&mut self) {
+        let def = McCoreVisualControls::default();
         for p in &mut self.packs {
-            core.apply_to_pack(p);
+            def.apply_to_pack(p);
         }
     }
 
@@ -2372,33 +2474,42 @@ impl McShaderpackStore {
         self.active_index
     }
 
+    /// Switch active shaderpack WITHOUT overwriting any pack's independent slider edits.
     pub fn select_index(&mut self, index: usize) -> &McShaderpackConfig {
         if index < self.packs.len() {
             self.active_index = index;
-            self.sync_active_iris();
         }
         self.active()
     }
 
-    /// Pull the currently selected real Iris pack's options into the live `McShaderpackConfig`,
-    /// then re-apply the shared "核心画面" slider baseline so switching packs never jumps slider values.
+    /// Re-sync the currently active real Iris pack's GLSL options/profile into `McShaderpackConfig`,
+    /// preserving the active pack's own user-tuned core visual sliders while updating its GLSL traits.
     pub fn sync_active_iris(&mut self) {
-        let core = self.env.core;
         let Some(p) = self.packs.get_mut(self.active_index) else {
             return;
         };
+        let prev_core = McCoreVisualControls::from_pack(p);
         if let Some(ip) = self.iris_packs.get(&p.id) {
             p.sync_from_iris(ip);
         }
-        core.apply_to_pack(p);
+        prev_core.apply_to_pack(p);
     }
 
+    /// Reset ONLY the currently active shaderpack back to its real GLSL defaults + neutral core defaults
+    /// (without touching the other shaderpacks' independent settings!).
     pub fn reset_active(&mut self) {
         let id = self.active().id.clone();
         if id == "off" {
             *self.active_mut() = McShaderpackConfig::preset_off();
+            return;
+        }
+        if let Some(ip) = self.iris_packs.get(&id).cloned() {
+            if let Some(p) = self.packs.get_mut(self.active_index) {
+                p.sync_from_iris(&ip);
+            }
         } else {
-            self.reload_external();
+            let def = McCoreVisualControls::default();
+            def.apply_to_pack(self.active_mut());
         }
     }
 
@@ -2406,10 +2517,10 @@ impl McShaderpackStore {
         &self.packs
     }
 
+    /// Cycle to the next shaderpack WITHOUT overwriting any pack's independent slider edits.
     pub fn cycle_next(&mut self) -> &McShaderpackConfig {
         if !self.packs.is_empty() {
             self.active_index = (self.active_index + 1) % self.packs.len();
-            self.sync_active_iris();
         }
         self.active()
     }
@@ -2482,7 +2593,7 @@ impl McShaderpackStore {
         }
         self.packs = packs;
         self.iris_packs = iris_packs;
-        self.apply_shared_core_to_all();
+        self.apply_default_core_to_all();
         self.active_index = self
             .packs
             .iter()
@@ -3129,22 +3240,36 @@ mod tests {
     }
 
     #[test]
-    fn shared_core_visual_controls_stay_identical_across_pack_switches() {
+    fn core_visual_controls_default_equal_and_edit_independently_per_pack() {
         let dir = Path::new(r"F:\Vera20k3DAssets\shaderpacks");
         if !dir.is_dir() {
             return;
         }
         let mut store = McShaderpackStore::new(vec![dir.to_path_buf()]);
         assert!(store.packs().len() > 2);
-        store.env_mut().core.exposure = 1.33;
-        store.env_mut().core.cloud_density = 0.72;
-        store.env_mut().core.fog_density = 0.14;
-        store.apply_shared_core_to_all();
+        let def = McCoreVisualControls::default();
+        // 1. Out of the box, EVERY shaderpack starts with identical neutral midpoint core sliders!
         for idx in 1..store.packs().len() {
             let p = store.select_index(idx);
-            assert!((p.exposure - 1.33).abs() < 1e-4, "{} exposure diverged", p.display_name);
-            assert!((p.cloud_density - 0.72).abs() < 1e-4, "{} cloud_density diverged", p.display_name);
-            assert!((p.fog_density - 0.14).abs() < 1e-4, "{} fog_density diverged", p.display_name);
+            assert!((p.exposure - def.exposure).abs() < 1e-4, "{} exposure default mismatch", p.display_name);
+            assert!((p.cloud_density - def.cloud_density).abs() < 1e-4, "{} cloud_density default mismatch", p.display_name);
+            assert!((p.terrain_relief - def.terrain_relief).abs() < 1e-4, "{} terrain_relief default mismatch", p.display_name);
+            assert!((p.fog_density - def.fog_density).abs() < 1e-4, "{} fog_density default mismatch", p.display_name);
+            assert!(p.has_real_cloud_tex, "{} should detect real embedded cloud/noise PNG", p.display_name);
+            assert!(p.has_real_water_tex, "{} should detect real embedded water/noise PNG", p.display_name);
         }
+        // 2. Editing pack 1 modifies ONLY pack 1; pack 2 keeps its untouched default, and returning to pack 1 remembers pack 1's edit!
+        store.select_index(1);
+        store.active_mut().exposure = 1.48;
+        store.active_mut().cloud_density = 0.82;
+        store.active_mut().terrain_relief = 1.15;
+        let p2 = store.select_index(2);
+        assert!((p2.exposure - def.exposure).abs() < 1e-4, "editing pack 1 must NOT alter pack 2");
+        assert!((p2.cloud_density - def.cloud_density).abs() < 1e-4);
+        assert!((p2.terrain_relief - def.terrain_relief).abs() < 1e-4);
+        let p1_again = store.select_index(1);
+        assert!((p1_again.exposure - 1.48).abs() < 1e-4, "switching back must preserve pack 1's own edits");
+        assert!((p1_again.cloud_density - 0.82).abs() < 1e-4);
+        assert!((p1_again.terrain_relief - 1.15).abs() < 1e-4);
     }
 }

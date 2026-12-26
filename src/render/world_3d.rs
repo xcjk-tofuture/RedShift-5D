@@ -172,11 +172,15 @@ impl Camera3DUniform {
             pack.nebula_hue,
             pack.aurora_hue,
         ];
+        let tex_flags = u32::from(pack.has_real_cloud_tex)
+            | (u32::from(pack.has_real_water_tex) << 1)
+            | (u32::from(pack.water_tex_is_normal) << 2)
+            | (u32::from(pack.has_real_galaxy_tex) << 3);
         self.mc_pack_ambient = [
             pack.ambient_day_rgb[0],
             pack.ambient_day_rgb[1],
             pack.ambient_day_rgb[2],
-            0.0,
+            tex_flags as f32,
         ];
     }
 }
@@ -874,138 +878,221 @@ fn build_procedural_boulder_mesh(
     variant: u8,
     theater_code: u8,
 ) -> GpuTexturedMesh {
-    const SEGS_U: usize = 16;
-    const SEGS_V: usize = 8;
+    // Low, compact, plane-carved angular rock cluster (main faceted boulder + 1-2 embedded pebbles).
+    // Uses an icosahedral topology + triplanar UVs so there is ZERO polar pinch crease on top!
+    fn append_faceted_rock(
+        verts: &mut Vec<MeshVertex>,
+        indices: &mut Vec<u32>,
+        min_b: &mut Vec3,
+        max_b: &mut Vec3,
+        offset: Vec3,
+        rx: f32,
+        ry: f32,
+        rz: f32,
+        seed: f32,
+    ) {
+        let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
+        let raw_v = [
+            Vec3::new(-1.0, phi, 0.0),
+            Vec3::new(1.0, phi, 0.0),
+            Vec3::new(-1.0, -phi, 0.0),
+            Vec3::new(1.0, -phi, 0.0),
+            Vec3::new(0.0, -1.0, phi),
+            Vec3::new(0.0, 1.0, phi),
+            Vec3::new(0.0, -1.0, -phi),
+            Vec3::new(0.0, 1.0, -phi),
+            Vec3::new(phi, 0.0, -1.0),
+            Vec3::new(phi, 0.0, 1.0),
+            Vec3::new(-phi, 0.0, -1.0),
+            Vec3::new(-phi, 0.0, 1.0),
+        ];
+        let mut pts: Vec<Vec3> = raw_v.iter().map(|v| v.normalize()).collect();
+        let mut tris: Vec<[usize; 3]> = vec![
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ];
+        // 1x midpoint subdivision -> 80 crisp rock triangles (zero poles, uniform facet density!)
+        let mut mid_cache: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut next_tris = Vec::with_capacity(tris.len() * 4);
+        let mut get_mid = |a: usize, b: usize, pts: &mut Vec<Vec3>| -> usize {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = mid_cache.get(&key) {
+                return idx;
+            }
+            let m = (pts[a] + pts[b]).normalize();
+            let idx = pts.len();
+            pts.push(m);
+            mid_cache.insert(key, idx);
+            idx
+        };
+        for [a, b, c] in tris {
+            let ab = get_mid(a, b, &mut pts);
+            let bc = get_mid(b, c, &mut pts);
+            let ca = get_mid(c, a, &mut pts);
+            next_tris.push([a, ab, ca]);
+            next_tris.push([b, bc, ab]);
+            next_tris.push([c, ca, bc]);
+            next_tris.push([ab, bc, ca]);
+        }
+        tris = next_tris;
+
+        // 8 deterministic inclined rock cleavage planes carving realistic flat stone facets
+        let mut planes: [(Vec3, f32); 8] = [(Vec3::Y, 1.0); 8];
+        for (i, slot) in planes.iter_mut().enumerate() {
+            let fi = i as f32;
+            let yaw = fi * 2.39996 + seed * 1.13;
+            let elev = if i == 0 {
+                0.78 // slightly tilted flat weathered top slab
+            } else {
+                0.15 + ((fi * 0.37 + seed * 0.21).sin() * 0.5 + 0.5) * 0.58
+            };
+            let pn = Vec3::new(yaw.cos() * (1.0 - elev * elev).sqrt(), elev, yaw.sin() * (1.0 - elev * elev).sqrt()).normalize();
+            let pd = 0.64 + ((fi * 1.91 + seed * 0.73).cos() * 0.5 + 0.5) * 0.22;
+            *slot = (pn, pd);
+        }
+
+        // Sculpt each vertex: clip against cleavage planes + subtle rock grit + ground seating
+        let mut sculpted = Vec::with_capacity(pts.len());
+        for dir in &pts {
+            let mut p = *dir;
+            for (pn, pd) in &planes {
+                let d = p.dot(*pn);
+                if d > *pd {
+                    p -= *pn * (d - *pd) * 0.86;
+                }
+            }
+            let chip = (cliff_noise2(p.x * 3.8 + seed, p.z * 3.8 - seed * 0.6 + p.y * 2.1) - 0.5) * 0.12;
+            p *= 1.0 + chip;
+
+            // Seat lower half firmly into the ground so boulders never look perched like eggs/volcanoes
+            let x = p.x * rx * (if p.y < 0.0 { 1.06 } else { 1.0 });
+            let z = p.z * rz * (if p.y < 0.0 { 1.06 } else { 1.0 });
+            let y = if p.y < -0.18 {
+                -0.045
+            } else {
+                ((p.y + 0.18) / 1.18).powf(0.86) * ry - 0.035
+            };
+            let wp = Vec3::new(x, y, z) + offset;
+            *min_b = min_b.min(wp);
+            *max_b = max_b.max(wp);
+            sculpted.push(wp);
+        }
+
+        // Compute smooth vertex normals for gentle 25% bevel blending against crisp 75% face normals
+        let mut smooth_n = vec![Vec3::ZERO; sculpted.len()];
+        for &[a, b, c] in &tris {
+            let pa = sculpted[a];
+            let pb = sculpted[b];
+            let pc = sculpted[c];
+            let ctr = (pa + pb + pc) * (1.0 / 3.0) - offset;
+            let mut fn_v = (pb - pa).cross(pc - pa);
+            if fn_v.dot(ctr + Vec3::Y * 0.05) < 0.0 {
+                fn_v = -fn_v;
+            }
+            smooth_n[a] += fn_v;
+            smooth_n[b] += fn_v;
+            smooth_n[c] += fn_v;
+        }
+        for n in &mut smooth_n {
+            *n = n.normalize_or(Vec3::Y);
+        }
+
+        // Emit crisp faceted triangles with seam-free triplanar UVs (zero polar pinch!)
+        for &[a, b, c] in &tris {
+            let pa = sculpted[a];
+            let pb = sculpted[b];
+            let pc = sculpted[c];
+            // Skip degenerate underground bottom cap faces
+            if pa.y <= -0.042 && pb.y <= -0.042 && pc.y <= -0.042 {
+                continue;
+            }
+            let ctr = (pa + pb + pc) * (1.0 / 3.0) - offset;
+            let mut fn_v = (pb - pa).cross(pc - pa);
+            let flip = fn_v.dot(ctr + Vec3::Y * 0.05) < 0.0;
+            if flip {
+                fn_v = -fn_v;
+            }
+            let face_n = fn_v.normalize_or(Vec3::Y);
+            let tri_idx = if flip { [a, c, b] } else { [a, b, c] };
+            let abs_n = face_n.abs();
+            let base_v = verts.len() as u32;
+            for vi in tri_idx {
+                let p = sculpted[vi];
+                let lp = p - offset;
+                let n = (face_n * 0.74 + smooth_n[vi] * 0.26).normalize_or(face_n);
+                // Triplanar UV projection: completely eliminates top crown pinch creases!
+                let uv = if abs_n.y >= abs_n.x && abs_n.y >= abs_n.z {
+                    [(lp.x * 1.55 + 0.5).rem_euclid(1.0), (lp.z * 1.55 + 0.5).rem_euclid(1.0)]
+                } else if abs_n.x >= abs_n.z {
+                    [(lp.z * 1.55 + 0.5).rem_euclid(1.0), (1.0 - (lp.y / ry.max(0.08)) * 0.85).clamp(0.02, 0.98)]
+                } else {
+                    [(lp.x * 1.55 + 0.5).rem_euclid(1.0), (1.0 - (lp.y / ry.max(0.08)) * 0.85).clamp(0.02, 0.98)]
+                };
+                verts.push(MeshVertex {
+                    pos: p.to_array(),
+                    normal: n.to_array(),
+                    uv,
+                });
+            }
+            indices.extend_from_slice(&[base_v, base_v + 1, base_v + 2]);
+        }
+    }
+
     let seed = f32::from(variant) * 19.37 + 3.1;
-    let (base_rx, base_rz, peak_h, crown_flat, skew_x, skew_z) = match variant % 4 {
-        0 => (0.43f32, 0.38f32, 0.54f32, 0.72f32, 0.06f32, -0.04f32),
-        1 => (0.35, 0.31, 0.68, 0.62, -0.05, 0.04),
-        2 => (0.47, 0.41, 0.44, 0.80, 0.04, 0.06),
-        _ => (0.40, 0.36, 0.58, 0.68, -0.06, -0.05),
+    // Much lower & tighter natural ground boulder proportions (height ~0.16..0.23, radius ~0.24..0.31)
+    let (rx, ry, rz, pebbles): (f32, f32, f32, &[(f32, f32, f32, f32, f32)]) = match variant % 4 {
+        0 => (0.28, 0.19, 0.23, &[(0.23, -0.14, 0.11, 0.08, 0.10)]),
+        1 => (0.25, 0.22, 0.22, &[(-0.21, 0.13, 0.10, 0.09, 0.09), (0.19, 0.16, 0.08, 0.06, 0.07)]),
+        2 => (0.31, 0.16, 0.25, &[(-0.24, -0.15, 0.12, 0.07, 0.10)]),
+        _ => (0.26, 0.20, 0.24, &[(0.20, 0.15, 0.10, 0.08, 0.09), (-0.18, -0.17, 0.08, 0.06, 0.08)]),
     };
 
-    // Sculpt 3D vertices on a seated dome (v=0 crown -> v=SEGS_V grounded skirt at y=-0.05)
-    let mut grid = [[Vec3::ZERO; SEGS_U + 1]; SEGS_V + 1];
+    let mut verts = Vec::with_capacity(420);
+    let mut indices = Vec::with_capacity(420);
     let mut min_b = Vec3::splat(f32::INFINITY);
     let mut max_b = Vec3::splat(f32::NEG_INFINITY);
 
-    for iv in 0..=SEGS_V {
-        let vt = iv as f32 / SEGS_V as f32; // 0 = crown, 1 = seated base skirt
-        let phi = vt * std::f32::consts::FRAC_PI_2;
-        let ring_r = phi.sin().powf(0.82);
-        let base_y = if iv == SEGS_V {
-            -0.055
-        } else {
-            phi.cos().powf(crown_flat) * peak_h
-        };
-        for iu in 0..=SEGS_U {
-            let ut = (iu % SEGS_U) as f32 / SEGS_U as f32;
-            let theta = ut * std::f32::consts::TAU;
-            let ca = theta.cos();
-            let sa = theta.sin();
-            let ux = ca * ring_r;
-            let uz = sa * ring_r;
-
-            // Multi-scale chiseled rock planes + sharp ridges (periodic cleanly across seam via unit circle coords!)
-            let n1 = cliff_noise2(ux * 2.6 + seed, uz * 2.6 - seed * 0.7 + vt * 1.9);
-            let n2 = cliff_noise2(ux * 5.4 - seed * 1.3 + vt * 2.4, uz * 5.4 + seed * 0.9);
-            let facet = 1.0 - (n1 * 2.0 - 1.0).abs();
-            let chip = (n2 - 0.5) * 0.24;
-            let rad_mul = 0.78 + facet * 0.34 + chip;
-
-            let x = ux * base_rx * rad_mul + skew_x * (1.0 - vt);
-            let z = uz * base_rz * rad_mul + skew_z * (1.0 - vt);
-            let y_crag = if iv == SEGS_V {
-                0.0
-            } else {
-                (facet - 0.5) * 0.14 * peak_h + chip * 0.12 * peak_h
-            };
-            let y = (base_y + y_crag).max(if iv == SEGS_V { -0.06 } else { 0.01 });
-            let p = Vec3::new(x, y, z);
-            grid[iv][iu] = p;
-            min_b = min_b.min(p);
-            max_b = max_b.max(p);
-        }
+    append_faceted_rock(&mut verts, &mut indices, &mut min_b, &mut max_b, Vec3::ZERO, rx, ry, rz, seed);
+    for (pi, &(ox, oz, prx, pry, prz)) in pebbles.iter().enumerate() {
+        append_faceted_rock(
+            &mut verts,
+            &mut indices,
+            &mut min_b,
+            &mut max_b,
+            Vec3::new(ox, 0.0, oz),
+            prx,
+            pry,
+            prz,
+            seed + (pi as f32 + 1.0) * 7.41,
+        );
     }
 
-    // Accumulate area-weighted outward normals (merging seam iu=0 and iu=SEGS_U cleanly)
-    let mut norms = [[Vec3::ZERO; SEGS_U + 1]; SEGS_V + 1];
-    for iv in 0..SEGS_V {
-        for iu in 0..SEGS_U {
-            let p00 = grid[iv][iu];
-            let p10 = grid[iv][iu + 1];
-            let p01 = grid[iv + 1][iu];
-            let p11 = grid[iv + 1][iu + 1];
-            let c = (p00 + p10 + p01 + p11) * 0.25;
-            let out_hint = Vec3::new(c.x, c.y.max(0.1), c.z);
-            let mut n1 = (p10 - p00).cross(p11 - p00);
-            if n1.dot(out_hint) < 0.0 {
-                n1 = -n1;
-            }
-            let mut n2 = (p11 - p00).cross(p01 - p00);
-            if n2.dot(out_hint) < 0.0 {
-                n2 = -n2;
-            }
-            norms[iv][iu] += n1 + n2;
-            norms[iv][iu + 1] += n1;
-            norms[iv + 1][iu + 1] += n1 + n2;
-            norms[iv + 1][iu] += n2;
-        }
-    }
-    for iv in 0..=SEGS_V {
-        let seam = norms[iv][0] + norms[iv][SEGS_U];
-        norms[iv][0] = seam;
-        norms[iv][SEGS_U] = seam;
-    }
-
-    let mut verts = Vec::with_capacity((SEGS_V + 1) * (SEGS_U + 1));
-    let mut indices: Vec<u32> = Vec::with_capacity(SEGS_V * SEGS_U * 6);
-    for iv in 0..=SEGS_V {
-        let vt = iv as f32 / SEGS_V as f32;
-        for iu in 0..=SEGS_U {
-            let ut = iu as f32 / SEGS_U as f32;
-            let n = norms[iv][iu].normalize_or(Vec3::Y);
-            verts.push(MeshVertex {
-                pos: grid[iv][iu].to_array(),
-                normal: n.to_array(),
-                uv: [ut, vt],
-            });
-        }
-    }
-    let stride = (SEGS_U + 1) as u32;
-    for iv in 0..SEGS_V as u32 {
-        for iu in 0..SEGS_U as u32 {
-            let a = iv * stride + iu;
-            let b = a + 1;
-            let c = a + stride;
-            let d = c + 1;
-            indices.extend_from_slice(&[a, c, d, a, d, b]);
-        }
-    }
-
-    // Generate 128x128 theater-authentic procedural chiseled rock texture with crevices & base AO
+    // Generate crisp 128x128 seamlessly tileable rock grain + fracture texture
     const TEX_SZ: usize = 128;
-    let (hi_c, mid_c, lo_c, snow_cap) = match theater_code {
-        1 => ([142.0f32, 152.0, 168.0], [78.0, 88.0, 102.0], [28.0, 34.0, 44.0], true),
-        2 => ([188.0, 138.0, 84.0], [126.0, 84.0, 48.0], [46.0, 30.0, 18.0], false),
-        3 => ([120.0, 124.0, 130.0], [70.0, 74.0, 80.0], [26.0, 28.0, 34.0], false),
-        _ => ([150.0, 88.0, 56.0], [92.0, 54.0, 38.0], [34.0, 20.0, 16.0], false),
+    let (hi_c, mid_c, lo_c, snow_dust) = match theater_code {
+        1 => ([152.0f32, 160.0, 174.0], [92.0, 100.0, 114.0], [42.0, 48.0, 58.0], true),
+        2 => ([192.0, 148.0, 98.0], [136.0, 96.0, 58.0], [64.0, 44.0, 28.0], false),
+        3 => ([134.0, 138.0, 144.0], [84.0, 88.0, 94.0], [38.0, 40.0, 46.0], false),
+        _ => ([142.0, 126.0, 108.0], [96.0, 82.0, 68.0], [44.0, 36.0, 30.0], false),
     };
     let mut rgba = vec![0u8; TEX_SZ * TEX_SZ * 4];
     for py in 0..TEX_SZ {
-        let v = py as f32 / (TEX_SZ - 1) as f32; // 0 = crown, 1 = base
+        let v = py as f32 / TEX_SZ as f32;
         for px in 0..TEX_SZ {
-            let u = px as f32 / (TEX_SZ - 1) as f32;
-            let ang = u * std::f32::consts::TAU;
-            let sx = ang.cos() * 2.2 + seed * 0.3;
-            let sz = ang.sin() * 2.2 - seed * 0.4;
-            let macro_n = cliff_noise2(sx * 1.4 + v * 3.1, sz * 1.4 - v * 2.2);
-            let crack = (cliff_noise2(sx * 3.6 + v * 5.2, sz * 3.6 + v * 3.4) * 2.0 - 1.0).abs();
-            let crack_ao = (crack / 0.24).clamp(0.32, 1.0);
-            let grit = cliff_noise2(sx * 11.0 + v * 14.0, sz * 11.0 - v * 9.0);
-            let t_shade = (macro_n * 0.72 + grit * 0.28).clamp(0.0, 1.0);
-            // Smooth base contact AO so boulder skirt anchors cleanly into the ground
-            let base_ao = 1.0 - 0.36 * ((v - 0.68) / 0.32).clamp(0.0, 1.0);
+            let u = px as f32 / TEX_SZ as f32;
+            // Periodic torus-sampled noise so triplanar UVs tile seamlessly with zero edges
+            let au = u * std::f32::consts::TAU;
+            let av = v * std::f32::consts::TAU;
+            let nx = au.cos() * 1.7 + av.sin() * 0.9 + seed * 0.25;
+            let nz = au.sin() * 1.7 + av.cos() * 0.9 - seed * 0.35;
+            let macro_n = cliff_noise2(nx * 1.8, nz * 1.8);
+            let crack = (cliff_noise2(nx * 4.4 + 2.3, nz * 4.4 - 1.7) * 2.0 - 1.0).abs();
+            let crack_ao = (crack / 0.20).clamp(0.45, 1.0);
+            let speck = cliff_noise2(nx * 13.0, nz * 13.0);
+            let t_shade = (macro_n * 0.65 + speck * 0.35).clamp(0.0, 1.0);
+            let base_ao = 1.0 - 0.24 * ((v - 0.72) / 0.28).clamp(0.0, 1.0);
             let mut rgb = [0.0f32; 3];
             for ch in 0..3 {
                 let c = if t_shade < 0.45 {
@@ -1017,11 +1104,11 @@ fn build_procedural_boulder_mesh(
                 };
                 rgb[ch] = c * crack_ao * base_ao;
             }
-            if snow_cap {
-                let cap = ((0.30 - v + (macro_n - 0.5) * 0.14) / 0.16).clamp(0.0, 1.0);
-                rgb[0] = rgb[0] * (1.0 - cap) + 216.0 * cap;
-                rgb[1] = rgb[1] * (1.0 - cap) + 226.0 * cap;
-                rgb[2] = rgb[2] * (1.0 - cap) + 238.0 * cap;
+            if snow_dust {
+                let frost = ((0.38 - v + (macro_n - 0.5) * 0.22) / 0.24).clamp(0.0, 1.0) * 0.65;
+                rgb[0] = rgb[0] * (1.0 - frost) + 216.0 * frost;
+                rgb[1] = rgb[1] * (1.0 - frost) + 226.0 * frost;
+                rgb[2] = rgb[2] * (1.0 - frost) + 238.0 * frost;
             }
             let idx = (py * TEX_SZ + px) * 4;
             rgba[idx] = rgb[0].clamp(0.0, 255.0) as u8;
@@ -1049,7 +1136,7 @@ fn build_procedural_boulder_mesh(
             index_count: indices.len() as u32,
             texture,
         }],
-        max_local_y: max_b.y.max(0.25),
+        max_local_y: max_b.y.max(0.14),
         local_bounds: (min_b.to_array(), max_b.to_array()),
     }
 }
@@ -1404,6 +1491,150 @@ impl WaterField {
     }
 }
 
+fn create_cam_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    cam_buf: &wgpu::Buffer,
+    fog_view: &wgpu::TextureView,
+    fog_sampler: &wgpu::Sampler,
+    border_view: &wgpu::TextureView,
+    pack_cloud_view: &wgpu::TextureView,
+    pack_water_view: &wgpu::TextureView,
+    pack_galaxy_view: &wgpu::TextureView,
+    pack_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cam_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(fog_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(fog_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(border_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(pack_cloud_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(pack_water_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(pack_galaxy_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(pack_sampler),
+            },
+        ],
+    })
+}
+
+fn create_solid_rgba_tex_1x1(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: [u8; 4],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn decode_pack_png_tex(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    png_bytes: &[u8],
+) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+    let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        img.as_raw(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    Some((tex, view))
+}
+
 struct WaterReflection {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
@@ -1419,6 +1650,10 @@ impl WaterReflection {
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
         border_biome: &wgpu::TextureView,
+        pack_cloud: &wgpu::TextureView,
+        pack_water: &wgpu::TextureView,
+        pack_galaxy: &wgpu::TextureView,
+        pack_sampler: &wgpu::Sampler,
     ) -> Self {
         use wgpu::*;
         let target = |format| {
@@ -1445,28 +1680,19 @@ impl WaterReflection {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("water camera"),
+        let group = create_cam_bind_group(
+            device,
             layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(fog),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(fog_sampler),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(border_biome),
-                },
-            ],
-        });
+            "water camera",
+            &camera,
+            fog,
+            fog_sampler,
+            border_biome,
+            pack_cloud,
+            pack_water,
+            pack_galaxy,
+            pack_sampler,
+        );
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -1912,6 +2138,10 @@ impl SunShadow {
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
         border_biome: &wgpu::TextureView,
+        pack_cloud: &wgpu::TextureView,
+        pack_water: &wgpu::TextureView,
+        pack_galaxy: &wgpu::TextureView,
+        pack_sampler: &wgpu::Sampler,
     ) -> Self {
         use wgpu::*;
         // One reusable 2048px depth target for crisp grounded + airborne shadows.
@@ -1945,28 +2175,19 @@ impl SunShadow {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let caster = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("sun caster camera"),
-            layout: cam_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(fog),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(fog_sampler),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::TextureView(border_biome),
-                },
-            ],
-        });
+        let caster = create_cam_bind_group(
+            device,
+            cam_layout,
+            "sun caster camera",
+            &camera,
+            fog,
+            fog_sampler,
+            border_biome,
+            pack_cloud,
+            pack_water,
+            pack_galaxy,
+            pack_sampler,
+        );
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("sun receiver layout"),
             entries: &[
@@ -2168,6 +2389,14 @@ pub struct World3DRenderer {
     border_texture: wgpu::Texture,
     border_view: wgpu::TextureView,
     fog_sampler: wgpu::Sampler,
+    pack_cloud_tex: wgpu::Texture,
+    pack_cloud_view: wgpu::TextureView,
+    pack_water_tex: wgpu::Texture,
+    pack_water_view: wgpu::TextureView,
+    pack_galaxy_tex: wgpu::Texture,
+    pack_galaxy_view: wgpu::TextureView,
+    pack_tex_sampler: wgpu::Sampler,
+    loaded_pack_tex_id: String,
     fog_tex_dims: (u32, u32),
     fog_bytes: Vec<u8>,
     border_bytes: Vec<u8>,
@@ -2358,6 +2587,42 @@ impl World3DRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -2474,72 +2739,74 @@ impl World3DRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world_3d_cam_bg"),
-            layout: &cam_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: cam_buffer.as_entire_binding(),
+        let make_1x1 = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&border_view),
-                },
-            ],
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (pack_cloud_tex, pack_cloud_view) = make_1x1("mc_pack_cloud_1x1");
+        let (pack_water_tex, pack_water_view) = make_1x1("mc_pack_water_1x1");
+        let (pack_galaxy_tex, pack_galaxy_view) = make_1x1("mc_pack_galaxy_1x1");
+        let pack_tex_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world_3d_pack_tex_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
-        let vm_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world_3d_vm_cam_bg"),
-            layout: &cam_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: vm_cam_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&border_view),
-                },
-            ],
-        });
-        let hud_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world_3d_hud_cam_bg"),
-            layout: &cam_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: hud_cam_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&border_view),
-                },
-            ],
-        });
+        let cam_bind_group = create_cam_bind_group(
+            device,
+            &cam_bgl,
+            "world_3d_cam_bg",
+            &cam_buffer,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
+        let vm_cam_bind_group = create_cam_bind_group(
+            device,
+            &cam_bgl,
+            "world_3d_vm_cam_bg",
+            &vm_cam_buffer,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
+        let hud_cam_bind_group = create_cam_bind_group(
+            device,
+            &cam_bgl,
+            "world_3d_hud_cam_bg",
+            &hud_cam_buffer,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
 
         let depth_stencil = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
@@ -2549,8 +2816,30 @@ impl World3DRenderer {
             bias: wgpu::DepthBiasState::default(),
         });
 
-        let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler, &border_view);
-        let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler, &border_view);
+        let reflection = WaterReflection::new(
+            device,
+            surface_format,
+            &cam_bgl,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
+        let shadows = SunShadow::new(
+            device,
+            &cam_bgl,
+            &reflection,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
 
         // Shared layouts (models now receive real 2048px soft shadows via group 2!)
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3156,6 +3445,14 @@ impl World3DRenderer {
             border_texture,
             border_view,
             fog_sampler,
+            pack_cloud_tex,
+            pack_cloud_view,
+            pack_water_tex,
+            pack_water_view,
+            pack_galaxy_tex,
+            pack_galaxy_view,
+            pack_tex_sampler,
+            loaded_pack_tex_id: String::new(),
             fog_tex_dims: (1, 1),
             fog_bytes: Vec::new(),
             border_bytes: Vec::new(),
@@ -3240,7 +3537,144 @@ impl World3DRenderer {
                 );
             self.mc_shaderpacks
                 .set_roots(default_shaderpack_roots(self.custom_assets_root.as_deref()));
+            self.loaded_pack_tex_id.clear();
         }
+    }
+
+    fn rebuild_cam_bind_groups(&mut self, device: &wgpu::Device) {
+        self.cam_bind_group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "world_3d_cam_bg",
+            &self.cam_buffer,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.vm_cam_bind_group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "world_3d_vm_cam_bg",
+            &self.vm_cam_buffer,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.hud_cam_bind_group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "world_3d_hud_cam_bg",
+            &self._hud_cam_buffer,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.reflection.group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "water camera",
+            &self.reflection.camera,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.shadows.caster = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "sun caster camera",
+            &self.shadows.camera,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+    }
+
+    /// Decode and upload the currently active real `.zip` shaderpack's embedded PNG textures
+    /// (`t_pack_cloud`, `t_pack_water`, `t_pack_galaxy`) to GPU bindings `@group(0) @binding(4..6)`.
+    /// Runs only when the active shaderpack changes (zero steady-state per-frame overhead).
+    pub fn sync_mc_pack_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let active_id = self.mc_shaderpacks.active().id.clone();
+        if active_id == self.loaded_pack_tex_id {
+            return;
+        }
+        let mut cloud_loaded = None::<String>;
+        let mut water_loaded = None::<String>;
+        let mut galaxy_loaded = None::<String>;
+
+        if let Some(ip) = self.mc_shaderpacks.active_iris_pack() {
+            if let Some((path, png)) = ip.cloud_texture_png()
+                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_cloud", png)
+            {
+                self.pack_cloud_tex = tex;
+                self.pack_cloud_view = view;
+                cloud_loaded = Some(path.to_string());
+            } else {
+                let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_cloud_1x1", [128, 128, 128, 255]);
+                self.pack_cloud_tex = tex;
+                self.pack_cloud_view = view;
+            }
+            if let Some((path, png, _)) = ip.water_texture_png()
+                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_water", png)
+            {
+                self.pack_water_tex = tex;
+                self.pack_water_view = view;
+                water_loaded = Some(path.to_string());
+            } else {
+                let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_water_1x1", [128, 128, 128, 255]);
+                self.pack_water_tex = tex;
+                self.pack_water_view = view;
+            }
+            if let Some((path, png)) = ip.galaxy_texture_png()
+                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_galaxy", png)
+            {
+                self.pack_galaxy_tex = tex;
+                self.pack_galaxy_view = view;
+                galaxy_loaded = Some(path.to_string());
+            } else {
+                let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_galaxy_1x1", [0, 0, 0, 255]);
+                self.pack_galaxy_tex = tex;
+                self.pack_galaxy_view = view;
+            }
+        } else {
+            let (t1, v1) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_cloud_1x1", [128, 128, 128, 255]);
+            let (t2, v2) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_water_1x1", [128, 128, 128, 255]);
+            let (t3, v3) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_galaxy_1x1", [0, 0, 0, 255]);
+            self.pack_cloud_tex = t1;
+            self.pack_cloud_view = v1;
+            self.pack_water_tex = t2;
+            self.pack_water_view = v2;
+            self.pack_galaxy_tex = t3;
+            self.pack_galaxy_view = v3;
+        }
+        log::info!(
+            "Uploaded GPU pack textures for '{}': cloud={:?}, water={:?}, galaxy={:?}",
+            active_id,
+            cloud_loaded,
+            water_loaded,
+            galaxy_loaded
+        );
+        self.loaded_pack_tex_id = active_id;
+        self.rebuild_cam_bind_groups(device);
     }
 
     /// Share HVA transforms and remap metadata with the ordinary mesh. Use
@@ -3632,60 +4066,7 @@ impl World3DRenderer {
             self.border_view = self
                 .border_texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("world_3d_cam_bg"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.cam_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.border_view),
-                    },
-                ],
-            });
-            self.reflection.group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("world_3d_cam_bg"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.reflection.camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.border_view),
-                    },
-                ],
-            });
-            self.shadows.caster = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sun caster camera"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.shadows.camera.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.fog_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.fog_sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.border_view) },
-                ],
-            });
+            self.rebuild_cam_bind_groups(device);
             self.fog_tex_dims = (w, h);
             self.fog_shape = None;
         }
@@ -4438,6 +4819,7 @@ impl World3DRenderer {
         if vw == 0 || vh == 0 {
             return;
         }
+        self.sync_mc_pack_textures(device, queue);
 
         let frustum = Frustum3D::from_view_proj(Mat4::from_cols_array_2d(&camera.view_proj));
         let water_level = self.terrain_cache.as_ref().and_then(|cache|
@@ -9773,16 +10155,7 @@ mod tests {
                 wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
             );
             renderer.fog_view = renderer.fog_texture.create_view(&Default::default());
-            renderer.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("probe_island_cam_bg"),
-                layout: &renderer.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: renderer.cam_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&renderer.fog_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.fog_sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&renderer.border_view) },
-                ],
-            });
+            renderer.rebuild_cam_bind_groups(device);
             *renderer.active_mc_shaderpack_mut() = base_day.clone();
             {
                 let env = renderer.mc_env_mut();
@@ -10009,16 +10382,7 @@ mod tests {
                 wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
             );
             renderer.border_view = renderer.border_texture.create_view(&Default::default());
-            renderer.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("probe_urban_cam_bg"),
-                layout: &renderer.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: renderer.cam_buffer.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&renderer.fog_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.fog_sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&renderer.border_view) },
-                ],
-            });
+            renderer.rebuild_cam_bind_groups(device);
             let u_eye = Vec3::new(19.0, 7.5, 22.0);
             let u_target = Vec3::new(28.0, 0.2, 31.0);
             let u_view = Mat4::look_at_rh(u_eye, u_target, Vec3::Y);
@@ -10124,18 +10488,18 @@ mod tests {
             };
             n_cam.apply_pack_optics(&base_day);
             n_cam.water.eye = n_eye.extend(1.0).to_array();
-            // Emit authentic multi-forked high-voltage Tesla arcs + nuclear Cherenkov glow + over-water fireball
-            let tesla_c = Vec3::new(13.0, 1.35, 19.0);
-            for k in 0..3u64 {
+            // Emit compact fitted high-voltage Tesla arcs on NAPOWR + nuclear Cherenkov glow + over-water fireball
+            let tesla_c = Vec3::new(13.0, 1.05, 19.0);
+            for k in 0..2u64 {
                 let a = (k as f32) * 2.1;
                 crate::render::world_3d_fx::push_tesla_arc_cluster_3d(
                     &mut n_fx_add,
-                    tesla_c + Vec3::new(a.cos() * 0.45, -0.55, a.sin() * 0.45),
-                    tesla_c + Vec3::new((a + 1.2).cos() * 0.28, 0.35, (a + 1.2).sin() * 0.28),
-                    n_fwd, n_right, n_up, 100 + k * 37, 0.96, 1.15, true,
+                    tesla_c + Vec3::new(a.cos() * 0.24, -0.35, a.sin() * 0.24),
+                    tesla_c + Vec3::new((a + 1.2).cos() * 0.20, 0.20, (a + 1.2).sin() * 0.20),
+                    n_fwd, n_right, n_up, 100 + k * 37, 0.76, 0.58, true,
                 );
             }
-            n_cam.combat.add(n_target, tesla_c, tesla_c, [0.22, 0.74, 1.0], 5.6, 0.85);
+            n_cam.combat.add(n_target, tesla_c, tesla_c, [0.24, 0.76, 1.0], 3.5, 0.52);
             // Nuclear reactor emerald-cyan dynamic light (NO crude floating green orb!)
             let nuke_c = Vec3::new(19.0, 1.25, 19.0);
             n_cam.combat.add(n_target, nuke_c, nuke_c, [0.20, 1.0, 0.46], 6.0, 0.90);
@@ -10236,19 +10600,22 @@ mod tests {
         // =========================================================================
         let sp_dir = root.join("shaderpacks");
         if sp_dir.is_dir() {
-            let mut store = crate::render::mc_shaderpack::McShaderpackStore::new(vec![sp_dir]);
+            renderer.mc_shaderpacks.set_roots(vec![sp_dir]);
+            renderer.loaded_pack_tex_id.clear();
+            let pack_count = renderer.mc_shaderpacks.packs().len();
             let mut day_imgs: Vec<(String, Vec<u8>)> = Vec::new();
             let mut night_imgs: Vec<(String, Vec<u8>)> = Vec::new();
-            for pack_idx in 1..store.packs().len() {
-                store.select_index(pack_idx);
-                let pack = store.active().clone();
+            for pack_idx in 1..pack_count {
+                renderer.select_mc_shaderpack(pack_idx);
+                renderer.sync_mc_pack_textures(device, queue);
+                let pack = renderer.active_mc_shaderpack().clone();
                 let slug: String = pack
                     .display_name
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
                     .collect();
                 eprintln!(
-                    "[RealZipExtracted] {} | sky={:?} hor={:?} night={:?} water={:?} clarity={:.2} foam={:.2} stylize={:.2} | cloud(blk={:.2},cir={:.2},thk={:.2},sh={}) | stars(dens={:.2},sz={:.2},cvar={:.2},mw={},aur={}) | sh_res={:?} soft={:.2} | warns={:?} | feats={:?}",
+                    "[RealZipExtracted] {} | sky={:?} hor={:?} night={:?} water={:?} clarity={:.2} foam={:.2} stylize={:.2} | cloud(blk={:.2},cir={:.2},thk={:.2},sh={}) | stars(dens={:.2},sz={:.2},cvar={:.2},mw={},aur={}) | tex(c={},w={},wn={},g={}) | sh_res={:?} soft={:.2} | warns={:?} | feats={:?}",
                     pack.display_name,
                     pack.sky_day_rgb,
                     pack.sky_horizon_rgb,
@@ -10266,6 +10633,10 @@ mod tests {
                     pack.star_color_var,
                     pack.has_milkyway,
                     pack.has_aurora,
+                    pack.has_real_cloud_tex,
+                    pack.has_real_water_tex,
+                    pack.water_tex_is_normal,
+                    pack.has_real_galaxy_tex,
                     pack.shadow_map_res,
                     pack.shadow_softness,
                     pack.parse_warnings,
@@ -10276,7 +10647,6 @@ mod tests {
                     ("day", 10.5_f32, &mut day_imgs),
                     ("night", 23.3_f32, &mut night_imgs),
                 ] {
-                    *renderer.active_mc_shaderpack_mut() = pack.clone();
                     {
                         let env = renderer.mc_env_mut();
                         env.time_of_day_hours = hour;

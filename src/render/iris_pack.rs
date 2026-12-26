@@ -378,18 +378,65 @@ impl IrisPack {
                 return Some(bytes.as_slice());
             }
             for (k, v) in &self.binary_textures {
-                if k.eq_ignore_ascii_case(&rel) {
+                if k.eq_ignore_ascii_case(&rel) || k.to_ascii_lowercase().ends_with(&rel.to_ascii_lowercase()) {
                     return Some(v.as_slice());
                 }
             }
         }
-        for (k, v) in &self.binary_textures {
-            let low = k.to_ascii_lowercase();
-            if low.contains("noise") && low.ends_with(".png") {
-                return Some(v.as_slice());
-            }
+        self.binary_textures
+            .iter()
+            .find(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                kl.contains("noise") && !kl.contains("blue")
+            })
+            .map(|(_, v)| v.as_slice())
+    }
+
+    /// Return the pack's real cloud texture PNG (`clouds_natural*.png`, `clouds.png`,
+    /// `cloud-water.png`, or fallback to the pack's own `noise.png`/`noises.png`).
+    pub fn cloud_texture_png(&self) -> Option<(&str, &[u8])> {
+        let pick = |pred: fn(&str) -> bool| -> Option<(&str, &[u8])> {
+            self.binary_textures
+                .iter()
+                .find(|(k, _)| pred(&k.to_ascii_lowercase()))
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+        };
+        pick(|k| k.contains("clouds_natural"))
+            .or_else(|| pick(|k| k.ends_with("/clouds.png") || k == "clouds.png"))
+            .or_else(|| pick(|k| k.contains("cloud-water") || k.contains("cloud_water")))
+            .or_else(|| pick(|k| k.contains("cloud") && !k.contains("blocky")))
+            .or_else(|| pick(|k| k.contains("cloud")))
+            .or_else(|| pick(|k| k.contains("noise") && !k.contains("blue")))
+    }
+
+    /// Return the pack's real water texture PNG (`water_*_RG*.png` normal map, `cloud-water.png`,
+    /// or the pack's own `noise.png`/`noises.png`), plus `is_rg_normal = true` when the PNG
+    /// encodes a two-channel tangent-space wave normal map.
+    pub fn water_texture_png(&self) -> Option<(&str, &[u8], bool)> {
+        let pick = |pred: fn(&str) -> bool| -> Option<(&str, &[u8])> {
+            self.binary_textures
+                .iter()
+                .find(|(k, _)| pred(&k.to_ascii_lowercase()))
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+        };
+        if let Some((k, b)) = pick(|k| k.contains("water") && (k.contains("_rg_") || k.contains("normal"))) {
+            return Some((k, b, true));
         }
-        None
+        if let Some((k, b)) = pick(|k| k.contains("cloud-water") || k.contains("cloud_water") || k.contains("water")) {
+            return Some((k, b, false));
+        }
+        pick(|k| k.contains("noise") && !k.contains("blue")).map(|(k, b)| (k, b, false))
+    }
+
+    /// Return the pack's real night-sky galaxy / Milky Way PNG (`milkyWay.png`, `galaxy.png`, etc.).
+    pub fn galaxy_texture_png(&self) -> Option<(&str, &[u8])> {
+        self.binary_textures
+            .iter()
+            .find(|(k, _)| {
+                let kl = k.to_ascii_lowercase();
+                kl.contains("milkyway") || kl.contains("milky_way") || kl.contains("galaxy") || kl.contains("nebula")
+            })
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
     }
 
     /// Evaluate `#if`/`#ifdef`/`#elif`/`#else`/`#endif` across the pack's overworld

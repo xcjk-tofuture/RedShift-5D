@@ -2031,20 +2031,40 @@ impl Vfx3dState {
     }
 
     /// Stamp persistent dual-track tank/vehicle tread marks on snow, sand, or earth.
-    /// Throttled spatially (~0.38 cells per stamp) and fades smoothly over 14 seconds.
-    pub fn stamp_vehicle_tread(&mut self, entity_id: u64, pos: Vec3, fwd_xz: [f32; 2], color: [f32; 3]) {
+    /// Displacement-driven (`>= 0.34` cells from last recorded position) so EVERY grounded
+    /// moving vehicle — vanilla, FPS-piloted, and user-added custom units — leaves crisp tracks
+    /// along its true travel vector without depending on `moving_now` flags.
+    /// Returns `true` when a new tread segment was stamped (caller may also emit rear dust).
+    pub fn stamp_vehicle_tread(&mut self, entity_id: u64, pos: Vec3, fwd_xz: [f32; 2], color: [f32; 3]) -> bool {
         if !pos.is_finite() {
-            return;
+            return false;
         }
-        if let Some(&prev) = self.last_tread_pos.get(&entity_id)
-            && prev.distance_squared(pos) < 0.36 * 0.36
-        {
-            return;
+        let Some(&prev) = self.last_tread_pos.get(&entity_id) else {
+            // First sight of this vehicle: anchor its position without stamping while parked.
+            self.last_tread_pos.insert(entity_id, pos);
+            return false;
+        };
+        let dx = pos.x - prev.x;
+        let dz = pos.z - prev.z;
+        let dist_sq = dx * dx + dz * dz;
+        if dist_sq < 0.34 * 0.34 {
+            return false;
         }
-        let len = (fwd_xz[0] * fwd_xz[0] + fwd_xz[1] * fwd_xz[1]).sqrt();
-        if len < 0.01 {
-            return;
+        // Ignore large teleports (e.g. Chronoshift / respawn) by simply re-anchoring.
+        if dist_sq > 4.5 * 4.5 {
+            self.last_tread_pos.insert(entity_id, pos);
+            return false;
         }
+        let (fx, fz) = if dist_sq > 1e-4 {
+            let inv = dist_sq.sqrt().recip();
+            (dx * inv, dz * inv)
+        } else {
+            let len = (fwd_xz[0] * fwd_xz[0] + fwd_xz[1] * fwd_xz[1]).sqrt();
+            if len < 0.01 {
+                return false;
+            }
+            (fwd_xz[0] / len, fwd_xz[1] / len)
+        };
         self.last_tread_pos.insert(entity_id, pos);
         if self.last_tread_pos.len() > 512 {
             self.last_tread_pos.clear();
@@ -2055,11 +2075,12 @@ impl Vfx3dState {
         }
         self.tread_marks.push_back(TreadMark {
             pos,
-            fwd_xz: [fwd_xz[0] / len, fwd_xz[1] / len],
+            fwd_xz: [fx, fz],
             color,
             age: 0.0,
             duration: 14.0,
         });
+        true
     }
 
     /// Emit a subtle sunlit terrain dust puff kicked up by moving ground tanks/vehicles.
