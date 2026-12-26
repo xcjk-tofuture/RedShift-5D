@@ -5590,6 +5590,7 @@ impl World3DRenderer {
                 camera.mc_sun_pos,
                 camera.mc_light_col,
                 cel.fog_tint,
+                camera.sky_params[3],
                 self.first_person_lens,
                 self.mc_shaderpacks.active(),
             );

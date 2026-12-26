@@ -497,7 +497,7 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     let moon_dir = -true_sun;
     let sun_dot = max(dot(ray, true_sun), 0.0);
 
-    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5;
+    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5 && cam.sky_params.w != 1.0 && cam.sky_params.w != 4.0;
     let is_storm = cam.mc_env.w > 1.5 && cam.mc_env.w < 2.5;
     let rain_dim = select(0.0, clamp(cam.mc_fx.x * select(0.36, 0.60, is_storm), 0.0, 0.68), is_rain);
     let flash = cam.mc_fx.z;
@@ -602,10 +602,16 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
 
     // 100% Pack-driven 3D Clouds: smoothly controlled by extracted `cloud_blockiness`, `cloud_cirrus`,
     // `cloud_thickness`, `cloud_detail`, `cloud_density`, `cloud_height` and `cloud_speed`!
-    if cloud_steps > 0 && elev > 0.008 && !lunar && cam.mc_env.x > 0.01 {
-        let weather_cov = select(0.0, cam.mc_fx.x * select(0.18, 0.34, is_storm), is_rain || cam.mc_env.w > 2.5);
-        let night_clear = select(0.0, -0.16 * night_vis, !is_rain && cam.mc_env.w < 2.5);
-        let coverage = clamp(0.26 + cam.mc_env.x * 0.40 + weather_cov + night_clear, 0.10, 0.90);
+    // During Rain / Storm / Snow, overcast stratus clouds blanket the ENTIRE sky dome (zero sunny blue holes!).
+    let overcast_w = select(
+        0.0,
+        clamp(cam.mc_fx.x * select(1.25, 1.45, is_storm), 0.0, 1.0),
+        cam.mc_env.w > 0.5 && !lunar,
+    );
+    if cloud_steps > 0 && elev > 0.004 && !lunar && (cam.mc_env.x > 0.01 || overcast_w > 0.05) {
+        let weather_cov = overcast_w * 0.55;
+        let night_clear = select(0.0, -0.16 * night_vis, overcast_w <= 0.05);
+        let coverage = clamp(0.26 + cam.mc_env.x * 0.40 + weather_cov + night_clear, 0.10, 0.98);
         let active_light = normalize(select(moon_dir, true_sun, cam.mc_sun_pos.w >= -0.02));
         let l_dot = max(dot(ray, active_light), 0.0);
         let hg = (1.0 - 0.56 * 0.56) / max(pow(1.0 + 0.56 * 0.56 - 2.0 * 0.56 * l_dot, 1.5), 0.16);
@@ -644,7 +650,7 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
             twilight * 0.88,
         );
 
-        let thresh = 1.0 - coverage * 0.78;
+        let thresh = mix(1.0 - coverage * 0.78, 0.06, overcast_w);
         let sun_xz = normalize(active_light.xz + vec2<f32>(0.0001, 0.0));
         // Smooth per-pixel blue-noise dither from ray direction (zero angular moire bands)
         let jitter = fract(52.9829189 * fract(dot(ray.xz * 731.3 + ray.y * 419.7, vec2<f32>(0.06711056, 0.00583715))));
@@ -760,9 +766,23 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
 
         let cirrus_col = mix(c_top, silver_tint, 0.35);
 
+        // Full-sky overcast cloud deck during Rain / Storm / Snow so the entire sky is blanketed
+        // with rolling dark moody clouds from horizon to zenith (ZERO clear blue holes in rain!).
+        if overcast_w > 0.05 {
+            let deck_uv = ray.xz * (t_bot * 0.92) + wind * 0.85 + vec2<f32>(1.4, -2.8);
+            let d1 = mc_pack_cloud_sample(deck_uv);
+            let d2 = sky_fbm(deck_uv * 2.1 - wind * 1.2);
+            let billow = clamp(d1 * 0.62 + d2 * 0.38, 0.0, 1.0);
+            let deck_col = mix(c_bot * 0.88, c_top * 0.98, smoothstep(0.22, 0.82, billow))
+                + vec3<f32>(0.62, 0.78, 1.0) * flash * (0.25 + 0.40 * billow);
+            let deck_a = overcast_w * (0.86 + 0.12 * billow);
+            cloud_col = mix(deck_col, cloud_col, clamp(cloud_alpha * (1.0 - overcast_w * 0.35), 0.0, 1.0));
+            cloud_alpha = max(cloud_alpha, deck_a);
+        }
+
         // Smooth atmospheric horizon extinction so distant clouds blend naturally into sky
-        let horiz_fade = smoothstep(0.012, 0.18, height);
-        let total_a = clamp((cloud_alpha + cirrus) * horiz_fade, 0.0, 0.96);
+        let horiz_fade = smoothstep(0.008, select(0.18, 0.09, overcast_w > 0.25), height);
+        let total_a = clamp((cloud_alpha + cirrus) * horiz_fade, 0.0, 0.98);
         let blended_cloud = (cloud_col * cloud_alpha + cirrus_col * cirrus) / max(cloud_alpha + cirrus, 0.0001);
         sky = mix(sky, blended_cloud, total_a);
     }
@@ -850,7 +870,7 @@ fn mc_relight(
     let eye_len = max(length(eye_vec), 0.001);
     let view_dir = eye_vec / eye_len;
 
-    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5;
+    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5 && cam.sky_params.w != 1.0 && cam.sky_params.w != 4.0;
     let wet = select(0.0, cam.mc_fx.y, is_rain);
     let flash = cam.mc_fx.z;
 
@@ -1581,7 +1601,7 @@ fn mc_water_surface_core(
     let deep = smoothstep(0.0, 4.0, shore);
     let daylight = cam.mc_sky.y;
     let twilight = cam.mc_sky.z;
-    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5;
+    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5 && cam.sky_params.w != 1.0 && cam.sky_params.w != 4.0;
     let rain_wet = select(0.0, cam.mc_fx.y, is_rain);
     let flash = cam.mc_fx.z;
     let reflect_boost = max(cam.mc_env.y, 0.5);
@@ -2402,7 +2422,8 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
         ground = mc_relight(base_ground, world_pos, n, occlusion, terrain_spec, terrain_shininess, true, 2u);
 
         // Crisp MC-shaderpack rain puddles / wet ground water reflection ("雨天地面水反")
-        let wet = cam.mc_fx.y;
+        // Disabled on Snow maps (where Rain precipitates as Snow) and Lunar maps.
+        let wet = select(cam.mc_fx.y, 0.0, cam.sky_params.w == 1.0 || cam.sky_params.w == 4.0);
         let puddle_str = cam.mc_fog.z;
         if wet > 0.02 && puddle_str > 0.01 {
             let eye_dir = normalize(cam.water_eye.xyz - world_pos);

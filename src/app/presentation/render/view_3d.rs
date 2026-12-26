@@ -1574,23 +1574,44 @@ fn classify_surface_impact(
             {
                 pilot_impacts.push((ev, None));
             }
+            let live_t_impact = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| rt.simulation.resolved_terrain());
+            let impact_surf = if ev.is_explosive {
+                Some(classify_surface_impact(
+                    live_t_impact,
+                    &state.match_state.match_presentation.theater_name,
+                    to,
+                ))
+            } else {
+                None
+            };
+            let hits_open_water = ev.is_explosive
+                && ev.target_id.is_none()
+                && impact_surf == Some(crate::render::world_3d_fx::SurfaceImpactKind::Water);
             if ev.is_explosive {
-                let imp_kind = match impact_kind {
-                    WeaponVfxKind::Rocket
-                    | WeaponVfxKind::Flak
-                    | WeaponVfxKind::Prism
-                    | WeaponVfxKind::Tesla
-                    | WeaponVfxKind::Mirage
-                    | WeaponVfxKind::Radiation
-                    | WeaponVfxKind::Chrono
-                    | WeaponVfxKind::Sonic
-                    | WeaponVfxKind::Torpedo
-                    | WeaponVfxKind::Chaos => impact_kind,
-                    _ => WeaponVfxKind::TankCannon,
-                };
-                world_3d
-                    .vfx
-                    .spawn_weapon_impact_vfx(to, imp_kind, ev.color, ev.killed);
+                // Shells splashing into empty open water produce clean 3D water geysers & ripples
+                // without an orange land-explosion fireball inside the water column.
+                if !hits_open_water {
+                    let imp_kind = match impact_kind {
+                        WeaponVfxKind::Rocket
+                        | WeaponVfxKind::Flak
+                        | WeaponVfxKind::Prism
+                        | WeaponVfxKind::Tesla
+                        | WeaponVfxKind::Mirage
+                        | WeaponVfxKind::Radiation
+                        | WeaponVfxKind::Chrono
+                        | WeaponVfxKind::Sonic
+                        | WeaponVfxKind::Torpedo
+                        | WeaponVfxKind::Chaos => impact_kind,
+                        _ => WeaponVfxKind::TankCannon,
+                    };
+                    world_3d
+                        .vfx
+                        .spawn_weapon_impact_vfx(to, imp_kind, ev.color, ev.killed);
+                }
             } else {
                 world_3d
                     .vfx
@@ -1598,23 +1619,12 @@ fn classify_surface_impact(
             }
             // Physical explosive shell/cannon/bomb-to-surface interaction: ONLY explosive ordnance
             // (not small-arms bullets!) kicks up sand plumes, dirt/grass clods, concrete dust & water waves.
-            let hits_surface = ev.is_explosive;
-            if hits_surface {
-                let live_t = state
-                    .match_state
-                    .sim_runtime
-                    .presentation()
-                    .and_then(|rt| rt.simulation.resolved_terrain());
-                let surf = classify_surface_impact(
-                    live_t,
-                    &state.match_state.match_presentation.theater_name,
-                    to,
-                );
-                let surf_y = sample_terrain_world_y(live_t, to.x, to.z);
+            if let Some(surf) = impact_surf {
+                let surf_y = sample_terrain_world_y(live_t_impact, to.x, to.z);
                 if (to.y - surf_y).abs() <= 1.25 || ev.target_id.is_none() {
                     let surf_pos = Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z);
                     let power = if ev.killed { 1.35 } else { 1.0 };
-                    world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_t);
+                    world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_t_impact);
                 }
             }
         }
@@ -5975,6 +5985,44 @@ fn classify_surface_impact(
                 .anim_coord(anim_id)
                 .unwrap_or_else(|| anim.world_coord());
             let type_name = interner.resolve(anim.type_id()).to_ascii_uppercase();
+            // Hide ALL legacy 2D SHP water splash sprites (both rules.combat_damage.splash_list
+            // and known water-splash names) and replace them cleanly with 3D volumetric water sprays.
+            let is_water_splash = rules.is_some_and(|r| {
+                r.combat_damage
+                    .splash_list
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(&type_name))
+            }) || matches!(
+                type_name.as_str(),
+                "H2O_EXP1" | "H2O_EXP2" | "H2O_EXP3" | "WTRSPLSH" | "WATREXPL"
+            ) || type_name.starts_with("H2O_EXP")
+                || type_name.starts_with("WATRSP")
+                || type_name.starts_with("WATERSPL")
+                || type_name.starts_with("WATEREXP")
+                || type_name.starts_with("WTRSPL")
+                || type_name.starts_with("SPLASH");
+            if is_water_splash {
+                hidden_3d_effect_ids.insert(anim_id);
+                let wpos = anim_coord_to_world(coord);
+                if pos_fog_visible(wpos) && !world_3d.vfx.has_seen_anim(anim_id) {
+                    let splash_p = if type_name.ends_with('3') || type_name == "WATREXPL" {
+                        1.35
+                    } else if type_name.ends_with('2') {
+                        1.00
+                    } else {
+                        0.78
+                    };
+                    world_3d.vfx.mark_anim_seen(anim_id);
+                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                    world_3d.vfx.spawn_surface_impact_vfx(
+                        Vec3::new(wpos.x, surf_y, wpos.z),
+                        crate::render::world_3d_fx::SurfaceImpactKind::Water,
+                        splash_p,
+                        live_terrain,
+                    );
+                }
+                continue;
+            }
             if weapon_anim_replaced(&type_name) {
                 hidden_3d_effect_ids.insert(anim_id);
                 continue;
@@ -6255,33 +6303,41 @@ fn classify_surface_impact(
                 );
             }
 
-            if matches!(type_name.as_str(), "H2O_EXP1" | "H2O_EXP2" | "H2O_EXP3" | "WTRSPLSH") {
-                if !world_3d.vfx.has_seen_anim(anim_id) {
-                    let splash_p = match type_name.as_str() {
-                        "H2O_EXP3" => 1.30,
-                        "H2O_EXP2" => 0.95,
-                        _ => 0.65,
-                    };
-                    world_3d.vfx.register_explosion_if_new(anim_id, wpos, 0.30, false);
-                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
-                    world_3d.vfx.spawn_surface_impact_vfx(
-                        Vec3::new(wpos.x, surf_y, wpos.z),
-                        crate::render::world_3d_fx::SurfaceImpactKind::Water,
-                        splash_p,
-                        live_terrain,
-                    );
-                }
-            } else if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
+            if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
                 let is_fresh = !world_3d.vfx.has_seen_anim(anim_id);
-                world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
-                // Only genuine shell/artillery/bomb explosions kick up ground sand/dirt/concrete plumes (skip tiny bullet puffs!)
-                if is_fresh && (heavy || scale >= 0.60) {
-                    let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
-                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
-                    if (wpos.y - surf_y).abs() <= 1.35 {
+                let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
+                let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                // When a non-heavy shell/warhead without Conventional=yes hits empty open water
+                // (not a ship exploding!), hide its blocky 2D land-explosion SHP billboard & fireball
+                // and replace it cleanly with our 3D volumetric water geyser & ripples.
+                let open_water_shell = !heavy
+                    && surf == crate::render::world_3d_fx::SurfaceImpactKind::Water
+                    && (wpos.y - surf_y).abs() <= 1.15
+                    && !frame.objects().any(|e| {
+                        let ex = f32::from(e.position.rx()) + 0.5;
+                        let ez = f32::from(e.position.ry()) + 0.5;
+                        let dx = ex - wpos.x;
+                        let dz = ez - wpos.z;
+                        dx * dx + dz * dz < 1.55 * 1.55
+                    });
+                if open_water_shell {
+                    hidden_3d_effect_ids.insert(anim_id);
+                    effect_world_positions.remove(&anim_id);
+                    if is_fresh {
+                        world_3d.vfx.mark_anim_seen(anim_id);
                         let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
-                        let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.48, 2.2);
+                        let power = (scale * 0.90).clamp(0.55, 1.8);
                         world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                    }
+                } else {
+                    world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
+                    // Only genuine shell/artillery/bomb explosions kick up ground sand/dirt/concrete plumes (skip tiny bullet puffs!)
+                    if is_fresh && (heavy || scale >= 0.60) {
+                        if (wpos.y - surf_y).abs() <= 1.35 {
+                            let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
+                            let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.48, 2.2);
+                            world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
+                        }
                     }
                 }
                 // Restrained first-person camera shockwave micro-shake on nearby heavy explosions!
@@ -9043,7 +9099,6 @@ fn weapon_anim_replaced(name: &str) -> bool {
         "CDGAS" | "GUNFIRE" | "GUNFIRE2" | "RING1" | "UCFLASH" | "UCCONS" | "UCINIT"
         | "MGUN-N" | "MGUN-NE" | "MGUN-E" | "MGUN-SE"
         | "MGUN-S" | "MGUN-SW" | "MGUN-W" | "MGUN-NW"
-        | "H2O_EXP1" | "H2O_EXP2" | "H2O_EXP3" | "WTRSPLSH"
     )
 }
 

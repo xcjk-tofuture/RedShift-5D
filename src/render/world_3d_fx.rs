@@ -1435,6 +1435,10 @@ impl Vfx3dState {
         self.seen_anims.contains(&anim_id)
     }
 
+    pub fn mark_anim_seen(&mut self, anim_id: u64) -> bool {
+        self.seen_anims.insert(anim_id)
+    }
+
     pub fn sync_seen_anims(&mut self, active_anim_ids: &HashSet<u64>) {
         self.seen_anims.retain(|id| active_anim_ids.contains(id));
     }

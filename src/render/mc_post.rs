@@ -453,6 +453,7 @@ impl McPostProcessor {
         mc_sun_pos: [f32; 4],
         mc_light_col: [f32; 4],
         fog_tint: [f32; 3],
+        theater: f32,
         is_first_person: bool,
         pack: &McShaderpackConfig,
     ) {
@@ -507,10 +508,10 @@ impl McPostProcessor {
         };
         let is_srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
         let ssao_str = match pack.profile {
-            crate::render::mc_shaderpack::McQualityProfile::Low => 0.42,
-            crate::render::mc_shaderpack::McQualityProfile::Medium => 0.62,
+            crate::render::mc_shaderpack::McQualityProfile::Low => 0.0,
+            crate::render::mc_shaderpack::McQualityProfile::Medium => 0.48,
             crate::render::mc_shaderpack::McQualityProfile::High => 0.80,
-            crate::render::mc_shaderpack::McQualityProfile::Ultra => 0.96,
+            crate::render::mc_shaderpack::McQualityProfile::Ultra => 1.00,
         };
         let base = McPostUniform {
             screen_info: [1.0 / t.width as f32, 1.0 / t.height as f32, is_srgb, pack.tonemap.as_f32()],
@@ -528,7 +529,7 @@ impl McPostProcessor {
                 if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
             ],
             atmos: [pack.fog_density, pack.vignette_strength, pack.sharpen_strength, pack.sun_glow],
-            shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], 0.0],
+            shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], theater],
             highlight_tint: [mc_light_col[0], mc_light_col[1], mc_light_col[2], mc_light_col[3]],
             fog_color: [fog_tint[0], fog_tint[1], fog_tint[2], water_level],
             weather: [

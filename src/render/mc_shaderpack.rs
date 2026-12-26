@@ -118,8 +118,7 @@ impl McWeatherKind {
         match self {
             Self::Clear => Self::Rain,
             Self::Rain => Self::Storm,
-            Self::Storm => Self::Snow,
-            Self::Snow => Self::Clear,
+            Self::Storm | Self::Snow => Self::Clear,
         }
     }
 
@@ -1462,19 +1461,59 @@ impl McShaderpackConfig {
     /// pack's actual GLSL source under its active profile/options, and records honest
     /// `parse_warnings` for any subsystem that could not be identified.
     pub fn sync_from_iris(&mut self, ip: &crate::render::iris_pack::IrisPack) {
+        self.sync_from_iris_ex(ip, true);
+    }
+
+    /// Sync real Iris shaderpack options, active GLSL `#define`/`const` symbols, and source
+    /// structures directly into the live engine config.
+    ///
+    /// - `align_neutral_core = true` (initial load / reset): resets the 20 "核心画面" sliders to
+    ///   identical neutral midpoint defaults across all packs for apples-to-apples comparison.
+    /// - `align_neutral_core = false` (user clicked `LOW`/`MEDIUM`/`HIGH`/`ULTRA` profile or
+    ///   toggled an Iris option): preserves the profile/option's real GLSL values & quality tier
+    ///   scaling so switching quality levels visibly changes shadows, SSAO, bloom, godrays,
+    ///   water reflections, clouds, and performance!
+    pub fn sync_from_iris_ex(&mut self, ip: &crate::render::iris_pack::IrisPack, align_neutral_core: bool) {
         let keep_id = self.id.clone();
         let keep_name = self.display_name.clone();
         let keep_src = self.source.clone();
         let keep_enabled = self.enabled;
         let keep_parsed = self.parsed_entries;
-        let keep_profile = self.profile;
         *self = Self::neutral_base();
         self.id = keep_id;
         self.display_name = keep_name;
         self.source = keep_src;
         self.enabled = keep_enabled;
         self.parsed_entries = keep_parsed;
-        self.profile = keep_profile;
+        // Map the pack's actual active Iris profile name (`LOW`/`MEDIUM`/`HIGH`/`ULTRA`/`POTATO`/`EXTREME`...)
+        // onto `self.profile` so SSAO, shadow resolution, reflection quality & post effects truly scale!
+        self.profile = match ip.active_profile.as_deref().map(|s| s.to_ascii_uppercase()) {
+            Some(ref p)
+                if p.contains("POTATO")
+                    || p.contains("VERY_LOW")
+                    || p.contains("VERYLOW")
+                    || p.contains("MIN")
+                    || p.contains("LOW")
+                    || p.contains("LITE")
+                    || p.contains("FAST")
+                    || p.contains("VANILLA") =>
+            {
+                McQualityProfile::Low
+            }
+            Some(ref p) if p.contains("MED") || p.contains("STANDARD") || p.contains("DEFAULT") => {
+                McQualityProfile::Medium
+            }
+            Some(ref p)
+                if p.contains("ULTRA")
+                    || p.contains("EXTREME")
+                    || p.contains("VERY_HIGH")
+                    || p.contains("VERYHIGH")
+                    || p.contains("MAX") =>
+            {
+                McQualityProfile::Ultra
+            }
+            _ => McQualityProfile::High,
+        };
 
         let syms = ip.collect_active_overworld_symbols();
         let has_sym = |k: &str| -> bool {
@@ -2336,9 +2375,62 @@ impl McShaderpackConfig {
                 self.parsed_features.join(", ")
             );
         }
-        // Align initial 18 "核心画面" sliders to the exact same neutral midpoint defaults across
-        // all shaderpacks so switching packs out of the box compares them apples-to-apples.
-        McCoreVisualControls::default().apply_to_pack(self);
+        if align_neutral_core {
+            // Initial load / reset: align all 20 "核心画面" sliders to identical neutral midpoint defaults
+            // across all shaderpacks so switching packs out of the box compares them apples-to-apples.
+            McCoreVisualControls::default().apply_to_pack(self);
+        } else {
+            // Explicit profile switch (`LOW`/`MEDIUM`/`HIGH`/`ULTRA`) or live Iris option edit:
+            // honor the pack's real GLSL toggles AND apply real GPU quality-tier scaling!
+            match self.profile {
+                McQualityProfile::Low => {
+                    self.shadow_map_res = Some(self.shadow_map_res.unwrap_or(1024).min(1024));
+                    self.bloom_strength *= 0.45;
+                    self.light_shafts_enabled = false;
+                    self.light_shaft_strength = 0.0;
+                    self.water_reflect_boost = (self.water_reflect_boost * 0.62).clamp(0.50, 0.90);
+                    self.water_caustics = (self.water_caustics * 0.35).clamp(0.0, 0.55);
+                    self.sharpen_strength = (self.sharpen_strength * 0.50).clamp(0.0, 0.16);
+                    self.cloud_detail = (self.cloud_detail * 0.65).clamp(0.30, 0.85);
+                    self.cloud_shadows = false;
+                    self.cloud_shadow_strength = 0.0;
+                    self.motion_blur_strength = 0.0;
+                    self.dof_strength = 0.0;
+                }
+                McQualityProfile::Medium => {
+                    self.shadow_map_res = Some(self.shadow_map_res.unwrap_or(1536).min(1536));
+                    self.bloom_strength = (self.bloom_strength * 0.78).clamp(0.0, 0.22);
+                    self.light_shaft_strength = (self.light_shaft_strength * 0.65).clamp(0.0, 0.14);
+                    self.water_reflect_boost = (self.water_reflect_boost * 0.85).clamp(0.75, 1.18);
+                    self.water_caustics = (self.water_caustics * 0.75).clamp(0.0, 0.95);
+                    self.sharpen_strength = (self.sharpen_strength * 0.80).clamp(0.0, 0.26);
+                    self.motion_blur_strength = 0.25;
+                    self.dof_strength = 0.18;
+                }
+                McQualityProfile::High => {
+                    self.shadow_map_res = Some(self.shadow_map_res.unwrap_or(2048));
+                    self.water_reflect_boost = self.water_reflect_boost.clamp(1.05, 1.45);
+                    self.sharpen_strength = self.sharpen_strength.clamp(0.20, 0.36);
+                    self.motion_blur_strength = 0.42;
+                    self.dof_strength = 0.32;
+                }
+                McQualityProfile::Ultra => {
+                    self.shadow_map_res = Some(self.shadow_map_res.unwrap_or(4096).max(3072));
+                    if self.bloom_enabled {
+                        self.bloom_strength = (self.bloom_strength.max(0.22) * 1.28).clamp(0.24, 0.42);
+                    }
+                    if self.light_shafts_enabled {
+                        self.light_shaft_strength = (self.light_shaft_strength.max(0.18) * 1.35).clamp(0.22, 0.38);
+                    }
+                    self.water_reflect_boost = (self.water_reflect_boost * 1.25).clamp(1.45, 1.85);
+                    self.water_caustics = (self.water_caustics * 1.30).clamp(1.15, 1.80);
+                    self.sharpen_strength = (self.sharpen_strength * 1.25).clamp(0.32, 0.48);
+                    self.cloud_detail = (self.cloud_detail * 1.25).clamp(1.0, 1.8);
+                    self.motion_blur_strength = 0.52;
+                    self.dof_strength = 0.44;
+                }
+            }
+        }
         self.sanitize();
     }
 
@@ -2514,16 +2606,14 @@ impl McShaderpackStore {
     }
 
     /// Re-sync the currently active real Iris pack's GLSL options/profile into `McShaderpackConfig`,
-    /// preserving the active pack's own user-tuned core visual sliders while updating its GLSL traits.
+    /// honoring real `LOW`/`MEDIUM`/`HIGH`/`ULTRA` profile differences and live option edits!
     pub fn sync_active_iris(&mut self) {
         let Some(p) = self.packs.get_mut(self.active_index) else {
             return;
         };
-        let prev_core = McCoreVisualControls::from_pack(p);
         if let Some(ip) = self.iris_packs.get(&p.id) {
-            p.sync_from_iris(ip);
+            p.sync_from_iris_ex(ip, false);
         }
-        prev_core.apply_to_pack(p);
     }
 
     /// Reset ONLY the currently active shaderpack back to its real GLSL defaults + neutral core defaults
@@ -3302,5 +3392,23 @@ mod tests {
         assert!((p1_again.exposure - 1.48).abs() < 1e-4, "switching back must preserve pack 1's own edits");
         assert!((p1_again.cloud_density - 0.82).abs() < 1e-4);
         assert!((p1_again.terrain_relief - 1.15).abs() < 1e-4);
+
+        // 3. Switching a real Iris pack between LOW and ULTRA profiles MUST measurably change GPU settings!
+        store.select_index(1); // BSL_v8.2.09
+        if let Some(ip) = store.active_iris_pack_mut() {
+            ip.apply_profile("LOW");
+        }
+        store.sync_active_iris();
+        let low = store.active().clone();
+        if let Some(ip) = store.active_iris_pack_mut() {
+            ip.apply_profile("ULTRA");
+        }
+        store.sync_active_iris();
+        let ultra = store.active().clone();
+        assert_eq!(low.profile, McQualityProfile::Low);
+        assert_eq!(ultra.profile, McQualityProfile::Ultra);
+        assert!(ultra.shadow_map_res.unwrap_or(0) > low.shadow_map_res.unwrap_or(0));
+        assert!(ultra.water_reflect_boost > low.water_reflect_boost + 0.4);
+        assert!(ultra.light_shaft_strength > low.light_shaft_strength);
     }
 }

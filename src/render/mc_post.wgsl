@@ -293,36 +293,67 @@ fn hash21(p: vec2<f32>) -> f32 {
     return fract(r.x * r.y);
 }
 
-fn rain_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, slant: f32, density: f32) -> f32 {
-    var p = uv * vec2<f32>(scale * 1.95, scale * 0.28);
-    p.x += p.y * slant;
-    p.y -= t * speed;
-    let id = floor(p);
-    let f = fract(p);
-    let rnd = hash21(id);
+// True 3D cylindrical world-space rain sheet at radial distance `shell_d` around the camera.
+// Reacts naturally to 3D pitch, yaw, camera motion & world depth occlusion!
+fn rain_sheet_3d(
+    az: f32,
+    y_slope: f32,
+    eye: vec3<f32>,
+    t: f32,
+    shell_d: f32,
+    cols: f32,
+    v_scale: f32,
+    fall_speed: f32,
+    slant: f32,
+    density: f32,
+    seed_off: f32,
+) -> f32 {
+    let world_y = eye.y + y_slope * shell_d;
+    // Project camera horizontal movement onto cylinder wrap so walking/driving moves through rain sheets
+    let eye_shift = (eye.x * cos(az) + eye.z * sin(az)) * 0.25;
+    let u_cyl = az * cols / 6.2831853 + eye_shift + world_y * slant + seed_off;
+    let v_cyl = world_y * v_scale + t * fall_speed + seed_off * 3.7;
+    let cell = vec2<f32>(floor(u_cyl), floor(v_cyl));
+    let f = vec2<f32>(fract(u_cyl), fract(v_cyl));
+    let rnd = hash21(cell + vec2<f32>(seed_off * 11.3, shell_d));
     if rnd > density {
         return 0.0;
     }
     let x_pos = 0.20 + 0.60 * fract(rnd * 17.3);
     let dx = abs(f.x - x_pos);
-    // Razor-thin translucent raindrops with soft vertical taper (no thick white sticks)
-    let streak = smoothstep(0.022, 0.0, dx) * smoothstep(0.0, 0.28, f.y) * smoothstep(1.0, 0.42, f.y);
-    return streak * (0.35 + 0.65 * fract(rnd * 9.7));
+    // Razor-fine glassy raindrop streak with bright bottom head & softly tapered tail
+    let width = 0.019 + 0.012 * fract(rnd * 23.1);
+    let core = smoothstep(width, 0.0, dx);
+    let len_mask = smoothstep(0.08, 0.24, f.y) * smoothstep(0.92, 0.32, f.y);
+    return core * len_mask * (0.38 + 0.62 * fract(rnd * 9.7));
 }
 
-fn snow_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, density: f32) -> f32 {
-    var p = uv * vec2<f32>(scale * 1.35, scale * 0.9);
-    p.y -= t * speed;
-    p.x += sin(p.y * 0.55 + t * 0.9) * 0.38;
-    let id = floor(p);
-    let f = fract(p) - 0.5;
-    let rnd = hash21(id);
+// True 3D cylindrical world-space drifting snowflake sheet (used automatically on Snow maps!)
+fn snow_sheet_3d(
+    az: f32,
+    y_slope: f32,
+    eye: vec3<f32>,
+    t: f32,
+    shell_d: f32,
+    cols: f32,
+    fall_speed: f32,
+    density: f32,
+    seed_off: f32,
+) -> f32 {
+    let world_y = eye.y + y_slope * shell_d;
+    let swirl = sin(world_y * 0.65 + t * 1.15 + seed_off * 5.0) * 0.42;
+    let u_cyl = az * cols / 6.2831853 + swirl + t * 0.28 + seed_off;
+    let v_cyl = world_y * 0.95 + t * fall_speed + seed_off * 2.9;
+    let cell = vec2<f32>(floor(u_cyl), floor(v_cyl));
+    let f = vec2<f32>(fract(u_cyl), fract(v_cyl)) - 0.5;
+    let rnd = hash21(cell + vec2<f32>(seed_off * 7.1, shell_d));
     if rnd > density {
         return 0.0;
     }
-    let off = vec2<f32>(fract(rnd * 13.7) - 0.5, fract(rnd * 29.3) - 0.5) * 0.55;
+    let off = vec2<f32>(fract(rnd * 13.7) - 0.5, fract(rnd * 29.3) - 0.5) * 0.52;
     let d = length(f - off);
-    return smoothstep(0.16, 0.03, d) * (0.55 + 0.45 * fract(rnd * 7.1));
+    let rad = 0.13 + 0.07 * fract(rnd * 19.1);
+    return smoothstep(rad, rad * 0.20, d) * (0.50 + 0.50 * fract(rnd * 7.1));
 }
 
 // ---------------------------------------------------------------------------
@@ -536,35 +567,90 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let eff_sat = max(sat + vib * (1.0 - chroma), 0.0);
     col = clamp(mix(grey, col, eff_sat), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // 9. Weather system overlay (3-layer parallax rain / storm lightning / snow)
+    // 9. True 3D Depth-Occluded Volumetric Rain & Snow (4 world-space cylindrical shells + distant rain mist!)
+    // On Snow maps (`theater == 1.0`), Rain/Storm automatically precipitates as Snow just like Minecraft!
     let w_kind = u.weather.y;
     let w_int = clamp(u.weather.z, 0.0, 1.0);
     let w_flash = u.weather.w;
     let w_time = u.weather.x;
-    if w_kind > 0.5 && w_int > 0.01 {
-        if w_kind < 2.5 {
-            // Rain or Thunderstorm — preserve deep contrast; never slap a milky grey wash post-tonemap
-            let is_storm = w_kind > 1.5;
-            let dense = select(0.24, 0.42, is_storm) * w_int;
-            let slant = select(0.18, 0.32, is_storm);
-            let r1 = rain_layer(in.uv, w_time, 28.0, 12.0, slant, dense);
-            let r2 = rain_layer(in.uv + vec2<f32>(0.37, 0.19), w_time, 48.0, 9.0, slant, dense * 0.85);
-            let r3 = rain_layer(in.uv + vec2<f32>(0.71, 0.53), w_time, 76.0, 6.4, slant, dense * 0.72);
-            let cool_mul = mix(1.0, 0.90, w_int * select(0.5, 0.9, is_storm));
-            col *= vec3<f32>(cool_mul * 0.95, cool_mul * 0.98, 1.0);
-            let rain_col = vec3<f32>(0.72, 0.82, 0.96) + vec3<f32>(0.24, 0.34, 0.56) * w_flash;
-            col += rain_col * (r1 * 0.12 + r2 * 0.08 + r3 * 0.05);
+    let theater = u.shadow_tint.w;
+    let is_snow_map = abs(theater - 1.0) < 0.25;
+    let is_lunar_map = theater > 3.5;
+    if w_kind > 0.5 && w_int > 0.01 && !is_lunar_map {
+        let p_n = reconstruct_world_pos(in.uv, 0.1);
+        let p_f = reconstruct_world_pos(in.uv, 0.9);
+        let v_ray = normalize(p_f - p_n);
+        let h_len = max(length(v_ray.xz), 0.12);
+        let az = atan2(v_ray.x, v_ray.z);
+        let y_slope = clamp(v_ray.y / h_len, -3.5, 3.5);
+        let pole_fade = smoothstep(0.10, 0.44, h_len);
+        let eff_world_d = select(world_dist, 80.0, is_sky);
+        let use_snow = w_kind >= 2.5 || is_snow_map;
+        let is_storm = w_kind > 1.5 && w_kind < 2.5;
+
+        if !use_snow {
+            // 3D Volumetric Rain: distant atmospheric rain-curtain mist + 4 depth-occluded 3D rain shells!
+            let mist_f = clamp((1.0 - exp(-max(eff_world_d - 9.0, 0.0) * 0.019 * w_int * select(1.0, 1.45, is_storm))) * 0.34, 0.0, 0.36);
+            let mist_col = mix(vec3<f32>(0.08, 0.11, 0.17), vec3<f32>(0.36, 0.42, 0.50), daylight) + vec3<f32>(0.18, 0.26, 0.44) * w_flash;
+            if !is_vm_px {
+                col = mix(col, mist_col, mist_f);
+            }
+            let cool_mul = mix(1.0, 0.92, w_int * select(0.5, 0.85, is_storm));
+            col *= vec3<f32>(cool_mul * 0.96, cool_mul * 0.98, 1.0);
+
+            if !is_vm_px && pole_fade > 0.01 {
+                let dense = select(0.32, 0.48, is_storm) * w_int;
+                let slant = select(0.28, 0.52, is_storm);
+                var rain_acc = 0.0;
+                // 4 concentric 3D cylindrical shells occluded strictly against real world geometry depth!
+                let occ0 = smoothstep(2.6, 4.0, eff_world_d);
+                let occ1 = smoothstep(6.8, 8.8, eff_world_d);
+                let occ2 = smoothstep(13.2, 16.0, eff_world_d);
+                let occ3 = smoothstep(22.5, 27.0, eff_world_d);
+                if occ0 > 0.005 {
+                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 3.6, 112.0, 1.48, 22.0, slant, dense * 0.68, 0.13) * 0.12 * occ0;
+                }
+                if occ1 > 0.005 {
+                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 8.2, 168.0, 0.96, 17.5, slant, dense * 0.86, 1.47) * 0.10 * occ1;
+                }
+                if occ2 > 0.005 {
+                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 15.0, 228.0, 0.64, 13.8, slant, dense * 0.92, 2.81) * 0.08 * occ2;
+                }
+                if occ3 > 0.005 {
+                    rain_acc += rain_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 26.0, 296.0, 0.44, 10.6, slant, dense * 0.82, 4.19) * 0.06 * occ3;
+                }
+                let rain_lit = mix(vec3<f32>(0.28, 0.36, 0.50), vec3<f32>(0.76, 0.84, 0.94), daylight)
+                    + vec3<f32>(0.24, 0.34, 0.54) * w_flash;
+                col += rain_lit * rain_acc * pole_fade;
+            }
             if w_flash > 0.01 {
-                col += vec3<f32>(0.20, 0.28, 0.46) * w_flash * 0.06;
+                col += vec3<f32>(0.18, 0.26, 0.44) * w_flash * 0.05;
             }
         } else {
-            // Snow
-            let dense = 0.36 * w_int;
-            let s1 = snow_layer(in.uv, w_time, 14.0, 1.35, dense);
-            let s2 = snow_layer(in.uv + vec2<f32>(0.43, 0.27), w_time, 24.0, 0.95, dense * 0.95);
-            let s3 = snow_layer(in.uv + vec2<f32>(0.19, 0.63), w_time, 36.0, 0.65, dense * 0.85);
-            col = mix(col, vec3<f32>(0.74, 0.82, 0.92), 0.10 * w_int);
-            col += vec3<f32>(0.94, 0.97, 1.0) * (s1 * 0.65 + s2 * 0.48 + s3 * 0.32);
+            // 3D Depth-Occluded Snowfall (automatically triggered on Snow maps when Rain/Storm is active!)
+            let snow_mist = clamp((1.0 - exp(-max(eff_world_d - 10.0, 0.0) * 0.016 * w_int)) * 0.28, 0.0, 0.30);
+            let snow_fog_col = mix(vec3<f32>(0.12, 0.16, 0.24), vec3<f32>(0.76, 0.82, 0.90), daylight);
+            if !is_vm_px {
+                col = mix(col, snow_fog_col, snow_mist);
+            }
+            if !is_vm_px && pole_fade > 0.01 {
+                let dense = select(0.28, 0.44, is_storm) * w_int;
+                var snow_acc = 0.0;
+                if eff_world_d > 3.0 {
+                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 3.5, 28.0, 1.55, dense * 0.85, 0.21) * 0.52;
+                }
+                if eff_world_d > 7.5 {
+                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 8.0, 56.0, 1.25, dense * 0.95, 1.63) * 0.40;
+                }
+                if eff_world_d > 14.0 {
+                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 15.0, 92.0, 1.00, dense * 0.85, 3.07) * 0.28;
+                }
+                if eff_world_d > 24.0 {
+                    snow_acc += snow_sheet_3d(az, y_slope, u.eye_pos.xyz, w_time, 26.0, 138.0, 0.82, dense * 0.72, 4.53) * 0.18;
+                }
+                let flake_col = mix(vec3<f32>(0.48, 0.58, 0.76), vec3<f32>(0.96, 0.98, 1.0), daylight);
+                col += flake_col * snow_acc * pole_fade;
+            }
         }
     }
 

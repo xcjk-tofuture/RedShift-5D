@@ -349,9 +349,8 @@ fn compute_layout(
         McWeatherKind::Clear,
         McWeatherKind::Rain,
         McWeatherKind::Storm,
-        McWeatherKind::Snow,
     ];
-    let wbtn_w = (68.0 * unit).round();
+    let wbtn_w = (82.0 * unit).round();
     let mut wx_cur = main_x + lbl_w + (8.0 * unit).round();
     let mut weather_btns = Vec::with_capacity(weathers.len());
     for wk in weathers {
