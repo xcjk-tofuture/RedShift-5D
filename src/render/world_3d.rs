@@ -786,6 +786,195 @@ struct GpuTexturedMesh {
     local_bounds: ([f32; 3], [f32; 3]),
 }
 
+/// Build a sculpted, faceted 3D boulder mesh + 128x128 procedural rock texture for
+/// collision-blocking RA2 rock overlays (`IsARock=yes`) and `[Terrain]` rock objects.
+fn build_procedural_boulder_mesh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &BatchRenderer,
+    variant: u8,
+    theater_code: u8,
+) -> GpuTexturedMesh {
+    const SEGS_U: usize = 16;
+    const SEGS_V: usize = 8;
+    let seed = f32::from(variant) * 19.37 + 3.1;
+    let (base_rx, base_rz, peak_h, crown_flat, skew_x, skew_z) = match variant % 4 {
+        0 => (0.43f32, 0.38f32, 0.54f32, 0.72f32, 0.06f32, -0.04f32),
+        1 => (0.35, 0.31, 0.68, 0.62, -0.05, 0.04),
+        2 => (0.47, 0.41, 0.44, 0.80, 0.04, 0.06),
+        _ => (0.40, 0.36, 0.58, 0.68, -0.06, -0.05),
+    };
+
+    // Sculpt 3D vertices on a seated dome (v=0 crown -> v=SEGS_V grounded skirt at y=-0.05)
+    let mut grid = [[Vec3::ZERO; SEGS_U + 1]; SEGS_V + 1];
+    let mut min_b = Vec3::splat(f32::INFINITY);
+    let mut max_b = Vec3::splat(f32::NEG_INFINITY);
+
+    for iv in 0..=SEGS_V {
+        let vt = iv as f32 / SEGS_V as f32; // 0 = crown, 1 = seated base skirt
+        let phi = vt * std::f32::consts::FRAC_PI_2;
+        let ring_r = phi.sin().powf(0.82);
+        let base_y = if iv == SEGS_V {
+            -0.055
+        } else {
+            phi.cos().powf(crown_flat) * peak_h
+        };
+        for iu in 0..=SEGS_U {
+            let ut = (iu % SEGS_U) as f32 / SEGS_U as f32;
+            let theta = ut * std::f32::consts::TAU;
+            let ca = theta.cos();
+            let sa = theta.sin();
+            let ux = ca * ring_r;
+            let uz = sa * ring_r;
+
+            // Multi-scale chiseled rock planes + sharp ridges (periodic cleanly across seam via unit circle coords!)
+            let n1 = cliff_noise2(ux * 2.6 + seed, uz * 2.6 - seed * 0.7 + vt * 1.9);
+            let n2 = cliff_noise2(ux * 5.4 - seed * 1.3 + vt * 2.4, uz * 5.4 + seed * 0.9);
+            let facet = 1.0 - (n1 * 2.0 - 1.0).abs();
+            let chip = (n2 - 0.5) * 0.24;
+            let rad_mul = 0.78 + facet * 0.34 + chip;
+
+            let x = ux * base_rx * rad_mul + skew_x * (1.0 - vt);
+            let z = uz * base_rz * rad_mul + skew_z * (1.0 - vt);
+            let y_crag = if iv == SEGS_V {
+                0.0
+            } else {
+                (facet - 0.5) * 0.14 * peak_h + chip * 0.12 * peak_h
+            };
+            let y = (base_y + y_crag).max(if iv == SEGS_V { -0.06 } else { 0.01 });
+            let p = Vec3::new(x, y, z);
+            grid[iv][iu] = p;
+            min_b = min_b.min(p);
+            max_b = max_b.max(p);
+        }
+    }
+
+    // Accumulate area-weighted outward normals (merging seam iu=0 and iu=SEGS_U cleanly)
+    let mut norms = [[Vec3::ZERO; SEGS_U + 1]; SEGS_V + 1];
+    for iv in 0..SEGS_V {
+        for iu in 0..SEGS_U {
+            let p00 = grid[iv][iu];
+            let p10 = grid[iv][iu + 1];
+            let p01 = grid[iv + 1][iu];
+            let p11 = grid[iv + 1][iu + 1];
+            let c = (p00 + p10 + p01 + p11) * 0.25;
+            let out_hint = Vec3::new(c.x, c.y.max(0.1), c.z);
+            let mut n1 = (p10 - p00).cross(p11 - p00);
+            if n1.dot(out_hint) < 0.0 {
+                n1 = -n1;
+            }
+            let mut n2 = (p11 - p00).cross(p01 - p00);
+            if n2.dot(out_hint) < 0.0 {
+                n2 = -n2;
+            }
+            norms[iv][iu] += n1 + n2;
+            norms[iv][iu + 1] += n1;
+            norms[iv + 1][iu + 1] += n1 + n2;
+            norms[iv + 1][iu] += n2;
+        }
+    }
+    for iv in 0..=SEGS_V {
+        let seam = norms[iv][0] + norms[iv][SEGS_U];
+        norms[iv][0] = seam;
+        norms[iv][SEGS_U] = seam;
+    }
+
+    let mut verts = Vec::with_capacity((SEGS_V + 1) * (SEGS_U + 1));
+    let mut indices: Vec<u32> = Vec::with_capacity(SEGS_V * SEGS_U * 6);
+    for iv in 0..=SEGS_V {
+        let vt = iv as f32 / SEGS_V as f32;
+        for iu in 0..=SEGS_U {
+            let ut = iu as f32 / SEGS_U as f32;
+            let n = norms[iv][iu].normalize_or(Vec3::Y);
+            verts.push(MeshVertex {
+                pos: grid[iv][iu].to_array(),
+                normal: n.to_array(),
+                uv: [ut, vt],
+            });
+        }
+    }
+    let stride = (SEGS_U + 1) as u32;
+    for iv in 0..SEGS_V as u32 {
+        for iu in 0..SEGS_U as u32 {
+            let a = iv * stride + iu;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, d, a, d, b]);
+        }
+    }
+
+    // Generate 128x128 theater-authentic procedural chiseled rock texture with crevices & base AO
+    const TEX_SZ: usize = 128;
+    let (hi_c, mid_c, lo_c, snow_cap) = match theater_code {
+        1 => ([142.0f32, 152.0, 168.0], [78.0, 88.0, 102.0], [28.0, 34.0, 44.0], true),
+        2 => ([188.0, 138.0, 84.0], [126.0, 84.0, 48.0], [46.0, 30.0, 18.0], false),
+        3 => ([120.0, 124.0, 130.0], [70.0, 74.0, 80.0], [26.0, 28.0, 34.0], false),
+        _ => ([150.0, 88.0, 56.0], [92.0, 54.0, 38.0], [34.0, 20.0, 16.0], false),
+    };
+    let mut rgba = vec![0u8; TEX_SZ * TEX_SZ * 4];
+    for py in 0..TEX_SZ {
+        let v = py as f32 / (TEX_SZ - 1) as f32; // 0 = crown, 1 = base
+        for px in 0..TEX_SZ {
+            let u = px as f32 / (TEX_SZ - 1) as f32;
+            let ang = u * std::f32::consts::TAU;
+            let sx = ang.cos() * 2.2 + seed * 0.3;
+            let sz = ang.sin() * 2.2 - seed * 0.4;
+            let macro_n = cliff_noise2(sx * 1.4 + v * 3.1, sz * 1.4 - v * 2.2);
+            let crack = (cliff_noise2(sx * 3.6 + v * 5.2, sz * 3.6 + v * 3.4) * 2.0 - 1.0).abs();
+            let crack_ao = (crack / 0.24).clamp(0.32, 1.0);
+            let grit = cliff_noise2(sx * 11.0 + v * 14.0, sz * 11.0 - v * 9.0);
+            let t_shade = (macro_n * 0.72 + grit * 0.28).clamp(0.0, 1.0);
+            // Smooth base contact AO so boulder skirt anchors cleanly into the ground
+            let base_ao = 1.0 - 0.36 * ((v - 0.68) / 0.32).clamp(0.0, 1.0);
+            let mut rgb = [0.0f32; 3];
+            for ch in 0..3 {
+                let c = if t_shade < 0.45 {
+                    let k = t_shade / 0.45;
+                    lo_c[ch] + (mid_c[ch] - lo_c[ch]) * k
+                } else {
+                    let k = (t_shade - 0.45) / 0.55;
+                    mid_c[ch] + (hi_c[ch] - mid_c[ch]) * k
+                };
+                rgb[ch] = c * crack_ao * base_ao;
+            }
+            if snow_cap {
+                let cap = ((0.30 - v + (macro_n - 0.5) * 0.14) / 0.16).clamp(0.0, 1.0);
+                rgb[0] = rgb[0] * (1.0 - cap) + 216.0 * cap;
+                rgb[1] = rgb[1] * (1.0 - cap) + 226.0 * cap;
+                rgb[2] = rgb[2] * (1.0 - cap) + 238.0 * cap;
+            }
+            let idx = (py * TEX_SZ + px) * 4;
+            rgba[idx] = rgb[0].clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = rgb[1].clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = rgb[2].clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    let texture = batch.create_encoded_texture_on_device(device, queue, &rgba, TEX_SZ as u32, TEX_SZ as u32);
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("procedural boulder vertices"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("procedural boulder indices"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    GpuTexturedMesh {
+        primitives: vec![GpuMeshPrimitive {
+            vbuf,
+            ibuf,
+            index_count: indices.len() as u32,
+            texture,
+        }],
+        max_local_y: max_b.y.max(0.25),
+        local_bounds: (min_b.to_array(), max_b.to_array()),
+    }
+}
+
 struct GlbNode {
     right_mount: bool,
     mesh: Option<usize>,
@@ -1912,17 +2101,71 @@ fn default_shaderpack_roots(assets_root: Option<&std::path::Path>) -> Vec<std::p
     roots
 }
 
+/// Feather the map boundary **OUTWARD** into RA2's non-playable outer border ring!
+/// Every playable cell (`b == 255, a == 255`) stays 100% solid & untouched so buildings,
+/// docks, and towers sitting right on the map edge NEVER fade out or disappear!
+/// The 3-4 cell skirt OUTSIDE the playable edge fades smoothly `255 -> 191 -> 127 -> 63 -> 0`.
 fn feather_playfield(bytes: &mut [u8], width: usize) {
     let row = 4 * width;
+    const STEP: u8 = 64;
     for i in (2..bytes.len()).step_by(4) {
         let left = if i % row >= 4 { bytes[i - 4] } else { 0 };
         let up = if i >= row { bytes[i - row] } else { 0 };
-        bytes[i] = bytes[i].min(left.min(up).saturating_add(44));
+        bytes[i] = bytes[i].max(left.max(up).saturating_sub(STEP));
     }
     for i in (2..bytes.len()).step_by(4).rev() {
         let right = if i % row + 4 < row { bytes[i + 4] } else { 0 };
         let down = if i + row < bytes.len() { bytes[i + row] } else { 0 };
-        bytes[i] = bytes[i].min(right.min(down).saturating_add(44));
+        bytes[i] = bytes[i].max(right.max(down).saturating_sub(STEP));
+    }
+    // Mirror outward skirt fade into `a` (keep playable cells at 255, outer skirt at `b`, beyond at 0)
+    for px in bytes.chunks_exact_mut(4) {
+        if px[3] < 255 {
+            px[3] = px[2];
+        }
+    }
+}
+
+/// Propagate R/G fog-of-war visibility outward from playable cells (`a == 255`) into
+/// the 3-cell feathered outer skirt (`0 < a < 255`) so outer-ring terrain matches the
+/// adjacent playable coastline's reveal state without dark shroud bands.
+fn propagate_skirt_vision(bytes: &mut [u8], width: usize) {
+    let row = 4 * width;
+    for _ in 0..4 {
+        for i in (0..bytes.len()).step_by(4) {
+            if bytes[i + 3] == 0 || bytes[i + 3] == 255 {
+                continue;
+            }
+            let mut r = bytes[i];
+            let mut g = bytes[i + 1];
+            if i % row >= 4 && bytes[i - 1] > bytes[i + 3] {
+                r = r.max(bytes[i - 4]);
+                g = g.max(bytes[i - 3]);
+            }
+            if i >= row && bytes[i - row + 3] > bytes[i + 3] {
+                r = r.max(bytes[i - row]);
+                g = g.max(bytes[i - row + 1]);
+            }
+            bytes[i] = r;
+            bytes[i + 1] = g;
+        }
+        for i in (0..bytes.len()).step_by(4).rev() {
+            if bytes[i + 3] == 0 || bytes[i + 3] == 255 {
+                continue;
+            }
+            let mut r = bytes[i];
+            let mut g = bytes[i + 1];
+            if i % row + 4 < row && bytes[i + 7] > bytes[i + 3] {
+                r = r.max(bytes[i + 4]);
+                g = g.max(bytes[i + 5]);
+            }
+            if i + row < bytes.len() && bytes[i + row + 3] > bytes[i + 3] {
+                r = r.max(bytes[i + row]);
+                g = g.max(bytes[i + row + 1]);
+            }
+            bytes[i] = r;
+            bytes[i + 1] = g;
+        }
     }
 }
 
@@ -3330,7 +3573,21 @@ impl World3DRenderer {
                 let idx = usize::from(z) * stride + usize::from(x);
                 inside_mask[idx] = true;
                 let at = idx * 4;
-                if self.fog_bytes.get(at + 2).copied().unwrap_or(255) < 120 {
+                // Detect playable edge cells by checking if any cardinal neighbor is outside playable bounds
+                let is_playable_edge = [( -1i32, 0i32), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| {
+                    let nx = i32::from(x) + dx;
+                    let nz = i32::from(z) + dz;
+                    nx < 0
+                        || nz < 0
+                        || (nx as usize) >= stride
+                        || (nz as usize) >= rows_usize
+                        || self.fog_bytes
+                            .get(4 * (nz as usize * stride + nx as usize) + 3)
+                            .copied()
+                            .unwrap_or(0)
+                            < 255
+                });
+                if is_playable_edge {
                     min_edge_level = min_edge_level.min(cell.level as i8);
                 }
                 let is_water = cell.land_type == LandType::Water as u8
@@ -3522,6 +3779,17 @@ impl World3DRenderer {
                     changed = true;
                 }
             }
+            if changed {
+                propagate_skirt_vision(&mut self.fog_bytes, stride);
+            }
+        } else if changed {
+            // Fog-of-war disabled: mark outward skirt cells fully visible so border blends cleanly
+            for px in self.fog_bytes.chunks_exact_mut(4) {
+                if px[3] > 0 {
+                    px[0] = 255;
+                    px[1] = 255;
+                }
+            }
         }
         let info = [w as f32, h as f32, if vision.is_some() { 1.0 } else { -1.0 }, 0.0];
         if !changed { return info; }
@@ -3552,6 +3820,37 @@ impl World3DRenderer {
     ) -> String {
         let key = format!("@DECK/{}/{}/{}", panel.wood as u8, panel.raised as u8, panel.pier as u8);
         self.custom_glbs.entry(key.clone()).or_insert_with(|| Some(panel.mesh(device, texture)));
+        key
+    }
+
+    /// Build (and cache) a procedural sculpted 3D boulder mesh (`@BOULDER/<theater>/<variant>`)
+    /// for collision-blocking RA2 rock overlays (`IsARock=yes`) and `[Terrain]` rock objects.
+    pub(crate) fn procedural_boulder_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        variant: u8,
+        theater_name: &str,
+    ) -> String {
+        let v = variant % 4;
+        let t_code: u8 = if theater_name.eq_ignore_ascii_case("SNOW") {
+            1
+        } else if theater_name.eq_ignore_ascii_case("DESERT") {
+            2
+        } else if theater_name.eq_ignore_ascii_case("URBAN")
+            || theater_name.eq_ignore_ascii_case("NEWURBAN")
+            || theater_name.eq_ignore_ascii_case("LUNAR")
+        {
+            3
+        } else {
+            0
+        };
+        let key = format!("@BOULDER/{t_code}/{v}");
+        if !self.custom_glbs.contains_key(&key) {
+            let mesh = build_procedural_boulder_mesh(device, queue, batch, v, t_code);
+            self.custom_glbs.insert(key.clone(), Some(mesh));
+        }
         key
     }
 
@@ -5206,19 +5505,25 @@ fn cliff_noise2(x: f32, z: f32) -> f32 {
     ab + (cd - ab) * uz
 }
 
-/// Deterministic 3D world-space VERTICAL columnar rock pillar & crevice displacement for sculpted cliffs.
-/// Matches iconic RA2 fluted vertical sandstone/basalt cliff walls (zero horizontal zebra banding!).
+/// Deterministic non-periodic 3D world-space rocky buttress & crevice displacement for sculpted cliffs.
+/// Aligned with original RA2 vertical rock columns + horizontal sedimentary fracture ledges.
 /// Shared world coordinates guarantee 100% watertight seams across adjacent cliff faces & corners.
 fn cliff_rock_disp_3d(x: f32, y: f32, z: f32) -> f32 {
-    let u = x + z;
-    let wobble = (cliff_noise2(u * 0.90 + 2.7, y * 0.42 - 1.3) - 0.5) * 0.42;
-    let uc = u + wobble;
-    let pillar_a = (uc * 5.2).sin();
-    let pillar_b = (uc * 10.6 + 1.4).sin() * 0.45;
-    let cleft_raw = (cliff_noise2(uc * 2.8 + 5.1, y * 0.32 + 3.7) * 2.0 - 1.0).abs();
+    let u1 = x * 1.13 - z * 0.87;
+    let u2 = x * 0.79 + z * 1.21;
+    let wobble = (cliff_noise2(u1 * 0.68 + 2.7, y * 0.38 - 1.3) - 0.5) * 0.62
+        + (cliff_noise2(u2 * 1.12 - 4.1, y * 0.52 + 1.9) - 0.5) * 0.28;
+    let uc = u1 + wobble;
+    // Bold vertical rock buttresses + secondary fractured ribs (matches RA2 cliff silhouettes!)
+    let buttress = 1.0 - (cliff_noise2(uc * 1.65 + 3.4, y * 0.28 - 2.1) * 2.0 - 1.0).abs();
+    let rib = 1.0 - (cliff_noise2(u2 * 2.35 - 6.2, y * 0.44 + 4.3) * 2.0 - 1.0).abs();
+    // Deep recessed vertical shadow fissures
+    let cleft_raw = (cliff_noise2(uc * 2.85 + 5.1, y * 0.30 + 3.7) * 2.0 - 1.0).abs();
     let cleft = (1.0 - cleft_raw).clamp(0.0, 1.0);
-    let fine_crag = (cliff_noise2(x * 3.0 - z * 2.4, y * 0.95) - 0.5) * 0.08;
-    pillar_a * 0.13 + pillar_b * 0.075 - cleft * cleft * 0.17 + fine_crag
+    // Subtle horizontal sedimentary ledge steps + craggy micro-relief
+    let strata = (cliff_noise2(uc * 0.95 - 1.7, y * 1.75 + 2.3) - 0.5) * 0.085;
+    let fine_crag = (cliff_noise2(x * 3.4 - z * 2.9, y * 1.05) - 0.5) * 0.09;
+    (buttress - 0.46) * 0.28 + (rib - 0.48) * 0.14 - cleft * cleft * 0.22 + strata + fine_crag
 }
 
 #[derive(Clone, Copy, Default)]
@@ -5448,8 +5753,8 @@ fn append_tmp_edge(
         && (end_t - start_t) > 0.98
         && (high[0] - high[1]).abs() < 0.16
     {
-        const SEG_U: usize = 6;
-        const SEG_V: usize = 5;
+        const SEG_U: usize = 8;
+        const SEG_V: usize = 6;
         let high_y = (high[0] + high[1]) * 0.5;
         let ca = cmap.corner(grid_a.0, grid_a.1);
         let cb = cmap.corner(grid_b.0, grid_b.1);
@@ -5484,10 +5789,14 @@ fn append_tmp_edge(
             let cliff_scale = scale_a + (scale_b - scale_a) * t;
             for iv in 0..=SEG_V {
                 let v = iv as f32 / SEG_V as f32; // 0.0 = foot, 1.0 = top rim
-                // Natural battered slope (narrower at top rim, wider rocky base at bottom!)
-                // + slight rounded cliff shoulder just below the top rim (never a razor 90-deg cut)
-                let talus = (1.0 - v).powf(1.42) * 0.20 * cliff_scale;
-                let shoulder = (v * std::f32::consts::PI).sin().powf(0.80) * 0.055 * cliff_scale;
+                // Natural battered talus base + subtle RA2-style overhanging rocky brow near the top rim
+                // with a slight shadow undercut just beneath the crown (never a flat cardboard wall!)
+                let talus = (1.0 - v).powf(1.48) * 0.22 * cliff_scale;
+                let brow_d = (v - 0.87) / 0.11;
+                let brow = (-brow_d * brow_d).exp() * 0.062 * cliff_scale;
+                let undercut_d = (v - 0.67) / 0.13;
+                let undercut = -(-undercut_d * undercut_d).exp() * 0.032 * cliff_scale;
+                let shoulder = (v * std::f32::consts::PI).sin().powf(0.85) * 0.042 * cliff_scale;
                 let y_raw = base_foot.y + height * v;
                 // Tuck the bottom row slightly below the lower cell plane so the battered rock base
                 // sits seamlessly grounded on land/water with zero floating gap!
@@ -5499,13 +5808,13 @@ fn append_tmp_edge(
                 let disp_env = if iv == SEG_V {
                     0.0
                 } else {
-                    (v * std::f32::consts::PI).sin().powf(0.55) * cliff_scale
+                    (v * std::f32::consts::PI).sin().powf(0.50) * cliff_scale
                 };
                 let rock_disp = cliff_rock_disp_3d(world_x, y, world_z) * disp_env;
                 let total_out = if iv == SEG_V {
                     0.0
                 } else {
-                    (talus + shoulder + rock_disp).max(-0.03 * cliff_scale)
+                    (talus + brow + undercut + shoulder + rock_disp).max(-0.04 * cliff_scale)
                 };
                 grid_pos[iu][iv] = Vec3::new(
                     world_x + dir_out.x * total_out,
@@ -5547,11 +5856,19 @@ fn append_tmp_edge(
         for iu in 0..=SEG_U {
             for iv in 0..=SEG_V {
                 let n = (grid_norm[iu][iv] + fallback_n * 0.04).normalize_or(fallback_n);
+                // Bake geometric Cliff-Foot & Concave Crevice Ambient Occlusion into vertex tint!
+                // Grounds the cliff base into the valley/water and deepens inner crevices even with shaders off.
+                let v = iv as f32 / SEG_V as f32;
+                let foot_ao = 0.78 + 0.22 * (v / 0.38).clamp(0.0, 1.0).powf(0.75);
+                let p = grid_pos[iu][iv];
+                let disp_ao = (0.96 + cliff_rock_disp_3d(p.x, p.y, p.z) * 0.65).clamp(0.84, 1.04);
+                let vert_ao = (foot_ao * disp_ao).clamp(0.72, 1.04);
+                let ao_tint = [tint[0] * vert_ao, tint[1] * vert_ao, tint[2] * vert_ao];
                 vertices.push(TerrainVertex {
-                    pos: grid_pos[iu][iv].into(),
+                    pos: p.into(),
                     normal: n.to_array(),
                     uv: grid_uv[iu][iv],
-                    tint,
+                    tint: ao_tint,
                     fallback_uv: fallback,
                     water: [0.0, 0.0],
                 });
@@ -5872,8 +6189,11 @@ fn build_terrain_mesh_buffers(
             None
         };
 
-        // 3D Sculpted Land Boulders & Standing Stones (`地上的石头`): mirror sea-reef extrusion
-        // for flat dry-land Rock tiles (and prominent discrete Rough monoliths) far from cliff rims.
+        // 3D Sculpted Land Boulders (`地上的石头` TMP tiles, e.g. Snowhenge):
+        // STRICT collision-backed gate! ONLY extrude when the cell's OWN base TMP tile is
+        // impassable `Rock` (`base_land_type == Rock && base_ground_walk_blocked`), far from
+        // cliffs/slopes/roads/railroads/bridges/water, AND `boulder_heights` explicitly detects
+        // a discrete dark rock silhouette (NEVER extrude passable Rough, roads, or cliff-backs!).
         let boulder_heights_opt = if reef_heights_opt.is_none()
             && !cell_is_water
             && wet[0][0] < 1.5
@@ -5884,49 +6204,46 @@ fn build_terrain_mesh_buffers(
                 .iter()
                 .any(|&(gx, gz)| cliff_corners.corner(gx, gz).active)
             && live.is_some_and(|c| {
-                let is_rock = c.land_type == LandType::Rock as u8;
-                let is_rough = c.land_type == LandType::Rough as u8;
-                if !is_rock && !is_rough {
+                if c.base_land_type != LandType::Rock as u8
+                    || !c.base_ground_walk_blocked
+                    || !c.ground_walk_blocked
+                {
                     return false;
                 }
-                // Guard: all 4 cardinal neighbors share the exact same elevation (never touch ramps/ledges)
-                let same_lvl = [(-1i32, 0), (1, 0), (0, -1), (0, 1)].iter().all(|&(dx, dz)| {
-                    let nx = i32::from(cell.rx) + dx;
-                    let nz = i32::from(cell.ry) + dz;
-                    nx >= 0
-                        && nz >= 0
-                        && live_terrain
-                            .and_then(|rt| rt.cell(nx as u16, nz as u16))
-                            .is_some_and(|nc| nc.level == c.level && nc.slope_type == 0)
-                });
-                same_lvl
-            })
-        {
-            let is_rock = live.is_some_and(|c| c.land_type == LandType::Rock as u8);
-            if let Some(&(bh, peak_u8)) = tile_atlas.boulder_heights(key) {
-                if is_rock || peak_u8 >= 155 {
-                    Some((bh, peak_u8))
-                } else {
-                    None
-                }
-            } else if is_rock {
-                // Solid uniform Rock cell with no contrasting ground rim: gentle sculpted crag mound
-                let mut dome = [0u8; 49];
-                for gz in 1..6usize {
-                    for gx in 1..6usize {
-                        let dx = (gx as f32 - 3.0) / 2.6;
-                        let dz = (gz as f32 - 3.0) / 2.6;
-                        let d2 = dx * dx + dz * dz;
-                        if d2 < 1.0 {
-                            let h = (1.0 - d2).powf(0.65);
-                            dome[gz * 7 + gx] = (h * 220.0).round() as u8;
+                // All 8 neighbors must be flat at the exact same level and NOT road/rail/bridge/water
+                // (prevents false bumps on cliff-back reclass cells, road ends, and bridge ramps!).
+                let mut ok = true;
+                for dz in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dz == 0 {
+                            continue;
+                        }
+                        let nx = i32::from(cell.rx) + dx;
+                        let nz = i32::from(cell.ry) + dz;
+                        let valid_nb = nx >= 0
+                            && nz >= 0
+                            && live_terrain.and_then(|rt| rt.cell(nx as u16, nz as u16)).is_some_and(|nc| {
+                                nc.level == c.level
+                                    && nc.slope_type == 0
+                                    && !nc.has_bridge_deck
+                                    && !nc.bridge_facts.has_structural_bridge()
+                                    && nc.land_type != LandType::Road as u8
+                                    && nc.land_type != LandType::Railroad as u8
+                                    && nc.land_type != LandType::Water as u8
+                            });
+                        if !valid_nb {
+                            ok = false;
+                            break;
                         }
                     }
+                    if !ok {
+                        break;
+                    }
                 }
-                Some((dome, 118))
-            } else {
-                None
-            }
+                ok
+            })
+        {
+            tile_atlas.boulder_heights(key).copied()
         } else {
             None
         };
@@ -6048,11 +6365,15 @@ fn build_terrain_mesh_buffers(
             for gv in 0..7usize {
                 for gu in 0..7usize {
                     let bn = bnorm[gv][gu].normalize_or(Vec3::Y);
+                    let h_n = f32::from(bh[gv * 7 + gu]) / 255.0;
+                    // Ground contact Ambient Occlusion around boulder base (darkens crease where rock meets ground)
+                    let is_skirt = h_n > 0.05 && h_n < 0.42;
+                    let bao = if is_skirt { 0.80 + 0.20 * ((h_n - 0.05) / 0.37) } else { 1.0 };
                     vertices.push(TerrainVertex {
                         pos: bpos[gv][gu].into(),
                         normal: bn.to_array(),
                         uv: buv[gv][gu],
-                        tint,
+                        tint: [tint[0] * bao, tint[1] * bao, tint[2] * bao],
                         fallback_uv: bfb[gv][gu],
                         water: bwet[gv][gu],
                     });
@@ -8868,9 +9189,15 @@ mod tests {
             if is_reef {
                 c.final_tile_index = 3;
                 c.land_type = LandType::Rock as u8;
+                c.base_land_type = LandType::Rock as u8;
+                c.ground_walk_blocked = true;
+                c.base_ground_walk_blocked = true;
             } else if is_land_boulder {
                 c.final_tile_index = 4;
                 c.land_type = LandType::Rock as u8;
+                c.base_land_type = LandType::Rock as u8;
+                c.ground_walk_blocked = true;
+                c.base_ground_walk_blocked = true;
             } else if z < 16 && !is_far_isle {
                 c.final_tile_index = 1;
                 c.land_type = LandType::Water as u8;
@@ -9079,6 +9406,16 @@ mod tests {
                     renderer.vfx.stamp_vehicle_tread(777, Vec3::new(15.4, 0.05, tz), [0.0, -1.0], [0.24, 0.20, 0.16]);
                 }
                 renderer.vfx.register_explosion_if_new(9991, Vec3::new(16.9, 0.18, 19.6), 1.1, false);
+                renderer.vfx.spawn_surface_impact_vfx(
+                    Vec3::new(16.9, 0.05, 19.6),
+                    crate::render::world_3d_fx::SurfaceImpactKind::Dirt,
+                    1.15,
+                );
+                renderer.vfx.spawn_surface_impact_vfx(
+                    Vec3::new(19.2, 0.02, 16.5),
+                    crate::render::world_3d_fx::SurfaceImpactKind::Water,
+                    1.35,
+                );
                 renderer.vfx.begin_frame(0.35, Some(&terrain));
                 renderer.vfx.append_geometry(cam_right, cam_up, &mut probe_fx_solid, &mut probe_fx_alpha, &mut probe_fx_add);
                 crate::render::world_3d_fx::push_muzzle_star(
@@ -9092,6 +9429,33 @@ mod tests {
                     6.0,
                 );
             }
+            // Also verify collision-backed procedural `@BOULDER/` 3D overlay rock mesh + 2048px sun shadow!
+            let b_key0 = renderer.procedural_boulder_mesh(device, queue, &batch, 0, "TEMPERATE");
+            let b_key1 = renderer.procedural_boulder_mesh(device, queue, &batch, 2, "SNOW");
+            let probe_meshes = vec![
+                (
+                    b_key0,
+                    MeshInstanceGpu {
+                        model: (Mat4::from_translation(Vec3::new(11.3, 0.0, 21.6))
+                            * Mat4::from_rotation_y(0.6)
+                            * Mat4::from_scale(Vec3::new(1.05, 0.95, 0.98)))
+                        .to_cols_array_2d(),
+                        tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                        house_rgb: [0.0; 4],
+                    },
+                ),
+                (
+                    b_key1,
+                    MeshInstanceGpu {
+                        model: (Mat4::from_translation(Vec3::new(12.2, 0.0, 22.3))
+                            * Mat4::from_rotation_y(2.1)
+                            * Mat4::from_scale(Vec3::new(0.86, 1.08, 0.90)))
+                        .to_cols_array_2d(),
+                        tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                        house_rgb: [0.0; 4],
+                    },
+                ),
+            ];
             let mut enc = device.create_command_encoder(&Default::default());
             renderer.render_pass(
                 device, queue, &mut enc,
@@ -9100,7 +9464,7 @@ mod tests {
                 [0, 0, size[0], size[1]],
                 &cam, (Vec3::new(15.5, 0., 16.0), 22.),
                 Some(&atlas), Some(&palettes), None,
-                &draws, &[], &[], &[], &probe_fx_solid, &probe_fx_alpha, &probe_fx_add, &[], &[],
+                &draws, &probe_meshes, &[], &[], &probe_fx_solid, &probe_fx_alpha, &probe_fx_add, &[], &[],
             );
             let read = gpu.read(&mut enc, &color);
             let data = gpu.finish(enc, &[read], size).remove(0);

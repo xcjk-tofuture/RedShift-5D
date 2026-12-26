@@ -119,11 +119,11 @@ fn post_ign(px: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// 8-tap rotated Vogel-disk World-Space Contact Ambient Occlusion (SSAO).
-// Grounds buildings, tanks, trees, and cliff crevices with zero silhouette halos.
+// 12-tap dual-scale rotated Vogel-disk World-Space Horizon Contact Ambient Occlusion (SSAO/HBAO).
+// Grounds buildings, tanks, trees, boulder skirts, and cliff bases/crevices with zero silhouette halos.
 fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: f32, texel: vec2<f32>) -> f32 {
     let strength = u.eye_pos.w;
-    if strength <= 0.01 || dist > 56.0 {
+    if strength <= 0.01 || dist > 68.0 {
         return 1.0;
     }
     let dl = load_depth_uv(uv - vec2<f32>(texel.x, 0.0));
@@ -152,12 +152,12 @@ fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: 
     }
 
     let rot = post_ign(px_pos) * 6.2831853;
-    let rad_px = clamp(24.0 / max(dist, 2.2), 2.5, 14.0);
+    let rad_px = clamp(32.0 / max(dist, 2.0), 3.2, 20.0);
     var occ = 0.0;
     const GOLDEN: f32 = 2.3999632;
-    for (var i = 0; i < 8; i = i + 1) {
+    for (var i = 0; i < 12; i = i + 1) {
         let fi = f32(i) + 0.5;
-        let r = sqrt(fi / 8.0) * rad_px;
+        let r = sqrt(fi / 12.0) * rad_px;
         let a = fi * GOLDEN + rot;
         let s_uv = clamp(uv + vec2<f32>(cos(a), sin(a)) * r * texel, vec2<f32>(0.001), vec2<f32>(0.999));
         let s_d = load_depth_uv(s_uv);
@@ -167,15 +167,17 @@ fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: 
         let w_s = reconstruct_world_pos(s_uv, s_d);
         let v = w_s - w_c;
         let d_len = length(v);
-        if d_len > 0.045 && d_len < 1.45 {
+        if d_len > 0.038 && d_len < 2.15 {
             let dir = v / d_len;
-            let horizon = max(dot(n_c, dir) - 0.16, 0.0);
-            let range_w = 1.0 - smoothstep(0.45, 1.45, d_len);
-            occ += horizon * range_w;
+            let horizon = max(dot(n_c, dir) - 0.13, 0.0);
+            // Dual-scale falloff: crisp tight contact crease + broader architectural/cliff-foot grounding
+            let tight_w = 1.0 - smoothstep(0.22, 0.78, d_len);
+            let wide_w = (1.0 - smoothstep(0.65, 2.15, d_len)) * 0.58;
+            occ += horizon * max(tight_w, wide_w);
         }
     }
-    let dist_fade = 1.0 - smoothstep(30.0, 56.0, dist);
-    return clamp(1.0 - (occ / 8.0) * strength * 1.45 * dist_fade, 0.54, 1.0);
+    let dist_fade = 1.0 - smoothstep(38.0, 68.0, dist);
+    return clamp(1.0 - (occ / 12.0) * strength * 1.92 * dist_fade, 0.38, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -348,35 +350,39 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 1. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, cliffs)
-    // (Anti-aliasing + AMD CAS adaptive sharpening now run cleanly in Pass 4 after tonemap!)
+    // 1. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, boulders, cliffs)
+    // Preserve bright HDR emissives (explosions, arcs, muzzle flashes) so AO deepens shadows without dulling fire!
     if !is_sky {
         let ao = compute_contact_ssao(in.uv, in.pos.xy, w_pos, world_dist, texel);
-        col *= ao;
+        let emissive_keep = smoothstep(0.85, 1.65, max(max(col.r, col.g), col.b));
+        let eff_ao = mix(ao, 1.0, emissive_keep);
+        // Slight cool shadow-tint in occluded creases for natural sky-bounce realism
+        let ao_rgb = mix(vec3<f32>(0.88, 0.92, 1.0), vec3<f32>(1.0), eff_ao) * eff_ao;
+        col *= ao_rgb;
     }
 
-    // 2. Restrained selective HDR bloom (explosions, sun glints, night lights)
+    // 2. Cinematic selective HDR bloom (building windows, energy cores, explosions, arcs, sun glints)
     let bloom_str = u.bloom.x;
     if bloom_str > 0.002 {
         let b = sample_bloom_tex(in.uv);
-        col += b * bloom_str;
+        col += b * (bloom_str * 1.32);
     }
 
-    // 3. True depth-occluded radial celestial godrays / light shafts (sky-only occlusion test!)
+    // 3. True depth-occluded radial celestial godrays / light shafts + golden horizon Mie scatter
     let daylight = u.celestial.x;
     let twilight = u.celestial.y;
     let shaft_tint = mix(vec3<f32>(0.58, 0.74, 1.0), vec3<f32>(1.0, 0.94, 0.80), daylight);
     let glow_tint = mix(shaft_tint, vec3<f32>(1.0, 0.54, 0.22), twilight * 0.85);
     let sun_vis = u.sun.z;
-    let shaft_mul = mix(0.42, 1.0, daylight) + twilight * 0.65;
+    let shaft_mul = mix(0.46, 1.0, daylight) + twilight * 0.78;
     let shaft_str = u.sun.w * sun_vis * shaft_mul;
     if shaft_str > 0.004 || u.atmos.w * sun_vis > 0.004 {
         let sun_uv = u.sun.xy;
         let delta = sun_uv - in.uv;
         let dist = length(delta);
         if u.atmos.w * sun_vis > 0.004 {
-            let sky_weight = select(0.35, 1.0, is_sky);
-            let glow = exp(-dist * 2.8) * u.atmos.w * sun_vis * (0.24 + twilight * 0.28) * mix(0.42, 1.0, daylight) * sky_weight;
+            let sky_weight = select(0.45, 1.0, is_sky);
+            let glow = exp(-dist * 2.5) * u.atmos.w * sun_vis * (0.30 + twilight * 0.36) * mix(0.42, 1.0, daylight) * sky_weight;
             col += glow_tint * glow;
         }
         if shaft_str > 0.004 {

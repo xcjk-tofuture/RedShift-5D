@@ -162,6 +162,23 @@ struct MoveOrderMarker {
     duration: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SurfaceImpactKind {
+    Water,
+    Sand,
+    Snow,
+    Dirt,
+    Concrete,
+}
+
+struct WaterWaveRipple {
+    pos: Vec3,
+    max_radius: f32,
+    age: f32,
+    duration: f32,
+    rings: u8,
+}
+
 struct PsiPulse {
     pos: Vec3,
     radius: f32,
@@ -372,6 +389,7 @@ pub struct Vfx3dState {
     muzzle_flashes: Vec<MuzzleFlashBurst>,
     move_markers: Vec<MoveOrderMarker>,
     psi_pulses: Vec<PsiPulse>,
+    water_ripples: Vec<WaterWaveRipple>,
     debris: Vec<DebrisChunk>,
     smoke: Vec<SmokePuff>,
     tread_marks: VecDeque<TreadMark>,
@@ -403,6 +421,7 @@ impl Default for Vfx3dState {
             muzzle_flashes: Vec::new(),
             move_markers: Vec::new(),
             psi_pulses: Vec::new(),
+            water_ripples: Vec::new(),
             debris: Vec::new(),
             smoke: Vec::new(),
             tread_marks: VecDeque::new(),
@@ -520,6 +539,11 @@ impl Vfx3dState {
         while self.tread_marks.front().is_some_and(|tm| tm.age >= tm.duration) {
             self.tread_marks.pop_front();
         }
+
+        for wr in &mut self.water_ripples {
+            wr.age += dt;
+        }
+        self.water_ripples.retain(|wr| wr.age < wr.duration);
 
         // Delay only the cosmetic hit. Crossing the threshold also works on a slow frame.
         let mut hits = Vec::new();
@@ -1475,6 +1499,207 @@ impl Vfx3dState {
         });
     }
 
+    /// Spawn terrain/water-aware physical impact interaction VFX:
+    /// - Water: towering frothy white-cyan water column + radial spray crown + concentric expanding water wave ripples
+    /// - Sand / Beach / Desert: sunlit golden-ochre sand fountain + low radial sand-dust skirt + tumbling sand clods
+    /// - Dirt / Grass / Soil: earthy brown-ochre dust & dirt plume + arcing soil/turf clods
+    /// - Snow: crisp icy-white powdery snow spray burst + flying snow chunks
+    /// - Concrete / Road / Rock: pale grey stone dust puff + tumbling concrete/rock chips
+    pub fn spawn_surface_impact_vfx(
+        &mut self,
+        pos: Vec3,
+        surface: SurfaceImpactKind,
+        power: f32,
+    ) {
+        let p = power.clamp(0.28, 2.4);
+        match surface {
+            SurfaceImpactKind::Water => {
+                // 1. Concentric expanding frothy water wave ripples on the water surface
+                if self.water_ripples.len() >= 48 {
+                    self.water_ripples.remove(0);
+                }
+                self.water_ripples.push(WaterWaveRipple {
+                    pos,
+                    max_radius: (1.05 + 1.45 * p).clamp(0.9, 4.2),
+                    age: 0.0,
+                    duration: (0.72 + 0.52 * p).clamp(0.65, 1.85),
+                    rings: if p >= 0.85 { 3 } else { 2 },
+                });
+                // 2. Towering vertical water geyser plume (shoots up fast, falls under gravity!)
+                let col_cnt = if p >= 1.2 { 8 } else if p >= 0.65 { 5 } else { 3 };
+                for i in 0..col_cnt {
+                    let frac = i as f32 / col_cnt.max(1) as f32;
+                    let ang = self.next_rand() * std::f32::consts::TAU;
+                    let spread = (0.14 + 0.42 * self.next_rand()) * p.sqrt();
+                    let up = (2.1 + (1.0 - frac * 0.45) * 3.8 * p + self.next_rand() * 1.4).clamp(1.6, 8.8);
+                    let r_rad = self.next_rand();
+                    let r_dur = self.next_rand();
+                    let seed = self.next_rand();
+                    self.push_puff_capped(SmokePuff {
+                        pos: pos + Vec3::new(ang.cos() * 0.12 * p, 0.06 + frac * 0.14 * p, ang.sin() * 0.12 * p),
+                        vel: Vec3::new(ang.cos() * spread, up, ang.sin() * spread),
+                        radius: (0.16 + r_rad * 0.16) * p.sqrt().clamp(0.6, 1.7),
+                        grow_rate: 0.42 * p.sqrt(),
+                        drag: 1.15,
+                        gravity: 6.4,
+                        color: [0.84, 0.95, 1.0],
+                        alpha: 0.82,
+                        age: 0.0,
+                        duration: (0.62 + r_dur * 0.34) * p.sqrt().clamp(0.75, 1.45),
+                        seed,
+                        style: SmokeStyle::WaterSplash,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    });
+                }
+                // 3. Low radial frothy splash crown skimming outward above the wave ring
+                let crown_cnt = if p >= 0.85 { 6 } else { 3 };
+                for i in 0..crown_cnt {
+                    let ang = (i as f32 / crown_cnt as f32) * std::f32::consts::TAU + self.next_rand() * 0.4;
+                    let spd = (0.95 + self.next_rand() * 1.15) * p.sqrt();
+                    let r_vy = self.next_rand();
+                    let r_rad = self.next_rand();
+                    let r_dur = self.next_rand();
+                    let seed = self.next_rand();
+                    self.push_puff_capped(SmokePuff {
+                        pos: pos + Vec3::new(ang.cos() * 0.22 * p, 0.08, ang.sin() * 0.22 * p),
+                        vel: Vec3::new(ang.cos() * spd, 0.95 + r_vy * 0.95 * p, ang.sin() * spd),
+                        radius: (0.20 + r_rad * 0.12) * p.sqrt().clamp(0.6, 1.5),
+                        grow_rate: 0.52 * p.sqrt(),
+                        drag: 1.9,
+                        gravity: 3.2,
+                        color: [0.76, 0.92, 0.98],
+                        alpha: 0.68,
+                        age: 0.0,
+                        duration: 0.56 + r_dur * 0.24,
+                        seed,
+                        style: SmokeStyle::WaterSplash,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    });
+                }
+            }
+            SurfaceImpactKind::Sand | SurfaceImpactKind::Dirt | SurfaceImpactKind::Snow | SurfaceImpactKind::Concrete => {
+                let (plume_col_a, plume_col_b, clod_col, plume_grav) = match surface {
+                    SurfaceImpactKind::Sand => (
+                        [0.88, 0.74, 0.46],
+                        [0.94, 0.82, 0.56],
+                        [0.68, 0.52, 0.30],
+                        2.1_f32,
+                    ),
+                    SurfaceImpactKind::Snow => (
+                        [0.90, 0.95, 1.0],
+                        [0.82, 0.90, 0.98],
+                        [0.86, 0.92, 0.98],
+                        1.8_f32,
+                    ),
+                    SurfaceImpactKind::Concrete => (
+                        [0.64, 0.63, 0.60],
+                        [0.74, 0.73, 0.70],
+                        [0.42, 0.42, 0.44],
+                        0.9_f32,
+                    ),
+                    _ => (
+                        // Dirt / Grass / Earth
+                        [0.54, 0.44, 0.30],
+                        [0.68, 0.58, 0.42],
+                        [0.28, 0.22, 0.15],
+                        1.7_f32,
+                    ),
+                };
+                // 1. Upward fountain of sand/dirt/snow/stone dust kicked directly out of the crater
+                let fountain_cnt = if p >= 1.2 { 6 } else if p >= 0.65 { 4 } else { 2 };
+                for _ in 0..fountain_cnt {
+                    let ang = self.next_rand() * std::f32::consts::TAU;
+                    let hspd = (0.35 + self.next_rand() * 0.95) * p.sqrt();
+                    let up = (1.15 + self.next_rand() * 2.25 * p).clamp(0.9, 5.4);
+                    let mix_t = self.next_rand();
+                    let col = [
+                        plume_col_a[0] + (plume_col_b[0] - plume_col_a[0]) * mix_t,
+                        plume_col_a[1] + (plume_col_b[1] - plume_col_a[1]) * mix_t,
+                        plume_col_a[2] + (plume_col_b[2] - plume_col_a[2]) * mix_t,
+                    ];
+                    let r_rad = self.next_rand();
+                    let r_dur = self.next_rand();
+                    let seed = self.next_rand();
+                    self.push_puff_capped(SmokePuff {
+                        pos: pos + Vec3::new(ang.cos() * 0.14 * p, 0.08, ang.sin() * 0.14 * p),
+                        vel: Vec3::new(ang.cos() * hspd, up, ang.sin() * hspd),
+                        radius: (0.17 + r_rad * 0.14) * p.sqrt().clamp(0.55, 1.65),
+                        grow_rate: 0.48 * p.sqrt(),
+                        drag: 1.65,
+                        gravity: plume_grav,
+                        color: col,
+                        alpha: if surface == SurfaceImpactKind::Snow { 0.72 } else { 0.64 },
+                        age: 0.0,
+                        duration: (0.72 + r_dur * 0.42) * p.sqrt().clamp(0.70, 1.45),
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    });
+                }
+                // 2. Ground-hugging radial billowing dust/sand/snow ring (lingers realistically!)
+                let ring_cnt = if p >= 0.85 { 5 } else if p >= 0.50 { 3 } else { 1 };
+                for i in 0..ring_cnt {
+                    let ang = (i as f32 / ring_cnt as f32) * std::f32::consts::TAU + self.next_rand() * 0.5;
+                    let spd = (0.85 + self.next_rand() * 1.15) * p.sqrt();
+                    let r_vy = self.next_rand();
+                    let r_rad = self.next_rand();
+                    let r_dur = self.next_rand();
+                    let seed = self.next_rand();
+                    self.push_puff_capped(SmokePuff {
+                        pos: pos + Vec3::new(ang.cos() * 0.24 * p, 0.07, ang.sin() * 0.24 * p),
+                        vel: Vec3::new(ang.cos() * spd, 0.22 + r_vy * 0.28, ang.sin() * spd),
+                        radius: (0.24 + r_rad * 0.16) * p.sqrt().clamp(0.55, 1.6),
+                        grow_rate: 0.64 * p.sqrt(),
+                        drag: 2.0,
+                        gravity: -0.04,
+                        color: plume_col_b,
+                        alpha: 0.52,
+                        age: 0.0,
+                        duration: (1.05 + r_dur * 0.55) * p.sqrt().clamp(0.75, 1.45),
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    });
+                }
+                // 3. Kicked-up soil/sand/snow/concrete clods arcing out of the impact!
+                let clod_cnt = if p >= 1.1 { 7 } else if p >= 0.60 { 4 } else { 2 };
+                for _ in 0..clod_cnt {
+                    if self.debris.len() >= 240 {
+                        break;
+                    }
+                    let ang = self.next_rand() * std::f32::consts::TAU;
+                    let spd = (1.2 + self.next_rand() * 2.6) * p.sqrt();
+                    let up = (2.1 + self.next_rand() * 3.4) * p.sqrt();
+                    let sz = (0.024 + self.next_rand() * 0.032) * p.sqrt().clamp(0.7, 1.4);
+                    let r0 = self.next_rand() * 6.0;
+                    let r1 = self.next_rand() * 6.0;
+                    let s0 = (self.next_rand() - 0.5) * 14.0;
+                    let s1 = (self.next_rand() - 0.5) * 14.0;
+                    let shade = 0.85 + self.next_rand() * 0.30;
+                    let r_dur = self.next_rand();
+                    self.debris.push(DebrisChunk {
+                        pos: pos + Vec3::new(ang.cos() * 0.12, 0.08, ang.sin() * 0.12),
+                        vel: Vec3::new(ang.cos() * spd, up, ang.sin() * spd),
+                        rot: Vec3::new(r0, r1, 0.0),
+                        spin: Vec3::new(s0, s1, 5.0),
+                        half_size: Vec3::new(sz, sz * 0.72, sz * 0.88),
+                        color: [
+                            (clod_col[0] * shade).min(1.0),
+                            (clod_col[1] * shade).min(1.0),
+                            (clod_col[2] * shade).min(1.0),
+                        ],
+                        age: 0.0,
+                        duration: 0.55 + r_dur * 0.42,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn register_explosion_if_new(
         &mut self,
         anim_id: u64,
@@ -2059,7 +2284,7 @@ impl Vfx3dState {
         // 0. Persistent dual-track tank tread marks (ground-hugging decals rendered before smoke)
         for tm in &self.tread_marks {
             let fade = (1.0 - tm.age / tm.duration).clamp(0.0, 1.0);
-            let alpha = 0.42 * fade * fade;
+            let alpha = 0.62 * fade * fade;
             if alpha <= 0.01 {
                 continue;
             }
@@ -2067,12 +2292,12 @@ impl Vfx3dState {
             let fz = tm.fwd_xz[1];
             let rx = -fz;
             let rz = fx;
-            let half_l = 0.21_f32;
-            let half_w = 0.055_f32;
+            let half_l = 0.25_f32;
+            let half_w = 0.068_f32;
             let y = tm.pos.y + 0.014;
             let col = [tm.color[0], tm.color[1], tm.color[2], alpha];
             let norm = [0.0, 0.0, 5.0];
-            for side in [-0.18_f32, 0.18_f32] {
+            for side in [-0.19_f32, 0.19_f32] {
                 let cx = tm.pos.x + rx * side;
                 let cz = tm.pos.z + rz * side;
                 let v0 = FxVertex3D { pos: [cx - fx * half_l - rx * half_w, y, cz - fz * half_l - rz * half_w], normal: norm, color: col, uv: [-0.9, -0.9] };
@@ -2213,6 +2438,28 @@ impl Vfx3dState {
                     fb.pos + Vec3::Y * 0.05,
                     rr,
                     [fb.color[0], fb.color[1] * 0.9, fb.color[2] * 0.8 + 0.2, alpha * 0.22 * (1.0 - t / 0.55)],
+                );
+            }
+        }
+
+        // Concentric expanding water splash wave ripples from shells, bombs & naval impacts!
+        for wr in &self.water_ripples {
+            let rings = wr.rings.max(1);
+            for i in 0..rings {
+                let delay = i as f32 * 0.14;
+                let span = (wr.duration - delay).max(0.20);
+                let t = (wr.age - delay) / span;
+                if !(0.0..1.0).contains(&t) {
+                    continue;
+                }
+                let ease = 1.0 - (1.0 - t).powf(1.85);
+                let radius = (0.28 + wr.max_radius * ease) / 0.78;
+                let fade = (1.0 - t).powf(1.45) * (0.58 - i as f32 * 0.11).max(0.18);
+                push_shockwave_ring(
+                    add_out,
+                    wr.pos + Vec3::Y * 0.04,
+                    radius,
+                    [0.72 + 0.24 * (1.0 - t), 0.90 + 0.08 * (1.0 - t), 1.0, fade],
                 );
             }
         }

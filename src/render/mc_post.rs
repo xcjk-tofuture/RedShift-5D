@@ -468,10 +468,10 @@ impl McPostProcessor {
         };
         let is_srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
         let ssao_str = match pack.profile {
-            crate::render::mc_shaderpack::McQualityProfile::Low => 0.28,
-            crate::render::mc_shaderpack::McQualityProfile::Medium => 0.42,
-            crate::render::mc_shaderpack::McQualityProfile::High => 0.56,
-            crate::render::mc_shaderpack::McQualityProfile::Ultra => 0.68,
+            crate::render::mc_shaderpack::McQualityProfile::Low => 0.42,
+            crate::render::mc_shaderpack::McQualityProfile::Medium => 0.62,
+            crate::render::mc_shaderpack::McQualityProfile::High => 0.80,
+            crate::render::mc_shaderpack::McQualityProfile::Ultra => 0.96,
         };
         let base = McPostUniform {
             screen_info: [1.0 / t.width as f32, 1.0 / t.height as f32, is_srgb, pack.tonemap.as_f32()],

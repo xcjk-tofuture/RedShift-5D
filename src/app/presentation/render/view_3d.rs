@@ -311,8 +311,12 @@ fn explosion_fx_scale(upper_name: &str) -> Option<(f32, bool)> {
     if upper_name.contains("NUKE") || upper_name.contains("ATOMB") || upper_name.contains("DEMOB") {
         return Some((5.5, true));
     }
-    if upper_name.contains("TWLT100") || upper_name.contains("TWLT070") || upper_name.contains("V3EXP") {
-        return Some((2.2, true));
+    if upper_name.contains("TWLT100")
+        || upper_name.contains("TWLT070")
+        || upper_name.contains("V3EXP")
+        || upper_name.contains("KTSTL")
+    {
+        return Some((2.35, true));
     }
     if upper_name.contains("SONIC") || upper_name.contains("PSYGAS") {
         return None;
@@ -1424,6 +1428,54 @@ pub(super) fn render_3d_tactical_pass(
         cam.fps_active && !cam.fps_third_person && cam.fps_garrison_host_id.is_none()
             && Some(*id) == fps_view_unit_id
     });
+/// Classify the terrain/water surface under world position `pos` for physical projectile impact VFX
+/// (water geyser + wave rings, golden desert/beach sand plume, dirt/grass clods, snow spray, concrete dust).
+fn classify_surface_impact(
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    theater_name: &str,
+    pos: Vec3,
+) -> crate::render::world_3d_fx::SurfaceImpactKind {
+    use crate::render::world_3d_fx::SurfaceImpactKind;
+    use crate::rules::terrain_rules::LandType;
+    let theater_up = theater_name.to_ascii_uppercase();
+    let is_snow = theater_up.contains("SNOW");
+    let is_desert = theater_up.contains("DESERT");
+    let is_urban = theater_up.contains("URBAN");
+    if let Some(rt) = terrain {
+        let rx = pos.x.floor().max(0.0) as u16;
+        let ry = pos.z.floor().max(0.0) as u16;
+        if let Some(cell) = rt.cell(rx, ry) {
+            let water_y = f32::from(cell.level as i8) * ELEVATION_TO_WORLD;
+            let on_high_bridge = cell.high_bridge_deck_level().is_some() && pos.y > water_y + 0.55;
+            if on_high_bridge {
+                return SurfaceImpactKind::Concrete;
+            }
+            if cell.land_type == LandType::Water as u8 {
+                return SurfaceImpactKind::Water;
+            }
+            if cell.land_type == LandType::Beach as u8 {
+                return if is_snow { SurfaceImpactKind::Snow } else { SurfaceImpactKind::Sand };
+            }
+            if cell.land_type == LandType::Road as u8
+                || cell.land_type == LandType::Railroad as u8
+                || cell.land_type == LandType::Rock as u8
+                || cell.land_type == LandType::Wall as u8
+            {
+                return SurfaceImpactKind::Concrete;
+            }
+        }
+    }
+    if is_snow {
+        SurfaceImpactKind::Snow
+    } else if is_desert {
+        SurfaceImpactKind::Sand
+    } else if is_urban {
+        SurfaceImpactKind::Concrete
+    } else {
+        SurfaceImpactKind::Dirt
+    }
+}
+
     for (ev, extra_sound) in new_impacts {
         let from = Vec3::from_array(ev.start_pos);
         let to = Vec3::from_array(ev.hit_pos);
@@ -1457,6 +1509,24 @@ pub(super) fn render_3d_tactical_pass(
             world_3d.vfx.spawn_weapon_shot_vfx(from, to, WeaponVfxKind::Sonic, [0.5,0.9,1.0]);
         } else if ev.missile && to_visible {
             world_3d.vfx.spawn_weapon_impact_vfx(to, WeaponVfxKind::Rocket, ev.color, ev.killed);
+            let live_t = state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| rt.simulation.resolved_terrain());
+            let surf = classify_surface_impact(
+                live_t,
+                &state.match_state.match_presentation.theater_name,
+                to,
+            );
+            let surf_y = sample_terrain_world_y(live_t, to.x, to.z);
+            if (to.y - surf_y).abs() <= 1.35 || ev.target_id.is_none() {
+                world_3d.vfx.spawn_surface_impact_vfx(
+                    Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z),
+                    surf,
+                    if ev.killed { 1.30 } else { 0.95 },
+                );
+            }
         } else if ev.is_beam && !is_magnet_impact && from_visible {
             let beam_kind = if ev.is_electric {
                 WeaponVfxKind::Tesla
@@ -1504,6 +1574,31 @@ pub(super) fn render_3d_tactical_pass(
                 world_3d
                     .vfx
                     .spawn_weapon_impact_vfx(to, impact_kind, ev.color, ev.killed);
+            }
+            // Physical shell/bullet-to-surface interaction: sand plumes, water geysers & ripples,
+            // dirt/grass clods, snow sprays & concrete chips!
+            let hits_surface = ev.target_id.is_none() || ev.is_explosive;
+            if hits_surface {
+                let live_t = state
+                    .match_state
+                    .sim_runtime
+                    .presentation()
+                    .and_then(|rt| rt.simulation.resolved_terrain());
+                let surf = classify_surface_impact(
+                    live_t,
+                    &state.match_state.match_presentation.theater_name,
+                    to,
+                );
+                let surf_y = sample_terrain_world_y(live_t, to.x, to.z);
+                if (to.y - surf_y).abs() <= 1.25 || ev.target_id.is_none() {
+                    let surf_pos = Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z);
+                    let power = if ev.is_explosive {
+                        if ev.killed { 1.35 } else { 1.0 }
+                    } else {
+                        0.42
+                    };
+                    world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power);
+                }
             }
         }
         let own_hit = !network || (fps_unit_id.is_some() && ev.shooter_id == fps_unit_id);
@@ -2655,24 +2750,7 @@ pub(super) fn render_3d_tactical_pass(
                         world_3d.vfx.spawn_vehicle_dust(rear, -fwd * 0.45, dust_col);
                     }
                 }
-                // Subtle dusk/night warm headlights projected ahead of ground vehicles (no floating orb!)
-                let night_headlight = if mc_enabled_f > 0.5 {
-                    ((1.0 - cel.daylight) * 0.95 + cel.twilight * 0.45).clamp(0.0, 1.0)
-                } else {
-                    (1.0 - ambient).clamp(0.0, 1.0)
-                };
-                if night_headlight > 0.38 && dist_sq < 28.0 * 28.0 {
-                    let h_from = unit_pos + fwd * 0.42 + Vec3::Y * 0.28;
-                    let h_to = unit_pos + fwd * 2.45 + Vec3::Y * 0.16;
-                    cam_uniform.combat.add(
-                        shadow_focus.0,
-                        h_from,
-                        h_to,
-                        [1.0, 0.90, 0.68],
-                        2.3,
-                        0.32 * night_headlight,
-                    );
-                }
+                // Tank headlights shelved for now so dynamic light slots stay focused on buildings, fires & combat!
             }
             let wants_health_bar = fog_visible && !sinking
                 && matches!(
@@ -5600,6 +5678,7 @@ pub(super) fn render_3d_tactical_pass(
         enum TerrainModel {
             Voxels(Vec<(VoxelMeshKey, Mat4)>),
             Glb(String),
+            Boulder(String),
         }
         let mut species = std::collections::HashMap::new();
         let frame_idx = (now_secs * 10.0) as u32;
@@ -5623,8 +5702,22 @@ pub(super) fn render_3d_tactical_pass(
                             .collect()));
                     }
                 }
-                world_3d.custom_glb_max_y(device, queue, batch_renderer, &id)
-                    .map(|_| TerrainModel::Glb(id))
+                if world_3d.custom_glb_max_y(device, queue, batch_renderer, &id).is_some() {
+                    return Some(TerrainModel::Glb(id));
+                }
+                // Collision-blocking `[Terrain]` rock objects (`ROCK01..`, `BOULDER*`, `CRAG*`)
+                if id.starts_with("ROCK") || id.contains("BOULDER") || id.contains("CRAG") {
+                    let v = (id.bytes().fold(0u8, |a, b| a.wrapping_add(b))) % 4;
+                    let key = world_3d.procedural_boulder_mesh(
+                        device,
+                        queue,
+                        batch_renderer,
+                        v,
+                        &presentation.theater_name,
+                    );
+                    return Some(TerrainModel::Boulder(key));
+                }
+                None
             });
             let Some(model) = model.as_ref() else { continue };
             let x = f32::from(rx) + 0.5;
@@ -5649,6 +5742,19 @@ pub(super) fn render_3d_tactical_pass(
                     tint_alpha,
                     house_rgb: [0.0, 0.0, 0.0, -2.0], // GLB tree wind sway
                 })),
+                TerrainModel::Boulder(id) => {
+                    let h = (rx as u32).wrapping_mul(73).wrapping_add((ry as u32).wrapping_mul(137));
+                    let yaw = (h % 360) as f32 * (std::f32::consts::TAU / 360.0);
+                    let sx = 0.86 + ((h >> 3) % 28) as f32 * 0.01;
+                    let sy = 0.84 + ((h >> 7) % 34) as f32 * 0.01;
+                    let sz = 0.86 + ((h >> 11) % 28) as f32 * 0.01;
+                    let bm = anchor * Mat4::from_rotation_y(yaw) * Mat4::from_scale(Vec3::new(sx, sy, sz));
+                    mesh_draws.push((id.clone(), MeshInstanceGpu {
+                        model: bm.to_cols_array_2d(),
+                        tint_alpha,
+                        house_rgb: [0.0; 4], // solid rock — zero wind sway
+                    }));
+                }
             }
             replaced_terrain_ids.insert(obj.stable_id());
         }
@@ -5875,24 +5981,31 @@ pub(super) fn render_3d_tactical_pass(
                 } else if pos_fog_visible(wpos) {
                     let fp = Vec3::new(wpos.x, wpos.y.max(gy + 0.08), wpos.z);
                     effect_world_positions.insert(anim_id, fp);
-                    let flicker = 0.76 + 0.24 * (now_secs as f32 * 12.0 + (anim_id % 97) as f32).sin();
-                    let lp = fp + Vec3::Y * 0.35;
-                    cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.46, 0.12], 4.2, 0.56 * flicker);
+                    let flicker = 0.74
+                        + 0.20 * (now_secs as f32 * 13.0 + (anim_id % 97) as f32).sin()
+                        + 0.10 * (now_secs as f32 * 23.0 + (anim_id % 41) as f32).cos();
+                    let lp = fp + Vec3::Y * 0.40;
+                    cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.46, 0.10], 5.4, 0.96 * flicker);
                 } else {
                     hidden_3d_effect_ids.insert(anim_id);
                 }
                 continue;
             }
-            // Burning trees, shrubs & ground fire anims (`FIRE01..04`, `BURN*`, `FLAME*`, `NAPALM*`) cast warm firelight!
-            if type_name.contains("FIRE") || type_name.contains("BURN") || type_name.contains("FLAME") {
+            // Burning soldiers (`FLAMGUY`, `BURN*`), burning trees, shrubs & ground/explosion fire anims cast vivid warm firelight!
+            if type_name.contains("FIRE")
+                || type_name.contains("BURN")
+                || type_name.contains("FLAME")
+                || type_name.contains("FLAM")
+                || type_name.contains("NAPALM")
+            {
                 let wpos = anim_coord_to_world(coord);
                 if pos_fog_visible(wpos) {
                     let gy = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
-                    let flicker = 0.74
-                        + 0.20 * (now_secs as f32 * 13.5 + (anim_id % 73) as f32).sin()
-                        + 0.10 * (now_secs as f32 * 23.0 + (anim_id % 31) as f32).cos();
+                    let flicker = 0.72
+                        + 0.20 * (now_secs as f32 * 14.5 + (anim_id % 73) as f32).sin()
+                        + 0.12 * (now_secs as f32 * 25.0 + (anim_id % 31) as f32).cos();
                     let lp = Vec3::new(wpos.x, wpos.y.max(gy + 0.42), wpos.z);
-                    cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.44, 0.10], 4.5, 0.62 * flicker);
+                    cam_uniform.combat.add(shadow_focus.0, lp, lp, [1.0, 0.44, 0.09], 5.2, 0.94 * flicker);
                 }
             }
             let is_building_slot = anim.building_slot().is_some();
@@ -6045,6 +6158,15 @@ pub(super) fn render_3d_tactical_pass(
             if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
                 let is_fresh = !world_3d.vfx.has_seen_anim(anim_id);
                 world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
+                if is_fresh {
+                    let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
+                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                    if (wpos.y - surf_y).abs() <= 1.35 {
+                        let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
+                        let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.42, 2.2);
+                        world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power);
+                    }
+                }
                 // Restrained first-person camera shockwave micro-shake on nearby heavy explosions!
                 if is_fresh && (cam_state.fps_active || cam_state.fps_unit_id.is_some()) {
                     let dist = _eye.distance(wpos);
@@ -6262,6 +6384,40 @@ pub(super) fn render_3d_tactical_pass(
                 ProjectileVisKind::Missile => {
                     push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
                         p_world, flight_dir, now_secs as f32, 1.0, [0.72, 0.76, 0.78]);
+                    // Blazing HDR missile exhaust flame plume + dynamic flying rocket tail light (Parallax Incursion 00:20/00:24!)
+                    let is_heavy_msl = matches!(
+                        shooter_upper.as_deref(),
+                        Some("V3" | "DRED" | "DREAD" | "VLAD" | "BSUB" | "ORCA" | "BEAG" | "HORNET" | "NASAM" | "GAPAT")
+                    );
+                    let m_len = if is_heavy_msl { 1.12 } else { 0.64 };
+                    let m_wid = if is_heavy_msl { 0.092 } else { 0.064 };
+                    let flick = 0.80 + 0.20 * ((now_secs as f32 * 44.0) + (proj_id as f32 * 1.7)).sin();
+                    let nozzle = p_world - flight_dir * 0.11;
+                    let flame_tail = nozzle - flight_dir * (m_len * flick);
+                    push_tapered_streak(
+                        &mut fx_add_verts,
+                        flame_tail,
+                        nozzle,
+                        cam_forward,
+                        m_wid * flick,
+                        [1.0, 0.54, 0.10, 0.94],
+                    );
+                    push_tapered_streak(
+                        &mut fx_add_verts,
+                        nozzle - flight_dir * (m_len * 0.42 * flick),
+                        nozzle,
+                        cam_forward,
+                        m_wid * 0.48 * flick,
+                        [1.0, 0.96, 0.78, 0.98],
+                    );
+                    cam_uniform.combat.add(
+                        shadow_focus.0,
+                        nozzle,
+                        nozzle,
+                        [1.0, 0.56, 0.14],
+                        if is_heavy_msl { 6.0 } else { 4.8 },
+                        if is_heavy_msl { 1.24 } else { 0.95 } * flick,
+                    );
                     if small_missile_trail(proj_type.as_deref().unwrap_or_default(),
                         ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
                     {
@@ -6936,6 +7092,37 @@ pub(super) fn render_3d_tactical_pass(
                     let dart_scale = if is_aircraft_ordnance { 1.25 } else { 1.0 };
                     push_missile_dart_3d(&mut fx_solid_verts, cam_right, cam_up,
                         p_world, m_dir, now_secs as f32, dart_scale, [0.76, 0.80, 0.84]);
+                    // Blazing HDR FPS missile exhaust flame plume + dynamic flying rocket tail light!
+                    let m_len = if is_aircraft_ordnance { 1.05 } else { 0.66 };
+                    let m_wid = if is_aircraft_ordnance { 0.088 } else { 0.064 };
+                    let flick = 0.80 + 0.20 * ((now_secs as f32 * 44.0) + (idx as f32 * 2.3)).sin();
+                    let nozzle = p_world - m_dir * (0.11 * dart_scale);
+                    if _eye.distance_squared(nozzle) > 0.65 {
+                        push_tapered_streak(
+                            &mut fx_add_verts,
+                            nozzle - m_dir * (m_len * dart_scale * flick),
+                            nozzle,
+                            cam_forward,
+                            m_wid * dart_scale * flick,
+                            [1.0, 0.54, 0.10, 0.94],
+                        );
+                        push_tapered_streak(
+                            &mut fx_add_verts,
+                            nozzle - m_dir * (m_len * 0.42 * dart_scale * flick),
+                            nozzle,
+                            cam_forward,
+                            m_wid * 0.48 * dart_scale * flick,
+                            [1.0, 0.96, 0.78, 0.98],
+                        );
+                    }
+                    cam_uniform.combat.add(
+                        shadow_focus.0,
+                        nozzle,
+                        nozzle,
+                        [1.0, 0.56, 0.14],
+                        if is_aircraft_ordnance { 5.8 } else { 4.8 },
+                        if is_aircraft_ordnance { 1.18 } else { 0.95 } * flick,
+                    );
                     if is_aircraft_ordnance
                         || small_missile_trail(&pname.to_ascii_uppercase(),
                             ptype.and_then(|p| p.image.as_deref()), ptype.is_some_and(|p| p.use_line_trail))
@@ -7326,6 +7513,7 @@ pub(super) fn render_3d_tactical_pass(
                 let is_wall = flags.is_some_and(|f| f.wall);
                 let is_tiberium = flags.is_some_and(|f| f.tiberium);
                 let is_crate = flags.is_some_and(|f| f.crate_type);
+                let is_rock_overlay = flags.is_some_and(|f| f.is_a_rock);
                 let overlay_name = overlay_id.and_then(|id| {
                     overlay_registry
                         .and_then(|registry| registry.name(id))
@@ -7532,6 +7720,41 @@ pub(super) fn render_3d_tactical_pass(
                             ));
                             rendered_3d_resource = true;
                         }
+                    } else if is_rock_overlay {
+                        // Collision-blocking RA2 Overlay rocks (`IsARock=yes`, e.g. ROCK01..ROCK07):
+                        // render sculpted 3D faceted boulders matching collision 1-to-1 with real shadows & SSAO!
+                        let hash = (rx as u32)
+                            .wrapping_mul(89)
+                            .wrapping_add((ry as u32).wrapping_mul(149))
+                            .wrapping_add(u32::from(overlay_id.unwrap_or(0)) * 31)
+                            .wrapping_add(u32::from(wall_frame) * 17);
+                        let variant = (hash % 4) as u8;
+                        let key = world_3d.procedural_boulder_mesh(
+                            device,
+                            queue,
+                            batch_renderer,
+                            variant,
+                            &presentation.theater_name,
+                        );
+                        let yaw = (hash % 360) as f32 * (std::f32::consts::TAU / 360.0);
+                        let sx = 0.84 + ((hash >> 3) % 30) as f32 * 0.01;
+                        let sy = 0.80 + ((hash >> 7) % 38) as f32 * 0.01;
+                        let sz = 0.84 + ((hash >> 11) % 30) as f32 * 0.01;
+                        let model = Mat4::from_translation(Vec3::new(
+                            rx as f32 + 0.5,
+                            ground_y,
+                            ry as f32 + 0.5,
+                        )) * Mat4::from_rotation_y(yaw)
+                            * Mat4::from_scale(Vec3::new(sx, sy, sz));
+                        mesh_draws.push((
+                            key,
+                            MeshInstanceGpu {
+                                model: model.to_cols_array_2d(),
+                                tint_alpha,
+                                house_rgb: [0.0; 4],
+                            },
+                        ));
+                        rendered_3d_resource = true;
                     } else if is_tiberium {
                         let is_gem = overlay_name
                             .is_some_and(|n| n.to_ascii_uppercase().contains("GEM"));

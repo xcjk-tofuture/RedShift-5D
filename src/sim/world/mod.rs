@@ -5121,12 +5121,16 @@ impl Simulation {
             weapon = Some(selected);
         }
 
-        // The hit ID was useful for weapon choice, C4, ASW and admission.
-        // Never use it to steer a manual round, its second barrel, an elite
-        // follow-up or a passenger toward an entity after the trigger.
-        // Explicit target-only callers have no camera point to preserve.
+        // Keep target_id for designated/lock weapons AND genuine guided homing missiles
+        // (deployed GGI AAHeatSeeker2 / MissileLauncher / MissileLauncherE, IFV/Aegis/Orca/SAM)
+        // so moving tanks & aircraft are accurately tracked instead of missed by curving flares!
+        let weapon_is_homing = weapon.is_some_and(|w| {
+            fps_is_homing_projectile(w.projectile.as_deref().unwrap_or(""), &w.id)
+        });
         let target_id = target_id.filter(|_| {
-            aim_world_hint.is_none() || self.fps_uses_target_lock(shooter_id, rules)
+            aim_world_hint.is_none()
+                || weapon_is_homing
+                || self.fps_uses_target_lock(shooter_id, rules)
         });
         let is_repair = weapon.is_some_and(|w| w.damage < 0);
         let melee_kind = obj.and_then(|o| fps_specials_a::fps_melee_kind(o, &raw_type));
@@ -5449,26 +5453,33 @@ impl Simulation {
             )
         } else if is_missile_ship {
             let speed = missile_speed;
-            let ticks = (effective_range_cells / speed + 2.0).ceil().clamp(1.0, 240.0) as u16;
+            // Account for oblique upward launch flare + curved turn arc so guided missiles
+            // (including fast 3-star Elite missiles) never expire mid-air before reaching target.
+            let ticks = ((effective_range_cells / speed) * 1.45 + 14.0)
+                .ceil()
+                .clamp(12.0, 240.0) as u16;
             let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
                 .hypot(resolved_aim.1[2] - origin_xyz[2])
                 .hypot(resolved_aim.1[1] - origin_xyz[1]);
             // Oblique climbing launch off the rail for both locked and free-aimed
             // missile shots, scaled with distance so close shots still converge on crosshair.
             let flare = (speed * 0.45).min(0.40) * ((aim_dist - 1.5) / 7.0).clamp(0.0, 1.0);
+            let range_cap = effective_range_cells + 0.75;
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
                 0.0_f32,
                 ticks,
-                effective_range_cells * effective_range_cells,
+                range_cap * range_cap,
                 raw_dmg,
                 cell_spread.max(0.75),
             )
         } else if homing_shot {
-            // Orca / IFV missile / deployed GGI `RedEye2`: oblique pod flare +
-            // curving homing arc for both locked and free-aimed shots.
+            // Orca / IFV missile / deployed GGI `MissileLauncher` & 3-star `MissileLauncherE`:
+            // oblique pod flare + curving homing arc with generous lifetime & terminal range slack.
             let speed = missile_speed;
-            let ticks = (effective_range_cells / speed + 2.0).ceil().clamp(1.0, 240.0) as u16;
+            let ticks = ((effective_range_cells / speed) * 1.45 + 14.0)
+                .ceil()
+                .clamp(12.0, 240.0) as u16;
             let aim_dist = (resolved_aim.1[0] - origin_xyz[0])
                 .hypot(resolved_aim.1[2] - origin_xyz[2])
                 .hypot(resolved_aim.1[1] - origin_xyz[1]);
@@ -5478,11 +5489,12 @@ impl Simulation {
             } else {
                 (speed * 0.38).min(0.40) * dist_scale
             };
+            let range_cap = effective_range_cells + 0.75;
             (
                 [dir[0] * speed, dir[1] * speed + flare, dir[2] * speed],
                 0.0_f32,
                 ticks,
-                effective_range_cells * effective_range_cells,
+                range_cap * range_cap,
                 raw_dmg,
                 cell_spread.max(0.75),
             )
@@ -5820,7 +5832,11 @@ impl Simulation {
         if guided && target.is_some() {
             vel.y += (speed * 0.38).min(0.40) * ((distance - 2.5) / 8.).clamp(0., 1.);
         }
-        let ticks = (range / speed).ceil() + if guided { 2. } else { 0. };
+        let ticks = if guided {
+            ((range / speed) * 1.45 + 14.0).ceil()
+        } else {
+            (range / speed).ceil()
+        };
         let damage = match pax_vet {
             VeterancyRank::Elite => shot.damage * 145 / 100,
             VeterancyRank::Veteran => shot.damage * 120 / 100,
@@ -8034,13 +8050,36 @@ impl Simulation {
                 });
             }
 
-            // No physical target remains at a free-aim or lost-lock endpoint.
-            if reached_aim && !reached_max_range && best_t > 1.0 {
-                // No surface crossed: keep the commanded detonation point.
-                best_t = if delta_len > 0.0 {
+            // Terminal detonation for guided homing missiles (including deployed GGI / 3-star GGI):
+            // 1) Even if `reached_max_range` tripped on the same terminal tick as `reached_aim`,
+            //    NEVER silently swallow the detonation!
+            // 2) If a locked homing missile arrives right at its live tracked entity (`b.target_id`)
+            //    and narrowly passed through a sub-voxel gap, resolve the direct hit cleanly.
+            let homing_near_target = b.homing_turn_rad > 0.0
+                && (reached_aim || reached_max_range || b.ticks_left <= 1)
+                && tracked_target.is_some_and(|tp| {
+                    let dx = p1[0] - tp[0];
+                    let dy = p1[1] - tp[1];
+                    let dz = p1[2] - tp[2];
+                    dx * dx + dy * dy + dz * dz <= 0.95 * 0.95
+                });
+            if (reached_aim || homing_near_target) && best_t > 1.0 {
+                best_t = if reached_aim && delta_len > 0.0 {
                     (1.0 - (1.0 / 256.0) / delta_len).max(0.0)
-                } else { 0.0 };
-                hit_terrain = true;
+                } else {
+                    1.0
+                };
+                if let Some(tid) = b.target_id.filter(|&tid| {
+                    tid != b.shooter_id
+                        && self.substrate.entities.get(tid).is_some_and(|e| {
+                            e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && e.health.current() > 0
+                        })
+                }) {
+                    hit_entity_id = Some(tid);
+                    hit_terrain = false;
+                } else {
+                    hit_terrain = true;
+                }
             }
             // The flak fuse wins only when nothing solid was struck first:
             // detonate at the shell's current point against the locked entity
@@ -8285,19 +8324,12 @@ impl Simulation {
                     }
                 }
 
-                // Trigger authentic area/splash damage for explosive shells, rockets, or ground hits
-                let near_self_ground = hit_entity_id.is_none()
-                    && self.fps_controlled_entity == Some(b.shooter_id)
-                    && self.substrate.entities.get(b.shooter_id).is_some_and(|e| {
-                        let xy = crate::sim::movement::ground_pose::position_world_xy(&e.position);
-                        let dx = (xy[0] as f32 / 256.0) - hit_pos[0];
-                        let dz = (xy[1] as f32 / 256.0) - hit_pos[2];
-                        let r = b.cell_spread + 1.15;
-                        dx * dx + dz * dz <= r * r
-                    });
+                // Trigger authentic area/splash damage for explosive shells, rockets, Kirov bombs, or ground hits.
+                // Note: `apply_area_damage_filtered` already excludes `b.shooter_id` (and allies unless force-fire),
+                // so never suppress splash near the shooter's horizontal XY (which previously broke Kirov bombs
+                // dropped straight beneath the airship!).
                 if b.melee_kind.is_none()
                     && !b.is_repair
-                    && !near_self_ground
                     && (b.cell_spread > 0.0 || hit_entity_id.is_none())
                     && let Some(warhead) = rules.warhead(&b.warhead_name)
                     && (b.cell_spread > 0.0 || warhead.cell_spread_f64 > 0.0)
@@ -8351,9 +8383,46 @@ impl Simulation {
                             }
                         })
                         .collect();
-                    let z_lep = ((hit_pos[1] / crate::map::terrain::ELEVATION_TO_WORLD)
+                    // Ground/building/ground-unit impacts must project splash Z onto the ground/bridge plane
+                    // so hitting a building roof or upper tank hull never adds 300+ leptons of vertical error
+                    // that kills horizontal splash damage to surrounding units!
+                    let hit_is_airborne = airburst
+                        || hit_entity_id.is_some_and(|tid| {
+                            self.substrate.entities.get(tid).is_some_and(|e| {
+                                e.category() == EntityCategory::Aircraft
+                                    || crate::sim::movement::air_movement::current_fly_height(
+                                        e,
+                                        self.resolved_terrain.as_ref(),
+                                    ) > 128
+                            })
+                        });
+                    let raw_z_lep = ((hit_pos[1] / crate::map::terrain::ELEVATION_TO_WORLD)
                         * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
                         .round() as i32;
+                    let z_lep = if hit_is_airborne {
+                        raw_z_lep
+                    } else {
+                        let rx = hit_pos[0].max(0.0).floor() as u16;
+                        let ry = hit_pos[2].max(0.0).floor() as u16;
+                        self.resolved_terrain
+                            .as_ref()
+                            .and_then(|t| t.cell(rx, ry))
+                            .map_or(raw_z_lep, |c| {
+                                let gz = i32::from(c.level as i8)
+                                    * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+                                if let Some(deck_lvl) = c.high_bridge_deck_level() {
+                                    let dz = i32::from(deck_lvl)
+                                        * crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS;
+                                    if (raw_z_lep - dz).abs() < (raw_z_lep - gz).abs() {
+                                        dz
+                                    } else {
+                                        gz
+                                    }
+                                } else {
+                                    gz
+                                }
+                            })
+                    };
                     let impact = ProjectileCoord::new(
                         (hit_pos[0] * 256.0).round() as i32,
                         (hit_pos[2] * 256.0).round() as i32,
