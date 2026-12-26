@@ -236,7 +236,7 @@ fn fs_skybox(in: SkyVertexOut) -> @location(0) vec4<f32> {
     // Screen-space Interleaved Gradient Noise dither breaks 8-bit dark sky banding with zero moire
     let ign = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     let dither = (ign - 0.5) * (1.0 / 255.0);
-    return vec4<f32>(max(srgb_decode(col) + vec3<f32>(dither), vec3<f32>(0.0)), 1.0);
+    return vec4<f32>(max(out_scene_rgb(col) + vec3<f32>(dither), vec3<f32>(0.0)), 1.0);
 }
 
 fn mc_hash31(p: vec3<f32>) -> f32 {
@@ -845,6 +845,53 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
+// Smooth HDR-preserving sRGB-to-linear decode: preserves values > 1.0 cleanly into Rgba16Float HDR!
+fn srgb_decode_hdr(c: vec3<f32>) -> vec3<f32> {
+    let p = max(c, vec3<f32>(0.0));
+    let sdr = srgb_decode(min(p, vec3<f32>(1.0)));
+    let hdr = pow(p, vec3<f32>(2.2));
+    return select(hdr, sdr, p <= vec3<f32>(1.0));
+}
+
+fn out_scene_rgb(c: vec3<f32>) -> vec3<f32> {
+    if cam.mc_fx.w > 0.5 {
+        return srgb_decode_hdr(clamp(c, vec3<f32>(0.0), vec3<f32>(6.0)));
+    }
+    return srgb_decode(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+// Shared 9-tap rotated Vogel-disk soft PCF shadow lookup for Terrain, Voxels & GLB Meshes!
+fn sample_sun_shadow(sc: vec3<f32>, frag_xy: vec2<f32>, bias: f32, fog: f32) -> f32 {
+    let edge = max(abs(sc.x), abs(sc.y));
+    if edge >= 1.0 || sc.z <= 0.0 || sc.z >= 1.0 || fog <= 0.5 {
+        return 0.0;
+    }
+    let coords = sc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let inv_dim = 1.0 / f32(textureDimensions(shadow_map).x);
+    let rot = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let radius = select(1.15, 1.70, cam.mc_fx.w > 0.5) * inv_dim;
+    var visible = 0.0;
+    const GOLDEN: f32 = 2.3999632;
+    for (var i = 0; i < 9; i = i + 1) {
+        let fi = f32(i) + 0.5;
+        let r = sqrt(fi / 9.0) * radius;
+        let a = fi * GOLDEN + rot;
+        let off = vec2<f32>(cos(a), sin(a)) * r;
+        visible += textureSampleCompareLevel(shadow_map, shadow_sampler, coords + off, sc.z - bias);
+    }
+    let sh_fade = select(smoothstep(0.28, 0.89, cam.sky_params.z), 1.0, cam.mc_fx.w > 0.5);
+    return (1.0 - visible / 9.0) * (1.0 - smoothstep(0.80, 1.0, edge)) * smoothstep(0.50, 0.98, fog) * sh_fade;
+}
+
+// Multi-octave organic island shoreline warp: turns straight square map borders
+// into natural irregular coves, headlands, beaches, and lapping surf meeting the ocean!
+fn island_coast_warp(p: vec2<f32>) -> f32 {
+    let macro_bay = (sky_fbm(p * 0.10 + vec2<f32>(4.2, -7.1)) - 0.5) * 0.58;
+    let cove = (sky_fbm(p * 0.26 + vec2<f32>(-2.9, 6.4)) - 0.5) * 0.26;
+    let rocky = (sky_noise(p * 0.85 + vec2<f32>(9.1, 1.3)) - 0.5) * 0.09;
+    return macro_bay + cove + rocky;
+}
+
 // ===========================================================================
 // 1. 3D Heightmap Terrain Pipeline (Group 1 = BatchRenderer texture BGL)
 // ===========================================================================
@@ -881,16 +928,30 @@ struct TerrainVertexOut {
 
 @vertex
 fn vs_terrain(in: TerrainVertexIn) -> TerrainVertexOut {
+    var pos = in.pos;
+    // Organic Island Coastline Vertex Slope: gently dip the outermost border rim of land maps
+    // into irregular sandy coves & coastal headlands down to sea level instead of a flat square edge!
+    if cam.fog_info.z != 0.0 && in.water.x < 0.5 {
+        let uv_fog = clamp(pos.xz / max(cam.fog_info.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let edge_b = textureSampleLevel(t_fog_map, s_fog_map, uv_fog, 0.0).b;
+        if edge_b < 0.92 {
+            let warp = island_coast_warp(pos.xz) * (1.0 - smoothstep(0.55, 0.92, edge_b));
+            let coast = edge_b + warp;
+            let dip = 1.0 - smoothstep(0.14, 0.56, coast);
+            let target_y = cam.water_params.x - 0.14;
+            pos.y = mix(pos.y, min(pos.y, target_y), dip * dip);
+        }
+    }
     var out: TerrainVertexOut;
-    out.clip_pos = cam.view_proj * vec4<f32>(in.pos, 1.0);
+    out.clip_pos = cam.view_proj * vec4<f32>(pos, 1.0);
     out.uv = in.uv;
     out.normal = in.normal;
     out.tint = in.tint;
     out.fallback_uv = in.fallback_uv;
-    out.world_xz = in.pos.xz;
-    out.world_y = in.pos.y;
+    out.world_xz = pos.xz;
+    out.world_y = pos.y;
     out.water = in.water;
-    out.sun_clip = (sunlight.view_proj * vec4<f32>(in.pos, 1.0)).xyz;
+    out.sun_clip = (sunlight.view_proj * vec4<f32>(pos, 1.0)).xyz;
     return out;
 }
 
@@ -1567,6 +1628,34 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
         let macro_ao = mix(1.0, clamp(0.92 + 0.16 * hc, 0.88, 1.08), clamp(relief_str * 0.65, 0.0, 0.85));
         relief_ao = turf_lift * macro_ao * (1.0 - undercut * 0.22 * clamp(relief_str, 0.0, 1.4));
     }
+    // Crisp HD world-space micro-detail + tri-planar sculpted cliff rock strata
+    // (eliminates blurry 60x30 pixel zoom and stretched vertical cliff UVs at close/mid range!)
+    let dist_eye_t = length(cam.water_eye.xyz - world_pos);
+    let hd_fade = (1.0 - smoothstep(10.0, 36.0, dist_eye_t)) * select(0.0, 1.0, cam.mc_fx.w > 0.5);
+    if hd_fade > 0.01 && !is_water {
+        let grass_m = mc_grass_mask(rgb);
+        if cliff_mask > 0.10 {
+            // World-space Tri-Planar Sedimentary Rock Strata + Crevice AO
+            let horiz_u = in.world_xz.x * 1.15 + in.world_xz.y * 1.15;
+            let strata_warp = (sky_fbm(vec2<f32>(horiz_u * 0.45, in.world_y * 1.6)) - 0.5) * 1.4;
+            let bands = sin(in.world_y * 16.0 + strata_warp * 3.2) * 0.5 + 0.5;
+            let rock_grain = sky_fbm(vec2<f32>(horiz_u * 2.8, in.world_y * 5.2));
+            let cracks = smoothstep(0.32, 0.78, sky_noise(vec2<f32>(horiz_u * 6.5, in.world_y * 3.0)));
+            let rock_lum = 0.74 + 0.24 * bands + 0.22 * (rock_grain - 0.5) - 0.14 * (1.0 - cracks);
+            let rock_tint = mix(vec3<f32>(0.88, 0.84, 0.78), vec3<f32>(1.08, 1.02, 0.94), bands);
+            let c_w = cliff_mask * hd_fade;
+            rgb = mix(rgb, rgb * rock_tint * clamp(rock_lum, 0.55, 1.28), c_w * 0.85);
+            let strata_n = (bands - 0.5) * 0.32 * c_w;
+            n = normalize(n + vec3<f32>(0.0, strata_n, 0.0));
+        } else {
+            // Fine crisp grass-blade / mineral sand micro-grain (subtle ±6.5%, zero noisy speckle)
+            let g1 = sky_noise(in.world_xz * 15.5) - 0.5;
+            let g2 = sky_noise(in.world_xz * 33.0 + vec2<f32>(4.1, 7.9)) - 0.5;
+            let micro = (g1 * 0.65 + g2 * 0.35) * mix(0.11, 0.16, grass_m) * hd_fade;
+            rgb = clamp(rgb * (1.0 + micro), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+
     var styled = shade_surface_style(rgb * in.tint, n, cam.params.x, cam.params.y, true);
     let native_water = shore_water(tex);
     if is_water {
@@ -1582,29 +1671,7 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let field = field_at(in.world_xz);
     if field.w == 0.0 { discard; }
     let fog = field.x * field.y;
-    // Only the ground receives the silhouette. The models retain their own palette shading.
-    let sc = in.sun_clip;
-    let edge = max(abs(sc.x),abs(sc.y));
-    var occlusion = 0.0;
-    if edge < 1.0 && sc.z > 0.0 && sc.z < 1.0 && fog > 0.5 {
-        let coords = sc.xy * vec2<f32>(0.5,-0.5) + 0.5;
-        let inv_dim = 1.0 / f32(textureDimensions(shadow_map).x);
-        // 9-tap rotated Vogel-disk soft PCF (smooth penumbra on buildings, tanks, trees & airborne Kirovs)
-        let rot = fract(52.9829189 * fract(dot(in.clip_pos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-        let radius = select(1.15, 1.75, cam.mc_fx.w > 0.5) * inv_dim;
-        var visible = 0.0;
-        const GOLDEN: f32 = 2.3999632;
-        for (var i = 0; i < 9; i = i + 1) {
-            let fi = f32(i) + 0.5;
-            let r = sqrt(fi / 9.0) * radius;
-            let a = fi * GOLDEN + rot;
-            let off = vec2<f32>(cos(a), sin(a)) * r;
-            visible += textureSampleCompareLevel(shadow_map, shadow_sampler, coords + off, sc.z - 0.00014);
-        }
-        let sh_fade = select(smoothstep(0.28,0.89,cam.sky_params.z), 1.0, cam.mc_fx.w > 0.5);
-        occlusion = (1.0 - visible / 9.0) * (1.0-smoothstep(0.80,1.0,edge))
-            * smoothstep(0.50,0.98,fog) * sh_fade;
-    }
+    let occlusion = sample_sun_shadow(in.sun_clip, in.clip_pos.xy, 0.00014, fog);
     var ground: vec3<f32>;
     if cam.mc_fx.w > 0.5 && !is_water {
         // True Shaderpack terrain relighting (sun/moon color temp, cool sky shadows, hemisphere ambient)
@@ -1647,9 +1714,59 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     } else {
         ground = styled * (vec3<f32>(1.0) - vec3<f32>(0.32,0.29,0.23) * occlusion);
     }
+    var out_alpha = field.w;
+    // Organic Natural Island Coastline Transition on outer land boundaries:
+    // Replaces straight square map edges with irregular sandy beaches, coastal rock outcrops,
+    // and lapping white surf foam melting seamlessly into the surrounding infinite ocean!
+    if cam.fog_info.z != 0.0 && !is_water {
+        let uv_fog = clamp(in.world_xz / max(cam.fog_info.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let edge_b = textureSampleLevel(t_fog_map, s_fog_map, uv_fog, 0.0).b;
+        if edge_b < 0.92 {
+            let warp = island_coast_warp(in.world_xz) * (1.0 - smoothstep(0.55, 0.92, edge_b));
+            let coast = edge_b + warp;
+            if coast < 0.06 {
+                discard;
+            }
+            // Natural theater-matched beach sand / coastal rock outcrop
+            let snow_th = cam.sky_params.w == 1.0;
+            let desert_th = cam.sky_params.w == 2.0;
+            let rock_n = sky_fbm(in.world_xz * 0.95 + vec2<f32>(3.1, 8.7));
+            var beach_albedo = mix(vec3<f32>(0.76, 0.68, 0.52), vec3<f32>(0.44, 0.41, 0.37), smoothstep(0.46, 0.72, rock_n));
+            if snow_th {
+                beach_albedo = mix(vec3<f32>(0.48, 0.52, 0.58), vec3<f32>(0.76, 0.82, 0.88), smoothstep(0.40, 0.74, rock_n));
+            } else if desert_th {
+                beach_albedo = mix(vec3<f32>(0.82, 0.66, 0.42), vec3<f32>(0.58, 0.36, 0.22), smoothstep(0.48, 0.76, rock_n));
+            }
+            // Darken wet sand right next to the waterline
+            let wet_band = 1.0 - smoothstep(0.18, 0.36, coast);
+            let beach_base = beach_albedo * (1.0 - wet_band * 0.36);
+            let beach_lit = select(
+                shade_surface_style(beach_base * in.tint, n, cam.params.x, cam.params.y, true),
+                mc_relight(beach_base * in.tint, world_pos, n, occlusion, 0.08 + wet_band * 0.18, 36.0, true),
+                cam.mc_fx.w > 0.5,
+            );
+            let beach_blend = 1.0 - smoothstep(0.28, 0.52, coast);
+            ground = mix(ground, beach_lit, beach_blend);
+
+            // Organic lapping surf foam along the irregular shoreline contour
+            let t = cam.sky_params.x;
+            let wave_osc = sin(t * 2.1 - coast * 34.0 + rock_n * 7.0);
+            let surf_band = (1.0 - smoothstep(0.0, 0.075, abs(coast - 0.21 + wave_osc * 0.018)))
+                * (0.45 + 0.55 * smoothstep(0.25, 0.78, rock_n));
+            let daylight_f = select(smoothstep(0.24, 1.0, cam.sky_params.z), cam.mc_sky.y, cam.mc_fx.w > 0.5);
+            let surf_col = mix(vec3<f32>(0.34, 0.44, 0.60), vec3<f32>(0.90, 0.96, 1.0), daylight_f);
+            ground = mix(ground, surf_col, clamp(surf_band * 0.68, 0.0, 0.72));
+
+            // Seamless organic alpha dissolve into the surrounding infinite ocean
+            out_alpha = min(out_alpha, smoothstep(0.06, 0.19, coast));
+        }
+    }
     let lit_ground = mc_aerial_fog(world_pos, combat_light(world_pos, n, ground, select(2u, 3u, is_water), fog));
-    let encoded = clamp(mist_color(in.world_xz, lit_ground, field), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(srgb_decode(encoded), field.w);
+    // Under MC mode, organic island coastline + unified infinite ocean handle map borders cleanly
+    // without a pale border mist band (Fog-of-War & shroud `field.xy` remain 100% intact!).
+    let mist_field = select(field, vec4<f32>(field.x, field.y, 1.0, field.w), cam.mc_fx.w > 0.5);
+    let final_rgb = mist_color(in.world_xz, lit_ground, mist_field);
+    return vec4<f32>(out_scene_rgb(final_rgb), out_alpha);
 }
 
 // ===========================================================================
@@ -1791,16 +1908,24 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.world_normal / n_len, n_len > 0.0001);
     let material_id = select((in.source_palette >> 12u) & 7u, 2u, (in.source_palette & 0x800u) != 0u);
     let kind = surface_kind(material_id,encoded,team_pixel,1.0);
+    let field = field_at(in.world_pos.xz);
+    if field.w == 0.0 || field.y == 0.0 { discard; }
+    let fog_vis = field.x * field.y;
+    // Real self-shadows & inter-object shadows (turrets on hulls, buildings on units, Kirovs on bases!)
+    let vox_shadow_pos = in.world_pos + n * 0.048;
+    let vox_sc = (sunlight.view_proj * vec4<f32>(vox_shadow_pos, 1.0)).xyz;
+    let vox_occ = select(0.0, sample_sun_shadow(vox_sc, in.clip_pos.xy, 0.00055, fog_vis), cam.fog_info.w < 0.5);
     var lit: vec3<f32>;
     if cam.mc_fx.w > 0.5 {
         let base_c = encoded * in.tint_alpha.rgb;
         let sp = select(0.16, 0.42, kind == 3u || kind == 4u);
         let sh = select(28.0, 64.0, kind == 3u || kind == 4u);
-        lit = mc_relight(base_c, in.world_pos, n, 0.0, sp, sh, false)
+        lit = mc_relight(base_c, in.world_pos, n, vox_occ * 0.85, sp, sh, false)
             + mc_night_emissive(encoded, in.world_pos, n, kind, team_pixel);
     } else {
         lit = shade_surface_style(encoded * in.tint_alpha.rgb, n, cam.params.z, cam.params.w, false);
         lit = material_response(lit,encoded*in.tint_alpha.rgb,n,kind);
+        lit *= vec3<f32>(1.0) - vec3<f32>(0.28, 0.26, 0.22) * vox_occ;
     }
     var alpha = in.tint_alpha.a;
 
@@ -1839,8 +1964,6 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
             lit = mix(lit, scan_col * 1.45, flash * 0.88);
         }
     }
-    let field = field_at(in.world_pos.xz);
-    if field.w == 0.0 || field.y == 0.0 { discard; }
     // Negative progress on a completed provider identifies its charged
     // material. Keep the base, faction paint and nearby objects untouched.
     if in.slice_params.w == 0.0 && in.slice_params.x < -0.5 && !team_pixel {
@@ -1861,11 +1984,11 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
         let rim = 1.0 - smoothstep(0.016, 0.064, abs(h - 0.76));
         let intensity = clamp((0.50 * crown + 0.52 * rim) * pulse * field.x, 0.0, 0.90);
         // Keep the band saturated even on already bright concrete or snow.
-        lit = mix(lit, charge, intensity * 0.64) + charge * intensity * 0.35;
+        lit = mix(lit, charge, intensity * 0.64) + charge * intensity * select(0.35, 0.75, cam.mc_fx.w > 0.5);
     }
-    lit = mist_color(in.world_pos.xz, mc_aerial_fog(in.world_pos, combat_light(in.world_pos,n,lit,kind,field.x * field.y)), field);
+    lit = mist_color(in.world_pos.xz, mc_aerial_fog(in.world_pos, combat_light(in.world_pos,n,lit,kind,fog_vis)), field);
     alpha *= field.w;
-    return vec4<f32>(srgb_decode(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
+    return vec4<f32>(out_scene_rgb(lit), alpha);
 }
 
 // ===========================================================================
@@ -2182,20 +2305,25 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
     }
     let field = field_at(in.world_xz);
     if field.w == 0.0 || field.y == 0.0 { discard; }
+    let fog_vis = field.x * field.y;
     let bridge_kind = select(2u,4u,part == 4u || part == 8u);
     let kind = select(surface_kind(in.material_id,base_rgb,paint_coverage > 0.1,tex.a),bridge_kind,bridge);
     let pos = vec3<f32>(in.world_xz.x,in.world_y,in.world_xz.y);
+    let mesh_shadow_pos = pos + n * 0.048;
+    let mesh_sc = (sunlight.view_proj * vec4<f32>(mesh_shadow_pos, 1.0)).xyz;
+    let mesh_occ = select(0.0, sample_sun_shadow(mesh_sc, in.clip_pos.xy, 0.00055, fog_vis), cam.fog_info.w < 0.5);
     if cam.mc_fx.w > 0.5 {
         let base_c = base_rgb * in.tint_alpha.rgb;
         let sp = select(0.14, 0.40, kind == 3u || kind == 4u);
         let sh = select(24.0, 58.0, kind == 3u || kind == 4u);
-        styled = mc_relight(base_c, pos, n, 0.0, sp, sh, false)
+        styled = mc_relight(base_c, pos, n, mesh_occ * 0.85, sp, sh, false)
             + mc_night_emissive(base_rgb, pos, n, kind, paint_coverage > 0.1);
     } else {
         styled = material_response(styled,base_rgb*in.tint_alpha.rgb,n,kind);
+        styled *= vec3<f32>(1.0) - vec3<f32>(0.28, 0.26, 0.22) * mesh_occ;
     }
-    let lit = mist_color(in.world_xz, mc_aerial_fog(pos, combat_light(pos,n,styled,kind,field.x * field.y)), field);
-    return vec4<f32>(srgb_decode(clamp(lit,vec3<f32>(0.),vec3<f32>(1.))), select(tex.a,1.0,bridge) * in.tint_alpha.a * field.w);
+    let lit = mist_color(in.world_xz, mc_aerial_fog(pos, combat_light(pos,n,styled,kind,fog_vis)), field);
+    return vec4<f32>(out_scene_rgb(lit), select(tex.a,1.0,bridge) * in.tint_alpha.a * field.w);
 }
 
 // ============================================================================
@@ -2337,7 +2465,9 @@ fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
     if alpha < 0.01 {
         discard;
     }
-    return vec4<f32>(srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
+    // True HDR emission for beams, explosions & muzzle flashes when MC HDR pipeline is active
+    let hdr_boost = select(1.0, 1.85, cam.mc_fx.w > 0.5 && in.uv.y >= -8.8);
+    return vec4<f32>(out_scene_rgb(rgb * hdr_boost), alpha);
 }
 
 @fragment
@@ -2399,33 +2529,39 @@ fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
         rgb = mix(rgb * lit, vec3<f32>(1.0, 0.62, 0.18), clamp(flash * 1.35, 0.0, 1.0));
         alpha = alpha * mask;
     } else if style > 0.5 {
-        // Style 1: Turbulent blackbody explosion fireball / burning flame plume
+        // Style 1: Turbulent blackbody explosion fireball / burning flame plume (HDR incandescent core!)
         let np = vec2<f32>(p.x * 2.5, p.y * 2.2 - age_t * 1.8) + vec2<f32>(seed * 31.7, seed * 9.3);
         let n = fx_fbm(np);
         let shape = smoothstep(0.96, 0.14, r + (0.48 - n) * 0.60);
         let heat = clamp((1.0 - r * 0.92) * (0.65 + 0.55 * n) * (1.0 - age_t * 0.68), 0.0, 1.0);
-        // Blackbody gradient: dark soot rim -> crimson -> vivid orange -> incandescent yellow-white core
         let soot = vec3<f32>(0.10, 0.09, 0.10);
         let crimson = vec3<f32>(0.78, 0.16, 0.03);
         let orange = mix(vec3<f32>(1.0, 0.48, 0.08), in.color.rgb, 0.45);
-        let white_hot = vec3<f32>(1.0, 0.96, 0.78);
+        let white_hot = vec3<f32>(1.0, 0.96, 0.78) * select(1.0, 2.2, cam.mc_fx.w > 0.5);
         var col = mix(soot, crimson, smoothstep(0.06, 0.30, heat));
         col = mix(col, orange, smoothstep(0.28, 0.62, heat));
         col = mix(col, white_hot, smoothstep(0.62, 0.92, heat));
         rgb = col;
         alpha = alpha * shape;
     } else {
-        // Style 0: Soft 3D-shaded billowing volumetric smoke / rocket trail / storm cloud
+        // Style 0: Sunlit 3D-shaded billowing volumetric dust / smoke / rocket contrail
         let np = rp * 2.35 + vec2<f32>(seed * 29.3, seed * 13.7 - age_t * 0.45);
         let n = fx_fbm(np);
         let mask = smoothstep(0.98, 0.16, r + (0.50 - n) * 0.62);
-        // Hemispherical normal approximation for convincing 3D self-shadowed cloud volume
         let nz = sqrt(max(0.0, 1.0 - r * r));
         let hemi = normalize(vec3<f32>(p.x + (n - 0.5) * 0.55, p.y + (n - 0.5) * 0.55, nz));
         let sun_l = normalize(vec3<f32>(sun2.x, sun2.y, 0.65));
         let ndotl = clamp(dot(hemi, sun_l) * 0.5 + 0.5, 0.0, 1.0);
-        let lit = mix(0.56, 1.12, ndotl);
-        rgb = clamp(rgb * lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        if cam.mc_fx.w > 0.5 {
+            // Directional warm sunlit top + cool shaded belly matching Parallax Incursion dust/smoke
+            let day = cam.mc_sky.y;
+            let sun_tint = cam.mc_light_col.rgb * mix(0.42, 1.18, day);
+            let amb_tint = mix(vec3<f32>(0.14, 0.19, 0.32), vec3<f32>(0.42, 0.48, 0.58), day);
+            rgb = rgb * mix(amb_tint, sun_tint, smoothstep(0.15, 0.92, ndotl));
+        } else {
+            let lit = mix(0.56, 1.12, ndotl);
+            rgb = clamp(rgb * lit, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
         alpha = alpha * mask;
     }
 
@@ -2433,7 +2569,7 @@ fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
     if alpha < 0.015 {
         discard;
     }
-    return vec4<f32>(srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))), alpha);
+    return vec4<f32>(out_scene_rgb(rgb), alpha);
 }
 
 @fragment

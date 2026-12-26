@@ -77,7 +77,25 @@ fn encode_out(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_scene(uv: vec2<f32>) -> vec3<f32> {
-    return decode_lin(textureSampleLevel(t_scene, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb);
+    // Scene target is true 16-bit linear HDR (Rgba16Float) — read directly without gamma decode!
+    return max(textureSampleLevel(t_scene, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb, vec3<f32>(0.0));
+}
+
+fn sample_perceptual(uv: vec2<f32>) -> vec3<f32> {
+    let raw = clamp(textureSampleLevel(t_scene, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if u.screen_info.z > 0.5 {
+        // Hardware sRGB texture returned linear -> convert to perceptual sRGB for FXAA & CAS
+        return pow(raw, vec3<f32>(1.0 / 2.2));
+    }
+    return raw;
+}
+
+fn encode_from_perceptual(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    if u.screen_info.z > 0.5 {
+        return pow(clamped, vec3<f32>(2.2));
+    }
+    return clamped;
 }
 
 fn sample_bloom_tex(uv: vec2<f32>) -> vec3<f32> {
@@ -170,12 +188,13 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
     let c4 = sample_scene(in.uv + vec2<f32>(d.x, d.y));
     let avg = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
 
-    let thresh = max(u.bloom.y, 0.25);
-    let knee = thresh * 0.35;
+    // True HDR soft-knee bright pass: only super-bright highlights (> 1.0) bloom cleanly
+    let thresh = max(u.bloom.y + 0.18, 0.96);
+    let knee = thresh * 0.30;
     let br = max(max(avg.r, avg.g), avg.b);
     let soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     let contrib = max(soft * soft / max(4.0 * knee, 1e-4), br - thresh) / max(br, 1e-4);
-    let bloom = avg * clamp(contrib, 0.0, 2.2);
+    let bloom = avg * clamp(contrib, 0.0, 3.2);
     return vec4<f32>(bloom, 1.0);
 }
 
@@ -302,19 +321,8 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let w_pos = select(reconstruct_world_pos(in.uv, raw_d), u.eye_pos.xyz + vec3<f32>(0.0, 100.0, 0.0), is_sky);
     let world_dist = select(length(w_pos - u.eye_pos.xyz), 999.0, is_sky);
 
-    // 1. Crisp HD anti-ringing micro-sharpen (Complementary / BSL clarity, skip sky to avoid banding)
-    let sharp = u.atmos.z;
-    if sharp > 0.005 && !is_sky {
-        let n = sample_scene(in.uv + vec2<f32>(0.0, -texel.y));
-        let s = sample_scene(in.uv + vec2<f32>(0.0, texel.y));
-        let w = sample_scene(in.uv + vec2<f32>(-texel.x, 0.0));
-        let e = sample_scene(in.uv + vec2<f32>(texel.x, 0.0));
-        let blur = (n + s + w + e) * 0.25;
-        let detail = clamp(col - blur, vec3<f32>(-0.20), vec3<f32>(0.20));
-        col = max(col + detail * sharp, vec3<f32>(0.0));
-    }
-
-    // 1b. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, cliffs)
+    // 1. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, cliffs)
+    // (Anti-aliasing + AMD CAS adaptive sharpening now run cleanly in Pass 4 after tonemap!)
     if !is_sky {
         let ao = compute_contact_ssao(in.uv, in.pos.xy, w_pos, world_dist, texel);
         col *= ao;
@@ -444,4 +452,157 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(encode_out(col), 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: FXAA 3.11 Quality Edge Anti-Aliasing + AMD FidelityFX CAS Sharpening
+// Eliminates jagged stair-steps on buildings/cranes/shorelines while making
+// textures and contours razor-crisp without haloing or over-saturation.
+// ---------------------------------------------------------------------------
+fn fxaa_luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn fxaa_pass(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
+    let rgb_m = sample_perceptual(uv);
+    let rgb_n = sample_perceptual(uv + vec2<f32>(0.0, -texel.y));
+    let rgb_s = sample_perceptual(uv + vec2<f32>(0.0, texel.y));
+    let rgb_w = sample_perceptual(uv + vec2<f32>(-texel.x, 0.0));
+    let rgb_e = sample_perceptual(uv + vec2<f32>(texel.x, 0.0));
+
+    let lm = fxaa_luma(rgb_m);
+    let ln = fxaa_luma(rgb_n);
+    let ls = fxaa_luma(rgb_s);
+    let lw = fxaa_luma(rgb_w);
+    let le = fxaa_luma(rgb_e);
+
+    let l_min = min(lm, min(min(ln, ls), min(lw, le)));
+    let l_max = max(lm, max(max(ln, ls), max(lw, le)));
+    let l_range = l_max - l_min;
+    // Skip low-contrast flat regions (keeps sky/smooth gradients 100% untouched)
+    if l_range < max(0.0312, l_max * 0.125) {
+        return rgb_m;
+    }
+
+    let lnw = fxaa_luma(sample_perceptual(uv + vec2<f32>(-texel.x, -texel.y)));
+    let lne = fxaa_luma(sample_perceptual(uv + vec2<f32>(texel.x, -texel.y)));
+    let lsw = fxaa_luma(sample_perceptual(uv + vec2<f32>(-texel.x, texel.y)));
+    let lse = fxaa_luma(sample_perceptual(uv + vec2<f32>(texel.x, texel.y)));
+
+    let l_ns = ln + ls;
+    let l_we = lw + le;
+    let subpix_rcp_range = 1.0 / l_range;
+    let subpix_nswe = l_ns + l_we;
+    let edge_h1 = (-2.0 * lw) + (lnw + lsw);
+    let edge_h2 = (-2.0 * lm) + l_ns;
+    let edge_h3 = (-2.0 * le) + (lne + lse);
+    let edge_h = abs(edge_h1) + abs(edge_h2) * 2.0 + abs(edge_h3);
+
+    let edge_v1 = (-2.0 * ln) + (lnw + lne);
+    let edge_v2 = (-2.0 * lm) + l_we;
+    let edge_v3 = (-2.0 * ls) + (lsw + lse);
+    let edge_v = abs(edge_v1) + abs(edge_v2) * 2.0 + abs(edge_v3);
+    let is_horiz = edge_h >= edge_v;
+
+    let l1 = select(lw, ln, is_horiz);
+    let l2 = select(le, ls, is_horiz);
+    let g1 = abs(l1 - lm);
+    let g2 = abs(l2 - lm);
+    let is1_steep = g1 >= g2;
+    let g_scaled = 0.25 * max(g1, g2);
+
+    var step_len = select(texel.x, texel.y, is_horiz);
+    var l_local_avg = 0.0;
+    if is1_steep {
+        step_len = -step_len;
+        l_local_avg = 0.5 * (l1 + lm);
+    } else {
+        l_local_avg = 0.5 * (l2 + lm);
+    }
+
+    var cur_uv = uv;
+    if is_horiz {
+        cur_uv.y += step_len * 0.5;
+    } else {
+        cur_uv.x += step_len * 0.5;
+    }
+    let off = select(vec2<f32>(0.0, texel.y), vec2<f32>(texel.x, 0.0), is_horiz);
+    var uv1 = cur_uv - off;
+    var uv2 = cur_uv + off;
+    var l_end1 = fxaa_luma(sample_perceptual(uv1)) - l_local_avg;
+    var l_end2 = fxaa_luma(sample_perceptual(uv2)) - l_local_avg;
+    var done1 = abs(l_end1) >= g_scaled;
+    var done2 = abs(l_end2) >= g_scaled;
+
+    // 6-step bilateral edge endpoint search for smooth long diagonal silhouettes
+    var step_mul = array<f32, 6>(1.0, 1.5, 2.0, 2.0, 4.0, 8.0);
+    for (var i = 0; i < 6; i = i + 1) {
+        if done1 && done2 {
+            break;
+        }
+        let m = step_mul[i];
+        if !done1 {
+            uv1 -= off * m;
+            l_end1 = fxaa_luma(sample_perceptual(uv1)) - l_local_avg;
+            done1 = abs(l_end1) >= g_scaled;
+        }
+        if !done2 {
+            uv2 += off * m;
+            l_end2 = fxaa_luma(sample_perceptual(uv2)) - l_local_avg;
+            done2 = abs(l_end2) >= g_scaled;
+        }
+    }
+
+    let d1 = select(uv.y - uv1.y, uv.x - uv1.x, is_horiz);
+    let d2 = select(uv2.y - uv.y, uv2.x - uv.x, is_horiz);
+    let is_dir1 = d1 < d2;
+    let d_final = min(d1, d2);
+    let edge_thick = max(d1 + d2, 1e-5);
+    let pix_off = -d_final / edge_thick + 0.5;
+    let lm_smaller = lm < l_local_avg;
+    let correct_var = (select(l_end2, l_end1, is_dir1) < 0.0) != lm_smaller;
+    var final_off = select(0.0, pix_off, correct_var);
+
+    // Sub-pixel aliasing blend (gentle 0.55 cap preserves crisp voxel/text detail!)
+    let l_avg_all = (1.0 / 12.0) * (2.0 * subpix_nswe + lnw + lne + lsw + lse);
+    let subpix1 = clamp(abs(l_avg_all - lm) * subpix_rcp_range, 0.0, 1.0);
+    let subpix2 = (-2.0 * subpix1 + 3.0) * subpix1 * subpix1;
+    let subpix_off = subpix2 * subpix2 * 0.55;
+    final_off = max(final_off, subpix_off);
+
+    var final_uv = uv;
+    if is_horiz {
+        final_uv.y += final_off * step_len;
+    } else {
+        final_uv.x += final_off * step_len;
+    }
+    return sample_perceptual(final_uv);
+}
+
+@fragment
+fn fs_fxaa_cas(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
+    let center = fxaa_pass(in.uv, texel);
+    let raw_d = load_depth_uv(in.uv);
+    let is_sky = raw_d >= 0.99992;
+
+    // AMD FidelityFX CAS (Contrast-Adaptive Sharpening) on non-sky pixels:
+    // sharpens fine textures & contours cleanly WITHOUT ringing or exaggerating jaggies!
+    let sharp = clamp(u.atmos.z, 0.0, 0.85);
+    if sharp <= 0.005 || is_sky {
+        return vec4<f32>(encode_from_perceptual(center), 1.0);
+    }
+    let n = sample_perceptual(in.uv + vec2<f32>(0.0, -texel.y));
+    let s = sample_perceptual(in.uv + vec2<f32>(0.0, texel.y));
+    let w = sample_perceptual(in.uv + vec2<f32>(-texel.x, 0.0));
+    let e = sample_perceptual(in.uv + vec2<f32>(texel.x, 0.0));
+
+    let mn = min(center, min(min(n, s), min(w, e)));
+    let mx = max(center, max(max(n, s), max(w, e)));
+    let amp = clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let sqrt_amp = sqrt(amp);
+    let peak = -1.0 / mix(8.0, 4.6, clamp(sharp * 1.35, 0.0, 1.0));
+    let weight = sqrt_amp * peak;
+    let out_c = clamp((center + (n + s + w + e) * weight) / (vec3<f32>(1.0) + 4.0 * weight), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(encode_from_perceptual(out_c), 1.0);
 }

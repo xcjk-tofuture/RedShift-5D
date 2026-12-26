@@ -1618,7 +1618,7 @@ impl SunShadow {
             entries: &[
                 BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: ShaderStages::VERTEX,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     count: None,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
@@ -1723,6 +1723,18 @@ impl SunShadow {
     }
 }
 
+struct ScenePipelines {
+    terrain: wgpu::RenderPipeline,
+    skybox: wgpu::RenderPipeline,
+    voxel: wgpu::RenderPipeline,
+    billboard: wgpu::RenderPipeline,
+    mesh: wgpu::RenderPipeline,
+    mesh_blend: wgpu::RenderPipeline,
+    fx_solid: wgpu::RenderPipeline,
+    fx_alpha: wgpu::RenderPipeline,
+    fx_additive: wgpu::RenderPipeline,
+}
+
 pub struct World3DRenderer {
     shadows: SunShadow,
     reflection: WaterReflection,
@@ -1742,15 +1754,8 @@ pub struct World3DRenderer {
     fog_bytes: Vec<u8>,
     fog_cells: Vec<(u16, u16)>,
     fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u64)>,
-    terrain_pipeline: wgpu::RenderPipeline,
-    skybox_pipeline: wgpu::RenderPipeline,
-    voxel_pipeline: wgpu::RenderPipeline,
-    billboard_pipeline: wgpu::RenderPipeline,
-    mesh_pipeline: wgpu::RenderPipeline,
-    mesh_blend_pipeline: wgpu::RenderPipeline,
-    fx_solid_pipeline: wgpu::RenderPipeline,
-    fx_alpha_pipeline: wgpu::RenderPipeline,
-    fx_additive_pipeline: wgpu::RenderPipeline,
+    sdr: ScenePipelines,
+    hdr: ScenePipelines,
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
@@ -1854,7 +1859,7 @@ impl World3DRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -1864,7 +1869,7 @@ impl World3DRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
@@ -2014,15 +2019,10 @@ impl World3DRenderer {
             bias: wgpu::DepthBiasState::default(),
         });
 
-        let color_target = Some(wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        });
-
         let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler);
         let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler);
-        // 1. Terrain pipeline
+
+        // Shared layouts (models now receive real 2048px soft shadows via group 2!)
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_terrain_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout()), Some(&shadows.layout)],
@@ -2036,39 +2036,13 @@ impl World3DRenderer {
             4 => Float32x2,
             5 => Float32x2,
         ];
-        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_terrain_pipeline"),
-            layout: Some(&terrain_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_terrain"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TerrainVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &terrain_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_terrain"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 2. Voxel unit pipeline
         let voxel_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_voxel_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(&batch.voxel_palette_bind_group_layout), Some(&shadows.layout)],
+            immediate_size: 0,
+        });
+        let voxel_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_voxel_shadow_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(&batch.voxel_palette_bind_group_layout)],
             immediate_size: 0,
         });
@@ -2098,34 +2072,9 @@ impl World3DRenderer {
                 attributes: &voxel_inst_attrs,
             }),
         ];
-        let voxel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_voxel_pipeline"),
-            layout: Some(&voxel_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_voxel"),
-                buffers: voxel_buffers,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_voxel"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let voxel_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_voxel_shadow_pipeline"),
-            layout: Some(&voxel_layout),
+            layout: Some(&voxel_shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_voxel"),
@@ -2149,7 +2098,6 @@ impl World3DRenderer {
             cache: None,
         });
 
-        // 3. SHP Billboard pipeline
         let billboard_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_billboard_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
@@ -2164,39 +2112,14 @@ impl World3DRenderer {
             5 => Uint32,
             6 => Float32,
         ];
-        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_billboard_pipeline"),
-            layout: Some(&billboard_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_billboard"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BillboardInstanceGpu>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &billboard_inst_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_billboard"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
-        // 4. 3D Textured GLB Mesh pipeline
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_mesh_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout()), Some(&shadows.layout)],
+            immediate_size: 0,
+        });
+        let mesh_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_mesh_shadow_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
             immediate_size: 0,
         });
@@ -2225,34 +2148,9 @@ impl World3DRenderer {
                 attributes: &mesh_inst_attrs,
             }),
         ];
-        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_mesh_pipeline"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mesh"),
-                buffers: mesh_buffers,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mesh"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let mesh_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_mesh_shadow_pipeline"),
-            layout: Some(&mesh_layout),
+            layout: Some(&mesh_shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_mesh"),
@@ -2275,46 +2173,6 @@ impl World3DRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let mesh_blend_depth = depth_stencil.clone().map(|mut ds| {
-            ds.depth_write_enabled = Some(false);
-            ds
-        });
-        let mesh_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_mesh_blend_pipeline"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mesh"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &mesh_vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &mesh_inst_attrs,
-                    }),
-                ],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mesh"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: mesh_blend_depth,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
         let fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_fx_layout"),
@@ -2327,124 +2185,266 @@ impl World3DRenderer {
             2 => Float32x4,
             3 => Float32x2,
         ];
-        let fx_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_fx_solid_pipeline"),
-            layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fx"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
-                        as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &fx_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fx_solid"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_skybox_layout"),
+            bind_group_layouts: &[Some(&cam_bgl)],
+            immediate_size: 0,
         });
-
-        let fx_add_depth = depth_stencil.clone().map(|mut ds| {
+        let mesh_blend_depth = depth_stencil.clone().map(|mut ds| {
             ds.depth_write_enabled = Some(false);
             ds
         });
-        let fx_alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_fx_alpha_pipeline"),
-            layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fx"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
-                        as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &fx_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fx_soft_smoke"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
+        let fx_add_depth = mesh_blend_depth.clone();
+        let sky_depth = depth_stencil.clone().map(|mut ds| {
+            ds.depth_write_enabled = Some(false);
+            ds.depth_compare = Some(wgpu::CompareFunction::Always);
+            ds
+        });
+
+        // Build scene pipelines for both SDR (`surface_format`) and true 16-bit HDR (`Rgba16Float`)
+        let make_scene_pipelines = |target_format: wgpu::TextureFormat| -> ScenePipelines {
+            let ct = Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            });
+            let add_ct = Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Max,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            });
+            let prim = wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
                 ..Default::default()
-            },
-            depth_stencil: fx_add_depth.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let fx_additive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_fx_additive_pipeline"),
-            layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fx"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
-                        as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &fx_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fx_additive"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Max,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: fx_add_depth,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+            };
+            let terrain = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_terrain_pipeline"),
+                layout: Some(&terrain_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_terrain"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &terrain_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_terrain"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let voxel = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_voxel_pipeline"),
+                layout: Some(&voxel_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_voxel"),
+                    buffers: voxel_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_voxel"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let billboard = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_billboard_pipeline"),
+                layout: Some(&billboard_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_billboard"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<BillboardInstanceGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &billboard_inst_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_billboard"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let mesh = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_mesh_pipeline"),
+                layout: Some(&mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mesh"),
+                    buffers: mesh_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mesh"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let mesh_blend = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_mesh_blend_pipeline"),
+                layout: Some(&mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mesh"),
+                    buffers: mesh_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mesh"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: mesh_blend_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let fx_buf = &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &fx_attrs,
+            })];
+            let fx_solid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_fx_solid_pipeline"),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: fx_buf,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_solid"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let fx_alpha = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_fx_alpha_pipeline"),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: fx_buf,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_soft_smoke"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: fx_add_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let fx_additive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_fx_additive_pipeline"),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: fx_buf,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_additive"),
+                    targets: &[add_ct],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: fx_add_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let skybox = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_skybox_pipeline"),
+                layout: Some(&sky_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_skybox"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_skybox"),
+                    targets: &[ct],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: sky_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            ScenePipelines {
+                terrain,
+                skybox,
+                voxel,
+                billboard,
+                mesh,
+                mesh_blend,
+                fx_solid,
+                fx_alpha,
+                fx_additive,
+            }
+        };
+        let sdr = make_scene_pipelines(surface_format);
+        let hdr = make_scene_pipelines(wgpu::TextureFormat::Rgba16Float);
 
         let hud_depth = depth_stencil.clone().map(|mut ds| {
             ds.depth_write_enabled = Some(false);
@@ -2532,42 +2532,6 @@ impl World3DRenderer {
                 cache: None,
             });
 
-        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world_3d_skybox_layout"),
-            bind_group_layouts: &[Some(&cam_bgl)],
-            immediate_size: 0,
-        });
-        let sky_depth = depth_stencil.map(|mut ds| {
-            ds.depth_write_enabled = Some(false);
-            ds.depth_compare = Some(wgpu::CompareFunction::Always);
-            ds
-        });
-        let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_skybox_pipeline"),
-            layout: Some(&sky_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_skybox"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_skybox"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: sky_depth,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
         Self {
             reflection, shadows, voxel_shadow_pipeline, mesh_shadow_pipeline,
             cam_bgl,
@@ -2584,15 +2548,8 @@ impl World3DRenderer {
             fog_bytes: Vec::new(),
             fog_cells: Vec::new(),
             fog_shape: None,
-            terrain_pipeline,
-            skybox_pipeline,
-            voxel_pipeline,
-            billboard_pipeline,
-            mesh_pipeline,
-            mesh_blend_pipeline,
-            fx_solid_pipeline,
-            fx_alpha_pipeline,
-            fx_additive_pipeline,
+            sdr,
+            hdr,
             hud_solid_pipeline,
             hud_additive_pipeline,
             terrain_cache: None,
@@ -3861,7 +3818,7 @@ impl World3DRenderer {
             // 1. Elevated 3D Terrain cliffs, hills & riverbanks (clipped at waterline in fs_terrain)
             if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
                 if cache.index_count > 0 {
-                    pass.set_pipeline(&self.terrain_pipeline);
+                    pass.set_pipeline(&self.sdr.terrain);
                     pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
                     pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
@@ -3873,9 +3830,10 @@ impl World3DRenderer {
             // 2. 3D Voxels
             if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
                 if !voxel_runs.is_empty() {
-                    pass.set_pipeline(&self.voxel_pipeline);
+                    pass.set_pipeline(&self.sdr.voxel);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
                     pass.set_bind_group(1, &pal.bind_group, &[]);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
                     for (key, lod_level, start, count) in voxel_runs.iter().copied() {
                         if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
                             if !voxel_raw[start as usize..(start+count) as usize].iter()
@@ -3896,8 +3854,9 @@ impl World3DRenderer {
             // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
             if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
                 if !mesh_runs.is_empty() {
-                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_pipeline(&self.sdr.mesh);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
                     for (key, start, count) in mesh_runs.iter().copied() {
                         if let Some(Some(mesh)) = self.custom_glbs.get(key) {
                             if !mesh_raw[start as usize..(start+count) as usize].iter()
@@ -3960,18 +3919,19 @@ impl World3DRenderer {
             multiview_mask: None,
         });
 
+        let pipes = if mc_enabled { &self.hdr } else { &self.sdr };
         pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
         pass.set_scissor_rect(svx, svy, vw, vh);
 
         // 0. Atmospheric 3D Skybox (background dome, sun corona & clouds)
-        pass.set_pipeline(&self.skybox_pipeline);
+        pass.set_pipeline(&pipes.skybox);
         pass.set_bind_group(0, &self.cam_bind_group, &[]);
         pass.draw(0..3, 0..1);
 
         // 1. 3D Terrain
         if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
             if cache.index_count > 0 {
-                pass.set_pipeline(&self.terrain_pipeline);
+                pass.set_pipeline(&pipes.terrain);
                 pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
@@ -3981,12 +3941,13 @@ impl World3DRenderer {
             }
         }
 
-        // 2. 3D Voxels
+        // 2. 3D Voxels (now receiving real 2048px soft shadows via group 2!)
         if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
             if !voxel_runs.is_empty() {
-                pass.set_pipeline(&self.voxel_pipeline);
+                pass.set_pipeline(&pipes.voxel);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &pal.bind_group, &[]);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 for (key, lod_level, start, count) in voxel_runs {
                     if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
                         let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, false);
@@ -3999,11 +3960,12 @@ impl World3DRenderer {
             }
         }
 
-        // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+        // 2b. 3D Textured GLB Meshes (now receiving real 2048px soft shadows via group 2!)
         if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
             if !mesh_runs.is_empty() {
-                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_pipeline(&pipes.mesh);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 for (key, start, count) in mesh_runs {
                     if let Some(Some(mesh)) = self.custom_glbs.get(key) {
                         for prim in &mesh.primitives {
@@ -4021,7 +3983,7 @@ impl World3DRenderer {
         // 3. 3D SHP Billboards (buildings, infantry, trees, explosions, projectiles)
         if let Some((bb_buf, _)) = &self.billboard_instance_buf {
             if !billboard_batches.is_empty() {
-                pass.set_pipeline(&self.billboard_pipeline);
+                pass.set_pipeline(&pipes.billboard);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_vertex_buffer(0, bb_buf.slice(..));
                 for batch in billboard_batches {
@@ -4038,7 +4000,7 @@ impl World3DRenderer {
         if !fx_solid_verts.is_empty()
             && let Some((fx_sbuf, _)) = &self.fx_solid_vbuf
         {
-            pass.set_pipeline(&self.fx_solid_pipeline);
+            pass.set_pipeline(&pipes.fx_solid);
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
             pass.set_vertex_buffer(0, fx_sbuf.slice(..));
             pass.draw(0..(fx_solid_verts.len() as u32), 0..1);
@@ -4048,7 +4010,7 @@ impl World3DRenderer {
         if !fx_alpha_verts.is_empty()
             && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
         {
-            pass.set_pipeline(&self.fx_alpha_pipeline);
+            pass.set_pipeline(&pipes.fx_alpha);
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
             pass.set_vertex_buffer(0, fx_albuf.slice(..));
             pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
@@ -4058,7 +4020,7 @@ impl World3DRenderer {
         if !fx_add_verts.is_empty()
             && let Some((fx_abuf, _)) = &self.fx_add_vbuf
         {
-            pass.set_pipeline(&self.fx_additive_pipeline);
+            pass.set_pipeline(&pipes.fx_additive);
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
             pass.set_vertex_buffer(0, fx_abuf.slice(..));
             pass.draw(0..(fx_add_verts.len() as u32), 0..1);
@@ -4124,11 +4086,13 @@ impl World3DRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                let vm_pipes = if mc_enabled { &self.hdr } else { &self.sdr };
                 vm_pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
                 vm_pass.set_scissor_rect(svx, svy, vw, vh);
                 if opaque_count > 0 {
-                    vm_pass.set_pipeline(&self.mesh_pipeline);
+                    vm_pass.set_pipeline(&vm_pipes.mesh);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    vm_pass.set_bind_group(2, &self.shadows.receiver, &[]);
                     for (idx, &(m_idx, p_idx, _)) in self.vm_opaque_draws.iter().enumerate() {
                         if let Some(prim) = vm.meshes.get(m_idx).and_then(|ms| ms.get(p_idx)) {
                             vm_pass.set_bind_group(1, &prim.texture.bind_group, &[]);
@@ -4140,8 +4104,9 @@ impl World3DRenderer {
                     }
                 }
                 if !self.vm_blend_draws.is_empty() {
-                    vm_pass.set_pipeline(&self.mesh_blend_pipeline);
+                    vm_pass.set_pipeline(&vm_pipes.mesh_blend);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    vm_pass.set_bind_group(2, &self.shadows.receiver, &[]);
                     for (rel_idx, &(m_idx, p_idx, _)) in self.vm_blend_draws.iter().enumerate() {
                         let idx = (opaque_count + rel_idx) as u32;
                         if let Some(prim) = vm.meshes.get(m_idx).and_then(|ms| ms.get(p_idx)) {
@@ -4156,7 +4121,7 @@ impl World3DRenderer {
                 if !self.vm_fx_add_verts.is_empty()
                     && let Some((vm_fx_buf, _)) = &self.vm_fx_add_vbuf
                 {
-                    vm_pass.set_pipeline(&self.fx_additive_pipeline);
+                    vm_pass.set_pipeline(&vm_pipes.fx_additive);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
                     vm_pass.set_vertex_buffer(0, vm_fx_buf.slice(..));
                     vm_pass.draw(0..(self.vm_fx_add_verts.len() as u32), 0..1);
@@ -7946,6 +7911,102 @@ mod tests {
         let base_day = crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl();
         let moon_px = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, true);
         image::RgbaImage::from_raw(size[0], size[1], moon_px).unwrap().save(out_dir.join("11_night_moon.png")).unwrap();
+
+        // Render dedicated Organic Island Coastline panorama (fog_info.z = -1.0 with real playfield feather!)
+        {
+            let mut fog_bytes = vec![0u8; 32 * 32 * 4];
+            for z in 0..32usize {
+                for x in 0..32usize {
+                    let inside = x >= 2 && x <= 29 && z >= 2 && z <= 29;
+                    let at = (z * 32 + x) * 4;
+                    let v = u8::from(inside) * 255;
+                    fog_bytes[at..at + 4].copy_from_slice(&[255, 255, v, v]);
+                }
+            }
+            feather_playfield(&mut fog_bytes, 32);
+            renderer.fog_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("probe_island_fog"),
+                size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &renderer.fog_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &fog_bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            renderer.fog_view = renderer.fog_texture.create_view(&Default::default());
+            renderer.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("probe_island_cam_bg"),
+                layout: &renderer.cam_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: renderer.cam_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&renderer.fog_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&renderer.fog_sampler) },
+                ],
+            });
+            *renderer.active_mc_shaderpack_mut() = base_day.clone();
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Day);
+                env.weather = McWeatherKind::Clear;
+                env.weather_intensity = 0.0;
+                env.terrain_relief = 0.70;
+            }
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&base_day);
+            let i_eye = Vec3::new(26.5, 6.2, 26.5);
+            let i_target = Vec3::new(8.0, 0.2, 16.0);
+            let i_view = Mat4::look_at_rh(i_eye, i_target, Vec3::Y);
+            let i_vp = Mat4::perspective_rh(52f32.to_radians(), 16. / 9., 0.1, 160.) * i_view;
+            let i_inv = i_view.inverse();
+            let mut i_cam = Camera3DUniform {
+                view_proj: i_vp.to_cols_array_2d(),
+                inv_view_proj: i_vp.inverse().to_cols_array_2d(),
+                camera_right: [i_inv.x_axis.x, i_inv.x_axis.y, i_inv.x_axis.z, 0.],
+                camera_up: [i_inv.y_axis.x, i_inv.y_axis.y, i_inv.y_axis.z, 0.],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., -1., 0.],
+                sky_params: [1.1, 6., cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, base_day.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, env.puddle_strength, 0.],
+                mc_wonders: [0.0, env.milkyway_strength, 0.0, env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+            };
+            i_cam.water.eye = i_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &i_cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("12_island_coastline.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("12_island_coastline.png").display());
+        }
         let day_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.65, false);
         let night_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, false);
         let mut p = base_day.clone(); p.cloud_density = 0.0;

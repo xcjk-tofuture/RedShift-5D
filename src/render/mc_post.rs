@@ -49,6 +49,7 @@ struct PostTargets {
     bg_blur_h: wgpu::BindGroup,
     bg_blur_v: wgpu::BindGroup,
     bg_composite: wgpu::BindGroup,
+    bg_fxaa_cas: wgpu::BindGroup,
 }
 
 pub struct McPostProcessor {
@@ -62,6 +63,7 @@ pub struct McPostProcessor {
     pipe_extract: wgpu::RenderPipeline,
     pipe_blur: wgpu::RenderPipeline,
     pipe_composite: wgpu::RenderPipeline,
+    pipe_fxaa_cas: wgpu::RenderPipeline,
     targets: Option<PostTargets>,
 }
 
@@ -181,6 +183,7 @@ impl McPostProcessor {
             pipe_extract: make_pipe("mc_post_extract", "fs_bloom_extract", wgpu::TextureFormat::Rgba16Float),
             pipe_blur: make_pipe("mc_post_blur", "fs_bloom_blur", wgpu::TextureFormat::Rgba16Float),
             pipe_composite: make_pipe("mc_post_composite", "fs_mc_composite", format),
+            pipe_fxaa_cas: make_pipe("mc_post_fxaa_cas", "fs_fxaa_cas", format),
             targets: None,
         }
     }
@@ -221,7 +224,8 @@ impl McPostProcessor {
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 (tex, view)
             };
-            let (_scene_tex, scene_view) = make_tex("mc_post_scene", vw, vh, self.format);
+            // True 16-bit linear HDR offscreen scene target (preserves crisp highlights > 1.0 before bloom & tonemap)
+            let (_scene_tex, scene_view) = make_tex("mc_post_scene_hdr", vw, vh, wgpu::TextureFormat::Rgba16Float);
             let (_post_out_tex, post_out_view) = make_tex("mc_post_out", vw, vh, self.format);
             let _scene_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("mc_post_scene_depth"),
@@ -276,6 +280,7 @@ impl McPostProcessor {
             let bg_blur_h = make_bg("mc_post_bg_blur_h", &self.ubo_blur_h, &scene_view, &bloom_a_view);
             let bg_blur_v = make_bg("mc_post_bg_blur_v", &self.ubo_blur_v, &scene_view, &bloom_b_view);
             let bg_composite = make_bg("mc_post_bg_composite", &self.ubo_composite, &scene_view, &bloom_a_view);
+            let bg_fxaa_cas = make_bg("mc_post_bg_fxaa_cas", &self.ubo_composite, &post_out_view, &bloom_a_view);
             self.targets = Some(PostTargets {
                 width: vw,
                 height: vh,
@@ -295,6 +300,7 @@ impl McPostProcessor {
                 bg_blur_h,
                 bg_blur_v,
                 bg_composite,
+                bg_fxaa_cas,
             });
         }
         let t = self.targets.as_ref().expect("targets initialized");
@@ -490,8 +496,33 @@ impl McPostProcessor {
             p.draw(0..3, 0..1);
         }
 
+        // Pass 3: HDR SSAO + depth aerial fog + bloom + godrays + tonemap + weather -> post_out_view
+        {
+            let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mc_post_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.post_out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_viewport(0.0, 0.0, t.width as f32, t.height as f32, 0.0, 1.0);
+            p.set_pipeline(&self.pipe_composite);
+            p.set_bind_group(0, &t.bg_composite, &[]);
+            p.draw(0..3, 0..1);
+        }
+
+        // Pass 4: FXAA 3.11 Quality Anti-Aliasing + AMD CAS Contrast-Adaptive Sharpening -> dest_view
         let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mc_post_composite"),
+            label: Some("mc_post_fxaa_cas"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: dest_view,
                 depth_slice: None,
@@ -508,8 +539,8 @@ impl McPostProcessor {
         });
         p.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
         p.set_scissor_rect(vx, vy, vw, vh);
-        p.set_pipeline(&self.pipe_composite);
-        p.set_bind_group(0, &t.bg_composite, &[]);
+        p.set_pipeline(&self.pipe_fxaa_cas);
+        p.set_bind_group(0, &t.bg_fxaa_cas, &[]);
         p.draw(0..3, 0..1);
     }
 }

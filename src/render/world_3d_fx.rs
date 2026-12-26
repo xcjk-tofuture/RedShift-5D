@@ -541,7 +541,7 @@ impl Vfx3dState {
     }
 
     fn push_puff_capped(&mut self, puff: SmokePuff) {
-        if self.smoke.len() >= 640 {
+        if self.smoke.len() >= 960 {
             return;
         }
         self.smoke.push(puff);
@@ -696,7 +696,30 @@ impl Vfx3dState {
                     };
                     self.push_puff_capped(puff);
                 }
-                self.spawn_spark_burst(pos + dir * 0.18, [1.0, 0.82, 0.36], 4, 3.8 * s, 0.20);
+                // Ground dust shockwave kicked up beneath the cannon muzzle (Parallax Incursion immersion)
+                for j in 0..2 {
+                    let side_sign = if j == 0 { -1.0 } else { 1.0 };
+                    let seed = self.next_rand();
+                    let dust = SmokePuff {
+                        pos: pos + dir * (0.35 * s) + side * (side_sign * 0.24 * s) - Vec3::Y * 0.14,
+                        vel: dir * (0.95 * s) + side * (side_sign * (0.85 + self.next_rand() * 0.55) * s)
+                            + Vec3::Y * (0.28 + self.next_rand() * 0.20),
+                        radius: (0.22 + self.next_rand() * 0.12) * s,
+                        grow_rate: 0.62 * s,
+                        drag: 2.1,
+                        gravity: -0.06,
+                        color: [0.76, 0.68, 0.54],
+                        alpha: 0.42,
+                        age: 0.0,
+                        duration: 0.95 + self.next_rand() * 0.40,
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(dust);
+                }
+                self.spawn_spark_burst(pos + dir * 0.18, [1.0, 0.82, 0.36], 6, 4.2 * s, 0.24);
             }
             WeaponVfxKind::Flak => {
                 let mf = MuzzleFlashBurst {
@@ -1345,7 +1368,7 @@ impl Vfx3dState {
         heavy: bool,
         style: SmokeStyle,
     ) {
-        if self.smoke.len() >= 560 {
+        if self.smoke.len() >= 860 {
             return;
         }
         let back = -vel.normalize_or(Vec3::Y);
@@ -1356,28 +1379,29 @@ impl Vfx3dState {
         );
         let spawn = pos + back * if heavy { 0.24 } else { 0.12 } + jitter;
         let tint = match style {
-            SmokeStyle::WaterSplash => [0.78, 0.94, 1.0],
+            SmokeStyle::WaterSplash => [0.82, 0.95, 1.0],
             SmokeStyle::Toxic => color,
-            _ if heavy => [0.94, 0.96, 1.0],
+            _ if heavy => [0.95, 0.96, 0.99],
             _ => [
-                (color[0] * 0.35 + 0.52).min(1.0),
-                (color[1] * 0.35 + 0.52).min(1.0),
-                (color[2] * 0.35 + 0.52).min(1.0),
+                (color[0] * 0.30 + 0.62).min(1.0),
+                (color[1] * 0.30 + 0.62).min(1.0),
+                (color[2] * 0.30 + 0.62).min(1.0),
             ],
         };
         let jitter_y = self.next_rand() * 0.08;
         let seed = self.next_rand();
+        // Longer, silkier arching contrails for rockets, V3s, Dreadnoughts & aircraft
         self.smoke.push(SmokePuff {
             pos: spawn,
-            vel: back * 0.24 + Vec3::Y * (0.12 + jitter_y),
-            radius: if heavy { 0.065 } else { 0.075 },
-            grow_rate: if heavy { 0.14 } else { 0.18 },
-            drag: 1.4,
-            gravity: if style == SmokeStyle::WaterSplash { 0.8 } else { -0.06 },
+            vel: back * 0.20 + Vec3::Y * (0.10 + jitter_y),
+            radius: if heavy { 0.085 } else { 0.090 },
+            grow_rate: if heavy { 0.20 } else { 0.22 },
+            drag: 1.25,
+            gravity: if style == SmokeStyle::WaterSplash { 0.8 } else { -0.05 },
             color: tint,
-            alpha: if heavy { 0.33 } else { 0.42 },
+            alpha: if heavy { 0.44 } else { 0.50 },
             age: 0.0,
-            duration: if heavy { 0.62 } else { 0.72 },
+            duration: if heavy { 1.35 } else { 1.15 },
             seed,
             style,
             is_ember: false,
@@ -1442,30 +1466,54 @@ impl Vfx3dState {
             };
             self.push_puff_capped(puff);
         }
-        let smoke_cnt = if is_nuke_or_heavy { 8 } else { 3 };
+        let smoke_cnt = if is_nuke_or_heavy { 10 } else { 4 };
         for _ in 0..smoke_cnt {
             let ang = self.next_rand() * std::f32::consts::TAU;
-            let spd = (0.5 + self.next_rand() * 1.2) * s.sqrt();
-            let up = (0.8 + self.next_rand() * 1.3) * s.sqrt();
+            let spd = (0.55 + self.next_rand() * 1.35) * s.sqrt();
+            let up = (0.95 + self.next_rand() * 1.55) * s.sqrt();
             let seed = self.next_rand();
-            let grey = 0.12 + self.next_rand() * 0.14;
+            let grey = 0.11 + self.next_rand() * 0.14;
             let puff = SmokePuff {
-                pos: pos + Vec3::new(ang.cos() * 0.25 * s, 0.22 * s, ang.sin() * 0.25 * s),
+                pos: pos + Vec3::new(ang.cos() * 0.26 * s, 0.22 * s, ang.sin() * 0.26 * s),
                 vel: Vec3::new(ang.cos() * spd, up, ang.sin() * spd),
-                radius: (0.32 + self.next_rand() * 0.22) * s,
-                grow_rate: 0.55 * s,
-                drag: 1.35,
-                gravity: -0.22,
+                radius: (0.36 + self.next_rand() * 0.26) * s,
+                grow_rate: 0.68 * s,
+                drag: 1.20,
+                gravity: -0.24,
                 color: [grey, grey, grey * 1.04],
-                alpha: 0.74,
+                alpha: 0.78,
                 age: 0.0,
-                duration: (1.25 + self.next_rand() * 0.65) * if is_nuke_or_heavy { 1.4 } else { 1.0 },
+                duration: (1.65 + self.next_rand() * 0.85) * if is_nuke_or_heavy { 1.45 } else { 1.0 },
                 seed,
                 style: SmokeStyle::Smoke,
                 is_ember: false,
                 is_spark_streak: false,
             };
             self.push_puff_capped(puff);
+        }
+        // Sunlit low-altitude ground blast dust ring radiating outward from explosions
+        let dust_cnt = if is_nuke_or_heavy { 6 } else { 3 };
+        for d_idx in 0..dust_cnt {
+            let ang = (d_idx as f32 / dust_cnt as f32) * std::f32::consts::TAU + self.next_rand() * 0.55;
+            let spd = (1.15 + self.next_rand() * 1.25) * s.sqrt();
+            let seed = self.next_rand();
+            let dust = SmokePuff {
+                pos: pos + Vec3::new(ang.cos() * 0.34 * s, 0.08 * s, ang.sin() * 0.34 * s),
+                vel: Vec3::new(ang.cos() * spd, 0.28 + self.next_rand() * 0.22, ang.sin() * spd),
+                radius: (0.30 + self.next_rand() * 0.20) * s,
+                grow_rate: 0.74 * s,
+                drag: 1.85,
+                gravity: -0.05,
+                color: [0.78, 0.70, 0.56],
+                alpha: 0.52,
+                age: 0.0,
+                duration: 1.35 + self.next_rand() * 0.55,
+                seed,
+                style: SmokeStyle::Smoke,
+                is_ember: false,
+                is_spark_streak: false,
+            };
+            self.push_puff_capped(dust);
         }
         self.spawn_spark_burst(
             pos + Vec3::Y * 0.12,
@@ -1786,15 +1834,15 @@ impl Vfx3dState {
     }
 
     pub fn spawn_damage_smoke(&mut self, pos: Vec3, red_hp: bool, radius_scale: f32) {
-        if self.smoke.len() > 480 {
+        if self.smoke.len() > 760 {
             return;
         }
         let jx = (self.next_rand() - 0.5) * 0.35 * radius_scale;
         let jz = (self.next_rand() - 0.5) * 0.35 * radius_scale;
         let grey = if red_hp {
-            0.14 + self.next_rand() * 0.11
+            0.12 + self.next_rand() * 0.10
         } else {
-            0.34 + self.next_rand() * 0.14
+            0.30 + self.next_rand() * 0.14
         };
         let rv0 = self.next_rand();
         let rv1 = self.next_rand();
@@ -1805,18 +1853,18 @@ impl Vfx3dState {
         let puff = SmokePuff {
             pos: pos + Vec3::new(jx, 0.08, jz),
             vel: Vec3::new(
-                (rv0 - 0.4) * 0.28,
-                0.78 + rv1 * 0.45,
+                0.22 + (rv0 - 0.4) * 0.28,
+                0.88 + rv1 * 0.50,
                 (rv2 - 0.5) * 0.25,
             ),
-            radius: (0.16 + rr * 0.12) * radius_scale.clamp(0.7, 1.5),
-            grow_rate: 0.28,
-            drag: 0.7,
-            gravity: -0.14,
+            radius: (0.20 + rr * 0.14) * radius_scale.clamp(0.7, 1.5),
+            grow_rate: 0.36,
+            drag: 0.62,
+            gravity: -0.16,
             color: [grey, grey, grey * 1.03],
-            alpha: if red_hp { 0.72 } else { 0.48 },
+            alpha: if red_hp { 0.78 } else { 0.52 },
             age: 0.0,
-            duration: 1.15 + rdur * 0.45,
+            duration: 1.85 + rdur * 0.65,
             seed,
             style: SmokeStyle::Smoke,
             is_ember: false,
