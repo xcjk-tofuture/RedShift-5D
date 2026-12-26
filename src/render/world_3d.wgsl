@@ -564,27 +564,12 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     let dusk_sky = mix(dusk_band, dusk_zen, pow(height, 0.48));
     let night_sky = mix(night_hor, night_zen, pow(height, 0.58));
 
-    let end_zen = vec3<f32>(0.026, 0.014, 0.056);
-    let end_hor = vec3<f32>(0.115, 0.052, 0.195);
+    // Clean dark End / Lunar sky (no fabricated rings, no rotating swirls)
+    let end_zen = vec3<f32>(0.012, 0.012, 0.022);
+    let end_hor = vec3<f32>(0.032, 0.026, 0.048);
     let end_sky_base = mix(end_hor, end_zen, pow(height, 0.56));
     var sky = select(mix(night_sky, day_sky, daylight), end_sky_base, lunar);
-    if lunar {
-        // RA2 Lunar Theater -> Minecraft "The End" (末地) dimension:
-        // Swirling purple-violet End void plasma, accretion ring & obsidian-lavender nebula!
-        let end_dir = normalize(vec3<f32>(0.22, 0.62, -0.75));
-        let e_dot = max(dot(ray, end_dir), 0.0);
-        let e_ang = acos(clamp(e_dot, -1.0, 1.0));
-        let end_ring = exp(-pow((e_ang - 0.11) * 26.0, 2.0));
-        let end_core_mask = smoothstep(0.055, 0.085, e_ang);
-        let swirl_ang = atan2(ray.z, ray.x) + height * 2.4 + t_secs * 0.03;
-        let swirl_uv = vec2<f32>(cos(swirl_ang), sin(swirl_ang)) * (1.25 / (height + 0.35)) + vec2<f32>(t_secs * 0.012, -t_secs * 0.008);
-        let end_neb = mc_pack_cloud_sample(swirl_uv);
-        let end_wisps = smoothstep(0.32, 0.78, end_neb) * smoothstep(0.02, 0.35, height);
-        let end_pal_a = mix(vec3<f32>(0.26, 0.09, 0.44), vec3<f32>(0.42, 0.14, 0.56), cam.mc_pack_star.z);
-        let end_pal_b = mix(vec3<f32>(0.58, 0.24, 0.86), vec3<f32>(0.80, 0.36, 0.96), cam.mc_pack_star.w);
-        sky += mix(end_pal_a, end_pal_b, end_neb) * end_wisps * 0.42;
-        sky = sky * (0.18 + 0.82 * end_core_mask) + vec3<f32>(0.78, 0.38, 1.0) * (end_ring * 0.85 + exp(-e_ang * 5.2) * 0.22);
-    } else {
+    if !lunar {
         sky = mix(sky, dusk_sky, twilight * 0.86);
         // Upper-atmosphere scattering band driven by pack zenith-horizon chromatic contrast
         let ozone_band = exp(-pow((height - 0.22) * 4.5, 2.0)) * (1.0 - sun_az_factor * 0.55);
@@ -817,7 +802,7 @@ fn mc_aerial_fog(world_pos: vec3<f32>, rgb: vec3<f32>) -> vec3<f32> {
             mie_col,
             clamp(pow(sun_align, mie_pow) * (0.35 + 0.55 * twilight) * clamp(mie_str * 0.75, 0.3, 1.2), 0.0, 0.85),
         ),
-        vec3<f32>(0.115, 0.055, 0.195),
+        vec3<f32>(0.032, 0.028, 0.048),
         is_end_dim,
     );
     return mix(rgb, haze_col, clamp(dist_f, 0.0, 0.42));
@@ -866,11 +851,11 @@ fn mc_relight(
             vec3<f32>(0.185, 0.205, 0.235),
             cam.sky_params.w == 1.0,
         ),
-        vec3<f32>(0.115, 0.080, 0.165),
+        vec3<f32>(0.095, 0.092, 0.112),
         is_end_biome,
     );
     if is_end_biome {
-        sky_amb = mix(sky_amb, vec3<f32>(0.24, 0.14, 0.36), 0.68);
+        sky_amb = mix(sky_amb, vec3<f32>(0.11, 0.10, 0.14), 0.55);
     }
     let gnd_amb = mix(
         vec3<f32>(0.048, 0.060, 0.098) * night_lift,
