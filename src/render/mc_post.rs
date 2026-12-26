@@ -18,12 +18,16 @@ struct McPostUniform {
     atmos: [f32; 4],
     shadow_tint: [f32; 4],
     highlight_tint: [f32; 4],
-    // rgb = fog_color
+    // rgb = fog_color, w = depth_fog_scale
     fog_color: [f32; 4],
     // x = time_secs, y = weather_kind, z = weather_intensity, w = lightning_flash
     weather: [f32; 4],
     // x = daylight, y = twilight, z = sun_elevation, w = rain_dim
     celestial: [f32; 4],
+    // Inverse view-projection for true 3D depth reconstruction (SSAO, exponential fog, godrays)
+    inv_view_proj: [[f32; 4]; 4],
+    // xyz = camera world eye position, w = ssao_strength
+    eye_pos: [f32; 4],
 }
 
 struct PostTargets {
@@ -104,6 +108,16 @@ impl McPostProcessor {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -220,7 +234,8 @@ impl McPostProcessor {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let scene_depth_view = _scene_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -249,6 +264,10 @@ impl McPostProcessor {
                         wgpu::BindGroupEntry {
                             binding: 3,
                             resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&scene_depth_view),
                         },
                     ],
                 })
@@ -309,6 +328,8 @@ impl McPostProcessor {
         dest_view: &wgpu::TextureView,
         viewport_rect: (u32, u32, u32, u32),
         view_proj: Mat4,
+        inv_view_proj: Mat4,
+        eye_pos: [f32; 4],
         sun_dir: [f32; 4],
         time_secs: f32,
         weather_kind: f32,
@@ -356,6 +377,12 @@ impl McPostProcessor {
             0.0
         };
         let is_srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
+        let ssao_str = match pack.profile {
+            crate::render::mc_shaderpack::McQualityProfile::Low => 0.28,
+            crate::render::mc_shaderpack::McQualityProfile::Medium => 0.42,
+            crate::render::mc_shaderpack::McQualityProfile::High => 0.56,
+            crate::render::mc_shaderpack::McQualityProfile::Ultra => 0.68,
+        };
         let base = McPostUniform {
             screen_info: [1.0 / t.width as f32, 1.0 / t.height as f32, is_srgb, pack.tonemap.as_f32()],
             grade: [pack.exposure, pack.contrast, pack.saturation, pack.vibrance],
@@ -374,7 +401,7 @@ impl McPostProcessor {
             atmos: [pack.fog_density, pack.vignette_strength, pack.sharpen_strength, pack.sun_glow],
             shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], 0.0],
             highlight_tint: [mc_light_col[0], mc_light_col[1], mc_light_col[2], mc_light_col[3]],
-            fog_color: [fog_tint[0], fog_tint[1], fog_tint[2], 0.0],
+            fog_color: [fog_tint[0], fog_tint[1], fog_tint[2], 1.0],
             weather: [
                 time_secs,
                 weather_kind,
@@ -382,6 +409,8 @@ impl McPostProcessor {
                 lightning_flash,
             ],
             celestial: [mc_sky[1], mc_sky[2], mc_sun_pos[3], rain_dim],
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            eye_pos: [eye_pos[0], eye_pos[1], eye_pos[2], ssao_str],
         };
         let mut blur_h = base;
         blur_h.bloom[3] = 1.0;

@@ -1085,8 +1085,8 @@ impl WaterReflection {
                 .create_texture(&TextureDescriptor {
                     label: Some("water reflection"),
                     size: Extent3d {
-                        width: 768,
-                        height: 432,
+                        width: 1024,
+                        height: 576,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -1551,6 +1551,7 @@ struct SunShadow {
     camera: wgpu::Buffer,
     caster: wgpu::BindGroup,
     receiver: wgpu::BindGroup,
+    reflect_receiver: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -1563,8 +1564,8 @@ impl SunShadow {
         fog_sampler: &wgpu::Sampler,
     ) -> Self {
         use wgpu::*;
-        // One reusable depth target. No allocation per object, split or frame.
-        let size = 1536.min(device.limits().max_texture_dimension_2d);
+        // One reusable 2048px depth target for crisp grounded + airborne shadows.
+        let size = 2048.min(device.limits().max_texture_dimension_2d);
         let depth = device
             .create_texture(&TextureDescriptor {
                 label: Some("tactical sun depth"),
@@ -1672,12 +1673,51 @@ impl SunShadow {
                 BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
             ],
         });
+        // Dummy 1x1 mirror texture so terrain cliffs/riverbanks can render into the water
+        // reflection target without triggering a read+write hazard on `reflection.color`.
+        let dummy_mirror = device
+            .create_texture(&TextureDescriptor {
+                label: Some("water reflection dummy mirror"),
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let reflect_receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun reflect receiver"),
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&depth),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&dummy_mirror) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
         Self {
             size,
             depth,
             camera,
             caster,
             receiver,
+            reflect_receiver,
             layout,
         }
     }
@@ -3818,6 +3858,18 @@ impl World3DRenderer {
                 }),
                 timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
+            // 1. Elevated 3D Terrain cliffs, hills & riverbanks (clipped at waterline in fs_terrain)
+            if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
+                if cache.index_count > 0 {
+                    pass.set_pipeline(&self.terrain_pipeline);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
+                    pass.set_vertex_buffer(0, cache.vbuf.slice(..));
+                    pass.set_index_buffer(cache.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..cache.index_count, 0, 0..1);
+                }
+            }
             // 2. 3D Voxels
             if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
                 if !voxel_runs.is_empty() {
@@ -4140,6 +4192,8 @@ impl World3DRenderer {
                 color_view,
                 viewport_rect.into(),
                 Mat4::from_cols_array_2d(&camera.view_proj),
+                Mat4::from_cols_array_2d(&camera.inv_view_proj),
+                camera.water.eye,
                 camera.sun_dir,
                 camera.sky_params[0],
                 camera.mc_env[3],
@@ -7562,8 +7616,11 @@ mod tests {
         let mut renderer = World3DRenderer::new(device, fmt, &batch);
         renderer.set_custom_assets_root(Some(root.clone()));
 
-        let bytes = std::fs::read(root.join("assets_3d/TREE06.vxl")).unwrap();
-        let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
+        // Use GAPOWR.vxl's authentic building palette (fallback to TREE06.vxl) so buildings render with true RA2 colors
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
         let ramps = HouseColorRamps::from_schemes(&[
             ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
             ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
@@ -7606,7 +7663,8 @@ mod tests {
         );
         let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
             let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
-            if z < 16 {
+            let is_far_isle = x >= 11 && x <= 19 && z >= 6 && z <= 10;
+            if z < 16 && !is_far_isle {
                 c.final_tile_index = 1;
                 c.land_type = LandType::Water as u8;
             } else if x >= 11 && x <= 19 && z >= 18 {
@@ -7620,10 +7678,17 @@ mod tests {
         });
         let terrain_grid = TerrainGrid {
             cells: (0..32).flat_map(|x| (0..32).map(move |z| {
-                let is_water = z < 16;
+                let is_far_isle = x >= 11 && x <= 19 && z >= 6 && z <= 10;
+                let is_water = z < 16 && !is_far_isle;
                 let is_sand = !is_water && x >= 11 && x <= 19 && z >= 18;
-                // Add a small cliff ridge on the far left to inspect sculpted rock strata relief
-                let elev_z = if !is_water && x <= 7 && z >= 19 { 2 } else { 0 };
+                // Elevated cliffs on far-left ridge AND on the far island across the water (tests planar cliff reflections!)
+                let elev_z = if is_far_isle && x >= 12 && x <= 18 && z >= 7 && z <= 9 {
+                    2
+                } else if !is_water && x <= 7 && z >= 19 {
+                    2
+                } else {
+                    0
+                };
                 crate::map::terrain::TerrainCell {
                     screen_x: 0., screen_y: 0.,
                     tile_id: if is_water { 1 } else if is_sand { 2 } else { 0 },
@@ -7642,16 +7707,19 @@ mod tests {
         renderer.ensure_terrain_mesh(device, &terrain_grid, Some(&terrain), None, &atlas);
 
         let mut draws = Vec::new();
-        for (id, x, z, row, flags) in [
-            ("GAPOWR", 12.2, 18.2, 1u32, 0x2000u32),
-            ("GACNST", 17.5, 19.2, 0u32, 0x2000u32),
-            ("TREE01", 9.6, 17.6, 0u32, 0x8000u32),
-            ("TREE06", 21.8, 17.4, 0u32, 0x8000u32),
-            ("TREE01", 23.0, 20.5, 0u32, 0x8000u32),
+        for (id, x, y, z, row, flags) in [
+            ("GAPOWR", 12.2, 0.0, 18.2, 1u32, 0x2000u32),
+            ("GACNST", 17.5, 0.0, 19.2, 0u32, 0x2000u32),
+            ("GAPOWR", 14.5, 0.0, 8.2, 0u32, 0x2000u32),
+            ("TREE01", 9.6, 0.0, 17.6, 0u32, 0x8000u32),
+            ("TREE06", 21.8, 0.0, 17.4, 0u32, 0x8000u32),
+            ("TREE01", 23.0, 0.0, 20.5, 0u32, 0x8000u32),
+            ("TREE06", 17.8, 0.0, 8.8, 0u32, 0x8000u32),
+            ("ZEP", 15.2, 3.6, 17.0, 0u32, 0x4000u32),
         ] {
             if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
                 let basis = if id.starts_with("TREE") { tree_basis(id) } else { vxl_to_world_basis() };
-                let model = Mat4::from_translation(Vec3::new(x, 0., z)) * basis;
+                let model = Mat4::from_translation(Vec3::new(x, y, z)) * basis;
                 for (idx, local) in limbs.into_iter().enumerate() {
                     draws.push((
                         VoxelMeshKey::new(id, 0, 0, idx),
@@ -7710,10 +7778,13 @@ mod tests {
             ("10_seus_night_rain.png", 5, McTimePhase::Night, McWeatherKind::Rain, 0.78, 0.0),
         ];
         for (fname, pack_idx, phase, weather, w_int, flash) in scenarios {
-            let mut pack = if pack_idx == 0 {
-                crate::render::mc_shaderpack::McShaderpackConfig::preset_off()
-            } else {
-                crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl()
+            let mut pack = match pack_idx {
+                0 => crate::render::mc_shaderpack::McShaderpackConfig::preset_off(),
+                1 => crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl(),
+                2 => crate::render::mc_shaderpack::McShaderpackConfig::preset_complementary(),
+                3 => crate::render::mc_shaderpack::McShaderpackConfig::preset_photon(),
+                4 => crate::render::mc_shaderpack::McShaderpackConfig::preset_sildurs(),
+                _ => crate::render::mc_shaderpack::McShaderpackConfig::preset_seus(),
             };
             pack.sanitize();
             *renderer.active_mc_shaderpack_mut() = pack.clone();
@@ -7723,14 +7794,35 @@ mod tests {
                 env.weather = weather;
                 env.weather_intensity = w_int;
                 env.puddle_strength = 0.65;
-                env.aurora_strength = 0.0;
-                env.meteor_enabled = false;
+                env.aurora_strength = if pack.has_aurora { 0.72 } else { 0.0 };
+                env.meteor_enabled = pack.has_meteors;
                 env.milkyway_strength = 0.55;
                 env.terrain_relief = 0.65;
             }
             let env = renderer.mc_env().clone();
             let cel = env.compute_celestial(&pack);
             let wetness = if matches!(weather, McWeatherKind::Rain | McWeatherKind::Storm) { w_int } else { 0.0 };
+            let mut combat = crate::render::world_3d_fx::CombatLights::default();
+            if matches!(phase, McTimePhase::Night | McTimePhase::Dusk) {
+                let focus = Vec3::new(15.5, 0.0, 16.0);
+                // Localized warm muzzle/explosion glow near tank + focused cyan Tesla/reactor glow at waterfront
+                combat.add(
+                    focus,
+                    Vec3::new(15.4, 0.75, 19.4),
+                    Vec3::new(15.4, 0.75, 19.4),
+                    [1.0, 0.56, 0.22],
+                    3.6,
+                    0.95,
+                );
+                combat.add(
+                    focus,
+                    Vec3::new(13.2, 0.95, 15.6),
+                    Vec3::new(13.2, 0.95, 15.6),
+                    [0.32, 0.78, 1.0],
+                    4.2,
+                    0.90,
+                );
+            }
             let mut cam = Camera3DUniform {
                 view_proj: vp.to_cols_array_2d(),
                 inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -7740,7 +7832,7 @@ mod tests {
                 params: [0.89, 0.14, 0.48, 0.68],
                 fog_info: [32., 32., 0., 0.],
                 sky_params: [1.1, 6., if pack.enabled { cel.sky_ambient } else { 1.0 }, 0.],
-                combat: Default::default(),
+                combat,
                 water: Default::default(),
                 mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, weather.as_f32()],
                 mc_fx: [w_int, wetness, flash, if pack.enabled { 1.0 } else { 0.0 }],
@@ -7826,7 +7918,7 @@ mod tests {
                 mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.],
                 mc_fx: [0., 0., 0., 1.],
                 mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
-                mc_sun_pos: cel.true_sun_dir,
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
                 mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
                 mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.],
                 mc_wonders: [0.0, env.milkyway_strength, 0.0, env.terrain_relief],
@@ -7885,8 +7977,11 @@ mod tests {
         let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
         let batch = BatchRenderer::new_with_device(device, queue, fmt);
         let mut renderer = World3DRenderer::new(device, fmt, &batch);
-        let bytes = std::fs::read(root.join("assets_3d/TREE06.vxl")).unwrap();
-        let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
+        // Use GAPOWR.vxl's authentic building palette (fallback to TREE06.vxl) so buildings render with true RA2 colors
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
         let ramps = HouseColorRamps::from_schemes(&[
             ColorSchemeEntry {
                 name: "Red".into(),

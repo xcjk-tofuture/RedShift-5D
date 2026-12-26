@@ -339,8 +339,8 @@ impl McEnvironmentState {
         key_rgb = lerp3(key_rgb, overcast_col, rain_dim * 0.72);
 
         let night_lift = pack.night_brightness.clamp(0.4, 2.0);
-        let key_strength = lerp(0.70 * night_lift, 1.18, daylight) * (1.0 - rain_dim * 0.42);
-        let sky_ambient = lerp(0.46 * night_lift, 0.98, daylight) * pack.ambient_boost;
+        let key_strength = lerp(0.58 * night_lift, 1.18, daylight) * (1.0 - rain_dim * 0.42);
+        let sky_ambient = lerp(0.40 * night_lift, 0.96, daylight) * pack.ambient_boost;
 
         // Atmospheric fog tint shifts vividly with time of day and weather
         let day_fog = pack.fog_color;
@@ -348,7 +348,7 @@ impl McEnvironmentState {
         let night_fog = [0.09, 0.14, 0.26];
         let mut fog_tint = lerp3(night_fog, day_fog, daylight);
         fog_tint = lerp3(fog_tint, dusk_fog, twilight * 0.78);
-        let storm_fog = lerp3([0.11, 0.14, 0.20], [0.42, 0.48, 0.58], daylight);
+        let storm_fog = lerp3([0.075, 0.105, 0.175], [0.28, 0.34, 0.44], daylight);
         fog_tint = lerp3(fog_tint, storm_fog, rain_dim * 0.85);
 
         McCelestialState {
@@ -498,19 +498,19 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Bsl,
-            exposure: 1.12,
-            contrast: 1.10,
-            saturation: 1.12,
-            vibrance: 0.16,
-            shadow_tint: [0.94, 0.98, 1.06],
-            highlight_tint: [1.05, 1.01, 0.94],
+            exposure: 1.14,
+            contrast: 1.06,
+            saturation: 1.10,
+            vibrance: 0.14,
+            shadow_tint: [0.97, 0.99, 1.03],
+            highlight_tint: [1.04, 1.01, 0.95],
             bloom_enabled: true,
             bloom_strength: 0.22,
-            bloom_threshold: 0.78,
+            bloom_threshold: 0.86,
             bloom_radius: 1.35,
             light_shafts_enabled: true,
-            light_shaft_strength: 0.18,
-            fog_density: 0.09,
+            light_shaft_strength: 0.20,
+            fog_density: 0.10,
             fog_color: [0.74, 0.84, 0.96],
             sun_glow: 0.26,
             sun_path_rotation_deg: -40.0,
@@ -548,14 +548,14 @@ impl McShaderpackConfig {
             enabled: true,
             tonemap: McTonemapMode::Aces,
             exposure: 1.16,
-            contrast: 1.14,
-            saturation: 1.15,
+            contrast: 1.07,
+            saturation: 1.14,
             vibrance: 0.14,
-            shadow_tint: [0.95, 0.99, 1.04],
+            shadow_tint: [0.97, 1.00, 1.03],
             highlight_tint: [1.04, 1.01, 0.96],
             bloom_enabled: true,
             bloom_strength: 0.18,
-            bloom_threshold: 0.82,
+            bloom_threshold: 0.88,
             bloom_radius: 1.15,
             light_shafts_enabled: true,
             light_shaft_strength: 0.16,
@@ -596,15 +596,15 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Aces,
-            exposure: 1.14,
-            contrast: 1.16,
+            exposure: 1.15,
+            contrast: 1.08,
             saturation: 1.08,
             vibrance: 0.12,
-            shadow_tint: [0.92, 0.97, 1.05],
+            shadow_tint: [0.95, 0.98, 1.03],
             highlight_tint: [1.04, 1.01, 0.95],
             bloom_enabled: true,
             bloom_strength: 0.20,
-            bloom_threshold: 0.80,
+            bloom_threshold: 0.86,
             bloom_radius: 1.25,
             light_shafts_enabled: true,
             light_shaft_strength: 0.22,
@@ -645,10 +645,10 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Reinhard,
-            exposure: 1.18,
-            contrast: 1.14,
-            saturation: 1.28,
-            vibrance: 0.24,
+            exposure: 1.16,
+            contrast: 1.08,
+            saturation: 1.24,
+            vibrance: 0.20,
             shadow_tint: [0.92, 0.95, 1.07],
             highlight_tint: [1.09, 1.00, 0.87],
             bloom_enabled: true,
@@ -694,8 +694,8 @@ impl McShaderpackConfig {
             source: "builtin".into(),
             enabled: true,
             tonemap: McTonemapMode::Uncharted2,
-            exposure: 1.22,
-            contrast: 1.20,
+            exposure: 1.20,
+            contrast: 1.10,
             saturation: 1.06,
             vibrance: 0.12,
             shadow_tint: [0.90, 0.95, 1.04],

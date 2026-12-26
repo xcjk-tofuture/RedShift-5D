@@ -20,18 +20,23 @@ struct McPostUniform {
     shadow_tint: vec4<f32>,
     // rgb = highlight_tint
     highlight_tint: vec4<f32>,
-    // rgb = fog_color
+    // rgb = fog_color, w = depth_fog_scale
     fog_color: vec4<f32>,
     // x = time_secs, y = weather_kind (0 clear, 1 rain, 2 storm, 3 snow), z = weather_intensity, w = lightning_flash
     weather: vec4<f32>,
     // x = daylight, y = twilight, z = sun_elevation, w = rain_dim
     celestial: vec4<f32>,
+    // Inverse view-projection for true 3D depth reconstruction (SSAO, exponential aerial fog, occluded godrays)
+    inv_view_proj: mat4x4<f32>,
+    // xyz = camera world eye position, w = ssao_strength
+    eye_pos: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: McPostUniform;
 @group(0) @binding(1) var t_scene: texture_2d<f32>;
 @group(0) @binding(2) var t_bloom: texture_2d<f32>;
 @group(0) @binding(3) var s_lin: sampler;
+@group(0) @binding(4) var t_depth: texture_depth_2d;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -80,6 +85,78 @@ fn sample_bloom_tex(uv: vec2<f32>) -> vec3<f32> {
     return max(textureSampleLevel(t_bloom, s_lin, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb, vec3<f32>(0.0));
 }
 
+fn load_depth_uv(uv: vec2<f32>) -> f32 {
+    let dims = vec2<i32>(textureDimensions(t_depth));
+    let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(t_depth, px, 0);
+}
+
+fn reconstruct_world_pos(uv: vec2<f32>, raw_d: f32) -> vec3<f32> {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, raw_d, 1.0);
+    let w = u.inv_view_proj * ndc;
+    return w.xyz / max(abs(w.w), 1e-5) * sign(w.w + 1e-7);
+}
+
+fn post_ign(px: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// 8-tap rotated Vogel-disk World-Space Contact Ambient Occlusion (SSAO).
+// Grounds buildings, tanks, trees, and cliff crevices with zero silhouette halos.
+fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: f32, texel: vec2<f32>) -> f32 {
+    let strength = u.eye_pos.w;
+    if strength <= 0.01 || dist > 56.0 {
+        return 1.0;
+    }
+    let dl = load_depth_uv(uv - vec2<f32>(texel.x, 0.0));
+    let dr = load_depth_uv(uv + vec2<f32>(texel.x, 0.0));
+    let du = load_depth_uv(uv - vec2<f32>(0.0, texel.y));
+    let dd = load_depth_uv(uv + vec2<f32>(0.0, texel.y));
+    let wl = reconstruct_world_pos(uv - vec2<f32>(texel.x, 0.0), dl);
+    let wr = reconstruct_world_pos(uv + vec2<f32>(texel.x, 0.0), dr);
+    let wu = reconstruct_world_pos(uv - vec2<f32>(0.0, texel.y), du);
+    let wd = reconstruct_world_pos(uv + vec2<f32>(0.0, texel.y), dd);
+    // Pick the closer neighbor along each axis to prevent normal corruption at object silhouettes
+    let dx = select(wr - w_c, w_c - wl, length(w_c - wl) < length(wr - w_c));
+    let dy = select(wd - w_c, w_c - wu, length(w_c - wu) < length(wd - w_c));
+    var n_c = cross(dx, dy);
+    let n_len = length(n_c);
+    if n_len < 1e-6 {
+        return 1.0;
+    }
+    n_c = n_c / n_len;
+    let to_eye = normalize(u.eye_pos.xyz - w_c);
+    if dot(n_c, to_eye) < 0.0 {
+        n_c = -n_c;
+    }
+
+    let rot = post_ign(px_pos) * 6.2831853;
+    let rad_px = clamp(24.0 / max(dist, 2.2), 2.5, 14.0);
+    var occ = 0.0;
+    const GOLDEN: f32 = 2.3999632;
+    for (var i = 0; i < 8; i = i + 1) {
+        let fi = f32(i) + 0.5;
+        let r = sqrt(fi / 8.0) * rad_px;
+        let a = fi * GOLDEN + rot;
+        let s_uv = clamp(uv + vec2<f32>(cos(a), sin(a)) * r * texel, vec2<f32>(0.001), vec2<f32>(0.999));
+        let s_d = load_depth_uv(s_uv);
+        if s_d >= 0.9999 {
+            continue;
+        }
+        let w_s = reconstruct_world_pos(s_uv, s_d);
+        let v = w_s - w_c;
+        let d_len = length(v);
+        if d_len > 0.045 && d_len < 1.45 {
+            let dir = v / d_len;
+            let horizon = max(dot(n_c, dir) - 0.16, 0.0);
+            let range_w = 1.0 - smoothstep(0.45, 1.45, d_len);
+            occ += horizon * range_w;
+        }
+    }
+    let dist_fade = 1.0 - smoothstep(30.0, 56.0, dist);
+    return clamp(1.0 - (occ / 8.0) * strength * 1.45 * dist_fade, 0.54, 1.0);
+}
+
 // ---------------------------------------------------------------------------
 // Pass 1: Soft-knee HDR bright extract (downsample into half-res Rgba16Float)
 // ---------------------------------------------------------------------------
@@ -93,12 +170,12 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
     let c4 = sample_scene(in.uv + vec2<f32>(d.x, d.y));
     let avg = (c0 * 2.0 + c1 + c2 + c3 + c4) / 6.0;
 
-    let thresh = max(u.bloom.y, 0.05);
-    let knee = thresh * 0.45;
+    let thresh = max(u.bloom.y, 0.25);
+    let knee = thresh * 0.35;
     let br = max(max(avg.r, avg.g), avg.b);
     let soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
     let contrib = max(soft * soft / max(4.0 * knee, 1e-4), br - thresh) / max(br, 1e-4);
-    let bloom = avg * clamp(contrib, 0.0, 2.5);
+    let bloom = avg * clamp(contrib, 0.0, 2.2);
     return vec4<f32>(bloom, 1.0);
 }
 
@@ -220,63 +297,87 @@ fn snow_layer(uv: vec2<f32>, t: f32, scale: f32, speed: f32, density: f32) -> f3
 fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(u.screen_info.x, u.screen_info.y);
     var col = sample_scene(in.uv);
+    let raw_d = load_depth_uv(in.uv);
+    let is_sky = raw_d >= 0.99992;
+    let w_pos = select(reconstruct_world_pos(in.uv, raw_d), u.eye_pos.xyz + vec3<f32>(0.0, 100.0, 0.0), is_sky);
+    let world_dist = select(length(w_pos - u.eye_pos.xyz), 999.0, is_sky);
 
-    // 1. Crisp HD anti-ringing micro-sharpen (Complementary / BSL clarity)
+    // 1. Crisp HD anti-ringing micro-sharpen (Complementary / BSL clarity, skip sky to avoid banding)
     let sharp = u.atmos.z;
-    if sharp > 0.005 {
+    if sharp > 0.005 && !is_sky {
         let n = sample_scene(in.uv + vec2<f32>(0.0, -texel.y));
         let s = sample_scene(in.uv + vec2<f32>(0.0, texel.y));
         let w = sample_scene(in.uv + vec2<f32>(-texel.x, 0.0));
         let e = sample_scene(in.uv + vec2<f32>(texel.x, 0.0));
         let blur = (n + s + w + e) * 0.25;
-        let detail = clamp(col - blur, vec3<f32>(-0.22), vec3<f32>(0.22));
+        let detail = clamp(col - blur, vec3<f32>(-0.20), vec3<f32>(0.20));
         col = max(col + detail * sharp, vec3<f32>(0.0));
     }
 
-    // 2. Restrained soft bloom
+    // 1b. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, cliffs)
+    if !is_sky {
+        let ao = compute_contact_ssao(in.uv, in.pos.xy, w_pos, world_dist, texel);
+        col *= ao;
+    }
+
+    // 2. Restrained selective HDR bloom (explosions, sun glints, night lights)
     let bloom_str = u.bloom.x;
     if bloom_str > 0.002 {
         let b = sample_bloom_tex(in.uv);
         col += b * bloom_str;
     }
 
-    // 3. Screen-space radial celestial godrays / light shafts & corona glow (Sun by day, Moon by night)
+    // 3. True depth-occluded radial celestial godrays / light shafts (sky-only occlusion test!)
     let daylight = u.celestial.x;
     let twilight = u.celestial.y;
-    let shaft_tint = mix(vec3<f32>(0.58, 0.72, 1.0), vec3<f32>(1.0, 0.94, 0.80), daylight);
-    let glow_tint = mix(shaft_tint, vec3<f32>(1.0, 0.56, 0.24), twilight * 0.82);
+    let shaft_tint = mix(vec3<f32>(0.58, 0.74, 1.0), vec3<f32>(1.0, 0.94, 0.80), daylight);
+    let glow_tint = mix(shaft_tint, vec3<f32>(1.0, 0.54, 0.22), twilight * 0.85);
     let sun_vis = u.sun.z;
-    let shaft_mul = mix(0.45, 1.0, daylight) + twilight * 0.55;
+    let shaft_mul = mix(0.42, 1.0, daylight) + twilight * 0.65;
     let shaft_str = u.sun.w * sun_vis * shaft_mul;
     if shaft_str > 0.004 || u.atmos.w * sun_vis > 0.004 {
         let sun_uv = u.sun.xy;
         let delta = sun_uv - in.uv;
         let dist = length(delta);
         if u.atmos.w * sun_vis > 0.004 {
-            let glow = exp(-dist * 2.55) * u.atmos.w * sun_vis * (0.28 + twilight * 0.26) * mix(0.45, 1.0, daylight);
+            let sky_weight = select(0.35, 1.0, is_sky);
+            let glow = exp(-dist * 2.8) * u.atmos.w * sun_vis * (0.24 + twilight * 0.28) * mix(0.42, 1.0, daylight) * sky_weight;
             col += glow_tint * glow;
         }
         if shaft_str > 0.004 {
-            let step_uv = delta * (0.048 / 8.0) * min(dist * 2.2, 1.0);
-            var rays = vec3<f32>(0.0);
-            var p = in.uv;
+            let jit = post_ign(in.pos.xy);
+            let step_uv = delta * (0.42 / 10.0) * min(dist * 1.8, 1.0);
+            var ray_occ = 0.0;
+            var p = in.uv + step_uv * jit;
             var weight = 1.0;
-            for (var i = 0; i < 8; i = i + 1) {
+            var w_sum = 0.0;
+            for (var i = 0; i < 10; i = i + 1) {
                 p += step_uv;
-                let s = sample_bloom_tex(p);
-                rays += s * weight;
-                weight *= 0.86;
+                if p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0 {
+                    let sd = load_depth_uv(p);
+                    let sky_open = select(0.0, 1.0, sd >= 0.99985);
+                    ray_occ += sky_open * weight;
+                }
+                w_sum += weight;
+                weight *= 0.88;
             }
-            col += rays * (shaft_str * 0.19) * glow_tint * smoothstep(1.38, 0.05, dist);
+            let shaft_amt = (ray_occ / max(w_sum, 0.001)) * smoothstep(1.25, 0.04, dist);
+            col += glow_tint * shaft_amt * (shaft_str * 0.34);
         }
     }
 
-    // 4. Delicate atmospheric horizon haze (shifts dynamically with dawn/noon/dusk/night/weather)
+    // 4. True 3D World-Distance Exponential Aerial Perspective Fog (NEVER blurs close buildings!)
     let fog_dens = u.atmos.x;
-    if fog_dens > 0.002 {
-        let top_factor = pow(clamp(1.0 - in.uv.y, 0.0, 1.0), 2.1);
-        let haze = top_factor * fog_dens * (0.34 + twilight * 0.22 + u.celestial.w * 0.18);
-        col = mix(col, u.fog_color.rgb, clamp(haze, 0.0, 0.55));
+    if fog_dens > 0.002 && !is_sky {
+        let fog_start = 15.0;
+        let eff_dist = max(world_dist - fog_start, 0.0);
+        let height_atten = exp(-max(w_pos.y - 0.5, 0.0) * 0.14);
+        let weather_boost = 1.0 + twilight * 0.42 + u.celestial.w * 0.85;
+        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.088 * weather_boost)) * height_atten, 0.0, 0.78);
+        // Subtle warm Mie sun scatter into distant aerial haze (always linearize CPU sRGB fog_color)
+        let sun_scatter = exp(-length(u.sun.xy - in.uv) * 2.2) * sun_vis * (0.18 + twilight * 0.40);
+        let fog_rgb = pow(max(u.fog_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) + glow_tint * sun_scatter * 0.22;
+        col = mix(col, fog_rgb, haze);
     }
 
     // 5. Exposure & filmic tone mapping
