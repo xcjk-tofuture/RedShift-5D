@@ -35,7 +35,7 @@ struct LiveControlSpec {
     unit: &'static str,
 }
 
-const LIVE_CONTROLS: [LiveControlSpec; 18] = [
+const LIVE_CONTROLS: [LiveControlSpec; 20] = [
     LiveControlSpec { label: "云量密度", comment: "控制 3D 体积云覆盖率（0%=无云，100%=浓云）", lo: 0.0, hi: 1.0, unit: "%" },
     LiveControlSpec { label: "云层高度", comment: "调整体积云层海拔高度（0.5x..2.0x）", lo: 0.5, hi: 2.0, unit: "x" },
     LiveControlSpec { label: "云层速度", comment: "调整云层随风飘移速度（0=静止）", lo: 0.0, hi: 2.5, unit: "x" },
@@ -54,6 +54,8 @@ const LIVE_CONTROLS: [LiveControlSpec; 18] = [
     LiveControlSpec { label: "泛光强度", comment: "HDR 亮部柔和泛光强度", lo: 0.0, hi: 0.65, unit: "%" },
     LiveControlSpec { label: "丁达尔光束", comment: "太阳/月亮方向屏幕空间体积光束强度", lo: 0.0, hi: 0.55, unit: "%" },
     LiveControlSpec { label: "雾气浓度", comment: "远处大气透视雾气浓度", lo: 0.0, hi: 0.35, unit: "%" },
+    LiveControlSpec { label: "第一人称动态模糊", comment: "仅第一人称生效：转向与移动相机速度模糊（武器前景不糊）", lo: 0.0, hi: 1.0, unit: "%" },
+    LiveControlSpec { label: "第一人称景深", comment: "仅第一人称生效：准星自动对焦，自然虚化远景与极近前景", lo: 0.0, hi: 1.0, unit: "%" },
 ];
 
 fn get_live_control_val(
@@ -79,7 +81,9 @@ fn get_live_control_val(
         14 => pack.sharpen_strength,
         15 => if pack.bloom_enabled { pack.bloom_strength } else { 0.0 },
         16 => if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
-        _ => pack.fog_density,
+        17 => pack.fog_density,
+        18 => pack.motion_blur_strength,
+        _ => pack.dof_strength,
     }
 }
 
@@ -117,7 +121,9 @@ fn set_live_control_norm(
             pack.light_shafts_enabled = v > 0.01;
             pack.light_shaft_strength = v;
         }
-        _ => pack.fog_density = v,
+        17 => pack.fog_density = v,
+        18 => pack.motion_blur_strength = v,
+        _ => pack.dof_strength = v,
     }
     pack.sanitize();
 }

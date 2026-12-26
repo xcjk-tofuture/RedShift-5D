@@ -326,44 +326,27 @@ fn mc_starfield_and_milkyway(ray: vec3<f32>, night_vis: f32, time_secs: f32) -> 
     let neb_hue = clamp(cam.mc_pack_star.z, 0.0, 1.0);
     var out_col = vec3<f32>(0.0);
 
-    // Real Shaderpack Galaxy / Milky Way PNG (`Solas` milkyWay.png, `Photon` galaxy.png)
-    // OR GLSL-defined procedural Milky Way band when the pack enables GALAXY/MILKY_WAY/nightNebula.
+    // Real Shaderpack Galaxy / Milky Way PNG ONLY (`Solas` milkyWay.png when MILKY_WAY is active,
+    // or `Photon` galaxy.png when user turns GALAXY on).
+    // Uses Solas's exact stereographic sky-dome projection + alpha mask `pow(a, 5.0)` so there is
+    // ZERO polar pinch cone and ZERO jagged cutout edge!
     let mw_str = cam.mc_wonders.y;
     let has_galaxy_tex = (mc_pack_tex_flags() & 8u) != 0u;
     if has_galaxy_tex && mw_str > 0.01 {
-        let mw_axis = normalize(vec3<f32>(0.36, 0.58, -0.73));
-        let mw_t = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), mw_axis));
-        let mw_b = cross(mw_axis, mw_t);
-        let g_x = dot(ray, mw_t);
-        let g_y = dot(ray, mw_b);
-        let g_z = dot(ray, mw_axis);
-        let g_u = fract(atan2(g_y, g_x) / 6.2831853 + 0.5);
-        let g_v = clamp(asin(clamp(g_z, -1.0, 1.0)) / 3.14159265 + 0.5, 0.02, 0.98);
-        let gal_rgb = textureSampleLevel(t_pack_galaxy, s_pack_tex, vec2<f32>(g_u, g_v), 0.0).rgb;
-        // Boost linear contrast gently so authentic Milky Way dust lanes & galactic core shine clearly
-        let gal_lin = pow(max(gal_rgb, vec3<f32>(0.0)), vec3<f32>(1.45));
-        out_col += gal_lin * (1.25 * mw_str);
-    } else if mw_str > 0.01 {
-        let mw_axis = normalize(vec3<f32>(0.36, 0.58, -0.73));
-        let plane_d = abs(dot(ray, mw_axis));
-        let band = exp(-plane_d * plane_d * mix(22.0, 12.0, neb_hue));
-        let mw_uv = vec2<f32>(atan2(ray.z, ray.x) * 2.2, ray.y * 3.4 + dot(ray, mw_axis) * 2.4);
-        let dust = sky_fbm(mw_uv * 2.0 + vec2<f32>(4.2, 8.7));
-        let rift = sky_fbm(mw_uv * 4.0 + vec2<f32>(-2.1, 3.9));
-        let core = smoothstep(0.30, 0.78, dust) * (0.45 + 0.55 * smoothstep(0.28, 0.75, rift)) * band;
-        // Pack-authentic palette: low hue = deep cobalt/cyan galaxy, mid = indigo/violet Milky Way, high = rose-magenta/teal nebula
-        let pal_a = mix(
-            vec3<f32>(0.10, 0.22, 0.46),
-            vec3<f32>(0.24, 0.14, 0.48),
-            smoothstep(0.15, 0.65, neb_hue),
-        );
-        let pal_b = mix(
-            vec3<f32>(0.28, 0.44, 0.62),
-            vec3<f32>(0.54, 0.24, 0.58),
-            smoothstep(0.35, 0.85, neb_hue),
-        );
-        let mw_col = mix(pal_a, pal_b, dust);
-        out_col += mw_col * core * (0.46 * mw_str);
+        var p_coord = ray.zx / (abs(ray.y) + 1.0);
+        p_coord += vec2<f32>(time_secs * 0.0001, time_secs * 0.0001);
+        p_coord = p_coord * 0.75;
+        p_coord.x = p_coord.x * 2.0 - 0.2;
+        p_coord.y = p_coord.y - 0.7;
+        let g_uv = p_coord * 0.5 + vec2<f32>(0.6, 0.6);
+        let gal = textureSampleLevel(t_pack_galaxy, s_pack_tex, g_uv, 0.0);
+        // Smooth edge mask from PNG alpha channel (when alpha < 0.999, e.g. Solas milkyWay.png uses pow(a, 6))
+        // and luminance rolloff so dark background never creates a hard pixelated boundary.
+        let alpha_w = select(1.0, pow(clamp(gal.a, 0.0, 1.0), 5.0), gal.a < 0.995);
+        let lum = length(gal.rgb);
+        let soft_lum = smoothstep(0.06, 0.42, lum);
+        let gal_col = gal.rgb * alpha_w * soft_lum * (0.45 + 0.85 * lum);
+        out_col += gal_col * (0.92 * mw_str);
     }
 
     // Primary stars driven by pack-extracted density, point size, and spectral color variation
@@ -604,18 +587,13 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         sky += sun_tint * (halo + disc * sun_vis);
     }
 
-    // Strictly gate night-sky wonders to true darkness
+    // Strictly authentic night sky: real stars + real galaxy PNG (ONLY if pack ships one) + moon.
+    // ZERO hand-fabricated aurora curtains or shooting-star gimmicks!
     let true_night = smoothstep(0.22, 0.02, daylight) * smoothstep(0.28, 0.02, twilight);
     let night_wonders_vis = true_night * max(1.0 - rain_dim * 1.4, 0.0);
     if cloud_steps > 0 {
         if !lunar {
             sky += mc_starfield_and_milkyway(ray, night_wonders_vis, t_secs);
-            if cam.mc_wonders.x > 0.01 {
-                sky += mc_aurora(ray, true_night, rain_dim, t_secs);
-            }
-            if cam.mc_wonders.z > 0.5 {
-                sky += mc_meteors(ray, true_night, rain_dim, t_secs);
-            }
             sky += mc_moon_disc(ray, moon_dir, clamp(night_vis + (1.0 - daylight) * 0.25, 0.0, 1.0), rain_dim);
         } else {
             sky += mc_starfield_and_milkyway(ray, 1.0, t_secs);
@@ -666,72 +644,117 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
             twilight * 0.88,
         );
 
-        let thresh = 1.0 - coverage * 0.86;
+        let thresh = 1.0 - coverage * 0.78;
         let sun_xz = normalize(active_light.xz + vec2<f32>(0.0001, 0.0));
-        var cloud_col = c_bot;
+        // Smooth per-pixel blue-noise dither from ray direction (zero angular moire bands)
+        let jitter = fract(52.9829189 * fract(dot(ray.xz * 731.3 + ray.y * 419.7, vec2<f32>(0.06711056, 0.00583715))));
+        var cloud_col = vec3<f32>(0.0);
         var cloud_alpha = 0.0;
         var cirrus = 0.0;
 
+        // Physically proportional 3D cloud slab thickness (11%..24% of cloud altitude ->
+        // puffy horizontal cumulus banks with real thickness & ZERO skyscraper stretching or slice combs!)
+        let y_bot = 1.00 * cloud_h;
+        let y_thick = select(
+            (0.10 + 0.08 * c_thick) * cloud_h,
+            (0.055 + 0.045 * c_thick) * cloud_h,
+            c_block > 0.5,
+        );
+        let denom = height + 0.14 + 0.07 * height * height;
+        let t_bot = y_bot / denom;
+        let t_top = (y_bot + y_thick) / denom;
+
         if c_block > 0.5 {
-            // Real 3D voxel / story-mode blocky clouds (only for packs whose GLSL activates voxel/blocky clouds!)
-            let grid_s = mix(3.8, 2.7, clamp((c_thick - 0.6) * 0.7, 0.0, 1.0));
-            let cell_p = uv * grid_s;
-            let cell_id = floor(cell_p);
-            let cell_f = fract(cell_p);
-            let macro_n = mc_pack_cloud_sample(cell_id / grid_s);
-            let in_slab = step(thresh + 0.03, macro_n);
-            let bevel = smoothstep(0.0, 0.09, cell_f.x) * smoothstep(0.0, 0.09, 1.0 - cell_f.x)
-                      * smoothstep(0.0, 0.09, cell_f.y) * smoothstep(0.0, 0.09, 1.0 - cell_f.y);
-            let sun_n = mc_pack_cloud_sample((cell_id + sign(sun_xz)) / grid_s);
-            let side_lit = step(sun_n, thresh + 0.03);
-            let top_lit = clamp(0.66 + 0.28 * side_lit + 0.10 * bevel, 0.0, 1.0);
-            let slab_d = in_slab * (0.88 + 0.12 * bevel);
-            if slab_d > 0.01 {
-                cloud_col = mix(c_bot * 0.96, c_top * 1.04, top_lit);
-                cloud_col += silver_tint * clamp(hg * 0.18, 0.0, 0.45) * (1.0 - bevel * 0.5) * (1.0 - rain_dim * 0.7);
-                cloud_alpha = clamp(slab_d * 0.90, 0.0, 0.92);
+            // Solid 3D extruded Minecraft Story-Mode / voxel clouds (SuperDuperVanilla CLOUD_TYPE=1)
+            // Fine 24-step slab trace across compact thickness gives solid crisp vertical walls & flat undersides!
+            let grid_s = mix(3.4, 2.6, clamp((c_thick - 0.6) * 0.65, 0.0, 1.0));
+            let v_steps = select(12, 24, cloud_steps >= 10);
+            var hit = false;
+            for (var i = 0; i < 24; i = i + 1) {
+                if i >= v_steps { break; }
+                let h_frac = f32(i) / f32(v_steps - 1);
+                let t_cur = mix(t_bot, t_top, h_frac);
+                let p_uv = ray.xz * (t_cur * 1.24) + wind + vec2<f32>(3.7, 7.2);
+                let cell_id = floor(p_uv * grid_s);
+                let macro_n = mc_pack_cloud_sample(cell_id / grid_s);
+                if macro_n > thresh + 0.04 {
+                    let is_bottom = i == 0;
+                    let sun_n = mc_pack_cloud_sample((cell_id + sign(sun_xz)) / grid_s);
+                    let sun_open = step(sun_n, thresh + 0.04);
+                    let shade = select(
+                        clamp(0.64 + 0.22 * h_frac + 0.18 * sun_open, 0.42, 1.0),
+                        clamp(0.46 + 0.16 * sun_open, 0.34, 0.76),
+                        is_bottom,
+                    );
+                    cloud_col = mix(c_bot * 0.92, c_top * 1.04, shade);
+                    cloud_col += silver_tint * clamp(hg * 0.15, 0.0, 0.38) * sun_open * (1.0 - rain_dim * 0.7);
+                    cloud_alpha = 0.92;
+                    hit = true;
+                    break;
+                }
             }
-            // Optional 2nd higher voxel layer when pack defines DOUBLE_LAYERED_CLOUDS (`c_cirrus > 0.2`)
+            if !hit {
+                cloud_alpha = 0.0;
+            }
             if c_cirrus > 0.20 {
-                let uv2 = ray.xz * (dome_t * 2.15) + wind * 0.55 + vec2<f32>(9.3, -5.1);
-                let c2_id = floor(uv2 * 3.4);
-                let in_l2 = step(thresh + 0.14, mc_pack_cloud_sample(c2_id / 3.4));
+                let uv2 = ray.xz * (t_top * 1.65) + wind * 0.55 + vec2<f32>(9.3, -5.1);
+                let c2_id = floor(uv2 * 3.2);
+                let in_l2 = step(thresh + 0.14, mc_pack_cloud_sample(c2_id / 3.2));
                 cirrus = in_l2 * (0.34 * c_cirrus) * (1.0 - rain_dim * 0.7) * (1.0 - cloud_alpha);
             }
         } else {
-            // Physically shaded volumetric clouds driven by the pack's REAL PNG cloud/noise texture
-            // + extracted thickness, detail & Beer-Lambert optical depth!
-            let scale_uv = mix(1.22, 0.84, clamp((c_thick - 0.5) / 1.3, 0.0, 1.0));
-            let c_uv = uv * scale_uv;
-            let base_n = mc_pack_cloud_sample(c_uv);
-            let detail_n = sky_fbm(c_uv * (2.6 + c_detail * 1.1) - wind * 1.4);
-            let det_w = clamp(0.08 + c_detail * 0.16, 0.06, 0.30);
-            let raw_shape = base_n * (1.0 - det_w) + detail_n * det_w;
-            let edge_soft = mix(0.14, 0.27, clamp(1.35 - c_detail * 0.45, 0.0, 1.0));
-            let density = smoothstep(thresh, thresh + edge_soft, raw_shape);
-            let thick = smoothstep(thresh + 0.04, thresh + 0.42, raw_shape);
-            if density > 0.003 {
-                let s1 = smoothstep(thresh, thresh + 0.25, mc_pack_cloud_sample(c_uv + sun_xz * 0.09));
-                let s2 = smoothstep(thresh, thresh + 0.26, mc_pack_cloud_sample(c_uv + sun_xz * 0.24));
-                let s3 = smoothstep(thresh, thresh + 0.28, mc_pack_cloud_sample(c_uv + sun_xz * 0.44));
-                let s4 = smoothstep(thresh, thresh + 0.30, mc_pack_cloud_sample(c_uv + sun_xz * 0.70));
-                let opt_depth = s1 * 0.44 + s2 * 0.50 + s3 * 0.48 + s4 * 0.38;
-                let beer = exp(-opt_depth * (0.95 + c_thick * 0.58));
-                let d_sun = mc_pack_cloud_sample(c_uv + sun_xz * 0.055) - base_n;
-                let billow_lit = clamp(0.58 - d_sun * (2.2 + c_detail * 0.8) + (1.0 - thick) * 0.22, 0.0, 1.0);
-                let lit_w = clamp(beer * 0.68 + billow_lit * 0.36, 0.0, 1.0);
-                let powder = 1.0 - clamp(0.28 * c_thick, 0.15, 0.60) * exp(-density * 3.0);
-                let deep_bot = c_bot * mix(1.08, 0.72, clamp((c_thick - 0.7) / 1.1, 0.0, 1.0));
-                cloud_col = mix(deep_bot, c_top, lit_w) * (0.86 + 0.22 * powder);
-                let edge_rim = (1.0 - thick * 0.64) * beer;
-                cloud_col += silver_tint * clamp(hg * (0.20 + mie_str * 0.16), 0.0, 0.95) * edge_rim * (1.0 - rain_dim * 0.76);
-                cloud_col += vec3<f32>(0.68, 0.84, 1.0) * flash * (0.35 + 0.48 * thick) * rain_dim;
-                cloud_alpha = clamp(density * (0.78 + 0.18 * clamp(c_thick * 0.6, 0.0, 1.0) * thick), 0.0, 0.95);
+            // Smooth 16-step 3D Volumetric Raymarched Cumulus Clouds (Bliss, BSL CLOUDS=2,
+            // Complementary Unbound, MakeUp V_CLOUDS=1, Photon CLOUDS_CUMULUS, Solas VOLUMETRIC_CLOUDS)
+            // Compact vertical slab + 16 fine slices eliminates ALL comb/banding artifacts while giving
+            // genuine 3D flat undersides, shaded cloud bellies, and bright sunlit domed tops!
+            let scale_uv = mix(1.18, 0.84, clamp((c_thick - 0.5) / 1.3, 0.0, 1.0));
+            let deep_bot = c_bot * mix(1.02, 0.70, clamp((c_thick - 0.7) / 1.1, 0.0, 1.0));
+            let edge_soft = mix(0.15, 0.26, clamp(1.30 - c_detail * 0.45, 0.0, 1.0));
+            var trans = 1.0;
+            var acc_col = vec3<f32>(0.0);
+            let m_steps = select(6, 16, cloud_steps >= 10);
+            let inv_steps = 1.0 / f32(m_steps);
+
+            for (var i = 0; i < 16; i = i + 1) {
+                if i >= m_steps || trans < 0.03 { break; }
+                let h_frac = (f32(i) + 0.25 + jitter * 0.50) * inv_steps;
+                let t_cur = mix(t_bot, t_top, h_frac);
+                let p_xz = ray.xz * (t_cur * 1.24) * scale_uv + wind + vec2<f32>(3.7, 7.2);
+
+                let base_in = smoothstep(0.0, 0.18, h_frac);
+                let top_round = 1.0 - smoothstep(0.42, 1.0, h_frac);
+                let v_profile = base_in * (0.30 + 0.70 * top_round);
+
+                let base_n = mc_pack_cloud_sample(p_xz);
+                let erode = sky_noise(p_xz * (2.6 + c_detail * 1.1) + vec2<f32>(h_frac * 1.4, -h_frac * 1.1)) - 0.5;
+                let h_bias = (1.0 - v_profile) * 0.22;
+                let shaped = base_n + erode * (0.12 + 0.10 * c_detail) * (0.35 + 0.65 * h_frac) - h_bias;
+                let dens = smoothstep(thresh, thresh + edge_soft, shaped) * v_profile;
+
+                if dens > 0.004 {
+                    let s1_xz = p_xz + sun_xz * (0.10 * scale_uv);
+                    let s2_xz = p_xz + sun_xz * (0.26 * scale_uv);
+                    let s1 = smoothstep(thresh, thresh + 0.24, mc_pack_cloud_sample(s1_xz) - max(0.0, h_frac - 0.20) * 0.18);
+                    let s2 = smoothstep(thresh, thresh + 0.26, mc_pack_cloud_sample(s2_xz) - max(0.0, h_frac - 0.10) * 0.22);
+                    let sun_occ = s1 * 0.52 + s2 * 0.48 + (1.0 - h_frac) * 0.36;
+                    let beer = exp(-sun_occ * (0.95 + c_thick * 0.58));
+                    let powder = 1.0 - 0.30 * exp(-dens * 4.2);
+                    let lit_w = clamp(beer * 0.70 + h_frac * 0.44, 0.0, 1.0);
+                    var step_col = mix(deep_bot, c_top, lit_w) * (0.88 + 0.18 * powder);
+                    step_col += silver_tint * clamp(hg * (0.22 + mie_str * 0.16), 0.0, 0.92) * beer * (0.35 + 0.65 * h_frac) * (1.0 - rain_dim * 0.78);
+                    step_col += vec3<f32>(0.68, 0.84, 1.0) * flash * (0.32 + 0.48 * dens) * rain_dim;
+
+                    let step_a = 1.0 - exp(-dens * (1.65 + c_thick * 0.95) * inv_steps * 4.4);
+                    acc_col += trans * step_col * step_a;
+                    trans *= (1.0 - step_a);
+                }
             }
-            // High-altitude streaked cirrus / planar second layer ONLY when the pack defines cirrus/planar clouds
+            cloud_alpha = clamp(1.0 - trans, 0.0, 0.95);
+            cloud_col = acc_col / max(cloud_alpha, 0.0001);
+
             if c_cirrus > 0.05 {
-                let cir_uv = vec2<f32>(ray.xz.x * 1.35 + ray.xz.y * 0.65, ray.xz.y * 2.85 - ray.xz.x * 0.55) * dome_t + wind * 0.45;
-                cirrus = smoothstep(0.50, 0.85, sky_fbm(cir_uv)) * (0.40 * c_cirrus) * (1.0 - rain_dim) * (1.0 - cloud_alpha * 0.85);
+                let cir_uv = vec2<f32>(ray.xz.x * 1.35 + ray.xz.y * 0.65, ray.xz.y * 2.85 - ray.xz.x * 0.55) * (t_top * 1.45) + wind * 0.45;
+                cirrus = smoothstep(0.50, 0.85, sky_fbm(cir_uv)) * (0.38 * c_cirrus) * (1.0 - rain_dim) * (1.0 - cloud_alpha * 0.85);
             }
         }
 
@@ -982,12 +1005,13 @@ fn mc_night_emissive(
         if is_psi_violet > 0.01 {
             emit += vec3<f32>(0.92, 0.36, 1.0) * is_psi_violet * (1.58 * night_w);
         }
-        // 3d. Warm incandescent lit windows (pale warm white/ivory with blue > 0.42; excludes matte yellow cranes!)
+        // 3d. Warm incandescent lit windows (strictly warm ivory/yellow where r > b + 0.14; excludes cool white/blue spheres!)
         let is_warm_window = smoothstep(0.86, 0.97, encoded.r)
             * smoothstep(0.76, 0.92, encoded.g)
-            * smoothstep(0.46, 0.68, encoded.b);
+            * smoothstep(0.42, 0.64, encoded.b)
+            * smoothstep(0.08, 0.22, encoded.r - encoded.b);
         if is_warm_window > 0.01 {
-            emit += vec3<f32>(1.0, 0.86, 0.58) * is_warm_window * (0.95 * night_w);
+            emit += vec3<f32>(1.0, 0.86, 0.58) * is_warm_window * (0.90 * night_w);
         }
     }
     return emit;
@@ -2611,9 +2635,28 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
     var alpha = in.tint_alpha.a;
 
     // Clean first-person roof/hatch cutout (slice_params.w ~= 3.0),
-    // waterline clip for swimming / wading units (slice_params.w ~= 2.0), and
+    // waterline clip for swimming / wading units (slice_params.w ~= 2.0),
+    // full-coverage Tesla Reactor (NAPOWR) glowing central sphere (slice_params.w < -5.0), and
     // holographic / welding scanline construction & selling slice (w ~= +/-1.0)
-    if in.slice_params.w > 2.5 {
+    if in.slice_params.w < -5.0 {
+        // Full 360-degree uniform electric-cyan glow over the ENTIRE central sphere of NAPOWR
+        // (covers both bright and dark baked voxel faces seamlessly so there are ZERO white/black patches!).
+        let sp_ctr = in.slice_params.xyz;
+        let to_sp = in.world_pos - sp_ctr;
+        let d_sp = length(to_sp);
+        let orb_mask = (1.0 - smoothstep(0.50, 0.58, d_sp))
+            * smoothstep(-0.46, -0.34, to_sp.y);
+        if orb_mask > 0.01 && !team_pixel {
+            let eye_v = normalize(cam.water_eye.xyz - in.world_pos);
+            let fres = pow(1.0 - clamp(abs(dot(n, eye_v)), 0.0, 1.0), 2.0);
+            let pulse = 0.92 + 0.08 * sin(cam.sky_params.x * 4.5 + in.world_pos.y * 5.0);
+            let sw = sky_fbm(in.world_pos.xz * 3.8 + vec2<f32>(cam.sky_params.x * 0.6, in.world_pos.y * 2.5));
+            let night_w = select(0.35, clamp((1.0 - cam.mc_sky.y) * 0.85 + cam.mc_sky.z * 0.45 + 0.25, 0.25, 1.15), cam.mc_fx.w > 0.5);
+            let core_col = mix(vec3<f32>(0.24, 0.72, 1.0), vec3<f32>(0.78, 0.95, 1.0), clamp(0.32 + 0.42 * sw + 0.38 * fres, 0.0, 1.0));
+            let glow_col = core_col * (0.92 + 0.55 * night_w) * pulse;
+            lit = mix(lit, glow_col, orb_mask * clamp(0.68 + 0.28 * night_w, 0.68, 0.96));
+        }
+    } else if in.slice_params.w > 2.5 {
         if in.world_pos.y > in.slice_params.y {
             discard;
         }

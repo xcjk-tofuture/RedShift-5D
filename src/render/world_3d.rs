@@ -2447,6 +2447,7 @@ pub struct World3DRenderer {
     unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
     mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore,
     mc_post: crate::render::mc_post::McPostProcessor,
+    first_person_lens: bool,
     iris_runtime: Option<crate::render::iris_runtime::IrisRuntime>,
     iris_revision: u64,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
@@ -3503,11 +3504,18 @@ impl World3DRenderer {
             unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore::load_from_root(None),
             mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore::new(default_shaderpack_roots(None)),
             mc_post: crate::render::mc_post::McPostProcessor::new(device, surface_format),
+            first_person_lens: false,
             iris_runtime: None,
             iris_revision: 0,
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
         }
+    }
+
+    /// Enable/disable First-Person Lens post-processing (Motion Blur & Autofocus Depth of Field).
+    /// Strictly disabled in RTS overview and 3rd-person camera so tactical clarity stays 100% sharp.
+    pub fn set_first_person_lens(&mut self, active: bool) {
+        self.first_person_lens = active;
     }
 
     /// Sets an external 3D asset root (loaded from `config.toml` `[paths] assets_3d_dir`),
@@ -5520,6 +5528,26 @@ impl World3DRenderer {
                     vm_pass.draw(0..(self.vm_fx_add_verts.len() as u32), 0..1);
                 }
             }
+        } else if mc_enabled
+            && let Some(vm_depth_target) = self.mc_post.vm_depth_view()
+        {
+            // Clear isolated viewmodel depth to 1.0 when no 1P weapon is drawn so `t_vm_depth`
+            // never contains stale foreground gun depth on subsequent frames!
+            let _clear_vm = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world_3d_vm_depth_clear"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: vm_depth_target,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
         }
 
         // 6b. Minecraft Shaderpack Post-Processing Pass
@@ -5562,6 +5590,7 @@ impl World3DRenderer {
                 camera.mc_sun_pos,
                 camera.mc_light_col,
                 cel.fog_tint,
+                self.first_person_lens,
                 self.mc_shaderpacks.active(),
             );
         }

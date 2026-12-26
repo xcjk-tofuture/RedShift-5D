@@ -26,8 +26,12 @@ struct McPostUniform {
     celestial: [f32; 4],
     // Inverse view-projection for true 3D depth reconstruction (SSAO, exponential fog, godrays)
     inv_view_proj: [[f32; 4]; 4],
+    // Previous frame view-projection for First-Person Camera Motion Blur reprojection
+    prev_view_proj: [[f32; 4]; 4],
     // xyz = camera world eye position, w = ssao_strength
     eye_pos: [f32; 4],
+    // x = motion_blur_strength, y = dof_strength, z = reserved, w = is_first_person (1.0 in 1P, 0.0 in RTS/3P)
+    fps_lens: [f32; 4],
 }
 
 struct PostTargets {
@@ -69,6 +73,9 @@ pub struct McPostProcessor {
     pipe_composite: wgpu::RenderPipeline,
     pipe_fxaa_cas: wgpu::RenderPipeline,
     targets: Option<PostTargets>,
+    prev_view_proj: Option<Mat4>,
+    prev_eye: Option<Vec3>,
+    prev_is_fps: bool,
 }
 
 impl McPostProcessor {
@@ -118,6 +125,16 @@ impl McPostProcessor {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
@@ -189,6 +206,9 @@ impl McPostProcessor {
             pipe_composite: make_pipe("mc_post_composite", "fs_mc_composite", format),
             pipe_fxaa_cas: make_pipe("mc_post_fxaa_cas", "fs_fxaa_cas", format),
             targets: None,
+            prev_view_proj: None,
+            prev_eye: None,
+            prev_is_fps: false,
         }
     }
 
@@ -279,7 +299,7 @@ impl McPostProcessor {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let vm_depth_view = _vm_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -312,6 +332,10 @@ impl McPostProcessor {
                         wgpu::BindGroupEntry {
                             binding: 4,
                             resource: wgpu::BindingResource::TextureView(&scene_depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&vm_depth_view),
                         },
                     ],
                 })
@@ -411,7 +435,7 @@ impl McPostProcessor {
     /// restricted to `viewport_rect = (vx, vy, vw, vh)`.
     #[allow(clippy::too_many_arguments, reason = "Explicit per-frame uniform snapshot passed straight from World3DRenderer")]
     pub fn execute(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         dest_view: &wgpu::TextureView,
@@ -429,6 +453,7 @@ impl McPostProcessor {
         mc_sun_pos: [f32; 4],
         mc_light_col: [f32; 4],
         fog_tint: [f32; 3],
+        is_first_person: bool,
         pack: &McShaderpackConfig,
     ) {
         let Some(t) = self.targets.as_ref() else {
@@ -438,6 +463,20 @@ impl McPostProcessor {
         if vw == 0 || vh == 0 {
             return;
         }
+        // Track previous-frame camera matrix cleanly for First-Person Motion Blur;
+        // reset immediately on RTS<->FPS switches or large camera teleports (> 4.5 cells) so there is zero smear!
+        let cur_eye = Vec3::new(eye_pos[0], eye_pos[1], eye_pos[2]);
+        let jumped = self
+            .prev_eye
+            .is_none_or(|pe| pe.distance_squared(cur_eye) > 4.5 * 4.5);
+        let prev_vp = if is_first_person && self.prev_is_fps && !jumped {
+            self.prev_view_proj.unwrap_or(view_proj)
+        } else {
+            view_proj
+        };
+        self.prev_view_proj = Some(view_proj);
+        self.prev_eye = Some(cur_eye);
+        self.prev_is_fps = is_first_person;
         // Project active celestial body (Sun by day, Moon by night) onto screen UV for light shafts.
         let celestial_dir = if mc_sun_pos[3] >= -0.04 {
             Vec3::new(mc_sun_pos[0], mc_sun_pos[1], mc_sun_pos[2])
@@ -500,7 +539,14 @@ impl McPostProcessor {
             ],
             celestial: [mc_sky[1], mc_sky[2], mc_sun_pos[3], rain_dim],
             inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            prev_view_proj: prev_vp.to_cols_array_2d(),
             eye_pos: [eye_pos[0], eye_pos[1], eye_pos[2], ssao_str],
+            fps_lens: [
+                if is_first_person { pack.motion_blur_strength } else { 0.0 },
+                if is_first_person { pack.dof_strength } else { 0.0 },
+                0.0,
+                if is_first_person { 1.0 } else { 0.0 },
+            ],
         };
         let mut blur_h = base;
         blur_h.bloom[3] = 1.0;

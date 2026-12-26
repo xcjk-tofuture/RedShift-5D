@@ -217,6 +217,8 @@ pub struct McCoreVisualControls {
     pub bloom_strength: f32,
     pub light_shaft_strength: f32,
     pub fog_density: f32,
+    pub motion_blur_strength: f32,
+    pub dof_strength: f32,
 }
 
 impl Default for McCoreVisualControls {
@@ -240,6 +242,8 @@ impl Default for McCoreVisualControls {
             bloom_strength: 0.20,
             light_shaft_strength: 0.18,
             fog_density: 0.08,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
         }
     }
 }
@@ -266,6 +270,8 @@ impl McCoreVisualControls {
         self.bloom_strength = f(self.bloom_strength, d.bloom_strength).clamp(0.0, 0.65);
         self.light_shaft_strength = f(self.light_shaft_strength, d.light_shaft_strength).clamp(0.0, 0.55);
         self.fog_density = f(self.fog_density, d.fog_density).clamp(0.0, 0.35);
+        self.motion_blur_strength = f(self.motion_blur_strength, d.motion_blur_strength).clamp(0.0, 1.0);
+        self.dof_strength = f(self.dof_strength, d.dof_strength).clamp(0.0, 1.0);
     }
 
     pub fn from_pack(pack: &McShaderpackConfig) -> Self {
@@ -288,10 +294,12 @@ impl McCoreVisualControls {
             bloom_strength: if pack.bloom_enabled { pack.bloom_strength } else { 0.0 },
             light_shaft_strength: if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
             fog_density: pack.fog_density,
+            motion_blur_strength: pack.motion_blur_strength,
+            dof_strength: pack.dof_strength,
         }
     }
 
-    /// Apply these 18 core visual sliders onto `pack` while preserving every pack-authentic
+    /// Apply these 20 core visual sliders onto `pack` while preserving every pack-authentic
     /// GLSL-extracted trait (sky/horizon/night/dusk palettes, cloud blockiness/cirrus/thickness,
     /// water tint/absorption/foam/stylize/sharpness, star density/size/color/galaxy/aurora,
     /// real PNG textures, shadow map res/softness/cloud shadows, and tonemap curve).
@@ -319,6 +327,8 @@ impl McCoreVisualControls {
         pack.light_shafts_enabled = self.light_shaft_strength > 0.01;
         pack.light_shaft_strength = self.light_shaft_strength;
         pack.fog_density = self.fog_density;
+        pack.motion_blur_strength = self.motion_blur_strength;
+        pack.dof_strength = self.dof_strength;
         pack.sanitize();
     }
 }
@@ -555,6 +565,10 @@ pub struct McShaderpackConfig {
     pub water_caustics: f32,
     /// Procedural terrain micro-relief & grass/cliff bump strength (`0.0..=1.5`), per-pack independent.
     pub terrain_relief: f32,
+    /// First-person camera motion blur strength (`0.0..=1.0`, active in 1P mode only).
+    pub motion_blur_strength: f32,
+    /// First-person autofocus depth-of-field bokeh strength (`0.0..=1.0`, active in 1P mode only).
+    pub dof_strength: f32,
     /// Foliage / tree leaf wind sway multiplier (`0.0..=2.0`).
     pub foliage_wind: f32,
     /// Real PNG texture assets discovered inside this shaderpack `.zip` and bound on GPU (`@binding(4..6)`).
@@ -680,6 +694,8 @@ impl McShaderpackConfig {
             water_wave_speed: 1.0,
             water_caustics: 0.0,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.0,
+            dof_strength: 0.0,
             foliage_wind: 0.0,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -765,6 +781,8 @@ impl McShaderpackConfig {
             water_wave_speed: 1.0,
             water_caustics: 0.95,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
             foliage_wind: 1.0,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -848,6 +866,8 @@ impl McShaderpackConfig {
             water_wave_speed: 0.90,
             water_caustics: 0.85,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
             foliage_wind: 1.0,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -931,6 +951,8 @@ impl McShaderpackConfig {
             water_wave_speed: 1.05,
             water_caustics: 1.25,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
             foliage_wind: 0.9,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -1014,6 +1036,8 @@ impl McShaderpackConfig {
             water_wave_speed: 1.10,
             water_caustics: 1.35,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
             foliage_wind: 1.05,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -1097,6 +1121,8 @@ impl McShaderpackConfig {
             water_wave_speed: 1.25,
             water_caustics: 1.15,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
             foliage_wind: 1.25,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -1180,6 +1206,8 @@ impl McShaderpackConfig {
             water_wave_speed: 0.95,
             water_caustics: 1.45,
             terrain_relief: 0.50,
+            motion_blur_strength: 0.42,
+            dof_strength: 0.32,
             foliage_wind: 1.15,
             has_real_cloud_tex: false,
             has_real_water_tex: false,
@@ -1254,6 +1282,8 @@ impl McShaderpackConfig {
         self.water_wave_speed = finite(self.water_wave_speed, 1.0).clamp(0.2, 2.6);
         self.water_caustics = finite(self.water_caustics, 1.0).clamp(0.0, 2.5);
         self.terrain_relief = finite(self.terrain_relief, 0.50).clamp(0.0, 1.5);
+        self.motion_blur_strength = finite(self.motion_blur_strength, 0.42).clamp(0.0, 1.0);
+        self.dof_strength = finite(self.dof_strength, 0.32).clamp(0.0, 1.0);
         self.foliage_wind = finite(self.foliage_wind, 1.0).clamp(0.0, 2.0);
         self.weather_intensity = finite(self.weather_intensity, 0.70).clamp(0.0, 1.0);
         self.shadow_softness = finite(self.shadow_softness, 1.50).clamp(0.55, 3.0);
@@ -2277,9 +2307,10 @@ impl McShaderpackConfig {
                 tex_names.push(short);
             }
         }
-        if let Some((path, _)) = ip.galaxy_texture_png() {
+        if self.has_milkyway
+            && let Some((path, _)) = ip.galaxy_texture_png()
+        {
             self.has_real_galaxy_tex = true;
-            self.has_milkyway = true;
             tex_names.push(path.rsplit('/').next().unwrap_or(path).to_string());
         }
         if !tex_names.is_empty() {

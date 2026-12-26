@@ -28,8 +28,12 @@ struct McPostUniform {
     celestial: vec4<f32>,
     // Inverse view-projection for true 3D depth reconstruction (SSAO, exponential aerial fog, occluded godrays)
     inv_view_proj: mat4x4<f32>,
+    // Previous frame view-projection for First-Person Motion Blur reprojection
+    prev_view_proj: mat4x4<f32>,
     // xyz = camera world eye position, w = ssao_strength
     eye_pos: vec4<f32>,
+    // x = motion_blur_strength, y = dof_strength, z = reserved, w = is_first_person
+    fps_lens: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: McPostUniform;
@@ -37,6 +41,7 @@ struct McPostUniform {
 @group(0) @binding(2) var t_bloom: texture_2d<f32>;
 @group(0) @binding(3) var s_lin: sampler;
 @group(0) @binding(4) var t_depth: texture_depth_2d;
+@group(0) @binding(5) var t_vm_depth: texture_depth_2d;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -107,6 +112,12 @@ fn load_depth_uv(uv: vec2<f32>) -> f32 {
     let dims = vec2<i32>(textureDimensions(t_depth));
     let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
     return textureLoad(t_depth, px, 0);
+}
+
+fn load_vm_depth_uv(uv: vec2<f32>) -> f32 {
+    let dims = vec2<i32>(textureDimensions(t_vm_depth));
+    let px = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(t_vm_depth, px, 0);
 }
 
 fn reconstruct_world_pos(uv: vec2<f32>, raw_d: f32) -> vec3<f32> {
@@ -350,9 +361,88 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // 0. First-Person Lens Effects (ONLY in 1P mode, strictly isolated from foreground weapon/viewmodel via t_vm_depth!)
+    let is_vm_px = load_vm_depth_uv(in.uv) < 0.9999;
+    if u.fps_lens.w > 0.5 && !is_vm_px {
+        // 0a. First-Person Autofocus Depth of Field (golden-angle Vogel bokeh disk around crosshair focal plane)
+        let dof_str = u.fps_lens.y;
+        if dof_str > 0.01 {
+            let center_d = load_depth_uv(vec2<f32>(0.5, 0.5));
+            let focus_dist = select(
+                clamp(length(reconstruct_world_pos(vec2<f32>(0.5, 0.5), center_d) - u.eye_pos.xyz), 2.5, 42.0),
+                36.0,
+                center_d >= 0.9999,
+            );
+            let sample_dist = select(world_dist, 64.0, is_sky);
+            // Generous sharp focus band around aimed target so aiming stays razor-sharp!
+            let rel_defocus = abs(sample_dist - focus_dist) / max(focus_dist * 0.92, 4.5);
+            let coc = clamp(rel_defocus - 0.20, 0.0, 1.0) * dof_str;
+            if coc > 0.025 {
+                let max_r_px = coc * 5.2;
+                let rot = post_ign(in.pos.xy) * 6.2831853;
+                var dof_acc = col;
+                var dof_w = 1.0;
+                const GOLDEN_DOF: f32 = 2.3999632;
+                for (var i = 0; i < 10; i = i + 1) {
+                    let fi = f32(i) + 0.5;
+                    let r = sqrt(fi / 10.0) * max_r_px;
+                    let a = fi * GOLDEN_DOF + rot;
+                    let s_uv = clamp(in.uv + vec2<f32>(cos(a), sin(a)) * r * texel, vec2<f32>(0.001), vec2<f32>(0.999));
+                    // Never bleed first-person gun pixels into background bokeh!
+                    if load_vm_depth_uv(s_uv) < 0.9999 {
+                        continue;
+                    }
+                    let s_d = load_depth_uv(s_uv);
+                    let s_dist = select(length(reconstruct_world_pos(s_uv, s_d) - u.eye_pos.xyz), 64.0, s_d >= 0.9999);
+                    let s_coc = clamp(abs(s_dist - focus_dist) / max(focus_dist * 0.92, 4.5) - 0.16, 0.0, 1.0) * dof_str;
+                    // Reject sharp foreground edges from bleeding onto defocused background
+                    let w = select(smoothstep(0.01, 0.08, s_coc), 1.0, s_dist >= sample_dist - 0.6);
+                    if w > 0.01 {
+                        dof_acc += sample_scene(s_uv) * w;
+                        dof_w += w;
+                    }
+                }
+                col = dof_acc / dof_w;
+            }
+        }
+
+        // 0b. First-Person 3D Camera Reprojection Motion Blur (smooth directional trails on turns & movement)
+        let mb_str = u.fps_lens.x;
+        if mb_str > 0.01 {
+            let mb_pos = select(w_pos, u.eye_pos.xyz + normalize(reconstruct_world_pos(in.uv, 0.9) - reconstruct_world_pos(in.uv, 0.1)) * 120.0, is_sky);
+            let prev_clip = u.prev_view_proj * vec4<f32>(mb_pos, 1.0);
+            if prev_clip.w > 0.01 {
+                let prev_ndc = prev_clip.xy / prev_clip.w;
+                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+                var vel = (in.uv - prev_uv) * (mb_str * 0.62);
+                let v_len = length(vel);
+                if v_len > 0.0008 {
+                    let max_v = 0.024;
+                    if v_len > max_v {
+                        vel = vel * (max_v / v_len);
+                    }
+                    let jit = post_ign(in.pos.xy) - 0.5;
+                    var mb_acc = col;
+                    var mb_w = 1.0;
+                    for (var i = 1; i <= 6; i = i + 1) {
+                        let t_s = (f32(i) + jit * 0.65) / 6.5;
+                        let s_uv = clamp(in.uv - vel * t_s, vec2<f32>(0.001), vec2<f32>(0.999));
+                        if load_vm_depth_uv(s_uv) < 0.9999 {
+                            continue;
+                        }
+                        let w = 1.0 - t_s * 0.35;
+                        mb_acc += sample_scene(s_uv) * w;
+                        mb_w += w;
+                    }
+                    col = mb_acc / mb_w;
+                }
+            }
+        }
+    }
+
     // 1. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, boulders, cliffs)
     // Preserve bright HDR emissives (explosions, arcs, muzzle flashes) so AO deepens shadows without dulling fire!
-    if !is_sky {
+    if !is_sky && !is_vm_px {
         let ao = compute_contact_ssao(in.uv, in.pos.xy, w_pos, world_dist, texel);
         let emissive_keep = smoothstep(0.85, 1.65, max(max(col.r, col.g), col.b));
         let eff_ao = mix(ao, 1.0, emissive_keep);

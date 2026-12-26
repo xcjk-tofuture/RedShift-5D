@@ -2040,21 +2040,13 @@ fn classify_surface_impact(
         mc_pack.shadow_softness,
     ];
     let mc_wonders = [
-        if mc_pack.has_aurora {
-            mc_env_state.aurora_strength.max(0.75)
-        } else {
-            0.0
-        },
-        if mc_pack.has_milkyway {
-            mc_env_state.milkyway_strength.max(0.82)
-        } else {
-            0.0
-        },
-        if mc_pack.has_meteors && mc_env_state.meteor_enabled {
+        0.0,
+        if mc_pack.has_real_galaxy_tex {
             1.0
         } else {
             0.0
         },
+        0.0,
         mc_pack.terrain_relief,
     ];
     let mc_water = [
@@ -2100,6 +2092,7 @@ fn classify_surface_impact(
         mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
     };
     cam_uniform.apply_pack_optics(&mc_pack);
+    world_3d.set_first_person_lens(cam_state.fps_active && !cam_state.fps_third_person);
     cam_uniform.water.eye = _eye.extend(1.0).to_array();
 
     // Gather 3D VXL+HVA unit instances, textured GLB overrides, SHP parent anchors, health bars & 3D VFX
@@ -4278,11 +4271,17 @@ fn classify_surface_impact(
                     }
                     // Use the bounds of the limbs actually drawn. In
                     // particular NAMISL's stowed missile adds no height.
-                    if slice_params[3] == 0.0 && entity_aabb_max.y > entity_world_y
-                        && let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible)
-                    {
-                        for (_, part) in &mut voxel_draws[first_limb..] {
-                            part.slice_params = [-f32::from(palette), entity_world_y, entity_aabb_max.y, 0.];
+                    if slice_params[3] == 0.0 && entity_aabb_max.y > entity_world_y {
+                        if let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible) {
+                            for (_, part) in &mut voxel_draws[first_limb..] {
+                                part.slice_params = [-f32::from(palette), entity_world_y, entity_aabb_max.y, 0.];
+                            }
+                        } else if raw_type.eq_ignore_ascii_case("NAPOWR") {
+                            let h = (entity_aabb_max.y - entity_world_y).max(1.0);
+                            let sp_y = entity_world_y + h * 0.56;
+                            for (_, part) in &mut voxel_draws[first_limb..] {
+                                part.slice_params = [entity_cx, sp_y, entity_cz, -7.0];
+                            }
                         }
                     }
                     let raw_type_upper = raw_type.to_ascii_uppercase();
