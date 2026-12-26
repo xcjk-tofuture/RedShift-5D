@@ -318,9 +318,9 @@ impl McEnvironmentState {
         let llen = (lx * lx + ly * ly + lz * lz).sqrt().max(1e-4);
         let light_dir = [lx / llen, ly / llen, lz / llen, 0.0];
 
-        // Color temperature progression (balanced moonlit silver-blue, never neon cobalt)
-        let day_col = [1.0, 0.96, 0.90];
-        let dusk_col = [1.0, 0.56, 0.28];
+        // Color temperature progression driven by the pack's REAL extracted sun/sky colors
+        let day_col = pack.sun_day_rgb;
+        let dusk_col = pack.sky_dusk_rgb;
         let night_col = [0.72, 0.80, 0.94];
         let mut key_rgb = lerp3(night_col, day_col, daylight);
         key_rgb = lerp3(key_rgb, dusk_col, twilight * 0.85);
@@ -342,9 +342,13 @@ impl McEnvironmentState {
         let key_strength = lerp(0.58 * night_lift, 1.18, daylight) * (1.0 - rain_dim * 0.42);
         let sky_ambient = lerp(0.40 * night_lift, 0.96, daylight) * pack.ambient_boost;
 
-        // Atmospheric fog tint shifts vividly with time of day and weather
+        // Atmospheric fog tint shifts vividly with time of day and weather using the pack's real colors
         let day_fog = pack.fog_color;
-        let dusk_fog = [0.92, 0.58, 0.42];
+        let dusk_fog = [
+            (pack.sky_dusk_rgb[0] * 0.92).clamp(0.2, 1.0),
+            (pack.sky_dusk_rgb[1] * 0.96).clamp(0.15, 0.95),
+            (pack.sky_dusk_rgb[2] * 1.15).clamp(0.15, 0.95),
+        ];
         let night_fog = [0.09, 0.14, 0.26];
         let mut fog_tint = lerp3(night_fog, day_fog, daylight);
         fog_tint = lerp3(fog_tint, dusk_fog, twilight * 0.78);
@@ -426,10 +430,57 @@ pub struct McShaderpackConfig {
     pub has_milkyway: bool,
     pub has_aurora: bool,
     pub has_meteors: bool,
-    /// Distinct algorithmic rendering style ID (`0=off, 1=BSL, 2=Complementary, 3=Sildur/SDV, 4=SEUS/Bliss, 5=Photon, 6=Solas, 7=MakeUp`).
-    pub style_code: u8,
-    /// Moving 3D cloud shadows projected onto terrain, buildings & units (Photon / Bliss / SEUS / Solas / `#define CLOUD_SHADOWS`).
+    /// Real daytime sky / Rayleigh palette extracted from the pack's GLSL source.
+    pub sky_day_rgb: [f32; 3],
+    /// Real horizon scattering tint extracted from the pack's GLSL source.
+    pub sky_horizon_rgb: [f32; 3],
+    /// Real sunset / twilight sky palette extracted from the pack's GLSL source.
+    pub sky_dusk_rgb: [f32; 3],
+    /// Real night sky zenith tint extracted from the pack's GLSL source.
+    pub sky_night_rgb: [f32; 3],
+    /// Sky horizon-to-zenith gradient sharpness (`0.6..=2.2`).
+    pub sky_horizon_sharpness: f32,
+    /// Real daytime sun key light RGB extracted from the pack's GLSL source.
+    pub sun_day_rgb: [f32; 3],
+    /// Real sky ambient / shadow fill RGB extracted from the pack's GLSL source.
+    pub ambient_day_rgb: [f32; 3],
+    /// Real water tint RGB extracted from the pack's GLSL source (`WATER_R/G/B`, `Water_Absorb_*`, `WATER_COLOR`).
+    pub water_rgb: [f32; 3],
+    /// Real water clarity/absorption factor (`0.3` murky/deep .. `2.0` crystal clear).
+    pub water_clarity: f32,
+    /// Shoreline & wave-crest water foam strength (`0.0..=1.5`), read from `WATER_FOAM` / `WATER_FOAM_I`.
+    pub water_foam: f32,
+    /// Water wave normal sharpness & sun-glint focus (`0.4..=2.0`), read from `WATER_SHARPNESS` / `WATER_BLUR_SIZE`.
+    pub water_sharpness: f32,
+    /// Stylized vs realistic water surface factor (`0.0` realistic .. `1.0` stylized noise/blocks).
+    pub water_stylize: f32,
+    /// Cloud geometry blockiness (`0.0` smooth volumetric .. `1.0` 3D blocky/voxel clouds), read from pack GLSL.
+    pub cloud_blockiness: f32,
+    /// High-altitude cirrus / second cloud layer strength (`0.0..=1.0`), read from pack GLSL.
+    pub cloud_cirrus: f32,
+    /// Volumetric cloud vertical thickness scale (`0.4..=2.0`), read from pack GLSL.
+    pub cloud_thickness: f32,
+    /// Cloud edge detail/fBM complexity (`0.3..=1.8`), read from `CLOUD_DETAIL` / `CLOUDS_CIRRUS_DETAIL_STRENGTH`.
+    pub cloud_detail: f32,
+    /// Night sky star density multiplier (`0.2..=2.0`), read from pack GLSL.
+    pub star_density: f32,
+    /// Night sky star point size multiplier (`0.5..=1.8`), read from pack GLSL.
+    pub star_size: f32,
+    /// Night star spectral color variation (`0.0` monochrome crisp white .. `1.0` rich multi-color starfield).
+    pub star_color_var: f32,
+    /// Nebula / galaxy hue offset (`0.0` indigo-violet .. `1.0` teal-cyan), read from pack GLSL.
+    pub nebula_hue: f32,
+    /// Aurora color hue offset (`0.0` emerald-cyan .. `1.0` violet-magenta), read from `AURORA_LR/LG/LB`.
+    pub aurora_hue: f32,
+    /// Sun disc shape (`0.0` round .. `1.0` square Minecraft sun), read from pack GLSL.
+    pub sun_squareness: f32,
+    /// Sun angular radius scale (`0.5..=2.0`), read from pack GLSL.
+    pub sun_size: f32,
+    /// Mie atmospheric forward-scattering strength (`0.2..=2.2`), read from pack GLSL.
+    pub mie_strength: f32,
+    /// Moving 3D cloud shadow intensity (`0.0` off .. `1.0` full), ONLY enabled if active in pack GLSL.
     pub cloud_shadows: bool,
+    pub cloud_shadow_strength: f32,
     /// Shadow PCF penumbra filter width in shadow texels (`0.65` crisp .. `2.85` wide soft VPS).
     pub shadow_softness: f32,
     /// Quality profile (`Low` / `Medium` / `High` / `Ultra`).
@@ -438,6 +489,10 @@ pub struct McShaderpackConfig {
     pub shadow_map_res: Option<u32>,
     /// Number of `#define` / property directives parsed from an external pack.
     pub parsed_entries: usize,
+    /// Honest diagnostic warnings for any visual subsystem that could not be parsed from pack GLSL.
+    pub parse_warnings: Vec<String>,
+    /// Concise summary of real features extracted directly from the pack's GLSL source.
+    pub parsed_features: Vec<String>,
 }
 
 impl Default for McShaderpackConfig {
@@ -490,12 +545,118 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
-            style_code: 0,
+            sky_day_rgb: [0.36, 0.62, 0.96],
+            sky_horizon_rgb: [0.72, 0.84, 0.96],
+            sky_dusk_rgb: [1.0, 0.56, 0.28],
+            sky_night_rgb: [0.05, 0.10, 0.22],
+            sky_horizon_sharpness: 1.0,
+            sun_day_rgb: [1.0, 0.96, 0.90],
+            ambient_day_rgb: [0.58, 0.72, 0.94],
+            water_rgb: [0.16, 0.44, 0.58],
+            water_clarity: 1.0,
+            water_foam: 0.25,
+            water_sharpness: 1.0,
+            water_stylize: 0.0,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.0,
+            cloud_thickness: 1.0,
+            cloud_detail: 1.0,
+            star_density: 1.0,
+            star_size: 1.0,
+            star_color_var: 0.35,
+            nebula_hue: 0.35,
+            aurora_hue: 0.25,
+            sun_squareness: 0.0,
+            sun_size: 1.0,
+            mie_strength: 0.85,
             cloud_shadows: false,
+            cloud_shadow_strength: 0.0,
             shadow_softness: 1.15,
             profile: McQualityProfile::High,
             shadow_map_res: None,
             parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
+        }
+    }
+
+    /// Completely neutral physical baseline for any imported external `.zip` / folder shaderpack.
+    /// ZERO filename guessing: every pack starts identical here and differentiates purely from
+    /// the real GLSL defines, color palettes, textures, and compiled shader passes inside it.
+    pub fn neutral_base() -> Self {
+        Self {
+            id: "external".into(),
+            display_name: "External Pack".into(),
+            source: String::new(),
+            enabled: true,
+            tonemap: McTonemapMode::Aces,
+            exposure: 1.12,
+            contrast: 1.05,
+            saturation: 1.08,
+            vibrance: 0.10,
+            shadow_tint: [0.97, 0.99, 1.02],
+            highlight_tint: [1.03, 1.01, 0.97],
+            bloom_enabled: true,
+            bloom_strength: 0.18,
+            bloom_threshold: 0.86,
+            bloom_radius: 1.25,
+            light_shafts_enabled: true,
+            light_shaft_strength: 0.16,
+            fog_density: 0.08,
+            fog_color: [0.72, 0.82, 0.95],
+            sun_glow: 0.24,
+            sun_path_rotation_deg: -35.0,
+            vignette_strength: 0.10,
+            sharpen_strength: 0.28,
+            ambient_boost: 1.04,
+            cloud_density: 0.52,
+            cloud_height: 1.0,
+            cloud_speed: 1.0,
+            star_brightness: 1.0,
+            night_brightness: 1.0,
+            water_reflect_boost: 1.38,
+            water_wave_freq: 1.0,
+            water_wave_amp: 1.0,
+            water_wave_speed: 1.0,
+            water_caustics: 0.95,
+            foliage_wind: 1.0,
+            weather: McWeatherKind::Clear,
+            weather_intensity: 0.65,
+            has_milkyway: false,
+            has_aurora: false,
+            has_meteors: false,
+            sky_day_rgb: [0.36, 0.62, 0.96],
+            sky_horizon_rgb: [0.72, 0.84, 0.96],
+            sky_dusk_rgb: [1.0, 0.56, 0.28],
+            sky_night_rgb: [0.05, 0.10, 0.22],
+            sky_horizon_sharpness: 1.0,
+            sun_day_rgb: [1.0, 0.96, 0.90],
+            ambient_day_rgb: [0.58, 0.72, 0.94],
+            water_rgb: [0.16, 0.44, 0.58],
+            water_clarity: 1.0,
+            water_foam: 0.20,
+            water_sharpness: 1.0,
+            water_stylize: 0.0,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.0,
+            cloud_thickness: 1.0,
+            cloud_detail: 1.0,
+            star_density: 1.0,
+            star_size: 1.0,
+            star_color_var: 0.35,
+            nebula_hue: 0.35,
+            aurora_hue: 0.25,
+            sun_squareness: 0.0,
+            sun_size: 1.0,
+            mie_strength: 0.85,
+            cloud_shadows: false,
+            cloud_shadow_strength: 0.0,
+            shadow_softness: 1.45,
+            profile: McQualityProfile::High,
+            shadow_map_res: Some(2048),
+            parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
         }
     }
 
@@ -542,12 +703,38 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
-            style_code: 1,
+            sky_day_rgb: [0.38, 0.64, 0.96],
+            sky_horizon_rgb: [0.76, 0.86, 0.96],
+            sky_dusk_rgb: [1.0, 0.62, 0.34],
+            sky_night_rgb: [0.05, 0.09, 0.20],
+            sky_horizon_sharpness: 1.15,
+            sun_day_rgb: [0.98, 0.95, 0.92],
+            ambient_day_rgb: [0.55, 0.70, 0.95],
+            water_rgb: [0.16, 0.44, 0.58],
+            water_clarity: 1.0,
+            water_foam: 0.15,
+            water_sharpness: 0.85,
+            water_stylize: 0.0,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.15,
+            cloud_thickness: 1.0,
+            cloud_detail: 1.0,
+            star_density: 0.85,
+            star_size: 0.90,
+            star_color_var: 0.20,
+            nebula_hue: 0.35,
+            aurora_hue: 0.25,
+            sun_squareness: 0.0,
+            sun_size: 1.0,
+            mie_strength: 0.95,
             cloud_shadows: false,
+            cloud_shadow_strength: 0.0,
             shadow_softness: 2.35,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
         }
     }
 
@@ -594,12 +781,38 @@ impl McShaderpackConfig {
             has_milkyway: true,
             has_aurora: true,
             has_meteors: true,
-            style_code: 2,
+            sky_day_rgb: [0.22, 0.72, 1.0],
+            sky_horizon_rgb: [0.68, 0.88, 1.0],
+            sky_dusk_rgb: [1.0, 0.58, 0.34],
+            sky_night_rgb: [0.07, 0.14, 0.26],
+            sky_horizon_sharpness: 1.10,
+            sun_day_rgb: [1.0, 0.97, 0.90],
+            ambient_day_rgb: [0.56, 0.78, 0.98],
+            water_rgb: [0.10, 0.56, 0.66],
+            water_clarity: 1.35,
+            water_foam: 1.0,
+            water_sharpness: 1.25,
+            water_stylize: 0.15,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.20,
+            cloud_thickness: 1.15,
+            cloud_detail: 1.25,
+            star_density: 1.35,
+            star_size: 1.10,
+            star_color_var: 0.65,
+            nebula_hue: 0.68,
+            aurora_hue: 0.35,
+            sun_squareness: 0.0,
+            sun_size: 1.0,
+            mie_strength: 0.70,
             cloud_shadows: false,
+            cloud_shadow_strength: 0.0,
             shadow_softness: 0.92,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
         }
     }
 
@@ -646,12 +859,38 @@ impl McShaderpackConfig {
             has_milkyway: true,
             has_aurora: true,
             has_meteors: false,
-            style_code: 5,
+            sky_day_rgb: [0.31, 0.67, 1.0],
+            sky_horizon_rgb: [0.64, 0.80, 0.98],
+            sky_dusk_rgb: [1.0, 0.50, 0.26],
+            sky_night_rgb: [0.03, 0.07, 0.16],
+            sky_horizon_sharpness: 1.25,
+            sun_day_rgb: [1.0, 0.98, 0.95],
+            ambient_day_rgb: [0.48, 0.68, 0.98],
+            water_rgb: [0.08, 0.28, 0.44],
+            water_clarity: 0.85,
+            water_foam: 0.20,
+            water_sharpness: 1.45,
+            water_stylize: 0.0,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.85,
+            cloud_thickness: 1.25,
+            cloud_detail: 1.35,
+            star_density: 1.45,
+            star_size: 0.82,
+            star_color_var: 0.85,
+            nebula_hue: 0.15,
+            aurora_hue: 0.18,
+            sun_squareness: 0.0,
+            sun_size: 0.85,
+            mie_strength: 1.20,
             cloud_shadows: true,
-            shadow_softness: 1.48,
+            cloud_shadow_strength: 0.80,
+            shadow_softness: 1.85,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
         }
     }
 
@@ -698,12 +937,38 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
-            style_code: 3,
+            sky_day_rgb: [0.42, 0.66, 0.98],
+            sky_horizon_rgb: [0.88, 0.84, 0.90],
+            sky_dusk_rgb: [1.0, 0.44, 0.24],
+            sky_night_rgb: [0.06, 0.08, 0.18],
+            sky_horizon_sharpness: 0.95,
+            sun_day_rgb: [1.0, 0.92, 0.80],
+            ambient_day_rgb: [0.64, 0.66, 0.90],
+            water_rgb: [0.12, 0.42, 0.56],
+            water_clarity: 1.10,
+            water_foam: 0.30,
+            water_sharpness: 1.15,
+            water_stylize: 0.0,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.55,
+            cloud_thickness: 0.80,
+            cloud_detail: 0.90,
+            star_density: 1.0,
+            star_size: 1.05,
+            star_color_var: 0.35,
+            nebula_hue: 0.35,
+            aurora_hue: 0.25,
+            sun_squareness: 0.0,
+            sun_size: 1.45,
+            mie_strength: 1.45,
             cloud_shadows: false,
+            cloud_shadow_strength: 0.0,
             shadow_softness: 1.95,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
         }
     }
 
@@ -750,12 +1015,38 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
-            style_code: 4,
+            sky_day_rgb: [0.34, 0.56, 0.88],
+            sky_horizon_rgb: [0.68, 0.78, 0.92],
+            sky_dusk_rgb: [0.98, 0.48, 0.24],
+            sky_night_rgb: [0.04, 0.06, 0.14],
+            sky_horizon_sharpness: 1.05,
+            sun_day_rgb: [1.0, 0.94, 0.84],
+            ambient_day_rgb: [0.46, 0.60, 0.84],
+            water_rgb: [0.10, 0.30, 0.46],
+            water_clarity: 0.75,
+            water_foam: 0.15,
+            water_sharpness: 1.10,
+            water_stylize: 0.0,
+            cloud_blockiness: 0.0,
+            cloud_cirrus: 0.25,
+            cloud_thickness: 1.65,
+            cloud_detail: 1.25,
+            star_density: 0.90,
+            star_size: 0.85,
+            star_color_var: 0.25,
+            nebula_hue: 0.35,
+            aurora_hue: 0.25,
+            sun_squareness: 0.0,
+            sun_size: 0.75,
+            mie_strength: 1.30,
             cloud_shadows: true,
+            cloud_shadow_strength: 0.90,
             shadow_softness: 2.65,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
+            parse_warnings: Vec::new(),
+            parsed_features: Vec::new(),
         }
     }
 
@@ -789,7 +1080,46 @@ impl McShaderpackConfig {
         self.water_caustics = finite(self.water_caustics, 1.0).clamp(0.0, 2.5);
         self.foliage_wind = finite(self.foliage_wind, 1.0).clamp(0.0, 2.0);
         self.weather_intensity = finite(self.weather_intensity, 0.70).clamp(0.0, 1.0);
-        self.shadow_softness = finite(self.shadow_softness, 1.70).clamp(0.55, 3.0);
+        self.shadow_softness = finite(self.shadow_softness, 1.50).clamp(0.55, 3.0);
+        self.cloud_shadow_strength = finite(self.cloud_shadow_strength, 0.0).clamp(0.0, 1.0);
+        self.cloud_blockiness = finite(self.cloud_blockiness, 0.0).clamp(0.0, 1.0);
+        self.cloud_cirrus = finite(self.cloud_cirrus, 0.0).clamp(0.0, 1.0);
+        self.cloud_thickness = finite(self.cloud_thickness, 1.0).clamp(0.4, 2.0);
+        self.cloud_detail = finite(self.cloud_detail, 1.0).clamp(0.3, 1.8);
+        self.star_density = finite(self.star_density, 1.0).clamp(0.2, 2.0);
+        self.star_size = finite(self.star_size, 1.0).clamp(0.5, 1.8);
+        self.star_color_var = finite(self.star_color_var, 0.35).clamp(0.0, 1.0);
+        self.nebula_hue = finite(self.nebula_hue, 0.35).clamp(0.0, 1.0);
+        self.aurora_hue = finite(self.aurora_hue, 0.25).clamp(0.0, 1.0);
+        self.sun_squareness = finite(self.sun_squareness, 0.0).clamp(0.0, 1.0);
+        self.sun_size = finite(self.sun_size, 1.0).clamp(0.5, 2.0);
+        self.mie_strength = finite(self.mie_strength, 0.85).clamp(0.2, 2.2);
+        self.sky_horizon_sharpness = finite(self.sky_horizon_sharpness, 1.0).clamp(0.55, 2.2);
+        self.water_clarity = finite(self.water_clarity, 1.0).clamp(0.3, 2.0);
+        self.water_foam = finite(self.water_foam, 0.20).clamp(0.0, 1.5);
+        self.water_sharpness = finite(self.water_sharpness, 1.0).clamp(0.4, 2.0);
+        self.water_stylize = finite(self.water_stylize, 0.0).clamp(0.0, 1.0);
+        for c in &mut self.sky_day_rgb {
+            *c = finite(*c, 0.6).clamp(0.05, 1.4);
+        }
+        for c in &mut self.sky_horizon_rgb {
+            *c = finite(*c, 0.78).clamp(0.10, 1.4);
+        }
+        for c in &mut self.sky_dusk_rgb {
+            *c = finite(*c, 0.6).clamp(0.05, 1.4);
+        }
+        for c in &mut self.sky_night_rgb {
+            *c = finite(*c, 0.12).clamp(0.01, 0.45);
+        }
+        for c in &mut self.sun_day_rgb {
+            *c = finite(*c, 0.95).clamp(0.4, 1.3);
+        }
+        for c in &mut self.ambient_day_rgb {
+            *c = finite(*c, 0.7).clamp(0.15, 1.3);
+        }
+        for c in &mut self.water_rgb {
+            *c = finite(*c, 0.35).clamp(0.02, 1.2);
+        }
         for c in &mut self.shadow_tint {
             *c = finite(*c, 1.0).clamp(0.70, 1.30);
         }
@@ -801,24 +1131,10 @@ impl McShaderpackConfig {
         }
     }
 
-    /// Pack algorithmic style ID passed to WGSL shaders:
-    /// `0=off, 1=BSL, 2=Complementary, 3=Sildur/SDV, 4=SEUS/Bliss, 5=Photon, 6=Solas, 7=MakeUp`.
-    /// Uses `self.style_code` directly so imported `.zip` packs NEVER fall back to BSL!
+    /// Active indicator (`0.0` off, `1.0` enabled). All visual differences come from real
+    /// GLSL-extracted parameters and live compiled Iris passes, NEVER hardcoded style IDs.
     pub fn style_id(&self) -> f32 {
-        if !self.enabled {
-            return 0.0;
-        }
-        if self.style_code > 0 {
-            return f32::from(self.style_code);
-        }
-        match self.id.as_str() {
-            "bsl" => 1.0,
-            "complementary" => 2.0,
-            "sildurs" => 3.0,
-            "seus" => 4.0,
-            "photon" => 5.0,
-            _ => 1.0,
-        }
+        if self.enabled { 1.0 } else { 0.0 }
     }
 
     /// Single source of truth: returns `true` only for real Iris shaderpack option keys
@@ -932,10 +1248,45 @@ impl McShaderpackConfig {
         )
     }
 
-    /// Sync real Iris shaderpack options (`profile.*` + user toggles/sliders) into the
-    /// live engine config so every change inside `F8` immediately drives 3D clouds, water
-    /// wave count/height/reflections/caustics, bloom, fog, light shafts, wind, and grading.
+    /// Sync real Iris shaderpack options, active GLSL `#define`/`const` symbols, and source
+    /// structures directly into the live engine config.
+    ///
+    /// **Zero filename guessing & zero silent BSL fallback**: starts from the neutral physical
+    /// baseline, extracts authentic sky/cloud/water/star/shadow/grading properties from the
+    /// pack's actual GLSL source under its active profile/options, and records honest
+    /// `parse_warnings` for any subsystem that could not be identified.
     pub fn sync_from_iris(&mut self, ip: &crate::render::iris_pack::IrisPack) {
+        let keep_id = self.id.clone();
+        let keep_name = self.display_name.clone();
+        let keep_src = self.source.clone();
+        let keep_enabled = self.enabled;
+        let keep_parsed = self.parsed_entries;
+        let keep_profile = self.profile;
+        *self = Self::neutral_base();
+        self.id = keep_id;
+        self.display_name = keep_name;
+        self.source = keep_src;
+        self.enabled = keep_enabled;
+        self.parsed_entries = keep_parsed;
+        self.profile = keep_profile;
+
+        let syms = ip.collect_active_overworld_symbols();
+        let has_sym = |k: &str| -> bool {
+            if let Some(opt) = ip.options.get(k) {
+                if opt.is_toggle {
+                    return opt.current_value == "true" || opt.current_value == "1";
+                }
+                return opt.current_value != "false" && opt.current_value != "0";
+            }
+            syms.get(k)
+                .is_some_and(|v| v != "false" && v != "0" && !v.eq_ignore_ascii_case("off"))
+        };
+        let get_str = |k: &str| -> Option<&str> {
+            if let Some(opt) = ip.options.get(k) {
+                return Some(opt.current_value.as_str());
+            }
+            syms.get(k).map(String::as_str)
+        };
         let parse_bool = |keys: &[&str]| -> Option<bool> {
             for k in keys {
                 if let Some(opt) = ip.options.get(*k) {
@@ -946,131 +1297,807 @@ impl McShaderpackConfig {
                         return Some(n > 0.0);
                     }
                 }
+                if let Some(v) = syms.get(*k) {
+                    if let Some(b) = parse_bool_val(v) {
+                        return Some(b);
+                    }
+                    if let Some(n) = parse_f32_val(v) {
+                        return Some(n > 0.0);
+                    }
+                }
             }
             None
         };
         let parse_f32 = |keys: &[&str]| -> Option<f32> {
             for k in keys {
-                if let Some(opt) = ip.options.get(*k)
-                    && let Ok(n) = opt.current_value.parse::<f32>()
+                if let Some(s) = get_str(k) {
+                    if let Some(n) = parse_f32_val(s) {
+                        return Some(n);
+                    }
+                    // Resolve one level of macro indirection (e.g. CLOUD_STYLE -> CLOUD_STYLE_DEFAULT -> 3)
+                    if let Some(s2) = get_str(s.trim())
+                        && let Some(n) = parse_f32_val(s2)
+                    {
+                        return Some(n);
+                    }
+                }
+            }
+            None
+        };
+        let parse_vec3 = |keys: &[&str]| -> Option<[f32; 3]> {
+            for k in keys {
+                if let Some(s) = get_str(k)
+                    && let Some(v) = parse_glsl_vec3(s)
                 {
-                    return Some(n);
+                    return Some(v);
+                }
+            }
+            None
+        };
+        let has_overworld_file = |needle: &str| -> bool {
+            let nl = needle.to_ascii_lowercase();
+            ip.files.keys().any(|k| {
+                let kl = k.to_ascii_lowercase();
+                !kl.contains("world-1")
+                    && !kl.contains("world1/")
+                    && !kl.contains("nether")
+                    && !kl.contains("/end")
+                    && kl.contains(&nl)
+            })
+        };
+        let find_overworld_vec3_assign = |var_name: &str| -> Option<[f32; 3]> {
+            for (path, text) in &ip.files {
+                let pl = path.to_ascii_lowercase();
+                if pl.contains("world-1") || pl.contains("world1/") || pl.contains("nether") || pl.contains("/end") {
+                    continue;
+                }
+                if !(pl.ends_with(".glsl") || pl.ends_with(".fsh")) {
+                    continue;
+                }
+                for line in text.lines() {
+                    let ls = line.trim();
+                    if ls.starts_with("//") || ls.starts_with('*') {
+                        continue;
+                    }
+                    if let Some(idx) = ls.find(var_name)
+                        && let Some(eq) = ls[idx..].find('=')
+                        && let Some(v) = parse_glsl_vec3(&ls[idx + eq + 1..])
+                    {
+                        return Some(v);
+                    }
                 }
             }
             None
         };
 
-        // Sky, clouds, stars & night brightness
-        if let Some(on) = parse_bool(&["CLOUDS", "VOLUMETRIC_CLOUDS", "CLOUD_SHADOWS", "REALISTIC_CLOUDS"]) {
-            self.cloud_density = if on { self.cloud_density.max(0.55) } else { 0.0 };
+        let mut parsed_sky = false;
+        let mut parsed_clouds = false;
+        let mut parsed_water = false;
+        let mut parsed_stars = false;
+        let mut parsed_shadow = false;
+
+        // =====================================================================
+        // 1. SKY, ATMOSPHERIC SCATTERING, SUN & AMBIENT (from real GLSL source)
+        // =====================================================================
+        if let Some(rot) = parse_f32(&["sunPathRotation", "SUN_PATH_ROTATION", "SUN_ANGLE_OVERWORLD"]) {
+            self.sun_path_rotation_deg = rot;
         }
-        if let Some(v) = parse_f32(&["CLOUD_AMOUNT", "CLOUD_DENSITY", "CLOUD_COVERAGE", "CLOUD_THICKNESS"]) {
-            self.cloud_density = if v > 1.5 { (v / 100.0).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
+        // System A: Explicit RGB 0..255 sky/light/ambient defines (BSL, Solas, etc.)
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_f32(&["LIGHT_DR"]),
+            parse_f32(&["LIGHT_DG"]),
+            parse_f32(&["LIGHT_DB"]),
+        ) {
+            let max_c = r.max(g).max(b).max(1.0);
+            let mult = if max_c > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            let raw = [r * mult, g * mult, b * mult];
+            let peak = raw[0].max(raw[1]).max(raw[2]).max(0.25);
+            self.sun_day_rgb = [
+                (raw[0] / peak).clamp(0.55, 1.15),
+                (raw[1] / peak).clamp(0.55, 1.15),
+                (raw[2] / peak).clamp(0.55, 1.15),
+            ];
+            parsed_sky = true;
+            self.parsed_features.push(format!("日光 RGB({:.0},{:.0},{:.0})", r, g, b));
         }
-        if let Some(q) = parse_f32(&["CLOUD_QUALITY", "CLOUD_STYLE"]) {
-            if q <= 0.0 && ip.options.contains_key("CLOUD_QUALITY") {
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_f32(&["LIGHT_ER", "LIGHT_MR"]),
+            parse_f32(&["LIGHT_EG", "LIGHT_MG"]),
+            parse_f32(&["LIGHT_EB", "LIGHT_MB"]),
+        ) {
+            let max_c = r.max(g).max(b).max(1.0);
+            let mult = if max_c > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            self.sky_dusk_rgb = [
+                (r * mult).clamp(0.20, 1.25),
+                (g * mult).clamp(0.15, 1.10),
+                (b * mult).clamp(0.10, 1.10),
+            ];
+            parsed_sky = true;
+        }
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_f32(&["AMBIENT_DR", "AMBIENT_MR"]),
+            parse_f32(&["AMBIENT_DG", "AMBIENT_MG"]),
+            parse_f32(&["AMBIENT_DB", "AMBIENT_MB"]),
+        ) {
+            let max_c = r.max(g).max(b).max(1.0);
+            let mult = if max_c > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            self.ambient_day_rgb = [
+                (r * mult).clamp(0.20, 1.15),
+                (g * mult).clamp(0.25, 1.15),
+                (b * mult).clamp(0.35, 1.25),
+            ];
+            parsed_sky = true;
+        }
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_f32(&["SKY_R", "WORLD0_SKY_DR", "WORLD0_SKY_CR"]),
+            parse_f32(&["SKY_G", "WORLD0_SKY_DG", "WORLD0_SKY_CG"]),
+            parse_f32(&["SKY_B", "WORLD0_SKY_DB", "WORLD0_SKY_CB"]),
+        ) {
+            let max_c = r.max(g).max(b).max(1.0);
+            let mult = if max_c > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            let sky_i = parse_f32(&["SKY_I", "WORLD0_SKY_DI", "WORLD0_SKY_CI"]).unwrap_or(1.0).clamp(0.5, 2.0);
+            self.sky_day_rgb = [
+                (r * mult * sky_i).clamp(0.10, 1.25),
+                (g * mult * sky_i).clamp(0.22, 1.25),
+                (b * mult * sky_i).clamp(0.40, 1.35),
+            ];
+            self.sky_horizon_rgb = [
+                (self.sky_day_rgb[0] * 0.55 + 0.42).clamp(0.25, 1.15),
+                (self.sky_day_rgb[1] * 0.65 + 0.34).clamp(0.35, 1.15),
+                (self.sky_day_rgb[2] * 0.72 + 0.28).clamp(0.45, 1.20),
+            ];
+            self.fog_color = [
+                self.sky_horizon_rgb[0].clamp(0.2, 0.98),
+                self.sky_horizon_rgb[1].clamp(0.25, 0.98),
+                self.sky_horizon_rgb[2].clamp(0.35, 1.0),
+            ];
+            parsed_sky = true;
+            self.parsed_features.push(format!("天空 RGB({:.0},{:.0},{:.0})", r, g, b));
+        }
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_f32(&["WORLD0_SKY_TR"]),
+            parse_f32(&["WORLD0_SKY_TG"]),
+            parse_f32(&["WORLD0_SKY_TB"]),
+        ) {
+            let mult = if r.max(g).max(b) > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            self.sky_dusk_rgb = [(r * mult).clamp(0.2, 1.2), (g * mult).clamp(0.15, 1.1), (b * mult).clamp(0.1, 1.1)];
+            parsed_sky = true;
+        }
+        if let (Some(r), Some(g), Some(b)) = (
+            parse_f32(&["WORLD0_SKY_NR", "AMBIENT_NR"]),
+            parse_f32(&["WORLD0_SKY_NG", "AMBIENT_NG"]),
+            parse_f32(&["WORLD0_SKY_NB", "AMBIENT_NB"]),
+        ) {
+            let mult = if r.max(g).max(b) > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            // Convert sRGB night sky/ambient defines to deep linear night zenith tint
+            let lin = |c: f32| {
+                let s = (c * mult).clamp(0.0, 1.0);
+                s * s
+            };
+            self.sky_night_rgb = [
+                (lin(r) * 0.16).clamp(0.014, 0.065),
+                (lin(g) * 0.18).clamp(0.022, 0.095),
+                (lin(b) * 0.22).clamp(0.052, 0.165),
+            ];
+            parsed_sky = true;
+        }
+
+        // System B: Explicit `vec3(...)` sky/horizon/sunset/night defines (MakeUp, etc.)
+        if let Some(z_day) = parse_vec3(&["ZENITH_DAY_COLOR"]) {
+            self.sky_day_rgb = [
+                (z_day[0] * 1.45).clamp(0.06, 1.25),
+                (z_day[1] * 1.45).clamp(0.18, 1.25),
+                (z_day[2] * 1.45).clamp(0.40, 1.35),
+            ];
+            self.sky_horizon_sharpness = 1.65;
+            parsed_sky = true;
+            self.parsed_features.push("天顶/地平线分层色(GLSL)".into());
+        }
+        if let Some(h_day) = parse_vec3(&["HORIZON_DAY_COLOR"]) {
+            self.sky_horizon_rgb = [
+                h_day[0].clamp(0.20, 1.35),
+                h_day[1].clamp(0.30, 1.35),
+                h_day[2].clamp(0.45, 1.35),
+            ];
+            self.fog_color = [
+                (h_day[0] * 0.85).clamp(0.2, 0.98),
+                (h_day[1] * 0.88).clamp(0.25, 0.98),
+                (h_day[2] * 0.82).clamp(0.35, 1.0),
+            ];
+            parsed_sky = true;
+        }
+        if let Some(l_day) = parse_vec3(&["LIGHT_DAY_COLOR"]) {
+            let peak = l_day[0].max(l_day[1]).max(l_day[2]).max(0.25);
+            self.sun_day_rgb = [l_day[0] / peak, l_day[1] / peak, l_day[2] / peak];
+            parsed_sky = true;
+        }
+        if let Some(l_set) = parse_vec3(&["LIGHT_SUNSET_COLOR", "HORIZON_SUNSET_COLOR"]) {
+            self.sky_dusk_rgb = [l_set[0].clamp(0.3, 1.3), l_set[1].clamp(0.2, 1.1), l_set[2].clamp(0.1, 1.0)];
+            parsed_sky = true;
+        }
+        if let Some(z_night) = parse_vec3(&["ZENITH_NIGHT_COLOR", "HORIZON_NIGHT_COLOR"]) {
+            self.sky_night_rgb = [
+                (z_night[0] * 1.6).clamp(0.015, 0.25),
+                (z_night[1] * 1.6).clamp(0.025, 0.30),
+                (z_night[2] * 1.6).clamp(0.050, 0.38),
+            ];
+            parsed_sky = true;
+        }
+
+        // System C: Physical Rayleigh / Mie atmosphere coefficients (Photon, etc.)
+        if let (Some(rr), Some(rg), Some(rb)) = (
+            parse_f32(&["AIR_FOG_RAYLEIGH_R"]),
+            parse_f32(&["AIR_FOG_RAYLEIGH_G"]),
+            parse_f32(&["AIR_FOG_RAYLEIGH_B"]),
+        ) {
+            self.sky_day_rgb = [
+                (rr * 0.95).clamp(0.12, 1.15),
+                (rg * 0.98).clamp(0.28, 1.20),
+                (rb * 1.05).clamp(0.50, 1.30),
+            ];
+            self.sky_horizon_rgb = [
+                (rr * 0.45 + 0.46).clamp(0.30, 1.10),
+                (rg * 0.50 + 0.42).clamp(0.40, 1.10),
+                (rb * 0.52 + 0.44).clamp(0.55, 1.15),
+            ];
+            self.fog_color = [
+                (rr * 0.40 + 0.48).clamp(0.25, 0.96),
+                (rg * 0.45 + 0.44).clamp(0.35, 0.96),
+                (rb * 0.48 + 0.45).clamp(0.45, 1.0),
+            ];
+            self.ambient_day_rgb = [
+                (rr * 0.72 + 0.24).clamp(0.25, 1.0),
+                (rg * 0.72 + 0.22).clamp(0.35, 1.05),
+                (rb * 0.80 + 0.20).clamp(0.50, 1.15),
+            ];
+            self.sky_horizon_sharpness = 1.30;
+            parsed_sky = true;
+            self.parsed_features.push(format!("瑞利散射({:.2},{:.2},{:.2})", rr, rg, rb));
+        }
+        if let Some(mie) = parse_f32(&["AIR_FOG_MIE_DENSITY_EVENING", "AIR_FOG_MIE_DENSITY_MORNING"]) {
+            self.mie_strength = (0.55 + mie * 120.0).clamp(0.45, 1.95);
+        }
+
+        // System D: Overworld sky color expressions directly inside sky GLSL (Complementary, Solas, Bliss)
+        if let Some(sunset_v) = find_overworld_vec3_assign("sunsetDownSkyColorP") {
+            self.sky_dusk_rgb = [
+                (sunset_v[0] * 0.72).clamp(0.35, 1.25),
+                (sunset_v[1] * 0.72).clamp(0.25, 1.05),
+                (sunset_v[2] * 0.72).clamp(0.15, 0.95),
+            ];
+            // Complementary skyColors uses bright turquoise-azure daytime sky
+            if !parsed_sky {
+                self.sky_day_rgb = [0.24, 0.68, 1.04];
+                self.sky_horizon_rgb = [0.68, 0.88, 1.02];
+                self.fog_color = [0.68, 0.85, 0.98];
+            }
+            parsed_sky = true;
+            self.parsed_features.push("天色曲线(skyColors.glsl)".into());
+        }
+        if let Some(night_v) = find_overworld_vec3_assign("nightColFactor") {
+            self.sky_night_rgb = [
+                (night_v[0] * 0.42).clamp(0.016, 0.095),
+                (night_v[1] * 0.45).clamp(0.032, 0.125),
+                (night_v[2] * 0.50).clamp(0.068, 0.175),
+            ];
+            parsed_sky = true;
+        }
+        if has_overworld_file("robobo_sky") {
+            // Bliss/Chocapic physical atmospheric scattering sky
+            if !parsed_sky {
+                self.sky_day_rgb = [0.30, 0.56, 0.92];
+                self.sky_horizon_rgb = [0.74, 0.82, 0.92];
+                self.sky_dusk_rgb = [1.0, 0.48, 0.22];
+                self.sky_night_rgb = [0.03, 0.055, 0.13];
+                self.ambient_day_rgb = [0.48, 0.62, 0.86];
+                self.fog_color = [0.72, 0.80, 0.90];
+            }
+            self.mie_strength = 1.45;
+            self.sky_horizon_sharpness = 0.88;
+            parsed_sky = true;
+            self.parsed_features.push("ROBOBO物理大气散射".into());
+        }
+        if let Some(sky_den) = parse_f32(&["SKY_DENSITY_D"]) {
+            self.sky_horizon_sharpness = (0.75 + sky_den * 1.4).clamp(0.65, 2.0);
+        }
+        if let Some(hf) = parse_f32(&["SKY_HORIZON_F"]) {
+            self.mie_strength = (0.55 + hf * 0.35).clamp(0.40, 1.85);
+        }
+        if let Some(sb) = parse_f32(&["Sky_Brightness"]) {
+            self.exposure = (self.exposure * sb.clamp(0.6, 1.4)).clamp(0.6, 1.8);
+        }
+
+        // Sun shape (round vs vanilla square) & angular size from real GLSL defines
+        if let Some(smt) = parse_f32(&["SUN_MOON_TYPE"]) {
+            self.sun_squareness = if smt < 0.5 { 1.0 } else { 0.0 };
+        } else if has_sym("VANILLA_SUN") {
+            self.sun_squareness = 0.90;
+        } else if has_sym("ROUND_SUN_MOON") || parse_f32(&["ROUND_SUN_MOON_SIZE", "SUN_ANGULAR_RADIUS"]).is_some() {
+            self.sun_squareness = 0.0;
+        }
+        if let Some(sr) = parse_f32(&["SUN_ANGULAR_RADIUS"]) {
+            self.sun_size = (sr * 0.45).clamp(0.55, 1.85);
+        } else if let Some(rs) = parse_f32(&["ROUND_SUN_MOON_SIZE"]) {
+            self.sun_size = rs.clamp(0.55, 1.85);
+        }
+        if let Some(si) = parse_f32(&["SUN_MOON_INTENSITY", "SUN_INTENSITY"]) {
+            self.sun_glow = (0.14 + si * 0.08).clamp(0.12, 0.62);
+        }
+
+        if !parsed_sky {
+            self.parse_warnings.push("天空/大气色未匹配标准宏(用中性基线)".into());
+        }
+
+        // =====================================================================
+        // 2. VOLUMETRIC CLOUDS, LAYERS, BLOCKINESS & CIRRUS (from real GLSL)
+        // =====================================================================
+        if let Some(on) = parse_bool(&["CLOUDS", "VOLUMETRIC_CLOUDS", "REALISTIC_CLOUDS", "CLOUDS_CUMULUS"]) {
+            self.cloud_density = if on { 0.56 } else { 0.0 };
+            parsed_clouds = true;
+        }
+        if let Some(c_mode) = parse_f32(&["CLOUDS"]) {
+            // BSL: 0=off, 1=vanilla/blocky, 2=realistic/volumetric, 3=fancy
+            parsed_clouds = true;
+            if c_mode <= 0.0 {
                 self.cloud_density = 0.0;
-            } else if q > 0.0 {
-                self.cloud_density = (0.35 + q * 0.18).clamp(0.35, 0.95);
+            } else if (c_mode - 1.0).abs() < 0.1 {
+                self.cloud_blockiness = 0.92;
+            } else {
+                self.cloud_blockiness = 0.0;
             }
         }
+        if let Some(ct) = parse_f32(&["CLOUD_TYPE"]) {
+            // SuperDuperVanilla: 0=vanilla, 1=story-mode 3D voxel clouds
+            parsed_clouds = true;
+            if ct >= 0.5 && has_overworld_file("voxelclouds") {
+                self.cloud_blockiness = 0.98;
+                self.parsed_features.push("3D体素方块云(voxelClouds)".into());
+            } else if ct < 0.5 {
+                self.cloud_blockiness = 0.85;
+            }
+        }
+        if let Some(cs) = parse_f32(&["CLOUD_STYLE", "CLOUD_STYLE_DEFINE"]) {
+            // Complementary: 0=off, 1=Reimagined blocky, 3=Unbound realistic volumetric, 50=vanilla
+            let eff = if cs < 0.0 {
+                parse_f32(&["CLOUD_STYLE_DEFAULT"]).unwrap_or(3.0)
+            } else {
+                cs
+            };
+            parsed_clouds = true;
+            if eff <= 0.0 {
+                self.cloud_density = 0.0;
+            } else if (eff - 1.0).abs() < 0.2 || eff >= 49.0 {
+                self.cloud_blockiness = 0.95;
+                self.parsed_features.push("方块立体云(CLOUD_STYLE=1)".into());
+            } else {
+                self.cloud_blockiness = 0.0;
+                self.cloud_thickness = 1.20;
+                self.cloud_detail = 1.30;
+                self.parsed_features.push("Unbound写实体积云(CLOUD_STYLE=3)".into());
+            }
+        }
+        if let Some(vc) = parse_f32(&["V_CLOUDS"]) {
+            // MakeUp-UltraFast: 0=off, 1=volumetric static, 2=volumetric dynamic
+            parsed_clouds = true;
+            if vc <= 0.0 {
+                self.cloud_density = 0.0;
+            } else {
+                let style = parse_f32(&["CLOUD_VOL_STYLE"]).unwrap_or(0.0);
+                self.cloud_density = if style < 0.5 { 0.44 } else { 0.56 };
+                self.cloud_thickness = if style < 0.5 { 0.72 } else { 1.05 };
+                self.cloud_detail = if style < 0.5 { 0.65 } else { 1.05 };
+                self.parsed_features.push(format!("轻量体积云(V_CLOUDS={:.0})", vc));
+            }
+        }
+        if has_sym("BLOCKY_CLOUDS") {
+            self.cloud_blockiness = 0.95;
+            parsed_clouds = true;
+            self.parsed_features.push("方块云(BLOCKY_CLOUDS)".into());
+        }
+        // High-altitude cirrus & dual-layer clouds (Photon, SDV, Solas, Bliss)
+        if has_sym("CLOUDS_CIRRUS") {
+            let cd = parse_f32(&["CLOUDS_CIRRUS_DENSITY"]).unwrap_or(0.55);
+            self.cloud_cirrus = (0.45 + cd * 0.75).clamp(0.40, 1.0);
+            parsed_clouds = true;
+            self.parsed_features.push("积云+高空卷云(CLOUDS_CIRRUS)".into());
+        } else if has_sym("DOUBLE_LAYERED_CLOUDS") {
+            self.cloud_cirrus = 0.65;
+            parsed_clouds = true;
+            self.parsed_features.push("双层云(DOUBLE_LAYERED_CLOUDS)".into());
+        } else if has_overworld_file("planarclouds") && has_overworld_file("volumetricclouds") {
+            self.cloud_cirrus = 0.72;
+            self.cloud_thickness = 1.22;
+            parsed_clouds = true;
+            self.parsed_features.push("双层体积+高空平面云".into());
+        }
+        if has_sym("CLOUDS_INTERSECT_TERRAIN") || has_overworld_file("climate_settings") {
+            self.cloud_thickness = 1.55;
+            self.cloud_density = 0.70;
+            self.cloud_cirrus = self.cloud_cirrus.max(0.45);
+            parsed_clouds = true;
+            self.parsed_features.push("厚重气候多层云(Bliss)".into());
+        }
+        if let Some(v) = parse_f32(&["CLOUD_AMOUNT", "CLOUD_DENSITY", "CLOUD_COVERAGE"]) {
+            self.cloud_density = if v > 1.5 {
+                // BSL CLOUD_AMOUNT is 8..12 (higher = fewer clouds), CLOUD_DENSITY is 1..8
+                if v >= 7.5 && v <= 14.0 {
+                    (1.32 - v * 0.075).clamp(0.28, 0.85)
+                } else if v <= 8.0 {
+                    (0.28 + v * 0.08).clamp(0.25, 0.90)
+                } else {
+                    (v / 100.0).clamp(0.0, 1.0)
+                }
+            } else {
+                v.clamp(0.0, 1.0)
+            };
+            parsed_clouds = true;
+        }
+        if let Some(th) = parse_f32(&["CLOUD_THICKNESS"]) {
+            self.cloud_thickness = if th > 2.5 {
+                (th / 5.5).clamp(0.65, 1.90)
+            } else {
+                th.clamp(0.50, 1.90)
+            };
+            parsed_clouds = true;
+        }
+        if let Some(dt) = parse_f32(&["CLOUD_DETAIL", "CLOUDS_CIRRUS_DETAIL_STRENGTH"]) {
+            self.cloud_detail = dt.clamp(0.35, 1.75);
+            parsed_clouds = true;
+        }
         if let Some(v) = parse_f32(&["CLOUD_HEIGHT", "CLOUD_ALT1", "CLOUD_ALT2"]) {
-            self.cloud_height = if v > 10.0 { (v / 180.0).clamp(0.5, 2.0) } else { v.clamp(0.5, 2.0) };
+            self.cloud_height = if v > 25.0 {
+                (v / 180.0).clamp(0.65, 1.85)
+            } else if v > 3.0 {
+                (v / 10.0).clamp(0.65, 1.85)
+            } else {
+                v.clamp(0.5, 2.0)
+            };
+            parsed_clouds = true;
         }
         if let Some(v) = parse_f32(&["CLOUD_SPEED"]) {
             self.cloud_speed = v.clamp(0.0, 2.5);
         }
-        if let Some(on) = parse_bool(&["STARS"]) {
-            self.star_brightness = if on { self.star_brightness.max(1.0) } else { 0.0 };
+        if let Some(q) = parse_f32(&["CLOUD_QUALITY"])
+            && q <= 0.0
+        {
+            self.cloud_density = 0.0;
         }
-        if let Some(v) = parse_f32(&["STAR_BRIGHTNESS", "CUSTOM_SKY_BRIGHTNESS"]) {
-            self.star_brightness = v.clamp(0.0, 2.0);
+        if !parsed_clouds {
+            self.parse_warnings.push("云层配置未匹配标准宏(用中性体积云)".into());
+        }
+
+        // =====================================================================
+        // 3. WATER COLOR, ABSORPTION, FOAM, SHARPNESS & WAVES (from real GLSL)
+        // =====================================================================
+        // 3a. Direct RGB water tint (BSL: WATER_R/G/B/I/A)
+        if let (Some(wr), Some(wg), Some(wb)) = (
+            parse_f32(&["WATER_R"]),
+            parse_f32(&["WATER_G"]),
+            parse_f32(&["WATER_B"]),
+        ) {
+            let mult = if wr.max(wg).max(wb) > 2.0 { 1.0 / 255.0 } else { 1.0 };
+            let wi = parse_f32(&["WATER_I"]).unwrap_or(0.55).clamp(0.2, 1.5);
+            let wa = parse_f32(&["WATER_A"]).unwrap_or(0.72).clamp(0.15, 1.0);
+            self.water_rgb = [
+                (wr * mult * (0.55 + wi * 0.85)).clamp(0.04, 0.95),
+                (wg * mult * (0.55 + wi * 0.85)).clamp(0.08, 0.95),
+                (wb * mult * (0.55 + wi * 0.85)).clamp(0.12, 1.05),
+            ];
+            self.water_clarity = (1.65 - wa * 0.75).clamp(0.55, 1.75);
+            parsed_water = true;
+            self.parsed_features.push(format!("水色 RGB({:.0},{:.0},{:.0}) A={:.2}", wr, wg, wb, wa));
+        }
+        // 3b. Beer-Lambert physical absorption coefficients (Bliss: Water_Absorb_R/G/B)
+        if let (Some(ar), Some(ag), Some(ab)) = (
+            parse_f32(&["Water_Absorb_R", "WATER_ABSORB_R"]),
+            parse_f32(&["Water_Absorb_G", "WATER_ABSORB_G"]),
+            parse_f32(&["Water_Absorb_B", "WATER_ABSORB_B"]),
+        ) {
+            // Beer-Lambert transmittance at ~4.5m reference depth
+            self.water_rgb = [
+                (-ar * 5.2).exp().clamp(0.03, 0.85),
+                (-ag * 5.2).exp().clamp(0.10, 0.92),
+                (-ab * 5.2).exp().clamp(0.18, 0.98),
+            ];
+            let mean_abs = (ar + ag + ab) / 3.0;
+            self.water_clarity = (1.15 - mean_abs * 2.2).clamp(0.45, 1.65);
+            parsed_water = true;
+            self.parsed_features.push(format!("物理水吸收({:.2},{:.2},{:.2})", ar, ag, ab));
+        } else if let Some(w_abs) = find_overworld_vec3_assign("water_absorption_coeff") {
+            self.water_rgb = [
+                (-w_abs[0] * 3.8).exp().clamp(0.04, 0.85),
+                (-w_abs[1] * 3.8).exp().clamp(0.12, 0.92),
+                (-w_abs[2] * 3.8).exp().clamp(0.20, 0.98),
+            ];
+            self.water_clarity = 0.82;
+            parsed_water = true;
+            self.parsed_features.push("物理吸收水体(water_absorption_coeff)".into());
+        }
+        // 3c. Explicit vec3 WATER_COLOR (MakeUp, etc.)
+        if let Some(wc) = parse_vec3(&["WATER_COLOR"]) {
+            self.water_rgb = [
+                (wc[0] * 1.4).clamp(0.03, 0.90),
+                (wc[1] * 1.5).clamp(0.06, 0.95),
+                (wc[2] * 1.5).clamp(0.08, 1.0),
+            ];
+            self.water_clarity = 0.62;
+            parsed_water = true;
+            self.parsed_features.push(format!("水色 vec3({:.2},{:.2},{:.2})", wc[0], wc[1], wc[2]));
+        }
+        // 3d. Water foam, stylized waves, sharpness, bump, frequency, speed & caustics
+        if let Some(fi) = parse_f32(&["WATER_FOAM_I"]) {
+            self.water_foam = (fi / 100.0).clamp(0.0, 1.5);
+            parsed_water = true;
+            if self.water_foam > 0.45 {
+                self.parsed_features.push(format!("水岸白沫({:.0}%)", fi));
+            }
+        } else if has_sym("WATER_FOAM") {
+            self.water_foam = 1.05;
+            parsed_water = true;
+            self.parsed_features.push("水岸白沫(WATER_FOAM)".into());
+        }
+        if has_sym("WATER_STYLIZE_ABSORPTION") || has_sym("WATER_NOISE") {
+            self.water_stylize = 0.88;
+            if !parsed_water {
+                self.water_rgb = [0.10, 0.48, 0.72];
+                self.water_clarity = 1.25;
+            }
+            parsed_water = true;
+            self.parsed_features.push("风格化波纹水(WATER_NOISE)".into());
+        }
+        if let Some(ws) = parse_f32(&["WATER_SHARPNESS"]) {
+            // BSL: 0.2 = smooth glass, 0.8 = sharp ripples
+            self.water_sharpness = (0.55 + ws * 1.45).clamp(0.45, 1.90);
+            parsed_water = true;
+        }
+        if let Some(wb) = parse_f32(&["WATER_BLUR_SIZE"]) {
+            // SDV: smaller blur = sharper waves, larger = smoother
+            self.water_sharpness = (1.85 - wb * 0.11).clamp(0.55, 1.85);
+            parsed_water = true;
+        }
+        if let Some(on) = parse_bool(&["REFLECTION", "ENVIRONMENT_REFLECTIONS", "WATER_REFLECTIONS", "SSR"]) {
+            self.water_reflect_boost = if on { 1.48 } else { 0.65 };
+            parsed_water = true;
+        }
+        if let Some(v) = parse_f32(&["WATER_REFLECT_QUALITY", "REFLECTION_QUALITY", "REFLECTION_SKY_FALLOFF"]) {
+            self.water_reflect_boost = (0.85 + v * 0.25).clamp(0.55, 1.95);
+            parsed_water = true;
+        }
+        if let Some(on) = parse_bool(&["WATER_WAVES", "WATER_WAVE", "WAVING_WATER", "WATER_PARALLAX", "WATER_NORMALS", "WATER_ANIMATION"]) {
+            self.water_wave_amp = if on { self.water_wave_amp.max(1.0) } else { 0.22 };
+            parsed_water = true;
+        }
+        if let Some(v) = parse_f32(&["WATER_WAVE_HEIGHT", "WATER_WAVES_HEIGHT_VARIATION", "WATER_WAVE_STRENGTH", "WATER_BUMP", "WATER_BUMP_BIG", "WAVE_HEIGHT", "WATER_NORMAL_BUMP"]) {
+            self.water_wave_amp = v.clamp(0.2, 2.4);
+            parsed_water = true;
+        }
+        if let Some(v) = parse_f32(&["WATER_WAVE_FREQUENCY", "WATER_WAVE_SCALE", "WATER_WAVE_SIZE", "WATER_WAVE_DENSITY", "WAVE_SIZE", "WATER_DETAIL"]) {
+            self.water_wave_freq = if v <= 0.55 {
+                (0.55 + v * 2.4).clamp(0.45, 2.2)
+            } else {
+                v.clamp(0.35, 2.8)
+            };
+            parsed_water = true;
+        }
+        if let Some(v) = parse_f32(&["WATER_WAVE_SPEED", "WATER_SPEED", "WAVE_SPEED", "WATER_WAVE_SPEED_STILL"]) {
+            self.water_wave_speed = v.clamp(0.2, 2.6);
+            parsed_water = true;
+        }
+        if let Some(on) = parse_bool(&["WATER_CAUSTICS", "CAUSTICS", "UNDERWATER_CAUSTICS"]) {
+            self.water_caustics = if on { 1.15 } else { 0.0 };
+            parsed_water = true;
+        }
+        if let Some(v) = parse_f32(&["WATER_CAUSTICS_INTENSITY", "WATER_CAUSTICS_STRENGTH", "WATER_CAUSTICS_BRIGHTNESS", "CAUSTICS_STRENGTH"]) {
+            self.water_caustics = v.clamp(0.0, 2.5);
+            parsed_water = true;
+        }
+        if !parsed_water {
+            self.parse_warnings.push("水体着色未匹配标准宏(用中性光学水)".into());
+        }
+
+        // =====================================================================
+        // 4. NIGHT SKY, STARS, MILKY WAY / NEBULA & AURORA (from real GLSL)
+        // =====================================================================
+        if let Some(on) = parse_bool(&["STARS", "WORLD0_STARS"]) {
+            self.star_brightness = if on { 1.05 } else { 0.0 };
+            parsed_stars = true;
+        }
+        if let Some(v) = parse_f32(&["STAR_BRIGHTNESS", "CUSTOM_SKY_BRIGHTNESS", "WORLD0_STAR_NI"]) {
+            self.star_brightness = (if v > 2.2 { v * 0.45 } else { v }).clamp(0.0, 2.0);
+            parsed_stars = true;
         }
         if let Some(v) = parse_f32(&["NIGHT_BRIGHT", "NIGHT_BRIGHTNESS", "MINLIGHT"]) {
             self.night_brightness = if v > 2.5 { (v * 0.25).clamp(0.4, 2.0) } else { v.clamp(0.4, 2.0) };
         }
+        // Inspect real night-sky shader modules & assets present in this pack
+        let has_galaxy_asset = ip.binary_textures.keys().any(|k| k.to_ascii_lowercase().contains("galaxy"));
+        let has_milkyway_file = has_overworld_file("milkyway");
+        let has_nebula_file = has_overworld_file("nightnebula");
+        let has_stars_file = has_overworld_file("stars.glsl");
 
-        // Bloom & Light Shafts / VL
+        if has_galaxy_asset || has_milkyway_file || has_sym("GALAXY") || has_sym("MILKY_WAY") || has_sym("MILKYWAY") {
+            self.has_milkyway = parse_bool(&["GALAXY", "MILKY_WAY", "MILKYWAY"]).unwrap_or(true);
+            self.star_density = 1.45;
+            self.star_color_var = 0.85;
+            self.star_size = 0.85;
+            self.nebula_hue = if has_milkyway_file { 0.55 } else { 0.18 };
+            parsed_stars = true;
+            if self.has_milkyway {
+                self.parsed_features.push("银河/多色星海".into());
+            }
+        } else if has_nebula_file {
+            self.has_milkyway = true;
+            self.star_density = 1.30;
+            self.star_size = 1.15;
+            self.star_color_var = 0.72;
+            self.nebula_hue = 0.78;
+            parsed_stars = true;
+            self.parsed_features.push("夜空星云(nightNebula)".into());
+        } else if has_stars_file {
+            // Standalone dedicated starfield module (e.g. Bliss orbital stars, Solas stars)
+            self.star_density = 1.60;
+            self.star_size = 0.92;
+            self.star_color_var = 0.65;
+            self.star_brightness = 1.35;
+            parsed_stars = true;
+            self.parsed_features.push("高密恒星场(stars.glsl)".into());
+        } else if has_sym("WORLD0_STARS") || parse_f32(&["SUN_MOON_TYPE"]).is_some() {
+            // Vanilla-inspired bright crisp stars (SDV)
+            self.star_density = 0.95;
+            self.star_size = 1.35;
+            self.star_color_var = 0.15;
+            self.star_brightness = 1.25;
+            parsed_stars = true;
+            self.parsed_features.push("明亮方点星(WORLD0_STARS)".into());
+        } else if has_overworld_file("skybasic_vertex") {
+            // Lightweight vertex-based minimal stars (MakeUp)
+            self.star_density = 0.58;
+            self.star_size = 0.72;
+            self.star_color_var = 0.05;
+            self.star_brightness = 0.85;
+            parsed_stars = true;
+            self.parsed_features.push("极简清冷细星".into());
+        }
+
+        // Authentic Aurora gating (ONLY enable if active in pack GLSL — never fabricate!)
+        let aurora_active = parse_bool(&["AURORA", "AURORAS", "NORTHERN_LIGHTS", "AURORA_NORMAL"])
+            .unwrap_or_else(|| has_overworld_file("auroraborealis") && parse_f32(&["AURORA_STYLE_DEFAULT"]).is_some_and(|v| v > 0.0));
+        self.has_aurora = aurora_active;
+        if let (Some(ar), Some(ag), Some(ab)) = (
+            parse_f32(&["AURORA_LR"]),
+            parse_f32(&["AURORA_LG"]),
+            parse_f32(&["AURORA_LB"]),
+        ) {
+            // Encode dominant hue from real pack aurora RGB
+            self.aurora_hue = if ab > ag { 0.75 } else if ar > ag { 0.92 } else { 0.28 };
+        } else if has_overworld_file("auroraborealis") {
+            self.aurora_hue = 0.45;
+        }
+        if self.has_aurora {
+            self.parsed_features.push("极光(AURORA)".into());
+        }
+        if !parsed_stars {
+            self.parse_warnings.push("星空配置未匹配标准宏(用中性星空)".into());
+        }
+
+        // =====================================================================
+        // 5. SHADOWS, PENUMBRA & CLOUD SHADOWS (from real GLSL)
+        // =====================================================================
+        if let Some(res) = parse_f32(&["shadowMapResolution", "SHADOW_RES", "SHADOW_RESOLUTION"]) {
+            self.shadow_map_res = Some(res.clamp(512.0, 4096.0) as u32);
+            parsed_shadow = true;
+        }
+        // Cloud shadows: strictly enabled ONLY if active (not commented out!)
+        let cshad_on = parse_bool(&["CLOUD_SHADOWS", "CLOUDS_SHADOWS", "SHADOW_CLOUD", "CLOUDSHADOWSONLY"])
+            .unwrap_or(false)
+            || has_overworld_file("cloudshadows");
+        self.cloud_shadows = cshad_on;
+        if cshad_on {
+            self.cloud_shadow_strength = parse_f32(&["CLOUD_SHADOWS_INTENSITY", "CLOUD_SHADOW_STRENGTH"])
+                .unwrap_or(0.80)
+                .clamp(0.15, 1.0);
+            parsed_shadow = true;
+            self.parsed_features.push(format!("云影({:.0}%)", self.cloud_shadow_strength * 100.0));
+        } else {
+            self.cloud_shadow_strength = 0.0;
+        }
+        if let Some(max_r) = parse_f32(&["Max_Shadow_Filter_Radius"]) {
+            self.shadow_softness = (1.20 + max_r * 0.055).clamp(1.0, 2.95);
+            parsed_shadow = true;
+        } else if has_sym("SHADOW_VPS") || has_sym("Variable_Penumbra_Shadows") {
+            self.shadow_softness = 2.25;
+            parsed_shadow = true;
+        } else if parse_f32(&["SHADOW_PIXEL", "PIXELATED_SHADOWS_RESOLUTION"]).is_some_and(|v| v > 0.0) {
+            self.shadow_softness = 0.78;
+            parsed_shadow = true;
+        } else if has_sym("SHADOW_FILTER") {
+            self.shadow_softness = 1.95;
+            parsed_shadow = true;
+        } else if has_sym("SHADOW") || has_sym("SHADOW_MAPPING") {
+            self.shadow_softness = 0.92;
+            parsed_shadow = true;
+        }
+        if !parsed_shadow {
+            self.parse_warnings.push("阴影参数未匹配标准宏(用 2048 中性阴影)".into());
+        }
+
+        // =====================================================================
+        // 6. BLOOM, LIGHT SHAFTS, FOG, WIND & TONEMAP (from real GLSL)
+        // =====================================================================
         if let Some(on) = parse_bool(&["BLOOM"]) {
             self.bloom_enabled = on;
         }
-        if let Some(v) = parse_f32(&["BLOOM_STRENGTH", "BLOOM_STRENGTH_OVERWORLD", "BLOOM_INTENSITY", "BLOOM_AMOUNT", "BLOOM_CONTRAST"]) {
-            self.bloom_strength = (v * 0.35).clamp(0.0, 0.65);
+        if let Some(v) = parse_f32(&["BLOOM_STRENGTH", "BLOOM_STRENGTH_OVERWORLD", "BLOOM_INTENSITY", "BLOOM_AMOUNT"]) {
+            self.bloom_strength = (v * 0.24).clamp(0.0, 0.60);
         }
         if let Some(on) = parse_bool(&["VL", "LIGHT_SHAFT", "LIGHT_SHAFTS", "VOLUMETRIC_LIGHT", "CREPUSCULAR_RAYS", "BLOOMY_FOG"]) {
             self.light_shafts_enabled = on;
         }
-        if let Some(v) = parse_f32(&["LIGHT_SHAFT_STRENGTH", "VL_INTENSITY", "LIGHTSHAFT_QUALI_DEFINE"]) {
-            self.light_shaft_strength = if v > 1.5 { (0.14 + v * 0.06).clamp(0.0, 0.55) } else { v.clamp(0.0, 0.55) };
+        if let Some(v) = parse_f32(&["LIGHT_SHAFT_STRENGTH", "VL_INTENSITY", "LIGHTSHAFT_QUALI_DEFINE", "BLOOMY_FOG"]) {
+            self.light_shaft_strength = if v > 1.5 { (0.14 + v * 0.05).clamp(0.0, 0.50) } else { (v * 0.22).clamp(0.0, 0.50) };
         }
-
-        // Atmosphere / Fog
         if let Some(on) = parse_bool(&["FOG", "BORDER_FOG", "ATMOSPHERIC_FOG"]) {
             self.fog_density = if on { self.fog_density.max(0.08) } else { 0.0 };
         }
-        if let Some(v) = parse_f32(&["OVERWORLD_FOG_INTENSITY", "FOG_DENSITY", "FOG_DENSITY_NIGHT", "FOG_DENSITY_WEATHER", "FOG_MULT"]) {
-            self.fog_density = (v * 0.12).clamp(0.0, 0.35);
+        if let Some(v) = parse_f32(&["OVERWORLD_FOG_INTENSITY", "FOG_DENSITY", "FOG_MULT", "GROUND_FOG_STRENGTH"]) {
+            self.fog_density = (v * 0.11).clamp(0.0, 0.32);
         }
-
-        // Water reflection, waves, ripple frequency & caustics
-        if let Some(on) = parse_bool(&["REFLECTION", "ENVIRONMENT_REFLECTIONS", "WATER_REFLECTIONS", "SSR"]) {
-            self.water_reflect_boost = if on { self.water_reflect_boost.max(1.38) } else { 0.62 };
-        }
-        if let Some(v) = parse_f32(&["WATER_REFLECT_QUALITY", "REFLECTION_QUALITY", "REFLECTION_SKY_FALLOFF"]) {
-            self.water_reflect_boost = (0.72 + v * 0.28).clamp(0.5, 2.0);
-        }
-        if let Some(on) = parse_bool(&["WATER_WAVES", "WATER_WAVE", "WAVING_WATER", "WATER_PARALLAX", "WATER_NORMALS"]) {
-            self.water_wave_amp = if on { self.water_wave_amp.max(1.0) } else { 0.22 };
-        }
-        if let Some(v) = parse_f32(&["WATER_WAVE_HEIGHT", "WATER_WAVES_HEIGHT_VARIATION", "WATER_WAVE_STRENGTH", "WATER_BUMP", "WATER_BUMP_BIG", "WAVE_HEIGHT", "WATER_NORMAL_BUMP"]) {
-            self.water_wave_amp = v.clamp(0.2, 2.4);
-        }
-        if let Some(v) = parse_f32(&["WATER_WAVE_FREQUENCY", "WATER_WAVE_SCALE", "WATER_WAVE_SIZE", "WATER_WAVE_DENSITY", "WAVE_SIZE"]) {
-            self.water_wave_freq = v.clamp(0.35, 2.8);
-        }
-        if let Some(v) = parse_f32(&["WATER_WAVE_SPEED", "WATER_SPEED", "WAVE_SPEED"]) {
-            self.water_wave_speed = v.clamp(0.2, 2.6);
-        }
-        if let Some(on) = parse_bool(&["WATER_CAUSTICS", "CAUSTICS", "UNDERWATER_CAUSTICS"]) {
-            self.water_caustics = if on { self.water_caustics.max(1.1) } else { 0.0 };
-        }
-        if let Some(v) = parse_f32(&["WATER_CAUSTICS_INTENSITY", "WATER_CAUSTICS_STRENGTH", "WATER_CAUSTICS_BRIGHTNESS", "CAUSTICS_STRENGTH"]) {
-            self.water_caustics = v.clamp(0.0, 2.5);
-        }
-
-        // Foliage wind
-        if let Some(on) = parse_bool(&["WAVING_LEAVES", "WAVING_PLANTS", "WAVING_GRASS", "WIND"]) {
+        if let Some(on) = parse_bool(&["WAVING_LEAVES", "WAVING_PLANTS", "WAVING_GRASS", "WIND", "TERRAIN_ANIMATION"]) {
             self.foliage_wind = if on { self.foliage_wind.max(0.95) } else { 0.0 };
         }
         if let Some(v) = parse_f32(&["WAVING_SPEED", "WIND_STRENGTH"]) {
             self.foliage_wind = v.clamp(0.0, 2.0);
         }
-
-        // Grading & sharpen
         if let Some(v) = parse_f32(&["EXPOSURE", "T_EXPOSURE", "AUTO_EXPOSURE_BIAS"]) {
-            self.exposure = v.clamp(0.45, 2.2);
+            self.exposure = (if v <= 0.2 { 1.12 } else { v * 1.12 }).clamp(0.55, 2.0);
         }
         if let Some(v) = parse_f32(&["SATURATION", "T_SATURATION"]) {
-            self.saturation = v.clamp(0.4, 1.8);
+            // Some packs (e.g. Bliss) author SATURATION as a signed offset around 0.0 (`[-1.0 .. +1.0]`),
+            // while others (BSL/SDV/Photon) author it as a multiplier around 1.0.
+            let eff = if v <= 0.35 { 1.0 + v } else { v };
+            self.saturation = (eff * 1.06).clamp(0.4, 1.75);
         }
         if let Some(v) = parse_f32(&["CONTRAST", "T_CONTRAST"]) {
-            self.contrast = v.clamp(0.65, 1.65);
+            self.contrast = (v * 1.05).clamp(0.65, 1.65);
         }
         if let Some(v) = parse_f32(&["VIBRANCE", "T_VIBRANCE"]) {
-            self.vibrance = (v - 1.0).clamp(-0.5, 0.65);
+            self.vibrance = (if v > 0.7 { v - 1.0 } else { v }).clamp(-0.4, 0.65);
         }
         if let Some(v) = parse_f32(&["SHARPENING", "IMAGE_SHARPENING", "CAS_INTENSITY", "SHARPEN_STRENGTH"]) {
-            self.sharpen_strength = if v > 1.5 { (v * 0.05).clamp(0.0, 0.65) } else { v.clamp(0.0, 0.65) };
+            self.sharpen_strength = if v > 1.5 { (v * 0.05).clamp(0.0, 0.60) } else { v.clamp(0.0, 0.60) };
+        } else if has_sym("CONTRAST_ADAPTATIVE_SHARPENING") {
+            self.sharpen_strength = 0.36;
+        }
+        if let Some(tm) = get_str("TONEMAP").or_else(|| get_str("TONEMAPPING")).or_else(|| get_str("TONEMAP_OPERATOR")) {
+            let lv = tm.to_ascii_lowercase();
+            if lv.contains("aces") || lv.contains("agx") {
+                self.tonemap = McTonemapMode::Aces;
+            } else if lv.contains("uncharted") || lv.contains("hejl") {
+                self.tonemap = McTonemapMode::Uncharted2;
+            } else if lv.contains("reinhard") {
+                self.tonemap = McTonemapMode::Reinhard;
+            } else if lv.contains("bsl") {
+                self.tonemap = McTonemapMode::Bsl;
+            }
+        } else if ip.files.values().any(|t| t.contains("BSLTonemap")) {
+            self.tonemap = McTonemapMode::Bsl;
+        } else if ip.files.keys().any(|k| k.to_ascii_lowercase().contains("aces")) {
+            self.tonemap = McTonemapMode::Aces;
         }
 
-        // Authentic sky wonder gating: ONLY enable what the real pack actually defines!
-        if let Some(on) = parse_bool(&["AURORA", "AURORAS", "NORTHERN_LIGHTS"]) {
-            self.has_aurora = on;
+        if !self.parse_warnings.is_empty() {
+            log::warn!(
+                "Shaderpack '{}' parsed with warnings: {}",
+                self.display_name,
+                self.parse_warnings.join("; ")
+            );
+        } else {
+            log::info!(
+                "Shaderpack '{}' extracted from GLSL: {}",
+                self.display_name,
+                self.parsed_features.join(", ")
+            );
         }
-        if let Some(on) = parse_bool(&["GALAXY", "MILKY_WAY", "MILKYWAY"]) {
-            self.has_milkyway = on;
-        }
-
         self.sanitize();
     }
 
@@ -1263,6 +2290,7 @@ impl McShaderpackStore {
     pub fn cycle_next(&mut self) -> &McShaderpackConfig {
         if !self.packs.is_empty() {
             self.active_index = (self.active_index + 1) % self.packs.len();
+            self.sync_active_iris();
         }
         self.active()
     }
@@ -1392,51 +2420,20 @@ fn compute_roots_signature(roots: &[PathBuf]) -> u64 {
     hash
 }
 
-fn infer_base_preset(name_hint: &str) -> McShaderpackConfig {
-    let lower = name_hint.to_ascii_lowercase();
-    if lower.contains("photon") {
-        McShaderpackConfig::preset_photon()
-    } else if lower.contains("complementary") || lower.contains("reimagined") || lower.contains("unbound") {
-        McShaderpackConfig::preset_complementary()
-    } else if lower.contains("solas") {
-        let mut p = McShaderpackConfig::preset_photon();
-        p.style_code = 6;
-        p.cloud_shadows = true;
-        p.shadow_softness = 2.05;
-        p.has_aurora = true;
-        p.has_milkyway = true;
-        p.has_meteors = true;
-        p.saturation = 1.18;
-        p.light_shaft_strength = 0.28;
-        p.fog_density = 0.11;
-        p.fog_color = [0.64, 0.78, 0.96];
-        p
-    } else if lower.contains("bliss") {
-        let mut p = McShaderpackConfig::preset_seus();
-        p.style_code = 4;
-        p.cloud_shadows = true;
-        p.shadow_softness = 2.75;
-        p.fog_density = 0.14;
-        p.fog_color = [0.74, 0.82, 0.92];
-        p.cloud_density = 0.70;
-        p
-    } else if lower.contains("makeup") || lower.contains("ultrafast") {
-        let mut p = McShaderpackConfig::preset_complementary();
-        p.style_code = 7;
-        p.cloud_shadows = false;
-        p.shadow_softness = 0.78;
-        p.has_aurora = false;
-        p.has_milkyway = false;
-        p.has_meteors = false;
-        p.fog_density = 0.05;
-        p.sharpen_strength = 0.40;
-        p
-    } else if lower.contains("sildur") || lower.contains("vibrant") || lower.contains("superduper") {
-        McShaderpackConfig::preset_sildurs()
-    } else if lower.contains("seus") || lower.contains("ptgi") || lower.contains("renewed") {
-        McShaderpackConfig::preset_seus()
-    } else {
-        McShaderpackConfig::preset_bsl()
+/// Parse a GLSL `vec3(r, g, b)` or `vec3(v)` literal from an expression string.
+fn parse_glsl_vec3(expr: &str) -> Option<[f32; 3]> {
+    let start = expr.find("vec3(")?;
+    let rest = &expr[start + 5..];
+    let end = rest.find(')')?;
+    let inside = &rest[..end];
+    let nums: Vec<f32> = inside
+        .split(',')
+        .filter_map(|tok| parse_f32_val(tok.trim()))
+        .collect();
+    match nums.as_slice() {
+        [r, g, b] => Some([*r, *g, *b]),
+        [v] => Some([*v, *v, *v]),
+        _ => None,
     }
 }
 
@@ -1516,7 +2513,8 @@ fn build_pack_from_files(
     source: &str,
     files: &[(String, String)],
 ) -> McShaderpackConfig {
-    let mut pack = infer_base_preset(stem);
+    // Always start from a neutral physical baseline — NEVER guess from filename or fall back to BSL!
+    let mut pack = McShaderpackConfig::neutral_base();
     pack.id = format!("pack:{}", stem.to_ascii_lowercase());
     pack.display_name = format!("{stem} (已导入)");
     pack.source = source.to_string();
@@ -1538,6 +2536,10 @@ fn build_pack_from_files(
         }
     }
     pack.parsed_entries = parsed_count;
+    if parsed_count == 0 {
+        pack.parse_warnings
+            .push("未在包内找到标准 GLSL 参数定义，使用中性基线".into());
+    }
     pack.sanitize();
     pack
 }

@@ -5528,7 +5528,10 @@ impl Simulation {
                 || homing_shot
                 || is_beag_bomb
                 || cell_spread > 0.2
-                || (gunner.is_none() && !is_sniper && raw_dmg >= 65)
+                || (gunner.is_none()
+                    && cat != EntityCategory::Infantry
+                    && !is_sniper
+                    && raw_dmg >= 65)
                 || gunner == Some(GunnerShot::Heavy));
         // WeaponType.speed has already undergone ReadSpeed (e.g. 40 -> 102 leptons/tick).
         let missile_speed = weapon.map_or(1.0, guided_speed);
@@ -6051,7 +6054,7 @@ impl Simulation {
             is_dog_bite: false,
             melee_kind: None,
             is_repair: false,
-            is_explosive: guided || (!shot.is_beam && !sniper && (shot.cell_spread > 0.2 || damage >= 65)),
+            is_explosive: guided || (!shot.is_beam && !sniper && shot.cell_spread > 0.2),
             force_fire,
             cell_spread: if sniper { 0.0 } else { shot.cell_spread },
             gravity: 0.0,

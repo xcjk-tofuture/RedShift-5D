@@ -690,25 +690,27 @@ impl Vfx3dState {
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf);
-                self.spawn_spark_burst(pos + dir * 0.10, [1.0, 0.88, 0.46], 2, 3.6 * s, 0.14);
-                let seed = self.next_rand();
-                let puff = SmokePuff {
-                    pos: pos + dir * 0.10,
-                    vel: dir * 0.72 + Vec3::Y * 0.28,
-                    radius: 0.08 * s,
-                    grow_rate: 0.30 * s,
-                    drag: 2.5,
-                    gravity: -0.18,
-                    color: [0.72, 0.70, 0.68],
-                    alpha: 0.34,
-                    age: 0.0,
-                    duration: 0.44,
-                    seed,
-                    style: SmokeStyle::Smoke,
-                    is_ember: false,
-                    is_spark_streak: false,
-                };
-                self.push_puff_capped(puff);
+                // Crisp subtle dark-grey gunsmoke only (no cheap sparkler fireworks!)
+                if self.next_rand() > 0.45 {
+                    let seed = self.next_rand();
+                    let puff = SmokePuff {
+                        pos: pos + dir * 0.10,
+                        vel: dir * 0.62 + Vec3::Y * 0.24,
+                        radius: 0.065 * s,
+                        grow_rate: 0.22 * s,
+                        drag: 2.6,
+                        gravity: -0.16,
+                        color: [0.36, 0.37, 0.39],
+                        alpha: 0.24,
+                        age: 0.0,
+                        duration: 0.36,
+                        seed,
+                        style: SmokeStyle::Smoke,
+                        is_ember: false,
+                        is_spark_streak: false,
+                    };
+                    self.push_puff_capped(puff);
+                }
             }
             WeaponVfxKind::Gattling => {
                 let mf = MuzzleFlashBurst {
@@ -724,20 +726,19 @@ impl Vfx3dState {
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf);
-                self.spawn_spark_burst(pos + dir * 0.14, [1.0, 0.82, 0.38], 3, 4.4 * s, 0.16);
-                if self.next_rand() > 0.35 {
+                if self.next_rand() > 0.40 {
                     let seed = self.next_rand();
                     let puff = SmokePuff {
                         pos: pos + dir * 0.12,
-                        vel: dir * 1.05 + Vec3::Y * 0.38,
-                        radius: 0.10 * s,
-                        grow_rate: 0.38 * s,
-                        drag: 2.3,
-                        gravity: -0.22,
-                        color: [0.60, 0.58, 0.56],
-                        alpha: 0.38,
+                        vel: dir * 0.95 + Vec3::Y * 0.34,
+                        radius: 0.085 * s,
+                        grow_rate: 0.30 * s,
+                        drag: 2.4,
+                        gravity: -0.20,
+                        color: [0.26, 0.27, 0.29],
+                        alpha: 0.32,
                         age: 0.0,
-                        duration: 0.50,
+                        duration: 0.44,
                         seed,
                         style: SmokeStyle::Smoke,
                         is_ember: false,
@@ -747,7 +748,7 @@ impl Vfx3dState {
                 }
             }
             WeaponVfxKind::TankCannon => {
-                // Heavy tank cannon blast: blazing sharp starburst + long forward muzzle flame tongue + barrel shockwave!
+                // Heavy tank cannon blast: blazing sharp starburst + forward flame tongue + authentic dark propellant smoke!
                 let mf = MuzzleFlashBurst {
                     pos,
                     dir,
@@ -776,21 +777,23 @@ impl Vfx3dState {
                 };
                 self.muzzle_flashes.push(mf_jet);
                 let side = dir.cross(Vec3::Y).normalize_or(Vec3::Z);
-                for i in 0..4 {
-                    let spread = (i as f32 - 1.5) * 0.42 + (self.next_rand() - 0.5) * 0.32;
-                    let fwd_spd = (1.3 + self.next_rand() * 1.7) * s;
+                // Authentic dark charcoal-black gunpowder/propellant blast smoke (NO yellow dust, NO cheap sparklers!)
+                for i in 0..5 {
+                    let spread = (i as f32 - 2.0) * 0.38 + (self.next_rand() - 0.5) * 0.28;
+                    let fwd_spd = (1.1 + self.next_rand() * 1.65) * s;
                     let seed = self.next_rand();
+                    let soot = 0.13 + self.next_rand() * 0.11;
                     let puff = SmokePuff {
-                        pos: pos + dir * (0.16 * s) + side * (spread * 0.14),
-                        vel: dir * fwd_spd + side * (spread * 1.28) + Vec3::Y * (0.34 + self.next_rand() * 0.30),
-                        radius: (0.17 + self.next_rand() * 0.09) * s,
-                        grow_rate: 0.46 * s,
-                        drag: 2.6,
-                        gravity: -0.20,
-                        color: [0.66, 0.64, 0.60],
-                        alpha: 0.44,
+                        pos: pos + dir * (0.18 * s) + side * (spread * 0.14),
+                        vel: dir * fwd_spd + side * (spread * 1.15) + Vec3::Y * (0.28 + self.next_rand() * 0.28),
+                        radius: (0.19 + self.next_rand() * 0.11) * s,
+                        grow_rate: 0.50 * s,
+                        drag: 2.5,
+                        gravity: -0.18,
+                        color: [soot, soot, soot + 0.015],
+                        alpha: 0.54,
                         age: 0.0,
-                        duration: 0.64 + self.next_rand() * 0.28,
+                        duration: 0.78 + self.next_rand() * 0.34,
                         seed,
                         style: SmokeStyle::Smoke,
                         is_ember: false,
@@ -798,30 +801,6 @@ impl Vfx3dState {
                     };
                     self.push_puff_capped(puff);
                 }
-                // Ground dust shockwave kicked up beneath the cannon muzzle (Parallax Incursion immersion)
-                for j in 0..2 {
-                    let side_sign = if j == 0 { -1.0 } else { 1.0 };
-                    let seed = self.next_rand();
-                    let dust = SmokePuff {
-                        pos: pos + dir * (0.38 * s) + side * (side_sign * 0.26 * s) - Vec3::Y * 0.14,
-                        vel: dir * (1.05 * s) + side * (side_sign * (0.95 + self.next_rand() * 0.55) * s)
-                            + Vec3::Y * (0.32 + self.next_rand() * 0.22),
-                        radius: (0.24 + self.next_rand() * 0.12) * s,
-                        grow_rate: 0.66 * s,
-                        drag: 2.0,
-                        gravity: -0.06,
-                        color: [0.76, 0.68, 0.54],
-                        alpha: 0.48,
-                        age: 0.0,
-                        duration: 1.00 + self.next_rand() * 0.40,
-                        seed,
-                        style: SmokeStyle::Smoke,
-                        is_ember: false,
-                        is_spark_streak: false,
-                    };
-                    self.push_puff_capped(dust);
-                }
-                self.spawn_spark_burst(pos + dir * 0.22, [1.0, 0.84, 0.38], 10, 5.4 * s, 0.28);
             }
             WeaponVfxKind::Flak => {
                 let mf = MuzzleFlashBurst {
@@ -1008,32 +987,34 @@ impl Vfx3dState {
         let k_scale = if killed { 1.35 } else { 1.0 };
         match kind {
             WeaponVfxKind::SmallArms | WeaponVfxKind::Gattling => {
-                self.spawn_spark_burst(
-                    pos,
-                    if kind == WeaponVfxKind::Gattling { color } else { [1.0, 0.90, 0.52] },
-                    if killed { 4 } else { 2 },
-                    if killed { 4.2 } else { 2.8 },
-                    0.18,
-                );
+                // Tight, clean bullet impact puff + single brief metallic ricochet glint (never firework spray!)
+                if killed || self.next_rand() > 0.55 {
+                    self.spawn_spark_burst(
+                        pos,
+                        if kind == WeaponVfxKind::Gattling { color } else { [1.0, 0.92, 0.64] },
+                        if killed { 2 } else { 1 },
+                        if killed { 2.4 } else { 1.7 },
+                        0.11,
+                    );
+                }
                 let seed = self.next_rand();
                 let puff = SmokePuff {
-                    pos: pos + Vec3::Y * 0.06,
-                    vel: Vec3::new((self.next_rand() - 0.5) * 0.5, 0.45, (self.next_rand() - 0.5) * 0.5),
-                    radius: 0.11 * k_scale,
-                    grow_rate: 0.30,
-                    drag: 2.5,
-                    gravity: -0.10,
-                    color: [0.58, 0.55, 0.50],
-                    alpha: 0.36,
+                    pos: pos + Vec3::Y * 0.05,
+                    vel: Vec3::new((self.next_rand() - 0.5) * 0.35, 0.36, (self.next_rand() - 0.5) * 0.35),
+                    radius: 0.08 * k_scale,
+                    grow_rate: 0.22,
+                    drag: 2.8,
+                    gravity: -0.08,
+                    color: [0.36, 0.36, 0.38],
+                    alpha: 0.28,
                     age: 0.0,
-                    duration: 0.48,
+                    duration: 0.34,
                     seed,
                     style: SmokeStyle::Smoke,
                     is_ember: false,
                     is_spark_streak: false,
                 };
                 self.push_puff_capped(puff);
-                // Destruction animations own the larger burst on a kill.
             }
             WeaponVfxKind::Flak => {
                 // Iconic RA2/YR dark billowing flak airburst puff + brief hot core + shrapnel sparks
@@ -1271,13 +1252,16 @@ impl Vfx3dState {
                 self.push_puff_capped(puff);
             }
         }
-        self.spawn_spark_burst(
-            pos,
-            if is_explosive || killed { [1.0, 0.80, 0.34] } else { color },
-            if is_explosive || killed { 10 } else { 4 },
-            if is_explosive || killed { 5.4 } else { 3.1 },
-            if is_explosive || killed { 0.30 } else { 0.18 },
-        );
+        // Restrained metallic shrapnel glints only on kills/explosions (never firework spray!)
+        if is_explosive || killed {
+            self.spawn_spark_burst(
+                pos,
+                [1.0, 0.82, 0.42],
+                if killed { 4 } else { 2 },
+                if killed { 3.2 } else { 2.4 },
+                0.15,
+            );
+        }
         if is_explosive || killed {
             let puff_cnt = if killed { 5 } else { 3 };
             for _ in 0..puff_cnt {

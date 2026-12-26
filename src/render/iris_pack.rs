@@ -237,6 +237,8 @@ pub struct IrisPack {
     pub colortex_formats: BTreeMap<u8, String>,
     /// `texture.*` entries declared in `shaders.properties` (e.g. `texture.noise -> tex/noise.png`).
     pub custom_textures: BTreeMap<String, String>,
+    /// Binary `.png` texture assets embedded under `shaders/` (e.g. `tex/noise.png`, `textures/clouds.png`).
+    pub binary_textures: BTreeMap<String, Vec<u8>>,
     /// `variable.*` custom uniform declarations declared in `shaders.properties`.
     pub custom_variables: Vec<(String, String)>,
 }
@@ -255,15 +257,13 @@ impl IrisPack {
     pub fn load_zip(path: &Path) -> Option<Self> {
         let bytes = fs::read(path).ok()?;
         let stem = path.file_stem()?.to_string_lossy().to_string();
-        let files = read_zip_all_shader_texts(&bytes)?;
+        let (files, binary_textures) = read_zip_all_shader_assets(&bytes)?;
         if files.is_empty() {
             return None;
         }
-        Some(Self::from_virtual_files(
-            &stem,
-            &path.to_string_lossy(),
-            files,
-        ))
+        let mut pack = Self::from_virtual_files(&stem, &path.to_string_lossy(), files);
+        pack.binary_textures = binary_textures;
+        Some(pack)
     }
 
     /// Load an extracted shaderpack folder containing `shaders/`.
@@ -274,15 +274,14 @@ impl IrisPack {
         }
         let stem = dir.file_name()?.to_string_lossy().to_string();
         let mut files = BTreeMap::new();
-        collect_shader_dir(&shaders_dir, &shaders_dir, &mut files, 0);
+        let mut binary_textures = BTreeMap::new();
+        collect_shader_dir(&shaders_dir, &shaders_dir, &mut files, &mut binary_textures, 0);
         if files.is_empty() {
             return None;
         }
-        Some(Self::from_virtual_files(
-            &stem,
-            &dir.to_string_lossy(),
-            files,
-        ))
+        let mut pack = Self::from_virtual_files(&stem, &dir.to_string_lossy(), files);
+        pack.binary_textures = binary_textures;
+        Some(pack)
     }
 
     /// Construct a full `IrisPack` from normalized virtual files under `shaders/`.
@@ -352,6 +351,7 @@ impl IrisPack {
             passes: Vec::new(),
             colortex_formats,
             custom_textures,
+            binary_textures: BTreeMap::new(),
             custom_variables,
         };
 
@@ -367,6 +367,180 @@ impl IrisPack {
         }
         pack.discover_and_audit_passes();
         pack
+    }
+
+    /// Return raw PNG bytes of the pack's own noise texture declared by `texture.noise`
+    /// in `shaders.properties` (or any embedded `noise*.png` under `shaders/`).
+    pub fn noise_texture_png(&self) -> Option<&[u8]> {
+        if let Some(decl) = self.custom_textures.get("noise") {
+            let rel = normalize_virtual_path(decl.split_whitespace().next().unwrap_or(decl));
+            if let Some(bytes) = self.binary_textures.get(&rel) {
+                return Some(bytes.as_slice());
+            }
+            for (k, v) in &self.binary_textures {
+                if k.eq_ignore_ascii_case(&rel) {
+                    return Some(v.as_slice());
+                }
+            }
+        }
+        for (k, v) in &self.binary_textures {
+            let low = k.to_ascii_lowercase();
+            if low.contains("noise") && low.ends_with(".png") {
+                return Some(v.as_slice());
+            }
+        }
+        None
+    }
+
+    /// Evaluate `#if`/`#ifdef`/`#elif`/`#else`/`#endif` across the pack's overworld
+    /// configuration & color GLSL files using the currently active profile/options,
+    /// returning every active `#define` and `const` value directly from the pack's own code.
+    pub fn collect_active_overworld_symbols(&self) -> HashMap<String, String> {
+        let mut syms = self.active_defines();
+        syms.insert("OVERWORLD".into(), "1".into());
+        let locked: HashSet<String> = self.options.keys().cloned().collect();
+
+        // Sort deterministic: settings/config/world0 first, then color/sky/cloud/water/shadow files.
+        let mut paths: Vec<&String> = self
+            .files
+            .keys()
+            .filter(|rel| {
+                let low = rel.to_ascii_lowercase();
+                if !(low.ends_with(".glsl") || low.ends_with(".fsh") || low.ends_with(".settings")) {
+                    return false;
+                }
+                if low.contains("world-1")
+                    || low.contains("world1/")
+                    || low.contains("nether")
+                    || low.contains("/end")
+                    || low.contains("_end")
+                {
+                    return false;
+                }
+                low.contains("setting")
+                    || low.contains("config")
+                    || low.contains("common")
+                    || low.contains("world0/world")
+                    || low.contains("color")
+                    || low.contains("sky")
+                    || low.contains("cloud")
+                    || low.contains("water")
+                    || low.contains("shadow")
+                    || low.contains("fog")
+                    || low.contains("tonemap")
+                    || low.contains("atmosphere")
+            })
+            .collect();
+        paths.sort_by_key(|p| {
+            let low = p.to_ascii_lowercase();
+            let prio = if low.contains("setting") || low.contains("config") || low.contains("world0/world") {
+                0
+            } else if low.contains("common") {
+                1
+            } else {
+                2
+            };
+            (prio, low)
+        });
+
+        for rel in paths {
+            let Some(text) = self.files.get(rel) else {
+                continue;
+            };
+            let mut cond_stack: Vec<(bool, bool, bool)> = Vec::new();
+            let is_active = |s: &Vec<(bool, bool, bool)>| s.iter().all(|x| x.1);
+            for raw_line in text.lines() {
+                let trimmed = raw_line.trim();
+                let pp_head = trimmed.split("//").next().unwrap_or("").trim();
+                if let Some(rest) = pp_head
+                    .strip_prefix("#ifdef")
+                    .filter(|r| r.starts_with(char::is_whitespace))
+                {
+                    let sym = rest.split_whitespace().next().unwrap_or("");
+                    let parent = is_active(&cond_stack);
+                    let taken = parent && syms.contains_key(sym);
+                    cond_stack.push((parent, taken, taken));
+                    continue;
+                }
+                if let Some(rest) = pp_head
+                    .strip_prefix("#ifndef")
+                    .filter(|r| r.starts_with(char::is_whitespace))
+                {
+                    let sym = rest.split_whitespace().next().unwrap_or("");
+                    let parent = is_active(&cond_stack);
+                    let taken = parent && !syms.contains_key(sym);
+                    cond_stack.push((parent, taken, taken));
+                    continue;
+                }
+                if let Some(rest) = pp_head
+                    .strip_prefix("#if")
+                    .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+                {
+                    let parent = is_active(&cond_stack);
+                    let taken = parent && eval_pp_expr(rest, &syms);
+                    cond_stack.push((parent, taken, taken));
+                    continue;
+                }
+                if let Some(rest) = pp_head
+                    .strip_prefix("#elif")
+                    .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+                {
+                    if let Some(top) = cond_stack.last_mut() {
+                        if top.0 && !top.2 {
+                            let taken = eval_pp_expr(rest, &syms);
+                            top.1 = taken;
+                            top.2 = taken;
+                        } else {
+                            top.1 = false;
+                        }
+                    }
+                    continue;
+                }
+                if pp_head == "#else" {
+                    if let Some(top) = cond_stack.last_mut() {
+                        if top.0 && !top.2 {
+                            top.1 = true;
+                            top.2 = true;
+                        } else {
+                            top.1 = false;
+                        }
+                    }
+                    continue;
+                }
+                if pp_head == "#endif" {
+                    cond_stack.pop();
+                    continue;
+                }
+                if !is_active(&cond_stack) {
+                    continue;
+                }
+                if let Some(rest) = pp_head.strip_prefix("#define ") {
+                    let rest = rest.trim();
+                    let mut it = rest.splitn(2, char::is_whitespace);
+                    let Some(k) = it.next() else {
+                        continue;
+                    };
+                    if k.is_empty() || k.contains('(') || locked.contains(k) {
+                        continue;
+                    }
+                    let v = it.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1");
+                    syms.entry(k.to_string()).or_insert_with(|| v.to_string());
+                } else if let Some(rest) = pp_head
+                    .strip_prefix("const float ")
+                    .or_else(|| pp_head.strip_prefix("const int "))
+                    .or_else(|| pp_head.strip_prefix("const vec3 "))
+                {
+                    let clean = rest.trim_end_matches(';').trim();
+                    if let Some((name, val)) = clean.split_once('=') {
+                        let k = name.trim();
+                        if !k.is_empty() && !locked.contains(k) {
+                            syms.entry(k.to_string()).or_insert_with(|| val.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        syms
     }
 
     /// Apply one of the pack's real `profile.*` entries from `shaders.properties`.
@@ -1246,6 +1420,7 @@ fn collect_shader_dir(
     root: &Path,
     cur: &Path,
     out: &mut BTreeMap<String, String>,
+    bin_out: &mut BTreeMap<String, Vec<u8>>,
     depth: usize,
 ) {
     if depth > 6 || out.len() >= 2048 {
@@ -1257,14 +1432,21 @@ fn collect_shader_dir(
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_shader_dir(root, &p, out, depth + 1);
+            collect_shader_dir(root, &p, out, bin_out, depth + 1);
         } else if let Ok(rel) = p.strip_prefix(root) {
             let rel_s = normalize_virtual_path(&rel.to_string_lossy());
+            let low = rel_s.to_ascii_lowercase();
             if is_text_shader_entry(&rel_s)
                 && entry.metadata().is_ok_and(|m| m.len() <= 1024 * 1024)
                 && let Ok(text) = fs::read_to_string(&p)
             {
                 out.insert(rel_s, text);
+            } else if low.ends_with(".png")
+                && bin_out.len() < 32
+                && entry.metadata().is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
+                && let Ok(bytes) = fs::read(&p)
+            {
+                bin_out.insert(rel_s, bytes);
             }
         }
     }
@@ -1281,8 +1463,10 @@ fn is_text_shader_entry(rel: &str) -> bool {
         || lower.ends_with(".settings")
 }
 
-/// Read every text file under `shaders/` from an unmodified ZIP (`STORE` + `DEFLATE`).
-fn read_zip_all_shader_texts(data: &[u8]) -> Option<BTreeMap<String, String>> {
+/// Read every text file and embedded `.png` texture under `shaders/` from an unmodified ZIP (`STORE` + `DEFLATE`).
+fn read_zip_all_shader_assets(
+    data: &[u8],
+) -> Option<(BTreeMap<String, String>, BTreeMap<String, Vec<u8>>)> {
     use flate2::read::DeflateDecoder;
     if data.len() < 22 {
         return None;
@@ -1301,6 +1485,7 @@ fn read_zip_all_shader_texts(data: &[u8]) -> Option<BTreeMap<String, String>> {
         u32::from_le_bytes([data[eocd + 16], data[eocd + 17], data[eocd + 18], data[eocd + 19]])
             as usize;
     let mut files = BTreeMap::new();
+    let mut binary_textures = BTreeMap::new();
     let mut off = cd_offset;
     for _ in 0..total_entries.min(2048) {
         if off + 46 > data.len() || data[off..off + 4] != [0x50, 0x4b, 0x01, 0x02] {
@@ -1331,7 +1516,11 @@ fn read_zip_all_shader_texts(data: &[u8]) -> Option<BTreeMap<String, String>> {
             continue;
         };
         let rel = normalize_virtual_path(&full_name[pos + 8..]);
-        if !is_text_shader_entry(&rel) || uncomp_size > 1024 * 1024 {
+        let is_text = is_text_shader_entry(&rel) && uncomp_size <= 1024 * 1024;
+        let is_png = rel.to_ascii_lowercase().ends_with(".png")
+            && uncomp_size <= 4 * 1024 * 1024
+            && binary_textures.len() < 32;
+        if !is_text && !is_png {
             continue;
         }
         if local_off + 30 > data.len() || data[local_off..local_off + 4] != [0x50, 0x4b, 0x03, 0x04]
@@ -1346,11 +1535,11 @@ fn read_zip_all_shader_texts(data: &[u8]) -> Option<BTreeMap<String, String>> {
             continue;
         }
         let body = &data[body_start..body_end];
-        let text_bytes = match method {
+        let raw_bytes = match method {
             0 => body.to_vec(),
             8 => {
                 let mut dec = DeflateDecoder::new(body);
-                let mut buf = Vec::with_capacity(uncomp_size.min(256 * 1024));
+                let mut buf = Vec::with_capacity(uncomp_size.min(512 * 1024));
                 if dec.read_to_end(&mut buf).is_err() {
                     continue;
                 }
@@ -1358,11 +1547,15 @@ fn read_zip_all_shader_texts(data: &[u8]) -> Option<BTreeMap<String, String>> {
             }
             _ => continue,
         };
-        if let Ok(text) = String::from_utf8(text_bytes) {
-            files.insert(rel, text);
+        if is_text {
+            if let Ok(text) = String::from_utf8(raw_bytes) {
+                files.insert(rel, text);
+            }
+        } else if is_png {
+            binary_textures.insert(rel, raw_bytes);
         }
     }
-    Some(files)
+    Some((files, binary_textures))
 }
 
 #[cfg(test)]

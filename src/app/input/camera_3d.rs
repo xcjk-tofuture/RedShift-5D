@@ -1161,10 +1161,16 @@ pub(crate) fn cycle_mc_shaderpack(state: &mut AppState) {
         return;
     };
     let pack = world_3d.cycle_mc_shaderpack();
-    let msg = if pack.enabled {
-        format!("MC 光影: {}", pack.display_name)
-    } else {
+    let msg = if !pack.enabled {
         "MC 光影: 关闭".to_string()
+    } else if !pack.parse_warnings.is_empty() {
+        format!(
+            "MC 光影: {} [警告: {}]",
+            pack.display_name,
+            pack.parse_warnings.join(" / ")
+        )
+    } else {
+        format!("MC 光影: {}", pack.display_name)
     };
     crate::app::input::messages::post_selection_navigation_text(state, &msg);
     state.platform.window.request_redraw();

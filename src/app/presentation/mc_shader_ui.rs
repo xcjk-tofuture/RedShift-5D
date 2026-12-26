@@ -588,10 +588,16 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             let msg = state.renderer.world_3d_renderer.as_mut().map(|w| {
                 w.bump_iris_revision();
                 let p = w.select_mc_shaderpack(*idx);
-                if p.enabled {
-                    format!("光影: {}", short_pack_name(&p.display_name))
-                } else {
+                if !p.enabled {
                     "光影: 关闭（原版）".to_string()
+                } else if !p.parse_warnings.is_empty() {
+                    format!(
+                        "光影: {} [警告: {}]",
+                        short_pack_name(&p.display_name),
+                        p.parse_warnings.join(" / ")
+                    )
+                } else {
+                    format!("光影: {}", short_pack_name(&p.display_name))
                 }
             });
             if let Some(m) = msg {
@@ -1019,7 +1025,8 @@ pub(crate) fn draw(
             short_pack_name(&p.display_name)
         };
         let is_zh = pack_zh_flags[*idx];
-        let text_max = if is_zh { r.w - 58.0 * unit } else { r.w - 18.0 * unit };
+        let has_warn = p.enabled && !p.parse_warnings.is_empty();
+        let text_max = if is_zh || has_warn { r.w - 58.0 * unit } else { r.w - 18.0 * unit };
         text(
             &sname,
             r.x + 10.0 * unit,
@@ -1028,7 +1035,16 @@ pub(crate) fn draw(
             0.46,
             if sel { plain } else { [0.80, 0.86, 0.92] },
         );
-        if is_zh {
+        if has_warn {
+            let badge = Rect {
+                x: r.x + r.w - 40.0 * unit,
+                y: r.y + (r.h - 17.0 * unit) * 0.5,
+                w: 32.0 * unit,
+                h: 17.0 * unit,
+            };
+            push_rect(&mut shapes, badge, [0.38, 0.22, 0.06], 0.95);
+            text("警告", badge.x + 4.0 * unit, badge.y + badge.h * 0.5, badge.w - 6.0, 0.37, amber);
+        } else if is_zh {
             let badge = Rect {
                 x: r.x + r.w - 40.0 * unit,
                 y: r.y + (r.h - 17.0 * unit) * 0.5,
@@ -1478,8 +1494,15 @@ pub(crate) fn draw(
         );
     }
 
-    // Footer: hover option comment OR honest real-time pass compile status
-    push_outlined(&mut shapes, layout.footer, [0.036, 0.052, 0.078], 0.95, border_dim);
+    // Footer: hover option comment OR honest parse warnings + real GLSL extracted features & pass status
+    let has_parse_warn = active_pack.enabled && !active_pack.parse_warnings.is_empty();
+    push_outlined(
+        &mut shapes,
+        layout.footer,
+        if has_parse_warn { [0.16, 0.10, 0.04] } else { [0.036, 0.052, 0.078] },
+        0.96,
+        if has_parse_warn { amber } else { border_dim },
+    );
     let f_mid = layout.footer.y + layout.footer.h * 0.5;
     if let Some(comment) = hover_comment {
         text(
@@ -1490,19 +1513,34 @@ pub(crate) fn draw(
             0.42,
             plain,
         );
-    } else if let Some((ok_live, summary, statuses)) = runtime_summary {
-        let badge_col = if ok_live { emerald } else { amber };
-        let detail = statuses
-            .iter()
-            .map(|s| format!("{} [{}]: {}", s.pass_name, if s.ok { "OK" } else { "ERR" }, s.detail))
-            .collect::<Vec<_>>()
-            .join("   |   ");
+    } else if has_parse_warn {
+        let warn_str = active_pack.parse_warnings.join(" · ");
         text(
-            &format!("{summary}   ·   {detail}"),
+            &format!("警告：部分项未识别（已用中性基线，不回退BSL）：{warn_str}"),
             layout.footer.x + 12.0 * unit,
             f_mid,
             layout.footer.w - 24.0 * unit,
             0.40,
+            amber,
+        );
+    } else if let Some((ok_live, summary, statuses)) = runtime_summary {
+        let badge_col = if ok_live { emerald } else { amber };
+        let feats = if active_pack.parsed_features.is_empty() {
+            String::new()
+        } else {
+            format!("源码解析: {}   |   ", active_pack.parsed_features.iter().take(4).cloned().collect::<Vec<_>>().join(" · "))
+        };
+        let detail = statuses
+            .iter()
+            .map(|s| format!("{} [{}]", s.pass_name, if s.ok { "OK" } else { "ERR" }))
+            .collect::<Vec<_>>()
+            .join(" ");
+        text(
+            &format!("{feats}{summary} ({detail})"),
+            layout.footer.x + 12.0 * unit,
+            f_mid,
+            layout.footer.w - 24.0 * unit,
+            0.39,
             badge_col,
         );
     } else {

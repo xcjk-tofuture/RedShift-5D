@@ -2031,18 +2031,22 @@ fn classify_surface_impact(
     ];
     let mc_fog = [
         mc_pack.fog_density,
-        if mc_pack.cloud_shadows { 0.52 } else { 0.0 },
+        if mc_pack.cloud_shadows {
+            mc_pack.cloud_shadow_strength.clamp(0.15, 1.0) * 0.65
+        } else {
+            0.0
+        },
         mc_env_state.puddle_strength,
         mc_pack.shadow_softness,
     ];
     let mc_wonders = [
         if mc_pack.has_aurora {
-            mc_env_state.aurora_strength
+            mc_env_state.aurora_strength.max(0.75)
         } else {
             0.0
         },
         if mc_pack.has_milkyway {
-            mc_env_state.milkyway_strength
+            mc_env_state.milkyway_strength.max(0.82)
         } else {
             0.0
         },
@@ -2085,7 +2089,17 @@ fn classify_surface_impact(
         mc_wonders,
         mc_water,
         mc_atmos,
+        mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+        mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+        mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+        mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+        mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+        mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+        mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+        mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+        mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
     };
+    cam_uniform.apply_pack_optics(&mc_pack);
     cam_uniform.water.eye = _eye.extend(1.0).to_array();
 
     // Gather 3D VXL+HVA unit instances, textured GLB overrides, SHP parent anchors, health bars & 3D VFX
@@ -6718,6 +6732,17 @@ fn classify_surface_impact(
             } else {
                 None
             };
+            let is_infantry_shooter = frame
+                .object(ev.attacker_id)
+                .is_some_and(|e| e.category() == EntityCategory::Infantry);
+            let is_small_arms_name = wname_up.contains("AKM")
+                || wname_up.contains("PISTOL")
+                || wname_up.contains("MP5")
+                || wname_up.contains("M60")
+                || wname_up.contains("PARA")
+                || wname_up.contains("RIFLE")
+                || wname_up.contains("MAVERICK")
+                || wname_up.contains("SUBMACHINE");
             let wvfx = if let Some(shot) = gunner {
                 gunner_fx(shot)
             } else if is_electric {
@@ -6741,9 +6766,9 @@ fn classify_surface_impact(
                 WeaponVfxKind::Flak
             } else if is_gat_wpn {
                 WeaponVfxKind::Gattling
-            } else if sniper {
+            } else if sniper || is_small_arms_name {
                 WeaponVfxKind::SmallArms
-            } else if wpn.is_some_and(|w| w.damage >= 45)
+            } else if (!is_infantry_shooter && wpn.is_some_and(|w| w.damage >= 45))
                 || wname_up.contains("120MM")
                 || wname_up.contains("105MM")
                 || wname_up.contains("155MM")
@@ -7089,6 +7114,110 @@ fn classify_surface_impact(
     let project_port = |p| camera_3d::viewmodel_port_world(p, _eye, view_proj, aspect_vm, f32::INFINITY);
     let vm_muzzle_world = vm_muzzle_view.and_then(project_port);
     let vm_muzzle_alt_world = vm_muzzle_alt_view.and_then(project_port);
+
+    // First-person Viewmodel directional HDR muzzle flash (crisp star spikes + forward flame jet,
+    // compact core so it NEVER obstructs aiming, plus synchronized world dynamic flash light!)
+    let mut vm_fx_verts: Vec<FxVertex3D> = Vec::new();
+    if let Some(ref vm_in) = vm_input
+        && vm_in.firing_age_secs >= 0.0
+    {
+        let vk = vm_in.type_key;
+        let is_silent_or_melee = matches!(
+            vk,
+            "DOG" | "ADOG" | "BRUTE" | "BRUT" | "TERROR" | "DRON" | "SPY" | "ENGI"
+                | "ENGINEER" | "SENGINEER" | "YENGINEER" | "YURI" | "YURIPR" | "PTROOP"
+                | "BORIS_AIRSTRIKE" | "MIND" | "DLPH" | "CAOS"
+        );
+        if !is_silent_or_melee {
+            let is_heavy = matches!(
+                vk,
+                "HTNK" | "MTNK" | "APOC" | "LTNK" | "TNKD" | "DEST" | "CDEST"
+                    | "UTNK" | "SCHD" | "XCOMET" | "V3" | "DRED" | "DREAD" | "VLAD"
+            );
+            let flash_dur = if is_heavy { 0.125 } else { 0.078 };
+            if vm_in.firing_age_secs < flash_dur {
+                let active_vm_tip = if vm_in.shot_parity {
+                    vm_muzzle_alt_view.or(vm_muzzle_view)
+                } else {
+                    vm_muzzle_view
+                };
+                if let Some(tip) = active_vm_tip {
+                    let frac = (1.0 - vm_in.firing_age_secs / flash_dur).clamp(0.0, 1.0);
+                    let intensity = frac * frac;
+                    let (outer_rgb, core_rgb) = match vk {
+                        "TTNK" | "SHK" => ([0.32, 0.78, 1.0], [0.90, 0.98, 1.0]),
+                        "SREF" | "DISK" => ([0.62, 0.90, 1.0], [1.0, 1.0, 1.0]),
+                        "DESO" | "VIRUS" => ([0.34, 1.0, 0.42], [0.88, 1.0, 0.82]),
+                        "CLEG" | "CCOMAND" => ([0.44, 0.88, 1.0], [0.95, 1.0, 1.0]),
+                        _ => ([1.0, 0.64, 0.16], [1.0, 0.96, 0.82]),
+                    };
+                    let scale = if is_heavy { 0.24 } else { 0.115 } * (0.68 + 0.48 * intensity);
+                    let roll = (state.match_state.input.camera_3d.fps_shot_count as f32) * 1.17;
+                    let spikes = if is_heavy { 6.0 } else { 4.0 };
+                    let vm_right = Vec3::X;
+                    let vm_up = Vec3::Y;
+                    let vm_fwd = Vec3::NEG_Z;
+                    let flash_pos = tip + vm_fwd * if is_heavy { 0.08 } else { 0.045 };
+                    // 1) Crisp star-burst spikes perpendicular to barrel (zero oversized round blob!)
+                    push_muzzle_star(
+                        &mut vm_fx_verts,
+                        flash_pos,
+                        scale * 1.18,
+                        vm_right,
+                        vm_up,
+                        [outer_rgb[0], outer_rgb[1], outer_rgb[2], (0.94 * intensity).clamp(0.0, 1.0)],
+                        roll,
+                        spikes,
+                    );
+                    push_muzzle_star(
+                        &mut vm_fx_verts,
+                        flash_pos,
+                        scale * 0.56,
+                        vm_right,
+                        vm_up,
+                        [core_rgb[0], core_rgb[1], core_rgb[2], (0.98 * intensity).clamp(0.0, 1.0)],
+                        roll + 0.52,
+                        spikes,
+                    );
+                    // 2) Punchy forward flame jets bursting along barrel axis (-Z)
+                    let jet_len = if is_heavy { 0.46 } else { 0.22 } * (0.60 + 0.55 * intensity);
+                    let jet_w = if is_heavy { 0.055 } else { 0.026 } * (0.70 + 0.35 * intensity);
+                    push_tapered_streak(
+                        &mut vm_fx_verts,
+                        tip,
+                        tip + vm_fwd * jet_len,
+                        Vec3::Y,
+                        jet_w,
+                        [outer_rgb[0], outer_rgb[1], outer_rgb[2], (0.88 * intensity).clamp(0.0, 1.0)],
+                    );
+                    push_tapered_streak(
+                        &mut vm_fx_verts,
+                        tip,
+                        tip + vm_fwd * (jet_len * 0.62),
+                        Vec3::X,
+                        jet_w * 0.62,
+                        [core_rgb[0], core_rgb[1], core_rgb[2], (0.95 * intensity).clamp(0.0, 1.0)],
+                    );
+                    // 3) Synchronized world-space dynamic muzzle illumination on nearby ground/walls/tanks!
+                    let world_tip = if vm_in.shot_parity {
+                        vm_muzzle_alt_world.or(vm_muzzle_world)
+                    } else {
+                        vm_muzzle_world
+                    }
+                    .unwrap_or(_eye + cam_forward * 0.85);
+                    cam_uniform.combat.add(
+                        shadow_focus.0,
+                        world_tip,
+                        world_tip + cam_forward * 0.6,
+                        outer_rgb,
+                        if is_heavy { 9.5 } else { 5.2 },
+                        if is_heavy { 1.65 } else { 0.95 } * intensity,
+                    );
+                }
+            }
+        }
+    }
+    world_3d.set_viewmodel_fx_add_verts(vm_fx_verts);
 
     let pilot_ports = vm_muzzle_world.map(|p| (p, vm_muzzle_alt_world, None))
         .or_else(|| unit_muzzle_tips.get(&pilot?).copied());

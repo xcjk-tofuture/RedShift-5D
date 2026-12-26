@@ -54,6 +54,7 @@ pub struct IrisRuntime {
     fallback_zero_view: wgpu::TextureView,
     fallback_depth_view: wgpu::TextureView,
     fallback_noise_view: wgpu::TextureView,
+    pack_noise_view: Option<wgpu::TextureView>,
     composite_pipeline: Option<CompiledPipeline>,
     final_pipeline: Option<CompiledPipeline>,
     ping_pong: Option<PingPongTargets>,
@@ -174,6 +175,7 @@ impl IrisRuntime {
             fallback_zero_view,
             fallback_depth_view,
             fallback_noise_view,
+            pack_noise_view: None,
             composite_pipeline: None,
             final_pipeline: None,
             ping_pong: None,
@@ -183,19 +185,28 @@ impl IrisRuntime {
 
     pub fn clear(&mut self) {
         self.active_key = None;
+        self.pack_noise_view = None;
         self.composite_pipeline = None;
         self.final_pipeline = None;
         self.statuses.clear();
     }
 
     /// Compile and cache the active pack's real `composite*` and `final` passes
-    /// whenever the pack id or active profile/options revision changes.
-    pub fn ensure_compiled(&mut self, device: &wgpu::Device, pack: &IrisPack, revision: &str) {
+    /// (and upload the pack's own embedded `noise.png` if present) whenever the pack
+    /// id or active profile/options revision changes.
+    pub fn ensure_compiled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pack: &IrisPack,
+        revision: &str,
+    ) {
         let key = (pack.id.clone(), revision.to_string());
         if self.active_key.as_ref() == Some(&key) {
             return;
         }
         self.active_key = Some(key);
+        self.pack_noise_view = upload_pack_noise_png(device, queue, pack);
         self.composite_pipeline = None;
         self.final_pipeline = None;
         self.statuses.clear();
@@ -408,7 +419,7 @@ impl IrisRuntime {
                         // `colortex7` is commonly used for auto-exposure (`inversesqrt(1.0) = 1.0`).
                         &self.fallback_depth_view
                     } else if tex_name.contains("noise") {
-                        &self.fallback_noise_view
+                        self.pack_noise_view.as_ref().unwrap_or(&self.fallback_noise_view)
                     } else if has_colortex0
                         && let Some(cidx) = tex_name
                             .strip_prefix("colortex")
@@ -495,7 +506,7 @@ impl IrisRuntime {
             let view = if tex_name.starts_with("depth") {
                 &self.fallback_depth_view
             } else if tex_name.contains("noise") {
-                &self.fallback_noise_view
+                self.pack_noise_view.as_ref().unwrap_or(&self.fallback_noise_view)
             } else if ran_composite
                 && let Some(pp) = self.ping_pong.as_ref()
                 && let Some(cidx) = tex_name
@@ -719,6 +730,53 @@ fn build_matching_vs_wgsl(inputs: &[(u32, String, String)]) -> String {
     s
 }
 
+fn upload_pack_noise_png(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pack: &IrisPack,
+) -> Option<wgpu::TextureView> {
+    let png_bytes = pack.noise_texture_png()?;
+    let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        return None;
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("iris_pack_embedded_noisetex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        img.as_raw(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
 fn short_err(s: &str) -> String {
     let one_line = s.replace('\n', " ");
     if one_line.chars().count() > 88 {
@@ -821,7 +879,7 @@ mod tests {
                 continue;
             }
             let pack = IrisPack::load_zip(&p).expect("load pack");
-            rt.ensure_compiled(device, &pack, "probe");
+            rt.ensure_compiled(device, queue, &pack, "probe");
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             let ran = rt.execute_chain(device, queue, &mut enc, &scene_view, &dst_view, (0, 0, w, h), &uniforms);
             let mut mean = [0.0f64; 3];
