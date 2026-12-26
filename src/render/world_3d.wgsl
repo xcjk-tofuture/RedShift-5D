@@ -33,7 +33,7 @@ struct Camera3DUniform {
     mc_sky: vec4<f32>, // x = time_of_day_hours, y = daylight, z = twilight, w = pack_style_id
     mc_sun_pos: vec4<f32>, // xyz = true solar dir (negative y at night), w = sun_elevation
     mc_light_col: vec4<f32>, // rgb = active key light color (sun/moon), w = key light strength
-    mc_fog: vec4<f32>, // x = fog_density, y = water_clarity, z = puddle_strength, w = wetness_ripple
+    mc_fog: vec4<f32>, // x = fog_density, y = cloud_shadows_strength, z = puddle_strength, w = shadow_softness
     mc_wonders: vec4<f32>, // x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
     mc_water: vec4<f32>,   // x = wave_freq, y = wave_amp, z = wave_speed, w = caustics
     mc_atmos: vec4<f32>,   // x = cloud_height, y = cloud_speed, z = star_brightness, w = night_brightness
@@ -440,54 +440,97 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     let flash = cam.mc_fx.z;
     let night_vis = clamp(1.0 - daylight * 1.05 - twilight * 0.35, 0.0, 1.0);
 
-    // Pack-specific sky palettes (dramatically distinct across BSL / Complementary / Sildur's / SEUS)
+    // Pack-specific sky palettes, Rayleigh height exponents, ozone bands & Mie scattering
+    // Style codes: 1=BSL, 2=Complementary, 3=Sildur/SDV, 4=SEUS/Bliss, 5=Photon, 6=Solas, 7=MakeUp
     var day_zen = vec3<f32>(0.16, 0.44, 0.86);
-    var day_hor = vec3<f32>(0.74, 0.87, 0.97);
+    var day_hor = vec3<f32>(0.76, 0.88, 0.96);
     var dusk_zen = vec3<f32>(0.16, 0.22, 0.48);
-    var dusk_hor = vec3<f32>(1.00, 0.56, 0.28);
+    var dusk_hor = vec3<f32>(1.00, 0.58, 0.30);
     var dusk_anti = vec3<f32>(0.48, 0.36, 0.62);
     let night_lift = max(cam.mc_atmos.w, 0.35);
     var night_zen = vec3<f32>(0.036, 0.056, 0.118) * night_lift;
     var night_hor = vec3<f32>(0.095, 0.145, 0.255) * night_lift;
+    var rayleigh_pow = 0.54;
+    var mie_exp = 5.5;
+    var mie_gain = 0.30;
+    var ozone_col = vec3<f32>(0.0);
     if pack_id > 1.5 && pack_id < 2.5 {
-        // Complementary: crisp electric sapphire sky & crystal turquoise horizon
-        day_zen = vec3<f32>(0.06, 0.34, 0.92);
-        day_hor = vec3<f32>(0.54, 0.88, 1.00);
-        dusk_zen = vec3<f32>(0.09, 0.18, 0.52);
-        dusk_hor = vec3<f32>(1.00, 0.64, 0.34);
-        dusk_anti = vec3<f32>(0.26, 0.42, 0.68);
-        night_zen = vec3<f32>(0.028, 0.054, 0.125) * night_lift;
-        night_hor = vec3<f32>(0.088, 0.165, 0.295) * night_lift;
+        // 2 = Complementary: crisp electric sapphire zenith & crystal turquoise horizon, tight clean Mie
+        day_zen = vec3<f32>(0.04, 0.30, 0.94);
+        day_hor = vec3<f32>(0.48, 0.88, 1.00);
+        dusk_zen = vec3<f32>(0.07, 0.16, 0.54);
+        dusk_hor = vec3<f32>(1.00, 0.66, 0.32);
+        dusk_anti = vec3<f32>(0.22, 0.44, 0.72);
+        night_zen = vec3<f32>(0.024, 0.052, 0.135) * night_lift;
+        night_hor = vec3<f32>(0.082, 0.175, 0.320) * night_lift;
+        rayleigh_pow = 0.46;
+        mie_exp = 8.5;
+        mie_gain = 0.22;
     } else if pack_id > 2.5 && pack_id < 3.5 {
-        // Sildur's Vibrant: vivid tropical sky + rich golden-crimson sunset (never neon purple)
-        day_zen = vec3<f32>(0.10, 0.44, 0.90);
-        day_hor = vec3<f32>(0.92, 0.88, 0.78);
-        dusk_zen = vec3<f32>(0.16, 0.14, 0.36);
-        dusk_hor = vec3<f32>(1.00, 0.46, 0.20);
-        dusk_anti = vec3<f32>(0.44, 0.26, 0.40);
-        night_zen = vec3<f32>(0.038, 0.044, 0.115) * night_lift;
-        night_hor = vec3<f32>(0.11, 0.11, 0.24) * night_lift;
+        // 3 = Sildur's Vibrant / SuperDuper: blazing golden-warm horizon, huge broad Mie sun scatter
+        day_zen = vec3<f32>(0.09, 0.44, 0.92);
+        day_hor = vec3<f32>(0.96, 0.88, 0.72);
+        dusk_zen = vec3<f32>(0.18, 0.12, 0.34);
+        dusk_hor = vec3<f32>(1.00, 0.42, 0.14);
+        dusk_anti = vec3<f32>(0.50, 0.24, 0.38);
+        night_zen = vec3<f32>(0.040, 0.042, 0.118) * night_lift;
+        night_hor = vec3<f32>(0.12, 0.10, 0.24) * night_lift;
+        rayleigh_pow = 0.62;
+        mie_exp = 3.2;
+        mie_gain = 0.48;
     } else if pack_id > 3.5 && pack_id < 4.5 {
-        // SEUS Renewed v1.0.1: moody cinematic cool steel-blue (readable clouds even in rainy night)
-        day_zen = vec3<f32>(0.12, 0.30, 0.62);
-        day_hor = vec3<f32>(0.62, 0.74, 0.86);
-        dusk_zen = vec3<f32>(0.10, 0.14, 0.28);
-        dusk_hor = vec3<f32>(0.90, 0.48, 0.28);
-        dusk_anti = vec3<f32>(0.24, 0.26, 0.40);
-        night_zen = vec3<f32>(0.036, 0.056, 0.112) * night_lift;
-        night_hor = vec3<f32>(0.085, 0.125, 0.205) * night_lift;
-    } else if pack_id > 4.5 {
-        // Photon v1.2 (sixthsurge): semi-realistic crisp cerulean atmosphere & soft golden sunset
-        day_zen = vec3<f32>(0.11, 0.39, 0.84);
-        day_hor = vec3<f32>(0.76, 0.88, 0.99);
-        dusk_zen = vec3<f32>(0.12, 0.19, 0.46);
-        dusk_hor = vec3<f32>(1.00, 0.62, 0.32);
-        dusk_anti = vec3<f32>(0.34, 0.38, 0.62);
-        night_zen = vec3<f32>(0.030, 0.050, 0.115) * night_lift;
-        night_hor = vec3<f32>(0.086, 0.145, 0.260) * night_lift;
+        // 4 = SEUS Renewed / Bliss: moody cinematic steel-slate Rayleigh + atmospheric horizon mist
+        day_zen = vec3<f32>(0.11, 0.28, 0.58);
+        day_hor = vec3<f32>(0.64, 0.73, 0.83);
+        dusk_zen = vec3<f32>(0.09, 0.13, 0.26);
+        dusk_hor = vec3<f32>(0.88, 0.46, 0.26);
+        dusk_anti = vec3<f32>(0.22, 0.25, 0.38);
+        night_zen = vec3<f32>(0.032, 0.050, 0.102) * night_lift;
+        night_hor = vec3<f32>(0.082, 0.118, 0.190) * night_lift;
+        rayleigh_pow = 0.48;
+        mie_exp = 4.2;
+        mie_gain = 0.38;
+    } else if pack_id > 4.5 && pack_id < 5.5 {
+        // 5 = Photon: physical Rayleigh-ozone cerulean dome with violet-cyan upper ozone scatter
+        day_zen = vec3<f32>(0.08, 0.36, 0.86);
+        day_hor = vec3<f32>(0.78, 0.90, 1.00);
+        dusk_zen = vec3<f32>(0.10, 0.18, 0.48);
+        dusk_hor = vec3<f32>(1.00, 0.60, 0.28);
+        dusk_anti = vec3<f32>(0.32, 0.36, 0.68);
+        night_zen = vec3<f32>(0.026, 0.048, 0.118) * night_lift;
+        night_hor = vec3<f32>(0.082, 0.142, 0.265) * night_lift;
+        rayleigh_pow = 0.50;
+        mie_exp = 6.8;
+        mie_gain = 0.34;
+        ozone_col = vec3<f32>(0.16, 0.12, 0.34) * (0.25 + 0.75 * twilight);
+    } else if pack_id > 5.5 && pack_id < 6.5 {
+        // 6 = Solas: rich ethereal fantasy cyan-indigo sky & radiant rose-gold dusk scatter
+        day_zen = vec3<f32>(0.06, 0.26, 0.74);
+        day_hor = vec3<f32>(0.58, 0.86, 0.96);
+        dusk_zen = vec3<f32>(0.14, 0.12, 0.42);
+        dusk_hor = vec3<f32>(1.00, 0.48, 0.42);
+        dusk_anti = vec3<f32>(0.24, 0.44, 0.66);
+        night_zen = vec3<f32>(0.028, 0.036, 0.128) * night_lift;
+        night_hor = vec3<f32>(0.095, 0.145, 0.310) * night_lift;
+        rayleigh_pow = 0.56;
+        mie_exp = 4.6;
+        mie_gain = 0.44;
+        ozone_col = vec3<f32>(0.26, 0.14, 0.42) * (0.35 + 0.65 * twilight);
+    } else if pack_id > 6.5 {
+        // 7 = MakeUp-UltraFast: ultra-clean crisp high-visibility bright sky, minimal haze
+        day_zen = vec3<f32>(0.18, 0.52, 0.96);
+        day_hor = vec3<f32>(0.76, 0.92, 1.00);
+        dusk_zen = vec3<f32>(0.18, 0.26, 0.56);
+        dusk_hor = vec3<f32>(1.00, 0.68, 0.38);
+        dusk_anti = vec3<f32>(0.38, 0.46, 0.66);
+        night_zen = vec3<f32>(0.042, 0.068, 0.145) * night_lift;
+        night_hor = vec3<f32>(0.105, 0.160, 0.275) * night_lift;
+        rayleigh_pow = 0.42;
+        mie_exp = 10.0;
+        mie_gain = 0.18;
     }
 
-    let day_sky = mix(day_hor, day_zen, pow(height, 0.54));
+    let day_sky = mix(day_hor, day_zen, pow(height, rayleigh_pow));
     let sun_az_factor = pow(max(dot(normalize(vec3<f32>(ray.x, 0.0, ray.z) + vec3<f32>(0.0001, 0.0, 0.0)), normalize(vec3<f32>(true_sun.x, 0.0, true_sun.z) + vec3<f32>(0.0001, 0.0, 0.0))), 0.0), 2.2);
     let dusk_band = mix(dusk_anti, dusk_hor, sun_az_factor);
     let dusk_sky = mix(dusk_band, dusk_zen, pow(height, 0.48));
@@ -496,21 +539,54 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     var sky = select(mix(night_sky, day_sky, daylight), vec3<f32>(0.012, 0.015, 0.036), lunar);
     if !lunar {
         sky = mix(sky, dusk_sky, twilight * 0.86);
-        // Mie golden-orange scatter lobe around low sun
-        let mie = pow(sun_dot, 5.5) * (0.30 + twilight * 0.58) * max(1.0 - rain_dim * 1.4, 0.0);
-        sky += mix(vec3<f32>(1.0, 0.90, 0.72), vec3<f32>(1.0, 0.46, 0.16), twilight) * mie * clamp(daylight + twilight, 0.0, 1.0);
+        // Pack-distinct Ozone band (Photon / Solas upper-atmosphere scattering)
+        let ozone_band = exp(-pow((height - 0.22) * 4.5, 2.0)) * (1.0 - sun_az_factor * 0.55);
+        sky += ozone_col * ozone_band * max(1.0 - rain_dim * 1.4, 0.0);
+        // Pack-distinct Mie forward scattering lobe around sun
+        let mie = pow(sun_dot, mie_exp) * (mie_gain + twilight * 0.62) * max(1.0 - rain_dim * 1.4, 0.0);
+        let mie_col = mix(vec3<f32>(1.0, 0.90, 0.72), vec3<f32>(1.0, 0.44, 0.14), twilight);
+        sky += mie_col * mie * clamp(daylight + twilight, 0.0, 1.0);
         // Overcast storm sky darkening (keep moody deep-slate readability at night, never pitch black)
         let storm_base = mix(vec3<f32>(0.065, 0.095, 0.165), vec3<f32>(0.26, 0.32, 0.42), daylight);
         sky = mix(sky, storm_base * (0.68 + 0.32 * (1.0 - height)), rain_dim * 0.86);
     }
 
-    // Crisp shaderpack Sun disc + layered corona
+    // Pack-distinct Sun disc & solar corona geometry!
     if !lunar && cam.mc_sun_pos.w > -0.10 {
         let sun_vis = smoothstep(-0.08, 0.04, cam.mc_sun_pos.w) * max(1.0 - rain_dim * 1.55, 0.0);
-        let sun_tint = mix(vec3<f32>(1.0, 0.56, 0.24), vec3<f32>(1.0, 0.96, 0.86), daylight);
-        let halo = (0.18 * pow(sun_dot, 12.0) + 0.42 * pow(sun_dot, 78.0)) * sun_vis;
-        let disc = smoothstep(0.99915, 0.99965, sun_dot) * sun_vis * 2.1;
-        sky += sun_tint * (halo + disc);
+        let sun_tint = mix(vec3<f32>(1.0, 0.54, 0.22), vec3<f32>(1.0, 0.96, 0.86), daylight);
+        if pack_id > 1.5 && pack_id < 2.5 {
+            // Complementary: crisp stylized square-framed solar disc + tight bright halo
+            let up_ref = vec3<f32>(0.0, 1.0, 0.0);
+            let s_r = normalize(cross(up_ref, true_sun));
+            let s_u = cross(true_sun, s_r);
+            let sx = abs(dot(ray, s_r));
+            let sy = abs(dot(ray, s_u));
+            let sq_d = max(sx, sy);
+            let sq_disc = select(0.0, 1.0 - smoothstep(0.028, 0.036, sq_d), sun_dot > 0.5) * 2.4;
+            let halo = (0.14 * pow(sun_dot, 18.0) + 0.38 * pow(sun_dot, 96.0)) * sun_vis;
+            sky += sun_tint * (halo + sq_disc * sun_vis);
+        } else if pack_id > 2.5 && pack_id < 3.5 {
+            // Sildur's Vibrant: huge radiant fiery corona + blazing sun
+            let halo = (0.34 * pow(sun_dot, 7.0) + 0.62 * pow(sun_dot, 42.0)) * sun_vis;
+            let disc = smoothstep(0.9986, 0.9994, sun_dot) * sun_vis * 2.6;
+            sky += sun_tint * (halo + disc);
+        } else if pack_id > 3.5 && pack_id < 4.5 {
+            // SEUS / Bliss: tight physical high-HDR solar disc with disciplined atmospheric aureole
+            let halo = (0.16 * pow(sun_dot, 16.0) + 0.34 * pow(sun_dot, 110.0)) * sun_vis;
+            let disc = smoothstep(0.99945, 0.99980, sun_dot) * sun_vis * 2.9;
+            sky += sun_tint * (halo + disc);
+        } else if pack_id > 5.5 && pack_id < 6.5 {
+            // Solas: radiant ethereal twin-ring solar glow
+            let halo = (0.28 * pow(sun_dot, 9.0) + 0.50 * pow(sun_dot, 54.0)) * sun_vis;
+            let disc = smoothstep(0.9990, 0.9996, sun_dot) * sun_vis * 2.4;
+            sky += mix(sun_tint, vec3<f32>(1.0, 0.86, 0.92), 0.18) * (halo + disc);
+        } else {
+            // BSL / Photon / MakeUp
+            let halo = (0.18 * pow(sun_dot, 12.0) + 0.42 * pow(sun_dot, 78.0)) * sun_vis;
+            let disc = smoothstep(0.99915, 0.99965, sun_dot) * sun_vis * 2.1;
+            sky += sun_tint * (halo + disc);
+        }
     }
 
     // Strictly gate night-sky wonders to true darkness (never bleed into dusk or sunrise!)
@@ -581,40 +657,153 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         );
 
         let thresh = 1.0 - coverage * 0.86;
-        let base_n = sky_cloud_fbm(uv);
-        let detail_n = sky_fbm(uv * 3.1 - wind * 1.4);
-        let raw_shape = base_n * 0.82 + detail_n * 0.18;
-        let density = smoothstep(thresh, thresh + 0.22, raw_shape);
-        let thick = smoothstep(thresh + 0.04, thresh + 0.42, raw_shape);
-
+        let sun_xz = normalize(active_light.xz + vec2<f32>(0.0001, 0.0));
         var cloud_col = c_bot;
         var cloud_alpha = 0.0;
-        if density > 0.003 {
-            // 4-tap directional self-shadowing toward Sun/Moon (gives rich 3D volumetric thickness)
-            let sun_xz = normalize(active_light.xz + vec2<f32>(0.0001, 0.0));
-            let s1 = smoothstep(thresh, thresh + 0.26, sky_cloud_fbm(uv + sun_xz * 0.08));
-            let s2 = smoothstep(thresh, thresh + 0.26, sky_cloud_fbm(uv + sun_xz * 0.20));
-            let s3 = smoothstep(thresh, thresh + 0.28, sky_cloud_fbm(uv + sun_xz * 0.38));
-            let s4 = smoothstep(thresh, thresh + 0.30, sky_cloud_fbm(uv + sun_xz * 0.62));
-            let opt_depth = s1 * 0.42 + s2 * 0.48 + s3 * 0.45 + s4 * 0.35;
-            let beer = exp(-opt_depth * 1.35);
-            // Analytic 3D puff slope highlights along sun direction
-            let d_sun = sky_cloud_fbm(uv + sun_xz * 0.055) - base_n;
-            let billow_lit = clamp(0.55 - d_sun * 2.6 + (1.0 - thick) * 0.22, 0.0, 1.0);
-            let lit_w = clamp(beer * 0.68 + billow_lit * 0.38, 0.0, 1.0);
-            let powder = 1.0 - 0.38 * exp(-density * 2.8);
-            cloud_col = mix(c_bot, c_top, lit_w) * (0.86 + 0.20 * powder);
-            // Crisp golden/silver forward-scattered rim around thin cloud edges
-            let edge_rim = (1.0 - thick * 0.65) * beer;
-            cloud_col += silver_tint * clamp(hg * 0.24, 0.0, 0.72) * edge_rim * (1.0 - rain_dim * 0.78);
-            // Subtle storm cloud belly lightning glow
-            cloud_col += vec3<f32>(0.68, 0.84, 1.0) * flash * (0.35 + 0.45 * thick) * rain_dim;
-            cloud_alpha = clamp(density * (0.84 + 0.14 * thick), 0.0, 0.94);
+        var cirrus = 0.0;
+
+        if pack_id > 1.5 && pack_id < 2.5 {
+            // 2 = Complementary: Iconic 3D sculpted blocky/beveled volumetric cloud slabs!
+            let grid_s = 3.2;
+            let cell_p = uv * grid_s;
+            let cell_id = floor(cell_p);
+            let cell_f = fract(cell_p);
+            let macro_n = sky_cloud_fbm(cell_id / grid_s);
+            let in_slab = step(thresh + 0.03, macro_n);
+            let bevel = smoothstep(0.0, 0.10, cell_f.x) * smoothstep(0.0, 0.10, 1.0 - cell_f.x)
+                      * smoothstep(0.0, 0.10, cell_f.y) * smoothstep(0.0, 0.10, 1.0 - cell_f.y);
+            // Check sunlit neighbor cell to create crisp 3D illuminated side facets!
+            let sun_n = sky_cloud_fbm((cell_id + sign(sun_xz)) / grid_s);
+            let side_lit = step(sun_n, thresh + 0.03);
+            let top_lit = clamp(0.68 + 0.28 * side_lit + 0.10 * bevel, 0.0, 1.0);
+            let slab_d = in_slab * (0.86 + 0.14 * bevel);
+            if slab_d > 0.01 {
+                cloud_col = mix(c_bot * vec3<f32>(0.92, 1.02, 1.12), c_top * 1.04, top_lit);
+                cloud_col += silver_tint * clamp(hg * 0.18, 0.0, 0.45) * (1.0 - bevel * 0.5) * (1.0 - rain_dim * 0.7);
+                cloud_alpha = clamp(slab_d * 0.90, 0.0, 0.92);
+            }
+            cirrus = smoothstep(0.70, 0.92, sky_fbm(uv * 2.4 + wind * 0.5)) * 0.08 * (1.0 - rain_dim) * (1.0 - cloud_alpha);
+        } else if pack_id > 2.5 && pack_id < 3.5 {
+            // 3 = Sildur's Vibrant / SDV: dramatic wind-stretched stratocumulus ribbons with fiery undersides!
+            let stretch_uv = vec2<f32>(uv.x * 0.62 + uv.y * 0.18, uv.y * 1.75 - uv.x * 0.25);
+            let base_n = sky_cloud_fbm(stretch_uv);
+            let detail_n = sky_fbm(stretch_uv * 3.4 - wind * 1.8);
+            let raw_shape = base_n * 0.76 + detail_n * 0.24;
+            let density = smoothstep(thresh, thresh + 0.18, raw_shape);
+            let thick = smoothstep(thresh + 0.05, thresh + 0.36, raw_shape);
+            if density > 0.003 {
+                let s1 = smoothstep(thresh, thresh + 0.22, sky_cloud_fbm(stretch_uv + sun_xz * 0.12));
+                let s2 = smoothstep(thresh, thresh + 0.24, sky_cloud_fbm(stretch_uv + sun_xz * 0.30));
+                let beer = exp(-(s1 * 0.55 + s2 * 0.65) * 1.15);
+                let warm_bot = mix(c_bot, vec3<f32>(0.96, 0.44, 0.22), twilight * 0.72);
+                cloud_col = mix(warm_bot, c_top * vec3<f32>(1.06, 1.00, 0.92), clamp(beer * 0.78 + (1.0 - thick) * 0.22, 0.0, 1.0));
+                cloud_col += silver_tint * clamp(hg * 0.36, 0.0, 0.92) * (1.0 - thick * 0.55) * (1.0 - rain_dim * 0.75);
+                cloud_alpha = clamp(density * (0.86 + 0.12 * thick), 0.0, 0.94);
+            }
+            cirrus = smoothstep(0.62, 0.90, sky_fbm(stretch_uv * 2.2 + wind * 0.6)) * 0.14 * (1.0 - rain_dim) * (1.0 - cloud_alpha);
+        } else if pack_id > 3.5 && pack_id < 4.5 {
+            // 4 = SEUS Renewed / Bliss: towering thick multi-layer Beer-Lambert cumulonimbus + heavy dark bellies!
+            let low_uv = uv * 0.85;
+            let base_n = sky_cloud_fbm(low_uv);
+            let billow = abs(sky_fbm(low_uv * 2.4 + vec2<f32>(2.1, -1.7)) * 2.0 - 1.0);
+            let raw_shape = base_n * 0.78 + (1.0 - billow) * 0.22;
+            let density = smoothstep(thresh - 0.04, thresh + 0.20, raw_shape);
+            let thick = smoothstep(thresh + 0.02, thresh + 0.46, raw_shape);
+            if density > 0.003 {
+                let s1 = smoothstep(thresh, thresh + 0.24, sky_cloud_fbm(low_uv + sun_xz * 0.10));
+                let s2 = smoothstep(thresh, thresh + 0.26, sky_cloud_fbm(low_uv + sun_xz * 0.26));
+                let s3 = smoothstep(thresh, thresh + 0.28, sky_cloud_fbm(low_uv + sun_xz * 0.48));
+                let s4 = smoothstep(thresh, thresh + 0.30, sky_cloud_fbm(low_uv + sun_xz * 0.76));
+                let opt_depth = s1 * 0.50 + s2 * 0.58 + s3 * 0.54 + s4 * 0.44;
+                let beer = exp(-opt_depth * 1.75);
+                let powder = 1.0 - 0.58 * exp(-density * 3.4);
+                let deep_bot = c_bot * 0.72;
+                cloud_col = mix(deep_bot, c_top * 0.98, clamp(beer * 0.82, 0.0, 1.0)) * (0.82 + 0.30 * powder);
+                cloud_col += silver_tint * clamp(hg * 0.28, 0.0, 0.76) * (1.0 - thick * 0.72) * beer * (1.0 - rain_dim * 0.75);
+                cloud_col += vec3<f32>(0.68, 0.84, 1.0) * flash * (0.40 + 0.50 * thick) * rain_dim;
+                cloud_alpha = clamp(density * (0.90 + 0.10 * thick), 0.0, 0.96);
+            }
+            cirrus = smoothstep(0.64, 0.90, sky_fbm(uv * 1.9 + wind * 0.35)) * 0.12 * (1.0 - rain_dim) * (1.0 - cloud_alpha);
+        } else if pack_id > 4.5 && pack_id < 5.5 {
+            // 5 = Photon: crisp puffy mid-altitude cumulus + prominent dual-layer high wispy cirrus!
+            let base_n = sky_cloud_fbm(uv * 1.12);
+            let detail_n = sky_fbm(uv * 3.8 - wind * 1.5);
+            let raw_shape = base_n * 0.80 + detail_n * 0.20;
+            let density = smoothstep(thresh + 0.02, thresh + 0.19, raw_shape);
+            let thick = smoothstep(thresh + 0.06, thresh + 0.38, raw_shape);
+            if density > 0.003 {
+                let s1 = smoothstep(thresh, thresh + 0.24, sky_cloud_fbm(uv * 1.12 + sun_xz * 0.08));
+                let s2 = smoothstep(thresh, thresh + 0.26, sky_cloud_fbm(uv * 1.12 + sun_xz * 0.22));
+                let s3 = smoothstep(thresh, thresh + 0.28, sky_cloud_fbm(uv * 1.12 + sun_xz * 0.42));
+                let beer = exp(-(s1 * 0.45 + s2 * 0.50 + s3 * 0.45) * 1.45);
+                let d_sun = sky_cloud_fbm(uv * 1.12 + sun_xz * 0.05) - base_n;
+                let billow_lit = clamp(0.58 - d_sun * 3.1 + (1.0 - thick) * 0.24, 0.0, 1.0);
+                cloud_col = mix(c_bot * vec3<f32>(0.88, 0.94, 1.08), c_top * 1.05, clamp(beer * 0.65 + billow_lit * 0.40, 0.0, 1.0));
+                // Strong physical forward Henyey-Greenstein silver lining
+                cloud_col += silver_tint * clamp(hg * 0.42, 0.0, 1.05) * (1.0 - thick * 0.62) * beer * (1.0 - rain_dim * 0.78);
+                cloud_alpha = clamp(density * (0.82 + 0.16 * thick), 0.0, 0.94);
+            }
+            // Prominent high-altitude streaked cirrus veil (Photon signature!)
+            let c_uv = vec2<f32>(ray.xz.x * 1.35 + ray.xz.y * 0.65, ray.xz.y * 2.85 - ray.xz.x * 0.55) * dome_t + wind * 0.45;
+            cirrus = smoothstep(0.50, 0.84, sky_fbm(c_uv)) * 0.34 * (1.0 - rain_dim) * (1.0 - cloud_alpha * 0.85);
+        } else if pack_id > 5.5 && pack_id < 6.5 {
+            // 6 = Solas: luminous ethereal multi-band backlit clouds with vivid rose/cyan rim scatter!
+            let base_n = sky_cloud_fbm(uv * 0.95);
+            let wisp_n = sky_fbm(uv * 2.8 + vec2<f32>(wind.x * 1.6, -wind.y * 1.2));
+            let raw_shape = base_n * 0.74 + wisp_n * 0.26;
+            let density = smoothstep(thresh, thresh + 0.24, raw_shape);
+            let thick = smoothstep(thresh + 0.06, thresh + 0.44, raw_shape);
+            if density > 0.003 {
+                let s1 = smoothstep(thresh, thresh + 0.25, sky_cloud_fbm(uv * 0.95 + sun_xz * 0.11));
+                let s2 = smoothstep(thresh, thresh + 0.28, sky_cloud_fbm(uv * 0.95 + sun_xz * 0.30));
+                let beer = exp(-(s1 * 0.48 + s2 * 0.52) * 1.30);
+                let solas_bot = mix(c_bot * vec3<f32>(0.85, 0.92, 1.18), vec3<f32>(0.36, 0.20, 0.48), twilight * 0.75);
+                let solas_top = mix(c_top, vec3<f32>(1.00, 0.68, 0.72), twilight * 0.55);
+                cloud_col = mix(solas_bot, solas_top, clamp(beer * 0.72 + (1.0 - thick) * 0.28, 0.0, 1.0));
+                let solas_rim = mix(silver_tint, vec3<f32>(0.68, 0.92, 1.0), 0.32 * (1.0 - twilight));
+                cloud_col += solas_rim * clamp(hg * 0.44, 0.0, 1.10) * (1.0 - thick * 0.50) * (1.0 - rain_dim * 0.72);
+                cloud_alpha = clamp(density * (0.84 + 0.14 * thick), 0.0, 0.94);
+            }
+            cirrus = smoothstep(0.54, 0.86, sky_fbm(uv * 2.3 + wind * 0.5)) * 0.24 * (1.0 - rain_dim) * (1.0 - cloud_alpha);
+        } else if pack_id > 6.5 {
+            // 7 = MakeUp-UltraFast: clean, crisp, airy minimalist flat-bottom clouds
+            let base_n = sky_cloud_fbm(uv * 1.25);
+            let density = smoothstep(thresh + 0.08, thresh + 0.20, base_n);
+            if density > 0.005 {
+                let d_sun = sky_cloud_fbm(uv * 1.25 + sun_xz * 0.09) - base_n;
+                let lit_w = clamp(0.66 - d_sun * 2.2, 0.25, 1.0);
+                cloud_col = mix(c_bot * 1.12, c_top * 1.04, lit_w);
+                cloud_alpha = clamp(density * 0.76, 0.0, 0.82);
+            }
+            cirrus = 0.0;
+        } else {
+            // 1 = BSL: dreamy soft cottony billow cumulus with gentle warm silver lining
+            let base_n = sky_cloud_fbm(uv);
+            let detail_n = sky_fbm(uv * 3.1 - wind * 1.4);
+            let raw_shape = base_n * 0.82 + detail_n * 0.18;
+            let density = smoothstep(thresh, thresh + 0.25, raw_shape);
+            let thick = smoothstep(thresh + 0.05, thresh + 0.44, raw_shape);
+            if density > 0.003 {
+                let s1 = smoothstep(thresh, thresh + 0.26, sky_cloud_fbm(uv + sun_xz * 0.08));
+                let s2 = smoothstep(thresh, thresh + 0.26, sky_cloud_fbm(uv + sun_xz * 0.20));
+                let s3 = smoothstep(thresh, thresh + 0.28, sky_cloud_fbm(uv + sun_xz * 0.38));
+                let s4 = smoothstep(thresh, thresh + 0.30, sky_cloud_fbm(uv + sun_xz * 0.62));
+                let opt_depth = s1 * 0.42 + s2 * 0.48 + s3 * 0.45 + s4 * 0.35;
+                let beer = exp(-opt_depth * 1.30);
+                let d_sun = sky_cloud_fbm(uv + sun_xz * 0.055) - base_n;
+                let billow_lit = clamp(0.56 - d_sun * 2.5 + (1.0 - thick) * 0.24, 0.0, 1.0);
+                let lit_w = clamp(beer * 0.68 + billow_lit * 0.38, 0.0, 1.0);
+                let powder = 1.0 - 0.36 * exp(-density * 2.6);
+                cloud_col = mix(c_bot, c_top, lit_w) * (0.88 + 0.18 * powder);
+                let edge_rim = (1.0 - thick * 0.65) * beer;
+                cloud_col += silver_tint * clamp(hg * 0.26, 0.0, 0.74) * edge_rim * (1.0 - rain_dim * 0.78);
+                cloud_col += vec3<f32>(0.68, 0.84, 1.0) * flash * (0.35 + 0.45 * thick) * rain_dim;
+                cloud_alpha = clamp(density * (0.84 + 0.14 * thick), 0.0, 0.94);
+            }
+            let cirrus_uv = ray.xz * (dome_t * 2.05) + wind * 0.42 + vec2<f32>(11.2, -4.6);
+            cirrus = smoothstep(0.58, 0.88, sky_fbm(cirrus_uv)) * 0.16 * (1.0 - rain_dim) * (1.0 - cloud_alpha);
         }
 
-        // High-altitude wispy cirrus layer
-        let cirrus_uv = ray.xz * (dome_t * 2.05) + wind * 0.42 + vec2<f32>(11.2, -4.6);
-        let cirrus = smoothstep(0.58, 0.88, sky_fbm(cirrus_uv)) * 0.18 * (1.0 - rain_dim) * (1.0 - cloud_alpha);
         let cirrus_col = mix(c_top, silver_tint, 0.35);
 
         // Smooth atmospheric horizon extinction so distant clouds blend naturally into sky
@@ -635,15 +824,97 @@ fn mc_sky_radiance(ray: vec3<f32>) -> vec3<f32> {
     return mc_sky_radiance_ex(ray, 12);
 }
 
-fn mc_aerial_fog(world_pos: vec3<f32>, rgb: vec3<f32>) -> vec3<f32> {
-    // True 3D depth-reconstructed exponential aerial perspective fog is now applied once
-    // uniformly across all geometry inside `mc_post.wgsl` (zero double-fog wash).
-    let _p = world_pos;
-    return rgb;
+// Real moving 3D cloud shadows projected onto terrain, buildings & units
+// (active on Photon / SEUS / Bliss / Solas or any .zip with `#define CLOUD_SHADOWS`!)
+fn mc_cloud_shadow(world_pos: vec3<f32>) -> f32 {
+    let cs_str = cam.mc_fog.y;
+    if cs_str <= 0.01 || cam.mc_env.x <= 0.05 || cam.mc_sky.y <= 0.08 {
+        return 0.0;
+    }
+    let key_dir = normalize(cam.sun_dir.xyz);
+    let t_secs = cam.sky_params.x;
+    let cloud_spd = max(cam.mc_atmos.y, 0.0);
+    let wind = vec2<f32>(0.022, 0.009) * t_secs * cloud_spd * 2.2;
+    let proj_xz = world_pos.xz + key_dir.xz * (18.0 / max(key_dir.y, 0.25));
+    let n = sky_cloud_fbm(proj_xz * 0.055 + wind);
+    let cov = clamp(0.28 + cam.mc_env.x * 0.38, 0.12, 0.88);
+    let thresh = 1.0 - cov * 0.82;
+    return smoothstep(thresh, thresh + 0.22, n) * cs_str * cam.mc_sky.y;
 }
 
-// Unified Parallax-Incursion / Shaderpack light-source replacement for terrain, VXL, and GLB.
-// Crisp warm key sunlight vs deep, natural cool-blue sky shadows + live skybox IBL on metal/glass.
+// Pack-distinct directional atmospheric scattering (Rayleigh distance tint + Mie sun-side glow!)
+fn mc_aerial_fog(world_pos: vec3<f32>, rgb: vec3<f32>) -> vec3<f32> {
+    if cam.mc_fx.w <= 0.5 || cam.fog_info.w > 0.5 {
+        return rgb;
+    }
+    let delta = world_pos - cam.water_eye.xyz;
+    let dist = length(delta);
+    let view = delta / max(dist, 0.001);
+    let pack_id = cam.mc_sky.w;
+    let daylight = cam.mc_sky.y;
+    let twilight = cam.mc_sky.z;
+    let true_sun = normalize(cam.mc_sun_pos.xyz + vec3<f32>(0.0, 0.0001, 0.0));
+    let sun_align = max(dot(view, true_sun), 0.0);
+
+    var scatter_amt = 0.0;
+    var rayleigh_col = vec3<f32>(0.48, 0.66, 0.92);
+    var mie_col = vec3<f32>(1.00, 0.84, 0.58);
+    var mie_pow = 5.0;
+    if pack_id > 1.5 && pack_id < 2.5 {
+        // Complementary: crisp low-scatter sapphire clarity
+        scatter_amt = 0.08;
+        rayleigh_col = vec3<f32>(0.36, 0.72, 1.00);
+        mie_col = vec3<f32>(1.00, 0.90, 0.68);
+        mie_pow = 8.0;
+    } else if pack_id > 2.5 && pack_id < 3.5 {
+        // Sildur's: strong warm golden forward Mie scatter
+        scatter_amt = 0.16;
+        rayleigh_col = vec3<f32>(0.68, 0.70, 0.84);
+        mie_col = vec3<f32>(1.00, 0.68, 0.34);
+        mie_pow = 3.2;
+    } else if pack_id > 3.5 && pack_id < 4.5 {
+        // SEUS / Bliss: deep misty cinematic cool atmospheric depth
+        scatter_amt = 0.22;
+        rayleigh_col = vec3<f32>(0.44, 0.56, 0.74);
+        mie_col = vec3<f32>(0.96, 0.78, 0.56);
+        mie_pow = 4.2;
+    } else if pack_id > 4.5 && pack_id < 5.5 {
+        // Photon: crisp Rayleigh + ozone horizon blue with sharp sun aureole
+        scatter_amt = 0.15;
+        rayleigh_col = vec3<f32>(0.42, 0.64, 0.98);
+        mie_col = vec3<f32>(1.00, 0.84, 0.54);
+        mie_pow = 6.5;
+    } else if pack_id > 5.5 && pack_id < 6.5 {
+        // Solas: ethereal cyan-violet atmospheric scatter
+        scatter_amt = 0.19;
+        rayleigh_col = vec3<f32>(0.40, 0.60, 0.96);
+        mie_col = vec3<f32>(1.00, 0.64, 0.62);
+        mie_pow = 4.4;
+    } else if pack_id > 6.5 {
+        // MakeUp: ultra-clean minimal haze
+        scatter_amt = 0.05;
+        rayleigh_col = vec3<f32>(0.54, 0.76, 1.00);
+        mie_col = vec3<f32>(1.00, 0.92, 0.76);
+        mie_pow = 9.0;
+    } else {
+        // BSL: dreamy soft pastel golden-blue mist
+        scatter_amt = 0.14;
+        rayleigh_col = vec3<f32>(0.56, 0.72, 0.94);
+        mie_col = vec3<f32>(1.00, 0.86, 0.64);
+        mie_pow = 4.8;
+    }
+    let dens = clamp(cam.mc_fog.x * 8.0 + 0.35, 0.25, 2.0);
+    let dist_f = (1.0 - exp(-max(dist - 16.0, 0.0) * 0.012 * dens)) * scatter_amt;
+    let night_dim = mix(0.24, 1.0, daylight);
+    let haze_col = mix(
+        rayleigh_col * night_dim,
+        mix(mie_col, vec3<f32>(1.0, 0.48, 0.20), twilight * 0.75),
+        clamp(pow(sun_align, mie_pow) * (0.45 + 0.55 * twilight), 0.0, 0.85),
+    );
+    return mix(rgb, haze_col, clamp(dist_f, 0.0, 0.42));
+}
+
+// Unified Shaderpack lighting with genuinely distinct shadow-fill, GI bounce, specular & cloud shadows!
 fn mc_relight(
     base_rgb: vec3<f32>,
     world_pos: vec3<f32>,
@@ -656,6 +927,7 @@ fn mc_relight(
 ) -> vec3<f32> {
     let daylight = cam.mc_sky.y;
     let twilight = cam.mc_sky.z;
+    let pack_id = cam.mc_sky.w;
     let key_dir = normalize(cam.sun_dir.xyz);
     let key_col = cam.mc_light_col.rgb * cam.mc_light_col.w;
     let eye_vec = cam.water_eye.xyz - world_pos;
@@ -666,19 +938,59 @@ fn mc_relight(
     let wet = select(0.0, cam.mc_fx.y, is_rain);
     let flash = cam.mc_fx.z;
 
-    // Cinematic Parallax-Incursion HDR hemisphere vs direct sun contrast (~4:1 drama!):
-    // Deep, cool-cerulean sky shadows vs blazing golden-warm direct sunlight & crisp rim highlights.
+    // Pack-distinct shadow/hemisphere ambient fill & direct sun contrast!
     let night_lift = max(cam.mc_atmos.w, 0.35);
-    var sky_amb = mix(vec3<f32>(0.095, 0.145, 0.275) * night_lift, vec3<f32>(0.25, 0.35, 0.54), daylight);
+    var sky_amb = mix(vec3<f32>(0.095, 0.145, 0.275) * night_lift, vec3<f32>(0.26, 0.35, 0.56), daylight);
+    var gnd_amb = mix(vec3<f32>(0.048, 0.062, 0.105) * night_lift, vec3<f32>(0.140, 0.128, 0.115), daylight);
+    var direct_boost = select(1.64, 1.46, is_terrain);
+    var shadow_depth = select(0.84, 0.88, is_terrain);
+    if pack_id > 1.5 && pack_id < 2.5 {
+        // Complementary: crisp bright cyan-blue shadow fill, sharp contrast
+        sky_amb = mix(vec3<f32>(0.09, 0.16, 0.30) * night_lift, vec3<f32>(0.24, 0.40, 0.60), daylight);
+        gnd_amb = mix(vec3<f32>(0.05, 0.07, 0.11) * night_lift, vec3<f32>(0.16, 0.17, 0.18), daylight);
+        direct_boost = select(1.68, 1.48, is_terrain);
+        shadow_depth = select(0.86, 0.90, is_terrain);
+    } else if pack_id > 2.5 && pack_id < 3.5 {
+        // Sildur's Vibrant: dramatic warm sunlight vs deep saturated teal-cobalt shadow valleys
+        sky_amb = mix(vec3<f32>(0.08, 0.12, 0.28) * night_lift, vec3<f32>(0.20, 0.32, 0.62), daylight);
+        gnd_amb = mix(vec3<f32>(0.05, 0.05, 0.11) * night_lift, vec3<f32>(0.15, 0.11, 0.10), daylight);
+        direct_boost = select(1.82, 1.58, is_terrain);
+        shadow_depth = select(0.90, 0.92, is_terrain);
+    } else if pack_id > 3.5 && pack_id < 4.5 {
+        // SEUS / Bliss: deep filmic shadows with warm indirect GI ground bounce inside shaded zones!
+        sky_amb = mix(vec3<f32>(0.075, 0.115, 0.22) * night_lift, vec3<f32>(0.18, 0.27, 0.44), daylight);
+        gnd_amb = mix(vec3<f32>(0.055, 0.058, 0.075) * night_lift, vec3<f32>(0.21, 0.18, 0.14), daylight);
+        direct_boost = select(1.76, 1.56, is_terrain);
+        shadow_depth = select(0.92, 0.94, is_terrain);
+    } else if pack_id > 4.5 && pack_id < 5.5 {
+        // Photon: physical Rayleigh skylight hemisphere + crisp direct modeling
+        sky_amb = mix(vec3<f32>(0.085, 0.140, 0.285) * night_lift, vec3<f32>(0.22, 0.36, 0.62), daylight);
+        gnd_amb = mix(vec3<f32>(0.045, 0.060, 0.100) * night_lift, vec3<f32>(0.14, 0.14, 0.13), daylight);
+        direct_boost = select(1.72, 1.52, is_terrain);
+        shadow_depth = select(0.88, 0.91, is_terrain);
+    } else if pack_id > 5.5 && pack_id < 6.5 {
+        // Solas: deep atmospheric indigo-violet shadows + glowing rim light
+        sky_amb = mix(vec3<f32>(0.09, 0.11, 0.30) * night_lift, vec3<f32>(0.22, 0.28, 0.58), daylight);
+        gnd_amb = mix(vec3<f32>(0.05, 0.05, 0.12) * night_lift, vec3<f32>(0.15, 0.12, 0.17), daylight);
+        direct_boost = select(1.74, 1.50, is_terrain);
+        shadow_depth = select(0.89, 0.92, is_terrain);
+    } else if pack_id > 6.5 {
+        // MakeUp-UltraFast: bright clean readable ambient, light crisp shadow drop
+        sky_amb = mix(vec3<f32>(0.12, 0.18, 0.32) * night_lift, vec3<f32>(0.34, 0.44, 0.62), daylight);
+        gnd_amb = mix(vec3<f32>(0.07, 0.09, 0.14) * night_lift, vec3<f32>(0.22, 0.22, 0.20), daylight);
+        direct_boost = select(1.48, 1.32, is_terrain);
+        shadow_depth = select(0.74, 0.78, is_terrain);
+    }
     sky_amb = mix(sky_amb, vec3<f32>(0.42, 0.24, 0.38), twilight * 0.78);
-    let gnd_amb = mix(vec3<f32>(0.048, 0.062, 0.105) * night_lift, vec3<f32>(0.135, 0.125, 0.112), daylight);
     let hemi = mix(gnd_amb, sky_amb, n.y * 0.5 + 0.5);
 
     let ndotl = max(dot(n, key_dir), 0.0);
     // Crisp directional modeling with slight subtle wrap on vertical unit faces
     let eff_ndotl = select(ndotl, max(ndotl, 0.08 * max(dot(n, key_dir) * 0.5 + 0.5, 0.0)), !is_terrain);
-    let direct_vis = 1.0 - shadow_occ * select(0.84, 0.88, is_terrain);
-    let direct = key_col * (eff_ndotl * direct_vis) * select(1.64, 1.46, is_terrain);
+    let cloud_sh = mc_cloud_shadow(world_pos);
+    let total_occ = clamp(max(shadow_occ, cloud_sh), 0.0, 1.0);
+    let direct_vis = 1.0 - total_occ * shadow_depth;
+    let direct = key_col * (eff_ndotl * direct_vis) * direct_boost;
     let flash_fill = vec3<f32>(0.58, 0.74, 1.0) * flash * 0.42 * (0.45 + 0.55 * max(n.y, 0.0));
 
     let amb_mul = select(0.92, 0.82, is_terrain) * (1.0 - wet * 0.14);
@@ -726,6 +1038,7 @@ fn mc_night_emissive(
     n: vec3<f32>,
     kind: u32,
     team_pixel: bool,
+    allow_energy_cores: bool,
 ) -> vec3<f32> {
     if cam.mc_fx.w <= 0.5 {
         return vec3<f32>(0.0);
@@ -735,28 +1048,27 @@ fn mc_night_emissive(
         return vec3<f32>(0.0);
     }
     var emit = vec3<f32>(0.0);
-    // 1. Unmistakable yet clean tactical faction-color self-emissive on team-painted units & buildings
-    //    (lifted cleanly so even dark Allied Blue / Yuri Purple stay vividly readable after sRGB decode!)
+    // 1. Vivid, unmistakable tactical faction-color self-emissive on team-painted units & buildings
+    //    (lifted strongly so Soviet Red, Allied Blue, Yuri Purple, etc. read clearly at dusk & night!)
     if team_pixel {
         let max_c = max(encoded.r, max(encoded.g, encoded.b));
         let min_c = min(encoded.r, min(encoded.g, encoded.b));
         let sat = max_c - min_c;
-        // Normalize hue slightly so dark Allied Blue / Yuri Purple stay vividly readable at night
-        // while staying cleanly below HDR bloom threshold (zero neon halo on roofs!)
-        let norm_hue = encoded / max(max_c, 0.26);
-        let team_rgb = mix(encoded, norm_hue * clamp(max_c * 1.08 + 0.24, 0.32, 0.92), 0.52);
-        let team_boost = (0.36 + 0.20 * smoothstep(0.10, 0.55, sat)) * night_w;
+        let norm_hue = encoded / max(max_c, 0.24);
+        let team_rgb = mix(encoded, norm_hue * clamp(max_c * 1.18 + 0.34, 0.48, 1.10), 0.64);
+        let team_boost = (0.68 + 0.36 * smoothstep(0.08, 0.50, sat)) * night_w;
         emit += team_rgb * team_boost;
     }
     // 2. Building glass / windows glow richly warm-amber or cool-cyan (HDR > 1.0 -> soft bloom halo!)
-    if kind == 3u && abs(n.y) < 0.84 {
+    if allow_energy_cores && kind == 3u && abs(n.y) < 0.84 {
         let cell_seed = sky_hash(floor(world_pos.xz * 2.5) + vec2<f32>(floor(world_pos.y * 2.2), 1.7));
         let warm = mix(vec3<f32>(1.00, 0.78, 0.38), vec3<f32>(0.44, 0.88, 1.00), smoothstep(0.58, 0.86, cell_seed));
         let lit_on = smoothstep(0.12, 0.30, cell_seed);
         emit += warm * lit_on * (1.28 * night_w);
     }
-    // 3. Building & tech-structure self-emissive energy cores, reactor vents, psi orbs & hot beacons
-    if !team_pixel && kind != 1u {
+    // 3. Tech-structure self-emissive energy cores, reactor vents, psi orbs & hot beacons
+    //    Strictly gated on `allow_energy_cores` so trees / foliage / moss NEVER glow emerald-green!
+    if allow_energy_cores && !team_pixel && kind != 1u {
         // 3a. Electric cyan/blue energy cores (GAPOWR, NAPOWR, TESLA, ATESLA, GACSPH, GAWEAT, GATECH)
         let is_energy_cyan = smoothstep(0.46, 0.76, encoded.b)
             * smoothstep(0.36, 0.68, encoded.g)
@@ -964,7 +1276,10 @@ fn sample_sun_shadow(sc: vec3<f32>, frag_xy: vec2<f32>, bias: f32, fog: f32) -> 
     let coords = sc.xy * vec2<f32>(0.5, -0.5) + 0.5;
     let inv_dim = 1.0 / f32(textureDimensions(shadow_map).x);
     let rot = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let radius = select(1.15, 1.70, cam.mc_fx.w > 0.5) * inv_dim;
+    // Per-shaderpack shadow softness: Complementary/MakeUp razor-crisp (0.78..0.92 texels),
+    // Photon crisp-physical (1.48), BSL soft dreamy (2.35), SEUS/Bliss wide VPS soft (2.65..2.75)!
+    let pack_soft = clamp(cam.mc_fog.w, 0.65, 3.0);
+    let radius = select(1.15, pack_soft, cam.mc_fx.w > 0.5) * inv_dim;
     var visible = 0.0;
     const GOLDEN: f32 = 2.3999632;
     for (var i = 0; i < 9; i = i + 1) {
@@ -1427,11 +1742,51 @@ fn mc_water_surface_core(
         reflected = mix(reflected, planar_srgb, planar_alpha);
     }
 
-    // Deep sapphire/navy Beer-Lambert water palette (identical inside & outside map!)
-    let shallow_day = vec3<f32>(0.048, 0.24, 0.30);
-    let deep_day = vec3<f32>(0.018, 0.068, 0.165);
-    let shallow_night = vec3<f32>(0.014, 0.042, 0.082);
-    let deep_night = vec3<f32>(0.008, 0.022, 0.056);
+    // Pack-distinct Beer-Lambert water optical absorption & wave-glint style!
+    let pack_id = cam.mc_sky.w;
+    var shallow_day = vec3<f32>(0.048, 0.24, 0.30);
+    var deep_day = vec3<f32>(0.018, 0.068, 0.165);
+    var shallow_night = vec3<f32>(0.014, 0.042, 0.082);
+    var deep_night = vec3<f32>(0.008, 0.022, 0.056);
+    var spec_sharp = 260.0;
+    var spec_gain = 1.25;
+    if pack_id > 1.5 && pack_id < 2.5 {
+        // Complementary: crystal-clear bright turquoise shallows + sapphire deep
+        shallow_day = vec3<f32>(0.05, 0.38, 0.46);
+        deep_day = vec3<f32>(0.015, 0.095, 0.24);
+        spec_sharp = 320.0;
+        spec_gain = 1.40;
+    } else if pack_id > 2.5 && pack_id < 3.5 {
+        // Sildur's Vibrant: vivid tropical emerald-teal shallows + sparkling wide sun glints
+        shallow_day = vec3<f32>(0.04, 0.36, 0.32);
+        deep_day = vec3<f32>(0.012, 0.11, 0.20);
+        spec_sharp = 165.0;
+        spec_gain = 1.70;
+    } else if pack_id > 3.5 && pack_id < 4.5 {
+        // SEUS / Bliss: deep dark glassy physical mirror ocean
+        shallow_day = vec3<f32>(0.025, 0.14, 0.19);
+        deep_day = vec3<f32>(0.008, 0.032, 0.088);
+        spec_sharp = 380.0;
+        spec_gain = 1.50;
+    } else if pack_id > 4.5 && pack_id < 5.5 {
+        // Photon: realistic North-Atlantic slate-cerulean ocean with crisp specular glints
+        shallow_day = vec3<f32>(0.042, 0.22, 0.28);
+        deep_day = vec3<f32>(0.014, 0.058, 0.145);
+        spec_sharp = 420.0;
+        spec_gain = 1.65;
+    } else if pack_id > 5.5 && pack_id < 6.5 {
+        // Solas: deep mystical indigo-cyan water
+        shallow_day = vec3<f32>(0.038, 0.26, 0.38);
+        deep_day = vec3<f32>(0.016, 0.045, 0.185);
+        spec_sharp = 240.0;
+        spec_gain = 1.55;
+    } else if pack_id > 6.5 {
+        // MakeUp: clean bright stylized cobalt water
+        shallow_day = vec3<f32>(0.08, 0.34, 0.48);
+        deep_day = vec3<f32>(0.03, 0.14, 0.32);
+        spec_sharp = 210.0;
+        spec_gain = 1.15;
+    }
     var body = mix(
         mix(shallow_night, shallow_day, daylight),
         mix(deep_night, deep_day, daylight),
@@ -1473,7 +1828,7 @@ fn mc_water_surface_core(
         let s_spec = max(0.0, dot(true_sun, ray));
         let s_col = mix(vec3<f32>(1.0, 0.56, 0.22), vec3<f32>(1.0, 0.95, 0.84), daylight);
         let vis = smoothstep(-0.06, 0.05, cam.mc_sun_pos.w) * (1.0 - rain_wet * 0.65);
-        rgb += s_col * vis * (0.20 * pow(s_spec, 34.0) + 1.25 * pow(s_spec, 260.0));
+        rgb += s_col * vis * (0.20 * pow(s_spec, 34.0) + spec_gain * pow(s_spec, spec_sharp));
     }
     if daylight < 0.75 {
         let m_spec = max(0.0, dot(moon_dir, ray));
@@ -2334,8 +2689,14 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
         let base_c = encoded * in.tint_alpha.rgb;
         let sp = select(0.16, 0.42, kind == 3u || kind == 4u);
         let sh = select(28.0, 64.0, kind == 3u || kind == 4u);
+        let is_vxl_tree = (in.source_palette & 0x8000u) != 0u;
+        let vox_emit = select(
+            mc_night_emissive(encoded, in.world_pos, n, kind, team_pixel, !neutral_building),
+            vec3<f32>(0.0),
+            is_vxl_tree,
+        );
         lit = mc_relight(base_c, in.world_pos, n, vox_occ * 0.85, sp, sh, false, kind)
-            + mc_night_emissive(encoded, in.world_pos, n, kind, team_pixel);
+            + vox_emit;
     } else {
         lit = shade_surface_style(encoded * in.tint_alpha.rgb, n, cam.params.z, cam.params.w, false);
         lit = material_response(lit,encoded*in.tint_alpha.rgb,n,kind);
@@ -2514,7 +2875,14 @@ fn fs_billboard(in: BillboardVertexOut) -> @location(0) vec4<f32> {
         let amb = mix(vec3<f32>(0.24, 0.34, 0.58) * night_lift, vec3<f32>(1.08, 1.04, 0.96), day);
         let env_tint = mix(amb, vec3<f32>(1.16, 0.72, 0.44), twi * 0.62)
             + vec3<f32>(0.54, 0.68, 1.0) * cam.mc_fx.z * 0.52;
-        let bb_emit = mc_night_emissive(encoded.rgb, vec3<f32>(in.world_xz.x, 0.5, in.world_xz.y), vec3<f32>(0.0, 0.2, 0.98), 0u, bb_team_pixel);
+        let bb_emit = mc_night_emissive(
+            encoded.rgb,
+            vec3<f32>(in.world_xz.x, 0.5, in.world_xz.y),
+            vec3<f32>(0.0, 0.2, 0.98),
+            0u,
+            bb_team_pixel,
+            in.source_palette > 0u,
+        );
         // Always-on HDR fire / flame / ember / plasma glow on SHP sprites (burning soldiers,
         // burning buildings, explosions, flamethrowers, missile exhausts) — glows DAY and NIGHT!
         var fire_emit = vec3<f32>(0.0);
@@ -2756,8 +3124,14 @@ fn fs_mesh(in: MeshVertexOut) -> @location(0) vec4<f32> {
         let base_c = enc_mesh * in.tint_alpha.rgb;
         let sp = select(0.14, 0.40, kind == 3u || kind == 4u);
         let sh = select(24.0, 58.0, kind == 3u || kind == 4u);
-        styled = mc_relight(base_c, pos, n, mesh_occ * 0.85, sp, sh, false, kind)
-            + mc_night_emissive(enc_mesh, pos, n, kind, paint_coverage > 0.08);
+        let is_foliage_or_flag = in.house_rgb.w < -0.5;
+        let is_player_mesh = !bridge && !is_foliage_or_flag && in.house_rgb.w >= 0.5;
+        let mesh_emit = select(
+            vec3<f32>(0.0),
+            mc_night_emissive(enc_mesh, pos, n, kind, paint_coverage > 0.08, is_player_mesh),
+            !bridge && !is_foliage_or_flag,
+        );
+        styled = mc_relight(base_c, pos, n, mesh_occ * 0.85, sp, sh, false, kind) + mesh_emit;
     } else {
         styled = material_response(styled,base_rgb*in.tint_alpha.rgb,n,kind);
         styled *= vec3<f32>(1.0) - vec3<f32>(0.28, 0.26, 0.22) * mesh_occ;
@@ -2912,17 +3286,18 @@ fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
     if alpha < 0.01 {
         discard;
     }
-    // Restrained HDR emission: keep beams vibrant, prevent MC bloom from inflating muzzle flashes/orbs into aiming-blocking circles
+    // Punchy HDR emission for sharp directional muzzle starbursts, forward cannon jets & tracers
+    // (no bulky round sphere; crisp spiky star & jet bloom cleanly!)
     var hdr_boost = 1.0;
     if cam.mc_fx.w > 0.5 && in.uv.y >= -8.8 {
         if in.uv.y >= -1.2 {
-            hdr_boost = 1.45;
+            hdr_boost = 2.15;
         } else if in.uv.y >= -3.8 {
-            hdr_boost = 1.16;
+            hdr_boost = 1.38;
         } else if in.uv.y >= -6.2 {
-            hdr_boost = 1.32;
+            hdr_boost = 1.50;
         } else {
-            hdr_boost = 1.08;
+            hdr_boost = 2.25;
         }
     }
     return vec4<f32>(out_scene_rgb(rgb * hdr_boost), alpha);
@@ -2940,6 +3315,28 @@ fn fx_linear_dist(ndc_xy: vec2<f32>, raw_d: f32) -> f32 {
 fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
     if cam.water_params.y > 0.5 && in.world_y < cam.water_params.x - 0.02 {
         discard;
+    }
+    // Shoreline-clipped water-only concentric wave ripple annulus (world_normal.z > 5.5):
+    // uv.x = angular phase around ring, uv.y = radial 0 (inner trailing wake) .. 1 (outer leading crest)
+    if in.world_normal.z > 5.5 {
+        let seed = in.world_normal.x;
+        let age_t = clamp(in.world_normal.y, 0.0, 1.0);
+        let u = in.uv.x;
+        let v = clamp(in.uv.y, 0.0, 1.0);
+        let n1 = fx_noise2(vec2<f32>(u * 6.5 + seed * 3.1, v * 3.2 - age_t * 2.0));
+        let n2 = fx_noise2(vec2<f32>(u * 14.0 - seed * 5.7, v * 5.5 + age_t * 1.4));
+        // Sharp bright leading wave crest near v = 0.78 + softer secondary foam wake behind it
+        let crest = exp(-pow((v - 0.78) / 0.14, 2.0));
+        let trail = exp(-pow((v - 0.40) / 0.22, 2.0)) * 0.42;
+        let edge_fade = smoothstep(0.0, 0.14, v) * (1.0 - smoothstep(0.88, 1.0, v));
+        let breakup = clamp(0.55 + 0.55 * n1 + 0.25 * (n2 - 0.5), 0.20, 1.25);
+        let foam_a = in.color.a * clamp((crest + trail) * edge_fade * breakup, 0.0, 1.0);
+        if foam_a < 0.015 {
+            discard;
+        }
+        let lit_w = select(1.0, mix(0.28, 1.08, cam.mc_sky.y), cam.mc_fx.w > 0.5);
+        let crest_rgb = mix(in.color.rgb * 0.82, vec3<f32>(0.96, 0.99, 1.0), clamp(crest * 0.78, 0.0, 1.0));
+        return vec4<f32>(out_scene_rgb(crest_rgb * lit_w), foam_a);
     }
     // Ground contact shadows & tank tread marks use the depth-tested alpha pass, before smoke.
     if in.world_normal.z > 4.5 {

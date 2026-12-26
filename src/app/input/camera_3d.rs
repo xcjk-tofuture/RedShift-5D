@@ -5238,6 +5238,8 @@ pub(crate) fn entity_world_aabb_for_id(
     // the reticle pick and shots land on empty air above their head.
     let (lo_y, hi_y) = if is_airborne_jumpjet_infantry(state, cat, type_ref, base) {
         (base.y - 0.42, base.y + 0.46)
+    } else if cat == EntityCategory::Aircraft {
+        (base.y - 0.34, base.y + 0.56)
     } else {
         (base.y - 0.05, base.y + ext.y)
     };

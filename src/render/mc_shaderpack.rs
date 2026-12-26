@@ -426,9 +426,15 @@ pub struct McShaderpackConfig {
     pub has_milkyway: bool,
     pub has_aurora: bool,
     pub has_meteors: bool,
+    /// Distinct algorithmic rendering style ID (`0=off, 1=BSL, 2=Complementary, 3=Sildur/SDV, 4=SEUS/Bliss, 5=Photon, 6=Solas, 7=MakeUp`).
+    pub style_code: u8,
+    /// Moving 3D cloud shadows projected onto terrain, buildings & units (Photon / Bliss / SEUS / Solas / `#define CLOUD_SHADOWS`).
+    pub cloud_shadows: bool,
+    /// Shadow PCF penumbra filter width in shadow texels (`0.65` crisp .. `2.85` wide soft VPS).
+    pub shadow_softness: f32,
     /// Quality profile (`Low` / `Medium` / `High` / `Ultra`).
     pub profile: McQualityProfile,
-    /// Metadata extracted from the pack (e.g. shadow map resolution).
+    /// Shadow map resolution (`1024` / `2048` / `4096`), dynamically wired to GPU shadow depth target!
     pub shadow_map_res: Option<u32>,
     /// Number of `#define` / property directives parsed from an external pack.
     pub parsed_entries: usize,
@@ -484,6 +490,9 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
+            style_code: 0,
+            cloud_shadows: false,
+            shadow_softness: 1.15,
             profile: McQualityProfile::High,
             shadow_map_res: None,
             parsed_entries: 0,
@@ -533,6 +542,9 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
+            style_code: 1,
+            cloud_shadows: false,
+            shadow_softness: 2.35,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
@@ -582,6 +594,9 @@ impl McShaderpackConfig {
             has_milkyway: true,
             has_aurora: true,
             has_meteors: true,
+            style_code: 2,
+            cloud_shadows: false,
+            shadow_softness: 0.92,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
@@ -631,6 +646,9 @@ impl McShaderpackConfig {
             has_milkyway: true,
             has_aurora: true,
             has_meteors: false,
+            style_code: 5,
+            cloud_shadows: true,
+            shadow_softness: 1.48,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
@@ -680,6 +698,9 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
+            style_code: 3,
+            cloud_shadows: false,
+            shadow_softness: 1.95,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
@@ -729,6 +750,9 @@ impl McShaderpackConfig {
             has_milkyway: false,
             has_aurora: false,
             has_meteors: false,
+            style_code: 4,
+            cloud_shadows: true,
+            shadow_softness: 2.65,
             profile: McQualityProfile::High,
             shadow_map_res: Some(2048),
             parsed_entries: 0,
@@ -765,6 +789,7 @@ impl McShaderpackConfig {
         self.water_caustics = finite(self.water_caustics, 1.0).clamp(0.0, 2.5);
         self.foliage_wind = finite(self.foliage_wind, 1.0).clamp(0.0, 2.0);
         self.weather_intensity = finite(self.weather_intensity, 0.70).clamp(0.0, 1.0);
+        self.shadow_softness = finite(self.shadow_softness, 1.70).clamp(0.55, 3.0);
         for c in &mut self.shadow_tint {
             *c = finite(*c, 1.0).clamp(0.70, 1.30);
         }
@@ -776,10 +801,15 @@ impl McShaderpackConfig {
         }
     }
 
-    /// Pack identity hint passed to WGSL shaders (`0=off, 1=bsl, 2=complementary, 3=sildurs, 4=seus, 5=photon`).
+    /// Pack algorithmic style ID passed to WGSL shaders:
+    /// `0=off, 1=BSL, 2=Complementary, 3=Sildur/SDV, 4=SEUS/Bliss, 5=Photon, 6=Solas, 7=MakeUp`.
+    /// Uses `self.style_code` directly so imported `.zip` packs NEVER fall back to BSL!
     pub fn style_id(&self) -> f32 {
         if !self.enabled {
             return 0.0;
+        }
+        if self.style_code > 0 {
+            return f32::from(self.style_code);
         }
         match self.id.as_str() {
             "bsl" => 1.0,
@@ -787,12 +817,7 @@ impl McShaderpackConfig {
             "sildurs" => 3.0,
             "seus" => 4.0,
             "photon" => 5.0,
-            _ => match self.tonemap {
-                McTonemapMode::Aces => 2.0,
-                McTonemapMode::Uncharted2 => 4.0,
-                McTonemapMode::Reinhard => 3.0,
-                _ => 1.0,
-            },
+            _ => 1.0,
         }
     }
 
@@ -1373,7 +1398,40 @@ fn infer_base_preset(name_hint: &str) -> McShaderpackConfig {
         McShaderpackConfig::preset_photon()
     } else if lower.contains("complementary") || lower.contains("reimagined") || lower.contains("unbound") {
         McShaderpackConfig::preset_complementary()
-    } else if lower.contains("sildur") || lower.contains("vibrant") {
+    } else if lower.contains("solas") {
+        let mut p = McShaderpackConfig::preset_photon();
+        p.style_code = 6;
+        p.cloud_shadows = true;
+        p.shadow_softness = 2.05;
+        p.has_aurora = true;
+        p.has_milkyway = true;
+        p.has_meteors = true;
+        p.saturation = 1.18;
+        p.light_shaft_strength = 0.28;
+        p.fog_density = 0.11;
+        p.fog_color = [0.64, 0.78, 0.96];
+        p
+    } else if lower.contains("bliss") {
+        let mut p = McShaderpackConfig::preset_seus();
+        p.style_code = 4;
+        p.cloud_shadows = true;
+        p.shadow_softness = 2.75;
+        p.fog_density = 0.14;
+        p.fog_color = [0.74, 0.82, 0.92];
+        p.cloud_density = 0.70;
+        p
+    } else if lower.contains("makeup") || lower.contains("ultrafast") {
+        let mut p = McShaderpackConfig::preset_complementary();
+        p.style_code = 7;
+        p.cloud_shadows = false;
+        p.shadow_softness = 0.78;
+        p.has_aurora = false;
+        p.has_milkyway = false;
+        p.has_meteors = false;
+        p.fog_density = 0.05;
+        p.sharpen_strength = 0.40;
+        p
+    } else if lower.contains("sildur") || lower.contains("vibrant") || lower.contains("superduper") {
         McShaderpackConfig::preset_sildurs()
     } else if lower.contains("seus") || lower.contains("ptgi") || lower.contains("renewed") {
         McShaderpackConfig::preset_seus()
@@ -1524,8 +1582,13 @@ fn apply_glsl_defines(pack: &mut McShaderpackConfig, text: &str) -> usize {
                 continue;
             }
             count += usize::from(apply_kv_directive(pack, name, val));
-        } else if let Some(rest) = line.strip_prefix("const float ") {
-            let clean = rest.split("//").next().unwrap_or("").trim().trim_end_matches(';');
+        } else if let Some(rest) = line.strip_prefix("const float ").or_else(|| line.strip_prefix("const int ")) {
+            let clean = rest
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';');
             if let Some((name, val)) = clean.split_once('=') {
                 count += usize::from(apply_kv_directive(pack, name.trim(), val.trim()));
             }
@@ -1646,7 +1709,41 @@ fn apply_kv_directive(pack: &mut McShaderpackConfig, key: &str, val: &str) -> bo
         }
         "shadowmapresolution" | "shadow_res" | "shadow_resolution" => {
             if let Some(n) = parse_f32_val(v) {
-                pack.shadow_map_res = Some(n.clamp(256.0, 8192.0) as u32);
+                pack.shadow_map_res = Some(n.clamp(512.0, 4096.0) as u32);
+                return true;
+            }
+        }
+        "cloud_shadows" | "cloud_shadow" => {
+            if let Some(b) = parse_bool_val(v) {
+                pack.cloud_shadows = b;
+                return true;
+            }
+        }
+        "shadow_vps" | "variable_penumbra_shadows" => {
+            if let Some(b) = parse_bool_val(v) {
+                if b {
+                    pack.shadow_softness = pack.shadow_softness.max(2.15);
+                }
+                return true;
+            }
+        }
+        "shadow_pixel" | "pixelated_shadows_resolution" => {
+            if let Some(n) = parse_f32_val(v) {
+                if n > 0.0 {
+                    pack.shadow_softness = 0.85;
+                }
+                return true;
+            }
+        }
+        "water_turbulence" => {
+            if let Some(n) = parse_f32_val(v) {
+                pack.water_wave_amp = (1.0 / n.max(0.4)).clamp(0.45, 1.85);
+                return true;
+            }
+        }
+        "fog_adjust" => {
+            if let Some(n) = parse_f32_val(v) {
+                pack.fog_density = (0.18 / n.max(0.5)).clamp(0.03, 0.22);
                 return true;
             }
         }

@@ -92,7 +92,7 @@ pub struct Camera3DUniform {
     pub mc_sun_pos: [f32; 4],
     /// rgb = active key light color (sun or moon), w = key light intensity
     pub mc_light_col: [f32; 4],
-    /// x = fog_density, y = water_clarity, z = puddle_strength, w = unused
+    /// x = fog_density, y = cloud_shadows_strength, z = puddle_strength, w = shadow_softness
     pub mc_fog: [f32; 4],
     /// x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
     pub mc_wonders: [f32; 4],
@@ -1816,6 +1816,8 @@ fn sun_projection(sun: Vec3, center: Vec3, radius: f32, resolution: u32) -> Mat4
 struct SunShadow {
     size: u32,
     depth: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    dummy_mirror: wgpu::TextureView,
     camera: wgpu::Buffer,
     caster: wgpu::BindGroup,
     receiver: wgpu::BindGroup,
@@ -1987,12 +1989,70 @@ impl SunShadow {
         Self {
             size,
             depth,
+            sampler,
+            dummy_mirror,
             camera,
             caster,
             receiver,
             reflect_receiver,
             layout,
         }
+    }
+
+    /// Dynamically reallocate the GPU sun shadow depth map when quality profile or shaderpack
+    /// `shadowMapResolution` changes (`1024` / `2048` / `4096`). Zero work when unchanged!
+    fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        reflection: &WaterReflection,
+        requested: u32,
+    ) {
+        use wgpu::*;
+        let max_dim = device.limits().max_texture_dimension_2d.min(4096);
+        let target = requested.clamp(512, max_dim);
+        if self.size == target {
+            return;
+        }
+        let depth = device
+            .create_texture(&TextureDescriptor {
+                label: Some("tactical sun depth"),
+                size: Extent3d {
+                    width: target,
+                    height: target,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        self.receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun receiver"),
+            layout: &self.layout,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: self.camera.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&depth) },
+                BindGroupEntry { binding: 2, resource: BindingResource::Sampler(&self.sampler) },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&reflection.color) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
+        self.reflect_receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun reflect receiver"),
+            layout: &self.layout,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: self.camera.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&depth) },
+                BindGroupEntry { binding: 2, resource: BindingResource::Sampler(&self.sampler) },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&self.dummy_mirror) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
+        self.depth = depth;
+        self.size = target;
     }
 }
 
@@ -4459,6 +4519,18 @@ impl World3DRenderer {
             );
             self.vm_fx_add_verts = vm_fx;
         }
+
+        // Truly honor shaderpack / quality profile `shadow_map_res` (1024/2048/4096) on GPU!
+        let desired_shadow_size = if camera.mc_fx[3] > 0.5 {
+            self.mc_shaderpacks
+                .active()
+                .shadow_map_res
+                .unwrap_or(2048)
+        } else {
+            2048
+        };
+        self.shadows
+            .ensure_size(device, &self.reflection, desired_shadow_size);
 
         let sun = Vec3::new(camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2]);
         let matrix = sun_projection(sun, shadow_focus.0, shadow_focus.1, self.shadows.size);
@@ -9375,7 +9447,12 @@ mod tests {
                 mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
                 mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
                 mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
-                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, wetness],
+                mc_fog: [
+                    pack.fog_density,
+                    if pack.cloud_shadows { 0.52 } else { 0.0 },
+                    env.puddle_strength,
+                    pack.shadow_softness,
+                ],
                 mc_wonders: [
                     if pack.has_aurora { env.aurora_strength } else { 0.0 },
                     if pack.has_milkyway { env.milkyway_strength } else { 0.0 },
@@ -9410,11 +9487,13 @@ mod tests {
                     Vec3::new(16.9, 0.05, 19.6),
                     crate::render::world_3d_fx::SurfaceImpactKind::Dirt,
                     1.15,
+                    Some(&terrain),
                 );
                 renderer.vfx.spawn_surface_impact_vfx(
                     Vec3::new(19.2, 0.02, 16.5),
                     crate::render::world_3d_fx::SurfaceImpactKind::Water,
                     1.35,
+                    Some(&terrain),
                 );
                 renderer.vfx.begin_frame(0.35, Some(&terrain));
                 renderer.vfx.append_geometry(cam_right, cam_up, &mut probe_fx_solid, &mut probe_fx_alpha, &mut probe_fx_add);

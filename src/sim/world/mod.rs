@@ -8136,6 +8136,11 @@ impl Simulation {
                             [cx - hx, base_y - 0.44, cz - hz],
                             [cx + hx, base_y + 0.44, cz + hz],
                         )
+                    } else if cat == EntityCategory::Aircraft && base_y > ground_y + 0.15 {
+                        (
+                            [cx - hx, base_y - 0.34, cz - hz],
+                            [cx + hx, base_y + 0.56, cz + hz],
+                        )
                     } else {
                         ([cx - hx, base_y - 0.06, cz - hz], [cx + hx, base_y + h, cz + hz])
                     }

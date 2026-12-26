@@ -177,6 +177,9 @@ struct WaterWaveRipple {
     age: f32,
     duration: f32,
     rings: u8,
+    seed: f32,
+    /// Per-sector (24 directions around 360 deg) max water clearance distance before hitting land/shore!
+    water_clearance: [f32; 24],
 }
 
 struct PsiPulse {
@@ -263,6 +266,17 @@ impl Vfx3dState {
                 radius,
                 strength * (1. - t).powi(2),
             );
+        }
+        // Punchy directional muzzle-flash illumination on firing tanks, cannons & heavy MGs!
+        for mf in &self.muzzle_flashes {
+            if mf.is_optical || mf.radius < 0.14 || !visible(mf.pos) {
+                continue;
+            }
+            let t = (mf.age / mf.duration.max(0.02)).clamp(0.0, 1.0);
+            let p = mf.pos + mf.dir * (mf.jet_len * 0.35);
+            let radius = (1.6 + mf.radius * 7.5).clamp(1.8, 5.2);
+            let power = (0.48 + mf.radius * 1.45).clamp(0.48, 1.15) * (1.0 - t).powi(2);
+            lights.add(focus, p, p, mf.color, radius, power);
         }
         for shot in &self.fps_shots {
             if !matches!(shot.kind, WeaponVfxKind::Tesla | WeaponVfxKind::Prism)
@@ -667,27 +681,28 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.055,
-                    radius: 0.11 * s,
-                    jet_len: 0.22 * s,
-                    color: [1.0, 0.86, 0.44],
+                    duration: 0.070,
+                    radius: 0.17 * s,
+                    jet_len: 0.38 * s,
+                    color: [1.0, 0.88, 0.44],
                     roll,
                     spikes: 6.0,
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf);
+                self.spawn_spark_burst(pos + dir * 0.10, [1.0, 0.88, 0.46], 2, 3.6 * s, 0.14);
                 let seed = self.next_rand();
                 let puff = SmokePuff {
-                    pos: pos + dir * 0.08,
-                    vel: dir * 0.55 + Vec3::Y * 0.25,
-                    radius: 0.07 * s,
-                    grow_rate: 0.28 * s,
-                    drag: 2.6,
+                    pos: pos + dir * 0.10,
+                    vel: dir * 0.72 + Vec3::Y * 0.28,
+                    radius: 0.08 * s,
+                    grow_rate: 0.30 * s,
+                    drag: 2.5,
                     gravity: -0.18,
-                    color: [0.68, 0.68, 0.70],
-                    alpha: 0.28,
+                    color: [0.72, 0.70, 0.68],
+                    alpha: 0.34,
                     age: 0.0,
-                    duration: 0.42,
+                    duration: 0.44,
                     seed,
                     style: SmokeStyle::Smoke,
                     is_ember: false,
@@ -700,28 +715,29 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.055,
-                    radius: 0.15 * s,
-                    jet_len: 0.34 * s,
+                    duration: 0.070,
+                    radius: 0.23 * s,
+                    jet_len: 0.56 * s,
                     color,
                     roll,
                     spikes: 6.0,
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf);
-                if self.next_rand() > 0.45 {
+                self.spawn_spark_burst(pos + dir * 0.14, [1.0, 0.82, 0.38], 3, 4.4 * s, 0.16);
+                if self.next_rand() > 0.35 {
                     let seed = self.next_rand();
                     let puff = SmokePuff {
-                        pos: pos + dir * 0.10,
-                        vel: dir * 0.85 + Vec3::Y * 0.35,
-                        radius: 0.09 * s,
-                        grow_rate: 0.34 * s,
-                        drag: 2.4,
+                        pos: pos + dir * 0.12,
+                        vel: dir * 1.05 + Vec3::Y * 0.38,
+                        radius: 0.10 * s,
+                        grow_rate: 0.38 * s,
+                        drag: 2.3,
                         gravity: -0.22,
-                        color: [0.58, 0.56, 0.54],
-                        alpha: 0.34,
+                        color: [0.60, 0.58, 0.56],
+                        alpha: 0.38,
                         age: 0.0,
-                        duration: 0.48,
+                        duration: 0.50,
                         seed,
                         style: SmokeStyle::Smoke,
                         is_ember: false,
@@ -731,15 +747,15 @@ impl Vfx3dState {
                 }
             }
             WeaponVfxKind::TankCannon => {
-                // Heavy tank cannon blast: punchy high-energy starburst + long directional muzzle flame jet + blast light
+                // Heavy tank cannon blast: blazing sharp starburst + long forward muzzle flame tongue + barrel shockwave!
                 let mf = MuzzleFlashBurst {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.115,
-                    radius: 0.36 * s,
-                    jet_len: 0.96 * s,
-                    color: [1.0, 0.74, 0.24],
+                    duration: 0.135,
+                    radius: 0.48 * s,
+                    jet_len: 1.28 * s,
+                    color: [1.0, 0.72, 0.20],
                     roll,
                     spikes: 6.0,
                     is_optical: false,
@@ -747,34 +763,34 @@ impl Vfx3dState {
                 self.muzzle_flashes.push(mf);
                 // Secondary forward-shifted muzzle gas flare for dramatic heavy-caliber punch
                 let mf_jet = MuzzleFlashBurst {
-                    pos: pos + dir * (0.34 * s),
+                    pos: pos + dir * (0.42 * s),
                     dir,
                     age: 0.0,
-                    duration: 0.085,
-                    radius: 0.26 * s,
-                    jet_len: 0.65 * s,
-                    color: [1.0, 0.88, 0.48],
+                    duration: 0.095,
+                    radius: 0.34 * s,
+                    jet_len: 0.85 * s,
+                    color: [1.0, 0.90, 0.50],
                     roll: roll + 0.52,
                     spikes: 5.0,
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf_jet);
                 let side = dir.cross(Vec3::Y).normalize_or(Vec3::Z);
-                for i in 0..3 {
-                    let spread = (i as f32 - 1.0) * 0.45 + (self.next_rand() - 0.5) * 0.35;
-                    let fwd_spd = (1.1 + self.next_rand() * 1.4) * s;
+                for i in 0..4 {
+                    let spread = (i as f32 - 1.5) * 0.42 + (self.next_rand() - 0.5) * 0.32;
+                    let fwd_spd = (1.3 + self.next_rand() * 1.7) * s;
                     let seed = self.next_rand();
                     let puff = SmokePuff {
-                        pos: pos + dir * (0.14 * s) + side * (spread * 0.12),
-                        vel: dir * fwd_spd + side * (spread * 1.15) + Vec3::Y * (0.30 + self.next_rand() * 0.28),
-                        radius: (0.14 + self.next_rand() * 0.08) * s,
-                        grow_rate: 0.38 * s,
-                        drag: 2.8,
+                        pos: pos + dir * (0.16 * s) + side * (spread * 0.14),
+                        vel: dir * fwd_spd + side * (spread * 1.28) + Vec3::Y * (0.34 + self.next_rand() * 0.30),
+                        radius: (0.17 + self.next_rand() * 0.09) * s,
+                        grow_rate: 0.46 * s,
+                        drag: 2.6,
                         gravity: -0.20,
-                        color: [0.64, 0.62, 0.58],
-                        alpha: 0.32,
+                        color: [0.66, 0.64, 0.60],
+                        alpha: 0.44,
                         age: 0.0,
-                        duration: 0.58 + self.next_rand() * 0.25,
+                        duration: 0.64 + self.next_rand() * 0.28,
                         seed,
                         style: SmokeStyle::Smoke,
                         is_ember: false,
@@ -787,17 +803,17 @@ impl Vfx3dState {
                     let side_sign = if j == 0 { -1.0 } else { 1.0 };
                     let seed = self.next_rand();
                     let dust = SmokePuff {
-                        pos: pos + dir * (0.35 * s) + side * (side_sign * 0.24 * s) - Vec3::Y * 0.14,
-                        vel: dir * (0.95 * s) + side * (side_sign * (0.85 + self.next_rand() * 0.55) * s)
-                            + Vec3::Y * (0.28 + self.next_rand() * 0.20),
-                        radius: (0.22 + self.next_rand() * 0.12) * s,
-                        grow_rate: 0.62 * s,
-                        drag: 2.1,
+                        pos: pos + dir * (0.38 * s) + side * (side_sign * 0.26 * s) - Vec3::Y * 0.14,
+                        vel: dir * (1.05 * s) + side * (side_sign * (0.95 + self.next_rand() * 0.55) * s)
+                            + Vec3::Y * (0.32 + self.next_rand() * 0.22),
+                        radius: (0.24 + self.next_rand() * 0.12) * s,
+                        grow_rate: 0.66 * s,
+                        drag: 2.0,
                         gravity: -0.06,
                         color: [0.76, 0.68, 0.54],
-                        alpha: 0.42,
+                        alpha: 0.48,
                         age: 0.0,
-                        duration: 0.95 + self.next_rand() * 0.40,
+                        duration: 1.00 + self.next_rand() * 0.40,
                         seed,
                         style: SmokeStyle::Smoke,
                         is_ember: false,
@@ -805,7 +821,7 @@ impl Vfx3dState {
                     };
                     self.push_puff_capped(dust);
                 }
-                self.spawn_spark_burst(pos + dir * 0.18, [1.0, 0.82, 0.36], 6, 4.2 * s, 0.24);
+                self.spawn_spark_burst(pos + dir * 0.22, [1.0, 0.84, 0.38], 10, 5.4 * s, 0.28);
             }
             WeaponVfxKind::Flak => {
                 let mf = MuzzleFlashBurst {
@@ -1510,20 +1526,52 @@ impl Vfx3dState {
         pos: Vec3,
         surface: SurfaceImpactKind,
         power: f32,
+        terrain: Option<&ResolvedTerrainGrid>,
     ) {
         let p = power.clamp(0.28, 2.4);
         match surface {
             SurfaceImpactKind::Water => {
-                // 1. Concentric expanding frothy water wave ripples on the water surface
+                // 1. Tight, shoreline-clipped concentric foam water ripples (NEVER bleeds onto land!)
                 if self.water_ripples.len() >= 48 {
                     self.water_ripples.remove(0);
                 }
+                let max_r = (0.48 + 0.44 * p).clamp(0.42, 1.38);
+                let mut clearance = [max_r; 24];
+                if let Some(rt) = terrain {
+                    let water_land = crate::rules::terrain_rules::LandType::Water as u8;
+                    for (si, slot) in clearance.iter_mut().enumerate() {
+                        let ang = (si as f32 / 24.0) * std::f32::consts::TAU;
+                        let dx = ang.cos();
+                        let dz = ang.sin();
+                        let mut valid_d = 0.0_f32;
+                        let mut d = 0.10_f32;
+                        while d <= max_r + 0.05 {
+                            let sx = pos.x + dx * d;
+                            let sz = pos.z + dz * d;
+                            let ok = sx >= 0.0
+                                && sz >= 0.0
+                                && rt
+                                    .cell(sx.floor() as u16, sz.floor() as u16)
+                                    .is_some_and(|c| c.land_type == water_land);
+                            if ok {
+                                valid_d = d;
+                            } else {
+                                break;
+                            }
+                            d += 0.10;
+                        }
+                        *slot = (valid_d - 0.12).max(0.0);
+                    }
+                }
+                let r_seed = self.next_rand();
                 self.water_ripples.push(WaterWaveRipple {
                     pos,
-                    max_radius: (1.05 + 1.45 * p).clamp(0.9, 4.2),
+                    max_radius: max_r,
                     age: 0.0,
-                    duration: (0.72 + 0.52 * p).clamp(0.65, 1.85),
+                    duration: (0.68 + 0.36 * p).clamp(0.62, 1.45),
                     rings: if p >= 0.85 { 3 } else { 2 },
+                    seed: r_seed,
+                    water_clearance: clearance,
                 });
                 // 2. Towering vertical water geyser plume (shoots up fast, falls under gravity!)
                 let col_cnt = if p >= 1.2 { 8 } else if p >= 0.65 { 5 } else { 3 };
@@ -1594,9 +1642,10 @@ impl Vfx3dState {
                         1.8_f32,
                     ),
                     SurfaceImpactKind::Concrete => (
-                        [0.64, 0.63, 0.60],
-                        [0.74, 0.73, 0.70],
-                        [0.42, 0.42, 0.44],
+                        // Crisp neutral/cool concrete dust & dark grey stone chips (NEVER yellowish!)
+                        [0.54, 0.56, 0.58],
+                        [0.68, 0.70, 0.72],
+                        [0.36, 0.37, 0.40],
                         0.9_f32,
                     ),
                     _ => (
@@ -2377,11 +2426,12 @@ impl Vfx3dState {
             }
         }
 
-        // 2b. Directional weapon muzzle flash starbursts & optical star flares (crisp & compact to keep sightlines clean)
+        // 2b. Punchy directional weapon muzzle flash starbursts, flame jets & optical star flares
+        //     (sharp spiky flame tongues — visceral firing punch with ZERO ugly giant round balls!)
         for mf in &self.muzzle_flashes {
             let t = (mf.age / mf.duration).clamp(0.0, 1.0);
-            let alpha = (1.0 - t).powf(2.0) * 0.42;
-            let r = mf.radius * (0.44 - 0.24 * t);
+            let alpha = (1.0 - t).powf(1.65) * 0.92;
+            let r = mf.radius * (0.90 - 0.36 * t);
             if mf.is_optical {
                 push_star_flare(
                     add_out,
@@ -2389,7 +2439,7 @@ impl Vfx3dState {
                     r,
                     cam_right,
                     cam_up,
-                    [mf.color[0], mf.color[1], mf.color[2], alpha],
+                    [mf.color[0], mf.color[1], mf.color[2], alpha * 0.72],
                     mf.roll + t * 0.35,
                 );
             } else {
@@ -2404,14 +2454,14 @@ impl Vfx3dState {
                     mf.spikes,
                 );
                 if mf.jet_len > 0.04 {
-                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.44 + 0.34 * (1.0 - t)));
+                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.68 + 0.42 * (1.0 - t)));
                     push_tapered_streak(
                         add_out,
                         jet_tip,
                         mf.pos,
                         cam_fwd,
-                        r * 0.26,
-                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.72],
+                        r * 0.34,
+                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.94],
                     );
                 }
             }
@@ -2442,25 +2492,56 @@ impl Vfx3dState {
             }
         }
 
-        // Concentric expanding water splash wave ripples from shells, bombs & naval impacts!
+        // Shoreline-clipped 24-segment frothy water wave ripples (depth-tested alpha pass, ZERO land bleed!)
         for wr in &self.water_ripples {
             let rings = wr.rings.max(1);
+            let y = wr.pos.y + 0.024;
             for i in 0..rings {
-                let delay = i as f32 * 0.14;
-                let span = (wr.duration - delay).max(0.20);
+                let delay = i as f32 * 0.13;
+                let span = (wr.duration - delay).max(0.18);
                 let t = (wr.age - delay) / span;
                 if !(0.0..1.0).contains(&t) {
                     continue;
                 }
                 let ease = 1.0 - (1.0 - t).powf(1.85);
-                let radius = (0.28 + wr.max_radius * ease) / 0.78;
-                let fade = (1.0 - t).powf(1.45) * (0.58 - i as f32 * 0.11).max(0.18);
-                push_shockwave_ring(
-                    add_out,
-                    wr.pos + Vec3::Y * 0.04,
-                    radius,
-                    [0.72 + 0.24 * (1.0 - t), 0.90 + 0.08 * (1.0 - t), 1.0, fade],
-                );
+                let r_mid = 0.14 + wr.max_radius * ease;
+                let half_band = (0.075 + 0.065 * ease).min(r_mid * 0.45);
+                let r_in = (r_mid - half_band).max(0.02);
+                let r_out = r_mid + half_band;
+                let base_a = (1.0 - t).powf(1.35) * (0.68 - i as f32 * 0.13).max(0.22);
+                let col_rgb = [0.76 + 0.20 * (1.0 - t), 0.90 + 0.08 * (1.0 - t), 0.98];
+                let norm = [wr.seed + i as f32 * 0.37, t, 6.0];
+                const SEGS: usize = 24;
+                for s in 0..SEGS {
+                    let s2 = (s + 1) % SEGS;
+                    let c0 = wr.water_clearance[s];
+                    let c1 = wr.water_clearance[s2];
+                    if r_in >= c0 && r_in >= c1 {
+                        continue;
+                    }
+                    let a0 = base_a * ((c0 - r_mid) / 0.18).clamp(0.0, 1.0);
+                    let a1 = base_a * ((c1 - r_mid) / 0.18).clamp(0.0, 1.0);
+                    if a0 <= 0.01 && a1 <= 0.01 {
+                        continue;
+                    }
+                    let ang0 = (s as f32 / SEGS as f32) * std::f32::consts::TAU;
+                    let ang1 = (s2 as f32 / SEGS as f32) * std::f32::consts::TAU;
+                    let (d0x, d0z) = (ang0.cos(), ang0.sin());
+                    let (d1x, d1z) = (ang1.cos(), ang1.sin());
+                    let r0_in = r_in.min(c0);
+                    let r0_out = r_out.min(c0);
+                    let r1_in = r_in.min(c1);
+                    let r1_out = r_out.min(c1);
+                    let u0 = s as f32 / SEGS as f32;
+                    let u1 = (s + 1) as f32 / SEGS as f32;
+                    let c_in0 = [col_rgb[0], col_rgb[1], col_rgb[2], a0];
+                    let c_in1 = [col_rgb[0], col_rgb[1], col_rgb[2], a1];
+                    let v0 = FxVertex3D { pos: [wr.pos.x + d0x * r0_in, y, wr.pos.z + d0z * r0_in], normal: norm, color: c_in0, uv: [u0, 0.0] };
+                    let v1 = FxVertex3D { pos: [wr.pos.x + d0x * r0_out, y, wr.pos.z + d0z * r0_out], normal: norm, color: c_in0, uv: [u0, 1.0] };
+                    let v2 = FxVertex3D { pos: [wr.pos.x + d1x * r1_out, y, wr.pos.z + d1z * r1_out], normal: norm, color: c_in1, uv: [u1, 1.0] };
+                    let v3 = FxVertex3D { pos: [wr.pos.x + d1x * r1_in, y, wr.pos.z + d1z * r1_in], normal: norm, color: c_in1, uv: [u1, 0.0] };
+                    alpha_out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+                }
             }
         }
 

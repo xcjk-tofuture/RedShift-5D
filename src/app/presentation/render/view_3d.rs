@@ -1460,8 +1460,28 @@ fn classify_surface_impact(
                 || cell.land_type == LandType::Railroad as u8
                 || cell.land_type == LandType::Rock as u8
                 || cell.land_type == LandType::Wall as u8
+                || cell.has_bridge_deck
             {
                 return SurfaceImpactKind::Concrete;
+            }
+            // Buildable concrete slabs / plazas / piers / airport aprons use `LandType::Clear` in RA2!
+            // Detect neutral grey pavement/concrete directly from the resolved tile radar RGB so
+            // shells hitting concrete slabs kick up grey stone dust instead of yellow/brown dirt.
+            let r = (u16::from(cell.radar_left[0]) + u16::from(cell.radar_right[0])) / 2;
+            let g = (u16::from(cell.radar_left[1]) + u16::from(cell.radar_right[1])) / 2;
+            let b = (u16::from(cell.radar_left[2]) + u16::from(cell.radar_right[2])) / 2;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = max_c - min_c;
+            let luma = (r * 3 + g * 6 + b) / 10;
+            if !is_snow && sat <= 24 && (56..=212).contains(&luma) {
+                return SurfaceImpactKind::Concrete;
+            }
+            if !is_snow && !is_desert && r >= 148 && g >= 122 && b <= 112 && r.saturating_sub(b) >= 34 {
+                return SurfaceImpactKind::Sand;
+            }
+            if is_snow && luma >= 175 {
+                return SurfaceImpactKind::Snow;
             }
         }
     }
@@ -1525,6 +1545,7 @@ fn classify_surface_impact(
                     Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z),
                     surf,
                     if ev.killed { 1.30 } else { 0.95 },
+                    live_t,
                 );
             }
         } else if ev.is_beam && !is_magnet_impact && from_visible {
@@ -1575,9 +1596,9 @@ fn classify_surface_impact(
                     .vfx
                     .spawn_weapon_impact_vfx(to, impact_kind, ev.color, ev.killed);
             }
-            // Physical shell/bullet-to-surface interaction: sand plumes, water geysers & ripples,
-            // dirt/grass clods, snow sprays & concrete chips!
-            let hits_surface = ev.target_id.is_none() || ev.is_explosive;
+            // Physical explosive shell/cannon/bomb-to-surface interaction: ONLY explosive ordnance
+            // (not small-arms bullets!) kicks up sand plumes, dirt/grass clods, concrete dust & water waves.
+            let hits_surface = ev.is_explosive;
             if hits_surface {
                 let live_t = state
                     .match_state
@@ -1592,12 +1613,8 @@ fn classify_surface_impact(
                 let surf_y = sample_terrain_world_y(live_t, to.x, to.z);
                 if (to.y - surf_y).abs() <= 1.25 || ev.target_id.is_none() {
                     let surf_pos = Vec3::new(to.x, surf_y.max(to.y.min(surf_y + 0.12)), to.z);
-                    let power = if ev.is_explosive {
-                        if ev.killed { 1.35 } else { 1.0 }
-                    } else {
-                        0.42
-                    };
-                    world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power);
+                    let power = if ev.killed { 1.35 } else { 1.0 };
+                    world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_t);
                 }
             }
         }
@@ -2014,9 +2031,9 @@ fn classify_surface_impact(
     ];
     let mc_fog = [
         mc_pack.fog_density,
-        1.0,
+        if mc_pack.cloud_shadows { 0.52 } else { 0.0 },
         mc_env_state.puddle_strength,
-        wetness,
+        mc_pack.shadow_softness,
     ];
     let mc_wonders = [
         if mc_pack.has_aurora {
@@ -2506,13 +2523,29 @@ fn classify_surface_impact(
             let fog_visible = !fog_enabled
                 || is_allied
                 || viewer_id.is_none_or(|viewer| {
-                    crate::app::presentation::instances::cell_shows_objects(
-                        viewer,
-                        sim.fog(),
-                        pos.rx(),
-                        pos.ry(),
-                        fog_of_war,
-                    )
+                    if cat == EntityCategory::Structure && (fw > 1 || fh > 1) {
+                        let w = u16::from(fw.max(1));
+                        let h = u16::from(fh.max(1));
+                        (0..h).any(|dy| {
+                            (0..w).any(|dx| {
+                                crate::app::presentation::instances::cell_shows_objects(
+                                    viewer,
+                                    sim.fog(),
+                                    pos.rx().saturating_add(dx),
+                                    pos.ry().saturating_add(dy),
+                                    fog_of_war,
+                                )
+                            })
+                        })
+                    } else {
+                        crate::app::presentation::instances::cell_shows_objects(
+                            viewer,
+                            sim.fog(),
+                            pos.rx(),
+                            pos.ry(),
+                            fog_of_war,
+                        )
+                    }
                 });
             // The first admitted infantry determines a civilian garrison's color.
             // Limbo records still carry the occupants' houses in the frame.
@@ -2628,7 +2661,18 @@ fn classify_surface_impact(
             } else {
                 raw_entity_world_y
             };
-            let concealed = !inside_board(pos.rx(), pos.ry()) || if cat == EntityCategory::Structure {
+            let entity_inside_board = if cat == EntityCategory::Structure && (fw > 1 || fh > 1) {
+                let w = u16::from(fw.max(1));
+                let h = u16::from(fh.max(1));
+                (0..h).any(|dy| {
+                    (0..w).any(|dx| {
+                        inside_board(pos.rx().saturating_add(dx), pos.ry().saturating_add(dy))
+                    })
+                })
+            } else {
+                inside_board(pos.rx(), pos.ry())
+            };
+            let concealed = !entity_inside_board || if cat == EntityCategory::Structure {
                 !is_revealed
             } else {
                 !fog_visible
@@ -3543,6 +3587,12 @@ fn classify_surface_impact(
                             Mat4::from_rotation_z(-2.0_f32.to_radians())
                         } else if upper_id == "NAMISL" {
                             Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                        } else if upper_id == "NATBNK" {
+                            // `NATBNK.vxl` was authored with a ~3.4 deg diagonal tilt
+                            // (z = -0.02998*x + 0.05075*y + 1.9029); level it dead-flat onto z = 0!
+                            Mat4::from_translation(Vec3::new(0.0, 0.0, -1.90))
+                                * Mat4::from_rotation_y((-0.02998_f32).atan())
+                                * Mat4::from_rotation_x((-0.05075_f32).atan())
                         } else {
                             Mat4::IDENTITY
                         }
@@ -6165,16 +6215,33 @@ fn classify_surface_impact(
                 );
             }
 
-            if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
+            if matches!(type_name.as_str(), "H2O_EXP1" | "H2O_EXP2" | "H2O_EXP3" | "WTRSPLSH") {
+                if !world_3d.vfx.has_seen_anim(anim_id) {
+                    let splash_p = match type_name.as_str() {
+                        "H2O_EXP3" => 1.30,
+                        "H2O_EXP2" => 0.95,
+                        _ => 0.65,
+                    };
+                    world_3d.vfx.register_explosion_if_new(anim_id, wpos, 0.30, false);
+                    let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
+                    world_3d.vfx.spawn_surface_impact_vfx(
+                        Vec3::new(wpos.x, surf_y, wpos.z),
+                        crate::render::world_3d_fx::SurfaceImpactKind::Water,
+                        splash_p,
+                        live_terrain,
+                    );
+                }
+            } else if let Some((scale, heavy)) = explosion_fx_scale(&type_name) {
                 let is_fresh = !world_3d.vfx.has_seen_anim(anim_id);
                 world_3d.vfx.register_explosion_if_new(anim_id, wpos, scale, heavy);
-                if is_fresh {
+                // Only genuine shell/artillery/bomb explosions kick up ground sand/dirt/concrete plumes (skip tiny bullet puffs!)
+                if is_fresh && (heavy || scale >= 0.60) {
                     let surf = classify_surface_impact(live_terrain, &presentation.theater_name, wpos);
                     let surf_y = sample_terrain_world_y(live_terrain, wpos.x, wpos.z);
                     if (wpos.y - surf_y).abs() <= 1.35 {
                         let surf_pos = Vec3::new(wpos.x, surf_y, wpos.z);
-                        let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.42, 2.2);
-                        world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power);
+                        let power = (scale * if heavy { 1.25 } else { 0.85 }).clamp(0.48, 2.2);
+                        world_3d.vfx.spawn_surface_impact_vfx(surf_pos, surf, power, live_terrain);
                     }
                 }
                 // Restrained first-person camera shockwave micro-shake on nearby heavy explosions!
@@ -6579,13 +6646,32 @@ fn classify_surface_impact(
             }
             let to = match ev.target {
                 crate::sim::combat::TargetKind::Entity(tid) => {
-                    if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == tid) {
-                        Vec3::new(a.cx, a.ground_y + (a.max_y - a.ground_y).max(0.45) * 0.52, a.cz)
+                    // Use the entity's actual 3D rendered model bounds center (so flying aircraft
+                    // & rocketeers get hit RIGHT IN THEIR FUSELAGE CENTER, never halfway to the ground!)
+                    if let Some(&(_, wmin, wmax, _, _)) =
+                        rendered_entity_bounds.iter().find(|&&(id, ..)| id == tid)
+                    {
+                        Vec3::new(
+                            (wmin[0] + wmax[0]) * 0.5,
+                            wmin[1] + (wmax[1] - wmin[1]) * 0.52,
+                            (wmin[2] + wmax[2]) * 0.5,
+                        )
                     } else if let Some(ent) = frame.object(tid) {
                         let tx = ent.position.rx() as f32 + ent.position.sub_x().to_num::<f32>() / 256.0;
                         let tz = ent.position.ry() as f32 + ent.position.sub_y().to_num::<f32>() / 256.0;
-                        let ty = sample_terrain_world_y(live_terrain, tx, tz) + 0.35;
-                        Vec3::new(tx, ty, tz)
+                        let gy = sample_terrain_world_y(live_terrain, tx, tz);
+                        let wy = ent
+                            .position
+                            .exact_z_leptons()
+                            .map_or(gy, |z| {
+                                (z as f32 / crate::util::lepton::GROUND_LEVEL_HEIGHT_LEPTONS as f32)
+                                    * ELEVATION_TO_WORLD
+                            })
+                            .max(gy);
+                        let y_off = if ent.category() == EntityCategory::Aircraft { 0.22 } else { 0.38 };
+                        Vec3::new(tx, wy + y_off, tz)
+                    } else if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == tid) {
+                        Vec3::new(a.cx, a.ground_y + (a.max_y - a.ground_y).max(0.45) * 0.52, a.cz)
                     } else {
                         continue;
                     }
@@ -6747,11 +6833,17 @@ fn classify_surface_impact(
             if is_turret_origin && let Some(&tip) = unit_turret_tips.get(&eid) {
                 return Some(tip);
             }
-            let anchor_pt = hud_anchors.iter().find(|(_, a)| a.stable_id == eid).map(|(_, a)| {
-                let h = (a.max_y - a.ground_y).max(0.45);
-                Vec3::new(a.cx, a.ground_y + h * height_frac, a.cz)
-            });
-            let mut p = if let Some(pt) = anchor_pt {
+            let bounds_pt = rendered_entity_bounds
+                .iter()
+                .find(|&&(id, ..)| id == eid)
+                .map(|&(_, wmin, wmax, _, _)| {
+                    Vec3::new(
+                        (wmin[0] + wmax[0]) * 0.5,
+                        wmin[1] + (wmax[1] - wmin[1]) * height_frac,
+                        (wmin[2] + wmax[2]) * 0.5,
+                    )
+                });
+            let mut p = if let Some(pt) = bounds_pt {
                 pt
             } else if let Some(ent) = frame_opt.as_ref().and_then(|f| f.object(eid)) {
                 let pos = &ent.position;
@@ -6765,7 +6857,17 @@ fn classify_surface_impact(
                             * ELEVATION_TO_WORLD
                     })
                     .max(gy);
-                Vec3::new(wx, wy + if is_turret_origin { 0.56 } else { 0.36 }, wz)
+                let y_off = if is_turret_origin {
+                    0.56
+                } else if ent.category() == EntityCategory::Aircraft {
+                    0.22
+                } else {
+                    0.36
+                };
+                Vec3::new(wx, wy + y_off, wz)
+            } else if let Some((_, a)) = hud_anchors.iter().find(|(_, a)| a.stable_id == eid) {
+                let h = (a.max_y - a.ground_y).max(0.45);
+                Vec3::new(a.cx, a.ground_y + h * height_frac, a.cz)
             } else {
                 return None;
             };
@@ -8432,11 +8534,18 @@ fn classify_surface_impact(
             } else if let Some((limbs, _model_h, _)) =
                 world_3d.custom_vxl_limbs_at_frame(device, &upper_armed, 0)
             {
+                let ghost_align = if upper_armed == "NATBNK" {
+                    Mat4::from_translation(Vec3::new(0.0, 0.0, -1.90))
+                        * Mat4::from_rotation_y((-0.02998_f32).atan())
+                        * Mat4::from_rotation_x((-0.05075_f32).atan())
+                } else {
+                    Mat4::IDENTITY
+                };
                 for (limb_idx, local) in limbs.into_iter().enumerate() {
                     voxel_draws.push((
                         VoxelMeshKey::new(&upper_armed, 0, 0, limb_idx),
                         VoxelInstanceGpu {
-                            model: (ghost_anchor * local).to_cols_array_2d(),
+                            model: (ghost_anchor * ghost_align * local).to_cols_array_2d(),
                             tint_alpha: ghost_tint,
                             remap_and_pal: [0, 0],
                             slice_params: [1.0, 0.0, 1.0, 0.0],
@@ -8779,6 +8888,7 @@ fn weapon_anim_replaced(name: &str) -> bool {
         "CDGAS" | "GUNFIRE" | "GUNFIRE2" | "RING1" | "UCFLASH" | "UCCONS" | "UCINIT"
         | "MGUN-N" | "MGUN-NE" | "MGUN-E" | "MGUN-SE"
         | "MGUN-S" | "MGUN-SW" | "MGUN-W" | "MGUN-NW"
+        | "H2O_EXP1" | "H2O_EXP2" | "H2O_EXP3" | "WTRSPLSH"
     )
 }
 
