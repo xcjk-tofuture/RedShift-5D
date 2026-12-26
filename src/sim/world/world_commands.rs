@@ -280,6 +280,11 @@ impl Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
         if self.network_crew_active() {
+            // A standby seat (RTS yielded while all 4 FPS seats were occupied)
+            // cannot issue gameplay orders until it claims RTS or an open FPS slot.
+            if sender.is_some_and(|s| self.network_standby_source(s)) {
+                return false;
+            }
             // Decode ordinary orders only. Planning and auxiliary orders
             // must not mutate state before the actor/target checks below.
             if sender.is_some_and(|s| self.network_fps_source(s)) && !Self::pilot_command(cmd)
@@ -381,8 +386,15 @@ impl Simulation {
                 return false;
             }
         }
-        if (has_grants && sender.is_some() && granted_source.is_none())
-            || (!pilot_order && self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None))
+        let crew_or_pilot_exempt = sender.is_some_and(|s| {
+            (self.network_fps_source(s) && (Self::pilot_command(cmd) || pilot_order))
+                || matches!(cmd, Command::SynchronizedRecord { record }
+                    if record.opcode() == crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE)
+        });
+        if (has_grants && sender.is_some() && granted_source.is_none() && !crew_or_pilot_exempt)
+            || (!pilot_order
+                && !crew_or_pilot_exempt
+                && self.network_command_actor_foreign(command_owner, granted_source, cmd, rules, None))
         {
             return false;
         }
@@ -534,7 +546,7 @@ impl Simulation {
                     let entity_id = (event.entity_id != 0).then_some(event.entity_id);
                     if self.network_crew_active() {
                         let previous = self.network_pilot_actor(source);
-                        let accepted = self.apply_network_possession(source, owner, entity_id);
+                        let accepted = self.apply_network_possession_with_rules(source, owner, entity_id, Some(rules));
                         if accepted && entity_id != previous && let Some(id) = entity_id {
                             // Stop through the class setter before the pilot's first input.
                             // A failed or repeated request must not interrupt an order.
@@ -1214,6 +1226,7 @@ impl Simulation {
                 // are told apart by their own sources. A watcher sends
                 // nothing: the followed player's EXIT is a remote one too.
                 let local = !self.session.watcher()
+                    && self.session.pending_mid_join_source().is_none()
                     && match (self.session.local_shared_house_source(), sender) {
                         (Some(local), Some(sender)) => local == sender,
                         _ => self

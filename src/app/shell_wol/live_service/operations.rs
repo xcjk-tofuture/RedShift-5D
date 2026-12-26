@@ -130,6 +130,10 @@ impl LiveService {
             signing_in_remembered: false,
             watching: None,
             spawned_watch: None,
+            pending_snapshot_request: None,
+            mid_join_snapshot_target_match: None,
+            mid_join_snapshot_downloading: None,
+            mid_join_snapshot_ready: None,
         }
     }
 
@@ -265,6 +269,9 @@ impl LiveService {
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
         self.relay_lapses_at = None;
+        self.mid_join_snapshot_target_match = None;
+        self.mid_join_snapshot_downloading = None;
+        self.mid_join_snapshot_ready = None;
         let payload = self.finish_payload(&match_id, now);
         self.back_to_room = false;
         self.network_quality = None;
@@ -488,6 +495,12 @@ impl LiveService {
     /// holds. A room left for the match, as Quick Match leaves it, keeps it.
     pub(super) fn hold_match(&mut self, match_id: Option<String>) {
         if self.match_id != match_id {
+            if match_id.is_none() {
+                self.pending_snapshot_request = None;
+                self.mid_join_snapshot_target_match = None;
+                self.mid_join_snapshot_downloading = None;
+                self.mid_join_snapshot_ready = None;
+            }
             let _ = self
                 .requests
                 .send(http::Request::HoldMatch(match_id.clone()));
@@ -551,17 +564,17 @@ impl LiveService {
         let start = prepare().inspect_err(|_| {
             self.command("unwatch", json!({"match_id": match_id}));
         })?;
+        let mid_join = start.mid_join.is_some();
         self.watching = Some(Watching {
             match_id: match_id.to_owned(),
+            mid_join,
             start: Some(start),
         });
         maps::watch(self, match_id.to_owned());
         Ok(())
     }
 
-    /// This game stops watching: `unwatch` frees its place at once, which
-    /// the lobby frees anyway once its grant runs out. False when it
-    /// watches nothing.
+    /// This game stops watching (or aborts a pending mid-join before gameplay).
     pub(super) fn stop_watching(&mut self) -> bool {
         let Some(watching) = self.watching.take() else {
             return false;
@@ -569,7 +582,14 @@ impl LiveService {
         self.next_renewal_attempt = None;
         self.relay_renewal_due = None;
         self.relay_lapses_at = None;
-        self.command("unwatch", json!({"match_id":watching.match_id}));
+        self.mid_join_snapshot_target_match = None;
+        self.mid_join_snapshot_downloading = None;
+        self.mid_join_snapshot_ready = None;
+        if watching.mid_join {
+            self.command("finish", json!({"match_id": watching.match_id}));
+        } else {
+            self.command("unwatch", json!({"match_id": watching.match_id}));
+        }
         true
     }
 

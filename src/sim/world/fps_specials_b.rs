@@ -128,6 +128,19 @@ pub(super) fn has_c4(entity: &GameEntity, object: &ObjectType, rules: &RuleSet) 
     }
 }
 
+/// TechnoClass::SetGunnerWeapon (0x0070DC70) selects the weapon slot,
+/// independent of which turret graphic the slot happens to reuse.
+pub(super) fn gunner_weapon<'r>(
+    entity: &GameEntity,
+    object: &'r ObjectType,
+    rules: &'r RuleSet,
+) -> Option<&'r crate::rules::weapon_type::WeaponType> {
+    let slot = entity.current_weapon_number().max(0) as usize;
+    let elite = entity.veterancy.rank_kind() == crate::sim::combat::veterancy::VeterancyRank::Elite;
+    let name = if elite { object.elite_weapon_at(slot) } else { None };
+    name.or_else(|| object.weapon_at(slot)).and_then(|n| rules.weapon(n))
+}
+
 /// The weapon the FPS fire path selects: the deployed secondary for an
 /// infantryman in a deploy action, else the primary. Mirrors
 /// `spawn_fps_bullet`'s `use_deployed_secondary`.
@@ -136,6 +149,9 @@ fn fps_click_weapon<'r>(
     object: &'r ObjectType,
     rules: &'r RuleSet,
 ) -> Option<&'r crate::rules::weapon_type::WeaponType> {
+    if object.gunner {
+        return gunner_weapon(entity, object, rules);
+    }
     let deployed = entity.category() == EntityCategory::Infantry
         && (entity.is_fully_deployed() || entity.infantry_deploy_doing());
     let name = if deployed {
@@ -438,13 +454,17 @@ fn passenger_weapon<'r>(
     }
     let rank = passenger.veterancy.rank();
     let primary = || crate::sim::combat::combat_weapon::primary_for_tier(object, rank);
-    let name = if airborne
-        || object.open_transport_weapon == 1
-        || (object.open_transport_weapon < 0 && object.deployer)
-    {
-        crate::sim::combat::combat_weapon::secondary_for_tier(object, rank).or_else(primary)
-    } else {
-        primary()
+    let secondary = || crate::sim::combat::combat_weapon::secondary_for_tier(object, rank);
+    // TechnoClass::SelectWeapon 0x006F33D9: the explicit cargo slot takes
+    // precedence. Deployer alone must not select a self-centred deploy pulse.
+    let name = match object.open_transport_weapon {
+        0 => primary(),
+        1 => secondary().or_else(primary),
+        _ if airborne => secondary().filter(|name| {
+            rules.weapon(name).and_then(|w| w.projectile.as_deref())
+                .and_then(|p| rules.projectile(p)).is_some_and(|p| p.aa)
+        }).or_else(primary),
+        _ => primary(),
     }?;
     let weapon = rules.weapon(name)?;
     let warhead = weapon.warhead.as_deref().and_then(|name| rules.warhead(name));
@@ -461,8 +481,8 @@ pub(super) fn armed_passenger(sim: &Simulation, hull: &GameEntity, rules: &RuleS
 }
 
 /// The shots a `BFRT`-style `OpenTopped=yes` transport's passengers can add
-/// to the driver's shot. Ground fire uses each passenger's primary weapon; AA
-/// fire (`aim_airborne`) uses its secondary. Unarmed passengers (a pure
+/// to the driver's shot. Honor OpenTransportWeapon before normal ground / AA
+/// selection. Unarmed passengers (a pure
 /// Engineer) and zero-damage weapons are skipped.
 pub fn fps_open_topped_passenger_shots(
     sim: &Simulation,
@@ -2122,6 +2142,20 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
     }
 
     #[test]
+    fn bfrt_does_not_turn_a_desolators_rifle_into_its_area_deploy_action() {
+        let rules = rules();
+        let mut sim = scene(&rules);
+        let hull = spawn(&mut sim, &rules, "BFRT", "Americans", 10, 10);
+        let rider = spawn(&mut sim, &rules, "DESO", "Americans", 11, 10);
+        sim.substrate.entities.get_mut(hull).unwrap().passenger_role_mut_for_test()
+            .cargo_mut().unwrap().set_passengers_for_test(vec![rider]);
+        for pitched_up in [false, true] {
+            let volley = fps_open_topped_passenger_shots(&sim, hull, pitched_up, &rules);
+            assert_eq!(volley[0].weapon_name, "RadBeamWeapon");
+        }
+    }
+
+    #[test]
     fn bfrt_manual_and_guard_fire_share_the_cargo_port_after_turning() {
         let rules = rules();
         let mut sim = scene(&rules);
@@ -2345,6 +2379,12 @@ Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
         );
         let initial_bullets = std::mem::take(&mut sim.fps_bullets);
         assert_eq!(initial_bullets.len(), 2, "both passengers fire on frame 0 without a fake hull bullet");
+
+        let sniper = initial_bullets.iter().find(|b| b.damage == 125).unwrap();
+        assert!(!sniper.is_explosive, "AWP rounds must not become tank shells inside a fortress");
+        assert!((glam::Vec3::from_array(sniper.vel).length() - 9.5).abs() < 0.001);
+        let rifle = initial_bullets.iter().find(|b| b.damage == 20).unwrap();
+        assert!((glam::Vec3::from_array(rifle.vel).length() - 4.4).abs() < 0.001);
 
         let mut ggi_shots = 1_usize;
         let mut snipe_shots = 1_usize;

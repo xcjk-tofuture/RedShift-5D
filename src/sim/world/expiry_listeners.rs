@@ -118,6 +118,11 @@ impl ExpiryListeners {
             || anims.iter().map(|(&id, _)| id).collect(),
         );
         self.anims.reread(ids, |id, names| {
+            // Local/presentation anims live outside `anims.iter()` and are
+            // retired by `presentation_anim_orphaned`, never pointer-expiry.
+            if crate::sim::anim_class::is_local_anim_id(id) {
+                return None;
+            }
             anims.get(id).map(|anim| named(names, anim.expiry_names()))
         });
         let ids = self.particle_systems.rereads(

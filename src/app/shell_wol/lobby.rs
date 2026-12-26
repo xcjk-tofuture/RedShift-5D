@@ -1521,6 +1521,22 @@ fn refill_games(state: &mut AppState) {
         .iter()
         .find(|mode| mode.class == crate::skirmish_modes::MpModeClass::Cooperative)
         .map(|mode| state.csf_text(&mode.ui_name_key));
+    let active_match_names: std::collections::HashSet<String> = if lobby.ui.is_modern() {
+        lobby
+            .matches
+            .iter()
+            .filter(|m| !m.name.is_empty())
+            .map(|m| m.name.to_ascii_lowercase())
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    if !active_match_names.is_empty() {
+        rows.retain(|row| {
+            let channel = &lobby.games[row.record];
+            !active_match_names.contains(&channel.name.to_ascii_lowercase())
+        });
+    }
     for row in &mut rows {
         let channel = &lobby.games[row.record];
         if lobby.ui.is_modern() {
@@ -1550,14 +1566,32 @@ fn refill_games(state: &mut AppState) {
             {
                 row.text = heading;
             }
-            row.text.insert_str(0, "[精简模式] ");
+            row.text.insert_str(0, "[经典模式] ");
         }
         if cooperative_campaign(state, channel).is_some() {
             row.tag = tag.clone();
         }
     }
     if lobby.ui.is_modern() {
-        rows.extend(watch_rows(&lobby.matches, &crate::i18n::tr(WATCH_LIST_TAG)));
+        let match_labels: Vec<Option<String>> = lobby
+            .matches
+            .iter()
+            .map(|watch| {
+                watch.campaign.then(|| {
+                    let file = watch
+                        .summary
+                        .as_ref()
+                        .and_then(|s| s.map.as_deref())
+                        .unwrap_or(&watch.map);
+                    lobby.stock_labels.title(state, file)
+                })
+            })
+            .collect();
+        rows.extend(watch_rows(
+            &lobby.matches,
+            &match_labels,
+            &crate::i18n::tr(WATCH_LIST_TAG),
+        ));
         // VERA: the online page's filter row hides the rest.
         let filter = state.frontend.wol_lobby_globals.room_filter;
         let search = lobby.ui.search_text();
@@ -1604,23 +1638,86 @@ fn room_heading(
     )
 }
 
-/// Matches follow open rooms. The match ID keys selection across refreshes.
-/// Older listings without a descriptive header retain their viewer counts.
-fn watch_rows(matches: &[service::WolMatch], tag: &str) -> Vec<WolGameRow> {
-    matches
-        .iter()
-        .enumerate()
-        .map(|(record, watch)| {
-            let name = if watch.name.is_empty() {
-                &watch.map
+/// Matches follow open rooms. Every active match appears as strictly ONE row
+/// in the lobby list (even when multiple Skirmish Houses have open FPS seats);
+/// players pick or switch their target faction inside the staging room.
+fn watch_rows(
+    matches: &[service::WolMatch],
+    campaign_titles: &[Option<String>],
+    tag: &str,
+) -> Vec<WolGameRow> {
+    let mut rows = Vec::with_capacity(matches.len());
+    for (record, watch) in matches.iter().enumerate() {
+        let base_name = if !watch.name.is_empty() {
+            watch.name.clone()
+        } else if let Some(first) = watch.names.first() {
+            format!("{first}'s_game")
+        } else {
+            watch.map.clone()
+        };
+        let display_name = if !watch.names.is_empty()
+            && !base_name
+                .to_ascii_lowercase()
+                .contains(&watch.names[0].to_ascii_lowercase())
+        {
+            format!("{base_name} ({})", watch.names[0])
+        } else {
+            base_name
+        };
+        let map_label = campaign_titles
+            .get(record)
+            .and_then(|t| t.as_deref())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&watch.map);
+        let heading = if watch.campaign {
+            format!("[战役模式] {map_label} · {display_name}")
+        } else {
+            let raw = room_heading(&display_name, watch.summary.as_ref(), map_label)
+                .unwrap_or_else(|| display_name.clone());
+            format!("[经典模式] {raw}")
+        };
+        let first_open = watch.houses.iter().find(|h| h.open_fps > 0);
+        if watch.open_fps_slots > 0
+            && let Some(house) = first_open
+        {
+            let max_fps: u32 = watch
+                .houses
+                .iter()
+                .filter(|h| h.open_fps > 0)
+                .map(|h| h.max_fps)
+                .sum();
+            let house_tag = if watch.campaign {
+                format!("中途FPS·战役 +{}", watch.open_fps_slots)
             } else {
-                &watch.name
+                format!("中途FPS +{}", watch.open_fps_slots)
             };
-            WolGameRow {
+            let text = format!("{heading} [FPS空位{}/{}]", watch.open_fps_slots, max_fps);
+            rows.push(WolGameRow {
+                record,
+                name: format!("{}#{}", watch.match_id, house.house),
+                text,
+                greyed: false,
+                kind: GameTypeIcon::Plain,
+                keyed: watch.password,
+                limit_icon: None,
+                ping: -1,
+                tag: Some(house_tag),
+                watch: true,
+            });
+        } else {
+            rows.push(WolGameRow {
                 record,
                 name: watch.match_id.clone(),
-                text: room_heading(&watch.name, watch.summary.as_ref(), &watch.map)
-                    .unwrap_or_else(|| format!("{name} {}/{}", watch.watchers, watch.max_watchers)),
+                text: room_heading(&watch.name, watch.summary.as_ref(), &watch.map).unwrap_or_else(
+                    || {
+                        let fallback = if watch.name.is_empty() {
+                            &watch.map
+                        } else {
+                            &watch.name
+                        };
+                        format!("{fallback} {}/{}", watch.watchers, watch.max_watchers)
+                    },
+                ),
                 greyed: watch.watchers >= watch.max_watchers,
                 kind: GameTypeIcon::Plain,
                 keyed: false,
@@ -1628,9 +1725,10 @@ fn watch_rows(matches: &[service::WolMatch], tag: &str) -> Vec<WolGameRow> {
                 ping: -1,
                 tag: Some(tag.to_owned()),
                 watch: true,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    rows
 }
 
 /// The co-op campaign whose map a game's exInfo names.
@@ -2109,8 +2207,12 @@ fn begin_join(state: &mut AppState, row: usize, show: bool) {
     if !admitted {
         return;
     }
-    if let Some(match_id) = selected_match(lobby) {
-        begin_watch(state, match_id);
+    if let Some((match_id, mid_join_house)) = selected_match_target(lobby) {
+        if let Some(house) = mid_join_house {
+            begin_mid_join(state, match_id, Some(house));
+        } else {
+            begin_watch(state, match_id);
+        }
         return;
     }
     let Some(channel) = selected_channel(lobby) else {
@@ -2147,14 +2249,103 @@ fn join_any(state: &mut AppState) {
     begin_join(state, row, false);
 }
 
-/// VERA: the match of the selected watch row.
-fn selected_match(lobby: &WolLobby) -> Option<String> {
-    lobby
-        .ui
-        .selected_game()
-        .filter(|row| row.watch)
-        .and_then(|row| lobby.matches.get(row.record))
-        .map(|watch| watch.match_id.clone())
+/// VERA: the match (and optional mid-join FPS House byte) of the selected row.
+fn selected_match_target(lobby: &WolLobby) -> Option<(String, Option<u8>)> {
+    let row = lobby.ui.selected_game().filter(|row| row.watch)?;
+    let watch = lobby.matches.get(row.record)?;
+    if let Some((_, house_str)) = row.name.split_once('#')
+        && let Ok(house) = house_str.parse::<u8>()
+    {
+        return Some((watch.match_id.clone(), Some(house)));
+    }
+    Some((watch.match_id.clone(), None))
+}
+
+/// VERA: Join on a mid-join FPS row first enters the staging room preview
+/// (`mid_join_preview`), reserving 1 FPS seat while showing game status & rules.
+fn begin_mid_join(state: &mut AppState, match_id: String, house: Option<u8>) {
+    let Some(lobby) = lobby_mut(state) else {
+        return;
+    };
+    lobby.ui.set_commands(false, false, false);
+    lobby.step = Step::Watching {
+        match_id: match_id.clone(),
+        request: None,
+    };
+    show_wait(state, "VERA:ContactingOnline");
+    request(
+        state,
+        WolServiceRequest::MidJoinPreview {
+            match_id,
+            house,
+            key: String::new(),
+        },
+    );
+}
+
+/// VERA: enter the real `0xC9` online room after the server reserved 1 FPS seat.
+pub(super) fn enter_mid_join_room(
+    state: &mut AppState,
+    channel: WolChannel,
+    members: Vec<WolMember>,
+) {
+    close_wait(state);
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.step = Step::Ready;
+        lobby.pending = None;
+    }
+    let listed = members.clone();
+    sort_lobby(state, |lobby, sort, rank| {
+        lobby.users_listed(channel, members, sort, rank);
+    });
+    request_listed(state, &listed);
+    let mut local = state.frontend.multiplayer_shell_runtime.local_participant();
+    if local.is_observer() {
+        local.role = Default::default();
+    }
+    App::open_wol_joined_setup(state, local, Some(7));
+    let me = nickname(state);
+    let users: Vec<(String, bool)> = lobby(state)
+        .map(|lobby| {
+            lobby
+                .members
+                .iter()
+                .filter(|member| !member.name.eq_ignore_ascii_case(&me))
+                .map(|member| (member.name.clone(), member.flags & MEMBER_OPERATOR != 0))
+                .collect()
+        })
+        .unwrap_or_default();
+    setup::guest_users_listed_mid_join(state, &users);
+}
+
+/// VERA: switch reserved target House in-place inside an open `0xC9` mid-join room.
+pub(crate) fn switch_mid_join_house_in_room(state: &mut AppState, match_id: String, house: u8) {
+    request(
+        state,
+        WolServiceRequest::MidJoinPreview {
+            match_id,
+            house: Some(house),
+            key: String::new(),
+        },
+    );
+}
+
+/// VERA: player confirmed mid-join from inside the real `0xC9` room (`Accept`).
+pub(crate) fn confirm_mid_join_from_room(state: &mut AppState, match_id: String, house: u8) {
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.step = Step::Watching {
+            match_id: match_id.clone(),
+            request: None,
+        };
+    }
+    request(
+        state,
+        WolServiceRequest::MidJoin {
+            match_id,
+            house: Some(house),
+            key: String::new(),
+        },
+    );
 }
 
 /// VERA: Join on a watch row sends the lobby's `watch` for its match
@@ -2195,6 +2386,28 @@ pub(crate) fn watch_admitted(state: &mut AppState) -> bool {
     true
 }
 
+fn close_mid_join_room_to_lobby(state: &mut AppState, leave_server: bool) {
+    if state.frontend.shell_route != ShellRoute::NetworkSetup {
+        return;
+    }
+    if leave_server {
+        request(state, WolServiceRequest::LeaveChannel);
+    }
+    if let Some(lobby) = lobby_mut(state) {
+        lobby.members.clear();
+        lobby.current = None;
+        lobby.shown = true;
+    }
+    if state.match_state.session.network_setup().is_some()
+        || state.frontend.network_setup_protocol.is_some()
+    {
+        setup::abandon_for_wol_runner(state);
+    }
+    state.frontend.shell_route = ShellRoute::WolLobby;
+    let dialog = runner_dialog(state);
+    state.frontend.shell_controller.reset_to(dialog);
+}
+
 /// VERA: a granted watch could not start (its map, version or relay): the
 /// wait closes, when it is still up, and a box says why.
 pub(crate) fn watch_failed(state: &mut AppState, key: &str) {
@@ -2205,6 +2418,7 @@ pub(crate) fn watch_failed(state: &mut AppState, key: &str) {
         lobby.step = Step::Ready;
         close_wait(state);
     }
+    close_mid_join_room_to_lobby(state, false);
     show_box(state, key, false, BoxThen::WatchFailed);
 }
 
@@ -2220,6 +2434,7 @@ fn watch_refused(state: &mut AppState, code: u32) {
     }
     lobby.step = Step::Ready;
     close_wait(state);
+    close_mid_join_room_to_lobby(state, true);
     show_box(state, watch_refusal_key(code), false, BoxThen::WatchFailed);
 }
 

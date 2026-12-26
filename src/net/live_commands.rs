@@ -23,7 +23,8 @@ mod startup;
 mod timing;
 pub use sequenced::{
     CommandDeliveryTrace, DeliveryCounters, MatchConnectionChange, MatchPauseChange,
-    MatchSpeedChange, MultiplayerPauseStatus, NarrativeHold, SequencedError, SequencedTiming,
+    MatchSpeedChange, MultiplayerPauseStatus, NarrativeHold, SequencedCheckpoint, SequencedError,
+    SequencedTiming,
 };
 pub use startup::{StartupAgreement, StartupError};
 /// The share of each second the relay lets a player's simulation take,
@@ -123,7 +124,13 @@ pub fn relay_clock(
     };
     let certificate =
         OrderingCertificate::parse(&bytes).map_err(|_| StartupError::InvalidAdmission)?;
-    if certificate.sources_mask.count_ones() as usize != houses {
+    let mid_join = transport.mid_join_certificate().is_some();
+    let count = certificate.sources_mask.count_ones() as usize;
+    if if mid_join {
+        count < houses + 1
+    } else {
+        count != houses
+    } {
         return Err(StartupError::ClockRoster);
     }
     Ok(Some(certificate).filter(OrderingCertificate::relay_orders))
@@ -276,18 +283,28 @@ impl LiveCommandSession {
         } else {
             NetworkSendPolicy::FrameSendRate2 { frame_send_rate }
         };
+        let mid_join = transport.mid_join_certificate().is_some();
         let sequenced = clock
             .map(|clock| {
                 sequenced::SequencedSession::new(&agreement, &transport, local_house, &clock)
             })
             .transpose()?;
-        let startup = startup::StartupHandshake::new(
-            agreement,
-            local_house,
-            houses.iter().copied(),
-            initial_seed,
-            frame_send_rate,
-        )?;
+        let startup = if mid_join {
+            startup::StartupHandshake::new_mid_join(
+                agreement,
+                houses.iter().copied(),
+                initial_seed,
+                frame_send_rate,
+            )?
+        } else {
+            startup::StartupHandshake::new(
+                agreement,
+                local_house,
+                houses.iter().copied(),
+                initial_seed,
+                frame_send_rate,
+            )?
+        };
         Ok(Self {
             transport,
             exchange: CommandExchange::new(houses)?,
@@ -322,6 +339,21 @@ impl LiveCommandSession {
 
     pub fn uses_sequenced_lockstep(&self) -> bool {
         self.sequenced.is_some()
+    }
+
+    pub fn is_mid_join(&self) -> bool {
+        self.transport.mid_join_certificate().is_some()
+    }
+
+    pub fn mid_join_local_house_index(&self) -> Option<u8> {
+        let cert = self.transport.mid_join_certificate()?;
+        crate::net::udp::MidJoinCertificate::parse(&cert)
+            .ok()
+            .map(|c| c.house)
+    }
+
+    pub fn mid_join_local_relay_source(&self) -> Option<u8> {
+        self.transport.relay_source()
     }
 
     /// Remote Houses whose connection the relay ended in frames dispatched so
@@ -498,6 +530,23 @@ impl LiveCommandSession {
         self.sequenced
             .as_ref()
             .is_some_and(|session| session.restoring())
+    }
+
+    pub fn last_dispatched_checkpoint(&self) -> Option<&sequenced::SequencedCheckpoint> {
+        self.sequenced
+            .as_ref()
+            .and_then(|session| session.last_dispatched_checkpoint())
+    }
+
+    pub fn restore_from_checkpoint(
+        &mut self,
+        checkpoint: sequenced::SequencedCheckpoint,
+    ) -> Result<(), LiveCommandError> {
+        let session = self
+            .sequenced
+            .as_mut()
+            .ok_or(LiveCommandError::Sequenced(SequencedError::InvalidTimeline))?;
+        session.restore_from_checkpoint(checkpoint, Some(&mut self.transport))
     }
 
     /// VERA: this game watches the match instead of playing in it

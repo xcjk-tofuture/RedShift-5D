@@ -52,8 +52,12 @@ pub(super) fn enter_timed_start(
         state,
         NetworkSetupEvent::Negotiated { result: 0 },
     )?;
-    // A watched match is no match of this player's: nothing finishes it.
-    if service.watching.is_none() && service.spawned_watch.is_none() {
+    // A mid-joiner transitions from the lobby preparation slot into a real match
+    // participant (renewing via `renew_relay` and finishing via `finish`).
+    if service.watching.as_ref().is_some_and(|w| w.mid_join) {
+        service.watching = None;
+        service.hold_match(Some(match_id));
+    } else if service.watching.is_none() && service.spawned_watch.is_none() {
         service.hold_match(Some(match_id));
     }
     service.pending = None;
@@ -164,6 +168,7 @@ pub(super) fn begin_start(
             address: start.relay.address,
             gateway: None,
             grant,
+            mid_join_certificate: None,
             resume_pings: None,
         },
     )
@@ -209,6 +214,9 @@ pub(super) fn prepare_watch(
             clan: false,
         },
     )?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.set_locked_for_watch();
+    }
     state
         .match_state
         .session
@@ -232,9 +240,134 @@ pub(super) fn prepare_watch(
         seed: started.seed,
         address: started.relay.address,
         grant,
+        mid_join: None,
         pings: started.pings,
         // The lobby lists no clan room, whose start splits its
         // players by squad.
+        terms: crate::app::match_runtime::session::WolStartTerms {
+            tournament: started.tournament,
+            squad_lists: Default::default(),
+            quick_coop: started.quick_coop,
+        },
+    })
+}
+
+/// The lobby's `mid_join_started`: bootstrap the exact initial match world (so
+/// deterministic replay from seq 1 matches every peer), and attach the signed
+/// `VMJ1` mid-join certificate admitting this player's FPS (`UnitsOnly`) seat.
+pub(super) fn prepare_mid_join(
+    state: &mut AppState,
+    started: wire::MidJoinStarted,
+    player_id: &str,
+) -> Result<WatchStart> {
+    use base64::Engine;
+    ensure!(
+        started.relay.source_index == started.joined_source,
+        "mid-join grant source mismatch"
+    );
+    let relay_grant = wire::RelayGrant {
+        address: started.relay.address,
+        ticket: started.relay.ticket,
+        packet_key: started.relay.packet_key,
+        payload_key: started.relay.payload_key,
+        source_index: started.relay.source_index,
+        ordering_certificate: started.relay.ordering_certificate,
+        federation: started.relay.federation,
+    };
+    let grant = decode_relay_grant(&relay_grant, &started.match_id, player_id)?;
+    let mid_join_cert = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&started.relay.mid_join_certificate)
+        .map_err(|_| anyhow!("invalid mid_join_certificate encoding"))?;
+    let parsed_mj = crate::net::udp::MidJoinCertificate::parse(&mid_join_cert)
+        .map_err(|_| anyhow!("invalid mid_join_certificate payload"))?;
+    ensure!(
+        parsed_mj.source == started.joined_source
+            && parsed_mj.house == started.target_house
+            && parsed_mj.role == crate::net::udp::MID_JOIN_ROLE_UNITS_ONLY,
+        "mid_join_certificate does not match FPS admission"
+    );
+    for (index, user) in started.users.iter().enumerate() {
+        ensure!(
+            usize::from(user.source_index) == index,
+            "noncanonical source index"
+        );
+    }
+    let hosts: Vec<_> = started
+        .users
+        .iter()
+        .filter(|user| user.flags & 1 != 0)
+        .collect();
+    ensure!(hosts.len() == 1, "start requires one admitted host");
+    let host_name = hosts[0].name.clone();
+    let followed = followed_user(&started.users, &started.options.launch.humans)
+        .ok_or_else(|| anyhow!("the match has no player to follow"))?
+        .to_owned();
+    let names: Vec<_> = started.users.iter().map(|user| user.name.clone()).collect();
+    let room = started.options.campaign.clone();
+    if let Some(room) = &room {
+        campaign_room::verify_current(state, room)?;
+    }
+    let options = started.options.into_options(&followed)?;
+    let speed = options.launch.options.game_speed;
+    crate::app::shell_network_setup::install_watch_setup(
+        state,
+        options,
+        crate::app::match_runtime::session::NetworkRoom {
+            tournament: started.tournament != 0,
+            clan: false,
+        },
+    )?;
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.set_locked_for_watch();
+    }
+    state
+        .match_state
+        .session
+        .canonicalize_online_roster(&names)?;
+    for entry in &started.mid_joins {
+        state
+            .match_state
+            .session
+            .record_mid_join_name(entry.source_index, entry.name.clone());
+    }
+    if state
+        .match_state
+        .session
+        .mid_join_player_name(
+            crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(started.joined_source)
+                .unwrap_or(-1),
+        )
+        .is_none()
+    {
+        let local_name = state.frontend.wol_account.nickname.trim().to_owned();
+        if !local_name.is_empty() {
+            state
+                .match_state
+                .session
+                .record_mid_join_name(started.joined_source, local_name);
+        }
+    }
+    if let Some(room) = room {
+        state
+            .match_state
+            .session
+            .accept_campaign_room(Some(room), speed)?;
+        campaign_room::report_local_files(state, true)?;
+    }
+    Ok(WatchStart {
+        version: started.version,
+        rules_digest: started.rules_digest,
+        host_name,
+        users: started
+            .users
+            .into_iter()
+            .map(|user| (user.name, user.flags))
+            .collect(),
+        seed: started.seed,
+        address: started.relay.address,
+        grant,
+        mid_join: Some((started.joined_source, mid_join_cert)),
+        pings: started.pings,
         terms: crate::app::match_runtime::session::WolStartTerms {
             tournament: started.tournament,
             squad_lists: Default::default(),
@@ -300,6 +433,7 @@ pub(super) fn poll_watch(state: &mut AppState, service: &mut LiveService) -> Res
             address: start.address,
             gateway: None,
             grant: start.grant,
+            mid_join_certificate: start.mid_join.map(|(_, cert)| cert),
             resume_pings: Some(start.pings),
         },
     )?;
@@ -337,6 +471,7 @@ struct RelayStart {
     /// A spawn launch's `[Relay] GatewayUrl`; the built-in lobby uses the compiled one.
     gateway: Option<String>,
     grant: DecodedRelayGrant,
+    mid_join_certificate: Option<Vec<u8>>,
     /// A spawn launch returning to a match under way: its agreed timing.
     resume_pings: Option<Vec<i32>>,
 }
@@ -376,11 +511,22 @@ fn admit_relay_start(
         transport.set_federation_roster(roster)?;
     }
     let certificate = crate::net::udp::OrderingCertificate::parse(&grant.ordering_certificate)?;
-    ensure!(
-        certificate.sources_mask == (1u32 << start.users.len()) - 1,
-        "gameplay clock roster differs"
-    );
-    transport.set_ordering_certificate(grant.ordering_certificate)?;
+    if let Some(mj_cert) = start.mid_join_certificate {
+        let initial_mask = (1u32 << start.users.len()) - 1;
+        ensure!(
+            certificate.sources_mask & initial_mask == initial_mask
+                && certificate.sources_mask != initial_mask,
+            "mid-join gameplay clock roster differs"
+        );
+        transport.set_ordering_certificate(grant.ordering_certificate)?;
+        transport.set_mid_join_certificate(mj_cert)?;
+    } else {
+        ensure!(
+            certificate.sources_mask == (1u32 << start.users.len()) - 1,
+            "gameplay clock roster differs"
+        );
+        transport.set_ordering_certificate(grant.ordering_certificate)?;
+    }
     transport.start_io_pump(crate::app::match_runtime::frame_pacer::wall_clock_bucket)?;
     let names: Vec<_> = start.users.iter().map(|(name, _)| name.clone()).collect();
     bind_relay_roster(&mut state.match_state.session, &names, start.seed)?;
@@ -498,6 +644,7 @@ pub(crate) fn begin_spawned_match(
             address: relay.address,
             gateway: relay.gateway_url,
             grant: relay.grant,
+            mid_join_certificate: None,
             resume_pings,
         },
     );

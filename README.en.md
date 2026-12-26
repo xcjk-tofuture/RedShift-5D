@@ -3,7 +3,7 @@
 <h1 align="center">RedShift-5D · 红移 5D</h1>
 
 <p align="center"><strong>Command an army from the tactical map. Step into the fight as one of its soldiers.</strong></p>
-<p align="center">Windows x64　·　1.0.1　·　Single-player / LAN / Internet　·　Rust</p>
+<p align="center">Windows x64　·　1.0.3　·　Single-player / LAN / Internet　·　Rust</p>
 <p align="center"><a href="README.md">简体中文</a>　·　<strong>English</strong>　·　<a href="#start">Quick start</a>　·　<a href="#coop">Multiplayer</a>　·　<a href="#architecture">Architecture</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">Models ↗</a></p>
 
 ---
@@ -36,7 +36,7 @@ For example, take control of a tank while a teammate manages the base. Drive aro
 
 ### If you have a Windows test build
 
-1. Extract `RedShift-5D-1.0.1-win64-player.zip` to its own folder. Keep `languages`, `config.toml` and the license files alongside the executable.
+1. Extract `RedShift-5D-1.0.3-win64-player.zip` to its own folder. Keep `languages`, `config.toml` and the license files alongside the executable.
 2. Edit `config.toml`. Point `ra2_dir` at the directory containing `ra2.mix` and `ra2md.mix`. If you have a 3D pack, set `assets_3d_dir` to the **parent** of `assets_3d` and `assets_3d_parts`. Relative paths resolve from the configuration file.
 3. Run `RedShift-5D.exe` and start a skirmish. Try **F3** to change views, then **V** to take direct control.
 

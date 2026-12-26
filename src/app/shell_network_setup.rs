@@ -31,10 +31,10 @@ pub(crate) use actions::{
 };
 pub(crate) use view::view;
 pub(crate) use wol::{
-    WolStartUser, balance_teams, guest_users_listed, kicked_key, local_left, map_status,
-    play_player_left, player_choices, player_ready, resident_seed, send_first_choices, user_joined,
-    user_kicked, user_left, verify, verify_layout, verify_mismatch_parts, verify_pointer,
-    verify_poll_scroll,
+    WolStartUser, balance_teams, guest_users_listed, guest_users_listed_mid_join, kicked_key,
+    local_left, map_status, play_player_left, player_choices, player_ready, resident_seed,
+    send_first_choices, user_joined, user_kicked, user_left, verify, verify_layout,
+    verify_mismatch_parts, verify_pointer, verify_poll_scroll,
 };
 
 use super::{App, AppState};
@@ -144,6 +144,31 @@ impl StartPhase {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MidJoinHouseOption {
+    pub(crate) house: u8,
+    pub(crate) anchor_row: Option<u8>,
+    pub(crate) open_fps: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MidJoinStaging {
+    pub(crate) match_id: String,
+    pub(crate) room_name: String,
+    pub(crate) target_house: u8,
+    pub(crate) reserved_names: Vec<String>,
+    pub(crate) houses: Vec<MidJoinHouseOption>,
+}
+
+impl MidJoinStaging {
+    pub(crate) fn house_for_anchor_row(&self, anchor_row: u8) -> Option<u8> {
+        self.houses
+            .iter()
+            .find(|h| h.open_fps > 0 && h.anchor_row == Some(anchor_row))
+            .map(|h| h.house)
+    }
+}
+
 pub(crate) struct NetworkSetupProtocol {
     campaign_catalog: Vec<campaign_room::CampaignSeries>,
     // LAN peers rediscover the host separately. This is only a hint for
@@ -202,6 +227,7 @@ pub(crate) struct NetworkSetupProtocol {
     /// options carry until the online lobby refuses it. Off in every other
     /// setup, whose options leave it out.
     watching: RoomWatching,
+    mid_join_staging: Option<MidJoinStaging>,
     requests: Vec<NetworkSetupRequest>,
 }
 
@@ -409,6 +435,7 @@ impl NetworkSetupProtocol {
             queue_place: None,
             quiet_joins_until: (!dialog.wol() && !host).then(|| Instant::now() + QUIET_JOINS),
             watching: RoomWatching::Off,
+            mid_join_staging: None,
             requests: if wol_host {
                 // C2 0x497: the advertisement 78F000.
                 vec![
@@ -441,6 +468,10 @@ impl NetworkSetupProtocol {
 
     pub(crate) fn set_start_phase(&mut self, phase: StartPhase) {
         self.start_phase = phase;
+    }
+
+    pub(crate) fn set_locked_for_watch(&mut self) {
+        self.locked = true;
     }
 
     /// The host's StartGame with every channel user (C2's `0x790BB9`, Quick
@@ -1352,6 +1383,32 @@ fn show_dialog(state: &mut AppState, dialog: SetupDialog) {
 
 /// Type8's synchronous native departure drain blocks further setup input.
 /// The LAN service resumes the existing Kicked transition when it finishes.
+pub(crate) fn set_mid_join_staging(state: &mut AppState, staging: Option<MidJoinStaging>) {
+    if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
+        protocol.mid_join_staging = staging;
+    }
+}
+
+pub(crate) fn is_mid_join_staging(state: &AppState) -> bool {
+    state
+        .frontend
+        .network_setup_protocol
+        .as_ref()
+        .is_some_and(|protocol| protocol.mid_join_staging.is_some())
+}
+
+pub(crate) fn mid_join_staging(state: &AppState) -> Option<MidJoinStaging> {
+    state
+        .frontend
+        .network_setup_protocol
+        .as_ref()
+        .and_then(|protocol| protocol.mid_join_staging.clone())
+}
+
+pub(crate) fn post_room_notice(state: &mut AppState, text: &str) {
+    room_notice(state, text);
+}
+
 pub(crate) fn lock_lan_departure(state: &mut AppState) {
     if let Some(protocol) = state.frontend.network_setup_protocol.as_mut() {
         protocol.locked = true;

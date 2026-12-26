@@ -12,13 +12,54 @@ pub(super) fn instances(
 ) -> (Vec<SpriteInstance>, Vec<SpriteInstance>) {
     let mut shapes = Vec::new();
     let mut text = Vec::new();
+    let font = &state.renderer.bit_font;
+    // Online in-match crew role-swap pill (top-center): shows current role, AI/FPS seats,
+    // and clickable [F11] swap trigger when a valid role transition exists.
+    if let Some(([left, top, right, bottom], _, action, label)) =
+        control_modes::crew_swap_button(state)
+    {
+        let hovered = control_modes::crew_swap_hovered(state);
+        let (fill, ink) = match (action.is_some(), hovered) {
+            (true, true) => ([0.10, 0.22, 0.28], [0.95, 1.0, 0.72]),
+            (true, false) => ([0.05, 0.13, 0.18], [0.48, 0.96, 0.78]),
+            (false, _) => ([0.05, 0.08, 0.11], [0.70, 0.78, 0.85]),
+        };
+        let width = right - left;
+        let height = bottom - top;
+        let mut quad = |x, y, w, h, tint, alpha| {
+            shapes.push(SpriteInstance {
+                position: [x + camera[0], y + camera[1]],
+                size: [w, h],
+                uv_size: [1.0, 1.0],
+                tint,
+                alpha,
+                ..Default::default()
+            });
+        };
+        quad(left, top, width, height, fill, 0.90);
+        quad(left, top, width, 2.0, ink, 0.95);
+        quad(left, bottom - 2.0, width, 2.0, ink, 0.95);
+        quad(left, top, 2.0, height, ink, 0.95);
+        quad(right - 2.0, top, 2.0, height, ink, 0.95);
+        let natural = font.text_width(&label).max(1) as f32;
+        let scale = 0.85_f32.min((width - 12.0).max(8.0) / natural);
+        let center = (left + right) * 0.5;
+        text.extend(font.build_text(
+            &label,
+            center - natural * scale * 0.5,
+            top + (height - 10.0 * scale) * 0.5,
+            scale,
+            0.0,
+            ink,
+            camera,
+        ));
+    }
     let Some(buttons) = control_modes::order_buttons(state) else {
         return (shapes, text);
     };
     let active = control_modes::active_ai_order(state);
     let pending = control_modes::pending_ai_order(state);
     let hovered = control_modes::pointed_order(state);
-    let font = &state.renderer.bit_font;
     for (order, [left, top, right, bottom]) in buttons {
         let visual = control_modes::order_visual(order, pending, active, hovered);
         let (fill, ink) = match visual {

@@ -193,8 +193,16 @@ impl Gpu {
             adapter.features().contains(features),
             "required explicit GPU probe features unavailable"
         );
+        let adapter_limits = adapter.limits();
+        let required_limits = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: adapter_limits
+                .max_sampled_textures_per_shader_stage
+                .min(64),
+            ..wgpu::Limits::default()
+        };
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: features,
+            required_limits,
             ..Default::default()
         }))
         .unwrap();

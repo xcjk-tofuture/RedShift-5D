@@ -410,6 +410,9 @@ struct NetworkSession {
     /// rows. Native node+28 is carried into697B70's House/connection binding.
     /// The IPv4 LAN adaptation uses the actual global-envelope source endpoint.
     endpoints: std::collections::BTreeMap<String, std::net::SocketAddrV4>,
+    /// Lobby-synced display nicknames for mid-match joined FPS players, keyed
+    /// by simulation sender (`MID_JOIN_SOURCE_BASE + relay_source`).
+    mid_join_names: std::collections::BTreeMap<i8, String>,
     map_metadata: Option<NetworkMapMetadata>,
     /// Verified local content for the current advertised map. The lobby keeps
     /// the host's filename; only the frozen local load consumes this source.
@@ -648,6 +651,7 @@ impl MatchSession {
             send_requests: Vec::new(),
             loading_reports: Vec::new(),
             endpoints: Default::default(),
+            mid_join_names: Default::default(),
             map_metadata: None,
             local_map_source: None,
             local_map_effective_digest: None,

@@ -1,6 +1,6 @@
 [package]
 name = "redshift-5d"
-version = "1.0.1"
+version = "1.1.0"
 license = "GPL-3.0-only"
 default-run = "RedShift-5D"
 edition = "2024"
@@ -158,6 +158,10 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 smol_str = "0.2"
 # bytemuck enables safe transmutation of structs to GPU-friendly byte slices.
 bytemuck = { version = "1", features = ["derive"] }
+# Inflate DEFLATE entries from imported Minecraft `.zip` shaderpacks.
+flate2 = "1"
+# Translate real Iris/OptiFine GLSL shaderpack passes into validated WGSL at runtime.
+naga = { version = "30.0.1", features = ["glsl-in", "wgsl-out"] }
 
 # --- Shared with vera20k-core ([workspace.dependencies]) ---
 glam = { workspace = true }

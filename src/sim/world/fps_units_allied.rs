@@ -629,7 +629,16 @@ fn engineer_interact(
         };
     }
 
-    let action = sim.engineer_building_action(unit_id, target_id, rules);
+    // with_driver already verified this peer's pilot and owner. The local RTS
+    // command grant differs between peers, especially with an AI commander.
+    let action = if sim.network_crew_active() {
+        if sim.fps_controlled_entity() != Some(unit_id) || sim.fps_viewer_house != Some(actor_owner) {
+            return FpsUnitActionOutcome::noop();
+        }
+        sim.engineer_action_for_authorized_actor(unit_id, target_id, rules)
+    } else {
+        sim.engineer_building_action(unit_id, target_id, rules)
+    };
     let Some(action) = action else {
         return FpsUnitActionOutcome {
             consumed: true,
@@ -638,15 +647,18 @@ fn engineer_interact(
         };
     };
     match action {
-        EngineerBuildingAction::Repair(true) => {
-            let bridge_hut = sim
-                .substrate
-                .entities
-                .get(target_id)
-                .and_then(|entity| sim.object_type(entity.type_ref(), rules))
-                .is_some_and(|object| object.bridge_repair_hut);
-            if bridge_hut {
-                match crate::sim::world::bridge_orchestrator::repair_from_engineer(
+        EngineerBuildingAction::Repair(true)
+        | EngineerBuildingAction::Capture
+        | EngineerBuildingAction::Damage => {
+            let Some(target) = sim.substrate.entities.get(target_id) else {
+                return FpsUnitActionOutcome::noop();
+            };
+            if sim
+                .object_type(target.type_ref(), rules)
+                .is_some_and(|object| object.bridge_repair_hut)
+            {
+                // A hut's repair is anchored to the engineer's actual cell.
+                return match crate::sim::world::bridge_orchestrator::repair_from_engineer(
                     sim,
                     rules,
                     unit_id,
@@ -657,77 +669,48 @@ fn engineer_interact(
                         FpsUnitActionOutcome::done("工程师已修复桥梁")
                     }
                     Ok(false) => FpsUnitActionOutcome::done("桥梁无需维修"),
-                    Err(_) => FpsUnitActionOutcome {
-                        consumed: true,
-                        message: Some("桥梁修复失败".to_string()),
-                        ..FpsUnitActionOutcome::default()
-                    },
-                }
-            } else {
-                crate::sim::production::engineer_repair(sim, rules, target_id);
-                consume_entity(sim, unit_id, rules, overlay_registry, effects);
-                FpsUnitActionOutcome::done("工程师已修复建筑")
+                    Err(_) => FpsUnitActionOutcome::done("桥梁修复失败"),
+                };
             }
-        }
-        EngineerBuildingAction::Repair(false) => FpsUnitActionOutcome::done("建筑无需维修"),
-        EngineerBuildingAction::Capture => {
-            let Some(capture_owner) = sim.substrate.entities.get(unit_id).map(GameEntity::owner)
-            else {
-                return FpsUnitActionOutcome::noop();
-            };
-            sim.announce_building_capture(target_id, capture_owner, rules);
-            sim.change_owner_with_rules(target_id, capture_owner, rules, overlay_registry, effects);
-            consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome::done("工程师已占领建筑")
-        }
-        EngineerBuildingAction::Damage if rules.ares_form() => {
-            let (strength, share) = sim
-                .substrate
-                .entities
-                .get(target_id)
-                .and_then(|entity| sim.object_type(entity.type_ref(), rules))
-                .map(|object| {
-                    (
-                        object.strength,
-                        f64::from_bits(rules.ares_building_globals().engineer_damage.bits()),
-                    )
-                })
-                .unwrap_or((0, 0.0));
-            let damage = (f64::from(strength) * share).ceil() as i32;
-            if damage > 0 {
-                apply_c4_damage(
-                    sim,
+
+            // F replaces walking to the foundation, not the building's Entered
+            // event (0x519B53) or its synchronous ownership changes.
+            let before = target.health.current();
+            if sim
+                .infantry_enter_admitted_building(
                     unit_id,
                     target_id,
-                    damage,
                     rules,
                     overlay_registry,
                     effects,
-                );
+                )
+                .is_err()
+            {
+                return FpsUnitActionOutcome::done("工程师进入建筑失败");
             }
-            consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome {
-                consumed: true,
-                message: Some("工程师已破坏建筑".to_string()),
-                tracer: None,
-                new_attached_id: None,
-                target_damage: (damage > 0).then_some((target_id, damage, damage >= strength)),
+            let target = sim.substrate.entities.get(target_id);
+            if let Some(target) = target {
+                if target.owner() == actor_owner && target_owner != actor_owner {
+                    return FpsUnitActionOutcome::done(if target.health.current() > before {
+                        "工程师已修复并接管建筑"
+                    } else {
+                        "工程师已占领建筑"
+                    });
+                }
+                if target.health.current() > before {
+                    return FpsUnitActionOutcome::done("工程师已修复建筑");
+                }
             }
+            let after = target.map_or(0, |building| building.health.current());
+            if after < before && action == EngineerBuildingAction::Damage {
+                return FpsUnitActionOutcome {
+                    target_damage: Some((target_id, before - after, after <= 0)),
+                    ..FpsUnitActionOutcome::done("工程师已破坏建筑")
+                };
+            }
+            FpsUnitActionOutcome::done("工程师行动结束")
         }
-        // MultiEngineer off: a stock engineer enters and captures, as the
-        // per-cell owner does at 0x519F44.
-        EngineerBuildingAction::Damage => {
-            let capture_owner = sim
-                .substrate
-                .entities
-                .get(unit_id)
-                .map(GameEntity::owner)
-                .unwrap_or(actor_owner);
-            sim.announce_building_capture(target_id, capture_owner, rules);
-            sim.change_owner_with_rules(target_id, capture_owner, rules, overlay_registry, effects);
-            consume_entity(sim, unit_id, rules, overlay_registry, effects);
-            FpsUnitActionOutcome::done("工程师已占领建筑")
-        }
+        EngineerBuildingAction::Repair(false) => FpsUnitActionOutcome::done("建筑无需维修"),
         EngineerBuildingAction::NoEnter => FpsUnitActionOutcome {
             consumed: true,
             message: Some("该建筑当前无法进入".to_string()),
@@ -4334,6 +4317,8 @@ Warhead=SA
         // Shooting at empty air well above head (rock_world_y + 0.65) must miss,
         // while shooting through the body center (rock_world_y) must connect.
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
+            passenger: None,
+            gunner: None,
             launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),
@@ -4378,6 +4363,8 @@ Warhead=SA
         );
 
         sim.fps_bullets.push(crate::sim::world::FpsBullet {
+            passenger: None,
+            gunner: None,
             launch_port: None,
             shooter_id: shooter,
             shooter_house: Some(americans),

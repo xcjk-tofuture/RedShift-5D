@@ -1132,12 +1132,14 @@ fn techno_ai_shell(
             if rules.ares() && ai_alive(&sim.substrate, id) {
                 sim.update_ares_sensor_array(id, rules, ctx.overlay_registry);
             }
-            building_missions::gattling_idle(
+            let fps_piloted = sim.fps_owns_steering(id);
+            building_missions::gattling_idle_for_update(
                 &sim.interner,
                 &sim.session,
                 &mut sim.substrate,
                 id,
                 rules,
+                fps_piloted,
             );
             // The ready check after the Techno AI (`0x0043FF91`).
             building_missions::ready_commence(&sim.session, &mut sim.substrate, id, false);

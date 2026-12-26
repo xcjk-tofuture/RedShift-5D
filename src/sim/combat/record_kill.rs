@@ -581,6 +581,9 @@ impl crate::sim::world::Simulation {
             };
             owner.map(|house| (id, house))
         });
+        if callback == KillCallback::Terminal {
+            self.record_fps_terminal_kill(victim_id, source, victim_cost);
+        }
         let promote_now = record_the_kill(
             &mut self.substrate.entities,
             &mut self.houses,

@@ -82,6 +82,107 @@ pub struct Camera3DUniform {
     pub sky_params: [f32; 4], // x = time_secs
     pub(crate) combat: super::world_3d_fx::CombatLights,
     pub(crate) water: WaterView,
+    /// x = cloud_density, y = water_reflect_boost, z = foliage_wind, w = weather_kind (0..3)
+    pub mc_env: [f32; 4],
+    /// x = weather_intensity, y = wetness, z = lightning_flash, w = mc_enabled
+    pub mc_fx: [f32; 4],
+    /// x = time_of_day_hours, y = daylight, z = twilight, w = pack_style_id
+    pub mc_sky: [f32; 4],
+    /// xyz = true solar direction (may go below horizon at night), w = sun_elevation
+    pub mc_sun_pos: [f32; 4],
+    /// rgb = active key light color (sun or moon), w = key light intensity
+    pub mc_light_col: [f32; 4],
+    /// x = fog_density, y = cloud_shadows_strength, z = puddle_strength, w = shadow_softness
+    pub mc_fog: [f32; 4],
+    /// x = aurora_strength, y = milkyway_strength, z = meteor_enabled, w = terrain_relief
+    pub mc_wonders: [f32; 4],
+    /// x = water_wave_freq (ripple count), y = water_wave_amp, z = water_wave_speed, w = caustics
+    pub mc_water: [f32; 4],
+    /// x = cloud_height, y = cloud_speed, z = star_brightness, w = night_brightness
+    pub mc_atmos: [f32; 4],
+    /// rgb = extracted day sky zenith tint, w = mie_strength
+    pub mc_pack_sky: [f32; 4],
+    /// rgb = extracted day horizon tint, w = sun_size
+    pub mc_pack_horizon: [f32; 4],
+    /// rgb = extracted dusk/sunset tint, w = sky_horizon_sharpness
+    pub mc_pack_dusk: [f32; 4],
+    /// rgb = extracted night sky zenith tint, w = sun_squareness
+    pub mc_pack_night: [f32; 4],
+    /// rgb = extracted water tint/absorption, w = water_clarity
+    pub mc_pack_water: [f32; 4],
+    /// x = water_foam, y = water_sharpness, z = water_stylize, w = star_density
+    pub mc_pack_water2: [f32; 4],
+    /// x = cloud_blockiness, y = cloud_cirrus, z = cloud_thickness, w = cloud_detail
+    pub mc_pack_cloud: [f32; 4],
+    /// x = star_size, y = star_color_var, z = nebula_hue, w = aurora_hue
+    pub mc_pack_star: [f32; 4],
+    /// rgb = extracted ambient/shadow fill tint, w = reserved
+    pub mc_pack_ambient: [f32; 4],
+}
+
+impl Camera3DUniform {
+    /// Populate all 9 pack-driven optical uniform vectors directly from a shaderpack's
+    /// real GLSL-extracted properties (zero hardcoded pack IDs).
+    pub fn apply_pack_optics(&mut self, pack: &crate::render::mc_shaderpack::McShaderpackConfig) {
+        self.mc_pack_sky = [
+            pack.sky_day_rgb[0],
+            pack.sky_day_rgb[1],
+            pack.sky_day_rgb[2],
+            pack.mie_strength,
+        ];
+        self.mc_pack_horizon = [
+            pack.sky_horizon_rgb[0],
+            pack.sky_horizon_rgb[1],
+            pack.sky_horizon_rgb[2],
+            pack.sun_size,
+        ];
+        self.mc_pack_dusk = [
+            pack.sky_dusk_rgb[0],
+            pack.sky_dusk_rgb[1],
+            pack.sky_dusk_rgb[2],
+            pack.sky_horizon_sharpness,
+        ];
+        self.mc_pack_night = [
+            pack.sky_night_rgb[0],
+            pack.sky_night_rgb[1],
+            pack.sky_night_rgb[2],
+            pack.sun_squareness,
+        ];
+        self.mc_pack_water = [
+            pack.water_rgb[0],
+            pack.water_rgb[1],
+            pack.water_rgb[2],
+            pack.water_clarity,
+        ];
+        self.mc_pack_water2 = [
+            pack.water_foam,
+            pack.water_sharpness,
+            pack.water_stylize,
+            pack.star_density,
+        ];
+        self.mc_pack_cloud = [
+            pack.cloud_blockiness,
+            pack.cloud_cirrus,
+            pack.cloud_thickness,
+            pack.cloud_detail,
+        ];
+        self.mc_pack_star = [
+            pack.star_size,
+            pack.star_color_var,
+            pack.nebula_hue,
+            pack.aurora_hue,
+        ];
+        let tex_flags = u32::from(pack.has_real_cloud_tex)
+            | (u32::from(pack.has_real_water_tex) << 1)
+            | (u32::from(pack.water_tex_is_normal) << 2)
+            | (u32::from(pack.has_real_galaxy_tex) << 3);
+        self.mc_pack_ambient = [
+            pack.ambient_day_rgb[0],
+            pack.ambient_day_rgb[1],
+            pack.ambient_day_rgb[2],
+            tex_flags as f32,
+        ];
+    }
 }
 
 #[repr(C)]
@@ -768,6 +869,278 @@ struct GpuTexturedMesh {
     local_bounds: ([f32; 3], [f32; 3]),
 }
 
+/// Build a sculpted, faceted 3D boulder mesh + 128x128 procedural rock texture for
+/// collision-blocking RA2 rock overlays (`IsARock=yes`) and `[Terrain]` rock objects.
+fn build_procedural_boulder_mesh(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &BatchRenderer,
+    variant: u8,
+    theater_code: u8,
+) -> GpuTexturedMesh {
+    // Low, compact, plane-carved angular rock cluster (main faceted boulder + 1-2 embedded pebbles).
+    // Uses an icosahedral topology + triplanar UVs so there is ZERO polar pinch crease on top!
+    fn append_faceted_rock(
+        verts: &mut Vec<MeshVertex>,
+        indices: &mut Vec<u32>,
+        min_b: &mut Vec3,
+        max_b: &mut Vec3,
+        offset: Vec3,
+        rx: f32,
+        ry: f32,
+        rz: f32,
+        seed: f32,
+    ) {
+        let phi = (1.0 + 5.0f32.sqrt()) * 0.5;
+        let raw_v = [
+            Vec3::new(-1.0, phi, 0.0),
+            Vec3::new(1.0, phi, 0.0),
+            Vec3::new(-1.0, -phi, 0.0),
+            Vec3::new(1.0, -phi, 0.0),
+            Vec3::new(0.0, -1.0, phi),
+            Vec3::new(0.0, 1.0, phi),
+            Vec3::new(0.0, -1.0, -phi),
+            Vec3::new(0.0, 1.0, -phi),
+            Vec3::new(phi, 0.0, -1.0),
+            Vec3::new(phi, 0.0, 1.0),
+            Vec3::new(-phi, 0.0, -1.0),
+            Vec3::new(-phi, 0.0, 1.0),
+        ];
+        let mut pts: Vec<Vec3> = raw_v.iter().map(|v| v.normalize()).collect();
+        let mut tris: Vec<[usize; 3]> = vec![
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+        ];
+        // 1x midpoint subdivision -> 80 crisp rock triangles (zero poles, uniform facet density!)
+        let mut mid_cache: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut next_tris = Vec::with_capacity(tris.len() * 4);
+        let mut get_mid = |a: usize, b: usize, pts: &mut Vec<Vec3>| -> usize {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = mid_cache.get(&key) {
+                return idx;
+            }
+            let m = (pts[a] + pts[b]).normalize();
+            let idx = pts.len();
+            pts.push(m);
+            mid_cache.insert(key, idx);
+            idx
+        };
+        for [a, b, c] in tris {
+            let ab = get_mid(a, b, &mut pts);
+            let bc = get_mid(b, c, &mut pts);
+            let ca = get_mid(c, a, &mut pts);
+            next_tris.push([a, ab, ca]);
+            next_tris.push([b, bc, ab]);
+            next_tris.push([c, ca, bc]);
+            next_tris.push([ab, bc, ca]);
+        }
+        tris = next_tris;
+
+        // 8 deterministic inclined rock cleavage planes carving realistic flat stone facets
+        let mut planes: [(Vec3, f32); 8] = [(Vec3::Y, 1.0); 8];
+        for (i, slot) in planes.iter_mut().enumerate() {
+            let fi = i as f32;
+            let yaw = fi * 2.39996 + seed * 1.13;
+            let elev = if i == 0 {
+                0.78 // slightly tilted flat weathered top slab
+            } else {
+                0.15 + ((fi * 0.37 + seed * 0.21).sin() * 0.5 + 0.5) * 0.58
+            };
+            let pn = Vec3::new(yaw.cos() * (1.0 - elev * elev).sqrt(), elev, yaw.sin() * (1.0 - elev * elev).sqrt()).normalize();
+            let pd = 0.64 + ((fi * 1.91 + seed * 0.73).cos() * 0.5 + 0.5) * 0.22;
+            *slot = (pn, pd);
+        }
+
+        // Sculpt each vertex: clip against cleavage planes + subtle rock grit + ground seating
+        let mut sculpted = Vec::with_capacity(pts.len());
+        for dir in &pts {
+            let mut p = *dir;
+            for (pn, pd) in &planes {
+                let d = p.dot(*pn);
+                if d > *pd {
+                    p -= *pn * (d - *pd) * 0.86;
+                }
+            }
+            let chip = (cliff_noise2(p.x * 3.8 + seed, p.z * 3.8 - seed * 0.6 + p.y * 2.1) - 0.5) * 0.12;
+            p *= 1.0 + chip;
+
+            // Seat lower half firmly into the ground so boulders never look perched like eggs/volcanoes
+            let x = p.x * rx * (if p.y < 0.0 { 1.06 } else { 1.0 });
+            let z = p.z * rz * (if p.y < 0.0 { 1.06 } else { 1.0 });
+            let y = if p.y < -0.18 {
+                -0.045
+            } else {
+                ((p.y + 0.18) / 1.18).powf(0.86) * ry - 0.035
+            };
+            let wp = Vec3::new(x, y, z) + offset;
+            *min_b = min_b.min(wp);
+            *max_b = max_b.max(wp);
+            sculpted.push(wp);
+        }
+
+        // Compute smooth vertex normals for gentle 25% bevel blending against crisp 75% face normals
+        let mut smooth_n = vec![Vec3::ZERO; sculpted.len()];
+        for &[a, b, c] in &tris {
+            let pa = sculpted[a];
+            let pb = sculpted[b];
+            let pc = sculpted[c];
+            let ctr = (pa + pb + pc) * (1.0 / 3.0) - offset;
+            let mut fn_v = (pb - pa).cross(pc - pa);
+            if fn_v.dot(ctr + Vec3::Y * 0.05) < 0.0 {
+                fn_v = -fn_v;
+            }
+            smooth_n[a] += fn_v;
+            smooth_n[b] += fn_v;
+            smooth_n[c] += fn_v;
+        }
+        for n in &mut smooth_n {
+            *n = n.normalize_or(Vec3::Y);
+        }
+
+        // Emit crisp faceted triangles with seam-free triplanar UVs (zero polar pinch!)
+        for &[a, b, c] in &tris {
+            let pa = sculpted[a];
+            let pb = sculpted[b];
+            let pc = sculpted[c];
+            // Skip degenerate underground bottom cap faces
+            if pa.y <= -0.042 && pb.y <= -0.042 && pc.y <= -0.042 {
+                continue;
+            }
+            let ctr = (pa + pb + pc) * (1.0 / 3.0) - offset;
+            let mut fn_v = (pb - pa).cross(pc - pa);
+            let flip = fn_v.dot(ctr + Vec3::Y * 0.05) < 0.0;
+            if flip {
+                fn_v = -fn_v;
+            }
+            let face_n = fn_v.normalize_or(Vec3::Y);
+            let tri_idx = if flip { [a, c, b] } else { [a, b, c] };
+            let abs_n = face_n.abs();
+            let base_v = verts.len() as u32;
+            for vi in tri_idx {
+                let p = sculpted[vi];
+                let lp = p - offset;
+                let n = (face_n * 0.74 + smooth_n[vi] * 0.26).normalize_or(face_n);
+                // Triplanar UV projection: completely eliminates top crown pinch creases!
+                let uv = if abs_n.y >= abs_n.x && abs_n.y >= abs_n.z {
+                    [(lp.x * 1.55 + 0.5).rem_euclid(1.0), (lp.z * 1.55 + 0.5).rem_euclid(1.0)]
+                } else if abs_n.x >= abs_n.z {
+                    [(lp.z * 1.55 + 0.5).rem_euclid(1.0), (1.0 - (lp.y / ry.max(0.08)) * 0.85).clamp(0.02, 0.98)]
+                } else {
+                    [(lp.x * 1.55 + 0.5).rem_euclid(1.0), (1.0 - (lp.y / ry.max(0.08)) * 0.85).clamp(0.02, 0.98)]
+                };
+                verts.push(MeshVertex {
+                    pos: p.to_array(),
+                    normal: n.to_array(),
+                    uv,
+                });
+            }
+            indices.extend_from_slice(&[base_v, base_v + 1, base_v + 2]);
+        }
+    }
+
+    let seed = f32::from(variant) * 19.37 + 3.1;
+    // Much lower & tighter natural ground boulder proportions (height ~0.16..0.23, radius ~0.24..0.31)
+    let (rx, ry, rz, pebbles): (f32, f32, f32, &[(f32, f32, f32, f32, f32)]) = match variant % 4 {
+        0 => (0.28, 0.19, 0.23, &[(0.23, -0.14, 0.11, 0.08, 0.10)]),
+        1 => (0.25, 0.22, 0.22, &[(-0.21, 0.13, 0.10, 0.09, 0.09), (0.19, 0.16, 0.08, 0.06, 0.07)]),
+        2 => (0.31, 0.16, 0.25, &[(-0.24, -0.15, 0.12, 0.07, 0.10)]),
+        _ => (0.26, 0.20, 0.24, &[(0.20, 0.15, 0.10, 0.08, 0.09), (-0.18, -0.17, 0.08, 0.06, 0.08)]),
+    };
+
+    let mut verts = Vec::with_capacity(420);
+    let mut indices = Vec::with_capacity(420);
+    let mut min_b = Vec3::splat(f32::INFINITY);
+    let mut max_b = Vec3::splat(f32::NEG_INFINITY);
+
+    append_faceted_rock(&mut verts, &mut indices, &mut min_b, &mut max_b, Vec3::ZERO, rx, ry, rz, seed);
+    for (pi, &(ox, oz, prx, pry, prz)) in pebbles.iter().enumerate() {
+        append_faceted_rock(
+            &mut verts,
+            &mut indices,
+            &mut min_b,
+            &mut max_b,
+            Vec3::new(ox, 0.0, oz),
+            prx,
+            pry,
+            prz,
+            seed + (pi as f32 + 1.0) * 7.41,
+        );
+    }
+
+    // Generate crisp 128x128 seamlessly tileable rock grain + fracture texture
+    const TEX_SZ: usize = 128;
+    let (hi_c, mid_c, lo_c, snow_dust) = match theater_code {
+        1 => ([152.0f32, 160.0, 174.0], [92.0, 100.0, 114.0], [42.0, 48.0, 58.0], true),
+        2 => ([192.0, 148.0, 98.0], [136.0, 96.0, 58.0], [64.0, 44.0, 28.0], false),
+        3 => ([134.0, 138.0, 144.0], [84.0, 88.0, 94.0], [38.0, 40.0, 46.0], false),
+        _ => ([142.0, 126.0, 108.0], [96.0, 82.0, 68.0], [44.0, 36.0, 30.0], false),
+    };
+    let mut rgba = vec![0u8; TEX_SZ * TEX_SZ * 4];
+    for py in 0..TEX_SZ {
+        let v = py as f32 / TEX_SZ as f32;
+        for px in 0..TEX_SZ {
+            let u = px as f32 / TEX_SZ as f32;
+            // Periodic torus-sampled noise so triplanar UVs tile seamlessly with zero edges
+            let au = u * std::f32::consts::TAU;
+            let av = v * std::f32::consts::TAU;
+            let nx = au.cos() * 1.7 + av.sin() * 0.9 + seed * 0.25;
+            let nz = au.sin() * 1.7 + av.cos() * 0.9 - seed * 0.35;
+            let macro_n = cliff_noise2(nx * 1.8, nz * 1.8);
+            let crack = (cliff_noise2(nx * 4.4 + 2.3, nz * 4.4 - 1.7) * 2.0 - 1.0).abs();
+            let crack_ao = (crack / 0.20).clamp(0.45, 1.0);
+            let speck = cliff_noise2(nx * 13.0, nz * 13.0);
+            let t_shade = (macro_n * 0.65 + speck * 0.35).clamp(0.0, 1.0);
+            let base_ao = 1.0 - 0.24 * ((v - 0.72) / 0.28).clamp(0.0, 1.0);
+            let mut rgb = [0.0f32; 3];
+            for ch in 0..3 {
+                let c = if t_shade < 0.45 {
+                    let k = t_shade / 0.45;
+                    lo_c[ch] + (mid_c[ch] - lo_c[ch]) * k
+                } else {
+                    let k = (t_shade - 0.45) / 0.55;
+                    mid_c[ch] + (hi_c[ch] - mid_c[ch]) * k
+                };
+                rgb[ch] = c * crack_ao * base_ao;
+            }
+            if snow_dust {
+                let frost = ((0.38 - v + (macro_n - 0.5) * 0.22) / 0.24).clamp(0.0, 1.0) * 0.65;
+                rgb[0] = rgb[0] * (1.0 - frost) + 216.0 * frost;
+                rgb[1] = rgb[1] * (1.0 - frost) + 226.0 * frost;
+                rgb[2] = rgb[2] * (1.0 - frost) + 238.0 * frost;
+            }
+            let idx = (py * TEX_SZ + px) * 4;
+            rgba[idx] = rgb[0].clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = rgb[1].clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = rgb[2].clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    let texture = batch.create_encoded_texture_on_device(device, queue, &rgba, TEX_SZ as u32, TEX_SZ as u32);
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("procedural boulder vertices"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("procedural boulder indices"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    GpuTexturedMesh {
+        primitives: vec![GpuMeshPrimitive {
+            vbuf,
+            ibuf,
+            index_count: indices.len() as u32,
+            texture,
+        }],
+        max_local_y: max_b.y.max(0.14),
+        local_bounds: (min_b.to_array(), max_b.to_array()),
+    }
+}
+
 struct GlbNode {
     right_mount: bool,
     mesh: Option<usize>,
@@ -898,8 +1271,10 @@ impl WaterView {
 #[derive(Default)]
 struct WaterField {
     stride: usize,
+    rows: usize,
     shore: Vec<u8>,
     wet: Vec<bool>,
+    cell_levels: Vec<i8>,
     // A single Shore TMP can have Beach and Rough subtiles. Both can
     // contain part of the same waterline, regardless of passability.
     beach_tiles: HashSet<i32>,
@@ -917,6 +1292,7 @@ impl WaterField {
         let mut shore = vec![6u8; stride * rows];
         let mut patches = HashSet::new();
         let mut wet = vec![false; stride * rows];
+        let mut cell_levels = vec![i8::MIN; stride * rows];
         let mut beach_tiles = HashSet::new();
         use crate::rules::terrain_rules::LandType;
         let water = LandType::Water as u8;
@@ -952,6 +1328,7 @@ impl WaterField {
             };
             let i = cell.ry as usize * stride + cell.rx as usize;
             wet[i] = bridge_water(c);
+            cell_levels[i] = c.level as i8;
             if c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8 {
                 beach_tiles.insert(c.final_tile_index);
             }
@@ -994,8 +1371,10 @@ impl WaterField {
         patches.sort_unstable();
         Self {
             stride,
+            rows,
             shore,
             wet,
+            cell_levels,
             beach_tiles,
             patches,
         }
@@ -1005,6 +1384,56 @@ impl WaterField {
         x < self.stride && self.wet.get(usize::from(z) * self.stride + x).copied().unwrap_or(false)
     }
 
+    fn touches_same_level_water(&self, x: u16, z: u16, level: i8, radius: i32) -> bool {
+        if self.stride == 0 {
+            return false;
+        }
+        let xi = i32::from(x);
+        let zi = i32::from(z);
+        for dz in -radius..=radius {
+            let nz = zi + dz;
+            if nz < 0 || nz as usize >= self.rows {
+                continue;
+            }
+            for dx in -radius..=radius {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let nx = xi + dx;
+                if nx < 0 || nx as usize >= self.stride {
+                    continue;
+                }
+                let idx = nz as usize * self.stride + nx as usize;
+                if self.wet.get(idx).copied().unwrap_or(false)
+                    && self.cell_levels.get(idx).copied().unwrap_or(i8::MIN) == level
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn water_neighbor_count(&self, x: u16, z: u16, level: i8) -> u8 {
+        if self.stride == 0 {
+            return 0;
+        }
+        let mut cnt = 0u8;
+        for (dx, dz) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = i32::from(x) + dx;
+            let nz = i32::from(z) + dz;
+            if nx >= 0 && nz >= 0 && (nx as usize) < self.stride && (nz as usize) < self.rows {
+                let idx = nz as usize * self.stride + nx as usize;
+                if self.wet.get(idx).copied().unwrap_or(false)
+                    && self.cell_levels.get(idx).copied().unwrap_or(i8::MIN) == level
+                {
+                    cnt += 1;
+                }
+            }
+        }
+        cnt
+    }
+
     fn corners(&self, x: u16, z: u16, cell: Option<&crate::map::resolved_terrain::ResolvedTerrainCell>) -> [[f32; 2]; 4] {
         use crate::rules::terrain_rules::LandType;
         if self.stride == 0 {
@@ -1012,11 +1441,27 @@ impl WaterField {
         }
         let mode = if self.is_water(x, z) {
             1.0
-        } else if cell.is_some_and(|c| {
-            c.land_type == LandType::Beach as u8 || c.base_land_type == LandType::Beach as u8
-                || (c.land_type == LandType::Rough as u8 && self.beach_tiles.contains(&c.final_tile_index))
-        }) {
-            2.0
+        } else if let Some(c) = cell {
+            let is_beach = c.land_type == LandType::Beach as u8
+                || c.base_land_type == LandType::Beach as u8
+                || (c.land_type == LandType::Rough as u8 && self.beach_tiles.contains(&c.final_tile_index));
+            // Only Rock/Rough cliff-foot & sea-reef tiles at exact water level (NEVER flat Clear inland grass/sand)
+            // receive mixed `mode = 2.0` so shorelines follow exact RA2 beaches without square water bleed!
+            let is_coastal_rock_or_apron = c.slope_type == 0
+                && !c.has_bridge_deck
+                && !c.bridge_facts.has_structural_bridge()
+                && (c.land_type == LandType::Rock as u8 || c.land_type == LandType::Rough as u8)
+                && self.touches_same_level_water(
+                    x,
+                    z,
+                    c.level as i8,
+                    if c.land_type == LandType::Rock as u8 { 2 } else { 1 },
+                );
+            if is_beach || is_coastal_rock_or_apron {
+                2.0
+            } else {
+                return [[0.; 2]; 4];
+            }
         } else {
             return [[0.; 2]; 4];
         };
@@ -1046,6 +1491,150 @@ impl WaterField {
     }
 }
 
+fn create_cam_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    cam_buf: &wgpu::Buffer,
+    fog_view: &wgpu::TextureView,
+    fog_sampler: &wgpu::Sampler,
+    border_view: &wgpu::TextureView,
+    pack_cloud_view: &wgpu::TextureView,
+    pack_water_view: &wgpu::TextureView,
+    pack_galaxy_view: &wgpu::TextureView,
+    pack_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cam_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(fog_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(fog_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(border_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(pack_cloud_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(pack_water_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(pack_galaxy_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(pack_sampler),
+            },
+        ],
+    })
+}
+
+fn create_solid_rgba_tex_1x1(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: [u8; 4],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn decode_pack_png_tex(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    png_bytes: &[u8],
+) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+    let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        img.as_raw(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    Some((tex, view))
+}
+
 struct WaterReflection {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
@@ -1060,6 +1649,11 @@ impl WaterReflection {
         layout: &wgpu::BindGroupLayout,
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
+        border_biome: &wgpu::TextureView,
+        pack_cloud: &wgpu::TextureView,
+        pack_water: &wgpu::TextureView,
+        pack_galaxy: &wgpu::TextureView,
+        pack_sampler: &wgpu::Sampler,
     ) -> Self {
         use wgpu::*;
         let target = |format| {
@@ -1067,8 +1661,8 @@ impl WaterReflection {
                 .create_texture(&TextureDescriptor {
                     label: Some("water reflection"),
                     size: Extent3d {
-                        width: 768,
-                        height: 432,
+                        width: 1024,
+                        height: 576,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -1086,24 +1680,19 @@ impl WaterReflection {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("water camera"),
+        let group = create_cam_bind_group(
+            device,
             layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(fog),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(fog_sampler),
-                },
-            ],
-        });
+            "water camera",
+            &camera,
+            fog,
+            fog_sampler,
+            border_biome,
+            pack_cloud,
+            pack_water,
+            pack_galaxy,
+            pack_sampler,
+        );
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
             min_filter: FilterMode::Linear,
@@ -1512,9 +2101,11 @@ pub struct CustomSplitBuilding {
 // Quantize the light-space center to whole shadow texels to keep vehicle
 // silhouettes stable when panning the camera across flat ground.
 fn sun_projection(sun: Vec3, center: Vec3, radius: f32, resolution: u32) -> Mat4 {
-    let light = Mat4::look_at_rh(sun.normalize() * 96.0, Vec3::ZERO, Vec3::Y);
+    let dir = sun.normalize_or(Vec3::new(0.45, 0.80, -0.38));
+    let up = if dir.y.abs() > 0.96 { Vec3::Z } else { Vec3::Y };
+    let light = Mat4::look_at_rh(dir * 96.0, Vec3::ZERO, up);
     let p = light.transform_point3(center);
-    let step = 2.0 * radius / resolution as f32;
+    let step = (2.0 * radius / resolution.max(1) as f32).max(1e-4);
     let x = (p.x / step).round() * step;
     let y = (p.y / step).round() * step;
     Mat4::orthographic_rh(
@@ -1530,9 +2121,12 @@ fn sun_projection(sun: Vec3, center: Vec3, radius: f32, resolution: u32) -> Mat4
 struct SunShadow {
     size: u32,
     depth: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    dummy_mirror: wgpu::TextureView,
     camera: wgpu::Buffer,
     caster: wgpu::BindGroup,
     receiver: wgpu::BindGroup,
+    reflect_receiver: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -1543,10 +2137,15 @@ impl SunShadow {
         reflection: &WaterReflection,
         fog: &wgpu::TextureView,
         fog_sampler: &wgpu::Sampler,
+        border_biome: &wgpu::TextureView,
+        pack_cloud: &wgpu::TextureView,
+        pack_water: &wgpu::TextureView,
+        pack_galaxy: &wgpu::TextureView,
+        pack_sampler: &wgpu::Sampler,
     ) -> Self {
         use wgpu::*;
-        // One reusable depth target. No allocation per object, split or frame.
-        let size = 1536.min(device.limits().max_texture_dimension_2d);
+        // One reusable 2048px depth target for crisp grounded + airborne shadows.
+        let size = 2048.min(device.limits().max_texture_dimension_2d);
         let depth = device
             .create_texture(&TextureDescriptor {
                 label: Some("tactical sun depth"),
@@ -1576,30 +2175,25 @@ impl SunShadow {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let caster = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("sun caster camera"),
-            layout: cam_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: camera.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::TextureView(fog),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Sampler(fog_sampler),
-                },
-            ],
-        });
+        let caster = create_cam_bind_group(
+            device,
+            cam_layout,
+            "sun caster camera",
+            &camera,
+            fog,
+            fog_sampler,
+            border_biome,
+            pack_cloud,
+            pack_water,
+            pack_galaxy,
+            pack_sampler,
+        );
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("sun receiver layout"),
             entries: &[
                 BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: ShaderStages::VERTEX,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
                     count: None,
                     ty: BindingType::Buffer {
                         ty: BufferBindingType::Uniform,
@@ -1654,22 +2248,135 @@ impl SunShadow {
                 BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
             ],
         });
+        // Dummy 1x1 mirror texture so terrain cliffs/riverbanks can render into the water
+        // reflection target without triggering a read+write hazard on `reflection.color`.
+        let dummy_mirror = device
+            .create_texture(&TextureDescriptor {
+                label: Some("water reflection dummy mirror"),
+                size: Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let reflect_receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun reflect receiver"),
+            layout: &layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&depth),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&dummy_mirror) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
         Self {
             size,
             depth,
+            sampler,
+            dummy_mirror,
             camera,
             caster,
             receiver,
+            reflect_receiver,
             layout,
         }
     }
+
+    /// Dynamically reallocate the GPU sun shadow depth map when quality profile or shaderpack
+    /// `shadowMapResolution` changes (`1024` / `2048` / `4096`). Zero work when unchanged!
+    fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        reflection: &WaterReflection,
+        requested: u32,
+    ) {
+        use wgpu::*;
+        let max_dim = device.limits().max_texture_dimension_2d.min(4096);
+        let target = requested.clamp(512, max_dim);
+        if self.size == target {
+            return;
+        }
+        let depth = device
+            .create_texture(&TextureDescriptor {
+                label: Some("tactical sun depth"),
+                size: Extent3d {
+                    width: target,
+                    height: target,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Depth32Float,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        self.receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun receiver"),
+            layout: &self.layout,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: self.camera.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&depth) },
+                BindGroupEntry { binding: 2, resource: BindingResource::Sampler(&self.sampler) },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&reflection.color) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
+        self.reflect_receiver = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sun reflect receiver"),
+            layout: &self.layout,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: self.camera.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&depth) },
+                BindGroupEntry { binding: 2, resource: BindingResource::Sampler(&self.sampler) },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&self.dummy_mirror) },
+                BindGroupEntry { binding: 4, resource: BindingResource::Sampler(&reflection.sampler) },
+            ],
+        });
+        self.depth = depth;
+        self.size = target;
+    }
+}
+
+struct ScenePipelines {
+    terrain: wgpu::RenderPipeline,
+    skybox: wgpu::RenderPipeline,
+    voxel: wgpu::RenderPipeline,
+    billboard: wgpu::RenderPipeline,
+    mesh: wgpu::RenderPipeline,
+    mesh_blend: wgpu::RenderPipeline,
+    fx_solid: wgpu::RenderPipeline,
+    fx_alpha: wgpu::RenderPipeline,
+    fx_additive: wgpu::RenderPipeline,
 }
 
 pub struct World3DRenderer {
     shadows: SunShadow,
     reflection: WaterReflection,
+    terrain_shadow_pipeline: wgpu::RenderPipeline,
     voxel_shadow_pipeline: wgpu::RenderPipeline,
     mesh_shadow_pipeline: wgpu::RenderPipeline,
+    soft_fx_depth_bgl: wgpu::BindGroupLayout,
+    soft_fx_fallback_depth_bg: wgpu::BindGroup,
+    soft_fx_depth_bg: Option<((u32, u32), wgpu::BindGroup)>,
     cam_bgl: wgpu::BindGroupLayout,
     cam_buffer: wgpu::Buffer,
     cam_bind_group: wgpu::BindGroup,
@@ -1679,20 +2386,26 @@ pub struct World3DRenderer {
     hud_cam_bind_group: wgpu::BindGroup,
     fog_texture: wgpu::Texture,
     fog_view: wgpu::TextureView,
+    border_texture: wgpu::Texture,
+    border_view: wgpu::TextureView,
     fog_sampler: wgpu::Sampler,
+    pack_cloud_tex: wgpu::Texture,
+    pack_cloud_view: wgpu::TextureView,
+    pack_water_tex: wgpu::Texture,
+    pack_water_view: wgpu::TextureView,
+    pack_galaxy_tex: wgpu::Texture,
+    pack_galaxy_view: wgpu::TextureView,
+    pack_tex_sampler: wgpu::Sampler,
+    loaded_pack_tex_id: String,
     fog_tex_dims: (u32, u32),
     fog_bytes: Vec<u8>,
+    border_bytes: Vec<u8>,
+    border_theater: f32,
+    border_base_y: f32,
     fog_cells: Vec<(u16, u16)>,
     fog_shape: Option<(Option<crate::map::playfield::PlayfieldBounds>, u64)>,
-    terrain_pipeline: wgpu::RenderPipeline,
-    skybox_pipeline: wgpu::RenderPipeline,
-    voxel_pipeline: wgpu::RenderPipeline,
-    billboard_pipeline: wgpu::RenderPipeline,
-    mesh_pipeline: wgpu::RenderPipeline,
-    mesh_blend_pipeline: wgpu::RenderPipeline,
-    fx_solid_pipeline: wgpu::RenderPipeline,
-    fx_alpha_pipeline: wgpu::RenderPipeline,
-    fx_additive_pipeline: wgpu::RenderPipeline,
+    sdr: ScenePipelines,
+    hdr: ScenePipelines,
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
@@ -1732,23 +2445,96 @@ pub struct World3DRenderer {
     hud_add_vbuf: Option<(wgpu::Buffer, usize)>,
     custom_assets_root: Option<std::path::PathBuf>,
     unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore,
+    mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore,
+    mc_post: crate::render::mc_post::McPostProcessor,
+    first_person_lens: bool,
+    iris_runtime: Option<crate::render::iris_runtime::IrisRuntime>,
+    iris_revision: u64,
     pub vfx: crate::render::world_3d_fx::Vfx3dState,
     frame_counter: u64,
 }
 
 /// Two-pass city-block distance. The playable diamond's diagonal edges
 /// reach full opacity about four world cells inland.
+fn default_shaderpack_roots(assets_root: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = assets_root {
+        roots.push(root.join("shaderpacks"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        roots.push(dir.join("shaderpacks"));
+    }
+    roots.push(std::path::PathBuf::from("shaderpacks"));
+    roots
+}
+
+/// Feather the map boundary **OUTWARD** into RA2's non-playable outer border ring!
+/// Every playable cell (`b == 255, a == 255`) stays 100% solid & untouched so buildings,
+/// docks, and towers sitting right on the map edge NEVER fade out or disappear!
+/// The 3-4 cell skirt OUTSIDE the playable edge fades smoothly `255 -> 191 -> 127 -> 63 -> 0`.
 fn feather_playfield(bytes: &mut [u8], width: usize) {
     let row = 4 * width;
+    const STEP: u8 = 64;
     for i in (2..bytes.len()).step_by(4) {
         let left = if i % row >= 4 { bytes[i - 4] } else { 0 };
         let up = if i >= row { bytes[i - row] } else { 0 };
-        bytes[i] = bytes[i].min(left.min(up).saturating_add(44));
+        bytes[i] = bytes[i].max(left.max(up).saturating_sub(STEP));
     }
     for i in (2..bytes.len()).step_by(4).rev() {
         let right = if i % row + 4 < row { bytes[i + 4] } else { 0 };
         let down = if i + row < bytes.len() { bytes[i + row] } else { 0 };
-        bytes[i] = bytes[i].min(right.min(down).saturating_add(44));
+        bytes[i] = bytes[i].max(right.max(down).saturating_sub(STEP));
+    }
+    // Mirror outward skirt fade into `a` (keep playable cells at 255, outer skirt at `b`, beyond at 0)
+    for px in bytes.chunks_exact_mut(4) {
+        if px[3] < 255 {
+            px[3] = px[2];
+        }
+    }
+}
+
+/// Propagate R/G fog-of-war visibility outward from playable cells (`a == 255`) into
+/// the 3-cell feathered outer skirt (`0 < a < 255`) so outer-ring terrain matches the
+/// adjacent playable coastline's reveal state without dark shroud bands.
+fn propagate_skirt_vision(bytes: &mut [u8], width: usize) {
+    let row = 4 * width;
+    for _ in 0..4 {
+        for i in (0..bytes.len()).step_by(4) {
+            if bytes[i + 3] == 0 || bytes[i + 3] == 255 {
+                continue;
+            }
+            let mut r = bytes[i];
+            let mut g = bytes[i + 1];
+            if i % row >= 4 && bytes[i - 1] > bytes[i + 3] {
+                r = r.max(bytes[i - 4]);
+                g = g.max(bytes[i - 3]);
+            }
+            if i >= row && bytes[i - row + 3] > bytes[i + 3] {
+                r = r.max(bytes[i - row]);
+                g = g.max(bytes[i - row + 1]);
+            }
+            bytes[i] = r;
+            bytes[i + 1] = g;
+        }
+        for i in (0..bytes.len()).step_by(4).rev() {
+            if bytes[i + 3] == 0 || bytes[i + 3] == 255 {
+                continue;
+            }
+            let mut r = bytes[i];
+            let mut g = bytes[i + 1];
+            if i % row + 4 < row && bytes[i + 7] > bytes[i + 3] {
+                r = r.max(bytes[i + 4]);
+                g = g.max(bytes[i + 5]);
+            }
+            if i + row < bytes.len() && bytes[i + row + 3] > bytes[i + 3] {
+                r = r.max(bytes[i + row]);
+                g = g.max(bytes[i + row + 1]);
+            }
+            bytes[i] = r;
+            bytes[i + 1] = g;
+        }
     }
 }
 
@@ -1778,7 +2564,7 @@ impl World3DRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -1788,6 +2574,52 @@ impl World3DRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1806,6 +2638,24 @@ impl World3DRenderer {
             sky_params: [0.0; 4],
             combat: Default::default(),
             water: Default::default(),
+            mc_env: [0.0; 4],
+            mc_fx: [0.0; 4],
+            mc_sky: [10.6, 1.0, 0.0, 0.0],
+            mc_sun_pos: [0.45, 0.80, -0.38, 0.80],
+            mc_light_col: [1.0, 0.96, 0.90, 1.0],
+            mc_fog: [0.08, 1.0, 0.85, 0.0],
+            mc_wonders: [0.85, 0.90, 1.0, 0.95],
+            mc_water: [1.0, 1.0, 1.0, 1.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
+            mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+            mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+            mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+            mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+            mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+            mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+            mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+            mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+            mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
         };
         let cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_cam_buf"),
@@ -1828,6 +2678,24 @@ impl World3DRenderer {
             sky_params: [0.0; 4],
             combat: Default::default(),
             water: Default::default(),
+            mc_env: [0.0; 4],
+            mc_fx: [0.0; 4],
+            mc_sky: [10.6, 1.0, 0.0, 0.0],
+            mc_sun_pos: [0.0, 1.0, 0.0, 1.0],
+            mc_light_col: [1.0, 1.0, 1.0, 1.0],
+            mc_fog: [0.0; 4],
+            mc_wonders: [0.0; 4],
+            mc_water: [1.0, 1.0, 1.0, 0.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
+            mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+            mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+            mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+            mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+            mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+            mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+            mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+            mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+            mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
         };
         let hud_cam_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_hud_cam_buf"),
@@ -1849,6 +2717,21 @@ impl World3DRenderer {
             view_formats: &[],
         });
         let fog_view = fog_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let border_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("world_3d_border_biome"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let border_view = border_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let fog_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world_3d_fog_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1857,60 +2740,74 @@ impl World3DRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world_3d_cam_bg"),
-            layout: &cam_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: cam_buffer.as_entire_binding(),
+        let make_1x1 = |label: &str| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
-                },
-            ],
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (pack_cloud_tex, pack_cloud_view) = make_1x1("mc_pack_cloud_1x1");
+        let (pack_water_tex, pack_water_view) = make_1x1("mc_pack_water_1x1");
+        let (pack_galaxy_tex, pack_galaxy_view) = make_1x1("mc_pack_galaxy_1x1");
+        let pack_tex_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world_3d_pack_tex_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
-        let vm_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world_3d_vm_cam_bg"),
-            layout: &cam_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: vm_cam_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
-                },
-            ],
-        });
-        let hud_cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world_3d_hud_cam_bg"),
-            layout: &cam_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: hud_cam_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&fog_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&fog_sampler),
-                },
-            ],
-        });
+        let cam_bind_group = create_cam_bind_group(
+            device,
+            &cam_bgl,
+            "world_3d_cam_bg",
+            &cam_buffer,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
+        let vm_cam_bind_group = create_cam_bind_group(
+            device,
+            &cam_bgl,
+            "world_3d_vm_cam_bg",
+            &vm_cam_buffer,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
+        let hud_cam_bind_group = create_cam_bind_group(
+            device,
+            &cam_bgl,
+            "world_3d_hud_cam_bg",
+            &hud_cam_buffer,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
 
         let depth_stencil = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
@@ -1920,15 +2817,32 @@ impl World3DRenderer {
             bias: wgpu::DepthBiasState::default(),
         });
 
-        let color_target = Some(wgpu::ColorTargetState {
-            format: surface_format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        });
+        let reflection = WaterReflection::new(
+            device,
+            surface_format,
+            &cam_bgl,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
+        let shadows = SunShadow::new(
+            device,
+            &cam_bgl,
+            &reflection,
+            &fog_view,
+            &fog_sampler,
+            &border_view,
+            &pack_cloud_view,
+            &pack_water_view,
+            &pack_galaxy_view,
+            &pack_tex_sampler,
+        );
 
-        let reflection = WaterReflection::new(device, surface_format, &cam_bgl, &fog_view, &fog_sampler);
-        let shadows = SunShadow::new(device, &cam_bgl, &reflection, &fog_view, &fog_sampler);
-        // 1. Terrain pipeline
+        // Shared layouts (models now receive real 2048px soft shadows via group 2!)
         let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_terrain_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout()), Some(&shadows.layout)],
@@ -1942,12 +2856,17 @@ impl World3DRenderer {
             4 => Float32x2,
             5 => Float32x2,
         ];
-        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_terrain_pipeline"),
-            layout: Some(&terrain_layout),
+        let terrain_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_terrain_shadow_layout"),
+            bind_group_layouts: &[Some(&cam_bgl)],
+            immediate_size: 0,
+        });
+        let terrain_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world_3d_terrain_shadow_pipeline"),
+            layout: Some(&terrain_shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_terrain"),
+                entry_point: Some("vs_shadow_terrain"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<TerrainVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
@@ -1955,26 +2874,72 @@ impl World3DRenderer {
                 })],
                 compilation_options: Default::default(),
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_terrain"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
+            fragment: None,
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: depth_stencil.clone(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    // Prevents self-shadow acne on flat ground while preserving crisp 3D cliff shadows!
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
-
-        // 2. Voxel unit pipeline
+        let soft_fx_depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world_3d_soft_fx_depth_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let soft_fx_fallback_depth_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("world_3d_soft_fx_fallback_depth"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let soft_fx_fallback_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world_3d_soft_fx_fallback_depth_bg"),
+            layout: &soft_fx_depth_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&soft_fx_fallback_depth_view),
+            }],
+        });
+        let fx_alpha_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_fx_alpha_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(&soft_fx_depth_bgl)],
+            immediate_size: 0,
+        });
         let voxel_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_voxel_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(&batch.voxel_palette_bind_group_layout), Some(&shadows.layout)],
+            immediate_size: 0,
+        });
+        let voxel_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_voxel_shadow_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(&batch.voxel_palette_bind_group_layout)],
             immediate_size: 0,
         });
@@ -2004,34 +2969,9 @@ impl World3DRenderer {
                 attributes: &voxel_inst_attrs,
             }),
         ];
-        let voxel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_voxel_pipeline"),
-            layout: Some(&voxel_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_voxel"),
-                buffers: voxel_buffers,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_voxel"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let voxel_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_voxel_shadow_pipeline"),
-            layout: Some(&voxel_layout),
+            layout: Some(&voxel_shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_voxel"),
@@ -2055,7 +2995,6 @@ impl World3DRenderer {
             cache: None,
         });
 
-        // 3. SHP Billboard pipeline
         let billboard_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_billboard_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
@@ -2070,39 +3009,14 @@ impl World3DRenderer {
             5 => Uint32,
             6 => Float32,
         ];
-        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_billboard_pipeline"),
-            layout: Some(&billboard_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_billboard"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BillboardInstanceGpu>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &billboard_inst_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_billboard"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
-        // 4. 3D Textured GLB Mesh pipeline
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_mesh_layout"),
+            bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout()), Some(&shadows.layout)],
+            immediate_size: 0,
+        });
+        let mesh_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_mesh_shadow_layout"),
             bind_group_layouts: &[Some(&cam_bgl), Some(batch.texture_bind_group_layout())],
             immediate_size: 0,
         });
@@ -2131,34 +3045,9 @@ impl World3DRenderer {
                 attributes: &mesh_inst_attrs,
             }),
         ];
-        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_mesh_pipeline"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mesh"),
-                buffers: mesh_buffers,
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mesh"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let mesh_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world_3d_mesh_shadow_pipeline"),
-            layout: Some(&mesh_layout),
+            layout: Some(&mesh_shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_mesh"),
@@ -2181,46 +3070,6 @@ impl World3DRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let mesh_blend_depth = depth_stencil.clone().map(|mut ds| {
-            ds.depth_write_enabled = Some(false);
-            ds
-        });
-        let mesh_blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_mesh_blend_pipeline"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mesh"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &mesh_vert_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<MeshInstanceGpu>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &mesh_inst_attrs,
-                    }),
-                ],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mesh"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: mesh_blend_depth,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
 
         let fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world_3d_fx_layout"),
@@ -2233,124 +3082,266 @@ impl World3DRenderer {
             2 => Float32x4,
             3 => Float32x2,
         ];
-        let fx_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_fx_solid_pipeline"),
-            layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fx"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
-                        as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &fx_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fx_solid"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: depth_stencil.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world_3d_skybox_layout"),
+            bind_group_layouts: &[Some(&cam_bgl)],
+            immediate_size: 0,
         });
-
-        let fx_add_depth = depth_stencil.clone().map(|mut ds| {
+        let mesh_blend_depth = depth_stencil.clone().map(|mut ds| {
             ds.depth_write_enabled = Some(false);
             ds
         });
-        let fx_alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_fx_alpha_pipeline"),
-            layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fx"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
-                        as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &fx_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fx_soft_smoke"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
+        let fx_add_depth = mesh_blend_depth.clone();
+        let sky_depth = depth_stencil.clone().map(|mut ds| {
+            ds.depth_write_enabled = Some(false);
+            ds.depth_compare = Some(wgpu::CompareFunction::Always);
+            ds
+        });
+
+        // Build scene pipelines for both SDR (`surface_format`) and true 16-bit HDR (`Rgba16Float`)
+        let make_scene_pipelines = |target_format: wgpu::TextureFormat| -> ScenePipelines {
+            let ct = Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            });
+            let add_ct = Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Max,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            });
+            let prim = wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 cull_mode: None,
                 ..Default::default()
-            },
-            depth_stencil: fx_add_depth.clone(),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let fx_additive_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_fx_additive_pipeline"),
-            layout: Some(&fx_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fx"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>()
-                        as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &fx_attrs,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_fx_additive"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Max,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: fx_add_depth,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+            };
+            let terrain = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_terrain_pipeline"),
+                layout: Some(&terrain_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_terrain"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &terrain_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_terrain"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let voxel = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_voxel_pipeline"),
+                layout: Some(&voxel_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_voxel"),
+                    buffers: voxel_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_voxel"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let billboard = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_billboard_pipeline"),
+                layout: Some(&billboard_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_billboard"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<BillboardInstanceGpu>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &billboard_inst_attrs,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_billboard"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let mesh = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_mesh_pipeline"),
+                layout: Some(&mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mesh"),
+                    buffers: mesh_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mesh"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let mesh_blend = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_mesh_blend_pipeline"),
+                layout: Some(&mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mesh"),
+                    buffers: mesh_buffers,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mesh"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: mesh_blend_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let fx_buf = &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<crate::render::world_3d_fx::FxVertex3D>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &fx_attrs,
+            })];
+            let fx_solid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_fx_solid_pipeline"),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: fx_buf,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_solid"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let fx_alpha = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_fx_alpha_pipeline"),
+                layout: Some(&fx_alpha_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: fx_buf,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_soft_smoke"),
+                    targets: &[ct.clone()],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: fx_add_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let fx_additive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_fx_additive_pipeline"),
+                layout: Some(&fx_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fx"),
+                    buffers: fx_buf,
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx_additive"),
+                    targets: &[add_ct],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: fx_add_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let skybox = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world_3d_skybox_pipeline"),
+                layout: Some(&sky_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_skybox"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_skybox"),
+                    targets: &[ct],
+                    compilation_options: Default::default(),
+                }),
+                primitive: prim,
+                depth_stencil: sky_depth.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            ScenePipelines {
+                terrain,
+                skybox,
+                voxel,
+                billboard,
+                mesh,
+                mesh_blend,
+                fx_solid,
+                fx_alpha,
+                fx_additive,
+            }
+        };
+        let sdr = make_scene_pipelines(surface_format);
+        let hdr = make_scene_pipelines(wgpu::TextureFormat::Rgba16Float);
 
         let hud_depth = depth_stencil.clone().map(|mut ds| {
             ds.depth_write_enabled = Some(false);
@@ -2438,44 +3429,11 @@ impl World3DRenderer {
                 cache: None,
             });
 
-        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("world_3d_skybox_layout"),
-            bind_group_layouts: &[Some(&cam_bgl)],
-            immediate_size: 0,
-        });
-        let sky_depth = depth_stencil.map(|mut ds| {
-            ds.depth_write_enabled = Some(false);
-            ds.depth_compare = Some(wgpu::CompareFunction::Always);
-            ds
-        });
-        let skybox_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world_3d_skybox_pipeline"),
-            layout: Some(&sky_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_skybox"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_skybox"),
-                targets: &[color_target.clone()],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: sky_depth,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
         Self {
-            reflection, shadows, voxel_shadow_pipeline, mesh_shadow_pipeline,
+            reflection, shadows, terrain_shadow_pipeline, voxel_shadow_pipeline, mesh_shadow_pipeline,
+            soft_fx_depth_bgl,
+            soft_fx_fallback_depth_bg,
+            soft_fx_depth_bg: None,
             cam_bgl,
             cam_buffer,
             cam_bind_group,
@@ -2485,20 +3443,26 @@ impl World3DRenderer {
             hud_cam_bind_group,
             fog_texture,
             fog_view,
+            border_texture,
+            border_view,
             fog_sampler,
+            pack_cloud_tex,
+            pack_cloud_view,
+            pack_water_tex,
+            pack_water_view,
+            pack_galaxy_tex,
+            pack_galaxy_view,
+            pack_tex_sampler,
+            loaded_pack_tex_id: String::new(),
             fog_tex_dims: (1, 1),
             fog_bytes: Vec::new(),
+            border_bytes: Vec::new(),
+            border_theater: -1.0,
+            border_base_y: 0.0,
             fog_cells: Vec::new(),
             fog_shape: None,
-            terrain_pipeline,
-            skybox_pipeline,
-            voxel_pipeline,
-            billboard_pipeline,
-            mesh_pipeline,
-            mesh_blend_pipeline,
-            fx_solid_pipeline,
-            fx_alpha_pipeline,
-            fx_additive_pipeline,
+            sdr,
+            hdr,
             hud_solid_pipeline,
             hud_additive_pipeline,
             terrain_cache: None,
@@ -2538,9 +3502,20 @@ impl World3DRenderer {
             hud_add_vbuf: None,
             custom_assets_root: None,
             unit_calibrations: crate::render::unit_calibration::UnitCalibrationStore::load_from_root(None),
+            mc_shaderpacks: crate::render::mc_shaderpack::McShaderpackStore::new(default_shaderpack_roots(None)),
+            mc_post: crate::render::mc_post::McPostProcessor::new(device, surface_format),
+            first_person_lens: false,
+            iris_runtime: None,
+            iris_revision: 0,
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
         }
+    }
+
+    /// Enable/disable First-Person Lens post-processing (Motion Blur & Autofocus Depth of Field).
+    /// Strictly disabled in RTS overview and 3rd-person camera so tactical clarity stays 100% sharp.
+    pub fn set_first_person_lens(&mut self, active: bool) {
+        self.first_person_lens = active;
     }
 
     /// Sets an external 3D asset root (loaded from `config.toml` `[paths] assets_3d_dir`),
@@ -2568,7 +3543,146 @@ impl World3DRenderer {
                 crate::render::unit_calibration::UnitCalibrationStore::load_from_root(
                     self.custom_assets_root.as_deref(),
                 );
+            self.mc_shaderpacks
+                .set_roots(default_shaderpack_roots(self.custom_assets_root.as_deref()));
+            self.loaded_pack_tex_id.clear();
         }
+    }
+
+    fn rebuild_cam_bind_groups(&mut self, device: &wgpu::Device) {
+        self.cam_bind_group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "world_3d_cam_bg",
+            &self.cam_buffer,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.vm_cam_bind_group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "world_3d_vm_cam_bg",
+            &self.vm_cam_buffer,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.hud_cam_bind_group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "world_3d_hud_cam_bg",
+            &self._hud_cam_buffer,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.reflection.group = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "water camera",
+            &self.reflection.camera,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+        self.shadows.caster = create_cam_bind_group(
+            device,
+            &self.cam_bgl,
+            "sun caster camera",
+            &self.shadows.camera,
+            &self.fog_view,
+            &self.fog_sampler,
+            &self.border_view,
+            &self.pack_cloud_view,
+            &self.pack_water_view,
+            &self.pack_galaxy_view,
+            &self.pack_tex_sampler,
+        );
+    }
+
+    /// Decode and upload the currently active real `.zip` shaderpack's embedded PNG textures
+    /// (`t_pack_cloud`, `t_pack_water`, `t_pack_galaxy`) to GPU bindings `@group(0) @binding(4..6)`.
+    /// Runs only when the active shaderpack changes (zero steady-state per-frame overhead).
+    pub fn sync_mc_pack_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let active_id = self.mc_shaderpacks.active().id.clone();
+        if active_id == self.loaded_pack_tex_id {
+            return;
+        }
+        let mut cloud_loaded = None::<String>;
+        let mut water_loaded = None::<String>;
+        let mut galaxy_loaded = None::<String>;
+
+        if let Some(ip) = self.mc_shaderpacks.active_iris_pack() {
+            if let Some((path, png)) = ip.cloud_texture_png()
+                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_cloud", png)
+            {
+                self.pack_cloud_tex = tex;
+                self.pack_cloud_view = view;
+                cloud_loaded = Some(path.to_string());
+            } else {
+                let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_cloud_1x1", [128, 128, 128, 255]);
+                self.pack_cloud_tex = tex;
+                self.pack_cloud_view = view;
+            }
+            if let Some((path, png, _)) = ip.water_texture_png()
+                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_water", png)
+            {
+                self.pack_water_tex = tex;
+                self.pack_water_view = view;
+                water_loaded = Some(path.to_string());
+            } else {
+                let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_water_1x1", [128, 128, 128, 255]);
+                self.pack_water_tex = tex;
+                self.pack_water_view = view;
+            }
+            if let Some((path, png)) = ip.galaxy_texture_png()
+                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_galaxy", png)
+            {
+                self.pack_galaxy_tex = tex;
+                self.pack_galaxy_view = view;
+                galaxy_loaded = Some(path.to_string());
+            } else {
+                let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_galaxy_1x1", [0, 0, 0, 255]);
+                self.pack_galaxy_tex = tex;
+                self.pack_galaxy_view = view;
+            }
+        } else {
+            let (t1, v1) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_cloud_1x1", [128, 128, 128, 255]);
+            let (t2, v2) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_water_1x1", [128, 128, 128, 255]);
+            let (t3, v3) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_galaxy_1x1", [0, 0, 0, 255]);
+            self.pack_cloud_tex = t1;
+            self.pack_cloud_view = v1;
+            self.pack_water_tex = t2;
+            self.pack_water_view = v2;
+            self.pack_galaxy_tex = t3;
+            self.pack_galaxy_view = v3;
+        }
+        log::info!(
+            "Uploaded GPU pack textures for '{}': cloud={:?}, water={:?}, galaxy={:?}",
+            active_id,
+            cloud_loaded,
+            water_loaded,
+            galaxy_loaded
+        );
+        self.loaded_pack_tex_id = active_id;
+        self.rebuild_cam_bind_groups(device);
     }
 
     /// Share HVA transforms and remap metadata with the ordinary mesh. Use
@@ -2668,6 +3782,86 @@ impl World3DRenderer {
 
     pub fn poll_unit_calibrations(&mut self, now_secs: f64) {
         self.unit_calibrations.poll_hot_reload(now_secs);
+    }
+
+    pub fn poll_mc_shaderpacks(&mut self, now_secs: f64) {
+        self.mc_shaderpacks.poll_hot_reload(now_secs);
+    }
+
+    pub fn active_mc_shaderpack(&self) -> &crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.active()
+    }
+
+    pub fn cycle_mc_shaderpack(&mut self) -> &crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.cycle_next()
+    }
+
+    pub fn mc_shaderpacks(&self) -> &[crate::render::mc_shaderpack::McShaderpackConfig] {
+        self.mc_shaderpacks.packs()
+    }
+
+    pub fn active_mc_shaderpack_index(&self) -> usize {
+        self.mc_shaderpacks.active_index()
+    }
+
+    pub fn select_mc_shaderpack(&mut self, index: usize) -> &crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.select_index(index)
+    }
+
+    pub fn active_mc_shaderpack_mut(&mut self) -> &mut crate::render::mc_shaderpack::McShaderpackConfig {
+        self.mc_shaderpacks.active_mut()
+    }
+
+    pub fn reset_active_mc_shaderpack(&mut self) {
+        self.mc_shaderpacks.reset_active();
+    }
+
+    pub fn reload_mc_shaderpacks(&mut self) {
+        self.mc_shaderpacks.reload_external();
+    }
+
+    pub fn mc_env(&self) -> &crate::render::mc_shaderpack::McEnvironmentState {
+        self.mc_shaderpacks.env()
+    }
+
+    pub fn mc_env_mut(&mut self) -> &mut crate::render::mc_shaderpack::McEnvironmentState {
+        self.mc_shaderpacks.env_mut()
+    }
+
+    pub fn advance_mc_env(&mut self, now_secs: f64) {
+        self.mc_shaderpacks.advance_env(now_secs);
+    }
+
+    pub fn reset_mc_env(&mut self) {
+        self.mc_shaderpacks.reset_env();
+    }
+
+    pub fn active_iris_pack(&self) -> Option<&crate::render::iris_pack::IrisPack> {
+        self.mc_shaderpacks.active_iris_pack()
+    }
+
+    pub fn iris_pack_for(&self, id: &str) -> Option<&crate::render::iris_pack::IrisPack> {
+        self.mc_shaderpacks.iris_pack_for(id)
+    }
+
+    pub fn active_iris_pack_mut(&mut self) -> Option<&mut crate::render::iris_pack::IrisPack> {
+        self.mc_shaderpacks.active_iris_pack_mut()
+    }
+
+    pub fn iris_pack_count(&self) -> usize {
+        self.mc_shaderpacks.iris_pack_count()
+    }
+
+    pub fn iris_runtime(&self) -> Option<&crate::render::iris_runtime::IrisRuntime> {
+        self.iris_runtime.as_ref()
+    }
+
+    pub fn bump_iris_revision(&mut self) {
+        self.iris_revision = self.iris_revision.wrapping_add(1);
+    }
+
+    pub fn sync_active_iris(&mut self) {
+        self.mc_shaderpacks.sync_active_iris();
     }
 
     pub fn unit_muzzle_calibration(
@@ -2824,7 +4018,9 @@ impl World3DRenderer {
         Some(cand)
     }
 
-    /// Update the bilinear-filtered 2D shroud/fog-of-war texture sampled by 3D shaders.
+    /// Update the bilinear-filtered 2D shroud/fog-of-war texture and adaptive
+    /// border biome map sampled by 3D terrain & infinite horizon shaders.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_fog_texture(
         &mut self,
         device: &wgpu::Device,
@@ -2835,6 +4031,7 @@ impl World3DRenderer {
         bounds: Option<crate::map::playfield::PlayfieldBounds>,
         fog_enabled: bool,
         fog_of_war: bool,
+        theater: f32,
     ) -> [f32; 4] {
         let Some(terrain) = terrain else { return [1., 1., 0., 0.] };
         let (width, height) = (terrain.width(), terrain.height());
@@ -2860,51 +4057,24 @@ impl World3DRenderer {
             self.fog_view = self
                 .fog_texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.cam_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("world_3d_cam_bg"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.cam_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                    },
-                ],
+            self.border_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("world_3d_border_biome"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             });
-            self.reflection.group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("world_3d_cam_bg"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.reflection.camera.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.fog_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.fog_sampler),
-                    },
-                ],
-            });
-            self.shadows.caster = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sun caster camera"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.shadows.camera.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.fog_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.fog_sampler) },
-                ],
-            });
+            self.border_view = self
+                .border_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.rebuild_cam_bind_groups(device);
             self.fog_tex_dims = (w, h);
             self.fog_shape = None;
         }
@@ -2912,10 +4082,12 @@ impl World3DRenderer {
         // to the boundary, A is the exact playable cell mask.
         let shape = (bounds, self.terrain_cache.as_ref().map_or(0, |cache| cache.frame_built));
         let stride = usize::from(width);
+        let rows_usize = usize::from(height);
         let mut changed = self.fog_shape != Some(shape);
+        let border_dirty = changed || (self.border_theater - theater).abs() > 0.01;
         if changed {
             self.fog_shape = Some(shape);
-            self.fog_bytes.resize(stride * usize::from(height) * 4, 0);
+            self.fog_bytes.resize(stride * rows_usize * 4, 0);
             self.fog_bytes.fill(0);
             self.fog_cells.clear();
             for cell in terrain.iter() {
@@ -2931,6 +4103,215 @@ impl World3DRenderer {
             }
             feather_playfield(&mut self.fog_bytes, stride);
         }
+        if border_dirty {
+            use crate::rules::terrain_rules::LandType;
+            self.border_theater = theater;
+            self.border_bytes.resize(stride * rows_usize * 4, 0);
+            let mut inside_mask = vec![false; stride * rows_usize];
+            let mut min_edge_level = i8::MAX;
+            for cell in terrain.iter() {
+                let (x, z) = (cell.rx, cell.ry);
+                if bounds.is_some_and(|b| !b.contains_height_aware_packed(
+                    i32::from(x), i32::from(z), cell.level as i8, cell.slope_type,
+                )) {
+                    continue;
+                }
+                let idx = usize::from(z) * stride + usize::from(x);
+                inside_mask[idx] = true;
+                let at = idx * 4;
+                // Detect playable edge cells by checking if any cardinal neighbor is outside playable bounds
+                let is_playable_edge = [( -1i32, 0i32), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| {
+                    let nx = i32::from(x) + dx;
+                    let nz = i32::from(z) + dz;
+                    nx < 0
+                        || nz < 0
+                        || (nx as usize) >= stride
+                        || (nz as usize) >= rows_usize
+                        || self.fog_bytes
+                            .get(4 * (nz as usize * stride + nx as usize) + 3)
+                            .copied()
+                            .unwrap_or(0)
+                            < 255
+                });
+                if is_playable_edge {
+                    min_edge_level = min_edge_level.min(cell.level as i8);
+                }
+                let is_water = cell.land_type == LandType::Water as u8
+                    || (cell.base_land_type == LandType::Water as u8 && cell.slope_type == 0);
+                let mut rgb: [u8; 3] = if is_water {
+                    [46, 62, 86]
+                } else if (theater - 1.0).abs() < 0.2 {
+                    // Snow theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 || x == LandType::Wall as u8 => [146, 154, 166],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [130, 138, 148],
+                        _ => [202, 214, 226],
+                    }
+                } else if (theater - 2.0).abs() < 0.2 {
+                    // Desert theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 => [156, 136, 106],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [150, 114, 78],
+                        _ => [194, 158, 106],
+                    }
+                } else if (theater - 3.0).abs() < 0.2 {
+                    // Urban / NewUrban theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 || x == LandType::Wall as u8 => [124, 128, 132],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [114, 118, 112],
+                        _ => [132, 144, 114],
+                    }
+                } else if (theater - 4.0).abs() < 0.2 {
+                    [116, 120, 134]
+                } else {
+                    // Temperate theater
+                    match cell.land_type {
+                        x if x == LandType::Road as u8 || x == LandType::Railroad as u8 => [132, 130, 124],
+                        x if x == LandType::Beach as u8 => [180, 162, 126],
+                        x if x == LandType::Rock as u8 || x == LandType::Rough as u8 => [118, 116, 102],
+                        _ => [114, 138, 84],
+                    }
+                };
+                if !is_water {
+                    let lift = ((cell.level as i8).clamp(0, 8) as u8).saturating_mul(2);
+                    for ch in &mut rgb {
+                        *ch = ch.saturating_add(lift);
+                    }
+                }
+                self.border_bytes[at..at + 4].copy_from_slice(&[
+                    rgb[0],
+                    rgb[1],
+                    rgb[2],
+                    if is_water { 255 } else { 0 },
+                ]);
+            }
+            self.border_base_y = if min_edge_level == i8::MAX {
+                0.0
+            } else {
+                f32::from(min_edge_level) * ELEVATION_TO_WORLD
+            };
+            // Nearest-border outward flood fill so out-of-bounds skybox rays inherit the exact
+            // adjacent playable edge biome (water -> infinite ocean, urban/land -> infinite land!).
+            let mut dist = vec![u16::MAX / 2; stride * rows_usize];
+            for (i, &ins) in inside_mask.iter().enumerate() {
+                if ins {
+                    dist[i] = 0;
+                }
+            }
+            // Forward pass (top-left to bottom-right)
+            for y in 0..rows_usize {
+                for x in 0..stride {
+                    let i = y * stride + x;
+                    if dist[i] == 0 { continue; }
+                    let mut best_d = dist[i];
+                    let mut best_src = None;
+                    for (dx, dy, cost) in [(-1isize, 0isize, 2u16), (0, -1, 2), (-1, -1, 3), (1, -1, 3)] {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < stride && (ny as usize) < rows_usize {
+                            let ni = ny as usize * stride + nx as usize;
+                            let cand = dist[ni].saturating_add(cost);
+                            if cand < best_d {
+                                best_d = cand;
+                                best_src = Some(ni);
+                            }
+                        }
+                    }
+                    if let Some(src) = best_src {
+                        dist[i] = best_d;
+                        let s = src * 4;
+                        let d = i * 4;
+                        let px = [
+                            self.border_bytes[s],
+                            self.border_bytes[s + 1],
+                            self.border_bytes[s + 2],
+                            self.border_bytes[s + 3],
+                        ];
+                        self.border_bytes[d..d + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            // Backward pass (bottom-right to top-left)
+            for y in (0..rows_usize).rev() {
+                for x in (0..stride).rev() {
+                    let i = y * stride + x;
+                    if dist[i] == 0 { continue; }
+                    let mut best_d = dist[i];
+                    let mut best_src = None;
+                    for (dx, dy, cost) in [(1isize, 0isize, 2u16), (0, 1, 2), (1, 1, 3), (-1, 1, 3)] {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < stride && (ny as usize) < rows_usize {
+                            let ni = ny as usize * stride + nx as usize;
+                            let cand = dist[ni].saturating_add(cost);
+                            if cand < best_d {
+                                best_d = cand;
+                                best_src = Some(ni);
+                            }
+                        }
+                    }
+                    if let Some(src) = best_src {
+                        dist[i] = best_d;
+                        let s = src * 4;
+                        let d = i * 4;
+                        let px = [
+                            self.border_bytes[s],
+                            self.border_bytes[s + 1],
+                            self.border_bytes[s + 2],
+                            self.border_bytes[s + 3],
+                        ];
+                        self.border_bytes[d..d + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            // 2-pass gentle 3x3 box blur on out-of-bounds ring for silky harbor-to-land transitions
+            let mut tmp = self.border_bytes.clone();
+            for _ in 0..2 {
+                tmp.copy_from_slice(&self.border_bytes);
+                for y in 0..rows_usize {
+                    for x in 0..stride {
+                        let i = y * stride + x;
+                        if inside_mask[i] { continue; }
+                        let mut acc = [0u32; 4];
+                        let mut cnt = 0u32;
+                        for dy in -1isize..=1 {
+                            let ny = (y as isize + dy).clamp(0, rows_usize as isize - 1) as usize;
+                            for dx in -1isize..=1 {
+                                let nx = (x as isize + dx).clamp(0, stride as isize - 1) as usize;
+                                let s = (ny * stride + nx) * 4;
+                                for ch in 0..4 {
+                                    acc[ch] += u32::from(tmp[s + ch]);
+                                }
+                                cnt += 1;
+                            }
+                        }
+                        let d = i * 4;
+                        for ch in 0..4 {
+                            self.border_bytes[d + ch] = (acc[ch] / cnt) as u8;
+                        }
+                    }
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.border_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.border_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         if let Some((fog, viewer_id)) = vision {
             for &(x, z) in &self.fog_cells {
                 let at = 4 * (usize::from(z) * stride + usize::from(x));
@@ -2942,6 +4323,17 @@ impl World3DRenderer {
                 if self.fog_bytes[at..at + 2] != rg {
                     self.fog_bytes[at..at + 2].copy_from_slice(&rg);
                     changed = true;
+                }
+            }
+            if changed {
+                propagate_skirt_vision(&mut self.fog_bytes, stride);
+            }
+        } else if changed {
+            // Fog-of-war disabled: mark outward skirt cells fully visible so border blends cleanly
+            for px in self.fog_bytes.chunks_exact_mut(4) {
+                if px[3] > 0 {
+                    px[0] = 255;
+                    px[1] = 255;
                 }
             }
         }
@@ -2974,6 +4366,37 @@ impl World3DRenderer {
     ) -> String {
         let key = format!("@DECK/{}/{}/{}", panel.wood as u8, panel.raised as u8, panel.pier as u8);
         self.custom_glbs.entry(key.clone()).or_insert_with(|| Some(panel.mesh(device, texture)));
+        key
+    }
+
+    /// Build (and cache) a procedural sculpted 3D boulder mesh (`@BOULDER/<theater>/<variant>`)
+    /// for collision-blocking RA2 rock overlays (`IsARock=yes`) and `[Terrain]` rock objects.
+    pub(crate) fn procedural_boulder_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        variant: u8,
+        theater_name: &str,
+    ) -> String {
+        let v = variant % 4;
+        let t_code: u8 = if theater_name.eq_ignore_ascii_case("SNOW") {
+            1
+        } else if theater_name.eq_ignore_ascii_case("DESERT") {
+            2
+        } else if theater_name.eq_ignore_ascii_case("URBAN")
+            || theater_name.eq_ignore_ascii_case("NEWURBAN")
+            || theater_name.eq_ignore_ascii_case("LUNAR")
+        {
+            3
+        } else {
+            0
+        };
+        let key = format!("@BOULDER/{t_code}/{v}");
+        if !self.custom_glbs.contains_key(&key) {
+            let mesh = build_procedural_boulder_mesh(device, queue, batch, v, t_code);
+            self.custom_glbs.insert(key.clone(), Some(mesh));
+        }
         key
     }
 
@@ -3404,13 +4827,14 @@ impl World3DRenderer {
         if vw == 0 || vh == 0 {
             return;
         }
+        self.sync_mc_pack_textures(device, queue);
 
         let frustum = Frustum3D::from_view_proj(Mat4::from_cols_array_2d(&camera.view_proj));
         let water_level = self.terrain_cache.as_ref().and_then(|cache|
             cache.water.reflection_level(&frustum, shadow_focus.0)
         );
         let mut scene = *camera;
-        scene.water.params[0] = water_level.unwrap_or(0.0);
+        scene.water.params[0] = water_level.unwrap_or(self.border_base_y);
         scene.water.params[3] = if water_level.is_some() { 1.0 } else { 0.0 };
         queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&scene));
 
@@ -3583,12 +5007,27 @@ impl World3DRenderer {
             self.vm_fx_add_verts = vm_fx;
         }
 
+        // Truly honor shaderpack / quality profile `shadow_map_res` (1024/2048/4096) on GPU!
+        let desired_shadow_size = if camera.mc_fx[3] > 0.5 {
+            self.mc_shaderpacks
+                .active()
+                .shadow_map_res
+                .unwrap_or(2048)
+        } else {
+            2048
+        };
+        self.shadows
+            .ensure_size(device, &self.reflection, desired_shadow_size);
+
         let sun = Vec3::new(camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2]);
         let matrix = sun_projection(sun, shadow_focus.0, shadow_focus.1, self.shadows.size);
         let sun_frustum = Frustum3D::from_view_proj(matrix);
         let light = Camera3DUniform { view_proj: matrix.to_cols_array_2d(), ..*camera };
         queue.write_buffer(&self.shadows.camera, 0, bytemuck::bytes_of(&light));
-        if tile_atlas.is_some() && self.terrain_cache.is_some() && camera.sky_params[2] > 0.28 {
+        if tile_atlas.is_some()
+            && self.terrain_cache.is_some()
+            && (camera.sky_params[2] > 0.28 || camera.mc_fx[3] > 0.5)
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tactical sun shadows"),
                 color_attachments: &[],
@@ -3601,6 +5040,16 @@ impl World3DRenderer {
                 }),
                 timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
+            // 1. Elevated 3D Terrain Cliffs & Ridges (real 2048px cliff sun shadows!)
+            if let Some(cache) = &self.terrain_cache {
+                if cache.index_count > 0 {
+                    pass.set_pipeline(&self.terrain_shadow_pipeline);
+                    pass.set_bind_group(0, &self.shadows.caster, &[]);
+                    pass.set_vertex_buffer(0, cache.vbuf.slice(..));
+                    pass.set_index_buffer(cache.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..cache.index_count, 0, 0..1);
+                }
+            }
             // 2. 3D Voxels
             if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
                 if !voxel_runs.is_empty() {
@@ -3675,12 +5124,25 @@ impl World3DRenderer {
                 }),
                 timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
+            // 1. Elevated 3D Terrain cliffs, hills & riverbanks (clipped at waterline in fs_terrain)
+            if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
+                if cache.index_count > 0 {
+                    pass.set_pipeline(&self.sdr.terrain);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
+                    pass.set_vertex_buffer(0, cache.vbuf.slice(..));
+                    pass.set_index_buffer(cache.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..cache.index_count, 0, 0..1);
+                }
+            }
             // 2. 3D Voxels
             if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
                 if !voxel_runs.is_empty() {
-                    pass.set_pipeline(&self.voxel_pipeline);
+                    pass.set_pipeline(&self.sdr.voxel);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
                     pass.set_bind_group(1, &pal.bind_group, &[]);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
                     for (key, lod_level, start, count) in voxel_runs.iter().copied() {
                         if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
                             if !voxel_raw[start as usize..(start+count) as usize].iter()
@@ -3701,8 +5163,9 @@ impl World3DRenderer {
             // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
             if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
                 if !mesh_runs.is_empty() {
-                    pass.set_pipeline(&self.mesh_pipeline);
+                    pass.set_pipeline(&self.sdr.mesh);
                     pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
                     for (key, start, count) in mesh_runs.iter().copied() {
                         if let Some(Some(mesh)) = self.custom_glbs.get(key) {
                             if !mesh_raw[start as usize..(start+count) as usize].iter()
@@ -3722,12 +5185,56 @@ impl World3DRenderer {
                 }
             }
 
+            // 3. Explosions, smoke plumes, Tesla arcs, and weapon beams reflected on ocean waves!
+            if !fx_alpha_verts.is_empty()
+                && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
+            {
+                pass.set_pipeline(&self.sdr.fx_alpha);
+                pass.set_bind_group(0, &self.reflection.group, &[]);
+                pass.set_bind_group(1, &self.soft_fx_fallback_depth_bg, &[]);
+                pass.set_vertex_buffer(0, fx_albuf.slice(..));
+                pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
+            }
+            if !fx_add_verts.is_empty()
+                && let Some((fx_abuf, _)) = &self.fx_add_vbuf
+            {
+                pass.set_pipeline(&self.sdr.fx_additive);
+                pass.set_bind_group(0, &self.reflection.group, &[]);
+                pass.set_vertex_buffer(0, fx_abuf.slice(..));
+                pass.draw(0..(fx_add_verts.len() as u32), 0..1);
+            }
         }
+
+        let mc_enabled = self.mc_shaderpacks.active().enabled && vw > 0 && vh > 0;
+        if mc_enabled {
+            let _ = self.mc_post.ensure_scene_targets(device, vw, vh);
+            if let Some((dims, fx_dv)) = self.mc_post.fx_depth_copy_view() {
+                let stale = self.soft_fx_depth_bg.as_ref().is_none_or(|(d, _)| *d != dims);
+                if stale {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("world_3d_soft_fx_depth_bg"),
+                        layout: &self.soft_fx_depth_bgl,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(fx_dv),
+                        }],
+                    });
+                    self.soft_fx_depth_bg = Some((dims, bg));
+                }
+            }
+        }
+        let (scene_color_view, scene_depth_view, svx, svy) = if mc_enabled
+            && let Some((sc, sd)) = self.mc_post.scene_views()
+        {
+            (sc, sd, 0u32, 0u32)
+        } else {
+            (color_view, depth_view, vx, vy)
+        };
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world_3d_tactical_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color_view,
+                view: scene_color_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -3741,7 +5248,7 @@ impl World3DRenderer {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
+                view: scene_depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
@@ -3753,18 +5260,19 @@ impl World3DRenderer {
             multiview_mask: None,
         });
 
-        pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
-        pass.set_scissor_rect(vx, vy, vw, vh);
+        let pipes = if mc_enabled { &self.hdr } else { &self.sdr };
+        pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(svx, svy, vw, vh);
 
         // 0. Atmospheric 3D Skybox (background dome, sun corona & clouds)
-        pass.set_pipeline(&self.skybox_pipeline);
+        pass.set_pipeline(&pipes.skybox);
         pass.set_bind_group(0, &self.cam_bind_group, &[]);
         pass.draw(0..3, 0..1);
 
         // 1. 3D Terrain
         if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
             if cache.index_count > 0 {
-                pass.set_pipeline(&self.terrain_pipeline);
+                pass.set_pipeline(&pipes.terrain);
                 pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
@@ -3774,12 +5282,13 @@ impl World3DRenderer {
             }
         }
 
-        // 2. 3D Voxels
+        // 2. 3D Voxels (now receiving real 2048px soft shadows via group 2!)
         if let (Some((inst_buf, _)), Some(pal)) = (&self.voxel_instance_buf, palette_set) {
             if !voxel_runs.is_empty() {
-                pass.set_pipeline(&self.voxel_pipeline);
+                pass.set_pipeline(&pipes.voxel);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_bind_group(1, &pal.bind_group, &[]);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 for (key, lod_level, start, count) in voxel_runs {
                     if let Some(Some(mesh)) = self.voxel_meshes.get(&key) {
                         let (vbuf, ibuf, index_count) = mesh.draw_buffers(lod_level, false);
@@ -3792,11 +5301,12 @@ impl World3DRenderer {
             }
         }
 
-        // 2b. 3D Textured GLB Meshes (custom assets_3d/<TYPE_ID>.glb overrides)
+        // 2b. 3D Textured GLB Meshes (now receiving real 2048px soft shadows via group 2!)
         if let Some((mesh_inst_buf, _)) = &self.mesh_instance_buf {
             if !mesh_runs.is_empty() {
-                pass.set_pipeline(&self.mesh_pipeline);
+                pass.set_pipeline(&pipes.mesh);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
                 for (key, start, count) in mesh_runs {
                     if let Some(Some(mesh)) = self.custom_glbs.get(key) {
                         for prim in &mesh.primitives {
@@ -3814,7 +5324,7 @@ impl World3DRenderer {
         // 3. 3D SHP Billboards (buildings, infantry, trees, explosions, projectiles)
         if let Some((bb_buf, _)) = &self.billboard_instance_buf {
             if !billboard_batches.is_empty() {
-                pass.set_pipeline(&self.billboard_pipeline);
+                pass.set_pipeline(&pipes.billboard);
                 pass.set_bind_group(0, &self.cam_bind_group, &[]);
                 pass.set_vertex_buffer(0, bb_buf.slice(..));
                 for batch in billboard_batches {
@@ -3831,32 +5341,87 @@ impl World3DRenderer {
         if !fx_solid_verts.is_empty()
             && let Some((fx_sbuf, _)) = &self.fx_solid_vbuf
         {
-            pass.set_pipeline(&self.fx_solid_pipeline);
+            pass.set_pipeline(&pipes.fx_solid);
             pass.set_bind_group(0, &self.cam_bind_group, &[]);
             pass.set_vertex_buffer(0, fx_sbuf.slice(..));
             pass.draw(0..(fx_solid_verts.len() as u32), 0..1);
         }
 
-        // 4b. Soft Volumetric Smoke, Blackbody Fire Plumes, Flak Clouds, Toxic Mist & Water Spray
-        if !fx_alpha_verts.is_empty()
-            && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
-        {
-            pass.set_pipeline(&self.fx_alpha_pipeline);
-            pass.set_bind_group(0, &self.cam_bind_group, &[]);
-            pass.set_vertex_buffer(0, fx_albuf.slice(..));
-            pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
-        }
+        if mc_enabled && (!fx_alpha_verts.is_empty() || !fx_add_verts.is_empty()) {
+            // Snapshot opaque scene depth so volumetric smoke/fire billboards fade softly
+            // against terrain, water, tank hulls & cliffs (true GPU Soft Particles!).
+            drop(pass);
+            self.mc_post.copy_scene_depth_for_fx(encoder);
+            let mut fx_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world_3d_soft_fx_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: scene_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            fx_pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
+            fx_pass.set_scissor_rect(svx, svy, vw, vh);
+            let depth_bg = self
+                .soft_fx_depth_bg
+                .as_ref()
+                .map(|(_, bg)| bg)
+                .unwrap_or(&self.soft_fx_fallback_depth_bg);
+            if !fx_alpha_verts.is_empty()
+                && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
+            {
+                fx_pass.set_pipeline(&pipes.fx_alpha);
+                fx_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                fx_pass.set_bind_group(1, depth_bg, &[]);
+                fx_pass.set_vertex_buffer(0, fx_albuf.slice(..));
+                fx_pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
+            }
+            if !fx_add_verts.is_empty()
+                && let Some((fx_abuf, _)) = &self.fx_add_vbuf
+            {
+                fx_pass.set_pipeline(&pipes.fx_additive);
+                fx_pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                fx_pass.set_vertex_buffer(0, fx_abuf.slice(..));
+                fx_pass.draw(0..(fx_add_verts.len() as u32), 0..1);
+            }
+        } else {
+            // 4b. Soft Volumetric Smoke, Blackbody Fire Plumes, Flak Clouds, Toxic Mist & Water Spray
+            if !fx_alpha_verts.is_empty()
+                && let Some((fx_albuf, _)) = &self.fx_alpha_vbuf
+            {
+                pass.set_pipeline(&pipes.fx_alpha);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_bind_group(1, &self.soft_fx_fallback_depth_bg, &[]);
+                pass.set_vertex_buffer(0, fx_albuf.slice(..));
+                pass.draw(0..(fx_alpha_verts.len() as u32), 0..1);
+            }
 
-        // 5. Additive Volumetric Weapon Beams, Lightning, Shockwaves & Fireballs
-        if !fx_add_verts.is_empty()
-            && let Some((fx_abuf, _)) = &self.fx_add_vbuf
-        {
-            pass.set_pipeline(&self.fx_additive_pipeline);
-            pass.set_bind_group(0, &self.cam_bind_group, &[]);
-            pass.set_vertex_buffer(0, fx_abuf.slice(..));
-            pass.draw(0..(fx_add_verts.len() as u32), 0..1);
+            // 5. Additive Volumetric Weapon Beams, Lightning, Shockwaves & Fireballs
+            if !fx_add_verts.is_empty()
+                && let Some((fx_abuf, _)) = &self.fx_add_vbuf
+            {
+                pass.set_pipeline(&pipes.fx_additive);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_vertex_buffer(0, fx_abuf.slice(..));
+                pass.draw(0..(fx_add_verts.len() as u32), 0..1);
+            }
+            drop(pass);
         }
-        drop(pass);
 
         // 6. Depth-cleared First-Person 3D Viewmodel Subpass (eye-local 56-deg Y-up / -Z-forward)
         if let Some(vm_key) = self.vm_active_key.as_deref()
@@ -3894,10 +5459,15 @@ impl World3DRenderer {
                 &vm_raw,
             );
             if let Some((vm_inst_buf, _)) = &self.vm_mesh_instance_buf {
+                let vm_depth_target = if mc_enabled {
+                    self.mc_post.vm_depth_view().unwrap_or(scene_depth_view)
+                } else {
+                    scene_depth_view
+                };
                 let mut vm_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("world_3d_viewmodel_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_view,
+                        view: scene_color_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -3906,7 +5476,7 @@ impl World3DRenderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: depth_view,
+                        view: vm_depth_target,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -3917,11 +5487,13 @@ impl World3DRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                vm_pass.set_viewport(vx as f32, vy as f32, vw as f32, vh as f32, 0.0, 1.0);
-                vm_pass.set_scissor_rect(vx, vy, vw, vh);
+                let vm_pipes = if mc_enabled { &self.hdr } else { &self.sdr };
+                vm_pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
+                vm_pass.set_scissor_rect(svx, svy, vw, vh);
                 if opaque_count > 0 {
-                    vm_pass.set_pipeline(&self.mesh_pipeline);
+                    vm_pass.set_pipeline(&vm_pipes.mesh);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    vm_pass.set_bind_group(2, &self.shadows.receiver, &[]);
                     for (idx, &(m_idx, p_idx, _)) in self.vm_opaque_draws.iter().enumerate() {
                         if let Some(prim) = vm.meshes.get(m_idx).and_then(|ms| ms.get(p_idx)) {
                             vm_pass.set_bind_group(1, &prim.texture.bind_group, &[]);
@@ -3933,8 +5505,9 @@ impl World3DRenderer {
                     }
                 }
                 if !self.vm_blend_draws.is_empty() {
-                    vm_pass.set_pipeline(&self.mesh_blend_pipeline);
+                    vm_pass.set_pipeline(&vm_pipes.mesh_blend);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
+                    vm_pass.set_bind_group(2, &self.shadows.receiver, &[]);
                     for (rel_idx, &(m_idx, p_idx, _)) in self.vm_blend_draws.iter().enumerate() {
                         let idx = (opaque_count + rel_idx) as u32;
                         if let Some(prim) = vm.meshes.get(m_idx).and_then(|ms| ms.get(p_idx)) {
@@ -3949,12 +5522,78 @@ impl World3DRenderer {
                 if !self.vm_fx_add_verts.is_empty()
                     && let Some((vm_fx_buf, _)) = &self.vm_fx_add_vbuf
                 {
-                    vm_pass.set_pipeline(&self.fx_additive_pipeline);
+                    vm_pass.set_pipeline(&vm_pipes.fx_additive);
                     vm_pass.set_bind_group(0, &self.vm_cam_bind_group, &[]);
                     vm_pass.set_vertex_buffer(0, vm_fx_buf.slice(..));
                     vm_pass.draw(0..(self.vm_fx_add_verts.len() as u32), 0..1);
                 }
             }
+        } else if mc_enabled
+            && let Some(vm_depth_target) = self.mc_post.vm_depth_view()
+        {
+            // Clear isolated viewmodel depth to 1.0 when no 1P weapon is drawn so `t_vm_depth`
+            // never contains stale foreground gun depth on subsequent frames!
+            let _clear_vm = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world_3d_vm_depth_clear"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: vm_depth_target,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+
+        // 6b. Minecraft Shaderpack Post-Processing Pass
+        // Run `McPostProcessor` ONCE directly to `color_view` so there is ZERO double tonemap,
+        // double contrast, double saturation, or double sRGB encoding (which previously crushed
+        // night skies to black, tinted buildings electric blue, and banded the moon halo!).
+        // Real Iris `.zip` passes still compile via `ensure_compiled` for honest F8 status reporting.
+        if mc_enabled {
+            let cel = self.mc_shaderpacks.env().compute_celestial(self.mc_shaderpacks.active());
+            if let Some(ip) = self.mc_shaderpacks.active_iris_pack().cloned() {
+                let fmt = self.mc_post.format();
+                let rt = self
+                    .iris_runtime
+                    .get_or_insert_with(|| crate::render::iris_runtime::IrisRuntime::new(device, queue, fmt));
+                let rev = format!(
+                    "{}:{}",
+                    self.iris_revision,
+                    ip.active_profile.as_deref().unwrap_or("")
+                );
+                rt.ensure_compiled(device, queue, &ip, &rev);
+            } else if let Some(rt) = self.iris_runtime.as_mut() {
+                rt.clear();
+            }
+
+            self.mc_post.execute(
+                queue,
+                encoder,
+                color_view,
+                viewport_rect.into(),
+                Mat4::from_cols_array_2d(&camera.view_proj),
+                Mat4::from_cols_array_2d(&camera.inv_view_proj),
+                camera.water.eye,
+                scene.water.params[0],
+                camera.sun_dir,
+                camera.sky_params[0],
+                camera.mc_env[3],
+                camera.mc_fx[0],
+                camera.mc_fx[2],
+                camera.mc_sky,
+                camera.mc_sun_pos,
+                camera.mc_light_col,
+                cel.fog_tint,
+                camera.sky_params[3],
+                self.first_person_lens,
+                self.mc_shaderpacks.active(),
+            );
         }
 
         // 7. Post-Viewmodel 3D HUD & Floating Damage Popups (never occluded by world or 1P gun)
@@ -3973,7 +5612,11 @@ impl World3DRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: if mc_enabled {
+                            wgpu::LoadOp::Clear(1.0)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -4419,24 +6062,260 @@ fn map_rock_face(
     None
 }
 
+#[inline]
+fn cliff_hash2(ix: i32, iz: i32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x9e37_79b9) ^ (iz as u32).wrapping_mul(0x85eb_ca6b);
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+    ((h ^ (h >> 16)) >> 8) as f32 / 16_777_216.0
+}
+
+fn cliff_noise2(x: f32, z: f32) -> f32 {
+    let ix = x.floor() as i32;
+    let iz = z.floor() as i32;
+    let fx = x - ix as f32;
+    let fz = z - iz as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let a = cliff_hash2(ix, iz);
+    let b = cliff_hash2(ix + 1, iz);
+    let c = cliff_hash2(ix, iz + 1);
+    let d = cliff_hash2(ix + 1, iz + 1);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uz
+}
+
+/// Deterministic non-periodic 3D world-space rocky buttress & crevice displacement for sculpted cliffs.
+/// Aligned with original RA2 vertical rock columns + horizontal sedimentary fracture ledges.
+/// Shared world coordinates guarantee 100% watertight seams across adjacent cliff faces & corners.
+fn cliff_rock_disp_3d(x: f32, y: f32, z: f32) -> f32 {
+    let u1 = x * 1.13 - z * 0.87;
+    let u2 = x * 0.79 + z * 1.21;
+    let wobble = (cliff_noise2(u1 * 0.68 + 2.7, y * 0.38 - 1.3) - 0.5) * 0.62
+        + (cliff_noise2(u2 * 1.12 - 4.1, y * 0.52 + 1.9) - 0.5) * 0.28;
+    let uc = u1 + wobble;
+    // Bold vertical rock buttresses + secondary fractured ribs (matches RA2 cliff silhouettes!)
+    let buttress = 1.0 - (cliff_noise2(uc * 1.65 + 3.4, y * 0.28 - 2.1) * 2.0 - 1.0).abs();
+    let rib = 1.0 - (cliff_noise2(u2 * 2.35 - 6.2, y * 0.44 + 4.3) * 2.0 - 1.0).abs();
+    // Deep recessed vertical shadow fissures
+    let cleft_raw = (cliff_noise2(uc * 2.85 + 5.1, y * 0.30 + 3.7) * 2.0 - 1.0).abs();
+    let cleft = (1.0 - cleft_raw).clamp(0.0, 1.0);
+    // Subtle horizontal sedimentary ledge steps + craggy micro-relief
+    let strata = (cliff_noise2(uc * 0.95 - 1.7, y * 1.75 + 2.3) - 0.5) * 0.085;
+    let fine_crag = (cliff_noise2(x * 3.4 - z * 2.9, y * 1.05) - 0.5) * 0.09;
+    (buttress - 0.46) * 0.28 + (rib - 0.48) * 0.14 - cleft * cleft * 0.22 + strata + fine_crag
+}
+
+#[derive(Clone, Copy, Default)]
+struct CliffCornerInfo {
+    active: bool,
+    high_y: f32,
+    min_y: f32,
+    rim_off: [f32; 2],
+    out_dir: [f32; 2],
+}
+
+/// Precomputed per-grid-corner organic cliff silhouette & shared outward normal map.
+/// Breaks razor-straight 90-degree cliff grid lines & corners while keeping every top
+/// plateau quad and every sculpted cliff wall 100% watertight!
+struct CliffCornerMap {
+    w: usize,
+    h: usize,
+    corners: Vec<CliffCornerInfo>,
+}
+
+impl CliffCornerMap {
+    fn build(grid: &TerrainGrid, live_terrain: Option<&ResolvedTerrainGrid>) -> Self {
+        let mut max_x = 0usize;
+        let mut max_z = 0usize;
+        for c in &grid.cells {
+            max_x = max_x.max(usize::from(c.rx));
+            max_z = max_z.max(usize::from(c.ry));
+        }
+        let cw = max_x + 2;
+        let ch = max_z + 2;
+        let cell_w = max_x + 1;
+        let cell_h = max_z + 1;
+        // Per-cell (world_y, is_rigid_gameplay_surface)
+        let mut cell_y = vec![f32::NAN; cell_w * cell_h];
+        let mut cell_rigid = vec![false; cell_w * cell_h];
+        use crate::rules::terrain_rules::LandType;
+        for cell in &grid.cells {
+            let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
+            let (lvl, slope, rigid) = if let Some(c) = live {
+                let is_bridge = c.high_bridge_deck_level().is_some()
+                    || (c.bridge_facts.raw_flags
+                        & (crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
+                            | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
+                            | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP))
+                        != 0;
+                let is_road = c.land_type == LandType::Road as u8
+                    || c.land_type == LandType::Railroad as u8;
+                (f32::from(c.level as i8), c.slope_type, is_bridge || c.slope_type != 0 || is_road)
+            } else {
+                (f32::from(cell.z as i8), 0, false)
+            };
+            let idx = usize::from(cell.ry) * cell_w + usize::from(cell.rx);
+            cell_y[idx] = lvl * ELEVATION_TO_WORLD;
+            cell_rigid[idx] = rigid || slope != 0;
+        }
+
+        let mut corners = vec![CliffCornerInfo::default(); cw * ch];
+        for gz in 0..ch {
+            for gx in 0..cw {
+                // 4 cells meeting at grid corner (gx, gz)
+                let offsets: [(isize, isize, f32, f32); 4] = [
+                    (-1, -1, -0.5, -0.5),
+                    (0, -1, 0.5, -0.5),
+                    (0, 0, 0.5, 0.5),
+                    (-1, 0, -0.5, 0.5),
+                ];
+                let mut max_y = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut any_rigid = false;
+                let mut valid = 0u32;
+                let mut samples = [(f32::NAN, 0.0f32, 0.0f32); 4];
+                for (k, &(dx, dz, cx, cz)) in offsets.iter().enumerate() {
+                    let nx = gx as isize + dx;
+                    let nz = gz as isize + dz;
+                    if nx >= 0 && nz >= 0 && (nx as usize) < cell_w && (nz as usize) < cell_h {
+                        let idx = nz as usize * cell_w + nx as usize;
+                        let y = cell_y[idx];
+                        if y.is_finite() {
+                            valid += 1;
+                            max_y = max_y.max(y);
+                            min_y = min_y.min(y);
+                            if cell_rigid[idx] {
+                                any_rigid = true;
+                            }
+                            samples[k] = (y, cx, cz);
+                        }
+                    }
+                }
+                if valid < 4 || any_rigid || (max_y - min_y) < 0.70 {
+                    continue;
+                }
+                let mut hi_cnt = 0u32;
+                let mut lo_cnt = 0u32;
+                let mut hi_sum = [0.0f32; 2];
+                let mut lo_sum = [0.0f32; 2];
+                for &(y, cx, cz) in &samples {
+                    if !y.is_finite() { continue; }
+                    if y >= max_y - 0.16 {
+                        hi_cnt += 1;
+                        hi_sum[0] += cx;
+                        hi_sum[1] += cz;
+                    } else if y <= max_y - 0.65 {
+                        lo_cnt += 1;
+                        lo_sum[0] += cx;
+                        lo_sum[1] += cz;
+                    }
+                }
+                if hi_cnt == 0 || lo_cnt == 0 {
+                    continue;
+                }
+                let ox = lo_sum[0] / lo_cnt as f32 - hi_sum[0] / hi_cnt as f32;
+                let oz = lo_sum[1] / lo_cnt as f32 - hi_sum[1] / hi_cnt as f32;
+                let olen = (ox * ox + oz * oz).sqrt();
+                if olen < 1e-4 {
+                    continue;
+                }
+                let out_dir = [ox / olen, oz / olen];
+                let n_wave = (cliff_noise2(gx as f32 * 0.58 + 2.3, gz as f32 * 0.58 - 4.1) - 0.5) * 2.0;
+                // Round sharp 90-deg convex corners inward, fillet 90-deg concave notches outward,
+                // and curve straight cliff runs organically!
+                let shift = if hi_cnt == 1 && lo_cnt == 3 {
+                    -0.21 + n_wave * 0.035
+                } else if hi_cnt == 3 && lo_cnt == 1 {
+                    0.15 + n_wave * 0.035
+                } else {
+                    n_wave * 0.125
+                };
+                corners[gz * cw + gx] = CliffCornerInfo {
+                    active: true,
+                    high_y: max_y,
+                    min_y,
+                    rim_off: [out_dir[0] * shift, out_dir[1] * shift],
+                    out_dir,
+                };
+            }
+        }
+        Self { w: cw, h: ch, corners }
+    }
+
+    #[inline]
+    fn corner(&self, gx: u16, gz: u16) -> CliffCornerInfo {
+        let gx = usize::from(gx);
+        let gz = usize::from(gz);
+        if gx < self.w && gz < self.h {
+            self.corners[gz * self.w + gx]
+        } else {
+            CliffCornerInfo::default()
+        }
+    }
+
+    /// Evaluate the exact curved rim offset `[dx, dz]` along the edge connecting integer
+    /// corners `(ax, az)` and `(bx, bz)` at parameter `t` in `[0, 1]`.
+    /// Symmetric under edge reversal so plateau top & cliff wall share identical vertices!
+    fn rim_offset_along(
+        &self,
+        a: (u16, u16),
+        b: (u16, u16),
+        high_y: f32,
+        outward: Vec3,
+        t: f32,
+        is_cliff_edge: bool,
+    ) -> [f32; 2] {
+        let ca = self.corner(a.0, a.1);
+        let cb = self.corner(b.0, b.1);
+        let oa = if ca.active && (ca.high_y - high_y).abs() < 0.18 { ca.rim_off } else { [0.0, 0.0] };
+        let ob = if cb.active && (cb.high_y - high_y).abs() < 0.18 { cb.rim_off } else { [0.0, 0.0] };
+        let base_x = oa[0] + (ob[0] - oa[0]) * t;
+        let base_z = oa[1] + (ob[1] - oa[1]) * t;
+        // Apply organic mid-edge crag ONLY on actual cliff-drop edges (never on shared high-to-high
+        // interior edges!) so adjacent plateau cells stay 100% bit-identical & watertight!
+        if !is_cliff_edge {
+            return [base_x, base_z];
+        }
+        let px = f32::from(a.0) + (f32::from(b.0) - f32::from(a.0)) * t;
+        let pz = f32::from(a.1) + (f32::from(b.1) - f32::from(a.1)) * t;
+        let sin_env = (t * std::f32::consts::PI).sin();
+        let mid_crag = (cliff_noise2(px * 1.45 + 5.7, pz * 1.45 - 2.9) - 0.5) * 0.13 * sin_env;
+        [base_x + outward.x * mid_crag, base_z + outward.z * mid_crag]
+    }
+
+    fn corner_outward(&self, g: (u16, u16), high_y: f32, fallback: Vec3) -> Vec3 {
+        let c = self.corner(g.0, g.1);
+        if c.active && (c.high_y - high_y).abs() < 0.18 {
+            Vec3::new(c.out_dir[0], 0.0, c.out_dir[1]).normalize_or(fallback)
+        } else {
+            fallback
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_tmp_edge(
     vertices: &mut Vec<TerrainVertex>, indices: &mut Vec<u32>,
     a: Vec3, b: Vec3, high: [f32; 2], inward: Vec3,
     uv: crate::render::tile_atlas::TileUV, start: usize, strip: Option<&[u8]>,
     reverse: Option<RockFace>, tint: [f32; 3], fallback: [f32; 2],
+    grid_a: (u16, u16), grid_b: (u16, u16),
+    cliff_corners: Option<&CliffCornerMap>,
 ) {
     // A TMP silhouette includes pixels that overlap neighboring diamonds.
     // Only the map can create a height discontinuity. For crossing ramps,
     // each cell owns exactly the part of the edge for which it is lower.
     let da = high[0] - a.y;
     let db = high[1] - b.y;
-    if da.max(db) <= 0.0001 {
+    let max_d = da.max(db);
+    if max_d <= 0.0001 {
         return;
     }
     let start_t = if da < 0.0 { da / (da - db) } else { 0.0 };
     let end_t = if db < 0.0 { da / (da - db) } else { 1.0 };
-    let required = da.max(db) * HEIGHT_STEP / ELEVATION_TO_WORLD;
+    let required = max_d * HEIGHT_STEP / ELEVATION_TO_WORLD;
     // Never stretch a thin snow cap or a few isolated columns over a cliff.
     // Choose a single continuous atlas region for both triangles.
     let own = strip.and_then(|line| {
@@ -4446,6 +6325,148 @@ fn append_tmp_edge(
         })
     });
     let face = own.or(reverse);
+
+    // Sculpted 3D Battered & Displaced Rocky Cliff Mesh for real cliffs (>= 0.45 world units,
+    // non-bridge/non-exterior). Replaces the flat 2-triangle 90-degree cardboard box with a
+    // subdivided 4x5 3D craggy rock face with natural battered talus slope & smooth vertex normals!
+    if let Some(cmap) = cliff_corners
+        && max_d >= 0.45
+        && (end_t - start_t) > 0.98
+        && (high[0] - high[1]).abs() < 0.16
+    {
+        const SEG_U: usize = 8;
+        const SEG_V: usize = 6;
+        let high_y = (high[0] + high[1]) * 0.5;
+        let ca = cmap.corner(grid_a.0, grid_a.1);
+        let cb = cmap.corner(grid_b.0, grid_b.1);
+        let ca_ok = ca.active && (ca.high_y - high_y).abs() < 0.18;
+        let cb_ok = cb.active && (cb.high_y - high_y).abs() < 0.18;
+        // Outward cliff face direction points from the high plateau into the lower cell (= `inward` here)
+        let out_a = cmap.corner_outward(grid_a, high_y, inward);
+        let out_b = cmap.corner_outward(grid_b, high_y, inward);
+        let scale_a = if ca_ok {
+            ((ca.high_y - ca.min_y - 0.35) / 0.90).clamp(0.35, 1.0)
+        } else {
+            // Taper displacement cleanly to 0.0 at any ramp/road/bridge/rigid corner -> ZERO CRACKS!
+            0.0
+        };
+        let scale_b = if cb_ok {
+            ((cb.high_y - cb.min_y - 0.35) / 0.90).clamp(0.35, 1.0)
+        } else {
+            0.0
+        };
+        let mut grid_pos = [[Vec3::ZERO; SEG_V + 1]; SEG_U + 1];
+        let mut grid_uv = [[[0.0f32; 2]; SEG_V + 1]; SEG_U + 1];
+
+        for iu in 0..=SEG_U {
+            let t = iu as f32 / SEG_U as f32;
+            let base_foot = a.lerp(b, t);
+            let top_y = high[0] + (high[1] - high[0]) * t;
+            let height = (top_y - base_foot.y).max(0.0);
+            let rim_off = cmap.rim_offset_along(grid_a, grid_b, high_y, inward, t, ca_ok && cb_ok);
+            let dir_out = out_a.lerp(out_b, t).normalize_or(inward);
+            // Shared corner-interpolated sculpt weight guarantees BIT-IDENTICAL shared corner edges
+            // across perpendicular cliff walls AND 0.0 exact seam-lock when meeting ramps/bridges!
+            let cliff_scale = scale_a + (scale_b - scale_a) * t;
+            for iv in 0..=SEG_V {
+                let v = iv as f32 / SEG_V as f32; // 0.0 = foot, 1.0 = top rim
+                // Natural battered talus base + subtle RA2-style overhanging rocky brow near the top rim
+                // with a slight shadow undercut just beneath the crown (never a flat cardboard wall!)
+                let talus = (1.0 - v).powf(1.48) * 0.22 * cliff_scale;
+                let brow_d = (v - 0.87) / 0.11;
+                let brow = (-brow_d * brow_d).exp() * 0.062 * cliff_scale;
+                let undercut_d = (v - 0.67) / 0.13;
+                let undercut = -(-undercut_d * undercut_d).exp() * 0.032 * cliff_scale;
+                let shoulder = (v * std::f32::consts::PI).sin().powf(0.85) * 0.042 * cliff_scale;
+                let y_raw = base_foot.y + height * v;
+                // Tuck the bottom row slightly below the lower cell plane so the battered rock base
+                // sits seamlessly grounded on land/water with zero floating gap!
+                let y = if iv == 0 { base_foot.y - 0.05 * cliff_scale } else { y_raw };
+                let world_x = base_foot.x + rim_off[0];
+                let world_z = base_foot.z + rim_off[1];
+                // 3D rocky pillar/crag displacement tapered to 0 at v=1 (watertight lock onto plateau!)
+                // and tapered cleanly to 0 at any rigid/ramp corner via `cliff_scale`!
+                let disp_env = if iv == SEG_V {
+                    0.0
+                } else {
+                    (v * std::f32::consts::PI).sin().powf(0.50) * cliff_scale
+                };
+                let rock_disp = cliff_rock_disp_3d(world_x, y, world_z) * disp_env;
+                let total_out = if iv == SEG_V {
+                    0.0
+                } else {
+                    (talus + brow + undercut + shoulder + rock_disp).max(-0.04 * cliff_scale)
+                };
+                grid_pos[iu][iv] = Vec3::new(
+                    world_x + dir_out.x * total_out,
+                    y,
+                    world_z + dir_out.z * total_out,
+                );
+                grid_uv[iu][iv] = if let Some(face) = face {
+                    face.sample(t, v * height / max_d)
+                } else {
+                    tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * v)
+                };
+            }
+        }
+
+        // Accumulate smooth area-weighted vertex normals from the actual sculpted 3D rock triangles
+        let mut grid_norm = [[Vec3::ZERO; SEG_V + 1]; SEG_U + 1];
+        let mut add_tri_norm = |i0: (usize, usize), i1: (usize, usize), i2: (usize, usize)| {
+            let p0 = grid_pos[i0.0][i0.1];
+            let p1 = grid_pos[i1.0][i1.1];
+            let p2 = grid_pos[i2.0][i2.1];
+            let mut fnrm = (p1 - p0).cross(p2 - p0);
+            if fnrm.dot(inward) < 0.0 {
+                fnrm = -fnrm;
+            }
+            grid_norm[i0.0][i0.1] += fnrm;
+            grid_norm[i1.0][i1.1] += fnrm;
+            grid_norm[i2.0][i2.1] += fnrm;
+        };
+        for iu in 0..SEG_U {
+            for iv in 0..SEG_V {
+                add_tri_norm((iu, iv), (iu + 1, iv), (iu + 1, iv + 1));
+                add_tri_norm((iu, iv), (iu + 1, iv + 1), (iu, iv + 1));
+            }
+        }
+
+        let base = vertices.len() as u32;
+        let stride_v = (SEG_V + 1) as u32;
+        let fallback_n = (inward + Vec3::Y * 0.42).normalize();
+        for iu in 0..=SEG_U {
+            for iv in 0..=SEG_V {
+                let n = (grid_norm[iu][iv] + fallback_n * 0.04).normalize_or(fallback_n);
+                // Bake geometric Cliff-Foot & Concave Crevice Ambient Occlusion into vertex tint!
+                // Grounds the cliff base into the valley/water and deepens inner crevices even with shaders off.
+                let v = iv as f32 / SEG_V as f32;
+                let foot_ao = 0.78 + 0.22 * (v / 0.38).clamp(0.0, 1.0).powf(0.75);
+                let p = grid_pos[iu][iv];
+                let disp_ao = (0.96 + cliff_rock_disp_3d(p.x, p.y, p.z) * 0.65).clamp(0.84, 1.04);
+                let vert_ao = (foot_ao * disp_ao).clamp(0.72, 1.04);
+                let ao_tint = [tint[0] * vert_ao, tint[1] * vert_ao, tint[2] * vert_ao];
+                vertices.push(TerrainVertex {
+                    pos: p.into(),
+                    normal: n.to_array(),
+                    uv: grid_uv[iu][iv],
+                    tint: ao_tint,
+                    fallback_uv: fallback,
+                    water: [0.0, 0.0],
+                });
+            }
+        }
+        for iu in 0..SEG_U as u32 {
+            for iv in 0..SEG_V as u32 {
+                let bl = base + iu * stride_v + iv;
+                let br = base + (iu + 1) * stride_v + iv;
+                let tr = br + 1;
+                let tl = bl + 1;
+                indices.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
+            }
+        }
+        return;
+    }
+
     let normal = (inward + Vec3::Y * 0.42).normalize().to_array();
     let mut edge = |t: f32| {
         let foot = a.lerp(b, t);
@@ -4459,7 +6480,7 @@ fn append_tmp_edge(
             }
             let tex = if let Some(face) = face {
                 // Anchor to the foot even where a ramp tapers to zero.
-                face.sample(t, amount * height / da.max(db))
+                face.sample(t, amount * height / max_d)
             } else {
                 tile_pixel(&uv, 16.0 + 28.0 * t, 20.0 - 10.0 * amount)
             };
@@ -4596,6 +6617,7 @@ fn build_terrain_mesh_buffers(
         .map_or(([[0.0, 0.0]; 4], [0.0, 0.0]), |u| clear_tile_diamond_uvs(&u));
 
     let reverse = map_rock_face(grid, live_terrain, tile_atlas);
+    let cliff_corners = CliffCornerMap::build(grid, live_terrain);
     for cell in &grid.cells {
         let live = live_terrain.and_then(|rt| rt.cell(cell.rx, cell.ry));
         let (tile_id, sub_tile, variant, level, slope_type) = match (live_terrain, live) {
@@ -4707,19 +6729,6 @@ fn build_terrain_mesh_buffers(
             terrain_cell_uv_coords(&uv, slope_type, cell_clear_uvs);
 
         let wet = water.corners(cell.rx, cell.ry, live);
-        let base_idx = vertices.len() as u32;
-        vertices.extend_from_slice(&[
-            TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
-            TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne, water: wet[1] },
-            TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se, water: wet[2] },
-            TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw, water: wet[3] },
-        ]);
-        indices.extend_from_slice(&[
-            base_idx, base_idx + 1, base_idx + 2,
-            base_idx, base_idx + 2, base_idx + 3,
-        ]);
-
-        // Neighbor height + terrain metadata for beveled cliff/shoreline modeling
         let is_bridge_like_cell = |c: &crate::map::resolved_terrain::ResolvedTerrainCell| -> bool {
             c.high_bridge_deck_level().is_some()
                 || (c.bridge_facts.raw_flags
@@ -4729,6 +6738,313 @@ fn build_terrain_mesh_buffers(
                     != 0
         };
         let cell_is_bridge = live.is_some_and(is_bridge_like_cell);
+        let cell_is_water = water.is_water(cell.rx, cell.ry);
+        let cell_is_road = live.is_some_and(|c| {
+            c.land_type == LandType::Road as u8 || c.land_type == LandType::Railroad as u8
+        });
+
+        let g_nw = (cell.rx, cell.ry);
+        let g_ne = (cell.rx + 1, cell.ry);
+        let g_se = (cell.rx + 1, cell.ry + 1);
+        let g_sw = (cell.rx, cell.ry + 1);
+        let top_y = corners[0];
+        let can_curve_top = slope_type == 0 && !cell_is_bridge && !cell_is_road;
+        let has_curved_rim = can_curve_top
+            && [g_nw, g_ne, g_se, g_sw].iter().any(|&(gx, gz)| {
+                let c = cliff_corners.corner(gx, gz);
+                c.active && (c.high_y - top_y).abs() < 0.18
+            });
+        // 3D Sculpted Sea Reefs (`海上的礁石`): when a mixed Rock/Rough cell is surrounded by
+        // same-level water, extrude a 4x4 3D rocky reef mesh matching the exact TMP silhouette!
+        let reef_heights_opt = if !cell_is_water
+            && wet[0][0] > 1.5
+            && slope_type == 0
+            && !cell_is_bridge
+            && live.is_some_and(|c| {
+                (c.land_type == LandType::Rock as u8 || c.land_type == LandType::Rough as u8)
+                    && water.water_neighbor_count(cell.rx, cell.ry, c.level as i8) >= 2
+            })
+        {
+            tile_atlas.reef_heights(key)
+        } else {
+            None
+        };
+
+        // 3D Sculpted Land Boulders (`地上的石头` TMP tiles, e.g. Snowhenge):
+        // STRICT collision-backed gate! ONLY extrude when the cell's OWN base TMP tile is
+        // impassable `Rock` (`base_land_type == Rock && base_ground_walk_blocked`), far from
+        // cliffs/slopes/roads/railroads/bridges/water, AND `boulder_heights` explicitly detects
+        // a discrete dark rock silhouette (NEVER extrude passable Rough, roads, or cliff-backs!).
+        let boulder_heights_opt = if reef_heights_opt.is_none()
+            && !cell_is_water
+            && wet[0][0] < 1.5
+            && slope_type == 0
+            && !cell_is_bridge
+            && !has_curved_rim
+            && ![g_nw, g_ne, g_se, g_sw]
+                .iter()
+                .any(|&(gx, gz)| cliff_corners.corner(gx, gz).active)
+            && live.is_some_and(|c| {
+                if c.base_land_type != LandType::Rock as u8
+                    || !c.base_ground_walk_blocked
+                    || !c.ground_walk_blocked
+                {
+                    return false;
+                }
+                // All 8 neighbors must be flat at the exact same level and NOT road/rail/bridge/water
+                // (prevents false bumps on cliff-back reclass cells, road ends, and bridge ramps!).
+                let mut ok = true;
+                for dz in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        if dx == 0 && dz == 0 {
+                            continue;
+                        }
+                        let nx = i32::from(cell.rx) + dx;
+                        let nz = i32::from(cell.ry) + dz;
+                        let valid_nb = nx >= 0
+                            && nz >= 0
+                            && live_terrain.and_then(|rt| rt.cell(nx as u16, nz as u16)).is_some_and(|nc| {
+                                nc.level == c.level
+                                    && nc.slope_type == 0
+                                    && !nc.has_bridge_deck
+                                    && !nc.bridge_facts.has_structural_bridge()
+                                    && nc.land_type != LandType::Road as u8
+                                    && nc.land_type != LandType::Railroad as u8
+                                    && nc.land_type != LandType::Water as u8
+                            });
+                        if !valid_nb {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                ok
+            })
+        {
+            tile_atlas.boulder_heights(key).copied()
+        } else {
+            None
+        };
+
+        if let Some(rh) = reef_heights_opt {
+            // Subdivide sea-reef cell into 4x4 3D craggy rock mound rising out of the water
+            let mut rpos = [[Vec3::ZERO; 5]; 5];
+            let mut ruv = [[[0.0f32; 2]; 5]; 5];
+            let mut rfb = [[[0.0f32; 2]; 5]; 5];
+            let mut rwet = [[[0.0f32; 2]; 5]; 5];
+            let bilerp2 = |c00: [f32; 2], c10: [f32; 2], c11: [f32; 2], c01: [f32; 2], u: f32, v: f32| -> [f32; 2] {
+                let top = [c00[0] + (c10[0] - c00[0]) * u, c00[1] + (c10[1] - c00[1]) * u];
+                let bot = [c01[0] + (c11[0] - c01[0]) * u, c01[1] + (c11[1] - c01[1]) * u];
+                [top[0] + (bot[0] - top[0]) * v, top[1] + (bot[1] - top[1]) * v]
+            };
+            for gv in 0..5usize {
+                for gu in 0..5usize {
+                    let u = gu as f32 * 0.25;
+                    let v = gv as f32 * 0.25;
+                    let wx = x0 + u;
+                    let wz = z0 + v;
+                    // Keep outer cell perimeter locked at water_level so ocean seams stay 100% watertight
+                    let border_mask = if gu == 0 || gu == 4 || gv == 0 || gv == 4 { 0.0 } else { 1.0 };
+                    let h_norm = f32::from(rh[gv * 5 + gu]) / 255.0;
+                    let crag = 0.72 + 0.56 * cliff_noise2(wx * 3.6 + 2.1, wz * 3.6 - 1.4);
+                    let dy = h_norm * border_mask * 0.34 * crag;
+                    rpos[gv][gu] = Vec3::new(wx, top_y + dy, wz);
+                    ruv[gv][gu] = bilerp2(uv_nw, uv_ne, uv_se, uv_sw, u, v);
+                    rfb[gv][gu] = bilerp2(fb_nw, fb_ne, fb_se, fb_sw, u, v);
+                    rwet[gv][gu] = bilerp2(wet[0], wet[1], wet[2], wet[3], u, v);
+                }
+            }
+            let mut rnorm = [[Vec3::ZERO; 5]; 5];
+            for gv in 0..4usize {
+                for gu in 0..4usize {
+                    let p00 = rpos[gv][gu];
+                    let p10 = rpos[gv][gu + 1];
+                    let p11 = rpos[gv + 1][gu + 1];
+                    let p01 = rpos[gv + 1][gu];
+                    let mut n1 = (p11 - p00).cross(p10 - p00);
+                    if n1.y < 0.0 { n1 = -n1; }
+                    let mut n2 = (p01 - p00).cross(p11 - p00);
+                    if n2.y < 0.0 { n2 = -n2; }
+                    rnorm[gv][gu] += n1 + n2;
+                    rnorm[gv][gu + 1] += n1;
+                    rnorm[gv + 1][gu + 1] += n1 + n2;
+                    rnorm[gv + 1][gu] += n2;
+                }
+            }
+            let base_idx = vertices.len() as u32;
+            for gv in 0..5usize {
+                for gu in 0..5usize {
+                    let rn = rnorm[gv][gu].normalize_or(Vec3::Y);
+                    vertices.push(TerrainVertex {
+                        pos: rpos[gv][gu].into(),
+                        normal: rn.to_array(),
+                        uv: ruv[gv][gu],
+                        tint,
+                        fallback_uv: rfb[gv][gu],
+                        water: rwet[gv][gu],
+                    });
+                }
+            }
+            for gv in 0..4u32 {
+                for gu in 0..4u32 {
+                    let i00 = base_idx + gv * 5 + gu;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + 5;
+                    let i11 = i01 + 1;
+                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+        } else if let Some((bh, peak_u8)) = boulder_heights_opt {
+            // Subdivide dry-land boulder cell into 6x6 craggy 3D monolith / rock formation!
+            let mut bpos = [[Vec3::ZERO; 7]; 7];
+            let mut buv = [[[0.0f32; 2]; 7]; 7];
+            let mut bfb = [[[0.0f32; 2]; 7]; 7];
+            let mut bwet = [[[0.0f32; 2]; 7]; 7];
+            let bilerp2 = |c00: [f32; 2], c10: [f32; 2], c11: [f32; 2], c01: [f32; 2], u: f32, v: f32| -> [f32; 2] {
+                let top = [c00[0] + (c10[0] - c00[0]) * u, c00[1] + (c10[1] - c00[1]) * u];
+                let bot = [c01[0] + (c11[0] - c01[0]) * u, c01[1] + (c11[1] - c01[1]) * u];
+                [top[0] + (bot[0] - top[0]) * v, top[1] + (bot[1] - top[1]) * v]
+            };
+            let max_h = 0.22 + (f32::from(peak_u8) / 255.0) * 0.38;
+            for gv in 0..7usize {
+                for gu in 0..7usize {
+                    let u = gu as f32 / 6.0;
+                    let v = gv as f32 / 6.0;
+                    let wx = x0 + u;
+                    let wz = z0 + v;
+                    let border_mask = if gu == 0 || gu == 6 || gv == 0 || gv == 6 { 0.0 } else { 1.0 };
+                    let h_norm = (f32::from(bh[gv * 7 + gu]) / 255.0).powf(0.72);
+                    let crag = 0.82 + 0.36 * cliff_noise2(wx * 4.4 + 3.1, wz * 4.4 - 2.3);
+                    let dy = h_norm * border_mask * max_h * crag;
+                    bpos[gv][gu] = Vec3::new(wx, top_y + dy, wz);
+                    buv[gv][gu] = bilerp2(uv_nw, uv_ne, uv_se, uv_sw, u, v);
+                    bfb[gv][gu] = bilerp2(fb_nw, fb_ne, fb_se, fb_sw, u, v);
+                    bwet[gv][gu] = bilerp2(wet[0], wet[1], wet[2], wet[3], u, v);
+                }
+            }
+            let mut bnorm = [[Vec3::ZERO; 7]; 7];
+            for gv in 0..6usize {
+                for gu in 0..6usize {
+                    let p00 = bpos[gv][gu];
+                    let p10 = bpos[gv][gu + 1];
+                    let p11 = bpos[gv + 1][gu + 1];
+                    let p01 = bpos[gv + 1][gu];
+                    let mut n1 = (p11 - p00).cross(p10 - p00);
+                    if n1.y < 0.0 { n1 = -n1; }
+                    let mut n2 = (p01 - p00).cross(p11 - p00);
+                    if n2.y < 0.0 { n2 = -n2; }
+                    bnorm[gv][gu] += n1 + n2;
+                    bnorm[gv][gu + 1] += n1;
+                    bnorm[gv + 1][gu + 1] += n1 + n2;
+                    bnorm[gv + 1][gu] += n2;
+                }
+            }
+            let base_idx = vertices.len() as u32;
+            for gv in 0..7usize {
+                for gu in 0..7usize {
+                    let bn = bnorm[gv][gu].normalize_or(Vec3::Y);
+                    let h_n = f32::from(bh[gv * 7 + gu]) / 255.0;
+                    // Ground contact Ambient Occlusion around boulder base (darkens crease where rock meets ground)
+                    let is_skirt = h_n > 0.05 && h_n < 0.42;
+                    let bao = if is_skirt { 0.80 + 0.20 * ((h_n - 0.05) / 0.37) } else { 1.0 };
+                    vertices.push(TerrainVertex {
+                        pos: bpos[gv][gu].into(),
+                        normal: bn.to_array(),
+                        uv: buv[gv][gu],
+                        tint: [tint[0] * bao, tint[1] * bao, tint[2] * bao],
+                        fallback_uv: bfb[gv][gu],
+                        water: bwet[gv][gu],
+                    });
+                }
+            }
+            for gv in 0..6u32 {
+                for gu in 0..6u32 {
+                    let i00 = base_idx + gv * 7 + gu;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + 7;
+                    let i11 = i01 + 1;
+                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+        } else if has_curved_rim {
+            // Subdivided top plateau fan matching the 6-segment curved cliff rims 1-to-1 (zero cracks!)
+            const SEG_U: usize = 6;
+            let ctr_pos = Vec3::new(x0 + 0.5, top_y, z0 + 0.5);
+            let avg2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]| -> [f32; 2] {
+                [(a[0] + b[0] + c[0] + d[0]) * 0.25, (a[1] + b[1] + c[1] + d[1]) * 0.25]
+            };
+            let lerp2 = |a: [f32; 2], b: [f32; 2], t: f32| -> [f32; 2] {
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            };
+            let ctr_idx = vertices.len() as u32;
+            vertices.push(TerrainVertex {
+                pos: ctr_pos.into(),
+                normal: n_arr,
+                uv: avg2(uv_nw, uv_ne, uv_se, uv_sw),
+                tint,
+                fallback_uv: avg2(fb_nw, fb_ne, fb_se, fb_sw),
+                water: avg2(wet[0], wet[1], wet[2], wet[3]),
+            });
+            let is_lower_adj = |nx: Option<u16>, nz: Option<u16>| -> bool {
+                let (Some(nx), Some(nz)) = (nx, nz) else { return false };
+                live_terrain
+                    .and_then(|rt| rt.cell(nx, nz))
+                    .is_some_and(|c| f32::from(c.level as i8) * ELEVATION_TO_WORLD <= top_y - 0.45)
+            };
+            let edge_defs = [
+                (p_nw, p_ne, g_nw, g_ne, Vec3::new(0.0, 0.0, -1.0), uv_nw, uv_ne, fb_nw, fb_ne, wet[0], wet[1], is_lower_adj(Some(cell.rx), cell.ry.checked_sub(1))),
+                (p_ne, p_se, g_ne, g_se, Vec3::new(1.0, 0.0, 0.0), uv_ne, uv_se, fb_ne, fb_se, wet[1], wet[2], is_lower_adj(cell.rx.checked_add(1), Some(cell.ry))),
+                (p_se, p_sw, g_se, g_sw, Vec3::new(0.0, 0.0, 1.0), uv_se, uv_sw, fb_se, fb_sw, wet[2], wet[3], is_lower_adj(Some(cell.rx), cell.ry.checked_add(1))),
+                (p_sw, p_nw, g_sw, g_nw, Vec3::new(-1.0, 0.0, 0.0), uv_sw, uv_nw, fb_sw, fb_nw, wet[3], wet[0], is_lower_adj(cell.rx.checked_sub(1), Some(cell.ry))),
+            ];
+            let ring_start = vertices.len() as u32;
+            let mut ring_len = 0u32;
+            for (pa, pb, ga, gb, out_n, ua, ub, fa, fb, wa, wb, cliff_drop) in edge_defs {
+                let ca_ok = {
+                    let c = cliff_corners.corner(ga.0, ga.1);
+                    c.active && (c.high_y - top_y).abs() < 0.18
+                };
+                let cb_ok = {
+                    let c = cliff_corners.corner(gb.0, gb.1);
+                    c.active && (c.high_y - top_y).abs() < 0.18
+                };
+                for iu in 0..SEG_U {
+                    let t = iu as f32 / SEG_U as f32;
+                    let base_p = pa.lerp(pb, t);
+                    let off = cliff_corners.rim_offset_along(ga, gb, top_y, out_n, t, cliff_drop && ca_ok && cb_ok);
+                    vertices.push(TerrainVertex {
+                        pos: [base_p.x + off[0], top_y, base_p.z + off[1]],
+                        normal: n_arr,
+                        uv: lerp2(ua, ub, t),
+                        tint,
+                        fallback_uv: lerp2(fa, fb, t),
+                        water: lerp2(wa, wb, t),
+                    });
+                    ring_len += 1;
+                }
+            }
+            for i in 0..ring_len {
+                let next = (i + 1) % ring_len;
+                indices.extend_from_slice(&[ctr_idx, ring_start + i, ring_start + next]);
+            }
+        } else {
+            let base_idx = vertices.len() as u32;
+            vertices.extend_from_slice(&[
+                TerrainVertex { pos: p_nw.into(), normal: n_arr, uv: uv_nw, tint, fallback_uv: fb_nw, water: wet[0] },
+                TerrainVertex { pos: p_ne.into(), normal: n_arr, uv: uv_ne, tint, fallback_uv: fb_ne, water: wet[1] },
+                TerrainVertex { pos: p_se.into(), normal: n_arr, uv: uv_se, tint, fallback_uv: fb_se, water: wet[2] },
+                TerrainVertex { pos: p_sw.into(), normal: n_arr, uv: uv_sw, tint, fallback_uv: fb_sw, water: wet[3] },
+            ]);
+            indices.extend_from_slice(&[
+                base_idx, base_idx + 1, base_idx + 2,
+                base_idx, base_idx + 2, base_idx + 3,
+            ]);
+        }
+
+        // Neighbor height + terrain metadata for sculpted 3D cliff/shoreline modeling
         let neighbor_info = |rx: u16, ry: u16| -> Option<([f32; 4], u8, bool)> {
             let rt = live_terrain?;
             let c = rt.cell(rx, ry)?;
@@ -4739,18 +7055,18 @@ fn build_terrain_mesh_buffers(
             ))
         };
         let is_water_land = |lt: u8| lt == crate::rules::terrain_rules::LandType::Water as u8;
-        let cell_is_water = water.is_water(cell.rx, cell.ry);
         // Ramps already project their extra pixels onto the sloping surface.
         let profile = if slope_type == 0 && !cell_is_bridge {
             tile_atlas.relief(key)
         } else {
             None
         };
-        let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), (usize, usize), Vec3); 4] = [
+        let edges: [(Option<([f32; 4], u8, bool)>, (Vec3, Vec3), ((u16, u16), (u16, u16)), (usize, usize), Vec3); 4] = [
             // North edge (NW -> NE) meets (rx, ry - 1) SE/SW
             (
                 cell.ry.checked_sub(1).and_then(|ny| neighbor_info(cell.rx, ny)),
                 (p_nw, p_ne),
+                (g_nw, g_ne),
                 (3, 2),
                 Vec3::new(0.0, 0.0, -1.0),
             ),
@@ -4758,6 +7074,7 @@ fn build_terrain_mesh_buffers(
             (
                 neighbor_info(cell.rx + 1, cell.ry),
                 (p_ne, p_se),
+                (g_ne, g_se),
                 (0, 3),
                 Vec3::new(1.0, 0.0, 0.0),
             ),
@@ -4767,6 +7084,7 @@ fn build_terrain_mesh_buffers(
                     .checked_add(1)
                     .and_then(|ny| neighbor_info(cell.rx, ny)),
                 (p_se, p_sw),
+                (g_se, g_sw),
                 (1, 0),
                 Vec3::new(0.0, 0.0, 1.0),
             ),
@@ -4774,19 +7092,22 @@ fn build_terrain_mesh_buffers(
             (
                 cell.rx.checked_sub(1).and_then(|nx| neighbor_info(nx, cell.ry)),
                 (p_sw, p_nw),
+                (g_sw, g_nw),
                 (2, 1),
                 Vec3::new(-1.0, 0.0, 0.0),
             ),
         ];
 
-        for (side, (adj, (a, b), (la, lb), wall_n)) in edges.into_iter().enumerate() {
-            let (a, b, high, can_use_rock) = if let Some((nc, land, bridge)) = adj {
-                (a, b, [nc[la], nc[lb]], !bridge && !cell_is_bridge
-                    && !cell_is_water && !is_water_land(land))
+        for (side, (adj, (a, b), (ga, gb), (la, lb), wall_n)) in edges.into_iter().enumerate() {
+            let (a, b, high, can_use_rock, can_sculpt) = if let Some((nc, land, bridge)) = adj {
+                // Allow rock texture & 3D cliff sculpting even when a high land cliff drops into water!
+                let both_water = cell_is_water && is_water_land(land);
+                let ok_rock = !bridge && !cell_is_bridge && !both_water;
+                (a, b, [nc[la], nc[lb]], ok_rock, ok_rock)
             } else {
                 // Close the exterior below the map, including the ends of ramp edges.
                 let y = level * ELEVATION_TO_WORLD - 2.0;
-                (Vec3::new(a.x,y,a.z), Vec3::new(b.x,y,b.z), [a.y,b.y], false)
+                (Vec3::new(a.x,y,a.z), Vec3::new(b.x,y,b.z), [a.y,b.y], false, false)
             };
             let start = if side == 0 { 30 } else { 0 };
             let strip = match side {
@@ -4797,6 +7118,8 @@ fn build_terrain_mesh_buffers(
             append_tmp_edge(
                 &mut vertices, &mut indices, a, b, high, inward, uv, start, strip,
                 if can_use_rock { reverse } else { None }, tint, cell_clear_mid,
+                ga, gb,
+                if can_sculpt { Some(&cliff_corners) } else { None },
             );
         }
     }
@@ -7337,6 +9660,1408 @@ mod tests {
         render_asset_fixture(true);
     }
 
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn mc_shaderpack_visual_probe() {
+        use crate::render::mc_shaderpack::{McTimePhase, McWeatherKind};
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        use crate::rules::terrain_rules::LandType;
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VERA_3D_ASSETS").unwrap_or_else(|| "F:\\Vera20k3DAssets".into()),
+        );
+        let out_dir = std::path::PathBuf::from(
+            std::env::var_os("VERA_MC_PROBE_DIR")
+                .unwrap_or_else(|| "target/mc_probe".into()),
+        );
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        renderer.set_custom_assets_root(Some(root.clone()));
+
+        // Use GAPOWR.vxl's authentic building palette (fallback to TREE06.vxl) so buildings render with true RA2 colors
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
+            ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device, queue, &pal, &pal, &ramps, &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+
+        let mut grass = Vec::with_capacity(1800 * 4);
+        let mut sand = Vec::with_capacity(1800 * 4);
+        let mut water = Vec::with_capacity(1800 * 4);
+        let mut reef = Vec::with_capacity(1800 * 4);
+        let mut boulder = Vec::with_capacity(1800 * 4);
+        for i in 0..1800 {
+            let x = i % 60;
+            let y = i / 60;
+            let n = ((x * 73 + y * 151 + (x ^ y) * 29) % 100) as i32;
+            // Realistic speckled RA2-style grass/sand edge pixels (catches any dpdx/albedo noise bug!)
+            if n < 58 {
+                let d = (n % 24) as u8;
+                grass.extend_from_slice(&[76 + d, 118 + d, 46 + d / 2, 255]);
+            } else {
+                let d = (n % 18) as u8;
+                grass.extend_from_slice(&[154 + d, 134 + d, 88 + d / 2, 255]);
+            }
+            // Smooth natural RA2-style desert sand (no artificial diagonal modulo striping).
+            let sn = ((x * 31 + y * 57) ^ ((x + 13) * (y + 7))) % 11;
+            let sv = sn as u8;
+            sand.extend_from_slice(&[184 + sv / 2, 158 + sv / 2, 104 + sv / 3, 255]);
+            water.extend_from_slice(&[52, 68, 96, 255]);
+            // Mixed Sea-Reef TMP tile: dusty slate-blue TMP water surrounding jagged golden-brown rock reef!
+            let dx = (x as f32 - 30.0) / 14.0;
+            let dy = (y as f32 - 15.0) / 7.5;
+            let r2 = dx * dx + dy * dy + ((n as f32 - 50.0) * 0.008);
+            if r2 < 0.72 {
+                let d = (n % 32) as u8;
+                reef.extend_from_slice(&[178 + d, 138 + d / 2, 74 + d / 3, 255]);
+            } else {
+                // Exact dusty slate-blue water color from user's sea-reef screenshot (`RGB ~ 82, 92, 136`)
+                let d = (n % 12) as u8;
+                reef.extend_from_slice(&[78 + d, 88 + d, 130 + d, 255]);
+            }
+            // Dry-land dark slate monolith / boulder surrounded by bright sand/grass (verifies 3D land boulder extrusion!)
+            let bdx = (x as f32 - 30.0) / 11.5;
+            let bdy = (y as f32 - 15.0) / 6.2;
+            let br2 = bdx * bdx + bdy * bdy + ((n as f32 - 50.0) * 0.006);
+            if br2 < 0.72 {
+                let d = (n % 26) as u8;
+                boulder.extend_from_slice(&[58 + d, 62 + d, 72 + d, 255]);
+            } else {
+                boulder.extend_from_slice(&[184 + sv / 2, 158 + sv / 2, 104 + sv / 3, 255]);
+            }
+        }
+        let mk_tile = |rgba: Vec<u8>| crate::map::theater::TileImage {
+            width: 60, height: 30, offset_x: 0, offset_y: 0, rgba, depth: vec![0; 1800],
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device, queue, &batch,
+            &HashMap::from([
+                (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile(grass)),
+                (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile(water)),
+                (TileKey { tile_id: 2, sub_tile: 0, variant: 0 }, mk_tile(sand)),
+                (TileKey { tile_id: 3, sub_tile: 0, variant: 0 }, mk_tile(reef)),
+                (TileKey { tile_id: 4, sub_tile: 0, variant: 0 }, mk_tile(boulder)),
+            ]),
+        );
+        let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+            let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+            let is_far_isle = x >= 11 && x <= 19 && z >= 6 && z <= 10;
+            let is_reef = (x == 16 || x == 17) && z == 13;
+            let is_land_boulder = (x == 13 && z == 20) || (x == 18 && z == 20);
+            let is_cliff_high = (is_far_isle && x >= 12 && x <= 18 && z >= 7 && z <= 9)
+                || (x <= 7 && z >= 19)
+                || (x >= 8 && x <= 9 && z >= 21 && z <= 25);
+            if is_cliff_high {
+                c.level = 3;
+            }
+            if is_reef {
+                c.final_tile_index = 3;
+                c.land_type = LandType::Rock as u8;
+                c.base_land_type = LandType::Rock as u8;
+                c.ground_walk_blocked = true;
+                c.base_ground_walk_blocked = true;
+            } else if is_land_boulder {
+                c.final_tile_index = 4;
+                c.land_type = LandType::Rock as u8;
+                c.base_land_type = LandType::Rock as u8;
+                c.ground_walk_blocked = true;
+                c.base_ground_walk_blocked = true;
+            } else if z < 16 && !is_far_isle {
+                c.final_tile_index = 1;
+                c.land_type = LandType::Water as u8;
+            } else if x >= 11 && x <= 19 && z >= 18 {
+                c.final_tile_index = 2;
+                c.land_type = LandType::Rough as u8;
+            } else {
+                c.final_tile_index = 0;
+                c.land_type = LandType::Clear as u8;
+            }
+            c
+        });
+        let terrain_grid = TerrainGrid {
+            cells: (0..32).flat_map(|x| (0..32).map(move |z| {
+                let is_far_isle = x >= 11 && x <= 19 && z >= 6 && z <= 10;
+                let is_reef = (x == 16 || x == 17) && z == 13;
+                let is_land_boulder = (x == 13 && z == 20) || (x == 18 && z == 20);
+                let is_water = z < 16 && !is_far_isle && !is_reef;
+                let is_sand = !is_water && !is_reef && !is_land_boulder && x >= 11 && x <= 19 && z >= 18;
+                // Elevated L-shaped cliffs on far-left ridge AND on the far island across the water
+                let elev_z = if (is_far_isle && x >= 12 && x <= 18 && z >= 7 && z <= 9)
+                    || (!is_water && !is_reef && ((x <= 7 && z >= 19) || (x >= 8 && x <= 9 && z >= 21 && z <= 25)))
+                {
+                    3
+                } else {
+                    0
+                };
+                crate::map::terrain::TerrainCell {
+                    screen_x: 0., screen_y: 0.,
+                    tile_id: if is_reef { 3 } else if is_land_boulder { 4 } else if is_water { 1 } else if is_sand { 2 } else { 0 },
+                    sub_tile: 0, z: elev_z, rx: x, ry: z, variant: 0,
+                    tint: [1.; 3], radar_left: [0; 3], radar_right: [0; 3],
+                }
+            })).collect(),
+            world_width: 1920.,
+            world_height: 960.,
+            origin_x: 0.,
+            origin_y: 0.,
+            bridge_middle_tiles: None,
+            deformation_tiles: vec![],
+        };
+        renderer.begin_3d_frame();
+        renderer.ensure_terrain_mesh(device, &terrain_grid, Some(&terrain), None, &atlas);
+
+        let mut draws = Vec::new();
+        for (id, x, y, z, row, flags) in [
+            ("GAPOWR", 12.2, 0.0, 18.2, 1u32, 0x2000u32),
+            ("GACNST", 17.5, 0.0, 19.2, 0u32, 0x2000u32),
+            ("GAPOWR", 14.5, 0.0, 8.2, 0u32, 0x2000u32),
+            ("TREE01", 9.6, 0.0, 17.6, 0u32, 0x8000u32),
+            ("TREE06", 21.8, 0.0, 17.4, 0u32, 0x8000u32),
+            ("TREE01", 23.0, 0.0, 20.5, 0u32, 0x8000u32),
+            ("TREE06", 17.8, 0.0, 8.8, 0u32, 0x8000u32),
+            ("ZEP", 15.2, 3.6, 17.0, 0u32, 0x4000u32),
+        ] {
+            if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                let basis = if id.starts_with("TREE") { tree_basis(id) } else { vxl_to_world_basis() };
+                let model = Mat4::from_translation(Vec3::new(x, y, z)) * basis;
+                for (idx, local) in limbs.into_iter().enumerate() {
+                    draws.push((
+                        VoxelMeshKey::new(id, 0, 0, idx),
+                        VoxelInstanceGpu {
+                            model: (model * local).to_cols_array_2d(),
+                            tint_alpha: [1.; 4],
+                            remap_and_pal: [row, flags],
+                            slice_params: [1., 0., 1., 0.],
+                        },
+                    ));
+                }
+            }
+        }
+        let tank_pos = Vec3::new(14.8, 0., 19.8);
+        for id in ["MTNK", "MTNKTUR", "MTNKBARL"] {
+            if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                for (idx, local) in limbs.into_iter().enumerate() {
+                    let model = Mat4::from_translation(tank_pos)
+                        * vxl_to_world_basis()
+                        * Mat4::from_rotation_z(-0.6)
+                        * local;
+                    draws.push((
+                        VoxelMeshKey::new(id, 0, 0, idx),
+                        VoxelInstanceGpu {
+                            model: model.to_cols_array_2d(),
+                            tint_alpha: [1.; 4],
+                            remap_and_pal: [1, 0x4000],
+                            slice_params: [1., 0., 1., 0.],
+                        },
+                    ));
+                }
+            }
+        }
+
+        let size = [960u32, 540u32];
+        let color = gpu.target(size, fmt);
+        let depth = gpu.target(size, wgpu::TextureFormat::Depth32Float);
+        let eye = Vec3::new(15.5, 2.25, 24.5);
+        let target = Vec3::new(15.5, 0.85, 8.0);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let vp = Mat4::perspective_rh(56f32.to_radians(), 16. / 9., 0.08, 120.) * view;
+        let inv_v = view.inverse();
+        let cam_right = inv_v.x_axis.truncate().normalize();
+        let cam_up = inv_v.y_axis.truncate().normalize();
+
+        let scenarios: [(&str, usize, McTimePhase, McWeatherKind, f32, f32); 10] = [
+            ("01_off_day.png", 0, McTimePhase::Day, McWeatherKind::Clear, 0.0, 0.0),
+            ("02_bsl_day.png", 1, McTimePhase::Day, McWeatherKind::Clear, 0.65, 0.0),
+            ("03_bsl_dusk.png", 1, McTimePhase::Dusk, McWeatherKind::Clear, 0.65, 0.0),
+            ("04_bsl_night.png", 1, McTimePhase::Night, McWeatherKind::Clear, 0.65, 0.0),
+            ("05_bsl_storm_puddles.png", 1, McTimePhase::Dusk, McWeatherKind::Storm, 0.85, 0.65),
+            ("06_complementary_day.png", 2, McTimePhase::Day, McWeatherKind::Clear, 0.65, 0.0),
+            ("07_photon_day.png", 3, McTimePhase::Day, McWeatherKind::Clear, 0.65, 0.0),
+            ("08_photon_night.png", 3, McTimePhase::Night, McWeatherKind::Clear, 0.65, 0.0),
+            ("09_sildurs_dusk.png", 4, McTimePhase::Dusk, McWeatherKind::Clear, 0.65, 0.0),
+            ("10_seus_night_rain.png", 5, McTimePhase::Night, McWeatherKind::Rain, 0.78, 0.0),
+        ];
+        for (fname, pack_idx, phase, weather, w_int, flash) in scenarios {
+            let mut pack = match pack_idx {
+                0 => crate::render::mc_shaderpack::McShaderpackConfig::preset_off(),
+                1 => crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl(),
+                2 => crate::render::mc_shaderpack::McShaderpackConfig::preset_complementary(),
+                3 => crate::render::mc_shaderpack::McShaderpackConfig::preset_photon(),
+                4 => crate::render::mc_shaderpack::McShaderpackConfig::preset_sildurs(),
+                _ => crate::render::mc_shaderpack::McShaderpackConfig::preset_seus(),
+            };
+            pack.sanitize();
+            *renderer.active_mc_shaderpack_mut() = pack.clone();
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(phase);
+                env.weather = weather;
+                env.weather_intensity = w_int;
+                env.puddle_strength = 0.65;
+                env.aurora_strength = if pack.has_aurora { 0.72 } else { 0.0 };
+                env.meteor_enabled = pack.has_meteors;
+                env.milkyway_strength = 0.55;
+                env.terrain_relief = 0.65;
+            }
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let wetness = if matches!(weather, McWeatherKind::Rain | McWeatherKind::Storm) { w_int } else { 0.0 };
+            let mut combat = crate::render::world_3d_fx::CombatLights::default();
+            if matches!(phase, McTimePhase::Night | McTimePhase::Dusk) {
+                let focus = Vec3::new(15.5, 0.0, 16.0);
+                // Localized warm muzzle/explosion glow near tank + focused cyan Tesla/reactor glow at waterfront
+                combat.add(
+                    focus,
+                    Vec3::new(15.4, 0.75, 19.4),
+                    Vec3::new(15.4, 0.75, 19.4),
+                    [1.0, 0.56, 0.22],
+                    3.6,
+                    0.95,
+                );
+                combat.add(
+                    focus,
+                    Vec3::new(13.2, 0.95, 15.6),
+                    Vec3::new(13.2, 0.95, 15.6),
+                    [0.32, 0.78, 1.0],
+                    4.2,
+                    0.90,
+                );
+            }
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [cam_right.x, cam_right.y, cam_right.z, 0.],
+                camera_up: [cam_up.x, cam_up.y, cam_up.z, 0.],
+                sun_dir: if pack.enabled { cel.light_dir } else { [-0.54, 0.78, 0.24, 0.] },
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [1.1, 6., if pack.enabled { cel.sky_ambient } else { 1.0 }, 0.],
+                combat,
+                water: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, weather.as_f32()],
+                mc_fx: [w_int, wetness, flash, if pack.enabled { 1.0 } else { 0.0 }],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [
+                    pack.fog_density,
+                    if pack.cloud_shadows { 0.52 } else { 0.0 },
+                    env.puddle_strength,
+                    pack.shadow_softness,
+                ],
+                mc_wonders: [
+                    if pack.has_aurora { env.aurora_strength } else { 0.0 },
+                    if pack.has_milkyway { env.milkyway_strength } else { 0.0 },
+                    if pack.has_meteors && env.meteor_enabled { 1.0 } else { 0.0 },
+                    env.terrain_relief,
+                ],
+                mc_water: [
+                    pack.water_wave_freq,
+                    pack.water_wave_amp,
+                    pack.water_wave_speed,
+                    pack.water_caustics,
+                ],
+                mc_atmos: [
+                    pack.cloud_height,
+                    pack.cloud_speed,
+                    pack.star_brightness,
+                    pack.night_brightness,
+                ],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+            let mut probe_fx_solid = Vec::new();
+            let mut probe_fx_alpha = Vec::new();
+            let mut probe_fx_add = Vec::new();
+            if fname == "02_bsl_day.png" {
+                // Verify Tier 1 tank dual-track tread marks + GPU Soft Particle smoke hugging ground/tank + compact muzzle flash
+                for step in 0..8 {
+                    let tz = 22.8 - step as f32 * 0.42;
+                    renderer.vfx.stamp_vehicle_tread(777, Vec3::new(15.4, 0.05, tz), [0.0, -1.0], [0.24, 0.20, 0.16]);
+                }
+                renderer.vfx.register_explosion_if_new(9991, Vec3::new(16.9, 0.18, 19.6), 1.1, false);
+                renderer.vfx.spawn_surface_impact_vfx(
+                    Vec3::new(16.9, 0.05, 19.6),
+                    crate::render::world_3d_fx::SurfaceImpactKind::Dirt,
+                    1.15,
+                    Some(&terrain),
+                );
+                renderer.vfx.spawn_surface_impact_vfx(
+                    Vec3::new(19.2, 0.02, 16.5),
+                    crate::render::world_3d_fx::SurfaceImpactKind::Water,
+                    1.35,
+                    Some(&terrain),
+                );
+                renderer.vfx.begin_frame(0.35, Some(&terrain));
+                renderer.vfx.append_geometry(cam_right, cam_up, &mut probe_fx_solid, &mut probe_fx_alpha, &mut probe_fx_add);
+                crate::render::world_3d_fx::push_muzzle_star(
+                    &mut probe_fx_add,
+                    Vec3::new(15.4, 0.58, 18.6),
+                    0.16,
+                    cam_right,
+                    cam_up,
+                    [1.0, 0.84, 0.38, 0.55],
+                    0.4,
+                    6.0,
+                );
+            }
+            // Also verify collision-backed procedural `@BOULDER/` 3D overlay rock mesh + 2048px sun shadow!
+            let b_key0 = renderer.procedural_boulder_mesh(device, queue, &batch, 0, "TEMPERATE");
+            let b_key1 = renderer.procedural_boulder_mesh(device, queue, &batch, 2, "SNOW");
+            let probe_meshes = vec![
+                (
+                    b_key0,
+                    MeshInstanceGpu {
+                        model: (Mat4::from_translation(Vec3::new(11.3, 0.0, 21.6))
+                            * Mat4::from_rotation_y(0.6)
+                            * Mat4::from_scale(Vec3::new(1.05, 0.95, 0.98)))
+                        .to_cols_array_2d(),
+                        tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                        house_rgb: [0.0; 4],
+                    },
+                ),
+                (
+                    b_key1,
+                    MeshInstanceGpu {
+                        model: (Mat4::from_translation(Vec3::new(12.2, 0.0, 22.3))
+                            * Mat4::from_rotation_y(2.1)
+                            * Mat4::from_scale(Vec3::new(0.86, 1.08, 0.90)))
+                        .to_cols_array_2d(),
+                        tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                        house_rgb: [0.0; 4],
+                    },
+                ),
+            ];
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &probe_meshes, &[], &[], &probe_fx_solid, &probe_fx_alpha, &probe_fx_add, &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let data = gpu.finish(enc, &[read], size).remove(0);
+            let img = image::RgbaImage::from_raw(size[0], size[1], data).unwrap();
+            img.save(out_dir.join(fname)).unwrap();
+            eprintln!("Saved {}", out_dir.join(fname).display());
+        }
+
+        // Render dedicated night moon close-up (matching user's moon screenshot) + live slider delta checks
+        let render_cfg = |renderer: &mut World3DRenderer,
+                          pack: &crate::render::mc_shaderpack::McShaderpackConfig,
+                          phase: McTimePhase,
+                          relief: f32,
+                          look_at_moon: bool|
+         -> Vec<u8> {
+            *renderer.active_mc_shaderpack_mut() = pack.clone();
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(phase);
+                env.weather = McWeatherKind::Clear;
+                env.weather_intensity = 0.0;
+                env.terrain_relief = relief;
+            }
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(pack);
+            let moon_dir = Vec3::new(-cel.true_sun_dir[0], -cel.true_sun_dir[1], -cel.true_sun_dir[2]).normalize();
+            let (use_eye, use_vp, use_right, use_up) = if look_at_moon {
+                let m_eye = Vec3::new(15.5, 2.0, 22.0);
+                let m_view = Mat4::look_at_rh(m_eye, m_eye + moon_dir * 30.0, Vec3::Y);
+                let m_vp = Mat4::perspective_rh(48f32.to_radians(), 16. / 9., 0.08, 120.) * m_view;
+                let inv = m_view.inverse();
+                (m_eye, m_vp, inv.x_axis.truncate().normalize(), inv.y_axis.truncate().normalize())
+            } else {
+                (eye, vp, cam_right, cam_up)
+            };
+            let mut cam = Camera3DUniform {
+                view_proj: use_vp.to_cols_array_2d(),
+                inv_view_proj: use_vp.inverse().to_cols_array_2d(),
+                camera_right: [use_right.x, use_right.y, use_right.z, 0.],
+                camera_up: [use_up.x, use_up.y, use_up.z, 0.],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [1.1, 6., cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.],
+                mc_wonders: [0.0, env.milkyway_strength, 0.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(pack);
+            cam.water.eye = use_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            gpu.finish(enc, &[read], size).remove(0)
+        };
+        let mean_abs_diff = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter().zip(b).map(|(&x, &y)| (x as i32 - y as i32).unsigned_abs() as f64).sum::<f64>()
+                / a.len().max(1) as f64
+        };
+        let base_day = crate::render::mc_shaderpack::McShaderpackConfig::preset_bsl();
+        let moon_px = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, true);
+        image::RgbaImage::from_raw(size[0], size[1], moon_px).unwrap().save(out_dir.join("11_night_moon.png")).unwrap();
+
+        // Render dedicated Organic Island Coastline panorama (fog_info.z = -1.0 with real playfield feather!)
+        {
+            let mut fog_bytes = vec![0u8; 32 * 32 * 4];
+            for z in 0..32usize {
+                for x in 0..32usize {
+                    let inside = x >= 2 && x <= 29 && z >= 2 && z <= 29;
+                    let at = (z * 32 + x) * 4;
+                    let v = u8::from(inside) * 255;
+                    fog_bytes[at..at + 4].copy_from_slice(&[255, 255, v, v]);
+                }
+            }
+            feather_playfield(&mut fog_bytes, 32);
+            renderer.fog_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("probe_island_fog"),
+                size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &renderer.fog_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &fog_bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            renderer.fog_view = renderer.fog_texture.create_view(&Default::default());
+            renderer.rebuild_cam_bind_groups(device);
+            *renderer.active_mc_shaderpack_mut() = base_day.clone();
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Day);
+                env.weather = McWeatherKind::Clear;
+                env.weather_intensity = 0.0;
+                env.terrain_relief = 0.70;
+            }
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&base_day);
+            let i_eye = Vec3::new(26.5, 6.2, 26.5);
+            let i_target = Vec3::new(8.0, 0.2, 16.0);
+            let i_view = Mat4::look_at_rh(i_eye, i_target, Vec3::Y);
+            let i_vp = Mat4::perspective_rh(52f32.to_radians(), 16. / 9., 0.1, 160.) * i_view;
+            let i_inv = i_view.inverse();
+            let mut i_cam = Camera3DUniform {
+                view_proj: i_vp.to_cols_array_2d(),
+                inv_view_proj: i_vp.inverse().to_cols_array_2d(),
+                camera_right: [i_inv.x_axis.x, i_inv.x_axis.y, i_inv.x_axis.z, 0.],
+                camera_up: [i_inv.y_axis.x, i_inv.y_axis.y, i_inv.y_axis.z, 0.],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., -1., 0.],
+                sky_params: [1.1, 6., cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, base_day.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, env.puddle_strength, 0.],
+                mc_wonders: [0.0, env.milkyway_strength, 0.0, env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            i_cam.apply_pack_optics(&base_day);
+            i_cam.water.eye = i_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &i_cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("12_island_coastline.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("12_island_coastline.png").display());
+
+            // Render 45-degree diamond WATER border close-up (exact repro of user's screenshot!)
+            let mut diam_fog = vec![0u8; 32 * 32 * 4];
+            for z in 0..32usize {
+                for x in 0..32usize {
+                    // Rotated 45-degree diamond edge right across the water zone (z < 16)
+                    let inside = (x as i32 - 16).abs() + (z as i32 - 16).abs() <= 14;
+                    let at = (z * 32 + x) * 4;
+                    let v = u8::from(inside) * 255;
+                    diam_fog[at..at + 4].copy_from_slice(&[255, 255, v, v]);
+                }
+            }
+            feather_playfield(&mut diam_fog, 32);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &renderer.fog_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &diam_fog,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            // Night/Dusk angled view right over the 45-deg water border (tests fog & wave continuity!)
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Night);
+                env.weather = McWeatherKind::Clear;
+                env.weather_intensity = 0.0;
+            }
+            let w_env = renderer.mc_env().clone();
+            let w_cel = w_env.compute_celestial(&base_day);
+            let w_eye = Vec3::new(22.0, 5.4, 15.0);
+            let w_target = Vec3::new(22.0, 0.0, 5.5);
+            let w_view = Mat4::look_at_rh(w_eye, w_target, Vec3::Y);
+            let w_vp = Mat4::perspective_rh(48f32.to_radians(), 16. / 9., 0.1, 160.) * w_view;
+            let w_inv = w_view.inverse();
+            let mut w_cam = Camera3DUniform {
+                view_proj: w_vp.to_cols_array_2d(),
+                inv_view_proj: w_vp.inverse().to_cols_array_2d(),
+                camera_right: [w_inv.x_axis.x, w_inv.x_axis.y, w_inv.x_axis.z, 0.],
+                camera_up: [w_inv.y_axis.x, w_inv.y_axis.y, w_inv.y_axis.z, 0.],
+                sun_dir: w_cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., -1., 0.],
+                sky_params: [1.1, 6., w_cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [w_env.time_of_day_hours, w_cel.daylight, w_cel.twilight, base_day.style_id()],
+                mc_sun_pos: [w_cel.true_sun_dir[0], w_cel.true_sun_dir[1], w_cel.true_sun_dir[2], w_cel.sun_elevation],
+                mc_light_col: [w_cel.key_light_rgb[0], w_cel.key_light_rgb[1], w_cel.key_light_rgb[2], w_cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, w_env.puddle_strength, 0.],
+                mc_wonders: [0.0, w_env.milkyway_strength, 0.0, w_env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            w_cam.apply_pack_optics(&base_day);
+            w_cam.water.eye = w_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &w_cam, (Vec3::new(20.0, 0., 9.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("13_diamond_water_seam_check.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("13_diamond_water_seam_check.png").display());
+
+            // Render Day close-up of steep cliff rock normal-map & ramp slope lighting
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Day);
+                env.terrain_relief = 0.85;
+            }
+            let c_env = renderer.mc_env().clone();
+            let c_cel = c_env.compute_celestial(&base_day);
+            let c_eye = Vec3::new(12.2, 2.8, 22.8);
+            let c_target = Vec3::new(6.8, 0.8, 20.5);
+            let c_view = Mat4::look_at_rh(c_eye, c_target, Vec3::Y);
+            let c_vp = Mat4::perspective_rh(46f32.to_radians(), 16. / 9., 0.1, 120.) * c_view;
+            let c_inv = c_view.inverse();
+            let mut c_cam = Camera3DUniform {
+                view_proj: c_vp.to_cols_array_2d(),
+                inv_view_proj: c_vp.inverse().to_cols_array_2d(),
+                camera_right: [c_inv.x_axis.x, c_inv.x_axis.y, c_inv.x_axis.z, 0.],
+                camera_up: [c_inv.y_axis.x, c_inv.y_axis.y, c_inv.y_axis.z, 0.],
+                sun_dir: c_cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [1.1, 6., c_cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [c_env.time_of_day_hours, c_cel.daylight, c_cel.twilight, base_day.style_id()],
+                mc_sun_pos: [c_cel.true_sun_dir[0], c_cel.true_sun_dir[1], c_cel.true_sun_dir[2], c_cel.sun_elevation],
+                mc_light_col: [c_cel.key_light_rgb[0], c_cel.key_light_rgb[1], c_cel.key_light_rgb[2], c_cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, c_env.puddle_strength, 0.],
+                mc_wonders: [0.0, c_env.milkyway_strength, 0.0, c_env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            c_cam.apply_pack_optics(&base_day);
+            c_cam.water.eye = c_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &c_cam, (Vec3::new(9.0, 0., 21.0), 18.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("14_cliff_normal_closeup.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("14_cliff_normal_closeup.png").display());
+
+            // 15. Urban Adaptive Infinite Border (Option A: flat intact urban land -> matching endless outskirts!)
+            let mut urban_border = vec![0u8; 32 * 32 * 4];
+            for i in 0..(32 * 32) {
+                urban_border[i * 4..i * 4 + 4].copy_from_slice(&[130, 138, 122, 0]);
+            }
+            renderer.border_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("probe_urban_border"),
+                size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &renderer.border_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &urban_border,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            renderer.border_view = renderer.border_texture.create_view(&Default::default());
+            renderer.rebuild_cam_bind_groups(device);
+            let u_eye = Vec3::new(19.0, 7.5, 22.0);
+            let u_target = Vec3::new(28.0, 0.2, 31.0);
+            let u_view = Mat4::look_at_rh(u_eye, u_target, Vec3::Y);
+            let u_vp = Mat4::perspective_rh(50f32.to_radians(), 16. / 9., 0.1, 160.) * u_view;
+            let u_inv = u_view.inverse();
+            let mut u_cam = c_cam;
+            u_cam.view_proj = u_vp.to_cols_array_2d();
+            u_cam.inv_view_proj = u_vp.inverse().to_cols_array_2d();
+            u_cam.camera_right = [u_inv.x_axis.x, u_inv.x_axis.y, u_inv.x_axis.z, 0.];
+            u_cam.camera_up = [u_inv.y_axis.x, u_inv.y_axis.y, u_inv.y_axis.z, 0.];
+            u_cam.fog_info = [32., 32., -1., 0.];
+            u_cam.sky_params[3] = 3.0; // Urban theater
+            u_cam.water.eye = u_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &u_cam, (Vec3::new(25.0, 0., 28.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("15_urban_adaptive_border.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("15_urban_adaptive_border.png").display());
+
+            // 16. Sea-reef 3D rock extrusion + live 3D water close-up!
+            let r_eye = Vec3::new(16.5, 2.9, 17.6);
+            let r_target = Vec3::new(16.8, 0.1, 13.0);
+            let r_view = Mat4::look_at_rh(r_eye, r_target, Vec3::Y);
+            let r_vp = Mat4::perspective_rh(46f32.to_radians(), 16. / 9., 0.1, 120.) * r_view;
+            let r_inv = r_view.inverse();
+            let mut r_cam = c_cam;
+            r_cam.view_proj = r_vp.to_cols_array_2d();
+            r_cam.inv_view_proj = r_vp.inverse().to_cols_array_2d();
+            r_cam.camera_right = [r_inv.x_axis.x, r_inv.x_axis.y, r_inv.x_axis.z, 0.];
+            r_cam.camera_up = [r_inv.y_axis.x, r_inv.y_axis.y, r_inv.y_axis.z, 0.];
+            r_cam.fog_info = [32., 32., 0., 0.];
+            r_cam.water.eye = r_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &r_cam, (Vec3::new(16.5, 0., 13.5), 18.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("16_sea_reef_3d_closeup.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("16_sea_reef_3d_closeup.png").display());
+
+            // 17. Night base with authentic forked Tesla/NAPOWR arcs + dynamic night point lights + water fireball reflection!
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Night);
+                env.weather = McWeatherKind::Clear;
+            }
+            let n_env = renderer.mc_env().clone();
+            let n_cel = n_env.compute_celestial(&base_day);
+            let n_eye = Vec3::new(16.0, 5.2, 26.0);
+            let n_target = Vec3::new(16.0, 0.8, 16.5);
+            let n_view = Mat4::look_at_rh(n_eye, n_target, Vec3::Y);
+            let n_vp = Mat4::perspective_rh(50f32.to_radians(), 16. / 9., 0.1, 140.) * n_view;
+            let n_inv = n_view.inverse();
+            let n_right = n_inv.x_axis.truncate();
+            let n_up = n_inv.y_axis.truncate();
+            let n_fwd = (n_target - n_eye).normalize();
+            let mut n_fx_add = Vec::new();
+            let mut n_cam = Camera3DUniform {
+                view_proj: n_vp.to_cols_array_2d(),
+                inv_view_proj: n_vp.inverse().to_cols_array_2d(),
+                camera_right: [n_right.x, n_right.y, n_right.z, 0.],
+                camera_up: [n_up.x, n_up.y, n_up.z, 0.],
+                sun_dir: n_cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [2.4, 6., n_cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [n_env.time_of_day_hours, n_cel.daylight, n_cel.twilight, base_day.style_id()],
+                mc_sun_pos: [n_cel.true_sun_dir[0], n_cel.true_sun_dir[1], n_cel.true_sun_dir[2], n_cel.sun_elevation],
+                mc_light_col: [n_cel.key_light_rgb[0], n_cel.key_light_rgb[1], n_cel.key_light_rgb[2], n_cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, n_env.puddle_strength, 0.],
+                mc_wonders: [0.0, n_env.milkyway_strength, 0.0, n_env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            n_cam.apply_pack_optics(&base_day);
+            n_cam.water.eye = n_eye.extend(1.0).to_array();
+            // Emit compact fitted high-voltage Tesla arcs on NAPOWR + nuclear Cherenkov glow + over-water fireball
+            let tesla_c = Vec3::new(13.0, 1.05, 19.0);
+            for k in 0..2u64 {
+                let a = (k as f32) * 2.1;
+                crate::render::world_3d_fx::push_tesla_arc_cluster_3d(
+                    &mut n_fx_add,
+                    tesla_c + Vec3::new(a.cos() * 0.24, -0.35, a.sin() * 0.24),
+                    tesla_c + Vec3::new((a + 1.2).cos() * 0.20, 0.20, (a + 1.2).sin() * 0.20),
+                    n_fwd, n_right, n_up, 100 + k * 37, 0.76, 0.58, true,
+                );
+            }
+            n_cam.combat.add(n_target, tesla_c, tesla_c, [0.24, 0.76, 1.0], 3.5, 0.52);
+            // Nuclear reactor emerald-cyan dynamic light (NO crude floating green orb!)
+            let nuke_c = Vec3::new(19.0, 1.25, 19.0);
+            n_cam.combat.add(n_target, nuke_c, nuke_c, [0.20, 1.0, 0.46], 6.0, 0.90);
+            // Blazing explosion fireball over ocean water (verifies water planar FX reflection!)
+            let blast_p = Vec3::new(16.0, 1.15, 12.5);
+            crate::render::world_3d_fx::push_glow_disc(&mut n_fx_add, blast_p, 1.15, n_right, n_up, [1.0, 0.54, 0.14, 0.96]);
+            n_cam.combat.add(n_target, blast_p, blast_p, [1.0, 0.52, 0.14], 6.5, 1.10);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &n_cam, (n_target, 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &n_fx_add, &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("17_night_tesla_arcs_and_water_fx_refl.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("17_night_tesla_arcs_and_water_fx_refl.png").display());
+
+            // 18. First-Person Horizon Eye-Level Trees Check (with active viewmodel pass -> ZERO white bar!)
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Day);
+                env.weather = McWeatherKind::Clear;
+            }
+            let fp_env = renderer.mc_env().clone();
+            let fp_cel = fp_env.compute_celestial(&base_day);
+            // Restore ocean border for coastal horizon test
+            let mut ocean_border = vec![0u8; 32 * 32 * 4];
+            for i in 0..(32 * 32) {
+                ocean_border[i * 4..i * 4 + 4].copy_from_slice(&[46, 62, 86, 255]);
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &renderer.border_texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &ocean_border,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            let fp_eye = Vec3::new(15.5, 1.35, 22.0);
+            let fp_target = Vec3::new(15.5, 1.25, 10.0);
+            let fp_view = Mat4::look_at_rh(fp_eye, fp_target, Vec3::Y);
+            let fp_vp = Mat4::perspective_rh(62f32.to_radians(), 16. / 9., 0.08, 160.) * fp_view;
+            let fp_inv = fp_view.inverse();
+            let mut fp_cam = c_cam;
+            fp_cam.view_proj = fp_vp.to_cols_array_2d();
+            fp_cam.inv_view_proj = fp_vp.inverse().to_cols_array_2d();
+            fp_cam.camera_right = [fp_inv.x_axis.x, fp_inv.x_axis.y, fp_inv.x_axis.z, 0.];
+            fp_cam.camera_up = [fp_inv.y_axis.x, fp_inv.y_axis.y, fp_inv.y_axis.z, 0.];
+            fp_cam.sun_dir = fp_cel.light_dir;
+            fp_cam.fog_info = [32., 32., -1., 0.];
+            fp_cam.sky_params = [1.1, 6., fp_cel.sky_ambient, 0.];
+            fp_cam.mc_sky = [fp_env.time_of_day_hours, fp_cel.daylight, fp_cel.twilight, base_day.style_id()];
+            fp_cam.water.eye = fp_eye.extend(1.0).to_array();
+            // Simulate an active 1P viewmodel pass by attaching a dummy viewmodel draw so vm_depth_view isolation is truly exercised!
+            let _ = renderer.prepare_viewmodel(device, queue, &batch, None);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &fp_cam, (fp_target, 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("18_fps_horizon_trees_check.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("18_fps_horizon_trees_check.png").display());
+        }
+        let day_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.65, false);
+        let night_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, false);
+        let mut p = base_day.clone(); p.cloud_density = 0.0;
+        let d_cloud = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.cloud_height = 1.9;
+        let d_cloud_h = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.water_wave_freq = 2.6; p.water_wave_amp = 2.2;
+        let d_water = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.exposure = 1.8;
+        let d_exp = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &p, McTimePhase::Day, 0.65, false));
+        let mut p = base_day.clone(); p.star_brightness = 0.0;
+        let d_star = mean_abs_diff(&night_ref, &render_cfg(&mut renderer, &p, McTimePhase::Night, 0.65, false));
+        let mut p = base_day.clone(); p.night_brightness = 1.8;
+        let d_night = mean_abs_diff(&night_ref, &render_cfg(&mut renderer, &p, McTimePhase::Night, 0.65, false));
+        let d_relief = mean_abs_diff(&day_ref, &render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.0, false));
+        eprintln!(
+            "[LiveSliderDelta] cloud={d_cloud:.3} cloud_h={d_cloud_h:.3} water={d_water:.3} exp={d_exp:.3} star={d_star:.3} night={d_night:.3} relief={d_relief:.3}"
+        );
+        assert!(d_cloud > 0.2 && d_cloud_h > 0.05 && d_water > 0.1 && d_exp > 1.0 && d_night > 1.0 && d_relief > 0.1);
+
+        // =========================================================================
+        // Real ZIP Shaderpacks Uniform Side-by-Side Comparison (ALL 7 real .zip packs)
+        // Every pack starts from the IDENTICAL neutral baseline, parses ONLY its own
+        // real GLSL source, and renders at IDENTICAL time/weather/camera (Day 10:30 + Night 23:20)!
+        // =========================================================================
+        let sp_dir = root.join("shaderpacks");
+        if sp_dir.is_dir() {
+            renderer.mc_shaderpacks.set_roots(vec![sp_dir]);
+            renderer.loaded_pack_tex_id.clear();
+            let pack_count = renderer.mc_shaderpacks.packs().len();
+            let mut day_imgs: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut night_imgs: Vec<(String, Vec<u8>)> = Vec::new();
+            for pack_idx in 1..pack_count {
+                renderer.select_mc_shaderpack(pack_idx);
+                renderer.sync_mc_pack_textures(device, queue);
+                let pack = renderer.active_mc_shaderpack().clone();
+                let slug: String = pack
+                    .display_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                    .collect();
+                eprintln!(
+                    "[RealZipExtracted] {} | sky={:?} hor={:?} night={:?} water={:?} clarity={:.2} foam={:.2} stylize={:.2} | cloud(blk={:.2},cir={:.2},thk={:.2},sh={}) | stars(dens={:.2},sz={:.2},cvar={:.2},mw={},aur={}) | tex(c={},w={},wn={},g={}) | sh_res={:?} soft={:.2} | warns={:?} | feats={:?}",
+                    pack.display_name,
+                    pack.sky_day_rgb,
+                    pack.sky_horizon_rgb,
+                    pack.sky_night_rgb,
+                    pack.water_rgb,
+                    pack.water_clarity,
+                    pack.water_foam,
+                    pack.water_stylize,
+                    pack.cloud_blockiness,
+                    pack.cloud_cirrus,
+                    pack.cloud_thickness,
+                    pack.cloud_shadows,
+                    pack.star_density,
+                    pack.star_size,
+                    pack.star_color_var,
+                    pack.has_milkyway,
+                    pack.has_aurora,
+                    pack.has_real_cloud_tex,
+                    pack.has_real_water_tex,
+                    pack.water_tex_is_normal,
+                    pack.has_real_galaxy_tex,
+                    pack.shadow_map_res,
+                    pack.shadow_softness,
+                    pack.parse_warnings,
+                    pack.parsed_features,
+                );
+                // Render Day (10:30 Clear) and Night (23:20 Clear) with IDENTICAL camera & weather
+                for (tag, hour, out_vec) in [
+                    ("day", 10.5_f32, &mut day_imgs),
+                    ("night", 23.3_f32, &mut night_imgs),
+                ] {
+                    {
+                        let env = renderer.mc_env_mut();
+                        env.time_of_day_hours = hour;
+                        env.auto_time_cycle = false;
+                        env.weather = McWeatherKind::Clear;
+                        env.weather_intensity = 0.0;
+                        env.terrain_relief = 0.65;
+                    }
+                    let env = renderer.mc_env().clone();
+                    let cel = env.compute_celestial(&pack);
+                    let mut cam = Camera3DUniform {
+                        view_proj: vp.to_cols_array_2d(),
+                        inv_view_proj: vp.inverse().to_cols_array_2d(),
+                        camera_right: [cam_right.x, cam_right.y, cam_right.z, 0.],
+                        camera_up: [cam_up.x, cam_up.y, cam_up.z, 0.],
+                        sun_dir: cel.light_dir,
+                        params: [0.89, 0.14, 0.48, 0.68],
+                        fog_info: [32., 32., 0., 0.],
+                        sky_params: [1.1, 6., cel.sky_ambient, 0.],
+                        combat: Default::default(),
+                        water: Default::default(),
+                        mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0],
+                        mc_fx: [0.0, 0.0, 0.0, 1.0],
+                        mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                        mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                        mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                        mc_fog: [
+                            pack.fog_density,
+                            if pack.cloud_shadows { pack.cloud_shadow_strength * 0.65 } else { 0.0 },
+                            env.puddle_strength,
+                            pack.shadow_softness,
+                        ],
+                        mc_wonders: [
+                            if pack.has_aurora { 0.80 } else { 0.0 },
+                            if pack.has_milkyway { 0.88 } else { 0.0 },
+                            if pack.has_meteors { 1.0 } else { 0.0 },
+                            env.terrain_relief,
+                        ],
+                        mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                        mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                        mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                        mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                        mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                        mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                        mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                        mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                        mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                        mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                        mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+                    };
+                    cam.apply_pack_optics(&pack);
+                    cam.water.eye = eye.extend(1.0).to_array();
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    renderer.render_pass(
+                        device, queue, &mut enc,
+                        &color.create_view(&Default::default()),
+                        &depth.create_view(&Default::default()),
+                        [0, 0, size[0], size[1]],
+                        &cam, (Vec3::new(15.5, 0., 16.0), 22.),
+                        Some(&atlas), Some(&palettes), None,
+                        &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+                    );
+                    let read = gpu.read(&mut enc, &color);
+                    let px = gpu.finish(enc, &[read], size).remove(0);
+                    let out_name = format!("real_{tag}_{slug}.png");
+                    image::RgbaImage::from_raw(size[0], size[1], px.clone()).unwrap().save(out_dir.join(&out_name)).unwrap();
+                    eprintln!("Saved {}", out_dir.join(&out_name).display());
+                    out_vec.push((pack.display_name.clone(), px));
+                }
+            }
+            // Verify every pair of real ZIP packs produces genuinely distinct images under identical settings!
+            if day_imgs.len() >= 2 {
+                for i in 0..day_imgs.len() {
+                    for j in (i + 1)..day_imgs.len() {
+                        let d_day = mean_abs_diff(&day_imgs[i].1, &day_imgs[j].1);
+                        let d_night = mean_abs_diff(&night_imgs[i].1, &night_imgs[j].1);
+                        eprintln!(
+                            "[RealZipDelta] {} vs {} -> day_diff={d_day:.2}, night_diff={d_night:.2}",
+                            day_imgs[i].0, day_imgs[j].0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Long-duration headless RTX 5060 GPU match soak test:
+    /// Renders 2,400 frames cycling all 7 real `.zip` shaderpacks + Off, all time-of-day phases,
+    /// all weather regimes (Clear/Rain/Storm+Lightning/Snow), 24 dynamic combat/base lights,
+    /// active forked Tesla arcs & explosions, RTS + FPS cameras, and dynamic viewport resizes
+    /// (including 0x0 minimized guard), asserting ZERO wgpu Validation/Internal/OOM errors!
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn mc_shaderpack_gpu_soak_test() {
+        use crate::render::mc_shaderpack::{McTimePhase, McWeatherKind};
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        use crate::rules::terrain_rules::LandType;
+
+        let total_frames: usize = std::env::var("VERA_GPU_SOAK_FRAMES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2400);
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VERA_3D_ASSETS").unwrap_or_else(|| "F:\\Vera20k3DAssets".into()),
+        );
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        renderer.set_custom_assets_root(Some(root.clone()));
+
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
+            ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device, queue, &pal, &pal, &ramps, &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+
+        let mk_tile = |rgb: [u8; 4]| crate::map::theater::TileImage {
+            width: 60, height: 30, offset_x: 0, offset_y: 0,
+            rgba: rgb.repeat(1800), depth: vec![0; 1800],
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device, queue, &batch,
+            &HashMap::from([
+                (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile([102, 134, 68, 255])),
+                (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile([52, 68, 96, 255])),
+            ]),
+        );
+        let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+            let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+            if z < 16 {
+                c.final_tile_index = 1;
+                c.land_type = LandType::Water as u8;
+            } else {
+                c.final_tile_index = 0;
+                c.land_type = LandType::Clear as u8;
+                if x <= 7 && z >= 20 { c.level = 3; }
+            }
+            c
+        });
+        let terrain_grid = TerrainGrid {
+            cells: (0..32).flat_map(|x| (0..32).map(move |z| crate::map::terrain::TerrainCell {
+                screen_x: 0., screen_y: 0.,
+                tile_id: u16::from(z < 16), sub_tile: 0,
+                z: if z >= 20 && x <= 7 { 3 } else { 0 },
+                rx: x, ry: z, variant: 0, tint: [1.; 3],
+                radar_left: [0; 3], radar_right: [0; 3],
+            })).collect(),
+            world_width: 1920., world_height: 960., origin_x: 0., origin_y: 0.,
+            bridge_middle_tiles: None, deformation_tiles: vec![],
+        };
+        renderer.begin_3d_frame();
+        renderer.ensure_terrain_mesh(device, &terrain_grid, Some(&terrain), None, &atlas);
+        let fog_info = renderer.ensure_fog_texture(device, queue, None, None, Some(&terrain), None, false, false, 0.0);
+
+        let mut draws = Vec::new();
+        for (id, pos, remap, flags) in [
+            ("GAPOWR", Vec3::new(14.0, 0.0, 20.0), 1u32, 0x2000u32),
+            ("NAPOWR", Vec3::new(18.0, 0.0, 20.0), 0u32, 0x2000u32),
+            ("TESLA", Vec3::new(16.0, 0.0, 18.0), 0u32, 0x2000u32),
+            ("NANRCT", Vec3::new(22.0, 0.0, 21.0), 0u32, 0x2000u32),
+            ("TREE06", Vec3::new(11.0, 0.0, 18.0), 0u32, 0x8000u32),
+            ("TREE06", Vec3::new(21.0, 0.0, 17.5), 0u32, 0x8000u32),
+        ] {
+            if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                let basis = if id.starts_with("TREE") { tree_basis(id) } else { vxl_to_world_basis() };
+                let model = Mat4::from_translation(pos) * basis;
+                for (li, local) in limbs.into_iter().enumerate() {
+                    draws.push((
+                        VoxelMeshKey::new(id, 0, 0, li),
+                        VoxelInstanceGpu {
+                            model: (model * local).to_cols_array_2d(),
+                            tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                            remap_and_pal: [remap, flags],
+                            slice_params: [1.0, 0.0, 1.0, 0.0],
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Load all discovered real `.zip` shaderpacks from shaderpacks dir
+        let pack_count = renderer.mc_shaderpacks().len();
+        eprintln!("[GPU Soak] Starting {total_frames}-frame RTX 5060 soak test across {pack_count} shaderpack entries...");
+
+        let make_targets = |w: u32, h: u32| {
+            let color = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("soak_color"),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("soak_depth"),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            (color, depth)
+        };
+        let sizes: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (800, 600), (1280, 720)];
+        let mut cur_size = sizes[0];
+        let (mut color_tex, mut depth_tex) = make_targets(cur_size.0, cur_size.1);
+
+        let phases = [
+            McTimePhase::Dawn, McTimePhase::Day, McTimePhase::Dusk, McTimePhase::Night,
+        ];
+        let weathers = [
+            (McWeatherKind::Clear, 0.0f32),
+            (McWeatherKind::Rain, 0.80f32),
+            (McWeatherKind::Storm, 1.0f32),
+            (McWeatherKind::Snow, 0.85f32),
+        ];
+
+        let mut frame_ms = Vec::with_capacity(total_frames);
+        let soak_start = std::time::Instant::now();
+        for f in 0..total_frames {
+            // Switch shaderpack every 150 frames (covers Off + all 7 real .zip packs multiple times!)
+            if f % 150 == 0 && pack_count > 0 {
+                let idx = (f / 150) % pack_count;
+                let _ = renderer.select_mc_shaderpack(idx);
+                if idx == 0 {
+                    renderer.active_mc_shaderpack_mut().enabled = false;
+                } else {
+                    renderer.active_mc_shaderpack_mut().enabled = true;
+                }
+            }
+            // Dynamically resize viewport every 400 frames (tests target reallocation + zero leaks)
+            if f > 0 && f % 400 == 0 {
+                cur_size = sizes[(f / 400) % sizes.len()];
+                let (c, d) = make_targets(cur_size.0, cur_size.1);
+                color_tex = c;
+                depth_tex = d;
+            }
+            // Cycle time of day, weather, and theater
+            let t = f as f32 * (1.0 / 30.0);
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(phases[(f / 120) % phases.len()]);
+                let (w_kind, w_int) = weathers[(f / 90) % weathers.len()];
+                env.weather = w_kind;
+                env.weather_intensity = w_int;
+            }
+            renderer.advance_mc_env(t as f64);
+            let pack = renderer.active_mc_shaderpack().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let is_fps_frame = (f / 60) % 2 == 1;
+            let angle = t * 0.22;
+            let (eye, target) = if is_fps_frame {
+                (
+                    Vec3::new(16.0 + angle.cos() * 4.5, 1.45, 22.0 + angle.sin() * 2.5),
+                    Vec3::new(16.0, 1.10, 12.0),
+                )
+            } else {
+                (
+                    Vec3::new(16.0 + angle.cos() * 11.0, 7.5 + (t * 0.5).sin() * 2.0, 26.0 + angle.sin() * 4.0),
+                    Vec3::new(16.0, 0.5, 16.0),
+                )
+            };
+            let aspect = cur_size.0 as f32 / cur_size.1.max(1) as f32;
+            let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+            let vp = Mat4::perspective_rh(54f32.to_radians(), aspect, 0.08, 160.0) * view;
+            let inv_v = view.inverse();
+            let right = inv_v.x_axis.truncate();
+            let up = inv_v.y_axis.truncate();
+            let fwd = (target - eye).normalize();
+
+            // Simulate active explosions, smoke, debris, Tesla arcs & 24 dynamic lights every frame
+            let mut fx_solid = Vec::new();
+            let mut fx_add = Vec::new();
+            let mut fx_alpha = Vec::new();
+            if f % 20 == 0 {
+                let bx = 12.0 + ((f * 17) % 10) as f32;
+                let bz = 11.0 + ((f * 13) % 9) as f32;
+                renderer.vfx.register_explosion_if_new(f as u64 + 1, Vec3::new(bx, 0.4, bz), 1.35, f % 60 == 0);
+            }
+            if f % 4 == 0 {
+                let tx = 14.0 + (t * 0.6).sin() * 4.0;
+                let tz = 19.0 + (t * 0.6).cos() * 2.5;
+                renderer.vfx.stamp_vehicle_tread(888, Vec3::new(tx, 0.05, tz), [(t * 0.6).cos(), -(t * 0.6).sin()], [0.24, 0.20, 0.16]);
+            }
+            renderer.vfx.begin_frame(t as f64, Some(&terrain));
+            renderer.vfx.append_geometry(right, up, &mut fx_solid, &mut fx_alpha, &mut fx_add);
+            for k in 0..3u64 {
+                let a = t * 3.0 + k as f32 * 2.1;
+                let base = Vec3::new(16.0, 1.1, 18.0);
+                crate::render::world_3d_fx::push_tesla_arc_cluster_3d(
+                    &mut fx_add,
+                    base + Vec3::new(a.cos() * 0.4, -0.4, a.sin() * 0.4),
+                    base + Vec3::new((a + 1.0).cos() * 0.25, 0.4, (a + 1.0).sin() * 0.25),
+                    fwd, right, up, (f as u64) * 19 + k * 41, 0.92, 1.0, true,
+                );
+            }
+            let is_rain = matches!(env.weather, McWeatherKind::Rain | McWeatherKind::Storm);
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [right.x, right.y, right.z, 0.0],
+                camera_up: [up.x, up.y, up.z, 0.0],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [t, 6.0, cel.sky_ambient, ((f / 300) % 4) as f32],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, env.weather.as_f32()],
+                mc_fx: [env.weather_intensity, if is_rain { 0.85 } else { 0.0 }, if f % 95 == 0 { 0.9 } else { 0.0 }, if pack.enabled { 1.0 } else { 0.0 }],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, if is_rain { 0.85 } else { 0.0 }],
+                mc_wonders: [env.aurora_strength, env.milkyway_strength, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+            // Fill all 32 dynamic light slots (testing full 32-light array bounds!)
+            for li in 0..32 {
+                let p = Vec3::new(6.0 + (li % 8) as f32 * 2.6, 1.0, 12.0 + (li / 8) as f32 * 3.0);
+                cam.combat.add(target, p, p, [0.25, 0.78, 1.0], 4.5, 0.65);
+            }
+
+            let t0 = std::time::Instant::now();
+            let s_val = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let s_int = device.push_error_scope(wgpu::ErrorFilter::Internal);
+            let s_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let mut enc = device.create_command_encoder(&Default::default());
+            // Exercise 0x0 minimized-window guard on frame 500
+            let vp_rect = if f == 500 { [0, 0, 0, 0] } else { [0, 0, cur_size.0, cur_size.1] };
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color_tex.create_view(&Default::default()),
+                &depth_tex.create_view(&Default::default()),
+                vp_rect,
+                &cam, (target, 24.0),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &fx_solid, &fx_alpha, &fx_add, &[], &[],
+            );
+            queue.submit(std::iter::once(enc.finish()));
+            if f % 30 == 29 || f == total_frames - 1 {
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let e_oom = crate::render::gpu::block_on(s_oom.pop());
+            let e_int = crate::render::gpu::block_on(s_int.pop());
+            let e_val = crate::render::gpu::block_on(s_val.pop());
+            assert!(e_val.is_none(), "GPU Validation error at frame {f}: {e_val:?}");
+            assert!(e_int.is_none(), "GPU Internal error at frame {f}: {e_int:?}");
+            assert!(e_oom.is_none(), "GPU OutOfMemory error at frame {f}: {e_oom:?}");
+            frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let elapsed = soak_start.elapsed().as_secs_f64();
+        frame_ms.sort_by(f64::total_cmp);
+        let p50 = frame_ms[frame_ms.len() / 2];
+        let p95 = frame_ms[(frame_ms.len() * 95) / 100];
+        let max_ms = *frame_ms.last().unwrap_or(&0.0);
+        let avg_fps = total_frames as f64 / elapsed.max(0.001);
+        eprintln!(
+            "[GPU Soak PASS] {total_frames} frames in {elapsed:.2}s (avg {avg_fps:.1} FPS, p50={p50:.2}ms, p95={p95:.2}ms, max={max_ms:.2}ms) — 0 Validation, 0 Internal, 0 OOM errors!"
+        );
+    }
+
     fn render_asset_fixture(forest_bench: bool) {
         use crate::render::terrain_draw_gpu_tests::Gpu;
         use crate::rules::color_scheme::ColorSchemeEntry;
@@ -7347,8 +11072,11 @@ mod tests {
         let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
         let batch = BatchRenderer::new_with_device(device, queue, fmt);
         let mut renderer = World3DRenderer::new(device, fmt, &batch);
-        let bytes = std::fs::read(root.join("assets_3d/TREE06.vxl")).unwrap();
-        let pal = crate::assets::pal_file::Palette::from_bytes(&bytes[33..801]).unwrap();
+        // Use GAPOWR.vxl's authentic building palette (fallback to TREE06.vxl) so buildings render with true RA2 colors
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
         let ramps = HouseColorRamps::from_schemes(&[
             ColorSchemeEntry {
                 name: "Red".into(),
@@ -7461,6 +11189,24 @@ mod tests {
                 sky_params: [0., 6., 1., 0.],
                 combat: Default::default(),
                 water: Default::default(),
+                mc_env: [0.0; 4],
+                mc_fx: [0.0; 4],
+                mc_sky: [10.6, 1.0, 0.0, 0.0],
+                mc_sun_pos: [-0.54, 0.78, 0.24, 0.78],
+                mc_light_col: [1.0, 0.96, 0.90, 1.0],
+                mc_fog: [0.0; 4],
+                mc_wonders: [0.0; 4],
+                mc_water: [1.0, 1.0, 1.0, 0.0],
+                mc_atmos: [1.0, 1.0, 1.0, 1.0],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
             };
             let mesh = renderer.voxel_meshes.get_mut(&key).unwrap().as_mut().unwrap();
             let mut medium = mesh.lod1.take();
@@ -7579,6 +11325,24 @@ mod tests {
             sky_params: [0., 6., 1., 0.],
             combat: Default::default(),
             water: Default::default(),
+            mc_env: [0.0; 4],
+            mc_fx: [0.0; 4],
+            mc_sky: [10.6, 1.0, 0.0, 0.0],
+            mc_sun_pos: [-0.54, 0.78, 0.24, 0.78],
+            mc_light_col: [1.0, 0.96, 0.90, 1.0],
+            mc_fog: [0.0; 4],
+            mc_wonders: [0.0; 4],
+            mc_water: [1.0, 1.0, 1.0, 0.0],
+            mc_atmos: [1.0, 1.0, 1.0, 1.0],
+            mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+            mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+            mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+            mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+            mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+            mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+            mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+            mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+            mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
         };
         let mut frames = Vec::new();
         let rigs = [
@@ -8482,7 +12246,7 @@ mod tests {
         let mut indices = vec![];
         let top = 4.0 * ELEVATION_TO_WORLD;
         append_tmp_edge(&mut vertices,&mut indices,Vec3::ZERO,Vec3::X,
-            [top,top],Vec3::Z,uv,30,Some(&[60;30]),None,[1.0;3],[0.5;2]);
+            [top,top],Vec3::Z,uv,30,Some(&[60;30]),None,[1.0;3],[0.5;2],(0,0),(1,0),None);
         assert_eq!(indices.len(),6);
         assert_eq!(vertices[0].pos,[0.0;3]);
         assert_eq!(vertices[1].pos,[0.0,top,0.0]);
@@ -8500,7 +12264,7 @@ mod tests {
         let mut indices = vec![];
         for high in [[0.0, 0.0], [-1.0, -1.0], [0.0, -1.0]] {
             append_tmp_edge(&mut vertices, &mut indices, Vec3::Z, Vec3::ZERO,
-                high, Vec3::X, uv, 0, Some(&[60; 30]), None, [1.0; 3], [0.5; 2]);
+                high, Vec3::X, uv, 0, Some(&[60; 30]), None, [1.0; 3], [0.5; 2], (0, 1), (0, 0), None);
         }
         assert!(vertices.is_empty() && indices.is_empty());
     }
@@ -8515,7 +12279,7 @@ mod tests {
         let mut indices = vec![];
         let face = RockFace { uv, start: 30, height: 60.0 };
         append_tmp_edge(&mut vertices, &mut indices, Vec3::ZERO, Vec3::X,
-            [-1.0, 1.0], Vec3::Z, uv, 0, Some(&[3; 30]), Some(face), [1.0; 3], [0.5; 2]);
+            [-1.0, 1.0], Vec3::Z, uv, 0, Some(&[3; 30]), Some(face), [1.0; 3], [0.5; 2], (0, 0), (1, 0), None);
         assert_eq!(indices, [0, 1, 2]);
         assert_eq!(vertices[0].pos, [0.5, 0.0, 0.0]);
         assert_eq!(vertices[2].pos, [1.0, 1.0, 0.0]);

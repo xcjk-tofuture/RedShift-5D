@@ -25,6 +25,10 @@ const TRIGGER: &str = "061FF03C";
 const WAYPOINT: (u16, u16) = (53, 69);
 
 fn campaign_scene(map_name: &str, remove_home: bool) -> HeadlessScenario {
+    campaign_scene_with_seed(map_name, remove_home, 0x44A1_EF)
+}
+
+fn campaign_scene_with_seed(map_name: &str, remove_home: bool, seed: u32) -> HeadlessScenario {
     let (root, mut assets) = crate::rules::retail_ini_fixture::retail_assets()
         .expect("run with RA2_DIR and VERA20K_REQUIRE_RETAIL_ASSETS=1");
     let mut map =
@@ -70,7 +74,7 @@ fn campaign_scene(map_name: &str, remove_home: bool) -> HeadlessScenario {
     let bounds = NativeStartBounds::from_map_header(&map.header).expect("ALL01 cell-array bounds");
     map.special_flags.resolve_campaign_defaults(None);
     let descriptor = ScenarioDescriptor {
-        seed: 0x44A1_EF,
+        seed,
         map_name: map_name.into(),
         theater: map.header.theater.clone(),
         rule_policy: crate::rules::rule_policy::RulePolicy::stock_campaign(),
@@ -517,5 +521,502 @@ fn stock_all02_hidden_player_flak_waits_for_discovery() {
             .current()
             .known(),
         Some(MissionType::Guard)
+    );
+}
+
+#[test]
+#[ignore = "physical retail ALL01 campaign mid-join snapshot determinism soak"]
+fn all01umd_mid_join_snapshot_matches_live_through_frame_5000() {
+    use crate::sim::command::{
+        CommandEnvelope, CrewRoleSwapAction, CrewRoleSwapRecord, MidJoinRecord,
+    };
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::snapshot::mid_join_snapshot::{
+        MidJoinLocalIdentity, MultiplayerMidJoinSnapshot, MultiplayerMidJoinSnapshotRef,
+    };
+    use crate::util::save_codec;
+
+    // Exact seed from user's ALL01UMD desync replay (replay_tick10106_1798224638.json).
+    let mut scene = campaign_scene_with_seed(MAP, false, 439_939_405);
+    let terrain_template = scene
+        .sim()
+        .resolved_terrain()
+        .expect("resolved terrain")
+        .clone();
+    let rules = scene.runtime.resources.rules.clone();
+    let terrain_speed = *scene.sim().terrain_speed_config();
+    let owner = scene.sim().session().current_house().expect("player house");
+    let player_name = Some(scene.sim().interner().resolve(owner).to_owned());
+
+    // Configure online campaign crew (Host = RTS on source 0), matching live WOL campaign.
+    scene.runtime.simulation.session.set_game_mode(ScenarioGameMode::Wol);
+    scene.runtime.simulation.session.install_shared_house_sources(vec![0], Some(0));
+    scene.runtime.simulation.session.install_network_timing(60);
+    scene.runtime.simulation.session.install_network_command_timing(
+        0,
+        std::num::NonZeroU8::new(1).unwrap(),
+        [0],
+    );
+    scene.runtime.simulation.install_campaign_crew(
+        owner,
+        &[false],
+        None,
+        crate::skirmish_launch::CoopOptions::default(),
+    );
+
+    let yield_record = CrewRoleSwapRecord {
+        house_id: 0,
+        frame: 1687,
+        target_house: 0,
+        action: CrewRoleSwapAction::YieldRtsToAi,
+    }
+    .encode()
+    .expect("encode YieldRtsToAi");
+    let mid_join_record = MidJoinRecord {
+        source: 65,
+        frame: 3505,
+        target_house: 0x80,
+        role: 1,
+    }
+    .encode()
+    .expect("encode MidJoin");
+
+    // Advance live host simulation to committed_frame = 2170 (binary_frame = 2171).
+    let snap_committed_frame: u32 = 2170;
+    while scene.sim().session().binary_frame() <= snap_committed_frame {
+        let f = scene.sim().session().binary_frame();
+        let cmds: Vec<CommandEnvelope> = if f == 1687 {
+            vec![CommandEnvelope::synchronized(yield_record.clone(), f as u64)]
+        } else {
+            Vec::new()
+        };
+        scene
+            .runtime
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("host frame before snapshot");
+    }
+    assert_eq!(scene.sim().session().binary_frame(), snap_committed_frame + 1);
+    assert!(
+        scene.sim().network_ai_operator(owner),
+        "YieldRtsToAi must have activated PlayerRts AI operator before snapshot"
+    );
+
+    let snap_ref = MultiplayerMidJoinSnapshotRef::capture(scene.sim(), snap_committed_frame)
+        .expect("capture mid-join snapshot");
+    let bytes = save_codec::serialize(&snap_ref).expect("serialize mid-join snapshot");
+    let decoded: MultiplayerMidJoinSnapshot =
+        save_codec::deserialize(&bytes).expect("deserialize mid-join snapshot");
+    let (restored_sim, _) = decoded
+        .restore_for_mid_join(
+            &rules,
+            Some(terrain_template),
+            terrain_speed,
+            MidJoinLocalIdentity {
+                local_sim_sender: 65,
+                target_house_index: 0,
+                fallback_followed_house: player_name,
+            },
+        )
+        .expect("restore mid-join snapshot");
+
+    let mut restored_rt = crate::sim::runtime::SimRuntime {
+        simulation: restored_sim,
+        resources: scene.runtime.resources.clone(),
+    };
+    assert!(
+        restored_rt.simulation.session().started(),
+        "mid-join snapshot restore must publish ScenarioSession.started"
+    );
+    assert_eq!(
+        scene.sim().state_hash(),
+        restored_rt.simulation.state_hash(),
+        "initial restored state_hash mismatch"
+    );
+
+    let target_frame: u32 = 5000;
+    while scene.sim().session().binary_frame() < target_frame {
+        let f = scene.sim().session().binary_frame();
+        let cmds: Vec<CommandEnvelope> = if f == 3505 {
+            vec![CommandEnvelope::synchronized(mid_join_record.clone(), f as u64)]
+        } else {
+            Vec::new()
+        };
+        scene
+            .runtime
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("host frame");
+        restored_rt
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("restored frame");
+        let h_live = scene.sim().state_hash();
+        let h_rest = restored_rt.simulation.state_hash();
+        if h_live != h_rest {
+            let live_owners = scene.sim().state_hash_owners();
+            let rest_owners = restored_rt.simulation.state_hash_owners();
+            let diffs: Vec<String> = live_owners
+                .iter()
+                .zip(rest_owners.iter())
+                .filter(|((_, a), (_, b))| a != b)
+                .map(|((k, a), (_, b))| format!("{k}: live={a:#018x} rest={b:#018x}"))
+                .collect();
+            panic!(
+                "DESYNC at binary_frame={} (after stepping frame {f}): live={h_live:#018x} rest={h_rest:#018x}\n  started: live={} rest={}\n  diffs:\n  {}",
+                scene.sim().session().binary_frame(),
+                scene.sim().session().started(),
+                restored_rt.simulation.session().started(),
+                diffs.join("\n  ")
+            );
+        }
+    }
+    println!(
+        "[ALL01UMD PASS] frames {}..{} bit-identical! final state_hash={:#018x}",
+        snap_committed_frame + 1,
+        target_frame,
+        scene.sim().state_hash()
+    );
+}
+
+#[test]
+#[ignore = "physical retail ALL01 4-peer 30,000-frame mid-join stability & performance soak"]
+fn all01umd_4peer_30000_frame_mid_join_stability_and_perf_soak() {
+    use std::time::Instant;
+
+    use crate::net::live_commands::SequencedCheckpoint;
+    use crate::net::mid_join_snapshot::{compress_raw, decode_compressed, encode_raw};
+    use crate::sim::command::{
+        CommandEnvelope, CrewRoleSwapAction, CrewRoleSwapRecord, FpsInput, FpsPossessRecord,
+        MidJoinRecord,
+    };
+    use crate::sim::scenario_session::ScenarioGameMode;
+    use crate::sim::snapshot::mid_join_snapshot::MidJoinLocalIdentity;
+    use vera20k_relay_protocol::MAX_PEERS;
+
+    let total_started = Instant::now();
+    let mut p1 = campaign_scene_with_seed(MAP, false, 439_939_405);
+    let terrain_template = p1
+        .sim()
+        .resolved_terrain()
+        .expect("resolved terrain")
+        .clone();
+    let rules = p1.runtime.resources.rules.clone();
+    let terrain_speed = *p1.sim().terrain_speed_config();
+    let owner = p1.sim().session().current_house().expect("player house");
+    let player_name = Some(p1.sim().interner().resolve(owner).to_owned());
+
+    // Configure online campaign crew (Host = RTS on source 0).
+    p1.runtime.simulation.session.set_game_mode(ScenarioGameMode::Wol);
+    p1.runtime.simulation.session.install_shared_house_sources(vec![0], Some(0));
+    p1.runtime.simulation.session.install_network_timing(60);
+    p1.runtime.simulation.session.install_network_command_timing(
+        0,
+        std::num::NonZeroU8::new(1).unwrap(),
+        [0],
+    );
+    p1.runtime.simulation.install_campaign_crew(
+        owner,
+        &[false],
+        None,
+        crate::skirmish_launch::CoopOptions::default(),
+    );
+
+    let yield_record = CrewRoleSwapRecord {
+        house_id: 0,
+        frame: 1687,
+        target_house: 0,
+        action: CrewRoleSwapAction::YieldRtsToAi,
+    }
+    .encode()
+    .expect("encode YieldRtsToAi");
+
+    let mk_mid_join = |source: i8, frame: u32| {
+        MidJoinRecord {
+            source,
+            frame: frame as i32,
+            target_house: 0x80,
+            role: 1,
+        }
+        .encode()
+        .expect("encode MidJoin")
+    };
+
+    let p2_snap_frame: u32 = 5_000;
+    let p2_join_frame: u32 = 5_080;
+    let p3_snap_frame: u32 = 12_000;
+    let p3_join_frame: u32 = 12_080;
+    let p4_snap_frame: u32 = 20_000;
+    let p4_join_frame: u32 = 20_080;
+    let target_frame: u32 = 30_000;
+
+    let p2_join_rec = mk_mid_join(65, p2_join_frame);
+    let p3_join_rec = mk_mid_join(66, p3_join_frame);
+    let p4_join_rec = mk_mid_join(67, p4_join_frame);
+
+    let mut peers: Vec<(&'static str, crate::sim::runtime::SimRuntime)> = Vec::new();
+    let mut tick_us: Vec<u64> = Vec::with_capacity(target_frame as usize);
+    let mut checks_passed: u64 = 0;
+
+    let shared_resources = p1.runtime.resources.clone();
+    let restore_peer = |donor_label: &str,
+                        donor_sim: &crate::sim::world::Simulation,
+                        committed_frame: u32,
+                        local_sim_sender: i8|
+     -> crate::sim::runtime::SimRuntime {
+        let mut houses = [None; MAX_PEERS as usize];
+        houses[0] = Some(0);
+        let cp = SequencedCheckpoint {
+            committed_frame,
+            next_sequence: committed_frame as u64 + 1,
+            houses,
+            last_batch: [0; MAX_PEERS as usize],
+            refused: 0,
+            pace_fps: 45,
+            pause_paused: false,
+            pause_frame: 0,
+            pause_epoch: 0,
+            pause_supported_sources: 0b1,
+            pause_active_sources: 0b1,
+            pause_refused: false,
+            latest_samples: Vec::new(),
+        };
+        let t0 = Instant::now();
+        let raw = encode_raw(donor_sim, &cp).expect("encode_raw");
+        let encode_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t_comp = Instant::now();
+        let compressed = compress_raw(&raw).expect("compress_raw");
+        let compress_ms = t_comp.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let pkg = decode_compressed(&compressed).expect("decode_compressed");
+        let decode_ms = t1.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(pkg.sequenced.committed_frame, committed_frame);
+
+        let t2 = Instant::now();
+        let (restored_sim, _) = pkg
+            .world
+            .restore_for_mid_join(
+                &rules,
+                Some(terrain_template.clone()),
+                terrain_speed,
+                MidJoinLocalIdentity {
+                    local_sim_sender,
+                    target_house_index: 0,
+                    fallback_followed_house: player_name.clone(),
+                },
+            )
+            .expect("restore_for_mid_join");
+        let restore_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        let objects = donor_sim.entities().len();
+        println!(
+            "[SOAK SNAP @ f={committed_frame} from {donor_label} -> sender {local_sim_sender}] objects={objects} raw={}B deflate={}B ({:.1}%) encode_raw={encode_ms:.1}ms deflate={compress_ms:.1}ms decode={decode_ms:.1}ms restore={restore_ms:.1}ms",
+            raw.len(),
+            compressed.len(),
+            (compressed.len() as f64 / raw.len().max(1) as f64) * 100.0,
+        );
+        assert_eq!(
+            donor_sim.state_hash(),
+            restored_sim.state_hash(),
+            "immediate post-restore state_hash mismatch at f={committed_frame}"
+        );
+        assert_eq!(
+            donor_sim.crew_checksum(),
+            restored_sim.crew_checksum(),
+            "immediate post-restore crew_checksum mismatch at f={committed_frame}"
+        );
+        crate::sim::runtime::SimRuntime {
+            simulation: restored_sim,
+            resources: shared_resources.clone(),
+        }
+    };
+
+    let pick_fps_unit = |sim: &crate::sim::world::Simulation, skip: Option<u64>| -> Option<u64> {
+        sim.entities()
+            .iter_sorted()
+            .find(|&(id, e)| {
+                e.is_alive()
+                    && !e.in_limbo()
+                    && e.owner() == owner
+                    && Some(id) != skip
+                    && matches!(
+                        e.category(),
+                        crate::map::entities::EntityCategory::Infantry
+                            | crate::map::entities::EntityCategory::Unit
+                    )
+            })
+            .map(|(id, _)| id)
+    };
+
+    let mut p2_unit: Option<u64> = None;
+    let mut p3_unit: Option<u64> = None;
+    let mut tail_catchup_us_sum: u64 = 0;
+    let mut tail_catchup_frames: u64 = 0;
+
+    while p1.sim().session().binary_frame() < target_frame {
+        let f = p1.sim().session().binary_frame();
+        let mut cmds: Vec<CommandEnvelope> = Vec::new();
+        if f == 1687 {
+            cmds.push(CommandEnvelope::synchronized(yield_record.clone(), f as u64));
+        }
+        if f == p2_join_frame {
+            cmds.push(CommandEnvelope::synchronized(p2_join_rec.clone(), f as u64));
+        }
+        if f == p3_join_frame {
+            cmds.push(CommandEnvelope::synchronized(p3_join_rec.clone(), f as u64));
+        }
+        if f == p4_join_frame {
+            cmds.push(CommandEnvelope::synchronized(p4_join_rec.clone(), f as u64));
+        }
+        // Exercise real synchronized FPS possession & movement inputs from P2 and P3 after mid-join.
+        if f == p2_join_frame + 10 && p2_unit.is_none() {
+            if let Some(uid) = pick_fps_unit(p1.sim(), None) {
+                let rec = FpsPossessRecord {
+                    house_id: 65,
+                    frame: f as i32,
+                    entity_id: uid,
+                }
+                .encode()
+                .expect("encode p2 possess");
+                cmds.push(CommandEnvelope::synchronized(rec, f as u64));
+                p2_unit = Some(uid);
+            }
+        }
+        if f == p3_join_frame + 10 && p3_unit.is_none() {
+            if let Some(uid) = pick_fps_unit(p1.sim(), p2_unit) {
+                let rec = FpsPossessRecord {
+                    house_id: 66,
+                    frame: f as i32,
+                    entity_id: uid,
+                }
+                .encode()
+                .expect("encode p3 possess");
+                cmds.push(CommandEnvelope::synchronized(rec, f as u64));
+                p3_unit = Some(uid);
+            }
+        }
+        if let Some(uid) = p2_unit
+            && f > p2_join_frame + 15
+            && f < p2_join_frame + 220
+            && f % 5 == 0
+            && let Some(rec) = (FpsInput::Move {
+                x: 0.75,
+                z: 0.25,
+                facing: ((f * 192) & 0xFFFF) as u16,
+            })
+            .encode(65, f as i32, uid)
+        {
+            cmds.push(CommandEnvelope::synchronized(rec, f as u64));
+        }
+        if let Some(uid) = p3_unit
+            && f > p3_join_frame + 15
+            && f < p3_join_frame + 220
+            && f % 5 == 0
+            && let Some(rec) = (FpsInput::Move {
+                x: -0.5,
+                z: 0.6,
+                facing: ((f * 256) & 0xFFFF) as u16,
+            })
+            .encode(66, f as i32, uid)
+        {
+            cmds.push(CommandEnvelope::synchronized(rec, f as u64));
+        }
+
+        let t_tick = Instant::now();
+        p1.runtime
+            .advance_frame_for_tooling(&cmds, 22)
+            .expect("p1 frame");
+        let elapsed_us = t_tick.elapsed().as_micros() as u64;
+        tick_us.push(elapsed_us);
+
+        let in_tail_window = (f >= p2_snap_frame + 1 && f <= p2_join_frame)
+            || (f >= p3_snap_frame + 1 && f <= p3_join_frame)
+            || (f >= p4_snap_frame + 1 && f <= p4_join_frame);
+        if in_tail_window {
+            tail_catchup_us_sum += elapsed_us;
+            tail_catchup_frames += 1;
+        }
+
+        for (label, peer_rt) in &mut peers {
+            peer_rt
+                .advance_frame_for_tooling(&cmds, 22)
+                .unwrap_or_else(|e| panic!("{label} advance failed at f={f}: {e:#}"));
+        }
+
+        let cur_f = p1.sim().session().binary_frame();
+        // Spawn P2 from P1 @ 5000, P3 from P2 @ 12000 (donor handover!), P4 from P3 @ 20000!
+        if cur_f == p2_snap_frame + 1 {
+            let p2_rt = restore_peer("P1(Host)", p1.sim(), p2_snap_frame, 65);
+            peers.push(("P2", p2_rt));
+        } else if cur_f == p3_snap_frame + 1 {
+            let p3_rt = restore_peer("P2(DonorHandover)", &peers[0].1.simulation, p3_snap_frame, 66);
+            peers.push(("P3", p3_rt));
+        } else if cur_f == p4_snap_frame + 1 {
+            let p4_rt = restore_peer("P3(ChainedDonor)", &peers[1].1.simulation, p4_snap_frame, 67);
+            peers.push(("P4", p4_rt));
+        }
+
+        let hot_window = (cur_f >= p2_snap_frame && cur_f <= p2_join_frame + 120)
+            || (cur_f >= p3_snap_frame && cur_f <= p3_join_frame + 120)
+            || (cur_f >= p4_snap_frame && cur_f <= p4_join_frame + 120);
+        if !peers.is_empty() && (hot_window || cur_f % 50 == 0 || cur_f == target_frame) {
+            let h1 = p1.sim().state_hash();
+            let c1 = p1.sim().crew_checksum();
+            for (label, peer_rt) in &peers {
+                let hp = peer_rt.simulation.state_hash();
+                let cp = peer_rt.simulation.crew_checksum();
+                if h1 != hp || c1 != cp {
+                    let live_owners = p1.sim().state_hash_owners();
+                    let peer_owners = peer_rt.simulation.state_hash_owners();
+                    let diffs: Vec<String> = live_owners
+                        .iter()
+                        .zip(peer_owners.iter())
+                        .filter(|((_, a), (_, b))| a != b)
+                        .map(|((k, a), (_, b))| format!("{k}: P1={a:#018x} {label}={b:#018x}"))
+                        .collect();
+                    let nav_detail = match (p1.sim().zone_grid.as_ref(), peer_rt.simulation.zone_grid.as_ref()) {
+                        (Some(z1), Some(z2)) => z1.debug_navigation_diff(z2),
+                        _ => "zone_grid missing".to_string(),
+                    };
+                    let path_diff = match (p1.sim().path_grid(), peer_rt.simulation.path_grid()) {
+                        (Some(pa), Some(pb)) => format!("{:?}", pa.diff_cells(pb).map(|v| v.len())),
+                        _ => "path_grid missing".to_string(),
+                    };
+                    panic!(
+                        "4-PEER DESYNC at binary_frame={cur_f} ({label}): P1={h1:#018x} {label}={hp:#018x}, crew P1={c1:?} {label}={cp:?}\n  diffs:\n  {}\n  nav_detail: {nav_detail}\n  path_diff_cells: {path_diff}",
+                        diffs.join("\n  ")
+                    );
+                }
+                checks_passed += 1;
+            }
+        }
+        if cur_f % 5_000 == 0 {
+            println!(
+                "[SOAK PROGRESS] frame={cur_f}/{target_frame} active_peers={} objects={} state_hash={:#018x} crew={:?}",
+                1 + peers.len(),
+                p1.sim().entities().len(),
+                p1.sim().state_hash(),
+                p1.sim().crew_checksum(),
+            );
+        }
+    }
+
+    tick_us.sort_unstable();
+    let n = tick_us.len();
+    let sum_us: u64 = tick_us.iter().sum();
+    let avg_ms = (sum_us as f64 / n as f64) / 1000.0;
+    let p50_ms = tick_us[n / 2] as f64 / 1000.0;
+    let p95_ms = tick_us[(n * 95) / 100] as f64 / 1000.0;
+    let p99_ms = tick_us[(n * 99) / 100] as f64 / 1000.0;
+    let max_ms = tick_us[n - 1] as f64 / 1000.0;
+    let tail_fps = if tail_catchup_us_sum > 0 {
+        (tail_catchup_frames as f64) / (tail_catchup_us_sum as f64 / 1e6)
+    } else {
+        0.0
+    };
+    println!(
+        "[4-PEER 30K SOAK PASS] frames=0..{target_frame} peers=4 checks_passed={checks_passed} wall={:.2}s final_hash={:#018x}\n  [SIM PERF] avg={avg_ms:.3}ms p50={p50_ms:.3}ms p95={p95_ms:.3}ms p99={p99_ms:.3}ms max={max_ms:.3}ms (45Hz budget=22.22ms)\n  [TAIL CATCHUP] {tail_catchup_frames} frames -> {tail_fps:.0} sim-fps (80 tail frames ≈ {:.0}ms)",
+        total_started.elapsed().as_secs_f64(),
+        p1.sim().state_hash(),
+        if tail_fps > 0.0 { 80.0 / tail_fps * 1000.0 } else { 0.0 },
     );
 }

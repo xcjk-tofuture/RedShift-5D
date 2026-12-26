@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 pub mod migration;
+pub mod mid_join_snapshot;
 mod object_references;
 mod saved_ids;
 #[path = "snapshot/saved_local_view.rs"]
@@ -317,12 +318,24 @@ pub struct GameSnapshot {
 /// Custom matches resume state outside the native save body. Stock player
 /// loads still run LoadContent67E8CD's hierarchy rebuild and native resets.
 #[derive(Serialize, Deserialize)]
-struct SnapshotContinuation<Hierarchy> {
-    zone_levels: Option<Hierarchy>,
-    fallback_cell: SavedSharedCellDummy,
-    raw_occupation: RawCellOccupation,
-    reservation_mask: u128,
-    kamikaze_timer: crate::sim::timer::CdTimer,
+pub(super) struct SnapshotContinuation<Hierarchy> {
+    pub(super) zone_levels: Option<Hierarchy>,
+    pub(super) fallback_cell: SavedSharedCellDummy,
+    pub(super) raw_occupation: RawCellOccupation,
+    pub(super) reservation_mask: u128,
+    pub(super) kamikaze_timer: crate::sim::timer::CdTimer,
+}
+
+impl SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
+    pub(super) fn capture(sim: &Simulation) -> Self {
+        Self {
+            zone_levels: sim.zone_grid.as_ref().map(|zones| zones.saved_hierarchy().clone()),
+            fallback_cell: sim.effective_shared_cell_dummy().saved_continuation(),
+            raw_occupation: sim.substrate.raw_cell_occupation.saved_fallback_cell(),
+            reservation_mask: sim.substrate.base_reservations.dummy_mask(),
+            kamikaze_timer: sim.kamikaze.saved_continuation_timer(),
+        }
+    }
 }
 
 fn deserialize_simulation<'de, D>(deserializer: D) -> Result<Simulation, D::Error>
@@ -1202,7 +1215,7 @@ impl GameSnapshot {
 }
 
 impl SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
-    fn restore(self, sim: &mut Simulation) -> Result<(), SnapshotRestoreError> {
+    pub(super) fn restore(self, sim: &mut Simulation) -> Result<(), SnapshotRestoreError> {
         use SnapshotRestoreError::InvalidCustomMapContinuation;
 
         match (sim.zone_grid.as_mut(), self.zone_levels) {

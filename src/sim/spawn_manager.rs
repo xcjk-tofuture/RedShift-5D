@@ -1422,7 +1422,17 @@ impl SpawnHost for WorldSpawn<'_, '_> {
 
     fn missile_regen_frames(&self, base: i32) -> i32 {
         if base > 0 && self.sim.is_network_hero(self.owner_id) {
-            ((base as f32 / self.sim.fps_rof_mult()).round() as i32).max(1)
+            let vet_mult = self
+                .sim
+                .substrate
+                .entities
+                .get(self.owner_id)
+                .map_or(1.0_f32, |owner| match owner.veterancy.rank_kind() {
+                    crate::sim::combat::veterancy::VeterancyRank::Elite => 0.65,
+                    crate::sim::combat::veterancy::VeterancyRank::Veteran => 0.80,
+                    crate::sim::combat::veterancy::VeterancyRank::Rookie => 1.0,
+                });
+            (((base as f32 / self.sim.fps_rof_mult()) * vet_mult).round() as i32).max(1)
         } else {
             base
         }
@@ -1591,6 +1601,11 @@ impl SpawnHost for WorldSpawn<'_, '_> {
         let Some(owner) = self.sim.substrate.entities.get(self.owner_id) else {
             return;
         };
+        let owner_is_bsub = self
+            .sim
+            .interner
+            .resolve(owner.type_ref())
+            .eq_ignore_ascii_case("BSUB");
         let owner_position = owner.position;
         // The Unlimbo direction: the owner's PrimaryFacing `Current()` rounded
         // to a DirType (`0x006B74E9..0x006B74FC`).
@@ -1636,6 +1651,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
             },
             context,
         );
+        if owner_is_bsub {
+            let bsub_rules = self.context.rules();
+            crate::sim::combat::world_fire::start_uncloaking_to_fire(
+                self.sim,
+                bsub_rules,
+                self.owner_id,
+            );
+        }
     }
 
     fn reset_owner_burst(&mut self) {

@@ -288,6 +288,7 @@ fn a_stale_or_repeated_watch_grant_preserves_the_current_watch() {
     service.watching = Some(Watching {
         match_id: current.into(),
         start: None,
+        mid_join: false,
     });
     service
         .receive_watch_start(old, false, || panic!("stale grant"))

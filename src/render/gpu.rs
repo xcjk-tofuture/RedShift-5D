@@ -452,8 +452,10 @@ impl GpuContext {
         // halved the space available for pre-rendered facings. Ask for what the adapter
         // actually offers, bounded by what the atlases can use, and fall back
         // automatically on a device that offers less.
+        let max_sampled_tex = adapter_limits.max_sampled_textures_per_shader_stage.min(64);
         let required_limits = wgpu::Limits {
             max_texture_dimension_2d: texture_dim,
+            max_sampled_textures_per_shader_stage: max_sampled_tex,
             ..wgpu::Limits::default()
         };
         // OpenGL runs the WebGL2 fallback renderers: the browser's WebGL2

@@ -92,6 +92,9 @@ pub(crate) fn launcher_values_from_profile(
         fps_scale_position_for_percent(&FPS_ROF_SCALE_STEPS, profile.fps_rof_percent);
     values[S::FpsRangeScale] =
         fps_scale_position_for_percent(&FPS_RANGE_SCALE_STEPS, profile.fps_range_percent);
+    for &id in crate::ui::main_menu_dialogs::options::PilotTuning::IDS {
+        values[id] = profile.pilot.position(id);
+    }
     values[S::Score] = admitted_volume_position(profile.score_volume);
     values[S::Sound] = admitted_volume_position(profile.sound_volume);
     values[S::Voice] = admitted_volume_position(profile.voice_volume);
@@ -181,26 +184,19 @@ pub(crate) fn dispatch_launcher_preview_event(state: &mut AppState, event: Launc
             }
             apply_box(state, id, on);
         }
-        E::FpsRofScaleChanged(percent) => {
-            profile.fps_rof_percent = percent;
-            let range = profile.fps_range_percent;
-            if let Some(rt) = state
-                .match_state
-                .sim_runtime
-                .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
-            {
-                rt.simulation.set_fps_combat_scales(percent, range);
+        E::FpsRofScaleChanged(_) | E::FpsRangeScaleChanged(_) | E::PilotChanged(..) => {
+            let solo = state.match_state.session_mode().is_single_player();
+            match event {
+                E::FpsRofScaleChanged(percent) if solo => profile.fps_rof_percent = percent,
+                E::FpsRangeScaleChanged(percent) if solo => profile.fps_range_percent = percent,
+                E::PilotChanged(id, value) if solo || !id.solo_only() => profile.pilot.set(id, value),
+                _ => return,
             }
-        }
-        E::FpsRangeScaleChanged(percent) => {
-            profile.fps_range_percent = percent;
-            let rof = profile.fps_rof_percent;
-            if let Some(rt) = state
-                .match_state
-                .sim_runtime
+            state.match_state.input.camera_3d.pilot_tuning = profile.pilot;
+            if solo && let Some(rt) = state.match_state.sim_runtime
                 .write_sim(crate::app::match_runtime::sim_host::SimWrite::Command)
             {
-                rt.simulation.set_fps_combat_scales(rof, percent);
+                profile.apply_pilot_settings(&mut rt.simulation);
             }
         }
         // Baked into a battle's colour tables when it loads, like the sprite

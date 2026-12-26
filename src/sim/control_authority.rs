@@ -4,7 +4,9 @@
 //! extra grants are fixed at admission. A lookup finds the subject's slot in
 //! the live House array, which grows during a match, and then its grant.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::sim::houses::Houses;
@@ -86,7 +88,7 @@ impl std::error::Error for ControlGrantError {}
 
 /// An admitted source's authority over a House.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ControlScope {
     None,
     OwnFull,
@@ -124,6 +126,11 @@ impl ControlScope {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ControlAuthority {
     delegated: Option<Box<ControlGrantTable>>,
+    /// Per-source primary-House scope overrides committed at deterministic
+    /// frame `F` boundaries (e.g. mid-join FPS `UnitsOnly`, yielded RTS ->
+    /// `UnitsOnly` / `None`, reclaimed RTS -> cleared back to `OwnFull`).
+    #[serde(default)]
+    primary_scope_overrides: BTreeMap<i8, ControlScope>,
 }
 
 impl ControlAuthority {
@@ -147,6 +154,7 @@ impl ControlAuthority {
                 entries: grants.into(),
                 source_count,
             })),
+            primary_scope_overrides: BTreeMap::new(),
         })
     }
 
@@ -223,6 +231,24 @@ impl ControlAuthority {
         }
     }
 
+    pub(crate) fn set_primary_scope_override(&mut self, source: i8, scope: ControlScope) {
+        self.primary_scope_overrides.insert(source, scope);
+    }
+
+    pub(crate) fn clear_primary_scope_override(&mut self, source: i8) {
+        self.primary_scope_overrides.remove(&source);
+    }
+
+    pub(crate) fn has_primary_scope_overrides(&self) -> bool {
+        !self.primary_scope_overrides.is_empty()
+    }
+
+    pub(crate) fn hash_authority(&self, h: &mut impl Hasher) {
+        self.grants().hash(h);
+        self.admitted_source_count().hash(h);
+        self.primary_scope_overrides.hash(h);
+    }
+
     /// The grant `source` holds on `subject`'s House, without the primary
     /// House's own authority: `None` scope for a source outside the admitted
     /// roster, a House without a grant, or no delegated grants at all.
@@ -248,13 +274,22 @@ impl ControlAuthority {
         subject: InternedId,
         houses: &Houses,
     ) -> ControlScope {
-        let Ok(source) = usize::try_from(source) else {
+        let Ok(source_index) = usize::try_from(source) else {
             return ControlScope::None;
         };
+        if let Some(&override_scope) = self.primary_scope_overrides.get(&source) {
+            if primary == subject {
+                return override_scope;
+            }
+            // A source downgraded to UnitsOnly/None never retains delegated FullControl.
+            if !override_scope.permits(CommandCapability::FullControl) {
+                return ControlScope::None;
+            }
+        }
         match &self.delegated {
-            Some(grants) if source >= grants.source_count => ControlScope::None,
+            Some(grants) if source_index >= grants.source_count => ControlScope::None,
             _ if primary == subject => ControlScope::OwnFull,
-            Some(grants) => grants.scope(source, subject, houses),
+            Some(grants) => grants.scope(source_index, subject, houses),
             None => ControlScope::None,
         }
     }

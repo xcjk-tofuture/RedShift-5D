@@ -262,7 +262,7 @@ pub(super) fn push_solid_rect_px(
     push_tinted_entry(out, pixel, rect, tint, depth);
 }
 
-pub(super) fn push_solid_rect(
+pub(crate) fn push_solid_rect(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     rect: RectPx,
@@ -272,7 +272,7 @@ pub(super) fn push_solid_rect(
     push_solid_rect_px(out, atlas.white_pixel, rect, tint, depth);
 }
 
-pub(super) fn push_rect_outline(
+pub(crate) fn push_rect_outline(
     out: &mut Vec<SpriteInstance>,
     atlas: &SkirmishShellChromeAtlas,
     rect: RectPx,
@@ -309,6 +309,59 @@ pub(super) fn push_rect_outline(
         RectPx::new(rect.x + rect.w - 1, rect.y, 1, rect.h),
         tint,
         depth,
+    );
+}
+
+/// Shared native-style tab bar (`RTS 运营榜` | `FPS 战绩榜`) drawn right inside
+/// an existing scoreboard panel, plus a subtle divider line underneath.
+pub(crate) fn push_scoreboard_tabs(
+    out: &mut Vec<SpriteInstance>,
+    atlas: &SkirmishShellChromeAtlas,
+    tabs: [RectPx; 2],
+    divider_x: i32,
+    divider_w: i32,
+    active: crate::ui::score_shell::ScoreboardTab,
+    hovered: Option<crate::ui::score_shell::ScoreboardTab>,
+    depth: f32,
+) {
+    use crate::ui::score_shell::ScoreboardTab;
+    for (idx, tab) in ScoreboardTab::ALL.into_iter().enumerate() {
+        let rect = tabs[idx];
+        let is_active = active == tab;
+        let is_hovered = hovered == Some(tab);
+        let fill = if is_active {
+            [0.30, 0.13, 0.06]
+        } else if is_hovered {
+            [0.16, 0.14, 0.16]
+        } else {
+            [0.08, 0.08, 0.11]
+        };
+        let border = if is_active {
+            [1.0, 0.85, 0.25]
+        } else if is_hovered {
+            [0.72, 0.72, 0.78]
+        } else {
+            [0.38, 0.38, 0.44]
+        };
+        push_solid_rect(out, atlas, rect, fill, depth);
+        push_rect_outline(out, atlas, rect, border, depth - 0.000005);
+        if is_active {
+            push_solid_rect(
+                out,
+                atlas,
+                RectPx::new(rect.x + 1, rect.y + rect.h - 2, (rect.w - 2).max(1), 2),
+                [1.0, 0.85, 0.25],
+                depth - 0.000006,
+            );
+        }
+    }
+    let line_y = tabs[0].y + tabs[0].h;
+    push_solid_rect(
+        out,
+        atlas,
+        RectPx::new(divider_x, line_y, divider_w.max(1), 1),
+        [0.62, 0.50, 0.22],
+        depth - 0.000004,
     );
 }
 

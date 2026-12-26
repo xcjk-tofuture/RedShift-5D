@@ -21,6 +21,7 @@ pub mod event_packet;
 pub mod global;
 pub mod live_commands;
 pub mod lockstep;
+pub mod mid_join_snapshot;
 pub mod reliable;
 pub mod udp;
 

@@ -556,6 +556,22 @@ pub const VERA_FPS_POSSESS_PAYLOAD_LEN: u8 = 8;
 /// VERA-only, goes through the ordinary sender-authenticated Event channel.
 pub const VERA_FPS_INPUT_OPCODE: u8 = 0x35;
 pub const VERA_FPS_INPUT_PAYLOAD_LEN: u8 = 30;
+/// VERA in-match crew role swap (RTS <-> AI <-> FPS) ordered through lockstep.
+pub const VERA_CREW_ROLE_SWAP_OPCODE: u8 = 0x36;
+pub const VERA_CREW_ROLE_SWAP_PAYLOAD_LEN: u8 = 2;
+/// VERA mid-match join into an existing House's UnitsOnly FPS seat.
+/// Injected exclusively from the relay's canonical `JOIN_EVENT` (never client uplink).
+pub const VERA_MID_JOIN_OPCODE: u8 = 0x37;
+pub const VERA_MID_JOIN_PAYLOAD_LEN: u8 = 2;
+/// Canonical role byte for mid-match join: strictly FPS `UnitsOnly` (never RTS `FullControl`).
+pub const MID_JOIN_ROLE_UNITS_ONLY: u8 = 1;
+/// High-bit flag on `MidJoinRecord::target_house`: when set, the low 7 bits name an
+/// initial network source index whose House (`network_source_house(src)`) the joiner enters.
+/// This makes campaign & color-sorted skirmish House resolution 100% invariant.
+pub const MID_JOIN_HOUSE_BY_SOURCE_FLAG: u8 = 0x80;
+/// Base `i8` command-sender index for mid-joiners (`64 + relay_source`), disjoint from
+/// initial Houses and initial shared-source indices (`0..64`).
+pub const MID_JOIN_SOURCE_BASE: i8 = 64;
 
 /// Original byte table8208EC, indexed by the 47 Event opcodes (0..2E).
 /// RESPONSE_TIME1B starts at Event+0D; ADDPLAYER1F carries external storage.
@@ -576,6 +592,8 @@ pub(crate) fn event_body_len(opcode: u8) -> Option<u8> {
         VERA_CYCLE_PRODUCER_OPCODE => Some(VERA_CYCLE_PRODUCER_PAYLOAD_LEN),
         VERA_FPS_POSSESS_OPCODE => Some(VERA_FPS_POSSESS_PAYLOAD_LEN),
         VERA_FPS_INPUT_OPCODE => Some(VERA_FPS_INPUT_PAYLOAD_LEN),
+        VERA_CREW_ROLE_SWAP_OPCODE => Some(VERA_CREW_ROLE_SWAP_PAYLOAD_LEN),
+        VERA_MID_JOIN_OPCODE => Some(VERA_MID_JOIN_PAYLOAD_LEN),
         TARGET_HOUSE_OPCODE => Some(TARGET_HOUSE_PAYLOAD_LEN),
         // Ares 3.0 1006A130: TrenchRedirectClick (0x60) carries 10 bytes. Only
         // a game Ares plays in raises one (`context_order`'s trench Enter).
@@ -886,6 +904,109 @@ impl FpsPossessRecord {
             frame: record.frame_stamp(),
             entity_id,
         })
+    }
+}
+
+/// Synchronized in-match role transition for a crew member.
+/// Always travels through the ordered stream and takes effect at frame `F`
+/// before any other command in frame `F`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrewRoleSwapAction {
+    /// Active RTS yields control to deterministic AI (`PlayerRts`) and moves to
+    /// an FPS (`UnitsOnly`) seat on the same House (or standby if 4 FPS seats are full).
+    YieldRtsToAi = 0,
+    /// Active FPS or standby player on an AI-operated House claims the RTS seat
+    /// (`FullControl`), retiring AI orders for that House from frame `F` onward.
+    ClaimAiRts = 1,
+    /// Standby player on a House with an open FPS slot takes an FPS (`UnitsOnly`) seat.
+    ClaimFps = 2,
+}
+
+impl CrewRoleSwapAction {
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::YieldRtsToAi),
+            1 => Some(Self::ClaimAiRts),
+            2 => Some(Self::ClaimFps),
+            _ => None,
+        }
+    }
+}
+
+/// Synchronized in-match crew role swap record (`VERA_CREW_ROLE_SWAP_OPCODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrewRoleSwapRecord {
+    pub house_id: i8,
+    pub frame: i32,
+    pub target_house: u8,
+    pub action: CrewRoleSwapAction,
+}
+
+impl CrewRoleSwapRecord {
+    pub fn encode(self) -> Result<CommandRecord, CommandRecordError> {
+        CommandRecord::encode(
+            VERA_CREW_ROLE_SWAP_OPCODE,
+            i32::from(self.house_id),
+            self.frame,
+            &[self.target_house, self.action as u8],
+        )
+    }
+
+    pub fn decode(record: &CommandRecord) -> Option<Self> {
+        if record.opcode() != VERA_CREW_ROLE_SWAP_OPCODE {
+            return None;
+        }
+        let payload = record.payload();
+        let action = CrewRoleSwapAction::from_byte(payload[1])?;
+        Some(Self {
+            house_id: record.house_id(),
+            frame: record.frame_stamp(),
+            target_house: payload[0],
+            action,
+        })
+    }
+}
+
+/// Synchronized mid-match join record (`VERA_MID_JOIN_OPCODE`), injected at frame `F`
+/// from the relay's canonical `JOIN_EVENT`. Always admits a `UnitsOnly` FPS seat
+/// on an existing House without creating a House or spawn point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidJoinRecord {
+    pub source: i8,
+    pub frame: i32,
+    pub target_house: u8,
+    pub role: u8,
+}
+
+impl MidJoinRecord {
+    pub fn encode(self) -> Result<CommandRecord, CommandRecordError> {
+        CommandRecord::encode(
+            VERA_MID_JOIN_OPCODE,
+            i32::from(self.source),
+            self.frame,
+            &[self.target_house, self.role],
+        )
+    }
+
+    pub fn decode(record: &CommandRecord) -> Option<Self> {
+        if record.opcode() != VERA_MID_JOIN_OPCODE {
+            return None;
+        }
+        let payload = record.payload();
+        Some(Self {
+            source: record.house_id(),
+            frame: record.frame_stamp(),
+            target_house: payload[0],
+            role: payload[1],
+        })
+    }
+
+    /// Map a relay `source_index` (`0..MAX_PEERS`) to its deterministic simulation sender ID.
+    pub fn sim_sender_for_relay_source(relay_source: u8) -> Option<i8> {
+        i8::try_from(i16::from(MID_JOIN_SOURCE_BASE) + i16::from(relay_source))
+            .ok()
+            .filter(|&sender| sender >= MID_JOIN_SOURCE_BASE)
     }
 }
 

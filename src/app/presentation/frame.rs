@@ -189,6 +189,11 @@ struct Answers {
     gattling_value: i32,
     miner_cargo: Option<(i32, i32, i32)>,
     parasite_eater: Option<u64>,
+    attack_target_entity: Option<u64>,
+    action_line_attack_coords: Option<(Option<crate::sim::components::DriveCoord>, crate::sim::components::DriveCoord)>,
+    fps_gunner_psi_pulse: bool,
+    fps_gunner_shot: Option<crate::sim::world::GunnerShot>,
+    fps_slave_can_be_possessed: bool,
     #[cfg(feature = "phobos")]
     shield: Option<crate::sim::shield::ShieldState>,
     #[cfg(feature = "phobos")]
@@ -245,7 +250,7 @@ impl Answers {
             // Lent frames deliberately omit the entity store. Capture these
             // answers before lending so eligibility cannot blink between ticks.
             pilot_candidate: at.local_pilot
-                .is_some_and(|source| at.sim.network_pilot_candidate(source, id)),
+                .is_some_and(|source| at.sim.network_pilot_candidate_with_rules(source, id, Some(rules))),
             pilot_lock: (at.sim.is_network_hero(id) || at.sim.fps_controlled_entity() == Some(id))
                 && at.sim.fps_uses_target_lock(id, rules),
             fps_has_chrono_jump: obj.is_some_and(
@@ -257,6 +262,55 @@ impl Answers {
             gattling_value: entity.gattling.value(),
             miner_cargo,
             parasite_eater: entity.parasite.eater(),
+            attack_target_entity: match entity.attack_target.target() {
+                Some(crate::sim::combat::TargetKind::Entity(tid)) => Some(tid),
+                _ => None,
+            },
+            action_line_attack_coords: if entity.is_object_alive() && !entity.lifecycle.in_limbo() {
+                entity.attack_target.target().and_then(|attack| {
+                    crate::sim::movement::ground_pose::target_get_coords(attack, at.sim, None)?;
+                    let start = crate::sim::combat::fire_coord::turret_pivot_coordinate(
+                        at.sim,
+                        rules,
+                        entity,
+                        0,
+                    )
+                    .map(|c| crate::sim::components::DriveCoord { x: c.x, y: c.y, z: c.z });
+                    let end_dc = crate::sim::combat::aim_coord::led_target_coordinate(
+                        at.sim,
+                        rules,
+                        id,
+                        Some(attack),
+                    );
+                    Some((
+                        start,
+                        crate::sim::components::DriveCoord {
+                            x: end_dc.x,
+                            y: end_dc.y,
+                            z: end_dc.z,
+                        },
+                    ))
+                })
+            } else {
+                None
+            },
+            fps_gunner_psi_pulse: obj.is_some_and(|o| o.gunner)
+                && at.sim.fps_gunner_psi_pulse(id, rules),
+            fps_gunner_shot: if obj.is_some_and(|o| o.gunner) {
+                at.sim.fps_gunner_shot(id, rules)
+            } else {
+                None
+            },
+            fps_slave_can_be_possessed: if at
+                .sim
+                .interner()
+                .resolve(entity.type_ref())
+                .eq_ignore_ascii_case("SLAV")
+            {
+                crate::sim::world::fps_specials_a::fps_slave_can_be_possessed(entity)
+            } else {
+                true
+            },
             #[cfg(feature = "phobos")]
             shield: entity.shield().cloned(),
             #[cfg(feature = "phobos")]
@@ -720,6 +774,7 @@ impl ObjectRecord {
             }),
             navigation: Navigation {
                 nav_com: entity.navigation.nav_com(),
+                nav_queue: entity.navigation.nav_queue().to_vec(),
             },
             last_fire_frame: entity.last_fire_frame,
             // The frame owns what it draws: the simulation moves on before
@@ -846,6 +901,28 @@ impl ObjectRecord {
 
     pub(crate) fn current_weapon_number(&self) -> i32 {
         self.answers.current_weapon_number
+    }
+
+    pub(crate) fn attack_target_entity(&self) -> Option<u64> {
+        self.answers.attack_target_entity
+    }
+
+    pub(crate) fn action_line_attack_coords(
+        &self,
+    ) -> Option<(Option<crate::sim::components::DriveCoord>, crate::sim::components::DriveCoord)> {
+        self.answers.action_line_attack_coords
+    }
+
+    pub(crate) fn fps_gunner_psi_pulse(&self) -> bool {
+        self.answers.fps_gunner_psi_pulse
+    }
+
+    pub(crate) fn fps_gunner_shot(&self) -> Option<crate::sim::world::GunnerShot> {
+        self.answers.fps_gunner_shot
+    }
+
+    pub(crate) fn fps_slave_can_be_possessed(&self) -> bool {
+        self.answers.fps_slave_can_be_possessed
     }
 
     pub(crate) fn is_falling_down(&self) -> bool {
@@ -1060,11 +1137,16 @@ impl crate::render::snapshot::SnapshotObjects for PresentationFrame {
 #[derive(Clone, Debug)]
 pub(crate) struct Navigation {
     nav_com: Option<crate::sim::components::NavTargetRef>,
+    nav_queue: Vec<crate::sim::components::NavTargetRef>,
 }
 
 impl Navigation {
     pub(crate) fn nav_com(&self) -> Option<crate::sim::components::NavTargetRef> {
         self.nav_com
+    }
+
+    pub(crate) fn nav_queue(&self) -> &[crate::sim::components::NavTargetRef] {
+        &self.nav_queue
     }
 }
 
@@ -1188,6 +1270,8 @@ pub(crate) struct PassengerRole {
     occupants_count: u16,
     first_occupant: Option<u64>,
     cargo_count: u16,
+    cargo_passengers: [u64; 8],
+    cargo_passenger_len: u8,
     bunker_occupied: bool,
     #[cfg(feature = "phobos")]
     cargo: Option<Cargo>,
@@ -1202,6 +1286,18 @@ impl PassengerRole {
             cargo_count: role
                 .cargo()
                 .map_or(0, |c| c.count().min(u32::from(u16::MAX)) as u16),
+            cargo_passengers: {
+                let mut arr = [0u64; 8];
+                if let Some(c) = role.cargo() {
+                    for (dst, &src) in arr.iter_mut().zip(c.passengers().iter()) {
+                        *dst = src;
+                    }
+                }
+                arr
+            },
+            cargo_passenger_len: role
+                .cargo()
+                .map_or(0, |c| c.passengers().len().min(8) as u8),
             bunker_occupied,
             #[cfg(feature = "phobos")]
             cargo: role.cargo().map(|cargo| Cargo {
@@ -1225,6 +1321,10 @@ impl PassengerRole {
 
     pub(crate) fn cargo_count(&self) -> u16 {
         self.cargo_count
+    }
+
+    pub(crate) fn cargo_passengers(&self) -> &[u64] {
+        &self.cargo_passengers[..usize::from(self.cargo_passenger_len)]
     }
 
     pub(crate) fn bunker_occupied(&self) -> bool {
@@ -1398,6 +1498,8 @@ pub(crate) struct PresentationFrame {
     pub(crate) scene: crate::app::presentation::frame_scene::SceneFrame,
     /// Whether the current house has psychic detection sites.
     pub(crate) psychic_detection: bool,
+    /// Snapshot of `Simulation::player_rts_effective_target` for detached renderers.
+    player_rts_effective_target: Option<(crate::sim::world::RtsDirective, Option<(u16, u16)>, Option<u64>)>,
 }
 
 /// The resources a frame was captured under; none for a default frame.
@@ -1538,7 +1640,14 @@ impl PresentationFrame {
             embarked_hosts,
             scene,
             psychic_detection,
+            player_rts_effective_target: sim.player_rts_effective_target(),
         }
+    }
+
+    pub(crate) fn player_rts_effective_target(
+        &self,
+    ) -> Option<(crate::sim::world::RtsDirective, Option<(u16, u16)>, Option<u64>)> {
+        self.player_rts_effective_target
     }
 
     pub(crate) fn pilot_input(&self, id:u64) -> Option<&PilotInput> {

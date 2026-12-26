@@ -23,6 +23,73 @@ fn rng(sim: &Simulation) -> [String; 3] {
     ]
 }
 
+/// ALL07SMD's Conyard_Fixed and Reactor_Fixed: the target starts allied at
+/// 64/256 health. Entered (1) changes its house (14) before repair (519B53).
+#[test]
+fn fps_engineer_repairs_and_takes_the_allied_base_on_entry() {
+    let (mut sim, rules, registry, houses) = super::tests::event_ingress_fixture_with_rules(
+        "[BuildingTypes]\n1=NACNST\n[NACNST]\nStrength=1000\nRepairable=yes\n",
+    );
+    sim.session.set_current_house_for_test(Some(houses[0]));
+    sim.houses
+        .get_mut(&houses[0])
+        .unwrap()
+        .set_is_human_for_test(true);
+    sim.house_alliances_mut_for_test()
+        .entry("HOUSE0".to_owned())
+        .or_default()
+        .insert("HOUSE1".to_owned());
+    install_event_ingress_map(
+        &mut sim,
+        &rules,
+        "[Triggers]\nFIX=Country7,<none>,Conyard_Fixed,0,1,1,1,0\n\
+         [Tags]\nENTRY=0,Conyard_Fixed,FIX\n[Events]\nFIX=1,1,0,0\n\
+         [Actions]\nFIX=2,14,0,0,0,0,0,0,A,54,2,FIX,0,0,0,0,A\n",
+    );
+    let yard = sim
+        .spawn_object("NACNST", "House1", 16, 16, 0, &rules)
+        .unwrap();
+    let engineer = sim
+        .spawn_object("ENGINEER", "House0", 15, 16, 0, &rules)
+        .unwrap();
+    sim.substrate
+        .entities
+        .get_mut(yard)
+        .unwrap()
+        .health
+        .set_for_test(250);
+    sim.attach_object_trigger_tag(yard, Some("ENTRY"));
+    let untagged = sim
+        .spawn_object("NACNST", "House1", 18, 16, 0, &rules)
+        .unwrap();
+    assert_eq!(
+        sim.engineer_building_action(engineer, yard, &rules),
+        Some(crate::sim::world::EngineerBuildingAction::Repair(true))
+    );
+    sim.fps_handle_interact_f(
+        engineer,
+        Some(yard),
+        None,
+        false,
+        &rules,
+        Some(&registry),
+        &mut FrameEffects::default(),
+    );
+    let building = sim.substrate.entities.get(yard).unwrap();
+    assert_eq!(building.owner(), houses[0]);
+    assert_eq!(building.health.current(), 1000);
+    assert_eq!(
+        sim.substrate.entities.get(untagged).unwrap().owner(),
+        houses[1]
+    );
+    assert!(
+        sim.substrate
+            .entities
+            .get(engineer)
+            .is_none_or(|unit| !unit.is_object_alive())
+    );
+}
+
 /// Infantry519B53 and519F44 independently raise Entered. Native519F71
 /// reads the entrant's owner after the second callback and Tag transfer.
 #[test]
