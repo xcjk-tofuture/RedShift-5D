@@ -224,6 +224,7 @@ pub(crate) struct Camera3DState {
     pub(crate) fps_hit_was_kill: bool,
     pub(crate) fps_last_hit_damage: i32,
     pub(crate) fps_damage_flash_until_secs: f64,
+    pub(crate) fps_blast_shake: (f64, f32),
     pub(crate) fps_prev_hp_unit: Option<(u64, i32)>,
     pub(crate) fps_prev_vet_rank: Option<(u64, crate::sim::combat::veterancy::VeterancyRank)>,
     pub(crate) fps_promote_banner: Option<(crate::sim::combat::veterancy::VeterancyRank, f64)>,
@@ -350,6 +351,7 @@ impl Default for Camera3DState {
             fps_hit_was_kill: false,
             fps_last_hit_damage: 0,
             fps_damage_flash_until_secs: -10.0,
+            fps_blast_shake: (-10.0, 0.0),
             fps_prev_hp_unit: None,
             fps_prev_vet_rank: None,
             fps_promote_banner: None,
@@ -648,16 +650,34 @@ impl Camera3DState {
         }
     }
 
+    /// Trigger a short, damped first-person camera shockwave micro-shake from nearby
+    /// heavy explosions or artillery blasts (respects user `pilot_tuning.shake` scale).
+    pub(crate) fn trigger_blast_shake(&mut self, now_secs: f64, strength: f32) {
+        let s = strength.clamp(0.0, 1.0);
+        if s <= 0.02 {
+            return;
+        }
+        let prev_rem = ((self.fps_blast_shake.0 - now_secs) / 0.28).clamp(0.0, 1.0) as f32
+            * self.fps_blast_shake.1;
+        if s >= prev_rem * 0.85 {
+            self.fps_blast_shake = (now_secs + 0.28, s);
+        }
+    }
+
     pub(crate) fn matrices(
         &self,
         aspect: f32,
         target_level: f32,
     ) -> (Vec3, Vec3, Vec3, Mat4) {
         if self.fps_active || self.fps_unit_id.is_some() {
-            let shake_rem = self
+            let hit_rem = self
                 .last_step_secs
                 .map_or(0.0_f32, |now| ((self.fps_damage_flash_until_secs - now) / 0.22).clamp(0.0, 1.0) as f32);
-            let shake_rem = shake_rem * (f32::from(self.pilot_tuning.shake) / 100.0);
+            let blast_rem = self.last_step_secs.map_or(0.0_f32, |now| {
+                let rem = ((self.fps_blast_shake.0 - now) / 0.28).clamp(0.0, 1.0) as f32;
+                rem * rem * self.fps_blast_shake.1
+            });
+            let shake_rem = (hit_rem + blast_rem * 1.15).min(1.6) * (f32::from(self.pilot_tuning.shake) / 100.0);
             let shake_phase = self.last_step_secs.unwrap_or(0.0) as f32 * 42.0;
             let lift = if self.fps_unit_id.is_some() { self.recoil.lift } else { 0.0 };
             let pitch_eff = (self.fps_pitch + lift).min(0.92) + shake_phase.sin() * 0.0055 * shake_rem;

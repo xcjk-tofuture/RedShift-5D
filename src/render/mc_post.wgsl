@@ -402,17 +402,18 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 4. True 3D World-Distance Exponential Aerial Perspective Fog
-    // Applied identically to BOTH playable terrain/water AND outer infinite ocean!
+    // Applied identically to BOTH playable terrain/water AND outer infinite landscape/ocean,
+    // kept crisp and clear near/mid-range so extended outer terrain stays visible (never pea-soup!).
     let fog_dens = u.atmos.x;
     if fog_dens > 0.002 && has_fog_surface {
-        let fog_start = 15.0;
+        let fog_start = 26.0;
         let eff_dist = max(world_dist - fog_start, 0.0);
         let height_atten = exp(-max(w_pos.y - 0.5, 0.0) * 0.14);
-        let weather_boost = 1.0 + twilight * 0.42 + u.celestial.w * 0.85;
-        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.088 * weather_boost)) * height_atten * horizon_fog_w, 0.0, 0.82);
+        let weather_boost = 1.0 + twilight * 0.35 + u.celestial.w * 0.75;
+        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.052 * weather_boost)) * height_atten * horizon_fog_w, 0.0, 0.68);
         // Subtle warm Mie sun scatter into distant aerial haze (always linearize CPU sRGB fog_color)
-        let sun_scatter = exp(-length(u.sun.xy - in.uv) * 2.2) * sun_vis * (0.18 + twilight * 0.40);
-        let fog_rgb = pow(max(u.fog_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) + glow_tint * sun_scatter * 0.22;
+        let sun_scatter = exp(-length(u.sun.xy - in.uv) * 2.2) * sun_vis * (0.16 + twilight * 0.36);
+        let fog_rgb = pow(max(u.fog_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) + glow_tint * sun_scatter * 0.20;
         col = mix(col, fog_rgb, haze);
     }
 

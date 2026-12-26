@@ -41,6 +41,8 @@ struct PostTargets {
     post_out_view: wgpu::TextureView,
     _scene_depth_tex: wgpu::Texture,
     scene_depth_view: wgpu::TextureView,
+    fx_depth_copy_tex: wgpu::Texture,
+    fx_depth_copy_view: wgpu::TextureView,
     _vm_depth_tex: wgpu::Texture,
     vm_depth_view: wgpu::TextureView,
     _bloom_a_tex: wgpu::Texture,
@@ -241,10 +243,28 @@ impl McPostProcessor {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let scene_depth_view = _scene_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            // Snapshotted opaque scene depth copy for true hardware Depth-Buffer Soft Particles
+            // (zero read+attachment aliasing across Vulkan/DX12/Metal!).
+            let fx_depth_copy_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mc_post_fx_depth_copy"),
+                size: wgpu::Extent3d {
+                    width: vw,
+                    height: vh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let fx_depth_copy_view = fx_depth_copy_tex.create_view(&wgpu::TextureViewDescriptor::default());
             // Dedicated first-person viewmodel depth target so clearing depth for the 1P gun
             // NEVER wipes `scene_depth_view` (which previously fooled mc_post into treating
             // foreground trees/buildings as sky and slapping a white horizon bar across them!).
@@ -312,6 +332,8 @@ impl McPostProcessor {
                 post_out_view,
                 _scene_depth_tex,
                 scene_depth_view,
+                fx_depth_copy_tex,
+                fx_depth_copy_view,
                 _vm_depth_tex,
                 vm_depth_view,
                 _bloom_a_tex,
@@ -344,6 +366,40 @@ impl McPostProcessor {
     /// Return the dedicated first-person viewmodel depth view (isolated from `scene_depth_view`).
     pub fn vm_depth_view(&self) -> Option<&wgpu::TextureView> {
         self.targets.as_ref().map(|t| &t.vm_depth_view)
+    }
+
+    /// Snapshot opaque scene depth into `fx_depth_copy_tex` so `fs_fx_soft_smoke` can run
+    /// true depth-buffer Soft Particle fading without read+write attachment conflicts.
+    pub fn copy_scene_depth_for_fx(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(t) = self.targets.as_ref() else {
+            return;
+        };
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t._scene_depth_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::DepthOnly,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &t.fx_depth_copy_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::DepthOnly,
+            },
+            wgpu::Extent3d {
+                width: t.width,
+                height: t.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Return the snapshotted opaque depth view + its `(w, h)` size for soft-particle binding.
+    pub fn fx_depth_copy_view(&self) -> Option<((u32, u32), &wgpu::TextureView)> {
+        self.targets
+            .as_ref()
+            .map(|t| ((t.width, t.height), &t.fx_depth_copy_view))
     }
 
     /// Return the graded/bloomed `McPostProcessor` output view for chaining real Iris passes.

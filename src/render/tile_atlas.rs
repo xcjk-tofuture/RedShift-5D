@@ -59,6 +59,8 @@ pub struct TileAtlas {
     relief: LookupMap<TileKey, [u8; 60]>,
     // 5x5 dry-rock elevation mask (0..255) for mixed water+rock tiles (sea reefs & rocky islets).
     reef_heights: LookupMap<TileKey, [u8; 25]>,
+    // 7x7 extruded boulder elevation mask (0..255) + peak scale for dry-land rocks & monoliths.
+    boulder_heights: LookupMap<TileKey, ([u8; 49], u8)>,
 }
 
 fn is_tmp_water_pixel(r: u8, g: u8, b: u8, a: u8) -> bool {
@@ -150,6 +152,182 @@ fn tmp_reef_heights(tile: &TileImage) -> Option<[u8; 25]> {
     }
 }
 
+/// Detect discrete standing rocks / boulders painted on dry-land TMP tiles (Snow, Temperate,
+/// Desert, Urban) and build a 7x7 normalized 3D extrusion height grid matching their exact silhouette.
+/// Returns `(heights_7x7, peak_scale_u8)` where `peak_scale_u8` encodes height (100 = 0.42u, 220 = 0.86u).
+fn tmp_boulder_heights(tile: &TileImage, has_extra_relief: bool) -> Option<([u8; 49], u8)> {
+    let mut rgb_grid = [[0.0f32; 3]; 49];
+    let mut luma_grid = [0.0f32; 49];
+    let mut valid_grid = [false; 49];
+    let mut perim_samples: Vec<(f32, [f32; 3])> = Vec::with_capacity(24);
+
+    for gz in 0..7usize {
+        for gx in 0..7usize {
+            let u = gx as f32 / 6.0;
+            let v = gz as f32 / 6.0;
+            let dx = 30.0 + (u - v) * 28.0;
+            let dy = (u + v) * 14.0 + 1.0;
+            let px = (dx - tile.offset_x as f32).round() as i32;
+            let py = (dy - tile.offset_y as f32).round() as i32;
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut cnt = 0u32;
+            for oy in -1..=1 {
+                for ox in -1..=1 {
+                    let sx = px + ox;
+                    let sy = py + oy;
+                    if sx < 0 || sy < 0 || sx >= tile.width as i32 || sy >= tile.height as i32 {
+                        continue;
+                    }
+                    let idx = (sy as usize * tile.width as usize + sx as usize) * 4;
+                    if let Some(&[r, g, b, a]) = tile.rgba.get(idx..idx + 4) {
+                        if a < 128 {
+                            continue;
+                        }
+                        sr += f32::from(r);
+                        sg += f32::from(g);
+                        sb += f32::from(b);
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                let inv = 1.0 / cnt as f32;
+                let rgb = [sr * inv, sg * inv, sb * inv];
+                let luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+                let slot = gz * 7 + gx;
+                rgb_grid[slot] = rgb;
+                luma_grid[slot] = luma;
+                valid_grid[slot] = true;
+                if gx == 0 || gx == 6 || gz == 0 || gz == 6 {
+                    perim_samples.push((luma, rgb));
+                }
+            }
+        }
+    }
+    if perim_samples.len() < 8 {
+        return None;
+    }
+    // Reference ground color from the brighter half of the perimeter (snow/grass/sand around boulder)
+    perim_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let start = perim_samples.len() / 2;
+    let end = (perim_samples.len() * 9 / 10).max(start + 1);
+    let slice = &perim_samples[start..end];
+    let inv_n = 1.0 / slice.len() as f32;
+    let bg_luma: f32 = slice.iter().map(|s| s.0).sum::<f32>() * inv_n;
+    let bg_rgb = [
+        slice.iter().map(|s| s.1[0]).sum::<f32>() * inv_n,
+        slice.iter().map(|s| s.1[1]).sum::<f32>() * inv_n,
+        slice.iter().map(|s| s.1[2]).sum::<f32>() * inv_n,
+    ];
+
+    let mut raw = [0.0f32; 49];
+    let mut rock_interior = 0u32;
+    let mut ground_cnt = 0u32;
+    let mut max_drop = 0.0f32;
+    for gz in 0..7usize {
+        for gx in 0..7usize {
+            let slot = gz * 7 + gx;
+            if !valid_grid[slot] {
+                continue;
+            }
+            let rgb = rgb_grid[slot];
+            let luma = luma_grid[slot];
+            let luma_drop = (bg_luma - luma).max(0.0);
+            let dr = rgb[0] - bg_rgb[0];
+            let dg = rgb[1] - bg_rgb[1];
+            let db = rgb[2] - bg_rgb[2];
+            let col_dist = (dr * dr + dg * dg + db * db).sqrt();
+            let by_dark = ((luma_drop - 18.0) / 42.0).clamp(0.0, 1.0);
+            let by_col = if luma < bg_luma - 8.0 {
+                ((col_dist - 34.0) / 52.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let s = by_dark.max(by_col);
+            if s > 0.28 {
+                raw[slot] = s;
+                if gx > 0 && gx < 6 && gz > 0 && gz < 6 {
+                    rock_interior += 1;
+                    max_drop = max_drop.max(luma_drop);
+                }
+            } else {
+                ground_cnt += 1;
+            }
+        }
+    }
+
+    // Must be a coherent rock mass (suppresses scattered dirt speckles!)
+    if rock_interior < 3 || ground_cnt < 6 {
+        return None;
+    }
+    // Filter isolated 1-point noise spikes: require at least 1 rock neighbor
+    let mut filtered = [0.0f32; 49];
+    let mut coherent = 0u32;
+    for gz in 1..6usize {
+        for gx in 1..6usize {
+            let slot = gz * 7 + gx;
+            if raw[slot] <= 0.0 {
+                continue;
+            }
+            let mut n_cnt = 0u32;
+            for (dx, dz) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                let nslot = ((gz as i32 + dz) as usize) * 7 + ((gx as i32 + dx) as usize);
+                if raw[nslot] > 0.25 {
+                    n_cnt += 1;
+                }
+            }
+            if n_cnt >= 1 {
+                filtered[slot] = raw[slot];
+                coherent += 1;
+            }
+        }
+    }
+    if coherent < 3 {
+        return None;
+    }
+
+    // Shape into a steep-sided 3D boulder profile: interior core rises higher than rim
+    let mut shaped = [0u8; 49];
+    for gz in 1..6usize {
+        for gx in 1..6usize {
+            let slot = gz * 7 + gx;
+            let c = filtered[slot];
+            if c <= 0.0 {
+                continue;
+            }
+            let mut n_sum = c * 1.6;
+            let mut n_wt = 1.6f32;
+            let mut rock_nb = 0u32;
+            for (dx, dz) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                let nv = filtered[((gz as i32 + dz) as usize) * 7 + ((gx as i32 + dx) as usize)];
+                n_sum += nv;
+                n_wt += 1.0;
+                if nv > 0.22 {
+                    rock_nb += 1;
+                }
+            }
+            // Steep shoulder + peaked crest for interior vertices surrounded by rock
+            let avg = n_sum / n_wt;
+            let crest = match rock_nb {
+                4 => 1.18,
+                3 => 1.04,
+                2 => 0.88,
+                _ => 0.68,
+            };
+            let h = (avg.powf(0.65) * crest).clamp(0.0, 1.0);
+            shaped[slot] = (h * 255.0).round() as u8;
+        }
+    }
+
+    // Tall standing monoliths (strong dark contrast or TMP extra vertical relief) rise higher
+    let contrast_boost = ((max_drop - 30.0) / 110.0).clamp(0.0, 1.0);
+    let base_peak = if has_extra_relief { 165.0 } else { 115.0 };
+    let peak_u8 = (base_peak + contrast_boost * 65.0).clamp(100.0, 235.0) as u8;
+    Some((shaped, peak_u8))
+}
+
 // TMP extra pixels on a vertical face repeat the depth at its foot. The
 // depth byte is a draw-order value, not a displacement in world coordinates.
 fn tmp_relief(tile: &TileImage) -> Option<[u8; 60]> {
@@ -189,6 +367,10 @@ impl TileAtlas {
         self.reef_heights.get(&key)
     }
 
+    pub(crate) fn boulder_heights(&self, key: TileKey) -> Option<&([u8; 49], u8)> {
+        self.boulder_heights.get(&key)
+    }
+
     /// Look up UV and rendering data for a tile. Returns None if not in the atlas.
     pub fn get_uv(&self, key: TileKey) -> Option<TileUV> {
         self.uv_map.get(&key).copied()
@@ -225,6 +407,7 @@ pub fn build_atlas(
             uv_map: LookupMap::default(),
             relief: LookupMap::default(),
             reef_heights: LookupMap::default(),
+            boulder_heights: LookupMap::default(),
         };
     }
 
@@ -270,6 +453,7 @@ pub fn build_atlas(
 
     let mut relief = LookupMap::default();
     let mut reef_heights = LookupMap::default();
+    let mut boulder_heights = LookupMap::default();
     for placed in &plan.placements {
         let [px, py] = placed.origin;
         let key = sorted_keys[placed.index];
@@ -282,11 +466,16 @@ pub fn build_atlas(
         }
         blit_tile(&mut rgba, atlas_width, px, py, tile);
         blit_depth(&mut depth_buf, atlas_width, px, py, tile);
-        if let Some(columns) = tmp_relief(tile) {
+        let has_extra_relief = if let Some(columns) = tmp_relief(tile) {
             relief.insert(key, columns);
-        }
+            true
+        } else {
+            false
+        };
         if let Some(rh) = tmp_reef_heights(tile) {
             reef_heights.insert(key, rh);
+        } else if let Some(bh) = tmp_boulder_heights(tile, has_extra_relief) {
+            boulder_heights.insert(key, bh);
         }
 
         uv_map.insert(
@@ -332,6 +521,7 @@ pub fn build_atlas(
         uv_map,
         relief,
         reef_heights,
+        boulder_heights,
     }
 }
 

@@ -24,7 +24,7 @@ struct Camera3DUniform {
     fog_info: vec4<f32>, // x = map_w, y = map_h, z = 0 off, 1 fog + bounds, -1 bounds only, w = first-person GLB pass
     sky_params: vec4<f32>, // time, style, map ambient, theater
     light_count: vec4<u32>,
-    lights: array<CombatLight,24>,
+    lights: array<CombatLight,32>,
     water_eye: vec4<f32>,
     water_params: vec4<f32>,
     waves: array<Wake,16>,
@@ -122,65 +122,77 @@ fn sky_cloud_fbm(p: vec2<f32>) -> f32 {
 }
 
 // Seamless endless outer landscape matching the adjacent map border biome (Option A).
-// Eliminates black voids and sandy drops around urban/inland maps while matching sun/moon lighting.
+// Crisp high-frequency ground detail matches playable map terrain under both shaders ON & OFF,
+// with ZERO giant blurry haze and ZERO fake night white blocks!
 fn outer_horizon_land(far_pos: vec3<f32>, dist_plane: f32, biome_rgb: vec3<f32>, mc_on: bool) -> vec3<f32> {
     let p = far_pos.xz;
     let is_snow = cam.sky_params.w == 1.0;
     let is_desert = cam.sky_params.w == 2.0;
     let is_urban = cam.sky_params.w == 3.0;
     let is_lunar = cam.sky_params.w == 4.0;
-    let detail_fade = 1.0 - smoothstep(26.0, 145.0, dist_plane);
+    let close_detail = 1.0 - smoothstep(14.0, 68.0, dist_plane);
+    let mid_detail = 1.0 - smoothstep(32.0, 175.0, dist_plane);
 
-    // Broad natural rolling countryside / dunes / outskirts variation (never flat uniform color)
-    let macro_n = sky_fbm(p * 0.055 + vec2<f32>(3.1, -5.7));
-    let mid_n = sky_fbm(p * 0.22 + vec2<f32>(-4.2, 7.9));
-    let fine_n = sky_noise(p * 1.15 + vec2<f32>(1.7, 2.3));
+    // Multi-scale crisp ground grain matching RA2 tile resolution up close & rolling terrain afar
+    let macro_n = sky_fbm(p * 0.08 + vec2<f32>(3.1, -5.7));
+    let clump_n = sky_fbm(p * 0.48 + vec2<f32>(-4.2, 7.9));
+    let turf_n = sky_fbm(p * 2.65 + vec2<f32>(1.7, 2.3));
+    let blade_n = sky_noise(p * 11.5 + vec2<f32>(6.4, -3.8));
+    let fine_n = sky_noise(p * 24.0 - vec2<f32>(2.1, 8.3));
 
-    var albedo = biome_rgb * (0.88 + 0.24 * macro_n + (mid_n - 0.5) * 0.14 * detail_fade + (fine_n - 0.5) * 0.08 * detail_fade);
-    var night_city_emit = vec3<f32>(0.0);
+    var albedo = biome_rgb * (
+        0.84
+        + 0.28 * macro_n
+        + (clump_n - 0.5) * 0.22 * mid_detail
+        + (turf_n - 0.5) * 0.26 * close_detail
+        + (blade_n - 0.5) * 0.18 * close_detail
+        + (fine_n - 0.5) * 0.10 * close_detail
+    );
 
     if is_urban {
-        // Realistic weathered urban outskirts: muted asphalt/concrete + subtle park grass patches
-        // & faint distant night city lights (zero cartoonish grid blocks!).
-        let sub_n = sky_fbm(p * 0.11 + vec2<f32>(-6.3, 4.1));
-        let park_w = smoothstep(0.56, 0.78, sub_n);
-        let park_col = vec3<f32>(0.34, 0.43, 0.28) * (0.86 + 0.28 * mid_n);
-        let pave_col = mix(biome_rgb * 0.94, vec3<f32>(0.42, 0.43, 0.45), 0.30)
-            * (0.90 + 0.18 * mid_n + (fine_n - 0.5) * 0.10 * detail_fade);
-        let urban_col = mix(pave_col, park_col, park_w * 0.55);
-        albedo = mix(albedo, urban_col, 0.52 * (0.40 + 0.60 * detail_fade));
-        if mc_on {
-            let night_w = clamp((1.0 - cam.mc_sky.y) * 0.9 + cam.mc_sky.z * 0.35, 0.0, 1.0);
-            if night_w > 0.05 {
-                let win_grid = sky_hash(floor(p * 0.85));
-                let lit_win = step(0.945, win_grid) * (1.0 - park_w);
-                let warm_c = mix(vec3<f32>(1.0, 0.78, 0.42), vec3<f32>(0.68, 0.86, 1.0), fract(win_grid * 19.3));
-                night_city_emit = warm_c * lit_win * 0.36 * night_w * (0.35 + 0.65 * detail_fade);
-            }
-        }
+        // Crisp natural urban park grass + earthy soil & weathered pavement patches (ZERO glowing white blocks!)
+        let soil_w = smoothstep(0.54, 0.78, clump_n) * (0.45 + 0.55 * close_detail);
+        let park_grass = vec3<f32>(0.34, 0.44, 0.22) * (0.78 + 0.44 * turf_n + (blade_n - 0.5) * 0.22 * close_detail);
+        let earth_soil = vec3<f32>(0.48, 0.41, 0.30) * (0.84 + 0.30 * blade_n);
+        let paved = vec3<f32>(0.42, 0.43, 0.44) * (0.88 + 0.20 * fine_n);
+        let is_pave = smoothstep(0.56, 0.76, macro_n);
+        let natural_u = mix(mix(park_grass, earth_soil, soil_w * 0.65), paved, is_pave * 0.55);
+        albedo = mix(albedo, natural_u, 0.52);
     } else if is_desert {
-        let dune = sin(dot(p, vec2<f32>(0.28, 0.19)) + macro_n * 3.2) * 0.07 * detail_fade;
-        albedo *= 1.0 + dune;
+        let ripple = sin(dot(p, vec2<f32>(4.6, 3.1)) + clump_n * 3.0) * 0.08 * close_detail;
+        let dune = sin(dot(p, vec2<f32>(0.26, 0.18)) + macro_n * 3.0) * 0.08 * mid_detail;
+        albedo *= 1.0 + dune + ripple;
     } else if is_snow {
-        let drift = (macro_n - 0.5) * 0.14;
+        let drift = (macro_n - 0.5) * 0.16 + (turf_n - 0.5) * 0.10 * close_detail;
         albedo = clamp(albedo + vec3<f32>(drift * 0.85, drift * 0.92, drift), vec3<f32>(0.0), vec3<f32>(1.0));
     } else if !is_lunar {
-        // Temperate: soft rolling meadows & distant forest/field patches
-        let field_patch = smoothstep(0.38, 0.68, sky_fbm(p * 0.032 + vec2<f32>(8.4, -2.1)));
-        albedo = mix(albedo * vec3<f32>(0.92, 0.98, 0.88), albedo * vec3<f32>(1.05, 0.99, 0.84), field_patch * 0.45);
+        // Temperate: crisp meadow grass + warm ochre dirt patches matching interior RA2 grass tiles
+        let dirt_w = smoothstep(0.58, 0.80, clump_n) * 0.55;
+        let warm_dirt = vec3<f32>(0.54, 0.46, 0.31) * (0.82 + 0.34 * blade_n);
+        let lush_turf = albedo * vec3<f32>(0.90, 1.04, 0.84);
+        albedo = mix(lush_turf, warm_dirt, dirt_w);
     }
     albedo = clamp(albedo, vec3<f32>(0.04), vec3<f32>(0.96));
 
-    // Analytical gentle rolling hill normal for real directional sun/moon lighting
-    let eps = 0.85;
-    let h0 = sky_fbm(p * 0.065 + vec2<f32>(3.1, -5.7));
-    let hx = sky_fbm((p + vec2<f32>(eps, 0.0)) * 0.065 + vec2<f32>(3.1, -5.7));
-    let hz = sky_fbm((p + vec2<f32>(0.0, eps)) * 0.065 + vec2<f32>(3.1, -5.7));
-    let slope_scale = select(0.55, 0.22, is_urban) * (0.28 + 0.72 * detail_fade);
-    let ln = normalize(vec3<f32>((h0 - hx) * slope_scale / eps, 1.0, (h0 - hz) * slope_scale / eps));
+    // Crisp multi-scale analytical terrain normal (macro hills + close grass/soil relief)
+    let eps_m = 0.65;
+    let h0 = sky_fbm(p * 0.09 + vec2<f32>(3.1, -5.7));
+    let hx = sky_fbm((p + vec2<f32>(eps_m, 0.0)) * 0.09 + vec2<f32>(3.1, -5.7));
+    let hz = sky_fbm((p + vec2<f32>(0.0, eps_m)) * 0.09 + vec2<f32>(3.1, -5.7));
+    let eps_f = 0.09;
+    let f0 = sky_fbm(p * 2.65 + vec2<f32>(1.7, 2.3));
+    let fx = sky_fbm((p + vec2<f32>(eps_f, 0.0)) * 2.65 + vec2<f32>(1.7, 2.3));
+    let fz = sky_fbm((p + vec2<f32>(0.0, eps_f)) * 2.65 + vec2<f32>(1.7, 2.3));
+    let slope_m = select(0.58, 0.28, is_urban) * (0.30 + 0.70 * mid_detail);
+    let slope_f = 0.14 * close_detail;
+    let ln = normalize(vec3<f32>(
+        (h0 - hx) * slope_m / eps_m + (f0 - fx) * slope_f / eps_f,
+        1.0,
+        (h0 - hz) * slope_m / eps_m + (f0 - fz) * slope_f / eps_f,
+    ));
 
     if mc_on {
-        return mc_relight(albedo, far_pos, ln, 0.0, 0.04, 20.0, true, 2u) + night_city_emit;
+        return mc_relight(albedo, far_pos, ln, 0.0, 0.05, 24.0, true, 2u);
     }
     return shade_surface_style(albedo, ln, cam.params.x, cam.params.y, true);
 }
@@ -701,8 +713,11 @@ fn mc_relight(
     return clamp(col, vec3<f32>(0.0), vec3<f32>(2.4));
 }
 
-// Selective dusk/night self-luminous accents on RA2 windows, energy cores, and beacons
-// (never alters neutral concrete, steel armor, or foliage).
+// Selective dusk/night self-luminous accents:
+//   1. Subtle tactical faction-color self-glow on team-painted units/buildings (easy IFF at dusk & night!)
+//   2. Warm/cool building window lights on vertical facades
+//   3. Electric-cyan (Tesla/Chrono/Prism) & Cherenkov emerald-green (Nuclear Reactor) energy cores
+//      emitting directly from real 3D model geometry (no crude floating glow orbs!).
 fn mc_night_emissive(
     encoded: vec3<f32>,
     world_pos: vec3<f32>,
@@ -713,25 +728,38 @@ fn mc_night_emissive(
     if cam.mc_fx.w <= 0.5 {
         return vec3<f32>(0.0);
     }
-    let night_w = clamp((1.0 - cam.mc_sky.y) * 0.92 + cam.mc_sky.z * 0.42, 0.0, 1.0);
-    if night_w <= 0.05 {
+    let night_w = clamp((1.0 - cam.mc_sky.y) * 0.92 + cam.mc_sky.z * 0.55, 0.0, 1.0);
+    if night_w <= 0.04 {
         return vec3<f32>(0.0);
     }
     var emit = vec3<f32>(0.0);
-    // 1. Glass / windows on vertical building facades glow softly warm-amber or cool-cyan at night
+    // 1. Subtle tasteful faction-color glow on team paint so units & bases stay legible at dusk/night
+    if team_pixel {
+        let sat = max(encoded.r, max(encoded.g, encoded.b)) - min(encoded.r, min(encoded.g, encoded.b));
+        let team_boost = (0.22 + 0.14 * smoothstep(0.15, 0.65, sat)) * night_w;
+        emit += encoded * team_boost;
+    }
+    // 2. Glass / windows on vertical building facades glow softly warm-amber or cool-cyan at night
     if kind == 3u && abs(n.y) < 0.78 {
         let cell_seed = sky_hash(floor(world_pos.xz * 2.5) + vec2<f32>(floor(world_pos.y * 2.2), 1.7));
         let warm = mix(vec3<f32>(1.00, 0.76, 0.40), vec3<f32>(0.52, 0.86, 1.00), smoothstep(0.55, 0.85, cell_seed));
         let lit_on = smoothstep(0.18, 0.36, cell_seed);
         emit += warm * lit_on * (0.52 * night_w);
     }
-    // 2. True electric-cyan / plasma-blue energy cores (Tesla coils, Chrono, Prism) — never yellow/red industrial paint!
+    // 3. True electric-cyan energy cores (Tesla, Chrono, Prism) & Cherenkov emerald reactor vents (NANRCT)
     if !team_pixel && kind != 1u {
         let is_energy_cyan = smoothstep(0.68, 0.88, encoded.b)
             * smoothstep(0.58, 0.82, encoded.g)
             * (1.0 - smoothstep(0.28, 0.52, encoded.r));
         if is_energy_cyan > 0.01 {
-            emit += encoded * is_energy_cyan * (0.85 * night_w);
+            emit += encoded * is_energy_cyan * (0.95 * night_w);
+        }
+        // Vivid nuclear/reactor emerald-green core vents (excludes muted natural olive foliage)
+        let is_reactor_green = smoothstep(0.68, 0.90, encoded.g)
+            * (1.0 - smoothstep(0.24, 0.44, encoded.r))
+            * (1.0 - smoothstep(0.32, 0.56, encoded.b));
+        if is_reactor_green > 0.01 {
+            emit += vec3<f32>(0.22, 1.0, 0.44) * is_reactor_green * (0.90 * night_w);
         }
     }
     return emit;
@@ -1216,7 +1244,7 @@ fn combat_light(pos: vec3<f32>, n: vec3<f32>, lit: vec3<f32>, kind: u32, fog: f3
     var energy = vec3<f32>(0.0);
     let glossy = kind == 3u || kind == 4u;
     let view = normalize(cross(cam.camera_right.xyz,cam.camera_up.xyz));
-    for (var i = 0u; i < min(24u,cam.light_count.x); i++) {
+    for (var i = 0u; i < min(32u,cam.light_count.x); i++) {
         let light = cam.lights[i];
         let line = light.end_power.xyz-light.start_radius.xyz;
         let t = clamp(dot(pos-light.start_radius.xyz,line)/max(dot(line,line),0.0001),0.0,1.0);
@@ -1430,10 +1458,10 @@ fn mc_water_surface_core(
         rgb += vec3<f32>(0.55, 0.70, 1.0) * flash * 0.36;
     }
 
-    // Subtle shore foam only near actual land coastlines (never near deep ocean borders)
-    let shore_foam = smoothstep(0.32, 0.0, shore) * (0.28 + 0.32 * sin(t * 2.2 + shore * 9.0 + w1 * 5.0));
-    let foam_amt = clamp(max(froth, shore_foam * 0.30), 0.0, 0.84);
-    let foam_col = mix(vec3<f32>(0.34, 0.44, 0.60), vec3<f32>(0.88, 0.95, 1.0), daylight);
+    // Subtle shore foam only near actual land coastlines (muted at night so shorelines never glow!)
+    let shore_foam = smoothstep(0.22, 0.0, shore) * (0.22 + 0.24 * sin(t * 2.2 + shore * 9.0 + w1 * 5.0));
+    let foam_amt = clamp(max(froth, shore_foam * 0.22), 0.0, 0.80);
+    let foam_col = mix(vec3<f32>(0.10, 0.14, 0.22), vec3<f32>(0.86, 0.94, 1.0), daylight);
     return WaterSample(mix(rgb, foam_col, foam_amt), n);
 }
 
@@ -1785,30 +1813,44 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             let c_w = cliff_mask * rel_gain;
             n = normalize(n - clamp(tang_grad * (0.30 * c_w), vec3<f32>(-0.74), vec3<f32>(0.74)));
 
-            // Authentic RA2 vertical fluted cliff palette (warm ochre/sienna sandstone pillars +
-            // deep dark vertical crevice shadows on Temperate; cool granite on Snow; red canyon on Desert)
+            // Crisp High-Res Tri-Planar Vertical Rock Cliff Finish (eliminates stretched low-res TMP pixel blocks!)
+            // Preserves theater rock palette while synthesizing fine vertical rock facets, dark fissures & grit.
             let is_snow_c = cam.sky_params.w == 1.0;
             let is_desert_c = cam.sky_params.w == 2.0;
             let is_urban_c = cam.sky_params.w == 3.0;
-            var rock_hi = vec3<f32>(0.76, 0.52, 0.28);
-            var rock_lo = vec3<f32>(0.18, 0.12, 0.08);
+            var rock_hi = vec3<f32>(0.74, 0.51, 0.29);
+            var rock_mid = vec3<f32>(0.48, 0.32, 0.18);
+            var rock_lo = vec3<f32>(0.14, 0.09, 0.06);
             if is_snow_c {
                 rock_hi = vec3<f32>(0.58, 0.62, 0.68);
-                rock_lo = vec3<f32>(0.16, 0.19, 0.24);
+                rock_mid = vec3<f32>(0.36, 0.40, 0.46);
+                rock_lo = vec3<f32>(0.13, 0.15, 0.20);
             } else if is_desert_c {
                 rock_hi = vec3<f32>(0.80, 0.54, 0.30);
-                rock_lo = vec3<f32>(0.24, 0.13, 0.07);
+                rock_mid = vec3<f32>(0.54, 0.32, 0.17);
+                rock_lo = vec3<f32>(0.20, 0.11, 0.06);
             } else if is_urban_c {
-                rock_hi = vec3<f32>(0.56, 0.52, 0.46);
-                rock_lo = vec3<f32>(0.15, 0.14, 0.13);
+                rock_hi = vec3<f32>(0.55, 0.51, 0.45);
+                rock_mid = vec3<f32>(0.35, 0.33, 0.30);
+                rock_lo = vec3<f32>(0.13, 0.12, 0.11);
             }
-            let ridge_t = clamp(hc * 1.15 + 0.52, 0.0, 1.0);
-            let vert_streak = sky_fbm(vec2<f32>((world_pos.x + world_pos.z) * 4.5, world_pos.y * 0.75));
-            let proc_rock = mix(rock_lo, rock_hi, clamp(ridge_t * (0.76 + 0.42 * vert_streak), 0.0, 1.0));
-            // Blend strongly where TMP fell back to stretched green grass, and harmoniously enhance real TMP rock!
             let grass_fallback = mc_grass_mask(rgb);
-            let rock_mix = clamp(mix(0.46, 0.90, grass_fallback) * cliff_mask, 0.0, 0.92);
-            let crevice_ao = clamp(0.68 + ridge_t * 0.52, 0.48, 1.16);
+            // Preserve cool grey granite/slate hue on boulders even in Temperate/Desert theaters
+            let cool_stone = smoothstep(0.06, -0.02, rgb.r - rgb.b) * (1.0 - grass_fallback);
+            rock_hi = mix(rock_hi, vec3<f32>(0.58, 0.61, 0.66), cool_stone);
+            rock_mid = mix(rock_mid, vec3<f32>(0.36, 0.39, 0.44), cool_stone);
+            rock_lo = mix(rock_lo, vec3<f32>(0.13, 0.15, 0.19), cool_stone);
+            let ridge_t = clamp(hc * 1.18 + 0.50, 0.0, 1.0);
+            let u_c = world_pos.x + world_pos.z;
+            let vert_streak = sky_fbm(vec2<f32>(u_c * 4.8, world_pos.y * 0.85));
+            let micro_grit = sky_noise(vec2<f32>(u_c * 22.0, world_pos.y * 14.0));
+            let fine_crack = smoothstep(0.03, 0.22, abs(sky_noise(vec2<f32>(u_c * 9.5, world_pos.y * 1.3)) * 2.0 - 1.0));
+            var proc_rock = mix(rock_lo, rock_mid, smoothstep(0.08, 0.52, ridge_t));
+            proc_rock = mix(proc_rock, rock_hi, smoothstep(0.46, 0.92, ridge_t * (0.78 + 0.38 * vert_streak)));
+            proc_rock *= (0.86 + 0.24 * micro_grit) * (0.68 + 0.32 * fine_crack);
+            // Strongly replace giant stretched TMP mosaic squares on vertical cliffs while keeping theater harmony
+            let rock_mix = clamp(mix(0.76, 0.94, grass_fallback) * cliff_mask, 0.0, 0.95);
+            let crevice_ao = clamp(0.66 + ridge_t * 0.52, 0.45, 1.15);
             rgb = mix(rgb * crevice_ao, proc_rock, rock_mix);
             terrain_spec = mix(0.05, 0.14, cliff_mask);
             terrain_shininess = mix(24.0, 38.0, cliff_mask);
@@ -1889,17 +1931,12 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     } else {
         ground = styled * (vec3<f32>(1.0) - vec3<f32>(0.32,0.29,0.23) * occlusion);
     }
-    // Sea-reef & rocky waterline finish on dry pixels inside mixed water-shore tiles (`water.x > 1.5`)
-    if cam.mc_fx.w > 0.5 && !is_water && in.water.x > 1.5 {
-        let h_above = max(in.world_y - cam.water_params.x, 0.0);
-        let wet_line = 1.0 - smoothstep(0.0, 0.14, h_above);
-        // Wet darkened rock tide-line + slight glossy water sheen on sea reefs & cliff bases
-        ground *= 1.0 - wet_line * 0.28;
-        let t_surf = cam.sky_params.x;
-        let foam_n = sky_noise(in.world_xz * 3.8 + vec2<f32>(t_surf * 0.45, -t_surf * 0.35));
-        let foam_ring = (1.0 - smoothstep(0.0, 0.055, h_above)) * smoothstep(0.32, 0.78, foam_n) * 0.48;
-        let foam_c = mix(vec3<f32>(0.34, 0.44, 0.60), vec3<f32>(0.90, 0.96, 1.0), cam.mc_sky.y);
-        ground = mix(ground, foam_c, foam_ring);
+    // Subtle wet tide-line darkening STRICTLY on elevated 3D sea-reef rocks (`world_y > water + 0.008`),
+    // NEVER across flat beach tiles (eliminates blocky polka-dot white foam halos on sandy shores!).
+    if cam.mc_fx.w > 0.5 && !is_water && in.water.x > 1.5 && in.world_y > cam.water_params.x + 0.008 {
+        let h_above = in.world_y - cam.water_params.x;
+        let wet_line = 1.0 - smoothstep(0.0, 0.12, h_above);
+        ground *= 1.0 - wet_line * 0.26;
     }
     let out_alpha = field.w;
     let lit_ground = mc_aerial_fog(world_pos, combat_light(world_pos, n, ground, select(2u, 3u, is_water), fog));
@@ -2585,26 +2622,26 @@ fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         if in.world_normal.z > 0.5 {
-            // Optical 4-point Prism / Chrono / Tesla star flare
-            let ax = exp(-abs(p.y) * 16.0) * pow(max(0.0, 1.0 - abs(p.x)), 1.4);
-            let ay = exp(-abs(p.x) * 16.0) * pow(max(0.0, 1.0 - abs(p.y)), 1.4);
-            let diag = exp(-abs(p.x + p.y) * 14.0) * exp(-abs(p.x - p.y) * 2.5) * 0.45;
-            let core = exp(-r * r * 14.0);
-            let halo = pow(max(0.0, 1.0 - r), 2.4) * 0.55;
-            let inten = clamp(core + (ax + ay) * 0.52 + diag * 0.42 + halo, 0.0, 1.4);
-            rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), clamp(core * 0.92 + (ax + ay) * 0.45, 0.0, 1.0));
-            alpha = alpha * clamp(inten, 0.0, 1.0);
+            // Optical 4-point Prism / Chrono / Tesla star flare — crisp diffraction spikes, tight core
+            let ax = exp(-abs(p.y) * 22.0) * pow(max(0.0, 1.0 - abs(p.x)), 1.6);
+            let ay = exp(-abs(p.x) * 22.0) * pow(max(0.0, 1.0 - abs(p.y)), 1.6);
+            let diag = exp(-abs(p.x + p.y) * 18.0) * exp(-abs(p.x - p.y) * 3.2) * 0.34;
+            let core = exp(-r * r * 26.0);
+            let halo = pow(max(0.0, 1.0 - r), 3.6) * 0.20;
+            let inten = clamp(core * 0.95 + (ax + ay) * 0.50 + diag * 0.38 + halo, 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), clamp(core * 0.85 + (ax + ay) * 0.42, 0.0, 1.0));
+            alpha = alpha * inten;
         } else {
-            // Firearm / tank cannon starburst muzzle flash
+            // Firearm / tank cannon starburst muzzle flash — sharp radial spikes, no bulky round blob
             let ang = atan2(p.y, p.x);
             let spikes = max(4.0, in.world_normal.y);
             let wave = 0.5 + 0.5 * cos(ang * spikes);
             let sub_wave = 0.5 + 0.5 * cos(ang * (spikes * 2.0) + 1.1);
-            let reach = 0.51 + 0.27 * pow(wave, 2.2) + 0.09 * sub_wave;
-            let petal = pow(max(0.0, 1.0 - r / max(0.25, reach)), 1.55);
-            let core = exp(-r * r * 11.5);
-            let inten = clamp(petal * 0.85 + core * 1.1, 0.0, 1.0);
-            rgb = mix(rgb, vec3<f32>(1.0, 0.98, 0.88), clamp(core * 0.90, 0.0, 1.0));
+            let reach = 0.22 + 0.52 * pow(wave, 3.0) + 0.10 * sub_wave;
+            let petal = pow(max(0.0, 1.0 - r / max(0.18, reach)), 1.95);
+            let core = exp(-r * r * 28.0);
+            let inten = clamp(petal * 0.78 + core * 0.92, 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(1.0, 0.98, 0.86), clamp(core * 0.88, 0.0, 1.0));
             alpha = alpha * inten;
         }
     } else {
@@ -2614,9 +2651,28 @@ fn fs_fx_additive(in: FxVertexOut) -> @location(0) vec4<f32> {
     if alpha < 0.01 {
         discard;
     }
-    // True HDR emission for beams, explosions & muzzle flashes when MC HDR pipeline is active
-    let hdr_boost = select(1.0, 1.85, cam.mc_fx.w > 0.5 && in.uv.y >= -8.8);
+    // Restrained HDR emission: keep beams vibrant, prevent MC bloom from inflating muzzle flashes/orbs into aiming-blocking circles
+    var hdr_boost = 1.0;
+    if cam.mc_fx.w > 0.5 && in.uv.y >= -8.8 {
+        if in.uv.y >= -1.2 {
+            hdr_boost = 1.45;
+        } else if in.uv.y >= -3.8 {
+            hdr_boost = 1.16;
+        } else if in.uv.y >= -6.2 {
+            hdr_boost = 1.32;
+        } else {
+            hdr_boost = 1.08;
+        }
+    }
     return vec4<f32>(out_scene_rgb(rgb * hdr_boost), alpha);
+}
+
+@group(1) @binding(0) var t_fx_scene_depth: texture_depth_2d;
+
+fn fx_linear_dist(ndc_xy: vec2<f32>, raw_d: f32) -> f32 {
+    let w = cam.inv_view_proj * vec4<f32>(ndc_xy, raw_d, 1.0);
+    let wp = w.xyz / max(abs(w.w), 1e-5) * sign(w.w + 1e-7);
+    return length(wp - cam.water_eye.xyz);
 }
 
 @fragment
@@ -2624,7 +2680,7 @@ fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
     if cam.water_params.y > 0.5 && in.world_y < cam.water_params.x - 0.02 {
         discard;
     }
-    // Ground contact uses the depth-tested alpha pass, before smoke.
+    // Ground contact shadows & tank tread marks use the depth-tested alpha pass, before smoke.
     if in.world_normal.z > 4.5 {
         let p = abs(in.uv);
         let corner = length(p*p);
@@ -2705,16 +2761,36 @@ fn fs_fx_soft_smoke(in: FxVertexOut) -> @location(0) vec4<f32> {
         let sun_l = normalize(vec3<f32>(sun2.x, sun2.y, 0.65));
         let ndotl = clamp(dot(hemi, sun_l) * 0.5 + 0.5, 0.0, 1.0);
         if cam.mc_fx.w > 0.5 {
-            // Directional warm sunlit top + cool shaded belly matching Parallax Incursion dust/smoke
+            // Directional warm sunlit top + cool shaded belly + subtle silver-gold rim scatter (Parallax Incursion smoke)
             let day = cam.mc_sky.y;
-            let sun_tint = cam.mc_light_col.rgb * mix(0.42, 1.18, day);
+            let twi = cam.mc_sky.z;
+            let sun_tint = cam.mc_light_col.rgb * mix(0.42, 1.22, day);
             let amb_tint = mix(vec3<f32>(0.14, 0.19, 0.32), vec3<f32>(0.42, 0.48, 0.58), day);
-            rgb = rgb * mix(amb_tint, sun_tint, smoothstep(0.15, 0.92, ndotl));
+            let rim = smoothstep(0.45, 0.95, r) * (0.20 + 0.30 * twi) * smoothstep(0.10, 0.85, ndotl);
+            rgb = rgb * mix(amb_tint, sun_tint, smoothstep(0.15, 0.92, ndotl)) + sun_tint * rim * 0.25;
         } else {
             let lit = mix(0.56, 1.12, ndotl);
             rgb = clamp(rgb * lit, vec3<f32>(0.0), vec3<f32>(1.0));
         }
         alpha = alpha * mask;
+    }
+
+    // True GPU Depth-Buffer Soft Particles: smoothly fade smoke/fire/dust where billboards
+    // intersect terrain, water, tank hulls, or buildings (ZERO hard paper-cut edges!).
+    if cam.mc_fx.w > 0.5 && cam.water_params.y < 0.5 {
+        let d_dims = textureDimensions(t_fx_scene_depth);
+        if d_dims.x > 1u && d_dims.y > 1u {
+            let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), vec2<i32>(d_dims) - vec2<i32>(1));
+            let scene_d = textureLoad(t_fx_scene_depth, px, 0);
+            if scene_d < 0.99995 {
+                let uv_s = in.clip_pos.xy / vec2<f32>(d_dims);
+                let ndc_xy = vec2<f32>(uv_s.x * 2.0 - 1.0, (1.0 - uv_s.y) * 2.0 - 1.0);
+                let scene_dist = fx_linear_dist(ndc_xy, scene_d);
+                let frag_dist = fx_linear_dist(ndc_xy, in.clip_pos.z);
+                let dz = scene_dist - frag_dist;
+                alpha *= smoothstep(0.0, 0.62, dz);
+            }
+        }
     }
 
     alpha *= effect_visibility(in.world_xz);
@@ -2737,6 +2813,12 @@ fn fs_fx_solid(in: FxVertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(srgb_decode(mist_color(in.world_xz, lit, field)), in.color.a * field.w);
 }
 
+
+// Depth-only terrain shadow caster so elevated 3D cliffs & ridges cast real 2048px sun shadows!
+@vertex
+fn vs_shadow_terrain(in: TerrainVertexIn) -> @builtin(position) vec4<f32> {
+    return cam.view_proj * vec4<f32>(in.pos, 1.0);
+}
 
 // Alpha-tested casters use the same transforms as the main view.
 @fragment

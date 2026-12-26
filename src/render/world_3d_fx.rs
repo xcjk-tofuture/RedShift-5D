@@ -177,7 +177,7 @@ const PSI_DELAY: f32 = 0.14;
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct CombatLights {
     meta: [u32; 4],
-    lights: [[[f32; 4]; 3]; 24],
+    lights: [[[f32; 4]; 3]; 32],
 }
 
 impl CombatLights {
@@ -264,6 +264,35 @@ impl Vfx3dState {
                 0.38 * power * power,
             );
         }
+        // Flickering warm firelight from active burning buildings, burning trees & fire plumes!
+        // Deduplicated within 2.5 cells so overlapping flame puffs merge into one rich bonfire glow.
+        let t_now = self.last_time_secs.unwrap_or(0.0) as f32;
+        let mut fire_clusters: Vec<Vec3> = Vec::new();
+        for puff in &self.smoke {
+            if !matches!(puff.style, SmokeStyle::Fire) || !visible(puff.pos) {
+                continue;
+            }
+            if fire_clusters.iter().any(|c| c.distance_squared(puff.pos) < 6.25) {
+                continue;
+            }
+            fire_clusters.push(puff.pos);
+            let flicker = 0.78
+                + 0.22 * (t_now * 11.5 + puff.seed * 37.0).sin()
+                + 0.10 * (t_now * 23.0 + puff.seed * 19.0).cos();
+            let life = (1.0 - puff.age / puff.duration.max(0.05)).clamp(0.0, 1.0);
+            let p = puff.pos + Vec3::Y * 0.25;
+            lights.add(
+                focus,
+                p,
+                p,
+                [1.0, 0.44, 0.10],
+                4.2,
+                0.56 * flicker * (0.45 + 0.55 * life),
+            );
+            if fire_clusters.len() >= 8 {
+                break;
+            }
+        }
     }
 }
 
@@ -316,6 +345,14 @@ pub(crate) fn push_contact_shadow(
     }
 }
 
+struct TreadMark {
+    pos: Vec3,
+    fwd_xz: [f32; 2],
+    color: [f32; 3],
+    age: f32,
+    duration: f32,
+}
+
 pub struct Vfx3dState {
     beam_tips: HashMap<[i32;3], (Vec3, f64)>,
     seen_anims: HashSet<u64>,
@@ -337,6 +374,8 @@ pub struct Vfx3dState {
     psi_pulses: Vec<PsiPulse>,
     debris: Vec<DebrisChunk>,
     smoke: Vec<SmokePuff>,
+    tread_marks: VecDeque<TreadMark>,
+    last_tread_pos: HashMap<u64, Vec3>,
     fps_shots: Vec<FpsShotEffect>,
     // Freeze the firing pose on the first visible sample. Never drag a
     // launched projectile around as the pilot turns or the gun recoils.
@@ -366,6 +405,8 @@ impl Default for Vfx3dState {
             psi_pulses: Vec::new(),
             debris: Vec::new(),
             smoke: Vec::new(),
+            tread_marks: VecDeque::new(),
+            last_tread_pos: HashMap::new(),
             fps_shots: Vec::new(),
             fps_launches: HashMap::new(),
             rng_seed: 0x5EED_3D7F_A2B1_C903,
@@ -472,6 +513,13 @@ impl Vfx3dState {
         }
         self.smoke
             .retain(|s| s.age < s.duration && s.radius > 0.012);
+
+        for tm in &mut self.tread_marks {
+            tm.age += dt;
+        }
+        while self.tread_marks.front().is_some_and(|tm| tm.age >= tm.duration) {
+            self.tread_marks.pop_front();
+        }
 
         // Delay only the cosmetic hit. Crossing the threshold also works on a slow frame.
         let mut hits = Vec::new();
@@ -595,12 +643,12 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.075,
-                    radius: 0.16 * s,
-                    jet_len: 0.28 * s,
+                    duration: 0.055,
+                    radius: 0.11 * s,
+                    jet_len: 0.22 * s,
                     color: [1.0, 0.86, 0.44],
                     roll,
-                    spikes: 5.0,
+                    spikes: 6.0,
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf);
@@ -628,9 +676,9 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.07,
-                    radius: 0.24 * s,
-                    jet_len: 0.44 * s,
+                    duration: 0.055,
+                    radius: 0.15 * s,
+                    jet_len: 0.34 * s,
                     color,
                     roll,
                     spikes: 6.0,
@@ -659,20 +707,34 @@ impl Vfx3dState {
                 }
             }
             WeaponVfxKind::TankCannon => {
-                // Heavy cannon blast: crisp starburst + directional flame jet + lightened gunsmoke cloud
+                // Heavy tank cannon blast: punchy high-energy starburst + long directional muzzle flame jet + blast light
                 let mf = MuzzleFlashBurst {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.11,
-                    radius: 0.30 * s,
-                    jet_len: 0.62 * s,
-                    color: [1.0, 0.72, 0.24],
+                    duration: 0.115,
+                    radius: 0.36 * s,
+                    jet_len: 0.96 * s,
+                    color: [1.0, 0.74, 0.24],
                     roll,
                     spikes: 6.0,
                     is_optical: false,
                 };
                 self.muzzle_flashes.push(mf);
+                // Secondary forward-shifted muzzle gas flare for dramatic heavy-caliber punch
+                let mf_jet = MuzzleFlashBurst {
+                    pos: pos + dir * (0.34 * s),
+                    dir,
+                    age: 0.0,
+                    duration: 0.085,
+                    radius: 0.26 * s,
+                    jet_len: 0.65 * s,
+                    color: [1.0, 0.88, 0.48],
+                    roll: roll + 0.52,
+                    spikes: 5.0,
+                    is_optical: false,
+                };
+                self.muzzle_flashes.push(mf_jet);
                 let side = dir.cross(Vec3::Y).normalize_or(Vec3::Z);
                 for i in 0..3 {
                     let spread = (i as f32 - 1.0) * 0.45 + (self.next_rand() - 0.5) * 0.35;
@@ -726,9 +788,9 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.10,
-                    radius: 0.28 * s,
-                    jet_len: 0.52 * s,
+                    duration: 0.075,
+                    radius: 0.19 * s,
+                    jet_len: 0.40 * s,
                     color: [1.0, 0.68, 0.20],
                     roll,
                     spikes: 5.0,
@@ -797,8 +859,8 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.18,
-                    radius: 0.48 * s,
+                    duration: 0.13,
+                    radius: 0.26 * s,
                     jet_len: 0.0,
                     color,
                     roll: 0.0,
@@ -812,8 +874,8 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.16,
-                    radius: 0.42 * s,
+                    duration: 0.12,
+                    radius: 0.24 * s,
                     jet_len: 0.0,
                     color: [0.46, 0.88, 1.0],
                     roll,
@@ -828,9 +890,9 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.16,
-                    radius: 0.40 * s,
-                    jet_len: 0.45 * s,
+                    duration: 0.12,
+                    radius: 0.22 * s,
+                    jet_len: 0.36 * s,
                     color: [1.0, 0.56, 0.16],
                     roll,
                     spikes: 4.0,
@@ -843,8 +905,8 @@ impl Vfx3dState {
                     pos,
                     dir,
                     age: 0.0,
-                    duration: 0.16,
-                    radius: 0.34 * s,
+                    duration: 0.12,
+                    radius: 0.20 * s,
                     jet_len: 0.0,
                     color,
                     roll,
@@ -1294,7 +1356,7 @@ impl Vfx3dState {
             duration,
         });
         if kind == WeaponVfxKind::Sonic { return; }
-        self.spawn_weapon_muzzle_vfx(from, dir, kind, color, 0.9);
+        self.spawn_weapon_muzzle_vfx(from, dir, kind, color, 0.65);
         if !uses_tracer(kind) {
             self.spawn_weapon_impact_vfx(to, kind, color, false);
         }
@@ -1343,6 +1405,10 @@ impl Vfx3dState {
             launch_only: true, from, to, color, kind: WeaponVfxKind::SmallArms,
             age: 0.0, duration: 0.055,
         });
+    }
+
+    pub fn has_seen_anim(&self, anim_id: u64) -> bool {
+        self.seen_anims.contains(&anim_id)
     }
 
     pub fn sync_seen_anims(&mut self, active_anim_ids: &HashSet<u64>) {
@@ -1706,6 +1772,38 @@ impl Vfx3dState {
         tip
     }
 
+    /// Stamp persistent dual-track tank/vehicle tread marks on snow, sand, or earth.
+    /// Throttled spatially (~0.38 cells per stamp) and fades smoothly over 14 seconds.
+    pub fn stamp_vehicle_tread(&mut self, entity_id: u64, pos: Vec3, fwd_xz: [f32; 2], color: [f32; 3]) {
+        if !pos.is_finite() {
+            return;
+        }
+        if let Some(&prev) = self.last_tread_pos.get(&entity_id)
+            && prev.distance_squared(pos) < 0.36 * 0.36
+        {
+            return;
+        }
+        let len = (fwd_xz[0] * fwd_xz[0] + fwd_xz[1] * fwd_xz[1]).sqrt();
+        if len < 0.01 {
+            return;
+        }
+        self.last_tread_pos.insert(entity_id, pos);
+        if self.last_tread_pos.len() > 512 {
+            self.last_tread_pos.clear();
+            self.last_tread_pos.insert(entity_id, pos);
+        }
+        if self.tread_marks.len() >= 480 {
+            self.tread_marks.pop_front();
+        }
+        self.tread_marks.push_back(TreadMark {
+            pos,
+            fwd_xz: [fwd_xz[0] / len, fwd_xz[1] / len],
+            color,
+            age: 0.0,
+            duration: 14.0,
+        });
+    }
+
     /// Emit a subtle sunlit terrain dust puff kicked up by moving ground tanks/vehicles.
     pub fn spawn_vehicle_dust(&mut self, pos: Vec3, vel: Vec3, color: [f32; 3]) {
         if !pos.is_finite() || self.smoke.len() > 260 {
@@ -1958,6 +2056,33 @@ impl Vfx3dState {
     ) {
         let cam_fwd = cam_up.cross(cam_right).normalize_or(Vec3::NEG_Z);
 
+        // 0. Persistent dual-track tank tread marks (ground-hugging decals rendered before smoke)
+        for tm in &self.tread_marks {
+            let fade = (1.0 - tm.age / tm.duration).clamp(0.0, 1.0);
+            let alpha = 0.42 * fade * fade;
+            if alpha <= 0.01 {
+                continue;
+            }
+            let fx = tm.fwd_xz[0];
+            let fz = tm.fwd_xz[1];
+            let rx = -fz;
+            let rz = fx;
+            let half_l = 0.21_f32;
+            let half_w = 0.055_f32;
+            let y = tm.pos.y + 0.014;
+            let col = [tm.color[0], tm.color[1], tm.color[2], alpha];
+            let norm = [0.0, 0.0, 5.0];
+            for side in [-0.18_f32, 0.18_f32] {
+                let cx = tm.pos.x + rx * side;
+                let cz = tm.pos.z + rz * side;
+                let v0 = FxVertex3D { pos: [cx - fx * half_l - rx * half_w, y, cz - fz * half_l - rz * half_w], normal: norm, color: col, uv: [-0.9, -0.9] };
+                let v1 = FxVertex3D { pos: [cx + fx * half_l - rx * half_w, y, cz + fz * half_l - rz * half_w], normal: norm, color: col, uv: [0.9, -0.9] };
+                let v2 = FxVertex3D { pos: [cx + fx * half_l + rx * half_w, y, cz + fz * half_l + rz * half_w], normal: norm, color: col, uv: [0.9, 0.9] };
+                let v3 = FxVertex3D { pos: [cx - fx * half_l + rx * half_w, y, cz - fz * half_l + rz * half_w], normal: norm, color: col, uv: [-0.9, 0.9] };
+                alpha_out.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+            }
+        }
+
         // 1. Solid 3D tumbling debris chunks
         for d in &self.debris {
             let t = (d.age / d.duration).clamp(0.0, 1.0);
@@ -2027,11 +2152,11 @@ impl Vfx3dState {
             }
         }
 
-        // 2b. Directional weapon muzzle flash starbursts & optical star flares (softened to preserve sightlines)
+        // 2b. Directional weapon muzzle flash starbursts & optical star flares (crisp & compact to keep sightlines clean)
         for mf in &self.muzzle_flashes {
             let t = (mf.age / mf.duration).clamp(0.0, 1.0);
-            let alpha = (1.0 - t).powf(1.8) * 0.58;
-            let r = mf.radius * (0.58 - 0.32 * t);
+            let alpha = (1.0 - t).powf(2.0) * 0.42;
+            let r = mf.radius * (0.44 - 0.24 * t);
             if mf.is_optical {
                 push_star_flare(
                     add_out,
@@ -2054,14 +2179,14 @@ impl Vfx3dState {
                     mf.spikes,
                 );
                 if mf.jet_len > 0.04 {
-                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.48 + 0.36 * (1.0 - t)));
+                    let jet_tip = mf.pos + mf.dir * (mf.jet_len * (0.44 + 0.34 * (1.0 - t)));
                     push_tapered_streak(
                         add_out,
                         jet_tip,
                         mf.pos,
                         cam_fwd,
-                        r * 0.30,
-                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.82],
+                        r * 0.26,
+                        [mf.color[0], mf.color[1], mf.color[2], alpha * 0.72],
                     );
                 }
             }
@@ -2198,8 +2323,8 @@ impl Vfx3dState {
                         [shot.color[0], shot.color[1], shot.color[2], intensity],
                     );
                     if head < 1.0 && length > 0.05 {
-                        push_glow_disc(add_out, tip, width * 1.5, cam_right, cam_up,
-                            [1.0, 0.93, 0.72, 0.42 * intensity]);
+                        push_glow_disc(add_out, tip, width * 0.85, cam_right, cam_up,
+                            [1.0, 0.93, 0.72, 0.24 * intensity]);
                     }
                 }
             }
@@ -2212,16 +2337,16 @@ impl Vfx3dState {
                 from,
                 to,
                 cam_fwd,
-                0.032,
-                [col[0], col[1], col[2], 0.76],
+                0.024,
+                [col[0], col[1], col[2], 0.68],
             );
             push_glow_disc(
                 add_out,
                 to,
-                0.065,
+                0.028,
                 cam_right,
                 cam_up,
-                [1.0, 0.96, 0.85, 0.58],
+                [1.0, 0.96, 0.85, 0.34],
             );
         }
 
