@@ -20,7 +20,7 @@ struct McPostUniform {
     shadow_tint: vec4<f32>,
     // rgb = highlight_tint
     highlight_tint: vec4<f32>,
-    // rgb = fog_color, w = depth_fog_scale
+    // rgb = fog_color, w = water_plane_y (for exact outer-ocean 3D distance fog matching)
     fog_color: vec4<f32>,
     // x = time_secs, y = weather_kind (0 clear, 1 rain, 2 storm, 3 snow), z = weather_intensity, w = lightning_flash
     weather: vec4<f32>,
@@ -130,6 +130,9 @@ fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: 
     let dr = load_depth_uv(uv + vec2<f32>(texel.x, 0.0));
     let du = load_depth_uv(uv - vec2<f32>(0.0, texel.y));
     let dd = load_depth_uv(uv + vec2<f32>(0.0, texel.y));
+    if dl >= 0.9999 || dr >= 0.9999 || du >= 0.9999 || dd >= 0.9999 {
+        return 1.0;
+    }
     let wl = reconstruct_world_pos(uv - vec2<f32>(texel.x, 0.0), dl);
     let wr = reconstruct_world_pos(uv + vec2<f32>(texel.x, 0.0), dr);
     let wu = reconstruct_world_pos(uv - vec2<f32>(0.0, texel.y), du);
@@ -318,8 +321,29 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     var col = sample_scene(in.uv);
     let raw_d = load_depth_uv(in.uv);
     let is_sky = raw_d >= 0.99992;
-    let w_pos = select(reconstruct_world_pos(in.uv, raw_d), u.eye_pos.xyz + vec3<f32>(0.0, 100.0, 0.0), is_sky);
-    let world_dist = select(length(w_pos - u.eye_pos.xyz), 999.0, is_sky);
+    var w_pos = u.eye_pos.xyz + vec3<f32>(0.0, 100.0, 0.0);
+    var world_dist = 999.0;
+    var has_fog_surface = false;
+    if !is_sky {
+        w_pos = reconstruct_world_pos(in.uv, raw_d);
+        world_dist = length(w_pos - u.eye_pos.xyz);
+        has_fog_surface = true;
+    } else {
+        // Reconstruct outer infinite ocean plane intersection so outer sea gets the EXACT SAME
+        // 3D exponential aerial perspective fog as playable map water (zero inside/outside fog seam!).
+        let p_near = reconstruct_world_pos(in.uv, 0.1);
+        let p_far = reconstruct_world_pos(in.uv, 0.9);
+        let ray = normalize(p_far - p_near);
+        if ray.y < -0.002 {
+            let plane_y = u.fog_color.w;
+            let dist_plane = (plane_y - u.eye_pos.y) / ray.y;
+            if dist_plane > 0.0 && dist_plane < 950.0 {
+                w_pos = u.eye_pos.xyz + ray * dist_plane;
+                world_dist = dist_plane;
+                has_fog_surface = true;
+            }
+        }
+    }
 
     // 1. Real Screen-Space Contact Ambient Occlusion (grounds buildings, tanks, trees, cliffs)
     // (Anti-aliasing + AMD CAS adaptive sharpening now run cleanly in Pass 4 after tonemap!)
@@ -374,14 +398,15 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 4. True 3D World-Distance Exponential Aerial Perspective Fog (NEVER blurs close buildings!)
+    // 4. True 3D World-Distance Exponential Aerial Perspective Fog
+    // Applied identically to BOTH playable terrain/water AND outer infinite ocean!
     let fog_dens = u.atmos.x;
-    if fog_dens > 0.002 && !is_sky {
+    if fog_dens > 0.002 && has_fog_surface {
         let fog_start = 15.0;
         let eff_dist = max(world_dist - fog_start, 0.0);
         let height_atten = exp(-max(w_pos.y - 0.5, 0.0) * 0.14);
         let weather_boost = 1.0 + twilight * 0.42 + u.celestial.w * 0.85;
-        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.088 * weather_boost)) * height_atten, 0.0, 0.78);
+        let haze = clamp((1.0 - exp(-eff_dist * fog_dens * 0.088 * weather_boost)) * height_atten, 0.0, 0.82);
         // Subtle warm Mie sun scatter into distant aerial haze (always linearize CPU sRGB fog_color)
         let sun_scatter = exp(-length(u.sun.xy - in.uv) * 2.2) * sun_vis * (0.18 + twilight * 0.40);
         let fog_rgb = pow(max(u.fog_color.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)) + glow_tint * sun_scatter * 0.22;

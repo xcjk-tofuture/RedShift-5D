@@ -4159,6 +4159,7 @@ impl World3DRenderer {
                 Mat4::from_cols_array_2d(&camera.view_proj),
                 Mat4::from_cols_array_2d(&camera.inv_view_proj),
                 camera.water.eye,
+                scene.water.params[0],
                 camera.sun_dir,
                 camera.sky_params[0],
                 camera.mc_env[3],
@@ -8006,6 +8007,130 @@ mod tests {
             let px = gpu.finish(enc, &[read], size).remove(0);
             image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("12_island_coastline.png")).unwrap();
             eprintln!("Saved {}", out_dir.join("12_island_coastline.png").display());
+
+            // Render 45-degree diamond WATER border close-up (exact repro of user's screenshot!)
+            let mut diam_fog = vec![0u8; 32 * 32 * 4];
+            for z in 0..32usize {
+                for x in 0..32usize {
+                    // Rotated 45-degree diamond edge right across the water zone (z < 16)
+                    let inside = (x as i32 - 16).abs() + (z as i32 - 16).abs() <= 14;
+                    let at = (z * 32 + x) * 4;
+                    let v = u8::from(inside) * 255;
+                    diam_fog[at..at + 4].copy_from_slice(&[255, 255, v, v]);
+                }
+            }
+            feather_playfield(&mut diam_fog, 32);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &renderer.fog_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &diam_fog,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: Some(32) },
+                wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            );
+            // Night/Dusk angled view right over the 45-deg water border (tests fog & wave continuity!)
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Night);
+                env.weather = McWeatherKind::Clear;
+                env.weather_intensity = 0.0;
+            }
+            let w_env = renderer.mc_env().clone();
+            let w_cel = w_env.compute_celestial(&base_day);
+            let w_eye = Vec3::new(22.0, 5.4, 15.0);
+            let w_target = Vec3::new(22.0, 0.0, 5.5);
+            let w_view = Mat4::look_at_rh(w_eye, w_target, Vec3::Y);
+            let w_vp = Mat4::perspective_rh(48f32.to_radians(), 16. / 9., 0.1, 160.) * w_view;
+            let w_inv = w_view.inverse();
+            let mut w_cam = Camera3DUniform {
+                view_proj: w_vp.to_cols_array_2d(),
+                inv_view_proj: w_vp.inverse().to_cols_array_2d(),
+                camera_right: [w_inv.x_axis.x, w_inv.x_axis.y, w_inv.x_axis.z, 0.],
+                camera_up: [w_inv.y_axis.x, w_inv.y_axis.y, w_inv.y_axis.z, 0.],
+                sun_dir: w_cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., -1., 0.],
+                sky_params: [1.1, 6., w_cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [w_env.time_of_day_hours, w_cel.daylight, w_cel.twilight, base_day.style_id()],
+                mc_sun_pos: [w_cel.true_sun_dir[0], w_cel.true_sun_dir[1], w_cel.true_sun_dir[2], w_cel.sun_elevation],
+                mc_light_col: [w_cel.key_light_rgb[0], w_cel.key_light_rgb[1], w_cel.key_light_rgb[2], w_cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, w_env.puddle_strength, 0.],
+                mc_wonders: [0.0, w_env.milkyway_strength, 0.0, w_env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+            };
+            w_cam.water.eye = w_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &w_cam, (Vec3::new(20.0, 0., 9.0), 22.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("13_diamond_water_seam_check.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("13_diamond_water_seam_check.png").display());
+
+            // Render Day close-up of steep cliff rock normal-map & ramp slope lighting
+            {
+                let env = renderer.mc_env_mut();
+                env.set_phase(McTimePhase::Day);
+                env.terrain_relief = 0.85;
+            }
+            let c_env = renderer.mc_env().clone();
+            let c_cel = c_env.compute_celestial(&base_day);
+            let c_eye = Vec3::new(12.2, 2.8, 22.8);
+            let c_target = Vec3::new(6.8, 0.8, 20.5);
+            let c_view = Mat4::look_at_rh(c_eye, c_target, Vec3::Y);
+            let c_vp = Mat4::perspective_rh(46f32.to_radians(), 16. / 9., 0.1, 120.) * c_view;
+            let c_inv = c_view.inverse();
+            let mut c_cam = Camera3DUniform {
+                view_proj: c_vp.to_cols_array_2d(),
+                inv_view_proj: c_vp.inverse().to_cols_array_2d(),
+                camera_right: [c_inv.x_axis.x, c_inv.x_axis.y, c_inv.x_axis.z, 0.],
+                camera_up: [c_inv.y_axis.x, c_inv.y_axis.y, c_inv.y_axis.z, 0.],
+                sun_dir: c_cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: [32., 32., 0., 0.],
+                sky_params: [1.1, 6., c_cel.sky_ambient, 0.],
+                combat: Default::default(),
+                water: Default::default(),
+                mc_env: [base_day.cloud_density, base_day.water_reflect_boost, base_day.foliage_wind, 0.],
+                mc_fx: [0., 0., 0., 1.],
+                mc_sky: [c_env.time_of_day_hours, c_cel.daylight, c_cel.twilight, base_day.style_id()],
+                mc_sun_pos: [c_cel.true_sun_dir[0], c_cel.true_sun_dir[1], c_cel.true_sun_dir[2], c_cel.sun_elevation],
+                mc_light_col: [c_cel.key_light_rgb[0], c_cel.key_light_rgb[1], c_cel.key_light_rgb[2], c_cel.key_light_strength],
+                mc_fog: [base_day.fog_density, 1.0, c_env.puddle_strength, 0.],
+                mc_wonders: [0.0, c_env.milkyway_strength, 0.0, c_env.terrain_relief],
+                mc_water: [base_day.water_wave_freq, base_day.water_wave_amp, base_day.water_wave_speed, base_day.water_caustics],
+                mc_atmos: [base_day.cloud_height, base_day.cloud_speed, base_day.star_brightness, base_day.night_brightness],
+            };
+            c_cam.water.eye = c_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &color.create_view(&Default::default()),
+                &depth.create_view(&Default::default()),
+                [0, 0, size[0], size[1]],
+                &c_cam, (Vec3::new(9.0, 0., 21.0), 18.),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &color);
+            let px = gpu.finish(enc, &[read], size).remove(0);
+            image::RgbaImage::from_raw(size[0], size[1], px).unwrap().save(out_dir.join("14_cliff_normal_closeup.png")).unwrap();
+            eprintln!("Saved {}", out_dir.join("14_cliff_normal_closeup.png").display());
         }
         let day_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Day, 0.65, false);
         let night_ref = render_cfg(&mut renderer, &base_day, McTimePhase::Night, 0.65, false);

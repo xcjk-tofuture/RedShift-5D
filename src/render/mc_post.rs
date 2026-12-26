@@ -336,6 +336,7 @@ impl McPostProcessor {
         view_proj: Mat4,
         inv_view_proj: Mat4,
         eye_pos: [f32; 4],
+        water_level: f32,
         sun_dir: [f32; 4],
         time_secs: f32,
         weather_kind: f32,
@@ -407,7 +408,7 @@ impl McPostProcessor {
             atmos: [pack.fog_density, pack.vignette_strength, pack.sharpen_strength, pack.sun_glow],
             shadow_tint: [pack.shadow_tint[0], pack.shadow_tint[1], pack.shadow_tint[2], 0.0],
             highlight_tint: [mc_light_col[0], mc_light_col[1], mc_light_col[2], mc_light_col[3]],
-            fog_color: [fog_tint[0], fog_tint[1], fog_tint[2], 1.0],
+            fog_color: [fog_tint[0], fog_tint[1], fog_tint[2], water_level],
             weather: [
                 time_secs,
                 weather_kind,
