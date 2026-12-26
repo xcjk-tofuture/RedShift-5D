@@ -949,18 +949,18 @@ pub(crate) fn draw(
     // Header bar
     let header_mid = layout.btn_close.y + layout.btn_close.h * 0.5;
     text(
-        "光影设置中心",
+        "光影设置中心（Beta）",
         layout.panel.x + layout.pad,
         header_mid,
-        220.0 * unit,
+        240.0 * unit,
         0.64,
         plain,
     );
     text(
         "F8 开关 · Shift+F8 切包 · 修改实时生效（无需确认）",
-        layout.panel.x + layout.pad + 148.0 * unit,
+        layout.panel.x + layout.pad + 206.0 * unit,
         header_mid,
-        layout.btn_reload.x - layout.panel.x - 170.0 * unit,
+        layout.btn_reload.x - layout.panel.x - 228.0 * unit,
         0.44,
         muted,
     );
