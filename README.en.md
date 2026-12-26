@@ -7,7 +7,7 @@
 > [Game and model rights, credits and removal requests](NOTICE.md#rights)
 
 <p align="center"><strong>Command an army from the tactical map. Step into the fight as one of its soldiers.</strong></p>
-<p align="center">Windows x64　·　1.0.3　·　Single-player / LAN / Internet　·　Rust</p>
+<p align="center">Windows x64　·　1.1.0　·　Single-player / LAN / Internet　·　Rust</p>
 <p align="center"><a href="README.md">简体中文</a>　·　<strong>English</strong>　·　<a href="#start">Quick start</a>　·　<a href="#coop">Multiplayer</a>　·　<a href="#architecture">Architecture</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">Models ↗</a></p>
 
 ---
@@ -40,9 +40,9 @@ For example, take control of a tank while a teammate manages the base. Drive aro
 
 ### If you have a Windows test build
 
-1. Extract `RedShift-5D-1.0.3-win64-player.zip` to its own folder. Keep `languages`, `config.toml` and the license files alongside the executable.
+1. The all-in-one package (`RedShift-5D-1.1.0-win64-full.zip`) bundles the client, 3D assets and starter shaderpacks; for the client-only package (`RedShift-5D-1.1.0-win64-player.zip`), extract it to its own folder and keep `languages`, `config.toml` and the license files alongside the executable.
 2. Edit `config.toml`. Point `ra2_dir` at the directory containing `ra2.mix` and `ra2md.mix`. If you have a 3D pack, set `assets_3d_dir` to the **parent** of `assets_3d` and `assets_3d_parts`. Relative paths resolve from the configuration file.
-3. Run `RedShift-5D.exe` and start a skirmish. Try **F3** to change views, then **V** to take direct control.
+3. Run `RedShift-5D.exe` and start a skirmish. Try **F3** to change views, **V** to take direct control, and **F8** to configure 3D shaderpacks (Beta).
 
 ```toml
 [paths]
@@ -62,7 +62,9 @@ You can omit `assets_3d_dir` if you have no external models. New Windows setting
 | Context | Key | Action |
 | --- | --- | --- |
 | Battlefield | **F3** / **F5** | Switch 2D and 3D views / switch first and third person |
-| Unit control | **V** / **E** or middle mouse | Take or release control / switch to the highlighted candidate |
+| Unit control | **V** / **E** or middle mouse | Take or release control / switch unit (including 3rd-person control of armed defense structures) |
+| 3D shaders (Beta) | **F8** | Import and switch Minecraft shaderpacks, quality profiles, time of day and weather |
+| Pilot settings | **ESC** | Choose among 5 vehicle control modes, camera sensitivity and saved profiles |
 | 3D camera | **~** above Tab | Toggle camera lock and cursor release |
 | Ghost view | **Space** / **C** | Rise / descend |
 | Driving | **W S** / **A D** | Hold W to turn and drive toward the reticle, S to reverse along the hull / steer manually |
@@ -77,6 +79,7 @@ The Boomer picks torpedoes or cruise missiles by target. The Chrono Commando can
 
 Choose LAN or Internet under Multiplayer. Internet play supports guests and registered accounts. The host selects a mode from the drop-down when creating a room.
 
+- **Mid-join & live role swap** let new players join matches already in progress via state snapshots, switch between RTS / AI / FPS seats mid-match, migrate hosts, and track combat on dual RTS/FPS scoreboards with a live kill feed.
 - **FPS seats** can use **F3** to move and attack from the tactical map. Production, repairs, sales and superweapons stay with the commander. Returning to an Internet campaign room after scoring requires the updated lobby service.
 - **Two players** can split command and unit control. Take the RTS seat and have your teammate choose Join FPS beneath it. Both players can also take FPS seats and let the computer command.
 - **Team battles** have one command seat per faction. FPS seats inherit that faction’s country. Players can move directly between teams. Alliances apply to factions.
@@ -112,7 +115,7 @@ Orange arrows carry input and orders. Blue arrows carry rules and assets. Green 
 | [Input](src/app/input/) · [UI](src/ui/) | View switching, possession, lobby seats and shortcuts |
 | [World simulation](src/sim/world/) · [AI command](src/sim/world/player_rts.rs) | Unit behavior, production, combat and campaign decisions |
 | [Match runtime](src/app/match_runtime/) · [Presentation](src/app/presentation/) | Supply simulation frame data to the interface and scene |
-| [3D renderer](src/render/world_3d.rs) · [3D view](src/app/presentation/render/view_3d.rs) | Load models, assemble parts, place cameras and draw combat effects |
+| [3D renderer](src/render/world_3d.rs) · [Shaderpacks](src/render/mc_shaderpack.rs) · [3D view](src/app/presentation/render/view_3d.rs) | Load models and shaderpacks, assemble parts, place cameras, volumetric skies/water and combat effects |
 | [Assets](src/assets/) · [Rules](src/rules/) · [Maps](src/map/) | Read original data, terrain, object definitions and missions |
 | [Networking](src/net/) · [Player control](src/sim/world/network_crew.rs) · [Services](services/) | Negotiate rooms, assign control, synchronize commands and relay traffic |
 

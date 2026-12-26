@@ -8,7 +8,7 @@
 > [原作与模型权利、署名及侵权反馈](NOTICE.md#rights)
 
 <p align="center"><strong>在战术地图上指挥一支部队，下一秒就能从其中一名士兵的视角参战。</strong></p>
-<p align="center">Windows x64　·　1.0.3　·　单人 / 局域网 / 互联网　·　Rust</p>
+<p align="center">Windows x64　·　1.1.0　·　单人 / 局域网 / 互联网　·　Rust</p>
 <p align="center"><strong>简体中文</strong>　·　<a href="README.en.md">English</a>　·　<a href="#start">快速开始</a>　·　<a href="#coop">联机协作</a>　·　<a href="#architecture">系统架构</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">模型库 ↗</a></p>
 
 ---
@@ -41,9 +41,9 @@
 
 ### 已有 Windows 测试包
 
-1. 将 `RedShift-5D-1.0.3-win64-player.zip` 解压到独立目录。保留程序旁的 `languages`、`config.toml` 和许可文件。
+1. 完整整合包（`RedShift-5D-1.1.0-win64-full.zip`）已内置客户端、3D 模型与常用光影包，解压至原版游戏目录即可；如使用纯客户端包（`RedShift-5D-1.1.0-win64-player.zip`），请解压到独立目录并保留 `languages`、`config.toml` 和许可文件。
 2. 打开 `config.toml`，将 `ra2_dir` 指向包含 `ra2.mix` 和 `ra2md.mix` 的游戏目录。已有完整三维包时，将 `assets_3d_dir` 指向包含 `assets_3d` 和 `assets_3d_parts` 的父目录。相对路径以配置文件为基准。
-3. 启动 `RedShift-5D.exe`，先进入一局遭遇战。按 **F3** 检查视角切换，再按 **V** 体验单位直控。
+3. 启动 `RedShift-5D.exe`，先进入一局遭遇战。按 **F3** 检查视角切换，按 **V** 体验单位直控，按 **F8** 可开启或切换 3D 光影包（Beta）。
 
 ```toml
 [paths]
@@ -63,7 +63,9 @@ profile = "yr"
 | 场景 | 按键 | 功能 |
 | --- | --- | --- |
 | 查看战场 | **F3** / **F5** | 切换二维与三维 / 切换第一与第三人称 |
-| 接管单位 | **V** / **E** 或中键 | 接管或脱离 / 切换到当前候选单位 |
+| 接管单位 | **V** / **E** 或中键 | 接管或脱离 / 切换单位（含带武器基地防御建筑第三人称直控） |
+| 3D 光影（Beta） | **F8** | 导入并切换 Minecraft 真实光影包、画质档位、昼夜与雨雪天气 |
+| 驾驶员设置 | **ESC** | 调整 5 种载具操控模式、视角灵敏度与动态模糊/景深相关体验 |
 | 三维镜头 | **~**（Tab 上方） | 切换镜头锁定和释放鼠标 |
 | 灵魂视角 | **空格** / **C** | 上升 / 下降 |
 | 载具直控 | **W S** / **A D** | 按住 W 向准星方向转弯前进，S 沿车身倒车 / 手动左右转向 |
@@ -78,6 +80,7 @@ profile = "yr"
 
 在「多人游戏」选择「局域网」或「互联网」。互联网支持访客和注册账号。房主创建游戏时从下拉框选择模式。
 
+- **中途加入与局内换位**　支持对局开局后直接中途加入（Mid-Join），通过实时状态快照秒同步战场并接管单位参战；局内可随时在 RTS / AI / FPS 席位之间切换，支持房主离场迁移、真人击杀播报与双视角计分板。
 - **FPS 席位**　按 **F3** 打开战术地图，可移动和攻击。生产、维修、出售与超级武器由运营方控制。战役结算后可返回原房间，公网房间需要大厅服务同步更新。
 - **两人搭档**　一个人坐 RTS 运营席，另一个人点该席下的「加入 FPS」。也可以两人都选 FPS，将运营交给电脑。
 - **组队对战**　先选择运营席，再选择该阵营下的 FPS 子席。FPS 玩家跟随运营方的国家。可以直接换队。联盟关系在阵营之间设置。
@@ -113,7 +116,7 @@ profile = "yr"
 | [输入](src/app/input/) · [交互界面](src/ui/) | 处理镜头切换、接管、房间席位和快捷指令 |
 | [世界模拟](src/sim/world/) · [电脑运营](src/sim/world/player_rts.rs) | 推进单位行为、资源生产、战斗与任务决策 |
 | [对局运行时](src/app/match_runtime/) · [表现层](src/app/presentation/) | 从模拟状态取得帧数据，交给界面和场景渲染 |
-| [三维渲染](src/render/world_3d.rs) · [三维视图](src/app/presentation/render/view_3d.rs) | 解析模型、组装部件、计算视角和战场特效 |
+| [三维渲染](src/render/world_3d.rs) · [光影管线](src/render/mc_shaderpack.rs) · [三维视图](src/app/presentation/render/view_3d.rs) | 解析模型与光影包、组装部件、计算视角、体积云水体与战场特效 |
 | [资源](src/assets/) · [规则](src/rules/) · [地图](src/map/) | 读取原版文件、地形、对象定义和任务数据 |
 | [网络](src/net/) · [联机直控](src/sim/world/network_crew.rs) · [服务端](services/) | 房间协商、控制权、指令同步和中继 |
 
