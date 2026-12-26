@@ -50,6 +50,10 @@ mod frame_effects;
 #[cfg(all(test, tests_sim_world_c_o))]
 mod fps_occupancy_tests;
 mod network_crew;
+pub use network_crew::{
+    CrewHouseSummary, FpsHumanKillNotice, FpsPlayerStats, FpsScoreEntry, LiveCrewHouseReport,
+    LocalCrewRole, MAX_FPS_SEATS_PER_HOUSE,
+};
 pub(crate) mod fps_network_input;
 pub mod fps_specials_a;
 pub mod fps_specials_b;
@@ -643,7 +647,7 @@ fn fps_sonic_intersection(
     Some((along - reach).max(0.0))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PassengerMuzzle {
     pub id: u64,
     pub infantry_type: InternedId,
@@ -658,7 +662,7 @@ const INFANTRY_ROUND_SPEED: f32 = 4.4;
 
 /// Selected IFV loadout at launch. The hull can change gunners or disappear
 /// before a projectile hits, so presentation must not look up the current seat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GunnerShot {
     Rifle, Sniper, Virus, Missile, Flak, Tesla, Radiation, Chrono, Repair, Laser, Psychic, Heavy,
 }
@@ -699,7 +703,7 @@ impl GunnerShot {
 }
 
 /// Live 3D projectile fired in standalone FPS mode (unhashed, non-serialized).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FpsBullet {
     /// Presentation only. Offset from the trigger's active barrel. Passengers
     /// and non-gun attacks must retain their own world coordinates.
@@ -757,11 +761,45 @@ pub struct FpsBullet {
     pub proximity_fuse: f32,
 }
 
+mod glam_vec3_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(v: &glam::Vec3, s: S) -> Result<S::Ok, S::Error> {
+        v.to_array().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<glam::Vec3, D::Error> {
+        <[f32; 3]>::deserialize(d).map(glam::Vec3::from_array)
+    }
+}
+
+/// Deterministic multiplayer `#[serde(skip)]` fields bundled into mid-join
+/// snapshots without altering single-player `GameSnapshot`'s traced layout.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct MultiplayerMidJoinSimState {
+    crew: network_crew::NetworkCrew,
+    network_drivers: fps_network_input::NetworkDrivers,
+    fps_possessed_peers: std::collections::BTreeMap<i8, u64>,
+    fps_bullets: Vec<FpsBullet>,
+    fps_salvos: Vec<FpsSalvo>,
+    fps_parked_reloads: BTreeMap<u64, u32>,
+    fps_drive_options: FpsDriveOptions,
+    fps_rof_percent: u16,
+    fps_range_percent: u16,
+    fps_magnet_falling: Vec<u64>,
+    fps_magnet_casters: BTreeMap<u64, u64>,
+    fps_sov_yuri_state: fps_units_sov_yuri::FpsSovYuriModeState,
+    fps_passenger_cooldowns: BTreeMap<u64, u16>,
+    main_rng: SimRng,
+    post_load_particle_system_constructed: bool,
+}
+
 /// The second pair of a four-round FPS salvo stays off the map until it
 /// actually leaves the IFV rack. A single reload covers both pairs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct FpsSalvo {
     delay: u8,
+    #[serde(with = "glam_vec3_serde")]
     center: glam::Vec3,
     facing: u16,
     rounds: [FpsBullet; 2],
@@ -964,7 +1002,7 @@ pub struct FpsHudTelemetry {
 }
 
 /// Active FPS aircraft Return-To-Base flight and per-round pad reload cooldown (`R`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FpsAircraftRtbState {
     pub aircraft_id: u64,
     pub airfield_id: u64,
@@ -1032,7 +1070,7 @@ pub struct FpsInteractResult {
 
 /// Local direct-control settings. They come from the player's profile, never
 /// from save files, replay records or a remote pilot's input.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct FpsDriveOptions {
     damage_percent: u16,
     speed_percent: u16,
@@ -1055,7 +1093,7 @@ impl Default for FpsDriveOptions {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum HullSteering {
     FollowOnForward,
     Manual,
@@ -1118,6 +1156,12 @@ pub struct Simulation {
     /// Pending network possession notifications `(sender_index, entity_id)` for HUD toasts.
     #[serde(skip)]
     pub(crate) pending_fps_possess_notices: Vec<(i8, Option<u64>)>,
+    /// Pending mid-join admission notifications `(sender_index)` for top-right HUD toasts.
+    #[serde(skip)]
+    pub(crate) pending_mid_join_notices: Vec<i8>,
+    /// Pending human-vs-human FPS kill notices for special broadcast & top-right kill feed.
+    #[serde(skip)]
+    pub(crate) pending_fps_human_kill_notices: Vec<FpsHumanKillNotice>,
     /// Direct FPS velocity & aim heading `(vx_cells_per_tick, vz_cells_per_tick, aim_facing_u16)`
     /// driven straight by WASD + mouselook without A* pathfinding (unhashed, non-serialized).
     #[serde(skip)]
@@ -2173,6 +2217,16 @@ impl Simulation {
     }
 
     fn pilot_drive_options(&self) -> FpsDriveOptions {
+        if let Some(opts) = self.network_hero_settings() {
+            return FpsDriveOptions {
+                damage_percent: opts.damage_percent.clamp(25, 500),
+                speed_percent: opts.speed_percent.clamp(50, 300),
+                reduction_percent: opts.armor_percent.min(90),
+                turn_percent: 100,
+                headshot_percent: opts.headshot_percent.clamp(100, 500),
+                steering: HullSteering::Directional,
+            };
+        }
         if !self.network_crew_active() && self.session.game_mode().is_single_player() {
             self.fps_drive_options
         } else {
@@ -2218,7 +2272,7 @@ impl Simulation {
 
     fn clear_fps_magnet_wave_for(&mut self, caster_id: u64) {
         if let Some(wid) = self.active_wave_links.remove(&caster_id) {
-            let _ = self.unregister_logic_object(wid);
+            let _ = self.unregister_non_entity_object(wid);
             self.waves.remove(wid);
         }
     }
@@ -2318,9 +2372,119 @@ impl Simulation {
         }
     }
 
+    /// Clear the local unsubmitted OutList (used when a mid-joiner restores a
+    /// donor's snapshot so donor's unsubmitted commands never leak into the joiner).
+    pub(crate) fn clear_local_commands(&mut self) {
+        self.local_commands.clear();
+    }
+
+    /// Clear transient, host-local, non-hashed FPS/UI state after restoring a
+    /// multiplayer mid-join snapshot.
+    pub(crate) fn sanitize_local_state_after_mid_join_restore(&mut self) {
+        self.clear_local_commands();
+        self.fps_controlled_entity = None;
+        self.fps_recent_target = None;
+        self.fps_viewer_house = None;
+        self.fps_direct_move = None;
+        self.fps_moved_hull = None;
+        self.fps_firing_held = false;
+        self.fps_force_fire_held = false;
+        self.fps_impact_events.clear();
+        self.fps_impact_seq = 0;
+        self.fps_damage_taken_events.clear();
+        self.fps_damage_taken_seq = 0;
+        self.fps_fire_cooldown_ticks = 0;
+        self.fps_pending_infantry_fire = None;
+        self.fps_air_landed = false;
+        self.fps_aircraft_rtb = None;
+        self.fps_aim_world_hint = None;
+        self.fps_fire_feedback = None;
+        self.fps_miner_auto_return = None;
+        self.fps_magnet_beam = None;
+        self.fps_magnet_held = None;
+        self.fps_magnet_cooldown = 0;
+        self.fps_entity_local_bounds.clear();
+        self.fps_open_topped_last_aim = None;
+        self.pending_fps_possess_notices.clear();
+        self.pending_mid_join_notices.clear();
+        self.pending_fps_human_kill_notices.clear();
+        self.departed_senders.clear();
+        self.executed_exit_owner = None;
+        self.quit_requested = false;
+        self.frame_command_admissions.clear();
+        self.crew.clear_local_role_changed();
+    }
+
+    /// Capture a deep copy of all deterministic multiplayer `#[serde(skip)]` fields.
+    pub(crate) fn capture_multiplayer_mid_join_state(&self) -> MultiplayerMidJoinSimState {
+        MultiplayerMidJoinSimState {
+            crew: self.crew.clone(),
+            network_drivers: self.network_drivers.clone(),
+            fps_possessed_peers: self.fps_possessed_peers.clone(),
+            fps_bullets: self.fps_bullets.clone(),
+            fps_salvos: self.fps_salvos.clone(),
+            fps_parked_reloads: self.fps_parked_reloads.clone(),
+            fps_drive_options: self.fps_drive_options,
+            fps_rof_percent: self.fps_rof_percent,
+            fps_range_percent: self.fps_range_percent,
+            fps_magnet_falling: self.fps_magnet_falling.clone(),
+            fps_magnet_casters: self.fps_magnet_casters.clone(),
+            fps_sov_yuri_state: self.fps_sov_yuri_state.clone(),
+            fps_passenger_cooldowns: self.fps_passenger_cooldowns.clone(),
+            main_rng: self.main_rng.clone(),
+            post_load_particle_system_constructed: self
+                .post_load_particle_system_constructed
+                .is_constructed(),
+        }
+    }
+
+    /// Install restored deterministic multiplayer `#[serde(skip)]` fields.
+    pub(crate) fn install_multiplayer_mid_join_state(&mut self, state: MultiplayerMidJoinSimState) {
+        self.crew = state.crew;
+        self.network_drivers = state.network_drivers;
+        self.fps_possessed_peers = state.fps_possessed_peers;
+        self.fps_bullets = state.fps_bullets;
+        self.fps_salvos = state.fps_salvos;
+        self.fps_parked_reloads = state.fps_parked_reloads;
+        self.fps_drive_options = state.fps_drive_options;
+        self.fps_rof_percent = state.fps_rof_percent;
+        self.fps_range_percent = state.fps_range_percent;
+        self.fps_magnet_falling = state.fps_magnet_falling;
+        self.fps_magnet_casters = state.fps_magnet_casters;
+        self.fps_sov_yuri_state = state.fps_sov_yuri_state;
+        self.fps_passenger_cooldowns = state.fps_passenger_cooldowns;
+        self.main_rng = state.main_rng;
+        self.post_load_particle_system_constructed =
+            crate::sim::ore_twinkle::PostLoadGasCloud::from_constructed(
+                state.post_load_particle_system_constructed,
+            );
+    }
+
+    pub(crate) fn crew_contains_source(&self, source: i8) -> bool {
+        self.crew.has_seat(source)
+    }
+
     /// Drain synchronized FPS possession notices `(sender_index, entity_id)` for HUD chat/banner output.
     pub fn take_fps_possess_notices(&mut self) -> Vec<(i8, Option<u64>)> {
         std::mem::take(&mut self.pending_fps_possess_notices)
+    }
+
+    pub fn has_mid_join_notices(&self) -> bool {
+        !self.pending_mid_join_notices.is_empty()
+    }
+
+    /// Drain synchronized mid-join admission notices `(sender_index)` for HUD toasts.
+    pub fn take_mid_join_notices(&mut self) -> Vec<i8> {
+        std::mem::take(&mut self.pending_mid_join_notices)
+    }
+
+    pub fn has_fps_human_kill_notices(&self) -> bool {
+        !self.pending_fps_human_kill_notices.is_empty()
+    }
+
+    /// Drain synchronized human-vs-human FPS kill notices for special broadcast & kill feed.
+    pub fn take_fps_human_kill_notices(&mut self) -> Vec<FpsHumanKillNotice> {
+        std::mem::take(&mut self.pending_fps_human_kill_notices)
     }
 
     /// Active FPS possessions `(optional sender index, entity_id)` without

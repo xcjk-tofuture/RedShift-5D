@@ -360,4 +360,27 @@ impl MatchSession {
             _ => false,
         }
     }
+
+    pub(crate) fn record_mid_join_name(&mut self, relay_source: u8, name: String) {
+        let Some(sim_sender) =
+            crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(relay_source)
+        else {
+            return;
+        };
+        let clean: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(network) = self.network.as_mut() {
+            network.mid_join_names.insert(sim_sender, clean);
+        }
+    }
+
+    pub(crate) fn mid_join_player_name(&self, sim_sender: i8) -> Option<&str> {
+        self.network
+            .as_ref()?
+            .mid_join_names
+            .get(&sim_sender)
+            .map(String::as_str)
+    }
 }

@@ -88,10 +88,16 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|service| service.transport.as_ref())
         .ok_or_else(|| anyhow::anyhow!("LAN startup transport is already owned by a match"))?;
+    let mid_join_source = state
+        .match_state
+        .lan_service
+        .as_ref()
+        .and_then(|service| service.online_mid_join_source);
     let (local_house, seed, connections) = gameplay_connections(
         &state.match_state.session,
         sim,
         startup_transport.retry_timing(),
+        mid_join_source.is_some(),
     )?;
     let host_house = if state.match_state.session.host() {
         local_house
@@ -242,6 +248,12 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
         sim.network_command_queues()
             .configure_sequenced_clock(clock.tick_hz);
     }
+    if let Some(relay_source) = mid_join_source {
+        let sim_sender =
+            crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(relay_source)
+                .ok_or_else(|| anyhow::anyhow!("invalid mid-join source index"))?;
+        sim.set_pending_mid_join_source(Some(sim_sender));
+    }
     let publisher = sim.network_timing_host_house();
     let agreement = crate::net::live_commands::StartupAgreement::new(
         full_houses,
@@ -314,10 +326,16 @@ pub(crate) fn install_gameplay(state: &mut AppState) -> anyhow::Result<()> {
     }
     // LAN5DD2DF/5DD49F is independent of game speed. WOL794F6F uses
     // the same agreed timing owner; the manifest binds that initial cadence.
+    let live_local_house = if let Some(relay_source) = mid_join_source {
+        crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(relay_source)
+            .ok_or_else(|| anyhow::anyhow!("invalid mid-join source index"))?
+    } else {
+        local_house
+    };
     let mut live = crate::net::live_commands::LiveCommandSession::new(
         agreement,
         transport,
-        local_house,
+        live_local_house,
         seed,
         rate,
         mode,

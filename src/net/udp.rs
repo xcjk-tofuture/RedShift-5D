@@ -48,8 +48,9 @@ use vera20k_relay_protocol::{
     HOP_READINESS_TIMEOUT_MS, LEAVE_ATTEMPTS, LEAVE_INTERVAL_MS, RelayError, ServerEvent,
 };
 pub use vera20k_relay_protocol::{
-    CertificatePacing, MAX_PEERS as RELAY_MAX_PEERS, OrderingCertificate, Ticket as RelayTicket,
-    WatchTicket as RelayWatchTicket, peer_endpoint as relay_peer_endpoint,
+    CertificatePacing, MAX_PEERS as RELAY_MAX_PEERS, MID_JOIN_ROLE_UNITS_ONLY, MidJoinCertificate,
+    OrderingCertificate, Ticket as RelayTicket, WatchTicket as RelayWatchTicket,
+    peer_endpoint as relay_peer_endpoint,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -802,6 +803,28 @@ impl LanUdpTransport {
         Ok(())
     }
 
+    /// HTTPS mid-join admission supplies a lobby-signed `VMJ1` certificate binding
+    /// `(source, house, UnitsOnly)` alongside the expanded ordering certificate.
+    pub fn set_mid_join_certificate(&mut self, certificate: Vec<u8>) -> io::Result<()> {
+        let parsed = vera20k_relay_protocol::MidJoinCertificate::parse(&certificate)
+            .map_err(relay_io_error)?;
+        let mut io = self.lock();
+        let route =
+            active_relay(&mut io.relay).ok_or_else(|| io::Error::other("no relay route"))?;
+        if route.session.source() != parsed.source {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mid-join certificate source differs from relay ticket",
+            ));
+        }
+        route.mid_join_certificate = Some(certificate);
+        Ok(())
+    }
+
+    pub fn mid_join_certificate(&self) -> Option<Vec<u8>> {
+        self.lock().relay.as_ref()?.mid_join_certificate.clone()
+    }
+
     /// A federated match's lobby relay roster, carried in every admission of
     /// this route. Set it before the pump answers the first challenge.
     pub fn set_federation_roster(&mut self, roster: &[u8]) -> io::Result<()> {
@@ -815,9 +838,17 @@ impl LanUdpTransport {
         self.lock().relay.as_ref()?.ordering_certificate.clone()
     }
 
-    /// READY_REQUEST, resent by the caller until the start (spec §6.0).
+    /// READY_REQUEST (or MID_JOIN_REQUEST for a mid-match joiner), resent until started.
     pub fn configure_ordering(&mut self, agreement: [u8; 32]) -> io::Result<()> {
         self.send_ordering(|route, now_ms| {
+            if let Some(mid_join) = route.mid_join_certificate.as_ref() {
+                return route.session.mid_join_ordering_at(
+                    mid_join,
+                    agreement,
+                    now_ms,
+                    &mut route.encoded,
+                );
+            }
             let cert = route
                 .ordering_certificate
                 .as_ref()
@@ -1148,6 +1179,7 @@ struct RelayRoute {
     heard: Option<u32>,
     peer_probes: Option<Vec<PeerProbe>>,
     ordering_certificate: Option<Vec<u8>>,
+    mid_join_certificate: Option<Vec<u8>>,
     // Dropped excess packets are recovered from the immutable stream cursor.
     // This bounds worker memory even while the UI/simulation thread is paused.
     ordering_inbox: VecDeque<ReceivedOrderEvent>,
@@ -1396,6 +1428,7 @@ impl UdpIo {
             heard: None,
             peer_probes: None,
             ordering_certificate: None,
+            mid_join_certificate: None,
             ordering_inbox: VecDeque::new(),
             clock: if self.precise_relay_clock {
                 RelayClock::Precise(Instant::now())

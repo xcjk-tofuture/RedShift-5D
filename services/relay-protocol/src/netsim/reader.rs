@@ -34,6 +34,12 @@ pub enum Record {
         frame: u32,
         sample_frame: u32,
     },
+    Join {
+        frame: u32,
+        source: u8,
+        house: u8,
+        role: u8,
+    },
 }
 
 impl Record {
@@ -88,6 +94,21 @@ impl Record {
                 Self::Desync {
                     frame,
                     sample_frame,
+                },
+            ),
+            OrderEntry::Join {
+                sequence,
+                frame,
+                source,
+                house,
+                role,
+            } => (
+                sequence,
+                Self::Join {
+                    frame,
+                    source,
+                    house,
+                    role,
                 },
             ),
         }

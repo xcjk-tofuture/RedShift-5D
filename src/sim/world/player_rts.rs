@@ -99,7 +99,7 @@ const MAX_ATTACK_OBJECTIVES: usize = 32;
 /// A following unit re-issues its move once the escorted unit moves this far.
 const FOLLOW_REISSUE_CELLS: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RtsTarget {
     Entity(u64),
     Cell { rx: u16, ry: u16 },
@@ -113,7 +113,7 @@ pub enum RtsTarget {
 /// - [`RtsAiTier::Pro`] (专业 / 冰天王级): high-APM cadence, full squad focus fire
 ///   with overkill prevention, wounded disengage rotation, long-range & anti-MC
 ///   kiting, Kirov bomb dodge, Magnetron lift-drop crush, full Engineer steals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum RtsAiTier {
     Novice,
     Standard,
@@ -167,7 +167,7 @@ impl RtsAiTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RtsDirective {
     /// Alt+1: 正常 — AI 自主发展、常规留守与分波进攻。
     Normal,
@@ -202,7 +202,7 @@ pub fn player_rts_zone_radii(directive: RtsDirective) -> Option<(f32, f32)> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum AttackMode {
     /// Normal: stage a small strike group before pushing exposed enemy targets.
     Hunt { launched: bool, target: Option<u64> },
@@ -212,7 +212,7 @@ enum AttackMode {
     Planned { launched: bool, target: Option<u64> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum ReserveMode {
     /// ActiveDefense: intercept anything inside the widened alert ring, then
     /// hold the approach chokes.
@@ -223,7 +223,7 @@ enum ReserveMode {
     RallyForce(Option<u64>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum IssuedTask {
     Evacuate,
     RetreatHarvester,
@@ -243,7 +243,7 @@ enum IssuedTask {
     Rally,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct IssuedOrder {
     task: IssuedTask,
     objective: Option<u64>,
@@ -304,7 +304,7 @@ pub(crate) struct RtsEconomySupportPoint {
     pub needs_escort: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct PlayerRts {
     owner: InternedId,
     /// Campaign quick orders leave the base and support units under manual control.
@@ -392,6 +392,15 @@ impl PlayerRts {
             AiDifficulty::Hard => RtsAiTier::Pro,
         };
         Self::new(owner, false, tier, 0)
+    }
+
+    pub(super) fn difficulty(&self) -> crate::skirmish_launch::AiDifficulty {
+        use crate::skirmish_launch::AiDifficulty;
+        match self.tier {
+            RtsAiTier::Novice => AiDifficulty::Easy,
+            RtsAiTier::Standard => AiDifficulty::Normal,
+            RtsAiTier::Pro => AiDifficulty::Hard,
+        }
     }
 
     fn new(owner: InternedId, tactical_only: bool, tier: RtsAiTier, next_visit: u64) -> Self {

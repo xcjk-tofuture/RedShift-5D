@@ -253,6 +253,43 @@ impl StartupHandshake {
         })
     }
 
+    /// A mid-match FPS joiner uses the relay's `MID_JOIN_REQUEST` handshake
+    /// (`SequencedSession`) rather than the legacy P2P hello/ready barrier.
+    /// Its own `local_house` is outside the initial startup roster, while
+    /// `peers` holds every original participant of `agreement`.
+    pub(super) fn new_mid_join(
+        agreement: StartupAgreement,
+        peers: impl IntoIterator<Item = i8>,
+        seed: u32,
+        rate: NonZeroU32,
+    ) -> Result<Self, StartupError> {
+        let mut connected = 0u32;
+        for house in peers {
+            let source = agreement
+                .row_for_house(house)
+                .ok_or(StartupError::InvalidAdmission)?;
+            if connected & (1u32 << source) != 0 {
+                return Err(StartupError::InvalidAdmission);
+            }
+            connected |= 1u32 << source;
+        }
+        if connected != agreement.active
+            || agreement.seed != seed
+            || u32::from(agreement.send_rate) != rate.get()
+        {
+            return Err(StartupError::InvalidAdmission);
+        }
+        Ok(Self {
+            agreement,
+            local_row: 0,
+            hello_sent: true,
+            ready_sent: true,
+            hello: connected,
+            ready: connected,
+            phase: Phase::Released,
+        })
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.phase == Phase::Pending
     }

@@ -188,7 +188,7 @@ pub(crate) fn render_lan_lobby(
                                     .and_then(|service| service.stock_game_title(state, game.id))
                                 {
                                     Some(mission) => yellow(format!("[战役模式] {mission} · {title}")),
-                                    None => yellow(format!("[精简模式] {title}")),
+                                    None => yellow(format!("[经典模式] {title}")),
                                 }
                             }
                         }

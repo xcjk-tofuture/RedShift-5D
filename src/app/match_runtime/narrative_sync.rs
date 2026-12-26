@@ -240,9 +240,14 @@ impl SkipBallot {
     }
 }
 
+fn skips_narrative_playback(state: &AppState) -> bool {
+    state.match_state.session.local_connection_watches()
+        || crate::app::lan_service::is_mid_join(state)
+}
+
 pub(crate) fn radar_vote_active(state: &AppState) -> bool {
     state.match_state.match_presentation.narrative_sync.radar_vote()
-        && !state.match_state.session.local_connection_watches()
+        && !skips_narrative_playback(state)
 }
 
 pub(crate) fn radar_notice(state: &AppState) -> Option<String> {
@@ -265,7 +270,7 @@ pub(crate) fn radar_notice(state: &AppState) -> Option<String> {
 
 pub(crate) fn request_skip(state: &mut AppState) {
     if (!owns_fullscreen(state) && !radar_vote_active(state))
-        || state.match_state.session.local_connection_watches()
+        || skips_narrative_playback(state)
     {
         return;
     }
@@ -281,7 +286,7 @@ pub(crate) fn request_skip(state: &mut AppState) {
 /// The host is the only publisher. Each press is identified by the admitted
 /// transport endpoint, never by a player id supplied in the vote.
 pub(crate) fn skip_status(state: &AppState) -> Option<(usize, usize, bool)> {
-    if !owns_fullscreen(state) || state.match_state.session.local_connection_watches() {
+    if !owns_fullscreen(state) || skips_narrative_playback(state) {
         return None;
     }
     let sync = &state.match_state.match_presentation.narrative_sync;
@@ -391,8 +396,12 @@ fn poll_skip(state: &mut AppState, now: u64) {
 }
 
 fn queue_opening_clips(state: &mut AppState) {
+    let mid_join = crate::app::lan_service::is_mid_join(state);
     let sync = &mut state.match_state.match_presentation.narrative_sync;
     if std::mem::replace(&mut sync.opening_queued, true) {
+        return;
+    }
+    if mid_join {
         return;
     }
     // StartScenario683AB0 falls back to Brief if Intro is unresolved.
@@ -456,7 +465,7 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
             sent_ready: false,
             release_batch: None,
         });
-        if !session.local_connection_watches()
+        if !skips_narrative_playback(state)
             && let Some(live) = state.match_state.live_network.as_mut()
         {
             live.set_narrative_hold(Some(if session.host() {
@@ -486,9 +495,9 @@ pub(crate) fn service(state: &mut AppState, wall_ms: u64) {
             scenario_pause::apply_service(state, ScenarioServiceInput::StepChronoScreen);
         }
     }
-    if state.match_state.session.local_connection_watches() {
-        // A viewer projects the same services at this boundary, while the
-        // ordered stream supplies the live relay hold and resume markers.
+    if skips_narrative_playback(state) {
+        // A viewer or mid-joiner projects the same services at this boundary,
+        // without blocking on stale intro/cutscene playback or skip votes.
         if !chrono {
             release(state, wall_ms);
         }

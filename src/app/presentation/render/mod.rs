@@ -48,7 +48,7 @@ mod status_gpu_tests;
 #[cfg(all(test, tests_app_presentation_render))]
 mod target_laser_gpu_tests;
 mod view_3d;
-pub(crate) use view_3d::prewarm_3d_scene_for_match;
+pub(crate) use view_3d::{prewarm_3d_scene_for_match, wall_clock_secs};
 mod view_3d_bridges;
 mod view_3d_hud;
 mod ai_order_hud;
@@ -1248,8 +1248,13 @@ fn upload_to_gpu(
 
     // GScreenClass_DrawText's Phobos build description, the tactical view's
     // top-right identity box; empty outside Phobos builds.
-    let (build_text_fill, build_text_text) =
+    let (mut build_text_fill, mut build_text_text) =
         crate::app::presentation::build_text::build_instances(state);
+    // Top-right player join/leave/disconnect toasts (drawn across 2D, zoomed & 3D).
+    let (toast_fill, toast_text) =
+        crate::app::presentation::presence_toast::build_instances(state);
+    build_text_fill.extend(toast_fill);
+    build_text_text.extend(toast_text);
     state.renderer.bit_font.set_raster(frame_raster);
     let [
         message_fill,

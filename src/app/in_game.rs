@@ -652,12 +652,23 @@ impl App {
             return;
         }
         // Remote EXIT senders run DestroyConnection first (0x0064C9B1).
+        crate::app::match_runtime::network_match::drain_mid_join_notices(state);
+        crate::app::match_runtime::network_match::drain_fps_human_kill_notices(state);
         crate::app::match_runtime::network_match::drain_departures(state);
         crate::app::match_runtime::network_match::post_speed_changes(state);
         crate::app::match_runtime::network_match::post_pause_changes(state);
         crate::app::match_runtime::network_match::post_connection_changes(state);
         crate::app::match_runtime::network_match::post_caught_up(state);
         crate::app::match_runtime::network_match::post_fps_possess_changes(state);
+        crate::app::match_runtime::network_match::sync_local_crew_role_change(state);
+        if state.match_state.session_mode().is_network()
+            && !state.match_state.input.camera_3d.enabled
+        {
+            crate::app::input::camera_3d::sync_network_camera_state(
+                state,
+                wall_ms as f64 / 1000.0,
+            );
+        }
         let local_owner = crate::app::input::commands::preferred_local_owner(state);
         let local_owner_id = local_owner.as_deref().and_then(|owner| {
             state
@@ -769,6 +780,9 @@ impl App {
         if !eligible {
             return None;
         }
+        // Capture per-player deterministic FPS scoreboard before simulation teardown.
+        state.frontend.last_match_fps_scores =
+            crate::app::input::diplomacy::resolve_fps_score_rows(state);
         // The page numbers itself from this counter, and the natural exit
         // increments before it builds the model.
         state.frontend.finished_game_count = state.frontend.finished_game_count.saturating_add(1);

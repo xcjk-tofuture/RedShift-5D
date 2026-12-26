@@ -345,6 +345,20 @@ impl ClientSession {
         self.configure_ordering(certificate, agreement, out)
     }
 
+    /// MID_JOIN_REQUEST (request 6) at `now_ms`: lobby-signed `MidJoinCertificate`
+    /// (`VMJ1`) + initial world `agreement`, admitting a late FPS player into a
+    /// running match and sealing `JOIN_EVENT` into the next frame.
+    pub fn mid_join_ordering_at(
+        &mut self,
+        mid_join_certificate: &[u8],
+        agreement: [u8; 32],
+        now_ms: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), RelayError> {
+        self.clock_ms = now_ms;
+        self.mid_join_ordering(mid_join_certificate, agreement, out)
+    }
+
     /// PULL (request 2) of the records from `next_seq` at `now_ms`, for the
     /// cases that pull directly (spec §7.7): before the start, while
     /// RESTORING, and catching up. Gap repair during play goes through

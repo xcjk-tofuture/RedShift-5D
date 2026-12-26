@@ -215,6 +215,12 @@ pub(crate) fn install_world_presentation(
         .match_presentation
         .super_timer_dock
         .reset();
+    state.match_state.match_presentation.presence_toasts.clear();
+    state
+        .match_state
+        .match_presentation
+        .toasted_mid_joins
+        .clear();
     sync_in_game_options_speed_from_sim(state);
 
     state.match_state.match_presentation.tile_atlas = assets.tile_atlas;
@@ -570,15 +576,19 @@ pub(crate) fn finish_fresh_scenario_read(state: &mut AppState, mut result: init:
         .scenario
         .basic
         .resolve_retained_destinations(&state.match_state.map_basic);
-    let action_movie = result.scenario.startup.campaign().and_then(|startup| {
-        // Start_Scenario683D9C tests its DL argument before the movie.
-        if !startup.plays_action_movie() {
-            return None;
-        }
-        let name = result.scenario.basic.action.as_deref()?;
-        let movies = state.process_assets.native_rules()?.movies();
-        movies.name(movies.find_index(name)).map(str::to_owned)
-    });
+    let action_movie = if crate::app::lan_service::is_mid_join(state) {
+        None
+    } else {
+        result.scenario.startup.campaign().and_then(|startup| {
+            // Start_Scenario683D9C tests its DL argument before the movie.
+            if !startup.plays_action_movie() {
+                return None;
+            }
+            let name = result.scenario.basic.action.as_deref()?;
+            let movies = state.process_assets.native_rules()?.movies();
+            movies.name(movies.find_index(name)).map(str::to_owned)
+        })
+    };
     if let Some(movie) = action_movie {
         if let Some(manager) = result.asset_manager.take() {
             state.process_assets.return_from_loading(manager);
@@ -812,6 +822,10 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
     state.match_state.input.queued_order_mode = render::OrderMode::Move;
     state.match_state.match_audio.reset_for_new_match();
     state.match_state.sandbox_full_visibility = result.scenario.sandbox_full_visibility;
+    state.match_state.mid_join_snapshot_wait_started = None;
+    state.match_state.mid_join_sync_curtain_started = None;
+    state.match_state.mid_join_snapshot_settled = false;
+    state.match_state.last_reported_crew_digest = None;
 
     // `Start_Scenario @ 0x00683AB0` after `Read_Scenario`: `[Basic] Theme`
     // resolves through `From_Name` (`0x004758F0`); -1 -> `Stop(fade=1)` of the
@@ -957,6 +971,11 @@ pub(crate) fn apply_map_load_result(state: &mut AppState, result: init::MapLoadR
             }
             crate::app::input::control_modes::apply_campaign_default_mode(state);
             crate::app::presentation::render::prewarm_3d_scene_for_match(state);
+            if crate::app::lan_service::is_mid_join(state) {
+                state.match_state.mid_join_sync_curtain_started =
+                    Some(crate::util::time::Instant::now());
+                crate::app::shell_wol::request_fresh_mid_join_snapshot(state);
+            }
             crate::app::match_runtime::network_match::post_network_match_welcome(state);
             log::info!("Transitioned to InGame after scenario installation");
         }

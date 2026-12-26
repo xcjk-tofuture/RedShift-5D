@@ -960,6 +960,10 @@ pub struct ScenarioSession {
     /// source) controls, when players share Houses. Empty otherwise: every
     /// sender is then its House index, as in gamemd. Launch installs it once.
     shared_house_sources: Vec<u8>,
+    /// VERA mid-match join: dynamically admitted command senders (sender -> House index).
+    /// Mutated exclusively at deterministic frame `F` boundaries via `JOIN`.
+    #[serde(default)]
+    dynamic_house_sources: BTreeMap<i8, u8>,
     /// Source-specific command authority admitted by the scenario launch.
     control_authority: ControlAuthority,
     /// This process's House and command source, outside the shared hash.
@@ -1120,6 +1124,10 @@ pub(crate) struct LocalViewIdentity {
     /// while its world keeps the House it last followed. Local identity, like
     /// the current House, outside the shared hash.
     pub(crate) observer_sidebar: bool,
+    /// VERA mid-match join: local sender ID awaiting its own `JOIN` frame `F`
+    /// while replaying the match journal from seq 1. Local-only, never hashed.
+    #[serde(default)]
+    pub(crate) pending_mid_join_source: Option<i8>,
 }
 
 impl ScenarioSession {
@@ -1636,6 +1644,89 @@ impl ScenarioSession {
         Ok(())
     }
 
+    pub(crate) fn admit_mid_join_source(
+        &mut self,
+        houses: &Houses,
+        source: i8,
+        house: u8,
+    ) -> Result<(), ControlGrantError> {
+        if !self.execution_topology().is_lockstep() {
+            return Err(ControlGrantError::NotLockstep);
+        }
+        if source < 0 {
+            return Err(ControlGrantError::InvalidSource(source));
+        }
+        let target = usize::from(house);
+        if target >= houses.len() {
+            return Err(ControlGrantError::InvalidHouse(house));
+        }
+        self.dynamic_house_sources.insert(source, house);
+        self.control_authority
+            .set_primary_scope_override(source, ControlScope::UnitsOnly);
+        if let Some(timing) = self.network_command_timing.as_mut() {
+            timing.admit_source(source);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_source_primary_scope(
+        &mut self,
+        source: i8,
+        scope: Option<ControlScope>,
+    ) {
+        match scope {
+            Some(scope) => self
+                .control_authority
+                .set_primary_scope_override(source, scope),
+            None => self.control_authority.clear_primary_scope_override(source),
+        }
+    }
+
+    pub(crate) fn set_pending_mid_join_source(&mut self, source: Option<i8>) {
+        self.view.pending_mid_join_source = source;
+    }
+
+    pub(crate) fn pending_mid_join_source(&self) -> Option<i8> {
+        self.view.pending_mid_join_source
+    }
+
+    pub(crate) fn complete_local_mid_join(&mut self, source: i8, owner: InternedId) -> bool {
+        if self.view.pending_mid_join_source != Some(source) {
+            return false;
+        }
+        self.view.pending_mid_join_source = None;
+        self.view.watching = false;
+        self.view.observer_sidebar = false;
+        self.view.shared_house_source = Some(source);
+        self.view.current_house = Some(owner);
+        true
+    }
+
+    pub(crate) fn set_mid_join_local_view(
+        &mut self,
+        current_house: Option<InternedId>,
+        shared_house_source: Option<i8>,
+        pending_mid_join_source: Option<i8>,
+    ) {
+        self.view.watching = false;
+        self.view.observer_sidebar = false;
+        self.view.current_house = current_house;
+        self.view.shared_house_source = shared_house_source;
+        self.view.pending_mid_join_source = pending_mid_join_source;
+    }
+
+    pub(crate) fn dynamic_house_sources(&self) -> &BTreeMap<i8, u8> {
+        &self.dynamic_house_sources
+    }
+
+    pub(crate) fn has_dynamic_house_sources(&self) -> bool {
+        !self.dynamic_house_sources.is_empty()
+    }
+
+    pub(crate) fn control_authority(&self) -> &ControlAuthority {
+        &self.control_authority
+    }
+
     /// A save retains the admitted grants, but it cannot bypass the source
     /// roster and stable House-slot checks used by a fresh launch.
     pub(crate) fn validate_restored_control_grants(
@@ -1654,10 +1745,10 @@ impl ScenarioSession {
         if let (Some(width), Some(timing)) = (
             self.admitted_control_source_count(),
             self.network_command_timing(),
-        ) && let Some(source) = timing
-            .admitted_sources()
-            .find(|&source| usize::try_from(source).map_or(true, |source| source >= width))
-        {
+        ) && let Some(source) = timing.admitted_sources().find(|&source| {
+            !self.dynamic_house_sources.contains_key(&source)
+                && usize::try_from(source).map_or(true, |source| source >= width)
+        }) {
             return Err(ControlGrantError::InvalidSource(source));
         }
         Ok(())
@@ -1728,8 +1819,11 @@ impl ScenarioSession {
 
     /// The House index a command record's sender controls. VERA shared
     /// control: a sender is a network source, which is its House index
-    /// unless players share Houses.
+    /// unless players share Houses or the source joined mid-match.
     pub fn network_source_house(&self, source: i8) -> Option<usize> {
+        if let Some(&house) = self.dynamic_house_sources.get(&source) {
+            return Some(usize::from(house));
+        }
         let source = usize::try_from(source).ok()?;
         if self.shared_house_sources.is_empty() {
             return Some(source);
@@ -1740,17 +1834,23 @@ impl ScenarioSession {
     }
 
     /// Every command sender with the House index it controls, in source
-    /// order: each of the `house_count` Houses unless players share Houses.
+    /// order: each of the `house_count` Houses unless players share Houses,
+    /// followed by any mid-match joined sources in sorted sender order.
     pub fn network_sources(&self, house_count: usize) -> impl Iterator<Item = (i8, usize)> + '_ {
         let count = if self.shared_house_sources.is_empty() {
             house_count
         } else {
             self.shared_house_sources.len()
         };
-        (0..count).filter_map(|source| {
+        let base = (0..count).filter_map(|source| {
             let source = i8::try_from(source).ok()?;
             Some((source, self.network_source_house(source)?))
-        })
+        });
+        let dynamic = self
+            .dynamic_house_sources
+            .iter()
+            .map(|(&source, &house)| (source, usize::from(house)));
+        base.chain(dynamic)
     }
 
     /// This process's sender while players share Houses.
@@ -2150,6 +2250,11 @@ impl ScenarioSession {
             s.shared_house_sources.hash(hasher);
             s.control_authority.grants().hash(hasher);
         }
+        if !s.dynamic_house_sources.is_empty() || s.control_authority.has_primary_scope_overrides() {
+            b"scenario-dynamic-crew-v1".hash(hasher);
+            s.dynamic_house_sources.hash(hasher);
+            s.control_authority.hash_authority(hasher);
+        }
         s.network_max_ahead_frames.hash(hasher);
         if let Some(timing) = &s.network_command_timing {
             b"network-command-timing-v1".hash(hasher);
@@ -2427,6 +2532,7 @@ impl ScenarioSession {
             network_max_ahead_frames: None,
             network_command_timing: None,
             shared_house_sources: Vec::new(),
+            dynamic_house_sources: BTreeMap::new(),
             control_authority: ControlAuthority::default(),
             view: LocalViewIdentity::default(),
             start_header: crate::map::preview::ScenarioStartHeader::default(),

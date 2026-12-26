@@ -328,6 +328,34 @@ impl SimHost {
             .unwrap_or_default()
     }
 
+    pub(crate) fn take_mid_join_notices(&mut self) -> Vec<i8> {
+        if !self.lent
+            && !self
+                .runtime()
+                .is_some_and(|runtime| runtime.simulation.has_mid_join_notices())
+        {
+            return Vec::new();
+        }
+        self.write_sim(SimWrite::Presentation)
+            .map(|runtime| runtime.simulation.take_mid_join_notices())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn take_fps_human_kill_notices(
+        &mut self,
+    ) -> Vec<crate::sim::world::FpsHumanKillNotice> {
+        if !self.lent
+            && !self
+                .runtime()
+                .is_some_and(|runtime| runtime.simulation.has_fps_human_kill_notices())
+        {
+            return Vec::new();
+        }
+        self.write_sim(SimWrite::Presentation)
+            .map(|runtime| runtime.simulation.take_fps_human_kill_notices())
+            .unwrap_or_default()
+    }
+
     /// The simulation's pending radar-terrain marks
     /// (`SimRuntime::take_radar_terrain_dirty`), or `None` with none to take
     /// or no world; asked read-only first, as [`Self::take_departed_senders`].

@@ -103,7 +103,13 @@ impl Simulation {
     /// weak/derived identities, and reconstructs skipped indexes in dependency
     /// order.
     pub(crate) fn restore_after_snapshot_load(&mut self) -> Result<(), SnapshotRestoreError> {
-        let retain_continuation = self.retains_snapshot_continuation();
+        self.restore_after_snapshot_load_with_continuation(self.retains_snapshot_continuation())
+    }
+
+    pub(crate) fn restore_after_snapshot_load_with_continuation(
+        &mut self,
+        retain_continuation: bool,
+    ) -> Result<(), SnapshotRestoreError> {
         for (_, entity) in self.substrate.entities.iter_sorted() {
             if !entity.seldom.type_facts.foundation().valid() {
                 return Err(SnapshotRestoreError::InvalidFoundation {
@@ -423,7 +429,13 @@ impl Simulation {
         overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
         prepare_terrain_assets: Option<&mut SnapshotTerrainAssetPreparation<'_>>,
     ) -> Result<SnapshotMapRestoreOutput, SnapshotRestoreError> {
-        self.restore_map_authority_after_load(rules, overlay_registry, prepare_terrain_assets, None)
+        self.restore_map_authority_after_load(
+            rules,
+            overlay_registry,
+            prepare_terrain_assets,
+            None,
+            false,
+        )
     }
 
     /// Player-file CellLoad4839F0 / Map no-init565190 crate resets.
@@ -440,7 +452,19 @@ impl Simulation {
             overlay_registry,
             prepare_terrain_assets,
             Some(saved_land),
+            false,
         )
+    }
+
+    /// Multiplayer mid-join snapshot map restore: preserves exact live crates,
+    /// Tiberium queues, ZoneGrid hierarchy, and `main_rng` (zero stock resets).
+    pub(crate) fn restore_map_authority_for_multiplayer_mid_join(
+        &mut self,
+        rules: &crate::rules::ruleset::RuleSet,
+        overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
+        saved_land: Option<crate::map::resolved_terrain::SavedCellLandValues>,
+    ) -> Result<SnapshotMapRestoreOutput, SnapshotRestoreError> {
+        self.restore_map_authority_after_load(rules, overlay_registry, None, saved_land, true)
     }
 
     fn restore_map_authority_after_load(
@@ -449,6 +473,7 @@ impl Simulation {
         overlay_registry: &crate::rules::overlay_types::OverlayTypeRegistry,
         prepare_terrain_assets: Option<&mut SnapshotTerrainAssetPreparation<'_>>,
         saved_land: Option<crate::map::resolved_terrain::SavedCellLandValues>,
+        force_retain_continuation: bool,
     ) -> Result<SnapshotMapRestoreOutput, SnapshotRestoreError> {
         self.validate_type_tech_levels(rules)?;
         for (id, name, _) in self.voxel_type_damage_identity_entries() {
@@ -576,7 +601,9 @@ impl Simulation {
             });
         }
 
-        if let Some(saved_land) = saved_land.as_ref() {
+        if let Some(saved_land) = saved_land.as_ref()
+            && !force_retain_continuation
+        {
             // MouseLoad restores Map+68/raw rows before LoadContent67E8CD's
             // hierarchy pass. A user file cannot invent that saved topology
             // from the Cell+4C values which CellLoad has just reset to zero.
@@ -689,11 +716,12 @@ impl Simulation {
             .as_ref()
             .expect("validated overlay cache")
             .occupied_entries();
-        let native_tiberium_stats = if self.retains_snapshot_continuation() {
-            crate::sim::ore_growth::NativeTiberiumRebuildStats::default()
-        } else {
-            self.rebuild_native_tiberium_queues_after_snapshot_load(rules, overlay_registry)?
-        };
+        let native_tiberium_stats =
+            if force_retain_continuation || self.retains_snapshot_continuation() {
+                crate::sim::ore_growth::NativeTiberiumRebuildStats::default()
+            } else {
+                self.rebuild_native_tiberium_queues_after_snapshot_load(rules, overlay_registry)?
+            };
         // CellTag identities are meaningful only after the canonical Cell
         // allocation is restored. Keep their final owner validation in this
         // shared admission seam, before an app can publish the candidate.

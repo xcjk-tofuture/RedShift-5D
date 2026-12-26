@@ -338,6 +338,7 @@ impl App {
         if state.frontend.score_art.is_none() {
             log::warn!("Could not prepare the score art; the result screen falls back");
         }
+        state.frontend.score_tab = crate::ui::score_shell::ScoreboardTab::Rts;
         state.frontend.score_page = Some(ScorePage::open(model, &texts, Instant::now()));
         state.frontend.screen = GameScreen::MissionResult { title, detail };
         (state.frontend.shell_controller).reset_to(crate::ui::score_shell::SCORE_DIALOG);
@@ -369,6 +370,7 @@ impl App {
             .clone()
             .unwrap_or_else(|| crate::app::match_runtime::scenario_exit::SCORE_THEME.to_owned());
         let page = CampaignScorePage::open(&model, |key| state.csf_text(key), now);
+        state.frontend.score_tab = crate::ui::score_shell::ScoreboardTab::Rts;
         state.frontend.campaign_score_page = Some(page);
         state.frontend.shell_first_paint_slide = None;
         state.frontend.screen = GameScreen::MissionResult { title, detail };
@@ -416,6 +418,7 @@ impl App {
             |key| state.csf_label(key, ""),
             Instant::now(),
         );
+        state.frontend.score_tab = crate::ui::score_shell::ScoreboardTab::Rts;
         state.frontend.campaign_score_page = Some(page);
         state.frontend.shell_first_paint_slide = None;
         state.frontend.screen = GameScreen::MissionResult {
@@ -435,11 +438,36 @@ impl App {
     pub(super) fn handle_score_shell_mouse(state: &mut AppState, down: Option<bool>) {
         use crate::ui::score_shell::{self as score, NEXT_PAGE, PREVIOUS_PAGE};
         let layout = shell_layout::score_layout(state);
-        let paged = state
-            .frontend
-            .score_page
-            .as_ref()
-            .is_some_and(|page| page.page_count() > 1);
+        if down == Some(true) && !state.frontend.last_match_fps_scores.is_empty() {
+            let rows = match state.frontend.score_tab {
+                score::ScoreboardTab::Rts => state
+                    .frontend
+                    .score_page
+                    .as_ref()
+                    .map_or(1, |p| p.visible_range().len()),
+                score::ScoreboardTab::Fps => state.frontend.last_match_fps_scores.len().min(8),
+            };
+            if let Some(tabs) =
+                crate::app::frontend::score_shell_render::score_0x108_tab_rects(&layout, rows)
+            {
+                let (cx, cy) = state.match_state.input.cursor_px();
+                if let Some(tab) = score::hit_test_scoreboard_tabs(tabs, cx, cy) {
+                    state.frontend.score_tab = tab;
+                    let sound = state
+                        .rules()
+                        .and_then(|r| r.general.gui_checkbox_sound.clone());
+                    App::play_shell_ui_sound_by_id(state, sound.as_deref());
+                    state.platform.window.request_redraw();
+                    return;
+                }
+            }
+        }
+        let paged = state.frontend.score_tab == score::ScoreboardTab::Rts
+            && state
+                .frontend
+                .score_page
+                .as_ref()
+                .is_some_and(|page| page.page_count() > 1);
         let rect_of = |id| layout.control_rect(id, paged);
         let dialog = score::SCORE_DIALOG;
         match Self::screen_page_pointer(state, dialog, score::nodes, rect_of, &[], down) {
@@ -472,6 +500,22 @@ impl App {
             || CampaignScoreLayout::compute(Default::default(), width, height, 0),
             |page| page.layout(width, height, fills_window),
         );
+        if down == Some(true) && !state.frontend.last_match_fps_scores.is_empty() {
+            let tabs = crate::app::frontend::campaign_score_shell_render::campaign_score_tab_rects(
+                layout.background,
+                layout.page.scale.factor(),
+            );
+            let (cx, cy) = state.match_state.input.cursor_px();
+            if let Some(tab) = crate::ui::score_shell::hit_test_scoreboard_tabs(tabs, cx, cy) {
+                state.frontend.score_tab = tab;
+                let sound = state
+                    .rules()
+                    .and_then(|r| r.general.gui_checkbox_sound.clone());
+                App::play_shell_ui_sound_by_id(state, sound.as_deref());
+                state.platform.window.request_redraw();
+                return;
+            }
+        }
         (state.frontend.shell_controller).ensure_active(dialog.id());
         let rect_of = |id| layout.control_rect(id);
         let nodes = || dialog.nodes();

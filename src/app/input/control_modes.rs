@@ -145,6 +145,7 @@ pub(crate) struct ControlModeState {
     /// swallowed with it and a battlefield drag's release still reaches the
     /// tactical handler.
     pressed_hud: bool,
+    pressed_crew_swap: bool,
 }
 
 /// How an AI order button reads: a pending pick beats the issued directive,
@@ -191,6 +192,139 @@ pub(crate) fn production_read_only(state: &AppState) -> bool {
     state.match_state.input.camera_3d.pilot_map
         || pilot_observing(state)
         || pilot_source(state).is_some()
+        || standby_source(state).is_some()
+}
+
+pub(crate) fn standby_source(state: &AppState) -> Option<i8> {
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return None;
+    }
+    state
+        .match_state
+        .sim_runtime
+        .presentation()?
+        .simulation
+        .network_local_standby_source()
+}
+
+/// Top-center online crew role-swap HUD pill geometry, summary, clickable action, and label.
+pub(crate) fn crew_swap_button(
+    state: &AppState,
+) -> Option<(
+    [f32; 4],
+    crate::sim::world::CrewHouseSummary,
+    Option<crate::sim::command::CrewRoleSwapAction>,
+    String,
+)> {
+    use crate::sim::command::CrewRoleSwapAction;
+    use crate::sim::world::LocalCrewRole;
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.match_presentation.in_game_menu.is_open()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return None;
+    }
+    let summary = state
+        .match_state
+        .sim_runtime
+        .presentation()?
+        .simulation
+        .local_crew_role_summary()?;
+    let (action, label) = match summary.local_role {
+        LocalCrewRole::Rts => (
+            summary.can_yield_rts.then_some(CrewRoleSwapAction::YieldRtsToAi),
+            format!(
+                "RTS指挥 | FPS {}/{} | [F11 让出RTS(AI代理)]",
+                summary.fps_count, summary.max_fps
+            ),
+        ),
+        LocalCrewRole::Fps if summary.can_claim_rts => (
+            Some(CrewRoleSwapAction::ClaimAiRts),
+            format!(
+                "FPS直控 | RTS:AI代理 | FPS {}/{} | [F11 接管RTS]",
+                summary.fps_count, summary.max_fps
+            ),
+        ),
+        LocalCrewRole::Fps => (
+            None,
+            format!(
+                "FPS直控 | RTS:玩家 | FPS {}/{}",
+                summary.fps_count, summary.max_fps
+            ),
+        ),
+        LocalCrewRole::Standby if summary.can_claim_rts => (
+            Some(CrewRoleSwapAction::ClaimAiRts),
+            format!(
+                "候补 | RTS:AI代理 | FPS {}/{} | [F11 接管RTS]",
+                summary.fps_count, summary.max_fps
+            ),
+        ),
+        LocalCrewRole::Standby if summary.can_claim_fps => (
+            Some(CrewRoleSwapAction::ClaimFps),
+            format!(
+                "候补 | FPS有空位 | FPS {}/{} | [F11 进入FPS]",
+                summary.fps_count, summary.max_fps
+            ),
+        ),
+        LocalCrewRole::Standby => (
+            None,
+            format!(
+                "候补 | RTS:玩家 | FPS {}/{}",
+                summary.fps_count, summary.max_fps
+            ),
+        ),
+    };
+    let (vx, vy, vw, vh) = camera::tactical_viewport_px(state);
+    if vw < 260 || vh < 80 {
+        return None;
+    }
+    let width = (vw as f32 * 0.42).clamp(240.0, 390.0);
+    let height = 26.0;
+    let left = vx as f32 + (vw as f32 - width) * 0.5;
+    let top = vy as f32 + 10.0;
+    Some(([left, top, left + width, top + height], summary, action, label))
+}
+
+pub(crate) fn crew_swap_hovered(state: &AppState) -> bool {
+    if state.match_state.input.camera_3d.fps_pointer_captured() {
+        return false;
+    }
+    crew_swap_button(state)
+        .is_some_and(|(bounds, _, action, _)| action.is_some() && contains(bounds, state.cursor_position()))
+}
+
+/// Queue an ordered in-match role swap (`F11` or HUD button click).
+pub(crate) fn request_crew_role_swap(state: &mut AppState) -> bool {
+    use crate::sim::command::CrewRoleSwapAction;
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.paused()
+        || state.match_state.match_diagnostics.is_replay_playback()
+    {
+        return false;
+    }
+    let Some((_, _, action, _)) = crew_swap_button(state) else {
+        return false;
+    };
+    let Some(action) = action else {
+        crate::app::input::messages::post_relay_notice(
+            state,
+            "当前 RTS 席位由玩家控制，需对方按 F11 让出（转为 AI 代理）后方可接管",
+        );
+        return true;
+    };
+    if super::commands::schedule_crew_role_swap(state, action).is_none() {
+        crate::app::input::messages::post_relay_notice(state, "换位请求暂未入队，请稍后重试");
+        return false;
+    }
+    let notice = match action {
+        CrewRoleSwapAction::YieldRtsToAi => "已提交换位请求：让出 RTS（AI 代理接管）...",
+        CrewRoleSwapAction::ClaimAiRts => "已提交换位请求：接管 RTS（替换 AI）...",
+        CrewRoleSwapAction::ClaimFps => "已提交换位请求：进入 FPS 直控位...",
+    };
+    crate::app::input::messages::post_relay_notice(state, notice);
+    true
 }
 
 pub(crate) fn pilot_sidebar_action(action: &crate::ui::sidebar::SidebarAction) -> bool {
@@ -480,16 +614,24 @@ pub(super) fn hud_mouse(state: &mut AppState, button: MouseButton, pressed: bool
     if button != MouseButton::Left {
         return false;
     }
+    let over_crew_swap = crew_swap_hovered(state);
     let control = &mut state.match_state.input.control_mode;
     if pressed {
+        control.pressed_crew_swap = over_crew_swap;
         control.pressed_order = pointed;
-        control.pressed_hud = pointed.is_none() && over_fps_hud;
+        control.pressed_hud = pointed.is_none() && !over_crew_swap && over_fps_hud;
         if pointed.is_some()
             && let Some(pending) = &mut control.pending
         {
             pending.left_pressed_in_battlefield = false;
         }
-        return pointed.is_some() || control.pressed_hud;
+        return over_crew_swap || pointed.is_some() || control.pressed_hud;
+    }
+    if std::mem::take(&mut control.pressed_crew_swap) {
+        if over_crew_swap {
+            request_crew_role_swap(state);
+        }
+        return true;
     }
     if let Some(previous) = control.pressed_order.take() {
         if pointed == Some(previous) {
@@ -711,21 +853,30 @@ pub(crate) fn is_campaign_scenario(state: &AppState) -> bool {
 /// In Campaign Cooperative mode, the player can still issue RTS commands directly
 /// without losing AI assistance.
 pub(crate) fn rts_blocks_player_commands(state: &AppState) -> bool {
-    pilot_observing(state) || pilot_source(state).is_some()
+    pilot_observing(state) || pilot_source(state).is_some() || standby_source(state).is_some()
         || (rts_delegated(state) && (!is_campaign_scenario(state) || !play_mode(state).controls_unit()))
 }
 
 fn observer_command(payload: &Command) -> bool {
-    matches!(payload, Command::ExitMatch | Command::OpenOptions | Command::Select { .. })
+    match payload {
+        Command::ExitMatch | Command::OpenOptions | Command::Select { .. } => true,
+        Command::SynchronizedRecord { record } => {
+            record.opcode() == crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+        }
+        _ => false,
+    }
 }
 
 fn pilot_command(payload: &Command) -> bool {
-    use crate::sim::command::{VERA_FPS_INPUT_OPCODE, VERA_FPS_POSSESS_OPCODE};
+    use crate::sim::command::{
+        VERA_CREW_ROLE_SWAP_OPCODE, VERA_FPS_INPUT_OPCODE, VERA_FPS_POSSESS_OPCODE,
+    };
     match payload {
         Command::ExitMatch | Command::OpenOptions => true,
-        Command::SynchronizedRecord { record } => {
-            matches!(record.opcode(), VERA_FPS_POSSESS_OPCODE | VERA_FPS_INPUT_OPCODE)
-        }
+        Command::SynchronizedRecord { record } => matches!(
+            record.opcode(),
+            VERA_FPS_POSSESS_OPCODE | VERA_FPS_INPUT_OPCODE | VERA_CREW_ROLE_SWAP_OPCODE
+        ),
         _ => false,
     }
 }
@@ -733,16 +884,31 @@ fn pilot_command(payload: &Command) -> bool {
 /// Keep player RTS commands on the existing issue path. Local selection and
 /// match controls stay usable while the AI is managing the house.
 pub(super) fn admits_player_command(state: &AppState, payload: &Command) -> bool {
+    if matches!(
+        payload,
+        Command::SynchronizedRecord { record }
+            if record.opcode() == crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+    ) {
+        return true;
+    }
     if pilot_observing(state) {
         return observer_command(payload);
     }
-    if pilot_source(state).is_some() {
-        // Camera state is local. The receiver separately validates the
-        // synchronized source and actor for each tactical move.
+    if let Some(source) = pilot_source(state) {
+        // In F3 tactical map, a network FPS player may ONLY issue tactical orders
+        // to the single unit they currently possess — never other RTS units.
+        let own_actor_order = payload.pilot_tactical_actor().is_some_and(|actor| {
+            state
+                .match_state
+                .sim_runtime
+                .presentation()
+                .and_then(|rt| rt.simulation.network_pilot_actor(source))
+                == Some(actor)
+        });
         return pilot_command(payload)
             || (state.match_state.input.camera_3d.pilot_map
                 && (matches!(payload, Command::Select { .. } | Command::MoveFlash { .. })
-                    || payload.pilot_tactical_actor().is_some()));
+                    || own_actor_order));
     }
     if !rts_blocks_player_commands(state) {
         return true;

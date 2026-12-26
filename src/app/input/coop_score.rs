@@ -144,6 +144,17 @@ pub(crate) fn mouse(state: &mut AppState, button: MouseButton, pressed: bool) {
         return;
     }
     let layout = layout(state);
+    if pressed && !state.frontend.last_match_fps_scores.is_empty()
+        && let Some(tabs) =
+            crate::app::frontend::skirmish_shell_render::coop_score::coop_score_tab_rects(&layout)
+    {
+        let (cx, cy) = state.match_state.input.cursor_px();
+        if let Some(tab) = crate::ui::score_shell::hit_test_scoreboard_tabs(tabs, cx, cy) {
+            state.frontend.score_tab = tab;
+            state.platform.window.request_redraw();
+            return;
+        }
+    }
     let controller = &state.frontend.shell_controller;
     let over = crate::ui::shell::menu_page::hovered_id(controller, COOP_SCORE_DIALOG)
         .filter(|id| enabled(state, *id));

@@ -54,7 +54,9 @@ pub(crate) fn requested_state(
     rule_policy: RulePolicy,
 ) -> RequestedState {
     match request {
-        DiplomacyRequest::Hotkey if rule_policy.uses_campaign_diplomacy() => {
+        DiplomacyRequest::Hotkey
+            if rule_policy.uses_campaign_diplomacy() && !topology.is_lockstep() =>
+        {
             RequestedState::Nothing
         }
         DiplomacyRequest::Hotkey => RequestedState::Diplomacy,
@@ -89,6 +91,8 @@ pub(crate) fn open(state: &mut AppState, request: DiplomacyRequest) {
     match requested_state(request, topology, rule_policy) {
         RequestedState::Nothing => {}
         RequestedState::Diplomacy => {
+            state.match_state.match_presentation.diplomacy_tab =
+                crate::ui::score_shell::ScoreboardTab::Rts;
             App::enter_in_game_menu_state(state, InGameMenuState::Diplomacy);
         }
         RequestedState::MissionBriefing => crate::app::input::restate::open(state),
@@ -173,8 +177,12 @@ pub(crate) fn resolve_rows(
             let house = *order.get(house_for_row(row))?;
             let state = sim.houses().get(&house)?;
             // Init hides rows 1..=7 whose House type lacks Multiplay; 0x00658330
-            // blanks row 0's texts for such a type.
-            if !multiplay(house) {
+            // blanks row 0's texts for such a type. In online campaign, still
+            // keep the local Player House row visible on the RTS side of Tab.
+            let campaign_local = house == local
+                && sim.session().execution_topology().is_lockstep()
+                && rule_policy.uses_campaign_diplomacy();
+            if !multiplay(house) && !campaign_local {
                 return None;
             }
             let human = state.is_controlled_by_human(rule_policy);
@@ -339,7 +347,63 @@ pub(crate) fn view(state: &AppState) -> DiplomacyView {
     }
     .unwrap_or_default()
     .to_string();
+    view.fps_rows = resolve_fps_score_rows(state);
     view
+}
+
+/// Resolve per-player FPS combat stats (human kills / deaths + FPS score) for
+/// the Tab dual scoreboard and end-of-match settlement screens.
+pub(crate) fn resolve_fps_score_rows(
+    state: &AppState,
+) -> Vec<crate::ui::score_shell::FpsScoreRow> {
+    use crate::sim::world::LocalCrewRole;
+    let Some(sim) = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .map(|rt| &rt.simulation)
+    else {
+        return Vec::new();
+    };
+    let computer = state.csf_text("TXT_COMPUTER");
+    let sources = HouseUiSources::from_state(state, &computer);
+    let entries = sim.fps_scoreboard_entries();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let role_tag = match entry.role {
+                LocalCrewRole::Rts => "RTS",
+                LocalCrewRole::Fps => "FPS",
+                LocalCrewRole::Standby => "候补",
+            }
+            .to_owned();
+            let name = if sim.session().execution_topology().is_lockstep() {
+                crate::app::match_runtime::network_match::source_display_name(
+                    state,
+                    sim,
+                    entry.source,
+                )
+            } else {
+                sources.ui_name(
+                    sim,
+                    entry.owner,
+                    sim.houses().get(&entry.owner).and_then(|h| h.country()),
+                    &|country| {
+                        crate::app::presentation::house_ui::country_display_name(state, sim, country)
+                    },
+                )
+            };
+            let rgb = sources.text_rgb(sim, entry.owner);
+            crate::ui::score_shell::FpsScoreRow {
+                name,
+                role_tag,
+                rgb,
+                kills: entry.kills,
+                deaths: entry.deaths,
+                score: entry.score,
+            }
+        })
+        .collect()
 }
 
 /// 0x73: title 0x694 and Return as the lower right-panel button.
@@ -365,6 +429,20 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
         return;
     };
     let view = view(state);
+    let has_fps = !view.fps_rows.is_empty();
+    if has_fps && down == Some(true) {
+        let tabs = crate::app::frontend::skirmish_shell_render::diplomacy::diplomacy_tab_rects(&layout);
+        let (cx, cy) = crate::app::frontend::skirmish_shell_render::in_game_shell_cursor(state);
+        if let Some(tab) = crate::ui::score_shell::hit_test_scoreboard_tabs(tabs, cx, cy) {
+            state.match_state.match_presentation.diplomacy_tab = tab;
+            play_checkbox_sound(state);
+            state.platform.window.request_redraw();
+            return;
+        }
+    }
+    let on_fps = has_fps
+        && state.match_state.match_presentation.diplomacy_tab
+            == crate::ui::score_shell::ScoreboardTab::Fps;
     let rect = |id| view.rect(&layout, id);
     let sync = |gui: &mut vera20k_gui::Gui, root| view.sync(&layout, gui, root);
     for event in DIALOG.route(state, down, diplomacy::spec, rect, sync) {
@@ -376,7 +454,9 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
             Some(DiplomacyControl::Return) => {
                 App::enter_in_game_menu_state(state, InGameMenuState::Closed);
             }
-            Some(control @ (DiplomacyControl::PreviousPage | DiplomacyControl::NextPage)) => {
+            Some(control @ (DiplomacyControl::PreviousPage | DiplomacyControl::NextPage))
+                if !on_fps =>
+            {
                 state.match_state.match_presentation.diplomacy_page.change(
                     control == DiplomacyControl::NextPage,
                     view.page_count * DIPLOMACY_ROWS,
@@ -384,9 +464,9 @@ pub(super) fn pointer(state: &mut AppState, down: Option<bool>) {
                 );
                 state.platform.window.request_redraw();
             }
-            Some(DiplomacyControl::Chat(row)) => toggle_chat_box(state, &view, row),
-            Some(DiplomacyControl::Allies(row)) => press_allies_box(state, &view, row),
-            Some(DiplomacyControl::Taunts) => toggle_taunts_box(state),
+            Some(DiplomacyControl::Chat(row)) if !on_fps => toggle_chat_box(state, &view, row),
+            Some(DiplomacyControl::Allies(row)) if !on_fps => press_allies_box(state, &view, row),
+            Some(DiplomacyControl::Taunts) if !on_fps => toggle_taunts_box(state),
             _ => {}
         }
     }

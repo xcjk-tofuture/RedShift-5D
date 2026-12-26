@@ -80,6 +80,38 @@ pub(super) fn request_service(
                 service.command("watch", json!({"match_id":match_id}));
             }
         }
+        WolServiceRequest::MidJoinPreview {
+            match_id,
+            house,
+            key,
+        } => {
+            if super::lobby::bind_online_request(state, service.next_request) {
+                let mut payload = json!({"match_id": match_id});
+                if let Some(h) = house {
+                    payload["house"] = json!(h);
+                }
+                if !key.is_empty() {
+                    payload["key"] = json!(key);
+                }
+                service.command("mid_join_preview", payload);
+            }
+        }
+        WolServiceRequest::MidJoin {
+            match_id,
+            house,
+            key,
+        } => {
+            if super::lobby::bind_online_request(state, service.next_request) {
+                let mut payload = json!({"match_id": match_id, "role": "fps"});
+                if let Some(h) = house {
+                    payload["house"] = json!(h);
+                }
+                if !key.is_empty() {
+                    payload["key"] = json!(key);
+                }
+                service.command("mid_join", payload);
+            }
+        }
         WolServiceRequest::JoinChannel { channel, key } => {
             if super::lobby::bind_online_request(state, service.next_request) {
                 let payload = json!({"channel":channel.name,"key":key});
@@ -582,6 +614,25 @@ pub(super) fn request_setup(
     service: &mut LiveService,
     request: NetworkSetupRequest,
 ) -> Result<()> {
+    if crate::app::shell_network_setup::is_mid_join_staging(state)
+        && matches!(
+            request,
+            NetworkSetupRequest::PublishOptions
+                | NetworkSetupRequest::PublishRoster
+                | NetworkSetupRequest::PublishCooperativeCampaign(_)
+                | NetworkSetupRequest::CrewJoin(_)
+                | NetworkSetupRequest::CrewDifficulty(_, _)
+                | NetworkSetupRequest::PlayerChoices { .. }
+                | NetworkSetupRequest::Ready(_)
+                | NetworkSetupRequest::MapStatus(_)
+                | NetworkSetupRequest::StartGame { .. }
+                | NetworkSetupRequest::Kick { .. }
+                | NetworkSetupRequest::Advertise
+                | NetworkSetupRequest::Balance
+        )
+    {
+        return Ok(());
+    }
     match request {
         // Cooperative's C0 also travels in the host's options.
         NetworkSetupRequest::PublishOptions

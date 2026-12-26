@@ -18,7 +18,8 @@ impl Simulation {
         match cmd {
             Command::SynchronizedRecord { record } => matches!(record.opcode(),
                 crate::sim::command::VERA_FPS_POSSESS_OPCODE
-                | crate::sim::command::VERA_FPS_INPUT_OPCODE),
+                | crate::sim::command::VERA_FPS_INPUT_OPCODE
+                | crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE),
             Command::ExitMatch | Command::OpenOptions | Command::SetLatencyFudge { .. }
             | Command::RemovePlayer { .. } | Command::Select { .. } | Command::MoveFlash { .. }
             | Command::AssignControlGroup { .. } => true,
@@ -26,12 +27,16 @@ impl Simulation {
         }
     }
 
-    /// A pilot can only steer mobile units of the shared House. A teammate's
-    /// claimed actor stays exclusive even if a selection predates the claim.
+    /// A pilot in F3 tactical map may ONLY order the single unit they currently
+    /// possess (`network_pilot_actor(source)`), never other units belonging to
+    /// the RTS commander or teammates.
     pub(super) fn pilot_tactical_order(&self, source: i8, cmd: &Command) -> bool {
         use crate::sim::combat::TargetKind;
         let Some(actor) = cmd.pilot_tactical_actor() else { return false };
         let Some(owner) = self.command_sender_owner(source) else { return false };
+        if self.network_pilot_actor(source) != Some(actor) {
+            return false;
+        }
         // Visibility is evaluated for the authenticated House on every peer.
         // Ground fire does not require (or acquire) a unit under the cursor.
         let visible = |id| id != actor && self.network_aim_target(id, owner);
@@ -48,8 +53,6 @@ impl Simulation {
             owner == unit.owner()
                 && unit.is_live_on_map() && !unit.death.is_dying()
                 && !unit.lift.swap_active()
-                && (self.network_pilot_actor(source) == Some(actor)
-                    || self.network_pilot_candidate(source, actor))
         })
     }
 
@@ -163,6 +166,16 @@ impl Simulation {
         command: &Command,
         rules: &RuleSet,
     ) -> bool {
+        if let Command::SynchronizedRecord { record } = command
+            && matches!(
+                record.opcode(),
+                crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+                    | crate::sim::command::VERA_FPS_POSSESS_OPCODE
+                    | crate::sim::command::VERA_FPS_INPUT_OPCODE
+            )
+        {
+            return self.local_admitted_command_source() == Some(record.house_id());
+        }
         if let Some(source) = self.network_local_fps_source()
             && !Self::pilot_command(command)
         {

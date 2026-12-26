@@ -48,7 +48,7 @@ use crate::sim::world::{EngineerBuildingAction, FrameEffects, Simulation};
 use std::collections::BTreeMap;
 
 /// The FPS weapon mode toggled by `R` on Boris.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum FpsBorisWeaponMode {
     /// The ordinary `AKM` rifle shot.
     #[default]
@@ -58,7 +58,7 @@ pub enum FpsBorisWeaponMode {
 }
 
 /// One player-visible poison cloud left by a `VIRUS` kill.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FpsVirusCloud {
     /// The killing house (the cloud damages its enemies).
     pub owner: InternedId,
@@ -85,7 +85,7 @@ pub struct FpsVirusCloud {
 
 /// All FPS state owned by the Soviet/Yuri special-unit bridge. `world/mod.rs`
 /// only needs to embed this one field.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FpsSovYuriModeState {
     pub boris_mode: BTreeMap<u64, FpsBorisWeaponMode>,
     // Latest valid follow-up only, with the original force-fire choice.

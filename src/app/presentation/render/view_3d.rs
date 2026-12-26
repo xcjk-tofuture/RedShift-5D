@@ -364,7 +364,7 @@ fn pilot_stride_clock(seconds: f64, id: u64) -> u32 {
     ((seconds * 11.0) as u32).wrapping_add((id as u32).wrapping_mul(7))
 }
 
-fn wall_clock_secs() -> f64 {
+pub(crate) fn wall_clock_secs() -> f64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
@@ -1669,6 +1669,7 @@ fn classify_surface_impact(
                     points: pts,
                     born: now_secs,
                     headshot: ev.headshot_kill,
+                    human_kill: false,
                 });
                 if cam.fps_kill_feed.len() > 5 {
                     cam.fps_kill_feed.remove(0);
@@ -1678,6 +1679,15 @@ fn classify_surface_impact(
                 cam.fps_total_score = cam.fps_total_score.saturating_add(hit_pts);
                 cam.fps_last_score_secs = now_secs;
             }
+        }
+        if let Some(sim_score) = state
+            .match_state
+            .sim_runtime
+            .presentation()
+            .map(|rt| rt.simulation.local_fps_stats().score)
+            && sim_score > 0
+        {
+            state.match_state.input.camera_3d.fps_total_score = sim_score;
         }
         if let Some(sound_name) = extra_sound
             && !sound_name.is_empty()

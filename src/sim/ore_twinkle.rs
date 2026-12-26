@@ -53,6 +53,10 @@ pub(crate) struct PostLoadGasCloud {
 }
 
 impl PostLoadGasCloud {
+    pub(crate) fn from_constructed(constructed: bool) -> Self {
+        Self { constructed }
+    }
+
     pub(crate) fn is_constructed(self) -> bool {
         self.constructed
     }

@@ -104,6 +104,7 @@ impl Simulation {
                             | crate::sim::command::PROCESS_TIME_OPCODE
                             | crate::sim::command::EXIT_OPCODE
                             | crate::sim::command::REMOVE_PLAYER_OPCODE
+                            | crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
                     )
                 })
         });
@@ -145,10 +146,24 @@ impl Simulation {
         if self.session.has_custom_control_grants()
             && let Command::PlanningRecord { record } | Command::SynchronizedRecord { record } =
                 &command.payload
-            && (self.local_grant_source().map(|(source, _)| source) != Some(record.house_id())
-                || super::planning::planning_dispatch_record(record))
         {
-            return false;
+            let crew_or_fps_record = matches!(
+                record.opcode(),
+                crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+                    | crate::sim::command::VERA_FPS_POSSESS_OPCODE
+                    | crate::sim::command::VERA_FPS_INPUT_OPCODE
+                    | crate::sim::command::EXIT_OPCODE
+            );
+            let allowed_source = if crew_or_fps_record {
+                self.local_admitted_command_source()
+            } else {
+                self.local_grant_source().map(|(source, _)| source)
+            };
+            if allowed_source != Some(record.house_id())
+                || super::planning::planning_dispatch_record(record)
+            {
+                return false;
+            }
         }
         if Self::command_uses_frame_ingress(
             &command.payload,
@@ -260,8 +275,8 @@ impl Simulation {
         })
     }
 
-    pub(super) fn local_admitted_command_source(&self) -> Option<i8> {
-        if self.session.watcher() {
+    pub fn local_admitted_command_source(&self) -> Option<i8> {
+        if self.session.watcher() || self.session.pending_mid_join_source().is_some() {
             return None;
         }
         if self.session.shares_houses() {
@@ -1359,6 +1374,49 @@ impl Simulation {
         }
         let mut list = std::mem::take(&mut self.pending_commands);
         self.dispatch_reserved_slots = list.native_occupancy();
+        let clock = CommandDispatchClock {
+            native_frame: self.session.binary_frame() as i32,
+            execute_tick,
+        };
+        // Frame F ordering invariant: apply all due mid-join and crew role-swap
+        // records in exact ordered-stream arrival order BEFORE building the
+        // per-source dispatch table and BEFORE executing any other commands of
+        // frame F. This guarantees:
+        // 1. A mid-joiner admitted at frame F immediately enters the source list.
+        // 2. Simultaneous role-swap requests resolve deterministically (first wins).
+        // 3. Same-frame commands from a swapped player see the new authority scope.
+        let crew_transitions = list.take_where(|entry| {
+            !entry.is_processed()
+                && entry.record().is_some_and(|record| {
+                    record.frame_stamp() <= clock.native_frame
+                        && matches!(
+                            record.opcode(),
+                            crate::sim::command::VERA_MID_JOIN_OPCODE
+                                | crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE
+                        )
+                })
+        });
+        let mut pre_executed = 0usize;
+        for entry in crew_transitions {
+            let Some(record) = entry.record() else {
+                continue;
+            };
+            pre_executed += 1;
+            let applied = match record.opcode() {
+                crate::sim::command::VERA_MID_JOIN_OPCODE => {
+                    crate::sim::command::MidJoinRecord::decode(record).is_some_and(|join| {
+                        self.apply_mid_join(join.source, join.target_house, join.role)
+                    })
+                }
+                crate::sim::command::VERA_CREW_ROLE_SWAP_OPCODE => {
+                    crate::sim::command::CrewRoleSwapRecord::decode(record).is_some_and(|swap| {
+                        self.apply_crew_role_swap(swap.house_id, swap.target_house, swap.action)
+                    })
+                }
+                _ => false,
+            };
+            frame_effects.command_applied(self, record, applied);
+        }
         // One scan per command sender, in sender order. A sender is its
         // House's index, as in gamemd's House scan, unless players share
         // Houses (VERA): each of them then gets its own scan of that House.
@@ -1390,10 +1448,6 @@ impl Simulation {
                 }
             }
         }
-        let clock = CommandDispatchClock {
-            native_frame: self.session.binary_frame() as i32,
-            execute_tick,
-        };
         let mode = self.command_dispatch_mode();
         let mut host = WorldCommandHost {
             sim: self,
@@ -1401,7 +1455,7 @@ impl Simulation {
             frame_effects: frame_effects.reborrow(),
             execute_tick,
             spawned: false,
-            executed: 0,
+            executed: pre_executed,
         };
         let result = list.dispatch(clock, &houses, mode, &mut host);
         let spawned = host.spawned;
@@ -1411,7 +1465,7 @@ impl Simulation {
         list.append_retained(&mut newly_admitted);
         self.pending_commands = list;
         result
-            .map(|summary| (summary.executed, spawned))
+            .map(|summary| (summary.executed + pre_executed, spawned))
             .map_err(|cause| (cause, executed, spawned))
     }
 }

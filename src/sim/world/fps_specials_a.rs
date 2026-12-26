@@ -248,7 +248,7 @@ pub fn fps_fire_admission(
 }
 
 /// The melee shapes the FPS bullet path recognises.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FpsMeleeKind {
     /// Brute smash (`Punch`/`Smash`, `InvisibleLow`/`Smashing`).
     BruteSmash,
@@ -366,15 +366,27 @@ pub fn fps_is_deployed_miner_building(object: &ObjectType, rules: &RuleSet) -> b
         .is_some_and(|unit| unit.resource_gatherer || unit.enslaves.is_some())
 }
 
-/// Whether a building is an armed base defense structure that the player may
+/// Whether a building is an armed attack/defense structure that the player may
 /// possess with `E` (always third-person, stationary turret/emitter control).
 pub fn fps_is_defense_structure(object: &ObjectType, rules: &RuleSet) -> bool {
-    if object.category != crate::rules::object_type::ObjectCategory::Building {
+    if object.category != crate::rules::object_type::ObjectCategory::Building
+        || fps_is_deployed_miner_building(object, rules)
+    {
         return false;
     }
-    let is_defense = object.is_base_defense
-        || ((object.has_turret || object.turret_anim_is_voxel)
-            && !fps_is_deployed_miner_building(object, rules))
+    let has_offensive_weapon = (0..crate::rules::object_type::WEAPON_SLOT_COUNT).any(|slot| {
+        object
+            .weapon_at(slot)
+            .or_else(|| object.elite_weapon_at(slot))
+            .and_then(|name| rules.weapon(name))
+            .is_some_and(|weapon| weapon.damage > 0)
+    });
+    if has_offensive_weapon {
+        return true;
+    }
+    let is_explicit_defense = object.is_base_defense
+        || object.has_turret
+        || object.turret_anim_is_voxel
         || matches!(
             object.id.to_ascii_uppercase().as_str(),
             "GTGCAN"
@@ -387,7 +399,7 @@ pub fn fps_is_defense_structure(object: &ObjectType, rules: &RuleSet) -> bool {
                 | "YAGGUN"
                 | "YAPSYT"
         );
-    if !is_defense {
+    if !is_explicit_defense {
         return false;
     }
     (0..crate::rules::object_type::WEAPON_SLOT_COUNT).any(|slot| {

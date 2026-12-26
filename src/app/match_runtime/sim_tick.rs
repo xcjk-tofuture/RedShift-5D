@@ -331,6 +331,9 @@ pub(crate) fn drive_local_player_outcome_exit(state: &mut AppState, wall_ms: u64
     start_verdict_theme(state, outcome, wall_ms);
     let title = crate::app::match_runtime::scenario_exit::outcome_title(outcome);
     let detail = crate::app::match_runtime::scenario_exit::outcome_detail(outcome);
+    // Capture per-player deterministic FPS scoreboard before simulation teardown.
+    state.frontend.last_match_fps_scores =
+        crate::app::input::diplomacy::resolve_fps_score_rows(state);
     // A stock mission is a single lockstep match. It has no campaign.ini
     // routes to vote on; use the ordinary multiplayer result and room return.
     let destination = if state.match_state.session.network_authored_start()
@@ -1250,6 +1253,64 @@ fn advance_in_game_runtime_mode(
     {
         return false;
     }
+    // Mid-join Plan B: before stepping frame 0, check for a downloaded host
+    // snapshot (or wait briefly while the match is far ahead). Always falls back
+    // cleanly to frame-0 burst replay on error, timeout, or short matches.
+    if crate::app::lan_service::is_mid_join(state)
+        && !state.match_state.mid_join_snapshot_settled
+        && state
+            .match_state
+            .live_network
+            .as_ref()
+            .is_some_and(|live| live.restoring_match())
+    {
+        let wall_bucket = crate::app::match_runtime::frame_pacer::wall_clock_bucket();
+        let (binary_frame, head_frame) = (
+            state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .map_or(0, |rt| rt.simulation.session().binary_frame()),
+            state
+                .match_state
+                .live_network
+                .as_mut()
+                .and_then(|live| {
+                    live.service_transport(wall_bucket);
+                    live.relay_head_frame()
+                }),
+        );
+        if binary_frame > 0 {
+            state.match_state.mid_join_snapshot_settled = true;
+        } else if let Some((snap_frame, compressed)) =
+            crate::app::shell_wol::take_ready_mid_join_snapshot(state)
+        {
+            if snap_frame > 0 {
+                if let Err(err) =
+                    super::restore::apply_mid_join_snapshot_in_place(state, &compressed)
+                {
+                    log::warn!(
+                        "Mid-join snapshot install failed ({err:#}); falling back to frame-0 burst replay"
+                    );
+                }
+            }
+            state.match_state.mid_join_snapshot_settled = true;
+        } else if head_frame.is_some_and(|head| head <= 60) {
+            state.match_state.mid_join_snapshot_settled = true;
+        } else {
+            let started = *state
+                .match_state
+                .mid_join_snapshot_wait_started
+                .get_or_insert_with(crate::util::time::Instant::now);
+            if started.elapsed() < crate::util::time::Duration::from_secs(6) {
+                return false;
+            }
+            log::info!(
+                "Mid-join snapshot wait timed out after 6 s; falling back to frame-0 burst replay"
+            );
+            state.match_state.mid_join_snapshot_settled = true;
+        }
+    }
     if !replaying {
         crate::app::input::build_repeat::top_up(state);
     }
@@ -1572,6 +1633,117 @@ fn after_frame(state: &mut AppState, frame_committed: bool) {
         }
         #[cfg(feature = "phobos")]
         crate::app::presentation::sw_sidebar::refresh_draw_state(state);
+        // Donor side: if the lobby requested a mid-join snapshot, capture it at
+        // this exact committed frame boundary and compress/upload off-thread.
+        if !state.match_state.sim_runtime.is_lent()
+            && crate::app::shell_wol::has_pending_snapshot_request(state)
+        {
+            let capture = state.match_state.live_network.as_ref().and_then(|live| {
+                if live.restoring_match() {
+                    return None;
+                }
+                let cp = live.last_dispatched_checkpoint()?;
+                if cp.committed_frame == 0 {
+                    return None;
+                }
+                let rt = state.match_state.sim_runtime.runtime()?;
+                if rt.simulation.session().binary_frame() != cp.committed_frame.checked_add(1)? {
+                    return None;
+                }
+                match crate::net::mid_join_snapshot::encode_raw(&rt.simulation, cp) {
+                    Ok(raw) => Some((cp.committed_frame, raw)),
+                    Err(err) => {
+                        log::warn!("Mid-join snapshot capture failed: {err:#}");
+                        None
+                    }
+                }
+            });
+            if let Some((frame, raw_bytes)) = capture
+                && let Some((match_id, request_id)) =
+                    crate::app::shell_wol::take_pending_snapshot_request(state)
+            {
+                log::info!(
+                    "Captured mid-join snapshot at frame {frame} ({} raw bytes)",
+                    raw_bytes.len()
+                );
+                crate::app::shell_wol::submit_mid_join_snapshot_upload(
+                    state, match_id, request_id, frame, raw_bytes,
+                );
+            }
+        }
+        // Keep the lobby's mid-join preview room synchronized with in-match
+        // crew role swaps (RTS <-> AI <-> FPS) without steady-state traffic.
+        if !state.match_state.sim_runtime.is_lent()
+            && state
+                .match_state
+                .live_network
+                .as_ref()
+                .is_some_and(|live| !live.restoring_match())
+            && crate::app::shell_wol::online_match_id(state).is_some()
+        {
+            let crew_update = state.match_state.sim_runtime.runtime().and_then(|rt| {
+                let report = rt.simulation.live_crew_houses_report();
+                if report.is_empty() {
+                    return None;
+                }
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                report.hash(&mut hasher);
+                let digest = hasher.finish();
+                if state.match_state.last_reported_crew_digest == Some(digest) {
+                    return None;
+                }
+                let frame = rt.simulation.session().binary_frame().saturating_sub(1);
+                let houses: Vec<serde_json::Value> = report
+                    .into_iter()
+                    .map(|h| {
+                        let rts_player = h.rts_source.map(|src| {
+                            crate::app::match_runtime::network_match::source_display_name(
+                                state,
+                                &rt.simulation,
+                                src,
+                            )
+                        });
+                        let fps_players: Vec<String> = h
+                            .fps_sources
+                            .into_iter()
+                            .map(|src| {
+                                crate::app::match_runtime::network_match::source_display_name(
+                                    state,
+                                    &rt.simulation,
+                                    src,
+                                )
+                            })
+                            .collect();
+                        let standby_players: Vec<String> = h
+                            .standby_sources
+                            .into_iter()
+                            .map(|src| {
+                                crate::app::match_runtime::network_match::source_display_name(
+                                    state,
+                                    &rt.simulation,
+                                    src,
+                                )
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "house": h.house_index,
+                            "leader_source": h.leader_source,
+                            "ai_rts": h.ai_rts,
+                            "ai_level": h.ai_level,
+                            "rts_player": rts_player,
+                            "fps_players": fps_players,
+                            "standby_players": standby_players,
+                        })
+                    })
+                    .collect();
+                Some((digest, frame, serde_json::Value::Array(houses)))
+            });
+            if let Some((digest, frame, houses_json)) = crew_update {
+                crate::app::shell_wol::report_crew_roles(state, frame, houses_json);
+                state.match_state.last_reported_crew_digest = Some(digest);
+            }
+        }
     }
 }
 
@@ -3253,6 +3425,7 @@ pub(crate) fn apply_trigger_effects(state: &mut AppState, effects: &[TriggerEffe
             } => {
                 if !(*pause_simulation
                     && super::narrative_sync::queue(state, super::narrative_sync::Clip::Radar(*index)))
+                    && !crate::app::lan_service::is_mid_join(state)
                 {
                     crate::app::radar_movie::enqueue(state, *index, *pause_simulation);
                 }
@@ -3260,6 +3433,9 @@ pub(crate) fn apply_trigger_effects(state: &mut AppState, effects: &[TriggerEffe
             TriggerEffect::FullscreenMovie { index } => {
                 if super::narrative_sync::queue(state, super::narrative_sync::Clip::Fullscreen(*index))
                 {
+                    continue;
+                }
+                if crate::app::lan_service::is_mid_join(state) {
                     continue;
                 }
                 let name = state

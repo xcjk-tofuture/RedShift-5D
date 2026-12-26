@@ -162,6 +162,110 @@ fn a_one_human_match_orders_through_the_relay_only_when_the_lobby_marked_it() {
             LiveCommandSession::new(agreement, wire, 0, 73, rate, LiveCommandMode::Wol, clock)
                 .unwrap();
         assert_eq!(live.uses_sequenced_lockstep(), alone, "marked: {alone}");
+        assert!(!live.is_mid_join());
+    }
+}
+
+#[test]
+fn mid_join_live_command_session_accepts_solo_and_multiplayer_rosters() {
+    use crate::net::udp::{
+        CertificatePacing, MID_JOIN_ROLE_UNITS_ONLY, MidJoinCertificate, RelayTicket,
+        relay_peer_endpoint,
+        test_support::{SecretKey, derive_packet_key},
+    };
+    let key = SecretKey::new([41; 32]);
+    let rate = NonZeroU32::new(1).unwrap();
+    for (initial_peers, joined_source, ordered_alone) in [
+        (&[0i8][..], 1u8, true),
+        (&[0i8, 1i8][..], 2u8, false),
+    ] {
+        let mut mask = 1u32 << joined_source;
+        for &p in initial_peers {
+            mask |= 1u32 << (p as u32);
+        }
+        let ticket = RelayTicket {
+            room: [55; 16],
+            player: [9; 16],
+            source: joined_source,
+            generation: 1,
+            expires: 300,
+            nonce: [7; 16],
+        }
+        .sign(&key)
+        .unwrap();
+        let mut wire = transport();
+        wire.enable_relay(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9),
+            &ticket,
+            *derive_packet_key(&key, &ticket).expose_for_https(),
+            [29; 32],
+        )
+        .unwrap();
+        let ordering = OrderingCertificate {
+            room: [55; 16],
+            sources_mask: mask,
+            tick_hz: 30,
+            expires: 86_500,
+            pacing: CertificatePacing::On,
+            ordered_alone,
+        };
+        wire.set_ordering_certificate(ordering.sign(&key).unwrap())
+            .unwrap();
+        let mj = MidJoinCertificate {
+            room: [55; 16],
+            sources_mask: mask,
+            tick_hz: 30,
+            expires: 86_500,
+            pacing: CertificatePacing::On,
+            ordered_alone,
+            source: joined_source,
+            house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        };
+        wire.set_mid_join_certificate(mj.sign(&key).unwrap())
+            .unwrap();
+        for &peer in initial_peers {
+            wire.connections_mut()
+                .add_peer(
+                    i32::from(peer),
+                    relay_peer_endpoint(peer as u8).unwrap(),
+                )
+                .unwrap();
+        }
+        let pairs: Vec<(u8, i8)> = initial_peers
+            .iter()
+            .map(|&p| (p as u8, p))
+            .collect();
+        let active: Vec<u8> = initial_peers.iter().map(|&p| p as u8).collect();
+        let agreement = StartupAgreement::new(
+            pairs,
+            active,
+            73,
+            10,
+            30,
+            rate,
+            0,
+            0,
+            "",
+            "",
+        )
+        .unwrap();
+        let clock = relay_clock(LiveCommandMode::Wol, &wire, initial_peers.len()).unwrap();
+        let local_house = 64 + joined_source as i8;
+        let live = LiveCommandSession::new(
+            agreement,
+            wire,
+            local_house,
+            73,
+            rate,
+            LiveCommandMode::Wol,
+            clock,
+        )
+        .expect("mid-join LiveCommandSession::new should accept local_house outside initial agreement");
+        assert!(live.uses_sequenced_lockstep());
+        assert!(live.is_mid_join());
+        assert!(live.startup.released());
+        assert!(live.startup_pending());
     }
 }
 

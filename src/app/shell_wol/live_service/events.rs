@@ -6,7 +6,8 @@ use super::{
     Chat, LiveService, RoomAgreement, StartDataMismatch, WolServiceEvent, begin_start,
     cancel_pending, canonical_options, decode, decode_relay_grant, decode_watch_grant, end_room,
     enter_timed_start, fail_start, fail_watch, lobby_names, lobby_says_outdated, local_agreement,
-    local_map_status, maps, notice, prepare_watch, relay_uuid, service_event, wire,
+    local_map_status, maps, notice, prepare_mid_join, prepare_watch, relay_uuid, service_event,
+    wire,
 };
 use crate::app::AppState;
 use crate::app::shell_wol::DecodedRelayGrant;
@@ -103,6 +104,216 @@ pub(super) fn apply_event(
                 Ok(start)
             }) {
                 log::warn!("Could not watch the match: {error:#}");
+                fail_watch(state, service, "VERA:WatchCouldNotStart");
+            }
+        }
+        "snapshot_request" => {
+            #[derive(Deserialize)]
+            struct SnapReq {
+                match_id: String,
+                request_id: String,
+            }
+            let req: SnapReq = decode(payload)?;
+            if service.match_id.as_deref() == Some(req.match_id.as_str()) {
+                service.pending_snapshot_request = Some((req.match_id, req.request_id));
+            }
+        }
+        "snapshot_available" => {
+            #[derive(Deserialize)]
+            struct SnapAvail {
+                match_id: String,
+                digest: String,
+                frame: u32,
+                byte_length: usize,
+            }
+            let avail: SnapAvail = decode(payload)?;
+            let matches_target = (state.frontend.screen == crate::ui::game_screen::GameScreen::InGame
+                && (service.mid_join_snapshot_target_match.as_deref()
+                    == Some(avail.match_id.as_str())
+                    || (service.match_id.as_deref() == Some(avail.match_id.as_str())
+                        && crate::app::lan_service::is_mid_join(state))))
+                || service
+                    .watching
+                    .as_ref()
+                    .is_some_and(|w| w.match_id == avail.match_id);
+            if matches_target {
+                let already_have_better = service
+                    .mid_join_snapshot_ready
+                    .as_ref()
+                    .is_some_and(|r| r.match_id == avail.match_id && (r.digest == avail.digest || r.frame >= avail.frame));
+                let already_downloading = service
+                    .mid_join_snapshot_downloading
+                    .as_ref()
+                    .is_some_and(|(m, d)| m == &avail.match_id && d == &avail.digest);
+                if !already_have_better && !already_downloading {
+                    service.mid_join_snapshot_downloading =
+                        Some((avail.match_id.clone(), avail.digest.clone()));
+                    let _ = service
+                        .requests
+                        .send(super::http::Request::DownloadMidJoinSnapshot {
+                            match_id: avail.match_id,
+                            digest: avail.digest,
+                            frame: avail.frame,
+                            byte_length: avail.byte_length,
+                        });
+                }
+            }
+        }
+        "mid_join_room" => {
+            let room: wire::MidJoinRoom = decode(payload)?;
+            service.mid_join_snapshot_target_match = Some(room.match_id.clone());
+            let updating_existing = crate::app::shell_network_setup::mid_join_staging(state)
+                .is_some_and(|staging| staging.match_id == room.match_id);
+            service.revision = 0;
+            service.room = RoomAgreement::default();
+            service.start_preparation = None;
+            service.left_for_match = false;
+            service.member_ids = room
+                .members
+                .iter()
+                .map(|m| (m.name.to_ascii_lowercase(), m.player_id.clone()))
+                .collect();
+            let members: Vec<_> = room
+                .members
+                .into_iter()
+                .map(|member| member.into_member(&local))
+                .collect();
+            let channel: crate::ui::wol_lobby::WolChannel = room.channel.into();
+            let room_name = channel.name.clone();
+            if updating_existing {
+                let users: Vec<(String, bool)> = members
+                    .iter()
+                    .filter(|member| !member.name.eq_ignore_ascii_case(&local))
+                    .map(|member| (member.name.clone(), member.flags & 1 != 0))
+                    .collect();
+                crate::app::shell_network_setup::guest_users_listed_mid_join(state, &users);
+            } else {
+                super::lobby::enter_mid_join_room(state, channel, members);
+            }
+
+            // Apply the match's real options/roster/map metadata into the 0xC9 room.
+            let authored = room.options.campaign.is_some();
+            let generated = room.options.random_map.clone();
+            let names: Vec<_> = room
+                .options
+                .launch
+                .humans
+                .iter()
+                .map(|human| human.name.clone())
+                .collect();
+            state
+                .match_state
+                .session
+                .canonicalize_online_roster(&names)
+                .inspect_err(|_| {
+                    log::warn!("Mid-join room options roster was not admitted");
+                })?;
+            let events = room.options.into_setup_events(&local).inspect_err(|_| {
+                log::warn!("Mid-join room options had no admitted local player");
+            })?;
+            for event in events {
+                crate::app::shell_network_setup::service_event(state, event).inspect_err(|_| {
+                    log::warn!("Mid-join room setup event was not admitted");
+                })?;
+            }
+            crate::app::shell_network_setup::set_mid_join_staging(
+                state,
+                Some(crate::app::shell_network_setup::MidJoinStaging {
+                    match_id: room.match_id,
+                    room_name,
+                    target_house: room.target_house,
+                    reserved_names: room.reserved_names,
+                    houses: room
+                        .houses
+                        .iter()
+                        .map(|h| crate::app::shell_network_setup::MidJoinHouseOption {
+                            house: h.house,
+                            anchor_row: h.anchor_row,
+                            open_fps: h.open_fps,
+                        })
+                        .collect(),
+                }),
+            );
+            if !updating_existing {
+                if authored {
+                    maps::cancel(state, service);
+                } else {
+                    maps::received_options(state, service, generated)?;
+                    poll_maps(state, service);
+                }
+                // IMPORTANT: Do NOT call service.publish_options_agreement(...) here —
+                // lobby.mjs rejects choices/map_status/ready with 409 match_active while r.match is active!
+                let mins = room.elapsed_s / 60;
+                let secs = room.elapsed_s % 60;
+                let house_info = room
+                    .houses
+                    .iter()
+                    .find(|h| h.house == room.target_house)
+                    .map(|h| format!("{} (空余 FPS {}/{})", h.label, h.open_fps, h.max_fps))
+                    .unwrap_or_else(|| "FPS 直控位".to_owned());
+                crate::app::shell_network_setup::post_room_notice(
+                    state,
+                    &format!(
+                        "【中途加入房间 · 已为你占位 1 个 FPS 席位】对局已进行 {:02}:{:02} · 加入阵营：{}",
+                        mins, secs, house_info
+                    ),
+                );
+                crate::app::shell_network_setup::post_room_notice(
+                    state,
+                    "请确认地图与规则无误后点击「进入游戏」加入战场，点击「返回」将离开房间并释放占位。",
+                );
+            }
+        }
+        "mid_join_roster" => {
+            #[derive(Deserialize)]
+            struct RosterUpdate {
+                match_id: String,
+                mid_joins: Vec<wire::MidJoinRosterEntry>,
+            }
+            let update: RosterUpdate = decode(payload)?;
+            let matches_current = service.match_id.as_deref() == Some(update.match_id.as_str())
+                || service
+                    .watching
+                    .as_ref()
+                    .is_some_and(|w| w.match_id == update.match_id)
+                || crate::app::shell_network_setup::mid_join_staging(state)
+                    .is_some_and(|s| s.match_id == update.match_id);
+            if matches_current {
+                for entry in update.mid_joins {
+                    let _ = entry.house;
+                    state
+                        .match_state
+                        .session
+                        .record_mid_join_name(entry.source_index, entry.name);
+                }
+            }
+        }
+        "mid_join_started" => {
+            let id = payload["match_id"]
+                .as_str()
+                .context("missing mid_join match")?
+                .to_owned();
+            relay_uuid(&id)?;
+            service.mid_join_snapshot_target_match = Some(id.clone());
+            // Do not download any pre-load snapshot here: map + 3D prewarm
+            // takes several seconds, so `transitions.rs` requests a fresh
+            // snapshot immediately after loading finishes.
+            let decoded: wire::MidJoinStarted = decode(payload)?;
+            let awaited = super::lobby::awaits_watch(state, &id);
+            let player_id = service.player_id.clone();
+            if let Err(error) = service.receive_watch_start(&id, awaited, || {
+                let start = prepare_mid_join(state, decoded, &player_id)?;
+                if let Some(lobby) = state
+                    .frontend
+                    .wol
+                    .as_mut()
+                    .and_then(|visit| visit.lobby_mut())
+                {
+                    lobby.watch_granted(&id);
+                }
+                Ok(start)
+            }) {
+                log::warn!("Could not mid-join the match: {error:#}");
                 fail_watch(state, service, "VERA:WatchCouldNotStart");
             }
         }

@@ -3,7 +3,7 @@
 //! Part of the app layer: may depend on ui and render modules. Keeps the
 //! `GameScreen::MainMenu` branch in the app facade small.
 
-mod chrome;
+pub(crate) mod chrome;
 mod controls;
 mod draw_order;
 mod game_options;
@@ -1814,7 +1814,7 @@ mod tests {
 }
 mod abort;
 pub(crate) use abort::render_abort_shell;
-mod diplomacy;
+pub(crate) mod diplomacy;
 pub(crate) use diplomacy::render_diplomacy_shell;
 mod restate;
 pub(crate) use restate::render_restate_shell;
@@ -1850,7 +1850,7 @@ pub(crate) use wol_page::{
     paint_wol_verify,
 };
 pub(crate) use wol_quick_match::paint_wol_quick_match_children;
-mod coop_score;
+pub(crate) mod coop_score;
 mod multiplayer_setup;
 pub(crate) use coop_score::render_coop_score;
 pub(crate) use keyboard::render_keyboard_shell;

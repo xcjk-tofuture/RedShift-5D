@@ -62,7 +62,14 @@ pub(crate) fn render_multiplayer_setup(
         }
     }
     let zoom_layout = ensure_zoom_texture(state, scale, !sliding);
-    let heading = state.csf_label(view.page().title_key, view.page().title_key);
+    let heading = if view.mid_join_staging {
+        match view.mid_join_room_name.as_deref() {
+            Some(name) if !name.is_empty() => format!("对局进行中 · {name}"),
+            _ => "对局进行中".to_owned(),
+        }
+    } else {
+        state.csf_label(view.page().title_key, view.page().title_key)
+    };
     let accept_highlight = state
         .frontend
         .multiplayer_setup
@@ -421,7 +428,7 @@ pub(crate) fn render_multiplayer_setup(
         if let Some(panel) = layout.crew_bar {
             push_rect_outline(&mut controls, atlas, panel, ROSTER_BOX_RGB, SHELL_CONTROL_DEPTH);
             texts.push(sized(
-                "FPS 接管增益与冷却", layout.crew_caption, ShellAlign::V_CENTER,
+                "FPS 战前设定（局内锁定）", layout.crew_caption, ShellAlign::V_CENTER,
                 SHELL_LABEL_TEXT_RGB, SHELL_CONTROL_TEXT_DEPTH, 0.93,
             ));
             if view.dialog.host {
@@ -434,7 +441,7 @@ pub(crate) fn render_multiplayer_setup(
                     rgb, SHELL_CONTROL_TEXT_DEPTH, 0.9,
                 ));
             }
-            for (n, label) in ["伤害", "减伤", "射速", "射程", "换人", "阵亡"].iter().enumerate() {
+            for (n, label) in ["伤害", "减伤", "射速", "射程", "爆头", "移速", "换人", "阵亡"].iter().enumerate() {
                 texts.push(sized(
                     label, layout.crew_labels[n], ShellAlign::V_CENTER,
                     SHELL_LABEL_TEXT_RGB, SHELL_CONTROL_TEXT_DEPTH, 0.9,
@@ -475,7 +482,7 @@ pub(crate) fn render_multiplayer_setup(
                             SHELL_CONTROL_TEXT_DEPTH, 0.85,
                         ));
                     }
-                    CrewRow::Pilot if !view.dialog.manual_ready() => {
+                    CrewRow::Pilot if !view.dialog.manual_ready() && !view.mid_join_staging => {
                         let ready = view.row_icons[row].as_ref().is_some_and(|icon| icon.accepted);
                         let status = RectPx::new(cells[2].x, band.y, band.x + band.w - cells[2].x, band.h);
                         texts.push(sized(
@@ -501,10 +508,16 @@ pub(crate) fn render_multiplayer_setup(
             };
             let width = (band.x + band.w - left).max(1);
             let fit = width as f32 / (font.text_width(status).max(1) as f32 * scale.factor());
+            let status_rgb = match status {
+                "游戏中" => [0.35, 1.0, 0.55],
+                "待进入" => [1.0, 0.88, 0.32],
+                "未准备" => SHELL_LABEL_TEXT_RGB,
+                _ => ROOM_TEXT_RGB,
+            };
             texts.push(sized(
                 status, RectPx::new(left, band.y, width, band.h),
                 ShellAlign::V_CENTER | ShellAlign::H_CENTER,
-                if status == "未准备" { SHELL_LABEL_TEXT_RGB } else { ROOM_TEXT_RGB },
+                status_rgb,
                 SHELL_CONTROL_TEXT_DEPTH, fit.min(0.86),
             ));
         }
@@ -1193,6 +1206,9 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
         if view.stock_campaign && id==CHOOSE_MAP {
             return Some(crate::i18n::tr("VERA:ChooseCampaign"));
         }
+        if id == ACCEPT && view.mid_join_staging {
+            return Some(if view.locked { "正在进入..." } else { "进入游戏" }.to_owned());
+        }
         if view.dialog.manual_ready() && matches!(id, ACCEPT | START) {
             let session = &state.match_state.session;
             let launch = session.network_setup()?;
@@ -1224,8 +1240,11 @@ fn widget_text(state: &AppState, view: &SetupView, id: i32) -> Option<String> {
             .trackbar_bounds
             .credits_from_visual_position(bar.value)
             .to_string(),
-        id if CREW_BARS[..4].contains(&id) => format!("{}%", bar.value),
-        id if CREW_BARS[4..].contains(&id) => format!("{}s", bar.value),
+        id if id == CREW_BARS[4] => {
+            if bar.value <= 100 { "关".to_owned() } else { format!("{:.2}x", bar.value as f32 / 100.0) }
+        }
+        id if CREW_BARS[..4].contains(&id) || id == CREW_BARS[5] => format!("{}%", bar.value),
+        id if CREW_BARS[6..].contains(&id) => format!("{}秒", bar.value),
         // 1 is Teams Off.
         TEAM_COUNT if bar.value < 2 => crate::i18n::tr("VERA:TeamsOff"),
         SUPERWEAPON_LIMIT => crate::ui::skirmish_shell::game_options::superweapon_limit_text(

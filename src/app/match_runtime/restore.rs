@@ -310,3 +310,167 @@ pub(crate) fn commit_prepared_load(
     crate::app::input::control_modes::apply_campaign_default_mode(state);
     log::info!("Load: restored simulation from {}", path.display());
 }
+
+/// Atomically install a donor's compressed multiplayer mid-join snapshot and
+/// its matching `SequencedCheckpoint`, then refresh presentation caches in-place.
+/// On any error, the live `Simulation` and `LiveCommandSession` remain untouched
+/// so the caller seamlessly falls back to frame-0 burst replay.
+pub(crate) fn apply_mid_join_snapshot_in_place(
+    state: &mut AppState,
+    compressed: &[u8],
+) -> anyhow::Result<u32> {
+    use anyhow::Context;
+    crate::app::match_runtime::sim_tick::finish_threaded_frame(state);
+    let pkg = crate::net::mid_join_snapshot::decode_compressed(compressed)
+        .context("decode mid-join snapshot package")?;
+    let target_frame = pkg.sequenced.committed_frame;
+
+    let (resources, terrain_speed, local_identity) = {
+        let runtime = state
+            .match_state
+            .sim_runtime
+            .runtime()
+            .context("missing sim runtime for mid-join snapshot")?;
+        let live = state
+            .match_state
+            .live_network
+            .as_ref()
+            .context("missing live network session for mid-join snapshot")?;
+        let local_relay_source = live
+            .mid_join_local_relay_source()
+            .context("missing local relay source for mid-join snapshot")?;
+        let local_sim_sender =
+            crate::sim::command::MidJoinRecord::sim_sender_for_relay_source(local_relay_source)
+                .context("mid-join relay source out of range")?;
+        let target_house_index = live
+            .mid_join_local_house_index()
+            .context("missing mid-join target house index")?;
+        let fallback_followed_house = runtime
+            .simulation
+            .session()
+            .current_house()
+            .map(|id| runtime.simulation.interner().resolve(id).to_owned());
+        (
+            runtime.resources.clone(),
+            runtime.simulation.terrain_speed_config().clone(),
+            crate::sim::snapshot::mid_join_snapshot::MidJoinLocalIdentity {
+                local_sim_sender,
+                target_house_index,
+                fallback_followed_house,
+            },
+        )
+    };
+
+    let (restored_sim, map_restore) = pkg
+        .world
+        .restore_for_mid_join(
+            &resources.rules,
+            resources.terrain_template.clone(),
+            terrain_speed,
+            local_identity,
+        )
+        .context("restore mid-join simulation snapshot")?;
+
+    // Commit checkpoint ONLY after simulation restore & hash checks succeeded.
+    {
+        let live = state
+            .match_state
+            .live_network
+            .as_mut()
+            .context("missing live network session at snapshot commit")?;
+        live.restore_from_checkpoint(pkg.sequenced)
+            .map_err(|e| anyhow::anyhow!("restore sequenced checkpoint: {e}"))?;
+    }
+
+    let binary_frame = restored_sim.session().binary_frame();
+    let tick = restored_sim.session().tick();
+    let owner = restored_sim
+        .session()
+        .current_house()
+        .map(|id| restored_sim.interner().resolve(id).to_owned());
+    {
+        let runtime = state
+            .match_state
+            .sim_runtime
+            .write_sim(SimWrite::Lifecycle)
+            .context("missing sim runtime at mid-join snapshot commit")?;
+        runtime.simulation = restored_sim;
+        if let Some(ref owner) = owner {
+            runtime.simulation.prepare_fog_view_for(owner);
+        }
+    }
+
+    // Refresh presentation caches in-place to match the restored world.
+    if let Some(map_restore) = map_restore {
+        state
+            .match_state
+            .match_presentation
+            .overlays
+            .replace_from_source(map_restore.occupied_overlays);
+    }
+    state.match_state.match_presentation.combat_lights.clear();
+    state.match_state.match_presentation.lasers.clear_on_load();
+    state
+        .match_state
+        .match_presentation
+        .flying_credits
+        .borrow_mut()
+        .clear_on_load();
+    state
+        .match_state
+        .match_presentation
+        .talk_bubble
+        .clear_on_load();
+    state
+        .match_state
+        .match_presentation
+        .electric_bolts
+        .clear_on_load();
+    state
+        .match_state
+        .match_presentation
+        .line_trails
+        .clear_on_load();
+    state
+        .match_state
+        .match_presentation
+        .pixel_fx
+        .borrow_mut()
+        .clear_on_load();
+    state
+        .match_state
+        .match_presentation
+        .sinking_waterlines
+        .borrow_mut()
+        .clear();
+    state
+        .match_state
+        .match_presentation
+        .target_lines
+        .reanchor_after_load(binary_frame);
+    state
+        .match_state
+        .match_presentation
+        .sidebar_gadget_state
+        .last_sim_tick = tick;
+    state.match_state.match_presentation.has_radar =
+        crate::app::presentation::building_anim::local_has_radar(state);
+    if let Some(shroud) = state.match_state.match_presentation.shroud_buffer.as_mut() {
+        shroud.mark_stale();
+    }
+    if let Some(minimap) = state.match_state.match_presentation.minimap.as_mut() {
+        minimap.mark_stale();
+    }
+    crate::app::input::dispatch::selection_navigation::reset_for_world_replacement(
+        &mut state.match_state.input,
+    );
+    crate::app::loading::transitions::sync_in_game_options_speed_from_sim(state);
+    state.match_state.refresh_relation_colors();
+    state.platform.frame_pacer.reset_for_new_world();
+    crate::app::presentation::sidebar_render::refresh_sidebar_projection(state);
+    crate::app::presentation::render::prewarm_3d_scene_for_match(state);
+    log::info!(
+        "Installed mid-join snapshot at frame {target_frame} (binary_frame={binary_frame}) — catching up tail frames only"
+    );
+    Ok(target_frame)
+}

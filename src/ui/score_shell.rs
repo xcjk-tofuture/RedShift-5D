@@ -108,6 +108,67 @@ const NUMBER_KIND1: Kind1Params = Kind1Params {
     range: 64,
 };
 
+/// Active scoreboard tab inside the shared board panel (Tab menu & end screens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScoreboardTab {
+    #[default]
+    Rts,
+    Fps,
+}
+
+impl ScoreboardTab {
+    pub const ALL: [Self; 2] = [Self::Rts, Self::Fps];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rts => "RTS 运营榜",
+            Self::Fps => "FPS 战绩榜",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Rts => Self::Fps,
+            Self::Fps => Self::Rts,
+        }
+    }
+}
+
+/// Unified `[RTS 运营榜]` | `[FPS 战绩榜]` tab strip rectangles anchored at `(anchor_x, top_y)`.
+pub fn scoreboard_tab_rects(anchor_x: i32, top_y: i32, scale: f32) -> [RectPx; 2] {
+    let tab_w = (124.0 * scale).round().max(84.0) as i32;
+    let tab_h = (22.0 * scale).round().max(18.0) as i32;
+    let gap = (6.0 * scale).round().max(3.0) as i32;
+    [
+        RectPx::new(anchor_x, top_y, tab_w, tab_h),
+        RectPx::new(anchor_x + tab_w + gap, top_y, tab_w, tab_h),
+    ]
+}
+
+/// Hit-test window/layout coordinates against `[rts_rect, fps_rect]`.
+pub fn hit_test_scoreboard_tabs(tabs: [RectPx; 2], x: i32, y: i32) -> Option<ScoreboardTab> {
+    let hit = |r: RectPx| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+    if hit(tabs[0]) {
+        Some(ScoreboardTab::Rts)
+    } else if hit(tabs[1]) {
+        Some(ScoreboardTab::Fps)
+    } else {
+        None
+    }
+}
+
+/// One player's FPS combat score line (Tab scoreboard and end-of-match settlement).
+/// `kills` counts ONLY enemy human-piloted unit kills; `deaths` counts piloted deaths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FpsScoreRow {
+    pub name: String,
+    pub role_tag: String,
+    pub rgb: [u8; 3],
+    pub kills: u32,
+    pub deaths: u32,
+    pub score: i32,
+}
+
 /// One player's line on the score screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoreRow {

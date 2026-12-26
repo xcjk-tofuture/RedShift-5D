@@ -17,8 +17,8 @@ use crate::net::event_packet::{EVENT_PACKET_HEADER_LEN, EventPacketCodec};
 use crate::net::udp::LanUdpTransport;
 use crate::sim::command::{
     ADD_PLAYER_OPCODE, CommandRecord, EMPTY_OPCODE, ExitRecord, FRAME_SYNC_OPCODE,
-    GAME_SPEED_OPCODE, LATENCY_FUDGE_OPCODE, MESSAGE_OPCODE, PROCESS_TIME_OPCODE,
-    REMOVE_PLAYER_OPCODE, RESPONSE_TIME_OPCODE, TIMING_OPCODE,
+    GAME_SPEED_OPCODE, LATENCY_FUDGE_OPCODE, MESSAGE_OPCODE, MidJoinRecord, PROCESS_TIME_OPCODE,
+    REMOVE_PLAYER_OPCODE, RESPONSE_TIME_OPCODE, TIMING_OPCODE, VERA_MID_JOIN_OPCODE,
 };
 use crate::sim::command_queue::{FRAMEINFO_EVENT_OPCODE, FrameInfo, OUT_LIST_CAPACITY};
 use crate::sim::world::{
@@ -27,6 +27,10 @@ use crate::sim::world::{
 use crate::util::time::Instant;
 
 const BUFFERED_FRAMES: usize = 64;
+// While replaying history (mid-join / reconnect restore), buffer far more
+// frames and pull rapidly whenever the previous pull advanced our cursor.
+const RESTORE_BUFFERED_FRAMES: usize = 2048;
+const RESTORE_FAST_PULL_INTERVAL_MS: i32 = 16;
 // The most records a relay's frame carries: each federated relay's batches,
 // each batch at most a whole OutList (`decode_batch`), and one leaving record
 // per source.
@@ -415,6 +419,26 @@ struct RelayDesync {
     other: (u8, u32),
 }
 
+/// Exact relay sequencing cursor captured immediately after `OrderEntry::FrameEnd`
+/// for `committed_frame`, before any subsequent `Pause` / `Rate` / `Desync` or
+/// next-frame entry is consumed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SequencedCheckpoint {
+    pub committed_frame: u32,
+    pub next_sequence: u64,
+    pub houses: [Option<i8>; MAX_PEERS as usize],
+    pub last_batch: [u64; MAX_PEERS as usize],
+    pub refused: u32,
+    pub pace_fps: u16,
+    pub pause_paused: bool,
+    pub pause_frame: u32,
+    pub pause_epoch: u64,
+    pub pause_supported_sources: u32,
+    pub pause_active_sources: u32,
+    pub pause_refused: bool,
+    pub latest_samples: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Default)]
 struct CommittedFrame {
     frame: u32,
@@ -428,6 +452,8 @@ struct CommittedFrame {
     pauses: Vec<MatchPauseChange>,
     // A DESYNC record after the previous frame ends the match here.
     desync: Option<RelayDesync>,
+    // Exact sequencing cursor at this frame's `FrameEnd` boundary.
+    checkpoint: Option<SequencedCheckpoint>,
 }
 
 /// VERA: a game that watches the match instead of playing in it (relay
@@ -508,6 +534,9 @@ pub(super) struct SequencedSession {
     // lies in the history it is reading, so it submits nothing until caught up.
     restoring: bool,
     last_restore_log: Option<u32>,
+    last_restore_pull_seq: u64,
+    restore_started_at: Option<Instant>,
+    last_dispatched_checkpoint: Option<SequencedCheckpoint>,
     submissions: VecDeque<Submission>,
     sample_sent: Option<u32>,
     // Derived checksum samples from immutable post-Logic contexts, evicted in
@@ -535,6 +564,7 @@ impl SequencedSession {
         cert: &OrderingCertificate,
     ) -> Result<Self, LiveCommandError> {
         let watch_delay = transport.relay_watch_delay();
+        let mid_join = transport.mid_join_certificate().is_some();
         let player_source = match watch_delay {
             Some(_) => None,
             None => Some(
@@ -544,7 +574,9 @@ impl SequencedSession {
             ),
         };
         let mut houses = [None; MAX_PEERS as usize];
-        if let Some(source) = player_source {
+        if let Some(source) = player_source
+            && !mid_join
+        {
             houses[usize::from(source)] = Some(local_house);
         }
         for (house, endpoint) in transport.connections().peers() {
@@ -567,11 +599,25 @@ impl SequencedSession {
         };
         let mask = roster_mask(&houses);
         let (identity, fps, count) = agreement.sequencing_identity()?;
-        if mask != cert.sources_mask || fps != cert.tick_hz || count != mask.count_ones() as usize {
+        let mask_ok = if mid_join {
+            // Mid-joiner bootstraps the initial startup roster while its own source
+            // bit is in the expanded certificate and will arrive via OrderEntry::Join.
+            cert.sources_mask & (1 << local_source) != 0
+                && mask & (1 << local_source) == 0
+                && (mask & cert.sources_mask) == mask
+                && count == mask.count_ones() as usize
+        } else {
+            mask == cert.sources_mask && count == mask.count_ones() as usize
+        };
+        if !mask_ok || fps != cert.tick_hz {
             return Err(StartupError::InvalidAdmission.into());
         }
         let mut session = Self::with_roster(houses, local_source, identity, cert.tick_hz);
         session.pacing = cert.pacing;
+        if mid_join {
+            session.restoring = true;
+            session.restore_started_at = Some(Instant::now());
+        }
         session.watch = watch_delay.map(|delay_seconds| Watch {
             delay_seconds,
             samples: VecDeque::new(),
@@ -635,6 +681,9 @@ impl SequencedSession {
             refused: 0,
             restoring: false,
             last_restore_log: None,
+            last_restore_pull_seq: 0,
+            restore_started_at: None,
+            last_dispatched_checkpoint: None,
             submissions: VecDeque::new(),
             sample_sent: None,
             samples: VecDeque::new(),
@@ -653,10 +702,115 @@ impl SequencedSession {
     /// batch counter to restore.
     pub(super) fn begin_restore(&mut self) {
         self.restoring = self.watch.is_none();
+        if self.restoring {
+            self.restore_started_at = Some(Instant::now());
+            self.last_restore_pull_seq = 0;
+        }
     }
 
     pub(super) fn restoring(&self) -> bool {
         self.restoring
+    }
+
+    pub(super) fn last_dispatched_checkpoint(&self) -> Option<&SequencedCheckpoint> {
+        self.last_dispatched_checkpoint.as_ref()
+    }
+
+    /// Jump a restoring/mid-joining session forward to an exact donor
+    /// `SequencedCheckpoint` captured at `committed_frame`'s `FrameEnd`.
+    pub(super) fn restore_from_checkpoint(
+        &mut self,
+        checkpoint: SequencedCheckpoint,
+        transport: Option<&mut LanUdpTransport>,
+    ) -> Result<(), LiveCommandError> {
+        if !self.restoring || checkpoint.next_sequence == 0 || checkpoint.pace_fps == 0 {
+            return Err(SequencedError::InvalidTimeline.into());
+        }
+        if self
+            .current
+            .is_some_and(|(c, _)| c.frame > checkpoint.committed_frame)
+        {
+            return Err(SequencedError::InvalidTimeline.into());
+        }
+        let next_frame = checkpoint
+            .committed_frame
+            .checked_add(1)
+            .ok_or(SequencedError::InvalidTimeline)?;
+        let need_pull = if checkpoint.next_sequence > self.next_sequence {
+            self.houses = checkpoint.houses;
+            self.last_batch = checkpoint.last_batch;
+            self.refused = checkpoint.refused;
+            self.pace_fps = checkpoint.pace_fps;
+            self.pause = CanonicalPause {
+                paused: checkpoint.pause_paused,
+                frame: checkpoint.pause_frame,
+                epoch: checkpoint.pause_epoch,
+            };
+            self.pause_supported_sources = checkpoint.pause_supported_sources;
+            self.pause_active_sources = checkpoint.pause_active_sources;
+            self.pause_refused = checkpoint.pause_refused;
+            self.next_sequence = checkpoint.next_sequence;
+            self.entries
+                .retain(|&seq, _| seq >= checkpoint.next_sequence);
+            self.frames.clear();
+            self.assembling = CommittedFrame {
+                frame: next_frame,
+                ..Default::default()
+            };
+            self.last_restore_pull_seq = 0;
+            self.last_control = None;
+            true
+        } else {
+            // Already pre-fetched into `self.frames` while sim waited at frame 0:
+            // drop frames strictly before `next_frame` and keep the monotonic cursor.
+            while self
+                .frames
+                .front()
+                .is_some_and(|f| f.frame < next_frame)
+            {
+                self.frames.pop_front();
+            }
+            if self.assembling.frame < next_frame
+                || self
+                    .frames
+                    .front()
+                    .map_or(self.assembling.frame != next_frame, |f| {
+                        f.frame != next_frame
+                    })
+            {
+                return Err(SequencedError::InvalidTimeline.into());
+            }
+            false
+        };
+        let committed_checksum = checkpoint
+            .latest_samples
+            .iter()
+            .find(|&&(f, _)| f == checkpoint.committed_frame)
+            .map_or(0, |&(_, c)| c);
+        self.samples.clear();
+        for &(f, c) in checkpoint.latest_samples.iter().rev() {
+            self.samples.push_back((f, c));
+        }
+        self.sample_sent = Some(checkpoint.committed_frame);
+        self.current = Some((
+            NetworkQueueContext {
+                frame: checkpoint.committed_frame,
+                checksum: committed_checksum,
+            },
+            true,
+        ));
+        self.lost.clear();
+        self.speed_changes.clear();
+        self.pause_changes.clear();
+        self.head_frame = self.head_frame.max(checkpoint.committed_frame);
+        self.last_dispatched_checkpoint = Some(checkpoint);
+        if need_pull
+            && self.started
+            && let Some(transport) = transport
+        {
+            let _ = transport.pull_ordering(self.next_sequence);
+        }
+        Ok(())
     }
 
     /// This game watches the match instead of playing in it.
@@ -677,13 +831,15 @@ impl SequencedSession {
     fn buffered_frames(&self) -> usize {
         if self.watch.is_some() {
             usize::MAX
+        } else if self.restoring {
+            RESTORE_BUFFERED_FRAMES
         } else {
             BUFFERED_FRAMES
         }
     }
 
     fn reorder_window(&self) -> u64 {
-        if self.watch.is_some() {
+        if self.watch.is_some() || self.restoring {
             WATCH_REORDER_WINDOW
         } else {
             REORDER_WINDOW
@@ -704,12 +860,22 @@ impl SequencedSession {
     /// which the restoring relay session took as its counter.
     fn settle_restore(&mut self, frame: u32) {
         if self.statuses > 0
+            && self.houses[usize::from(self.local_source)].is_some()
             && self.next_sequence >= self.remote_next_sequence
             && self.head_frame.saturating_sub(frame) <= u32::from(self.pace_fps) / 2
         {
             self.restoring = false;
+            let elapsed_ms = self
+                .restore_started_at
+                .take()
+                .map_or(0, |at| at.elapsed().as_millis());
+            let fps = if elapsed_ms > 0 {
+                (u128::from(frame) * 1000) / elapsed_ms
+            } else {
+                0
+            };
             log::info!(
-                "Rejoined the match at frame {frame} after batch {}",
+                "Rejoined the match at frame {frame} after batch {} (catchup {elapsed_ms} ms, ~{fps} fps)",
                 self.last_batch[usize::from(self.local_source)]
             );
         }
@@ -1115,12 +1281,20 @@ impl SequencedSession {
             return;
         }
         if self.restoring {
-            // RESTORING: the relay pushes no new records; read them by PULL.
+            // RESTORING: the relay pushes no new records; pipeline PULLs quickly
+            // while the previous pull advanced `next_sequence`, otherwise back off
+            // to `RESTORE_PULL_INTERVAL_MS` to wait for in-flight packets / loss retry.
+            let pull_interval = if self.next_sequence > self.last_restore_pull_seq {
+                RESTORE_FAST_PULL_INTERVAL_MS
+            } else {
+                RESTORE_PULL_INTERVAL_MS as i32
+            };
             if self.ordering_gap().is_some()
-                && service_due(self.last_control, now, RESTORE_PULL_INTERVAL_MS as i32)
+                && service_due(self.last_control, now, pull_interval)
                 && transport.pull_ordering(self.next_sequence).is_ok()
             {
                 self.last_control = Some(now);
+                self.last_restore_pull_seq = self.next_sequence;
             }
             return;
         }
@@ -1212,8 +1386,11 @@ impl SequencedSession {
                 epoch,
                 ..
             } => {
-                let sources = roster_mask(&self.houses);
-                if (supported_sources | active_sources) & !sources != 0
+                // Mid-match joins expand the relay's active source mask before peers
+                // replay `OrderEntry::Join` from the journal. Only bits at or beyond
+                // `MAX_PEERS` (outside the protocol's 30-source space) are invalid.
+                let valid_sources = (1_u32 << MAX_PEERS) - 1;
+                if (supported_sources | active_sources) & !valid_sources != 0
                     || request_id >= self.next_pause_request
                 {
                     return Err(SequencedError::InvalidTimeline);
@@ -1263,7 +1440,8 @@ impl SequencedSession {
                     | OrderEntry::Departure { sequence, .. }
                     | OrderEntry::Pause { sequence, .. }
                     | OrderEntry::Rate { sequence, .. }
-                    | OrderEntry::Desync { sequence, .. } => *sequence,
+                    | OrderEntry::Desync { sequence, .. }
+                    | OrderEntry::Join { sequence, .. } => *sequence,
                 };
                 if sequence >= self.next_sequence
                     && sequence - self.next_sequence < self.reorder_window()
@@ -1473,6 +1651,22 @@ impl SequencedSession {
                     let next = frame
                         .checked_add(1)
                         .ok_or(SequencedError::InvalidTimeline)?;
+                    let checkpoint = SequencedCheckpoint {
+                        committed_frame: frame,
+                        next_sequence: self.next_sequence,
+                        houses: self.houses,
+                        last_batch: self.last_batch,
+                        refused: self.refused,
+                        pace_fps: self.pace_fps,
+                        pause_paused: self.pause.paused,
+                        pause_frame: self.pause.frame,
+                        pause_epoch: self.pause.epoch,
+                        pause_supported_sources: self.pause_supported_sources,
+                        pause_active_sources: self.pause_active_sources,
+                        pause_refused: self.pause_refused,
+                        latest_samples: self.samples.iter().rev().take(4).copied().collect(),
+                    };
+                    self.assembling.checkpoint = Some(checkpoint);
                     self.frames.push_back(std::mem::replace(
                         &mut self.assembling,
                         CommittedFrame {
@@ -1645,6 +1839,33 @@ impl SequencedSession {
                         outlier: (outlier, outlier_checksum),
                         other: (other, other_checksum),
                     });
+                }
+                OrderEntry::Join {
+                    frame,
+                    source,
+                    house,
+                    role,
+                    ..
+                } => {
+                    if frame != self.assembling.frame
+                        || usize::from(source) >= self.houses.len()
+                        || self.houses[usize::from(source)].is_some()
+                    {
+                        return Err(SequencedError::InvalidTimeline);
+                    }
+                    let sim_sender = MidJoinRecord::sim_sender_for_relay_source(source)
+                        .ok_or(SequencedError::InvalidTimeline)?;
+                    self.houses[usize::from(source)] = Some(sim_sender);
+                    self.pause_active_sources |= 1 << source;
+                    let record = MidJoinRecord {
+                        source: sim_sender,
+                        frame: i32::try_from(frame).map_err(|_| SequencedError::InvalidTimeline)?,
+                        target_house: house,
+                        role,
+                    }
+                    .encode()
+                    .map_err(|_| SequencedError::InvalidTimeline)?;
+                    self.assembling.records.push(record);
                 }
             }
         }
@@ -1928,7 +2149,7 @@ impl SequencedSession {
         }
         self.check_watch_samples(context.frame)?;
         self.flush_local_commands(transport, queues, context, now)?;
-        let Some(frame) = self
+        let Some(mut frame) = self
             .frames
             .pop_front_if(|frame| frame.frame == context.frame)
         else {
@@ -1939,6 +2160,9 @@ impl SequencedSession {
                 .desync_frame
                 .get_or_insert(desync.sample_frame);
             return Err(self.desync_error(desync).into());
+        }
+        if let Some(checkpoint) = frame.checkpoint.take() {
+            self.last_dispatched_checkpoint = Some(checkpoint);
         }
         for record in frame.records {
             if !queues.admit_received(record) {
@@ -1975,6 +2199,7 @@ fn gameplay_opcode(opcode: u8) -> bool {
             | MESSAGE_OPCODE
             | RESPONSE_TIME_OPCODE
             | ADD_PLAYER_OPCODE
+            | VERA_MID_JOIN_OPCODE
     )
 }
 
@@ -3002,5 +3227,120 @@ mod watch_tests {
                 remote: 9
             })
         ));
+    }
+
+    #[test]
+    fn sequenced_checkpoint_captures_frame_end_and_restores_across_pause() {
+        let mut donor = SequencedSession::with_roster([Some(0), Some(1), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None], 0, [7; 32], 15);
+        donor
+            .receive(
+                OrderEvent::Entry(OrderEntry::FrameEnd {
+                    sequence: 1,
+                    frame: 1,
+                }),
+                Instant::now(),
+            )
+            .unwrap();
+        donor
+            .receive(
+                OrderEvent::Entry(OrderEntry::Pause {
+                    sequence: 2,
+                    frame: 1,
+                    epoch: 1,
+                    source: 0,
+                    paused: true,
+                }),
+                Instant::now(),
+            )
+            .unwrap();
+        donor.assemble().unwrap();
+        // Checkpoint inside frame 1 MUST stop at sequence 2 (right after FrameEnd 1),
+        // BEFORE Pause (sequence 2) is applied!
+        let frame1 = donor.frames.pop_front().unwrap();
+        let cp = frame1.checkpoint.expect("FrameEnd must attach checkpoint");
+        assert_eq!(cp.committed_frame, 1);
+        assert_eq!(cp.next_sequence, 2);
+        assert!(!cp.pause_paused);
+        assert_eq!(cp.pause_epoch, 0);
+
+        // Fresh restoring mid-join session jumps straight to frame 1 checkpoint.
+        let mut joiner = SequencedSession::with_roster([Some(0), Some(1), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None], 2, [7; 32], 15);
+        joiner.restoring = true;
+        joiner.restore_from_checkpoint(cp.clone(), None).unwrap();
+        assert_eq!(joiner.next_sequence, 2);
+        assert_eq!(joiner.assembling.frame, 2);
+        assert!(!joiner.pause.paused);
+        assert_eq!(
+            joiner.current.map(|(c, done)| (c.frame, c.checksum, done)),
+            Some((1, 0, true))
+        );
+        assert_eq!(joiner.sample_sent, Some(1));
+
+        // Feed the Pause (seq 2), Resume (seq 3), Join (seq 4), FrameEnd 2 (seq 5).
+        for entry in [
+            OrderEntry::Pause {
+                sequence: 2,
+                frame: 1,
+                epoch: 1,
+                source: 0,
+                paused: true,
+            },
+            OrderEntry::Pause {
+                sequence: 3,
+                frame: 1,
+                epoch: 2,
+                source: 0,
+                paused: false,
+            },
+            OrderEntry::Join {
+                sequence: 4,
+                frame: 2,
+                source: 2,
+                house: 0,
+                role: vera20k_relay_protocol::MID_JOIN_ROLE_UNITS_ONLY,
+            },
+            OrderEntry::FrameEnd {
+                sequence: 5,
+                frame: 2,
+            },
+        ] {
+            joiner
+                .receive(OrderEvent::Entry(entry), Instant::now())
+                .unwrap();
+        }
+        joiner.assemble().unwrap();
+        assert_eq!(joiner.frames.len(), 1);
+        assert_eq!(joiner.frames[0].frame, 2);
+        assert_eq!(joiner.houses[2], Some(66));
+        assert_eq!(joiner.pause.epoch, 2);
+        assert!(!joiner.pause.paused);
+
+        // Pre-fetched case: restoring frame-1 checkpoint when frames 1..3 are already buffered
+        // pops frame 1, retains [2, 3], and does not rewind `next_sequence`.
+        let mut prefetched = SequencedSession::with_roster([Some(0), Some(1), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None], 2, [7; 32], 15);
+        prefetched.restoring = true;
+        for frame in 1..=3u32 {
+            prefetched
+                .receive(
+                    OrderEvent::Entry(OrderEntry::FrameEnd {
+                        sequence: u64::from(frame),
+                        frame,
+                    }),
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        prefetched.assemble().unwrap();
+        assert_eq!(prefetched.next_sequence, 4);
+        assert_eq!(prefetched.frames.len(), 3);
+        prefetched.restore_from_checkpoint(cp, None).unwrap();
+        assert_eq!(prefetched.next_sequence, 4);
+        let retained: Vec<u32> = prefetched.frames.iter().map(|f| f.frame).collect();
+        assert_eq!(retained, vec![2, 3]);
+        assert_eq!(
+            prefetched.current.map(|(c, done)| (c.frame, done)),
+            Some((1, true))
+        );
+        assert_eq!(prefetched.sample_sent, Some(1));
     }
 }

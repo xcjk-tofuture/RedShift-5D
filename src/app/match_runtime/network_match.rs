@@ -230,9 +230,250 @@ pub(crate) fn receive_departure(
     destroy_connection(session, sim, source, ConnectionError::Left, Some(live))
 }
 
+pub(crate) fn push_presence_toast(
+    state: &mut AppState,
+    name: &str,
+    kind: crate::app::presentation::presence_toast::PresenceToastKind,
+) {
+    let clean: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return;
+    }
+    let text = kind.format_text(&clean);
+    let now_ms = state
+        .match_state
+        .match_presentation
+        .tooltip_epoch
+        .elapsed()
+        .as_millis() as u64;
+    state
+        .match_state
+        .match_presentation
+        .presence_toasts
+        .push(text, kind, now_ms);
+}
+
+/// Emit top-right join toasts for newly committed mid-joiners (`apply_mid_join`).
+pub(crate) fn drain_mid_join_notices(state: &mut AppState) {
+    if state.match_state.sim_runtime.is_lent() || state.match_state.sim_runtime.runtime().is_none()
+    {
+        return;
+    }
+    let joined = state.match_state.sim_runtime.take_mid_join_notices();
+    if joined.is_empty() {
+        return;
+    }
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
+    for sender in joined {
+        if !state
+            .match_state
+            .match_presentation
+            .toasted_mid_joins
+            .insert(sender)
+        {
+            continue;
+        }
+        let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+            return;
+        };
+        let is_local = runtime.simulation.local_admitted_command_source() == Some(sender);
+        if restoring || is_local {
+            continue;
+        }
+        let name = source_display_name(state, &runtime.simulation, sender);
+        push_presence_toast(
+            state,
+            &name,
+            crate::app::presentation::presence_toast::PresenceToastKind::Joined,
+        );
+    }
+}
+
+/// Emit top-right kill feed for everyone, and stack the special human-kill
+/// announcement onto the killer's own center FPS kill-score feed (no top-left
+/// message duplication).
+pub(crate) fn drain_fps_human_kill_notices(state: &mut AppState) {
+    if state.match_state.sim_runtime.is_lent() || state.match_state.sim_runtime.runtime().is_none()
+    {
+        return;
+    }
+    let kills = state.match_state.sim_runtime.take_fps_human_kill_notices();
+    if kills.is_empty() {
+        return;
+    }
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
+    if restoring {
+        return;
+    }
+    let now_ms = state
+        .match_state
+        .match_presentation
+        .tooltip_epoch
+        .elapsed()
+        .as_millis() as u64;
+    let now_secs = crate::app::presentation::render::wall_clock_secs();
+    for notice in kills {
+        let (killer_name, victim_name, local_source, unit_label, victim_pts, promo_sound) = {
+            let Some(runtime) = state.match_state.sim_runtime.runtime() else {
+                return;
+            };
+            let sim = &runtime.simulation;
+            let killer_name = source_display_name(state, sim, notice.killer_source);
+            let victim_name = source_display_name(state, sim, notice.victim_source);
+            let local_source = sim.local_admitted_command_source();
+            let unit_label = notice.killer_unit_type.map(|tid| {
+                let raw = sim.interner().resolve(tid);
+                let csf_key = runtime
+                    .resources
+                    .rules
+                    .object(raw)
+                    .and_then(|o| o.ui_name.as_deref());
+                csf_key
+                    .map(|k| state.csf_text(k))
+                    .filter(|s| !s.trim().is_empty() && !s.starts_with("MISSING:"))
+                    .unwrap_or_else(|| raw.to_owned())
+            });
+            let victim_cost = notice
+                .victim_unit_type
+                .and_then(|tid| {
+                    let raw = sim.interner().resolve(tid);
+                    runtime.resources.rules.object(raw).map(|o| o.cost)
+                })
+                .unwrap_or(0);
+            let victim_pts = if victim_cost > 0 {
+                (victim_cost / 10).max(1)
+            } else {
+                10
+            };
+            let promo_sound = runtime.resources.rules.sound_name("UnitPromoted");
+            (
+                killer_name,
+                victim_name,
+                local_source,
+                unit_label,
+                victim_pts,
+                promo_sound,
+            )
+        };
+        let (_feed_text, personal_label) = state
+            .match_state
+            .match_presentation
+            .presence_toasts
+            .record_human_kill(
+                notice.killer_source,
+                notice.victim_source,
+                &killer_name,
+                &victim_name,
+                unit_label.as_deref(),
+                notice.headshot,
+                local_source,
+                now_ms,
+            );
+        if local_source == Some(notice.killer_source) {
+            // Stack the special human-kill announcement directly onto the
+            // killer's own center FPS score feed (never shown to other players).
+            let cam = &mut state.match_state.input.camera_3d;
+            cam.fps_last_score_secs = now_secs;
+            if let Some(last) = cam.fps_kill_feed.last_mut()
+                && !last.human_kill
+                && (now_secs - last.born).abs() <= 0.25
+            {
+                last.label = personal_label;
+                last.born = now_secs;
+                last.headshot = last.headshot || notice.headshot;
+                last.human_kill = true;
+            } else {
+                cam.fps_kill_feed
+                    .push(crate::app::input::camera_3d::KillFeedEntry {
+                        label: personal_label,
+                        points: victim_pts,
+                        born: now_secs,
+                        headshot: notice.headshot,
+                        human_kill: true,
+                    });
+                if cam.fps_kill_feed.len() > 5 {
+                    cam.fps_kill_feed.remove(0);
+                }
+            }
+            state.match_state.match_audio.sound_events.push(
+                crate::audio::events::GameSoundEvent::VocAt {
+                    sound_id: promo_sound,
+                    source: None,
+                },
+            );
+            state.match_state.match_audio.sound_events.push(
+                crate::audio::events::GameSoundEvent::Eva {
+                    event: "EVA_UnitPromoted".to_owned(),
+                    type_override: None,
+                },
+            );
+        }
+    }
+}
+
 /// DestroyConnection's line (`0x005DA7A9..0x005DA83E`): the template with the
 /// House's UI name, in its HouseType's `Color=` scheme (`[[House+0x34]+0xC0]`).
 pub(crate) fn post_connection_line(state: &mut AppState, destroyed: ConnectionDestroyed) {
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
+    let mut toasted = false;
+    if !restoring {
+        let kind = if destroyed.key == "TXT_CONNECTION_LOST" {
+            crate::app::presentation::presence_toast::PresenceToastKind::Disconnected
+        } else {
+            crate::app::presentation::presence_toast::PresenceToastKind::Left
+        };
+        let display_name = destroyed.player.clone().unwrap_or_else(|| {
+            let owner_name = state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .map(|rt| rt.simulation.interner().resolve(destroyed.owner).to_owned())
+                .unwrap_or_default();
+            if !owner_name.is_empty() {
+                for src in nodes(&state.match_state.session) {
+                    if state
+                        .match_state
+                        .session
+                        .network_source_owner(src)
+                        .as_deref()
+                        == Some(owner_name.as_str())
+                    {
+                        let name = participant_name(&state.match_state.session, src);
+                        let clean: String =
+                            name.trim().chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            return clean;
+                        }
+                    }
+                }
+            }
+            owner_name
+        });
+        if !display_name.is_empty() {
+            push_presence_toast(state, &display_name, kind);
+            toasted = true;
+        }
+    }
+    let keep_legacy_top_left = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .is_some_and(|rt| rt.simulation.session().wol_tournament_game());
+    if toasted && !keep_legacy_top_left {
+        return;
+    }
     let color = crate::app::input::messages::HouseLineColor::Country;
     match destroyed.player {
         Some(player) => crate::app::input::messages::post_player_house_line(
@@ -264,19 +505,32 @@ pub(crate) fn drain_departures(state: &mut AppState) {
     if state.match_state.sim_runtime.runtime().is_none() {
         return;
     }
+    let restoring = state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match());
     let departed = state.match_state.sim_runtime.take_departed_senders();
     for sender in departed {
         let Some(runtime) = state.match_state.sim_runtime.runtime() else {
             return;
         };
-        let Some(source) = house_source(
+        let is_local = runtime.simulation.local_admitted_command_source() == Some(sender);
+        let name = source_display_name(state, &runtime.simulation, sender);
+        let maybe_source = house_source(
             &state.match_state.session,
             &runtime.simulation,
             i32::from(sender),
-        ) else {
-            continue;
-        };
-        kick(state, source, ConnectionError::Left);
+        );
+        if let Some(source) = maybe_source {
+            kick(state, source, ConnectionError::Left);
+        } else if !restoring && !is_local {
+            push_presence_toast(
+                state,
+                &name,
+                crate::app::presentation::presence_toast::PresenceToastKind::Left,
+            );
+        }
     }
     let lost = state
         .match_state
@@ -288,14 +542,22 @@ pub(crate) fn drain_departures(state: &mut AppState) {
         let Some(runtime) = state.match_state.sim_runtime.runtime() else {
             return;
         };
-        let Some(source) = house_source(
+        let is_local = runtime.simulation.local_admitted_command_source() == Some(house);
+        let name = source_display_name(state, &runtime.simulation, house);
+        let maybe_source = house_source(
             &state.match_state.session,
             &runtime.simulation,
             i32::from(house),
-        ) else {
-            continue;
-        };
-        kick(state, source, ConnectionError::Lost);
+        );
+        if let Some(source) = maybe_source {
+            kick(state, source, ConnectionError::Lost);
+        } else if !restoring && !is_local {
+            push_presence_toast(
+                state,
+                &name,
+                crate::app::presentation::presence_toast::PresenceToastKind::Disconnected,
+            );
+        }
     }
 }
 
@@ -405,6 +667,69 @@ pub(crate) fn recovery_notice(state: &AppState) -> Option<&'static str> {
     })
 }
 
+/// Live progress string for the in-game status notice during mid-join / restore
+/// catchup, falling back to the standard localized notice otherwise.
+pub(crate) fn recovery_notice_text(state: &AppState) -> Option<String> {
+    if let Some(live) = state.match_state.live_network.as_ref()
+        && live.restoring_match()
+        && let Some(rt) = state.match_state.sim_runtime.runtime()
+    {
+        let frame = rt.simulation.session().binary_frame();
+        if frame == 0
+            && crate::app::lan_service::is_mid_join(state)
+            && !state.match_state.mid_join_snapshot_settled
+        {
+            return Some("正在下载战场快照…".to_owned());
+        }
+        let head = live.relay_head_frame().unwrap_or(frame).max(frame);
+        if head > 0 {
+            let pct = ((u64::from(frame) * 100) / u64::from(head)).min(99);
+            return Some(format!("正在高速同步战场进度：{pct}% ({frame}/{head} 帧)"));
+        }
+        return Some("正在高速同步战场进度…".to_owned());
+    }
+    recovery_notice(state).map(crate::i18n::tr)
+}
+
+/// Canonical non-empty display name for any simulation command source,
+/// covering initial roster participants, lobby-synced mid-joiners (`>= 64`),
+/// local identity, and deterministic fallbacks (`FPS #N` / `PN`).
+pub(crate) fn source_display_name(state: &AppState, sim: &Simulation, source: i8) -> String {
+    let clean = |s: &str| -> String { s.trim().chars().filter(|c| !c.is_control()).collect() };
+    if let Some(idx) = house_source(&state.match_state.session, sim, i32::from(source)) {
+        let name = clean(&participant_name(&state.match_state.session, idx));
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if let Some(name) = state.match_state.session.mid_join_player_name(source) {
+        let name = clean(name);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if sim.local_admitted_command_source() == Some(source) {
+        let online = clean(&state.persistence.options_profile.online_name);
+        if !online.is_empty() {
+            return online;
+        }
+        if let Some(local) = state.match_state.session.local_player_name() {
+            let local = clean(local);
+            if !local.is_empty() {
+                return local;
+            }
+        }
+    }
+    if source >= crate::sim::command::MID_JOIN_SOURCE_BASE {
+        format!(
+            "FPS #{}",
+            i32::from(source - crate::sim::command::MID_JOIN_SOURCE_BASE) + 1
+        )
+    } else {
+        format!("P{}", i32::from(source) + 1)
+    }
+}
+
 /// The name of the player whose House is `house`, when it has one.
 fn house_player_name(state: &AppState, house: i8) -> Option<String> {
     let runtime = state.match_state.sim_runtime.runtime()?;
@@ -414,6 +739,13 @@ fn house_player_name(state: &AppState, house: i8) -> Option<String> {
         i32::from(house),
     )
     .map(|source| participant_name(&state.match_state.session, source))
+    .or_else(|| {
+        state
+            .match_state
+            .session
+            .mid_join_player_name(house)
+            .map(str::to_owned)
+    })
     .filter(|name| !name.is_empty())
 }
 
@@ -473,6 +805,93 @@ pub(crate) fn post_network_match_welcome(state: &mut AppState) {
     crate::app::input::camera_3d::start_network_camera(state);
 }
 
+/// Synchronize local UI/camera/fog/sidebar when an ordered mid-join or in-match
+/// crew role swap commits for the local player at frame `F`.
+pub(crate) fn sync_local_crew_role_change(state: &mut AppState) {
+    if !state.match_state.session_mode().is_network()
+        || state.match_state.sim_runtime.is_lent()
+    {
+        return;
+    }
+    // Wait until mid-join / restore catchup completes before transitioning
+    // camera & announcing FPS role, so the player drops straight into live play.
+    if state
+        .match_state
+        .live_network
+        .as_ref()
+        .is_some_and(|live| live.restoring_match())
+    {
+        return;
+    }
+    let changed = state
+        .match_state
+        .sim_runtime
+        .write_sim(SimWrite::Command)
+        .is_some_and(|rt| rt.simulation.take_local_crew_role_changed());
+    if !changed {
+        return;
+    }
+    let summary = state
+        .match_state
+        .sim_runtime
+        .runtime()
+        .and_then(|rt| rt.simulation.local_crew_role_summary());
+    state
+        .match_state
+        .match_presentation
+        .sidebar_projection
+        .reset_cameo_seed();
+    state.match_state.refresh_relation_colors();
+    if let Some(shroud) = state.match_state.match_presentation.shroud_buffer.as_mut() {
+        shroud.mark_stale();
+    }
+    if let Some(minimap) = state.match_state.match_presentation.minimap.as_mut() {
+        minimap.mark_stale();
+    }
+    let radar_available = crate::app::presentation::building_anim::local_has_radar(state);
+    crate::app::presentation::building_anim::set_local_tactical_radar(state, radar_available);
+    state.match_state.input.cancel_building_placement();
+    if let Some(summary) = summary {
+        use crate::sim::world::LocalCrewRole;
+        match summary.local_role {
+            LocalCrewRole::Rts => {
+                crate::app::input::camera_3d::reset_pilot_for_observation(state);
+                crate::app::input::messages::post_relay_notice(
+                    state,
+                    "已接管 RTS 指挥权（AI 代理已停止）",
+                );
+            }
+            LocalCrewRole::Fps => {
+                crate::app::input::camera_3d::clear_pending_network_actor(state);
+                let is_mid_join = state
+                    .match_state
+                    .live_network
+                    .as_ref()
+                    .is_some_and(|live| live.is_mid_join());
+                let in_2d_idle = !state.match_state.input.camera_3d.enabled
+                    && !state.match_state.input.camera_3d.fps_active;
+                if is_mid_join && in_2d_idle {
+                    crate::app::input::camera_3d::start_network_camera(state);
+                } else {
+                    crate::app::input::camera_3d::sync_camera_for_fps_role(state);
+                }
+                crate::app::input::messages::post_relay_notice(
+                    state,
+                    "当前为 FPS 直控位（按 E/V 附身单位，F3 切换3D/地图，F11 可在 RTS 空闲时接管）",
+                );
+            }
+            LocalCrewRole::Standby => {
+                crate::app::input::camera_3d::reset_pilot_for_observation(state);
+                crate::app::input::messages::post_relay_notice(
+                    state,
+                    "已让出 RTS（AI 代理接管），当前 FPS 席位已满（4/4）",
+                );
+            }
+        }
+    }
+    state.platform.window.request_redraw();
+}
+
 /// Drain synchronized FPS possession events and announce them in multiplayer chat notices.
 pub(crate) fn post_fps_possess_changes(state: &mut AppState) {
     if !state.match_state.session_mode().is_network() {
@@ -496,10 +915,7 @@ pub(crate) fn post_fps_possess_changes(state: &mut AppState) {
         let sim = &rt.simulation;
         let rules = &rt.resources.rules;
         for (source, entity_id) in notices {
-            let player_name = house_source(&state.match_state.session, sim, i32::from(source))
-                .map(|idx| participant_name(&state.match_state.session, idx))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| format!("P{}", i32::from(source) + 1));
+            let player_name = source_display_name(state, sim, source);
             let text = match entity_id {
                 Some(eid) => {
                     let unit_name = sim

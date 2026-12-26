@@ -250,7 +250,7 @@ impl Answers {
             // Lent frames deliberately omit the entity store. Capture these
             // answers before lending so eligibility cannot blink between ticks.
             pilot_candidate: at.local_pilot
-                .is_some_and(|source| at.sim.network_pilot_candidate(source, id)),
+                .is_some_and(|source| at.sim.network_pilot_candidate_with_rules(source, id, Some(rules))),
             pilot_lock: (at.sim.is_network_hero(id) || at.sim.fps_controlled_entity() == Some(id))
                 && at.sim.fps_uses_target_lock(id, rules),
             fps_has_chrono_jump: obj.is_some_and(
